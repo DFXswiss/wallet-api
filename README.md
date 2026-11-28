@@ -61,7 +61,12 @@ Optional variables:
   for `ESPLORA_BASE_URLS`.
 - `EVM_RPC_URLS`: a JSON object mapping a chain id string to an HTTPS JSON-RPC URL.
 - `WALLET_PRICE_URL`: an HTTPS price source URL. Prices return 503 while it is unset.
-- `WALLET_PRICE_HOSTS`: comma-separated hosts permitted for `WALLET_PRICE_URL`.
+- `WALLET_PRICE_HOSTS`: comma-separated hosts permitted for `WALLET_PRICE_URL` and `WALLET_PRICE_HISTORY_URL`.
+- `WALLET_PRICE_HISTORY_URL`: the HTTPS BTC price history source, a URL template with the placeholders `{currency}`
+  (`chf`, `eur`, `usd`) and `{days}` (`1`, `7`, `30`, `365`, `max`), both required. Its host must be in
+  `WALLET_PRICE_HOSTS`, like `WALLET_PRICE_URL`. The answer must have the CoinGecko `market_chart` shape, for example
+  `https://api.coingecko.com/api/v3/coins/bitcoin/market_chart?vs_currency={currency}&days={days}`. Price history and
+  balance history return 503 `PriceSourceNotConfigured` while it is unset, lacks a placeholder, or names another host.
 
 The HTTP server listens on `PORT` (default `3000`). Every public route has the path prefix `/v1/wallet`.
 
@@ -104,7 +109,7 @@ The routes per family:
 
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`, `POST /v1/wallet/esplora/:blockchain/tx`,
   `PUT /v1/wallet/addresses` with chain `bitcoin`, and every `/v1/wallet/bitcoin/:blockchain/*` route (`account`,
-  `fees`, `prepare`, `submit`). The Esplora and Bitcoin routes belong to this family for every blockchain id (`Bitcoin`,
+  `balance-history`, `fees`, `prepare`, `submit`). The Esplora and Bitcoin routes belong to this family for every blockchain id (`Bitcoin`,
   `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before the upstream lookup, so an id
   without an upstream answers 403 rather than 404 while the family is off.
 - `spark`: `PUT /v1/wallet/addresses` with chain `spark`, `GET /v1/wallet/lnurl`, and
@@ -113,8 +118,36 @@ The routes per family:
   `PUT /v1/wallet/addresses` with chain `ethereum`.
 
 `GET /v1/wallet/chains` and `GET /v1/wallet/addresses` leave out the entries of a family that is off. Stored addresses
-stay in the database and are listed again when their family is switched on. `GET /v1/wallet/prices` and
-`GET /v1/wallet/lists/:id` do not belong to a family.
+stay in the database and are listed again when their family is switched on. `GET /v1/wallet/prices`,
+`GET /v1/wallet/prices/btc/history`, and `GET /v1/wallet/lists/:id` do not belong to a family.
+
+## BTC price history
+
+`GET /v1/wallet/prices/btc/history?currency=chf|eur|usd&period=1d|1w|1m|1y|all` needs no session. Both query
+parameters are required and are compared exactly, in lower case. Response 200 is the series oldest first:
+
+```json
+[{ "time": 1764288000, "price": 72514.31 }]
+```
+
+`time` is Unix seconds, `price` the price of 1 BTC in `currency`. The source series is read from
+`WALLET_PRICE_HISTORY_URL` (`{days}` is `1`, `7`, `30`, `365`, or `max` for the five periods) and downsampled on this
+server to at most 120 points, evenly spaced by index, always with the first and the last point.
+
+Each (currency, period) series is cached in each running instance: 5 minutes for `1d`, 15 minutes for `1w`, 1 hour
+for `1m`, `1y`, and `all`. Concurrent requests for a series that is not cached share one source request; a failed
+source request is not cached. A 200 answer carries `Cache-Control: public, max-age=<seconds>`, the remaining lifetime
+of the cached series, so the CDN in front of this service may keep it that long. Error answers carry
+`Cache-Control: no-store`.
+
+Errors:
+
+- 400 `CurrencyInvalid`: `currency` missing, repeated, or not exactly `chf`, `eur`, or `usd`.
+- 400 `PeriodInvalid`: `period` missing, repeated, or not exactly `1d`, `1w`, `1m`, `1y`, or `all`.
+- 502 `OutboundRequestFailed`: the source failed, redirected to a host outside `WALLET_PRICE_HOSTS`, or answered
+  something that is not a complete series (any malformed entry, a price that is not a positive number, or no points).
+  No partial series is returned.
+- 503 `PriceSourceNotConfigured`: see `WALLET_PRICE_HISTORY_URL`.
 
 Passkey relying party settings are strict:
 
@@ -207,6 +240,55 @@ Errors:
 - 400 `HistoryLimitInvalid`: `historyLimit` not an integer from 1 to 100 (for example `0`, `101`, `1.5`).
 - 404 `EsploraNotConfigured`: unknown or unconfigured `:blockchain`.
 - 502 `OutboundRequestFailed`: Esplora failed or answered something malformed.
+
+### `POST balance-history`
+
+The total balance of the given addresses over time, valued in fiat, for the wallet chart. Request:
+`{ "addresses": string[1..50], "currency": "chf" | "eur" | "usd", "period": "1d" | "1w" | "1m" | "1y" | "all" }`.
+`addresses` follows the rules of `account` (P2WPKH on the network, duplicates merged). Response 200:
+
+```json
+{
+  "blockchain": "Bitcoin",
+  "currency": "chf",
+  "period": "1m",
+  "testValue": false,
+  "complete": true,
+  "points": [{ "time": 1764288000, "btc": "150000", "fiat": 108.77 }]
+}
+```
+
+- `points[]`: at most 120 points, oldest first, evenly spaced in time from the period start to now. `time` is Unix
+  seconds, `btc` the balance in sats as a decimal string, `fiat` that balance valued at the BTC price at `time` (the
+  last price at or before it from the price history of the same currency and period, see "BTC price history"),
+  rounded to 2 decimals. For `all`, the points start at the oldest transaction, or at the first price when the
+  addresses have no transaction.
+- The balance is reconstructed backwards from the current one: at a time before now it is the confirmed balance minus
+  the net change of every confirmed transaction with a later block time. The last point (now) is the confirmed plus
+  unconfirmed balance, like `balance.total` of `account`; unconfirmed transactions appear only there. Block times are
+  not strictly ordered by height, so a short negative dip that this can give is shown as 0.
+- History is read per address from Esplora `address/:address/txs/chain`, 25 confirmed transactions per page, until
+  the period start is passed or every transaction is read, at most 4 pages (100 transactions) per address. When an
+  address has more transactions inside the period, the points start at the oldest transaction read (the balance is
+  exact from there on) and `complete` is `false`; otherwise `complete` is `true`.
+- `testValue` is `true` on `BitcoinTestnet4` and `BitcoinRegtest`: their coins have no market value, and `fiat` uses
+  the BTC mainnet price. It is `false` on `Bitcoin`.
+- The answer carries `Cache-Control: no-store`.
+
+The checks run in this order: blockchain, `addresses`, `currency`, `period`, price history source; only then are
+Esplora and the price history source asked. A failure of either answers an error and no points.
+
+Errors:
+
+- 400 `BadRequest`: `addresses` missing or not an array of strings; `currency` or `period` missing or not a string
+  (including `null`).
+- 400 `AddressInvalid`: as for `account`.
+- 400 `CurrencyInvalid`: `currency` is not exactly `chf`, `eur`, or `usd`.
+- 400 `PeriodInvalid`: `period` is not exactly `1d`, `1w`, `1m`, `1y`, or `all`.
+- 404 `EsploraNotConfigured`: unknown or unconfigured `:blockchain`.
+- 502 `OutboundRequestFailed`: Esplora or the price history source failed or answered something malformed (also a
+  confirmed transaction without a block time).
+- 503 `PriceSourceNotConfigured`: see `WALLET_PRICE_HISTORY_URL`; answered before any Esplora request.
 
 ### `GET fees`
 

@@ -17,16 +17,16 @@ import {
 } from './account-view';
 import { BitcoinAccountRequestDto } from './bitcoin-account.dto';
 import { BitcoinFeesResponseDto } from './bitcoin-fees.dto';
-import { ESPLORA_CONCURRENCY, MAX_WALLET_ADDRESSES, PREPARE_TTL_MS } from './bitcoin-limits';
+import { ESPLORA_CONCURRENCY, PREPARE_TTL_MS } from './bitcoin-limits';
 import {
   BitcoinNetwork,
   DUST_THRESHOLD,
   DecodedAddress,
-  bitcoinNetwork,
   decodeDestination,
   decodeWalletAddress,
 } from './bitcoin-network';
 import { BitcoinPaymentStore } from './bitcoin-payment.store';
+import { decodeWalletAddresses, esploraJson as readEsploraJson, resolveBitcoinNetwork } from './bitcoin-request';
 import { AMOUNT_PATTERN, BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } from './bitcoin-prepare.dto';
 import { BitcoinSubmitRequestDto, BitcoinSubmitResponseDto } from './bitcoin-submit.dto';
 import { MAX_MONEY_SATS, SelectableUtxo, selectCoins } from './coin-selection';
@@ -329,23 +329,11 @@ export class BitcoinService {
 
   /** Unknown ids and ids without an Esplora upstream (always `BitcoinRegtest` on prd) answer 404. */
   private network(blockchain: string): BitcoinNetwork {
-    const network = bitcoinNetwork(blockchain);
-    if (!network || !this.proxy.esploraBase(blockchain)) {
-      throw walletError(404, 'EsploraNotConfigured');
-    }
-    return network;
+    return resolveBitcoinNetwork(this.proxy, blockchain);
   }
 
   private walletAddresses(network: BitcoinNetwork, raw: unknown): DecodedAddress[] {
-    if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_WALLET_ADDRESSES) {
-      throw walletError(400, 'AddressInvalid');
-    }
-    const decoded = new Map<string, DecodedAddress>();
-    for (const address of raw) {
-      const entry = decodeWalletAddress(network, address);
-      decoded.set(entry.address, entry);
-    }
-    return [...decoded.values()];
+    return decodeWalletAddresses(network, raw);
   }
 
   private async feeRates(network: BitcoinNetwork): Promise<{ rates: FeeRates; source: 'esplora' | 'fallback' }> {
@@ -380,15 +368,7 @@ export class BitcoinService {
     return rates[dto.feeRate];
   }
 
-  private async esploraJson(blockchain: string, path: string): Promise<unknown> {
-    const response = await this.proxy.esploraGet(blockchain, path);
-    if (response.status !== 200) {
-      throw walletError(502, 'OutboundRequestFailed');
-    }
-    try {
-      return JSON.parse(Buffer.from(response.body).toString('utf8')) as unknown;
-    } catch {
-      throw walletError(502, 'OutboundRequestFailed');
-    }
+  private esploraJson(blockchain: string, path: string): Promise<unknown> {
+    return readEsploraJson(this.proxy, blockchain, path);
   }
 }
