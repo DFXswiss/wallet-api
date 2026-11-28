@@ -20,6 +20,7 @@ import { HTTP_TRANSPORT } from '../src/outbound/http-transport';
 import { ProxyModule } from '../src/proxy/proxy.module';
 import { ProxyService } from '../src/proxy/proxy.service';
 import { WalletDataService } from '../src/wallet/wallet-data.service';
+import { VALID_SPARK_ADDRESS } from './spark-address.fixtures';
 import { allFamiliesOff, allFamiliesOn, launchFamilies } from './wallet-families.fixtures';
 
 const BASE_ENV = {
@@ -70,7 +71,7 @@ function addressesWith(families: WalletFamilies) {
   const rows = [
     { chain: 'bitcoin', address: 'bc1qexample' },
     { chain: 'ethereum', address: '0x1111111111111111111111111111111111111111' },
-    { chain: 'spark', address: 'sp1example' },
+    { chain: 'spark', address: VALID_SPARK_ADDRESS },
   ];
   const repository = {
     findOneBy: jest.fn(async () => null),
@@ -246,9 +247,12 @@ describe('wallet families with every family on', () => {
     });
   });
 
-  it.each(['spark', 'ethereum'] as const)('stores a %s address', async (chain) => {
+  it.each([
+    ['spark', VALID_SPARK_ADDRESS],
+    ['ethereum', '0x1111111111111111111111111111111111111111'],
+  ] as const)('stores a %s address', async (chain, address) => {
     const { service } = addressesWith(families);
-    await expect(service.upsert('account', { chain, address: 'x' })).resolves.toEqual({ chain, address: 'x' });
+    await expect(service.upsert('account', { chain, address })).resolves.toEqual({ chain, address });
   });
 
   it('lists every stored address', async () => {

@@ -5,6 +5,7 @@ import { walletError } from '../common/wallet-error';
 import { WalletFamilies, chainFamily } from '../config/wallet-families';
 import { PasskeyAddress } from '../entities/passkey-address.entity';
 import { UpsertAddressDto } from './addresses.dto';
+import { assertSparkAddress } from './spark-address';
 
 @Injectable()
 export class AddressesService {
@@ -19,6 +20,11 @@ export class AddressesService {
     // Defence in depth: AddressFamilyGuard already refuses this over HTTP; this keeps any other caller of the
     // service from writing an address of a family that is off.
     this.families.assertEnabled(chainFamily(dto.chain));
+    // A Spark address is checked before any database access: only a mainnet `spark1` address with the bare identity
+    // key is stored (400 `AddressInvalid` otherwise).
+    if (dto.chain === 'spark') {
+      assertSparkAddress(dto.address);
+    }
     const existing = await this.addresses.findOneBy({ walletAccountId, chain: dto.chain });
     if (existing) {
       if (existing.address !== dto.address) {
