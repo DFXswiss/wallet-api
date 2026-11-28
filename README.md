@@ -351,6 +351,9 @@ npm start
 
 Outbound HTTP clients sit behind injectable interfaces, so unit tests can run without opening sockets.
 
+Every outbound request carries the header `User-Agent: DFX-wallet-api/<version> (+https://dfx.swiss)`, unless the
+caller sets its own `User-Agent`. Some upstreams, CoinGecko among them, refuse requests without one.
+
 ## Image
 
 The container image is `dfxswiss/wallet-api`. `develop` publishes the tag `beta`, the `staging`

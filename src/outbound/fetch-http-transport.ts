@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { IncomingHttpHeaders } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
-import { HttpTransport, OutboundRequest, OutboundResponse } from './http-transport';
+import { HttpTransport, OutboundRequest, OutboundResponse, withDefaultUserAgent } from './http-transport';
 import { createPinnedLookup } from './pinned-lookup';
 
 const DEFAULT_MAX_BYTES = 5 * 1024 * 1024;
@@ -15,7 +15,7 @@ export class FetchHttpTransport implements HttpTransport {
     }
     const response = await fetch(request.url, {
       method: request.method ?? 'GET',
-      headers: request.headers,
+      headers: withDefaultUserAgent(request.headers),
       body: requestBody(request.body),
       redirect: 'manual',
       signal: AbortSignal.timeout(request.timeoutMs ?? 5000),
@@ -61,7 +61,7 @@ export class FetchHttpTransport implements HttpTransport {
     const lookup = createPinnedLookup(request.pinAddresses ?? []);
     const maxBytes = request.maxBytes ?? DEFAULT_MAX_BYTES;
     const headers: Record<string, string> = {};
-    for (const [key, value] of Object.entries(request.headers ?? {})) {
+    for (const [key, value] of Object.entries(withDefaultUserAgent(request.headers))) {
       if (key.toLowerCase() !== 'host') {
         headers[key] = value;
       }
