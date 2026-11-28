@@ -41,6 +41,8 @@ export function esploraTx(
 
 export type BalanceSetup = {
   routes?: Record<string, unknown>;
+  /** Answers per path in request order; the last one repeats. Takes precedence over `routes`. */
+  sequences?: Record<string, unknown[]>;
   prices?: PricePoint[];
   priceService?: PriceHistoryService;
 };
@@ -51,18 +53,27 @@ export type BalanceSetup = {
  */
 export function balanceSetup(options: BalanceSetup = {}) {
   const routes: Record<string, unknown> = { ...options.routes };
+  const sequences = Object.fromEntries(
+    Object.entries(options.sequences ?? {}).map(([path, answers]) => [path, [...answers]]),
+  );
   const paths: string[] = [];
   const transport = {
     request: jest.fn(async (request: OutboundRequest) => {
       const path = new URL(request.url).pathname.slice(1);
       paths.push(path);
-      if (!Object.hasOwn(routes, path)) {
+      let answer: unknown;
+      if (Object.hasOwn(sequences, path)) {
+        const queue = sequences[path];
+        answer = queue.length > 1 ? queue.shift() : queue[0];
+      } else if (Object.hasOwn(routes, path)) {
+        answer = routes[path];
+      } else {
         return { status: 404, headers: {}, body: Buffer.from('not found') };
       }
       return {
         status: 200,
         headers: { 'content-type': 'application/json' },
-        body: Buffer.from(JSON.stringify(routes[path])),
+        body: Buffer.from(JSON.stringify(answer)),
       };
     }),
   };

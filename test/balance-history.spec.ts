@@ -164,9 +164,12 @@ describe('BitcoinBalanceHistoryService', () => {
     expect(new Set(result.points.map((point) => point.btc))).toEqual(new Set(['0', '200000', '149000', '150000']));
     expect(context.prices.assertConfigured).toHaveBeenCalledWith('chf', '1w');
     expect(context.prices.series).toHaveBeenCalledWith('chf', '1w');
+    // Each address's stats are read before and again after its pages, to see that no block came in between.
     const expected = [
       `address/${CHANGE}`,
+      `address/${CHANGE}`,
       `address/${CHANGE}/txs/chain`,
+      `address/${RECEIVE}`,
       `address/${RECEIVE}`,
       `address/${RECEIVE}/txs/chain`,
     ];
@@ -190,7 +193,7 @@ describe('BitcoinBalanceHistoryService', () => {
     const context = balanceSetup({ routes: hourlyHistory(RECEIVE, 200) });
     const result = await run(context, { period: '1d' });
     expect(result.complete).toBe(true);
-    expect(context.paths).toEqual([`address/${RECEIVE}`, `address/${RECEIVE}/txs/chain`]);
+    expect(context.paths).toEqual([`address/${RECEIVE}`, `address/${RECEIVE}/txs/chain`, `address/${RECEIVE}`]);
     // Transactions 1 to 23 hours ago lie after the first point; the one exactly 24 hours ago is already in it.
     expect(result.points[0]).toMatchObject({ time: NOW - DAY, btc: String(200_000 - 23 * 1000) });
   });
@@ -204,6 +207,7 @@ describe('BitcoinBalanceHistoryService', () => {
       `address/${RECEIVE}/txs/chain`,
       `address/${RECEIVE}/txs/chain/${numberedTxid(25)}`,
       `address/${RECEIVE}/txs/chain/${numberedTxid(50)}`,
+      `address/${RECEIVE}`,
     ]);
     expect(result.points[0]).toMatchObject({ time: NOW - 7 * DAY, btc: '0' });
   });
@@ -312,5 +316,62 @@ describe('BitcoinBalanceHistoryService', () => {
       },
     });
     await expect(walletCodeAsync(() => run(context))).resolves.toEqual({ status: 502, code: 'OutboundRequestFailed' });
+  });
+
+  it('reads the history again when a block confirms a mempool transaction between the stats and the pages', async () => {
+    const old = esploraTx(txid('f'), NOW - 5 * DAY, { [FOREIGN]: 1000 }, { [RECEIVE]: 1000 });
+    const incoming = esploraTx(txid('1'), NOW - HOUR, { [FOREIGN]: 5000 }, { [RECEIVE]: 5000 });
+    const context = balanceSetup({
+      routes: { [`address/${RECEIVE}/txs/chain`]: [incoming, old] },
+      // First the incoming payment is in the mempool; the chain page already shows it confirmed.
+      sequences: { [`address/${RECEIVE}`]: [stats(1000, 1, 5000, 1), stats(6000, 2)] },
+    });
+
+    const result = await run(context);
+
+    expect(result.complete).toBe(true);
+    expect(result.points[119]).toMatchObject({ time: NOW, btc: '6000' });
+    for (const point of result.points.slice(0, -1)) {
+      const sats = point.time >= NOW - HOUR ? 6000 : point.time >= NOW - 5 * DAY ? 1000 : 0;
+      expect(point.btc).toBe(String(sats));
+    }
+    expect(result.points.some((point) => point.btc === '1000')).toBe(true);
+    expect(context.paths).toEqual([
+      `address/${RECEIVE}`,
+      `address/${RECEIVE}/txs/chain`,
+      `address/${RECEIVE}`,
+      `address/${RECEIVE}/txs/chain`,
+      `address/${RECEIVE}`,
+    ]);
+  });
+
+  it('answers 502 when the stats of an address change again during the second read', async () => {
+    const context = balanceSetup({
+      routes: {
+        [`address/${RECEIVE}/txs/chain`]: [esploraTx(txid('2'), NOW - HOUR, { [FOREIGN]: 1000 }, { [RECEIVE]: 1000 })],
+      },
+      sequences: { [`address/${RECEIVE}`]: [stats(1000, 1), stats(2000, 2), stats(3000, 3)] },
+    });
+    await expect(walletCodeAsync(() => run(context))).resolves.toEqual({ status: 502, code: 'OutboundRequestFailed' });
+    expect(context.paths).toEqual([
+      `address/${RECEIVE}`,
+      `address/${RECEIVE}/txs/chain`,
+      `address/${RECEIVE}`,
+      `address/${RECEIVE}/txs/chain`,
+      `address/${RECEIVE}`,
+    ]);
+  });
+
+  it('values points older than the price series with its first price', async () => {
+    const context = balanceSetup({
+      prices: [
+        { time: NOW - 6 * DAY, price: 30_000 },
+        { time: NOW, price: 60_000 },
+      ],
+      routes: { [`address/${RECEIVE}`]: stats(100_000_000, 0) },
+    });
+    const result = await run(context, { period: '1w' });
+    expect(result.points[0]).toEqual({ time: NOW - 7 * DAY, btc: '100000000', fiat: 30_000 });
+    expect(result.points[119]).toEqual({ time: NOW, btc: '100000000', fiat: 60_000 });
   });
 });

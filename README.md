@@ -260,8 +260,10 @@ The total balance of the given addresses over time, valued in fiat, for the wall
 
 - `points[]`: at most 120 points, oldest first, evenly spaced in time from the period start to now. `time` is Unix
   seconds, `btc` the balance in sats as a decimal string, `fiat` that balance valued at the BTC price at `time` (the
-  last price at or before it from the price history of the same currency and period, see "BTC price history"),
-  rounded to 2 decimals. For `all`, the points start at the oldest transaction, or at the first price when the
+  last price at or before it from the price history of the same currency and period, see "BTC price history", or
+  the first price of that series when `time` is older than it), rounded to 2 decimals. The first price can lie
+  slightly after the first point for `1d` and `1w` (the source's series starts a little after `now - period`), and
+  for `all` it values every point before the source's series starts. For `all`, the points start at the oldest transaction, or at the first price when the
   addresses have no transaction.
 - The balance is reconstructed backwards from the current one: at a time before now it is the confirmed balance minus
   the net change of every confirmed transaction with a later block time. The last point (now) is the confirmed plus
@@ -271,6 +273,10 @@ The total balance of the given addresses over time, valued in fiat, for the wall
   the period start is passed or every transaction is read, at most 4 pages (100 transactions) per address. When an
   address has more transactions inside the period, the points start at the oldest transaction read (the balance is
   exact from there on) and `complete` is `false`; otherwise `complete` is `true`.
+- The confirmed balance (`address/:address`) and the transactions must come from the same chain state. After the
+  pages, `address/:address` is read again; when its confirmed transaction count or confirmed balance changed (a block
+  arrived in between), the pages are read once more against the new state. When it changes again, the answer is 502
+  `OutboundRequestFailed`.
 - `testValue` is `true` on `BitcoinTestnet4` and `BitcoinRegtest`: their coins have no market value, and `fiat` uses
   the BTC mainnet price. It is `false` on `Bitcoin`.
 - The answer carries `Cache-Control: no-store`.
@@ -287,7 +293,7 @@ Errors:
 - 400 `PeriodInvalid`: `period` is not exactly `1d`, `1w`, `1m`, `1y`, or `all`.
 - 404 `EsploraNotConfigured`: unknown or unconfigured `:blockchain`.
 - 502 `OutboundRequestFailed`: Esplora or the price history source failed or answered something malformed (also a
-  confirmed transaction without a block time).
+  confirmed transaction without a block time, or an address whose confirmed state changed during both reads).
 - 503 `PriceSourceNotConfigured`: see `WALLET_PRICE_HISTORY_URL`; answered before any Esplora request.
 
 ### `GET fees`

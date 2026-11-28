@@ -3,7 +3,7 @@ import { walletError } from '../common/wallet-error';
 import { PERIOD_SECONDS, parseCurrency, parsePeriod } from '../prices/price-history';
 import { PriceHistoryService } from '../prices/price-history.service';
 import { ProxyService } from '../proxy/proxy.service';
-import { EsploraTx, parseAddressStats, parseTransactions } from './account-view';
+import { AddressStats, EsploraTx, parseAddressStats, parseTransactions } from './account-view';
 import {
   AddressChainHistory,
   BALANCE_HISTORY_MAX_PAGES_PER_ADDRESS,
@@ -17,6 +17,9 @@ import { mapLimit } from './bitcoin.service';
 
 /** The only network whose coins have a market value; every other one is valued with its price and flagged. */
 const MAINNET_BLOCKCHAIN = 'Bitcoin';
+
+/** Reads of one address's history before a chain state that keeps changing answers 502. */
+const BALANCE_HISTORY_READ_ATTEMPTS = 2;
 
 @Injectable()
 export class BitcoinBalanceHistoryService {
@@ -60,8 +63,10 @@ export class BitcoinBalanceHistoryService {
   }
 
   /**
-   * Reads the confirmed transactions of one address, newest first, page by page until the period start is passed,
-   * every transaction is read, or the page cap is reached.
+   * Reads the balance and the confirmed transactions of one address from one chain state. The address stats are read
+   * again after the pages; when a block changed them in between, the pages are read once more against the new stats.
+   * When the stats change again, the answer is 502, since a balance and transactions of different states would shift
+   * every past point by the transactions the balance does not contain yet.
    */
   private async addressHistory(
     blockchain: string,
@@ -69,7 +74,34 @@ export class BitcoinBalanceHistoryService {
     periodStart: number | null,
     now: number,
   ): Promise<AddressChainHistory> {
-    const stats = parseAddressStats(await esploraJson(this.proxy, blockchain, `address/${address}`));
+    const readStats = async () => parseAddressStats(await esploraJson(this.proxy, blockchain, `address/${address}`));
+    let stats = await readStats();
+    for (let attempt = 1; attempt <= BALANCE_HISTORY_READ_ATTEMPTS; attempt += 1) {
+      const history = await this.chainHistory(blockchain, address, stats, periodStart, now);
+      if (stats.chainTxCount === 0) {
+        // Nothing was paged, so the balance and the (empty) transactions come from the same read.
+        return history;
+      }
+      const after = await readStats();
+      if (after.chainTxCount === stats.chainTxCount && after.confirmed === stats.confirmed) {
+        return history;
+      }
+      stats = after;
+    }
+    throw walletError(502, 'OutboundRequestFailed');
+  }
+
+  /**
+   * Reads the confirmed transactions of one address, newest first, page by page until the period start is passed,
+   * every transaction is read, or the page cap is reached.
+   */
+  private async chainHistory(
+    blockchain: string,
+    address: string,
+    stats: AddressStats,
+    periodStart: number | null,
+    now: number,
+  ): Promise<AddressChainHistory> {
     const history: AddressChainHistory = {
       address,
       confirmed: stats.confirmed,
