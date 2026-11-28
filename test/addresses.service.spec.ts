@@ -57,9 +57,10 @@ describe('AddressesService Spark addresses', () => {
 
   it('refuses an invalid Spark address with 403 while the family is off', async () => {
     const { service, repository } = setup(launchFamilies());
-    await expect(walletCodeAsync(() => service.upsert('account', { chain: 'spark', address: 'x' }))).resolves.toEqual(
-      { status: 403, code: 'WalletFamilyDisabled' },
-    );
+    await expect(walletCodeAsync(() => service.upsert('account', { chain: 'spark', address: 'x' }))).resolves.toEqual({
+      status: 403,
+      code: 'WalletFamilyDisabled',
+    });
     expect(repository.findOneBy).not.toHaveBeenCalled();
   });
 
