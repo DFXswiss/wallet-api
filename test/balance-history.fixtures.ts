@@ -23,7 +23,10 @@ export function stats(confirmed: number, chainTxCount: number, unconfirmed = 0, 
   };
 }
 
-/** An Esplora transaction confirmed at `time`, spending `inputs` and paying `outputs` (address to sats). */
+/**
+ * An Esplora transaction confirmed at `time`, spending `inputs` and paying `outputs` (address to sats). The block
+ * height is fixed: the service never compares heights, it relies on Esplora's newest-first order.
+ */
 export function esploraTx(
   id: string,
   time: number | null,
@@ -39,7 +42,15 @@ export function esploraTx(
   };
 }
 
+/** A 64-hex-digit block hash; `blocks/tip/hash` answers TIP unless a test says otherwise. */
+export function blockHash(index: number): string {
+  return `b${index.toString(16).padStart(63, '0')}`;
+}
+
+export const TIP = blockHash(1);
+
 export type BalanceSetup = {
+  /** Answers per path; a string is sent as plain text (like `blocks/tip/hash`), everything else as JSON. */
   routes?: Record<string, unknown>;
   /** Answers per path in request order; the last one repeats. Takes precedence over `routes`. */
   sequences?: Record<string, unknown[]>;
@@ -52,7 +63,7 @@ export type BalanceSetup = {
  * stubbed price history. The configuration comes only from the values below, never from process.env.
  */
 export function balanceSetup(options: BalanceSetup = {}) {
-  const routes: Record<string, unknown> = { ...options.routes };
+  const routes: Record<string, unknown> = { 'blocks/tip/hash': TIP, ...options.routes };
   const sequences = Object.fromEntries(
     Object.entries(options.sequences ?? {}).map(([path, answers]) => [path, [...answers]]),
   );
@@ -69,6 +80,9 @@ export function balanceSetup(options: BalanceSetup = {}) {
         answer = routes[path];
       } else {
         return { status: 404, headers: {}, body: Buffer.from('not found') };
+      }
+      if (typeof answer === 'string') {
+        return { status: 200, headers: { 'content-type': 'text/plain' }, body: Buffer.from(answer) };
       }
       return {
         status: 200,

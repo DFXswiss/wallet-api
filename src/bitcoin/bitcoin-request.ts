@@ -28,15 +28,30 @@ export function decodeWalletAddresses(network: BitcoinNetwork, raw: unknown): De
   return [...decoded.values()];
 }
 
-/** An Esplora GET that must answer 200 with JSON; anything else answers 502 `OutboundRequestFailed`. */
-export async function esploraJson(proxy: ProxyService, blockchain: string, path: string): Promise<unknown> {
+/** An Esplora GET that must answer 200; anything else answers 502 `OutboundRequestFailed`. */
+export async function esploraText(proxy: ProxyService, blockchain: string, path: string): Promise<string> {
   const response = await proxy.esploraGet(blockchain, path);
   if (response.status !== 200) {
     throw walletError(502, 'OutboundRequestFailed');
   }
+  return Buffer.from(response.body).toString('utf8');
+}
+
+/** An Esplora GET that must answer 200 with JSON; anything else answers 502 `OutboundRequestFailed`. */
+export async function esploraJson(proxy: ProxyService, blockchain: string, path: string): Promise<unknown> {
+  const text = await esploraText(proxy, blockchain, path);
   try {
-    return JSON.parse(Buffer.from(response.body).toString('utf8')) as unknown;
+    return JSON.parse(text) as unknown;
   } catch {
     throw walletError(502, 'OutboundRequestFailed');
   }
+}
+
+/** The hash of the chain tip (`blocks/tip/hash`, plain text); anything else answers 502 `OutboundRequestFailed`. */
+export async function esploraTipHash(proxy: ProxyService, blockchain: string): Promise<string> {
+  const hash = (await esploraText(proxy, blockchain, 'blocks/tip/hash')).trim();
+  if (!/^[0-9a-f]{64}$/.test(hash)) {
+    throw walletError(502, 'OutboundRequestFailed');
+  }
+  return hash;
 }

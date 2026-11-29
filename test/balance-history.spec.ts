@@ -1,10 +1,14 @@
-import { BALANCE_HISTORY_MAX_PAGES_PER_ADDRESS, buildBalanceTimeline } from '../src/bitcoin/balance-history';
+import {
+  BALANCE_HISTORY_MAX_PAGES_PER_ADDRESS,
+  BLOCK_TIME_SKEW_SECONDS,
+  buildBalanceTimeline,
+} from '../src/bitcoin/balance-history';
 import { EsploraTx } from '../src/bitcoin/account-view';
 import { BitcoinBalanceHistoryRequestDto } from '../src/bitcoin/bitcoin-balance-history.dto';
 import { MAINNET_PARAMS, TESTNET_PARAMS } from '../src/bitcoin/bitcoin-network';
 import { walletError } from '../src/common/wallet-error';
 import { priceAt } from '../src/prices/price-history';
-import { balanceSetup, esploraTx, numberedTxid, stats } from './balance-history.fixtures';
+import { TIP, balanceSetup, blockHash, esploraTx, numberedTxid, stats } from './balance-history.fixtures';
 import { p2wpkh, txid, walletCodeAsync } from './bitcoin-fixtures';
 import { CHANGE, DESTINATION, FOREIGN, RECEIVE } from './bitcoin-service.fixtures';
 import { historyService } from './price-history.fixtures';
@@ -164,52 +168,93 @@ describe('BitcoinBalanceHistoryService', () => {
     expect(new Set(result.points.map((point) => point.btc))).toEqual(new Set(['0', '200000', '149000', '150000']));
     expect(context.prices.assertConfigured).toHaveBeenCalledWith('chf', '1w');
     expect(context.prices.series).toHaveBeenCalledWith('chf', '1w');
-    // Each address's stats are read before and again after its pages, to see that no block came in between.
+    // The chain tip is read before and again after all addresses, to see that no block came in between.
     const expected = [
-      `address/${CHANGE}`,
+      'blocks/tip/hash',
       `address/${CHANGE}`,
       `address/${CHANGE}/txs/chain`,
       `address/${RECEIVE}`,
-      `address/${RECEIVE}`,
       `address/${RECEIVE}/txs/chain`,
+      'blocks/tip/hash',
     ];
     expect([...context.paths].sort()).toEqual(expected.sort());
   });
 
-  it('caps the pages per address and starts at the oldest transaction read', async () => {
+  it('caps the pages per address and starts the skew after the oldest block time read', async () => {
     const context = balanceSetup({ routes: hourlyHistory(RECEIVE, 200) });
     const result = await run(context, { period: 'all' });
     const read = BALANCE_HISTORY_MAX_PAGES_PER_ADDRESS * 25;
+    const skewHours = BLOCK_TIME_SKEW_SECONDS / HOUR;
     expect(result.complete).toBe(false);
     expect(result.points).toHaveLength(120);
-    expect(result.points[0]).toMatchObject({ time: NOW - read * HOUR, btc: String(200_000 - (read - 1) * 1000) });
+    // An unread older transaction can carry a block time up to the skew after the oldest one read.
+    expect(result.points[0]).toMatchObject({
+      time: NOW - (read - skewHours) * HOUR,
+      btc: String(200_000 - (read - skewHours - 1) * 1000),
+    });
     expect(result.points[119]).toMatchObject({ time: NOW, btc: '200000' });
     const pages = context.paths.filter((path) => path.includes('/txs/chain'));
     expect(pages).toHaveLength(BALANCE_HISTORY_MAX_PAGES_PER_ADDRESS);
     expect(pages).not.toContain(`address/${RECEIVE}/txs/chain/${numberedTxid(read)}`);
   });
 
-  it('stops paging once the period start is passed and stays complete', async () => {
+  it('reads pages past the period start up to the cap and stays complete when the period is covered', async () => {
     const context = balanceSetup({ routes: hourlyHistory(RECEIVE, 200) });
     const result = await run(context, { period: '1d' });
     expect(result.complete).toBe(true);
-    expect(context.paths).toEqual([`address/${RECEIVE}`, `address/${RECEIVE}/txs/chain`, `address/${RECEIVE}`]);
-    // Transactions 1 to 23 hours ago lie after the first point; the one exactly 24 hours ago is already in it.
-    expect(result.points[0]).toMatchObject({ time: NOW - DAY, btc: String(200_000 - 23 * 1000) });
-  });
-
-  it('reads further pages while they are inside the period', async () => {
-    const context = balanceSetup({ routes: hourlyHistory(RECEIVE, 60) });
-    const result = await run(context, { period: '1w' });
-    expect(result.complete).toBe(true);
     expect(context.paths).toEqual([
+      'blocks/tip/hash',
       `address/${RECEIVE}`,
       `address/${RECEIVE}/txs/chain`,
       `address/${RECEIVE}/txs/chain/${numberedTxid(25)}`,
       `address/${RECEIVE}/txs/chain/${numberedTxid(50)}`,
-      `address/${RECEIVE}`,
+      `address/${RECEIVE}/txs/chain/${numberedTxid(75)}`,
+      'blocks/tip/hash',
     ]);
-    expect(result.points[0]).toMatchObject({ time: NOW - 7 * DAY, btc: '0' });
+    // Transactions 1 to 23 hours ago lie after the first point; the one exactly 24 hours ago is already in it.
+    expect(result.points[0]).toMatchObject({ time: NOW - DAY, btc: String(200_000 - 23 * 1000) });
+  });
+
+  it('reads every page of an address with fewer transactions than the cap', async () => {
+    const context = balanceSetup({ routes: hourlyHistory(RECEIVE, 60) });
+    const result = await run(context, { period: '1d' });
+    expect(result.complete).toBe(true);
+    expect(context.paths).toEqual([
+      'blocks/tip/hash',
+      `address/${RECEIVE}`,
+      `address/${RECEIVE}/txs/chain`,
+      `address/${RECEIVE}/txs/chain/${numberedTxid(25)}`,
+      `address/${RECEIVE}/txs/chain/${numberedTxid(50)}`,
+      'blocks/tip/hash',
+    ]);
+    expect(result.points[0]).toMatchObject({ time: NOW - DAY, btc: String(60_000 - 23 * 1000) });
+  });
+
+  it('counts a transaction on an older page whose block time is later than the period start', async () => {
+    // Esplora pages go by height. The 25th transaction (page 1) has a block time before the period start, but the
+    // 26th, in a lower block on page 2, has a later block time inside the period.
+    const txs = Array.from({ length: 26 }, (_, index) => {
+      const time = index === 25 ? NOW - DAY + HOUR / 2 : NOW - (index + 1) * HOUR;
+      return esploraTx(numberedTxid(index + 1), time, { [FOREIGN]: 1000 }, { [RECEIVE]: 1000 });
+    });
+    const context = balanceSetup({
+      routes: {
+        [`address/${RECEIVE}`]: stats(26_000, 26),
+        [`address/${RECEIVE}/txs/chain`]: txs.slice(0, 25),
+        [`address/${RECEIVE}/txs/chain/${numberedTxid(25)}`]: txs.slice(25),
+      },
+    });
+
+    const result = await run(context, { period: '1d' });
+
+    expect(result.complete).toBe(true);
+    expect(context.paths).toContain(`address/${RECEIVE}/txs/chain/${numberedTxid(25)}`);
+    // After the first point: the transactions 1 to 23 hours ago and the late-stamped 26th one.
+    expect(result.points[0]).toMatchObject({ time: NOW - DAY, btc: String(26_000 - 24 * 1000) });
+    // From its block time on, the late-stamped transaction is part of the balance.
+    const lateIndex = result.points.findIndex((point) => point.time >= NOW - DAY + HOUR / 2);
+    expect(result.points[lateIndex - 1].btc).toBe('2000');
+    expect(result.points[lateIndex].btc).toBe('3000');
   });
 
   it.each(['1d', '1w', '1m', '1y'])('answers zeros for a wallet without history over %s', async (period) => {
@@ -220,7 +265,9 @@ describe('BitcoinBalanceHistoryService', () => {
     expect(result.complete).toBe(true);
     expect(result.points).toHaveLength(120);
     expect(result.points.every((point) => point.btc === '0' && point.fiat === 0)).toBe(true);
-    expect([...context.paths].sort()).toEqual([`address/${CHANGE}`, `address/${RECEIVE}`].sort());
+    expect([...context.paths].sort()).toEqual(
+      ['blocks/tip/hash', `address/${CHANGE}`, `address/${RECEIVE}`, 'blocks/tip/hash'].sort(),
+    );
   });
 
   it('starts an empty history over all at the first price', async () => {
@@ -250,11 +297,14 @@ describe('BitcoinBalanceHistoryService', () => {
   });
 
   it('reports the history incomplete when Esplora answers a short page before every transaction', async () => {
-    const routes = hourlyHistory(RECEIVE, 3);
-    routes[`address/${RECEIVE}`] = stats(3000, 10);
+    const routes = hourlyHistory(RECEIVE, 10);
+    routes[`address/${RECEIVE}`] = stats(10_000, 20);
     const result = await run(balanceSetup({ routes }));
     expect(result.complete).toBe(false);
-    expect(result.points[0]).toMatchObject({ time: NOW - 3 * HOUR, btc: '1000' });
+    // The oldest block time read is 10 hours ago; the points start the skew later.
+    const start = NOW - 10 * HOUR + BLOCK_TIME_SKEW_SECONDS;
+    const after = Array.from({ length: 10 }, (_, index) => NOW - (index + 1) * HOUR).filter((time) => time > start);
+    expect(result.points[0]).toMatchObject({ time: start, btc: String(10_000 - after.length * 1000) });
   });
 
   it.each<[string, string, boolean]>([
@@ -318,13 +368,16 @@ describe('BitcoinBalanceHistoryService', () => {
     await expect(walletCodeAsync(() => run(context))).resolves.toEqual({ status: 502, code: 'OutboundRequestFailed' });
   });
 
-  it('reads the history again when a block confirms a mempool transaction between the stats and the pages', async () => {
+  it('reads the history again when a block confirms a mempool transaction during the read', async () => {
     const old = esploraTx(txid('f'), NOW - 5 * DAY, { [FOREIGN]: 1000 }, { [RECEIVE]: 1000 });
     const incoming = esploraTx(txid('1'), NOW - HOUR, { [FOREIGN]: 5000 }, { [RECEIVE]: 5000 });
     const context = balanceSetup({
       routes: { [`address/${RECEIVE}/txs/chain`]: [incoming, old] },
-      // First the incoming payment is in the mempool; the chain page already shows it confirmed.
-      sequences: { [`address/${RECEIVE}`]: [stats(1000, 1, 5000, 1), stats(6000, 2)] },
+      // First the incoming payment is in the mempool; the chain page already shows it confirmed, and the tip moved.
+      sequences: {
+        'blocks/tip/hash': [blockHash(1), blockHash(2)],
+        [`address/${RECEIVE}`]: [stats(1000, 1, 5000, 1), stats(6000, 2)],
+      },
     });
 
     const result = await run(context);
@@ -337,29 +390,79 @@ describe('BitcoinBalanceHistoryService', () => {
     }
     expect(result.points.some((point) => point.btc === '1000')).toBe(true);
     expect(context.paths).toEqual([
+      'blocks/tip/hash',
       `address/${RECEIVE}`,
       `address/${RECEIVE}/txs/chain`,
+      'blocks/tip/hash',
       `address/${RECEIVE}`,
       `address/${RECEIVE}/txs/chain`,
-      `address/${RECEIVE}`,
+      'blocks/tip/hash',
     ]);
   });
 
-  it('answers 502 when the stats of an address change again during the second read', async () => {
+  it('reads every address again when a block between two address reads moves funds between them', async () => {
+    // A self-transfer RECEIVE -> CHANGE (fee 500) confirms while the wallet is read: CHANGE is read before the block
+    // (no transaction yet), RECEIVE after it. Summed as read, the current balance would be 0 instead of 9 500.
+    const funding = esploraTx(txid('3'), NOW - 3 * DAY, { [FOREIGN]: 10_000 }, { [RECEIVE]: 10_000 });
+    const transfer = esploraTx(txid('4'), NOW - HOUR, { [RECEIVE]: 10_000 }, { [CHANGE]: 9_500 });
     const context = balanceSetup({
       routes: {
+        [`address/${RECEIVE}`]: stats(0, 2),
+        [`address/${RECEIVE}/txs/chain`]: [transfer, funding],
+        [`address/${CHANGE}/txs/chain`]: [transfer],
+      },
+      sequences: {
+        'blocks/tip/hash': [blockHash(1), blockHash(2)],
+        [`address/${CHANGE}`]: [stats(0, 0), stats(9_500, 1)],
+      },
+    });
+
+    const result = await run(context, { addresses: [RECEIVE, CHANGE] });
+
+    expect(result.complete).toBe(true);
+    expect(result.points[119]).toMatchObject({ time: NOW, btc: '9500' });
+    for (const point of result.points.slice(0, -1)) {
+      const sats = point.time >= NOW - HOUR ? 9_500 : point.time >= NOW - 3 * DAY ? 10_000 : 0;
+      expect(point.btc).toBe(String(sats));
+    }
+    expect(context.paths.filter((path) => path === 'blocks/tip/hash')).toHaveLength(3);
+    expect(context.paths.filter((path) => path === `address/${CHANGE}`)).toHaveLength(2);
+    expect(context.paths.filter((path) => path === `address/${RECEIVE}`)).toHaveLength(2);
+  });
+
+  it('answers 502 when the chain tip changes again during the second read', async () => {
+    const context = balanceSetup({
+      routes: {
+        [`address/${RECEIVE}`]: stats(1000, 1),
         [`address/${RECEIVE}/txs/chain`]: [esploraTx(txid('2'), NOW - HOUR, { [FOREIGN]: 1000 }, { [RECEIVE]: 1000 })],
       },
-      sequences: { [`address/${RECEIVE}`]: [stats(1000, 1), stats(2000, 2), stats(3000, 3)] },
+      sequences: { 'blocks/tip/hash': [blockHash(1), blockHash(2), blockHash(3)] },
     });
     await expect(walletCodeAsync(() => run(context))).resolves.toEqual({ status: 502, code: 'OutboundRequestFailed' });
     expect(context.paths).toEqual([
+      'blocks/tip/hash',
       `address/${RECEIVE}`,
       `address/${RECEIVE}/txs/chain`,
+      'blocks/tip/hash',
       `address/${RECEIVE}`,
       `address/${RECEIVE}/txs/chain`,
-      `address/${RECEIVE}`,
+      'blocks/tip/hash',
     ]);
+  });
+
+  it.each<[string, unknown]>([
+    ['a malformed', 'not-a-hash'],
+    ['a JSON', { hash: TIP }],
+  ])('answers 502 for %s chain tip hash', async (_case, tip) => {
+    const context = balanceSetup({ routes: { 'blocks/tip/hash': tip, [`address/${RECEIVE}`]: stats(0, 0) } });
+    await expect(walletCodeAsync(() => run(context))).resolves.toEqual({ status: 502, code: 'OutboundRequestFailed' });
+  });
+
+  it('answers 502 when the chain tip cannot be read', async () => {
+    const context = balanceSetup({ routes: { [`address/${RECEIVE}`]: stats(0, 0) } });
+    delete context.routes['blocks/tip/hash'];
+    await expect(walletCodeAsync(() => run(context))).resolves.toEqual({ status: 502, code: 'OutboundRequestFailed' });
+    expect(context.paths).toEqual(['blocks/tip/hash']);
   });
 
   it('values points older than the price series with its first price', async () => {

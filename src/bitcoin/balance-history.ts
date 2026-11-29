@@ -6,9 +6,17 @@ export const ESPLORA_CHAIN_PAGE_SIZE = 25;
 
 /**
  * Esplora pages read per address for a balance history (25 confirmed transactions each). When an address has more
- * transactions inside the period, the history starts at the oldest transaction read and `complete` is `false`.
+ * transactions that may lie inside the period, the history starts later than the period and `complete` is `false`.
  */
 export const BALANCE_HISTORY_MAX_PAGES_PER_ADDRESS = 4;
+
+/**
+ * How much later than a block's time the time of a lower (older) block is assumed to be at most. Block times are not
+ * ordered by height: a block may be up to 2 hours ahead of the network time and only needs to be later than the
+ * median of the 11 blocks before it, which lags about an hour behind. An unread older transaction therefore lies at
+ * most this long after the oldest block time read.
+ */
+export const BLOCK_TIME_SKEW_SECONDS = 3 * 3600;
 
 export type AddressChainHistory = {
   address: string;
@@ -19,8 +27,8 @@ export type AddressChainHistory = {
   /** Confirmed transactions read for the address, each with a block time. */
   transactions: EsploraTx[];
   /**
-   * `null` when every confirmed transaction inside the period was read. Otherwise the Unix time of the oldest
-   * transaction read: the balance is known exactly only from this time on.
+   * `null` when every confirmed transaction inside the period was read. Otherwise the oldest block time read plus
+   * `BLOCK_TIME_SKEW_SECONDS`: no unread transaction lies after it, so the balance is known exactly from this time on.
    */
   knownFrom: number | null;
 };

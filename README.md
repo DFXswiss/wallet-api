@@ -269,14 +269,19 @@ The total balance of the given addresses over time, valued in fiat, for the wall
   the net change of every confirmed transaction with a later block time. The last point (now) is the confirmed plus
   unconfirmed balance, like `balance.total` of `account`; unconfirmed transactions appear only there. Block times are
   not strictly ordered by height, so a short negative dip that this can give is shown as 0.
-- History is read per address from Esplora `address/:address/txs/chain`, 25 confirmed transactions per page, until
-  the period start is passed or every transaction is read, at most 4 pages (100 transactions) per address. When an
-  address has more transactions inside the period, the points start at the oldest transaction read (the balance is
-  exact from there on) and `complete` is `false`; otherwise `complete` is `true`.
-- The confirmed balance (`address/:address`) and the transactions must come from the same chain state. After the
-  pages, `address/:address` is read again; when its confirmed transaction count or confirmed balance changed (a block
-  arrived in between), the pages are read once more against the new state. When it changes again, the answer is 502
-  `OutboundRequestFailed`.
+- History is read per address from Esplora `address/:address/txs/chain` (newest block first), 25 confirmed
+  transactions per page, until every transaction is read, at most 4 pages (100 transactions) per address. Paging never
+  stops at a block time: block times are not ordered by height, so an older page can still hold a transaction inside
+  the period. When an address has unread transactions, they lie in lower blocks, whose times are assumed to be at most
+  3 hours later than the oldest block time read (a block may be 2 hours ahead of the network time and only needs to be
+  later than the median of the 11 blocks before it). The balance is then exact from that oldest block time plus 3
+  hours on: when this lies after the period start, the points start there and `complete` is `false`; otherwise
+  `complete` is `true`.
+- The balances (`address/:address`) and the transactions of all addresses must come from one chain state, or a block
+  that touches two wallet addresses (for example a transfer between them) would be counted in no balance or in both
+  and shift every past point. The chain tip (`blocks/tip/hash`) is read before and after all addresses; when it
+  changed (a block arrived or replaced the tip), every address is read once more. When it changes again, the answer is
+  502 `OutboundRequestFailed`.
 - `testValue` is `true` on `BitcoinTestnet4` and `BitcoinRegtest`: their coins have no market value, and `fiat` uses
   the BTC mainnet price. It is `false` on `Bitcoin`.
 - The answer carries `Cache-Control: no-store`.
