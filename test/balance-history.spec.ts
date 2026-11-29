@@ -168,13 +168,16 @@ describe('BitcoinBalanceHistoryService', () => {
     expect(new Set(result.points.map((point) => point.btc))).toEqual(new Set(['0', '200000', '149000', '150000']));
     expect(context.prices.assertConfigured).toHaveBeenCalledWith('chf', '1w');
     expect(context.prices.series).toHaveBeenCalledWith('chf', '1w');
-    // The chain tip is read before and again after all addresses, to see that no block came in between.
+    // The chain tip is read before and again after all addresses, and the stats of every address are read again, to
+    // see that the wallet did not change in between.
     const expected = [
       'blocks/tip/hash',
       `address/${CHANGE}`,
       `address/${CHANGE}/txs/chain`,
       `address/${RECEIVE}`,
       `address/${RECEIVE}/txs/chain`,
+      `address/${CHANGE}`,
+      `address/${RECEIVE}`,
       'blocks/tip/hash',
     ];
     expect([...context.paths].sort()).toEqual(expected.sort());
@@ -209,6 +212,7 @@ describe('BitcoinBalanceHistoryService', () => {
       `address/${RECEIVE}/txs/chain/${numberedTxid(25)}`,
       `address/${RECEIVE}/txs/chain/${numberedTxid(50)}`,
       `address/${RECEIVE}/txs/chain/${numberedTxid(75)}`,
+      `address/${RECEIVE}`,
       'blocks/tip/hash',
     ]);
     // Transactions 1 to 23 hours ago lie after the first point; the one exactly 24 hours ago is already in it.
@@ -225,6 +229,7 @@ describe('BitcoinBalanceHistoryService', () => {
       `address/${RECEIVE}/txs/chain`,
       `address/${RECEIVE}/txs/chain/${numberedTxid(25)}`,
       `address/${RECEIVE}/txs/chain/${numberedTxid(50)}`,
+      `address/${RECEIVE}`,
       'blocks/tip/hash',
     ]);
     expect(result.points[0]).toMatchObject({ time: NOW - DAY, btc: String(60_000 - 23 * 1000) });
@@ -266,7 +271,14 @@ describe('BitcoinBalanceHistoryService', () => {
     expect(result.points).toHaveLength(120);
     expect(result.points.every((point) => point.btc === '0' && point.fiat === 0)).toBe(true);
     expect([...context.paths].sort()).toEqual(
-      ['blocks/tip/hash', `address/${CHANGE}`, `address/${RECEIVE}`, 'blocks/tip/hash'].sort(),
+      [
+        'blocks/tip/hash',
+        `address/${CHANGE}`,
+        `address/${RECEIVE}`,
+        `address/${CHANGE}`,
+        `address/${RECEIVE}`,
+        'blocks/tip/hash',
+      ].sort(),
     );
   });
 
@@ -426,9 +438,11 @@ describe('BitcoinBalanceHistoryService', () => {
       'blocks/tip/hash',
       `address/${RECEIVE}`,
       `address/${RECEIVE}/txs/chain`,
+      `address/${RECEIVE}`,
       'blocks/tip/hash',
       `address/${RECEIVE}`,
       `address/${RECEIVE}/txs/chain`,
+      `address/${RECEIVE}`,
       'blocks/tip/hash',
     ]);
   });
@@ -458,9 +472,56 @@ describe('BitcoinBalanceHistoryService', () => {
       const sats = point.time >= NOW - HOUR ? 9_500 : point.time >= NOW - 3 * DAY ? 10_000 : 0;
       expect(point.btc).toBe(String(sats));
     }
+    // Each round reads the stats of every address twice (before its pages and after all addresses).
     expect(context.paths.filter((path) => path === 'blocks/tip/hash')).toHaveLength(3);
-    expect(context.paths.filter((path) => path === `address/${CHANGE}`)).toHaveLength(2);
-    expect(context.paths.filter((path) => path === `address/${RECEIVE}`)).toHaveLength(2);
+    expect(context.paths.filter((path) => path === `address/${CHANGE}`)).toHaveLength(4);
+    expect(context.paths.filter((path) => path === `address/${RECEIVE}`)).toHaveLength(4);
+  });
+
+  it('reads every address again when a mempool transfer between them arrives between two address reads', async () => {
+    // A self-transfer RECEIVE -> CHANGE (fee 500) enters the mempool while the wallet is read; the chain tip stays.
+    // CHANGE is read after it (+9 500 unconfirmed), RECEIVE before it (no mempool spend yet). Summed as read, the
+    // current balance would be 19 500 instead of 9 500, a state the wallet never held.
+    const funding = esploraTx(txid('5'), NOW - 3 * DAY, { [FOREIGN]: 10_000 }, { [RECEIVE]: 10_000 });
+    const context = balanceSetup({
+      routes: {
+        [`address/${RECEIVE}/txs/chain`]: [funding],
+        [`address/${CHANGE}`]: stats(0, 0, 9_500, 1),
+      },
+      sequences: {
+        [`address/${RECEIVE}`]: [stats(10_000, 1), stats(10_000, 1, -10_000, 1)],
+      },
+    });
+
+    const result = await run(context, { addresses: [RECEIVE, CHANGE] });
+
+    expect(result.complete).toBe(true);
+    expect(result.points[119]).toMatchObject({ time: NOW, btc: '9500' });
+    for (const point of result.points.slice(0, -1)) {
+      expect(point.btc).toBe(point.time >= NOW - 3 * DAY ? '10000' : '0');
+    }
+    expect(context.paths.filter((path) => path === 'blocks/tip/hash')).toHaveLength(3);
+    expect(context.paths.filter((path) => path === `address/${CHANGE}`)).toHaveLength(4);
+    expect(context.paths.filter((path) => path === `address/${RECEIVE}`)).toHaveLength(4);
+  });
+
+  it('answers 502 when the unconfirmed part of an address changes again during the second read', async () => {
+    // The chain tip stays; only the mempool part of RECEIVE differs between the two reads of each round.
+    const context = balanceSetup({
+      sequences: {
+        [`address/${RECEIVE}`]: [stats(0, 0), stats(0, 0, 5000, 1), stats(0, 0), stats(0, 0, 5000, 1)],
+      },
+    });
+    await expect(walletCodeAsync(() => run(context))).resolves.toEqual({ status: 502, code: 'OutboundRequestFailed' });
+    expect(context.paths).toEqual([
+      'blocks/tip/hash',
+      `address/${RECEIVE}`,
+      `address/${RECEIVE}`,
+      'blocks/tip/hash',
+      `address/${RECEIVE}`,
+      `address/${RECEIVE}`,
+      'blocks/tip/hash',
+    ]);
   });
 
   it('answers 502 when the chain tip changes again during the second read', async () => {
@@ -476,9 +537,11 @@ describe('BitcoinBalanceHistoryService', () => {
       'blocks/tip/hash',
       `address/${RECEIVE}`,
       `address/${RECEIVE}/txs/chain`,
+      `address/${RECEIVE}`,
       'blocks/tip/hash',
       `address/${RECEIVE}`,
       `address/${RECEIVE}/txs/chain`,
+      `address/${RECEIVE}`,
       'blocks/tip/hash',
     ]);
   });

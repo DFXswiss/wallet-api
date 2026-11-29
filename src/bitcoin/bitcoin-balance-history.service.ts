@@ -3,7 +3,7 @@ import { walletError } from '../common/wallet-error';
 import { PERIOD_SECONDS, parseCurrency, parsePeriod } from '../prices/price-history';
 import { PriceHistoryService } from '../prices/price-history.service';
 import { ProxyService } from '../proxy/proxy.service';
-import { EsploraTx, parseAddressStats, parseTransactions } from './account-view';
+import { AddressStats, EsploraTx, parseAddressStats, parseTransactions } from './account-view';
 import {
   AddressChainHistory,
   BALANCE_HISTORY_MAX_PAGES_PER_ADDRESS,
@@ -19,7 +19,7 @@ import { mapLimit } from './bitcoin.service';
 /** The only network whose coins have a market value; every other one is valued with its price and flagged. */
 const MAINNET_BLOCKCHAIN = 'Bitcoin';
 
-/** Reads of the whole wallet before a chain tip that keeps changing answers 502. */
+/** Reads of the whole wallet before a chain tip or address stats that keep changing answer 502. */
 const BALANCE_HISTORY_READ_ATTEMPTS = 2;
 
 @Injectable()
@@ -63,11 +63,14 @@ export class BitcoinBalanceHistoryService {
   }
 
   /**
-   * Reads the balances and the confirmed transactions of every address from one chain state. The chain tip is read
-   * before and after all addresses; when a block arrived in between (or replaced the tip), every address is read
-   * again, since addresses read before and after the block would mix two states: a transfer between two wallet
-   * addresses would then be in no balance or in both, and every past point would shift by it. When the tip changes
-   * again, the answer is 502.
+   * Reads the balances and the confirmed transactions of every address from one wallet state. Addresses read before
+   * and after a change would mix two states: a transfer between two wallet addresses would then be in no balance or
+   * in both. For confirmed transfers every past point would shift by it; for unconfirmed ones (which leave the chain
+   * tip as it is) the current point would. So after all addresses, the stats of every address (confirmed and mempool
+   * part) are read again, and the chain tip is read before and after all of it. Only when the tip and every address
+   * are unchanged is the read used: each address then held its first-read stats from its first read until its second
+   * one, and all first reads end before any second read starts, so there is a moment at which the wallet held exactly
+   * the stats read. Otherwise every address is read again; when the wallet changes again, the answer is 502.
    */
   private async walletHistory(
     blockchain: string,
@@ -76,30 +79,48 @@ export class BitcoinBalanceHistoryService {
     now: number,
   ): Promise<AddressChainHistory[]> {
     let tip = await esploraTipHash(this.proxy, blockchain);
+    const read = (address: string) => this.addressHistory(blockchain, address, periodStart, now);
+    const reread = (address: string) => this.addressStats(blockchain, address);
     for (let attempt = 1; attempt <= BALANCE_HISTORY_READ_ATTEMPTS; attempt += 1) {
-      const read = (address: string) => this.addressHistory(blockchain, address, periodStart, now);
       const histories = await mapLimit(addresses, ESPLORA_CONCURRENCY, read);
+      const again = await mapLimit(addresses, ESPLORA_CONCURRENCY, reread);
       const after = await esploraTipHash(this.proxy, blockchain);
-      if (after === tip) {
-        return histories;
+      if (after === tip && histories.every((entry, index) => sameStats(entry.stats, again[index]))) {
+        return histories.map((entry) => entry.history);
       }
       tip = after;
     }
     throw walletError(502, 'OutboundRequestFailed');
   }
 
+  private async addressStats(blockchain: string, address: string): Promise<AddressStats> {
+    return parseAddressStats(await esploraJson(this.proxy, blockchain, `address/${address}`));
+  }
+
   /**
    * Reads the balance of one address and its confirmed transactions, newest first (by height), page by page until
    * every transaction is read or the page cap is reached. Block times are not ordered by height, so an older page can
-   * still hold a transaction inside the period; paging therefore never stops at a block time.
+   * still hold a transaction inside the period; paging therefore never stops at a block time. The stats read are
+   * returned as well, to be compared with a second read.
    */
   private async addressHistory(
     blockchain: string,
     address: string,
     periodStart: number | null,
     now: number,
+  ): Promise<{ stats: AddressStats; history: AddressChainHistory }> {
+    const stats = await this.addressStats(blockchain, address);
+    const history = await this.chainHistory(blockchain, address, stats, periodStart, now);
+    return { stats, history };
+  }
+
+  private async chainHistory(
+    blockchain: string,
+    address: string,
+    stats: AddressStats,
+    periodStart: number | null,
+    now: number,
   ): Promise<AddressChainHistory> {
-    const stats = parseAddressStats(await esploraJson(this.proxy, blockchain, `address/${address}`));
     const history: AddressChainHistory = {
       address,
       confirmed: stats.confirmed,
@@ -132,6 +153,16 @@ export class BitcoinBalanceHistoryService {
       path = `address/${address}/txs/chain/${list[list.length - 1].txid}`;
     }
   }
+}
+
+/** Both the confirmed (chain) and the unconfirmed (mempool) part of two reads of one address agree. */
+function sameStats(first: AddressStats, second: AddressStats): boolean {
+  return (
+    first.confirmed === second.confirmed &&
+    first.unconfirmed === second.unconfirmed &&
+    first.chainTxCount === second.chainTxCount &&
+    first.mempoolTxCount === second.mempoolTxCount
+  );
 }
 
 /** A confirmed transaction without a block time cannot be placed on the chart. */
