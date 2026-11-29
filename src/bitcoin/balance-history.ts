@@ -14,7 +14,7 @@ export const BALANCE_HISTORY_MAX_PAGES_PER_ADDRESS = 4;
  * How much later than a block's time the time of a lower (older) block is assumed to be at most. Block times are not
  * ordered by height: a block may be up to 2 hours ahead of the network time and only needs to be later than the
  * median of the 11 blocks before it, which lags about an hour behind. An unread older transaction therefore lies at
- * most this long after the oldest block time read.
+ * most this long after the block time of the oldest block read (by height), not after the earliest block time read.
  */
 export const BLOCK_TIME_SKEW_SECONDS = 3 * 3600;
 
@@ -27,8 +27,9 @@ export type AddressChainHistory = {
   /** Confirmed transactions read for the address, each with a block time. */
   transactions: EsploraTx[];
   /**
-   * `null` when every confirmed transaction inside the period was read. Otherwise the oldest block time read plus
-   * `BLOCK_TIME_SKEW_SECONDS`: no unread transaction lies after it, so the balance is known exactly from this time on.
+   * `null` when every confirmed transaction inside the period was read. Otherwise the block time of the last
+   * transaction read (the oldest block read, by height) plus `BLOCK_TIME_SKEW_SECONDS`: no unread transaction lies
+   * after it, so the balance is known exactly from this time on.
    */
   knownFrom: number | null;
 };
@@ -107,7 +108,8 @@ function fiatValue(sats: number, price: number): number {
  * balance minus the net change of every confirmed transaction with a block time after `t`. The last point (now) is
  * the confirmed plus unconfirmed balance, like `account`. The points are evenly spaced from the period start (for
  * `all`: the oldest transaction, or the first price without transactions) to now, at most `maxPoints`. When an
- * address's history was capped, the points start at the time from which every address is known exactly.
+ * address's history was capped, the points start at the time from which every address is known exactly (the latest
+ * `knownFrom`, also for `all`) and the timeline is not complete.
  */
 export function buildBalanceTimeline(input: BalanceTimelineInput): BalanceTimeline {
   const maxPoints = input.maxPoints ?? MAX_HISTORY_POINTS;

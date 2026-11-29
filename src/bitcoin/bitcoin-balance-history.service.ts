@@ -120,11 +120,12 @@ export class BitcoinBalanceHistoryService {
       }
       if (list.length < ESPLORA_CHAIN_PAGE_SIZE || page >= BALANCE_HISTORY_MAX_PAGES_PER_ADDRESS) {
         // Older transactions exist but were not read (cap reached, or Esplora answered a short page). They lie in
-        // lower blocks, whose times can still be up to the skew later than the oldest block time read: the balance
-        // of this address is known exactly only from there on, and the period is covered only when that is not
-        // after its start.
-        const oldest = history.transactions.reduce((min, tx) => Math.min(min, tx.time as number), now);
-        const knownFrom = oldest + BLOCK_TIME_SKEW_SECONDS;
+        // blocks not above the last transaction read (the oldest by height, since Esplora pages newest first), whose
+        // times can still be up to the skew later than its block time. Block times are not ordered by height, so the
+        // earliest block time read can be in a newer block and must not be the anchor. The balance of this address is
+        // known exactly only from there on, and the period is covered only when that is not after its start.
+        const oldestByHeight = history.transactions[history.transactions.length - 1]?.time ?? now;
+        const knownFrom = oldestByHeight + BLOCK_TIME_SKEW_SECONDS;
         history.knownFrom = periodStart !== null && knownFrom <= periodStart ? null : knownFrom;
         return history;
       }

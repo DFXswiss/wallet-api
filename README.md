@@ -263,8 +263,10 @@ The total balance of the given addresses over time, valued in fiat, for the wall
   last price at or before it from the price history of the same currency and period, see "BTC price history", or
   the first price of that series when `time` is older than it), rounded to 2 decimals. The first price can lie
   slightly after the first point for `1d` and `1w` (the source's series starts a little after `now - period`), and
-  for `all` it values every point before the source's series starts. For `all`, the points start at the oldest transaction, or at the first price when the
-  addresses have no transaction.
+  for `all` it values every point before the source's series starts. For `all`, the points start at the oldest
+  transaction when every transaction of every address was read (`complete` is `true`), at the first price when the
+  addresses have no transaction, and at the time from which the balance is known exactly (see below; `complete` is
+  `false`) when an address has unread transactions.
 - The balance is reconstructed backwards from the current one: at a time before now it is the confirmed balance minus
   the net change of every confirmed transaction with a later block time. The last point (now) is the confirmed plus
   unconfirmed balance, like `balance.total` of `account`; unconfirmed transactions appear only there. Block times are
@@ -272,11 +274,13 @@ The total balance of the given addresses over time, valued in fiat, for the wall
 - History is read per address from Esplora `address/:address/txs/chain` (newest block first), 25 confirmed
   transactions per page, until every transaction is read, at most 4 pages (100 transactions) per address. Paging never
   stops at a block time: block times are not ordered by height, so an older page can still hold a transaction inside
-  the period. When an address has unread transactions, they lie in lower blocks, whose times are assumed to be at most
-  3 hours later than the oldest block time read (a block may be 2 hours ahead of the network time and only needs to be
-  later than the median of the 11 blocks before it). The balance is then exact from that oldest block time plus 3
-  hours on: when this lies after the period start, the points start there and `complete` is `false`; otherwise
-  `complete` is `true`.
+  the period. When an address has unread transactions, they lie in blocks not above the last transaction read (the
+  oldest block read, by height), whose times are assumed to be at most 3 hours later than the block time of that
+  last transaction (a block may be 2 hours ahead of the network time and only needs to be later than the median of
+  the 11 blocks before it). The earliest block time read is not used: it can belong to a newer block. The balance is
+  then exact from the block time of the last transaction read plus 3 hours on (when several addresses have unread
+  transactions, from the latest of these times): when this lies after the period start (always for `all`), the points
+  start there and `complete` is `false`; otherwise `complete` is `true`.
 - The balances (`address/:address`) and the transactions of all addresses must come from one chain state, or a block
   that touches two wallet addresses (for example a transfer between them) would be counted in no balance or in both
   and shift every past point. The chain tip (`blocks/tip/hash`) is read before and after all addresses; when it

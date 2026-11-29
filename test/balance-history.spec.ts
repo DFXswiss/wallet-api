@@ -180,7 +180,7 @@ describe('BitcoinBalanceHistoryService', () => {
     expect([...context.paths].sort()).toEqual(expected.sort());
   });
 
-  it('caps the pages per address and starts the skew after the oldest block time read', async () => {
+  it('caps the pages per address and starts the skew after the block time of the oldest block read', async () => {
     const context = balanceSetup({ routes: hourlyHistory(RECEIVE, 200) });
     const result = await run(context, { period: 'all' });
     const read = BALANCE_HISTORY_MAX_PAGES_PER_ADDRESS * 25;
@@ -301,10 +301,43 @@ describe('BitcoinBalanceHistoryService', () => {
     routes[`address/${RECEIVE}`] = stats(10_000, 20);
     const result = await run(balanceSetup({ routes }));
     expect(result.complete).toBe(false);
-    // The oldest block time read is 10 hours ago; the points start the skew later.
+    // The last transaction read (the oldest by height) has a block time 10 hours ago; the points start the skew later.
     const start = NOW - 10 * HOUR + BLOCK_TIME_SKEW_SECONDS;
     const after = Array.from({ length: 10 }, (_, index) => NOW - (index + 1) * HOUR).filter((time) => time > start);
     expect(result.points[0]).toMatchObject({ time: start, btc: String(10_000 - after.length * 1000) });
+  });
+
+  it('anchors the skew at the oldest block read, not at an earlier block time of a newer block', async () => {
+    // Esplora answers a short page of 10 transactions out of 20. The 5th one, in a newer block than the 10th, carries
+    // an out-of-order block time 30 hours ago: anchored there, the skew would end before the period start and claim
+    // the period covered, although the unread transactions in lower blocks can carry times up to the skew after the
+    // 10th one (10 hours ago).
+    const times = Array.from({ length: 10 }, (_, index) => (index === 4 ? NOW - 30 * HOUR : NOW - (index + 1) * HOUR));
+    const txs = times.map((time, index) =>
+      esploraTx(numberedTxid(index + 1), time, { [FOREIGN]: 1000 }, { [RECEIVE]: 1000 }),
+    );
+    const context = balanceSetup({
+      routes: { [`address/${RECEIVE}`]: stats(10_000, 20), [`address/${RECEIVE}/txs/chain`]: txs },
+    });
+
+    const result = await run(context, { period: '1d' });
+
+    expect(result.complete).toBe(false);
+    const start = NOW - 10 * HOUR + BLOCK_TIME_SKEW_SECONDS;
+    const after = times.filter((time) => time > start);
+    // 1, 2, 3, 4 and 6 hours ago; the out-of-order one (30 hours ago) is already in the first point.
+    expect(after).toHaveLength(5);
+    expect(result.points[0]).toMatchObject({ time: start, btc: String(10_000 - after.length * 1000) });
+  });
+
+  it('reports the history incomplete when Esplora answers an empty first page', async () => {
+    const context = balanceSetup({
+      routes: { [`address/${RECEIVE}`]: stats(5000, 5), [`address/${RECEIVE}/txs/chain`]: [] },
+    });
+    const result = await run(context, { period: '1d' });
+    expect(result.complete).toBe(false);
+    // Nothing was read, so the balance is known exactly only at now.
+    expect(result.points).toEqual([{ time: NOW, btc: '5000', fiat: 2.5 }]);
   });
 
   it.each<[string, string, boolean]>([
