@@ -38,12 +38,19 @@ function preflight(port: number, origin: string): Promise<Answer> {
 }
 
 const PRD = 'https://app.dfx.swiss';
-const STG = 'https://stg.app.dfx.swiss';
-const DEV = 'https://dev.app.dfx.swiss';
+const STG = 'https://stg-app.dfx.swiss';
+const DEV = 'https://dev-app.dfx.swiss';
 const LOCAL = 'http://localhost:3000';
 const LOCAL_PASSKEY = 'http://wallet.localhost:5173';
 
-const foreign = ['https://evil.example', 'https://app.dfx.swiss.evil.example', 'http://app.dfx.swiss', 'null'];
+const foreign = [
+  'https://evil.example',
+  'https://app.dfx.swiss.evil.example',
+  'http://app.dfx.swiss',
+  'https://stg.app.dfx.swiss',
+  'https://dev.app.dfx.swiss',
+  'null',
+];
 
 const cases: Array<[WalletEnvironment, string | undefined, string[], string[]]> = [
   ['prd', undefined, [PRD], [STG, DEV, LOCAL, ...foreign]],

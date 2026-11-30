@@ -154,13 +154,16 @@ Passkey relying party settings are strict:
 RP ids and origin hosts are compared exactly, in lower case and without a trailing dot.
 
 - `prd` requires `app.dfx.swiss` and `https://app.dfx.swiss`.
-- `stg` requires `stg.app.dfx.swiss` and `https://stg.app.dfx.swiss`.
+- `stg` requires `stg-app.dfx.swiss` and `https://stg-app.dfx.swiss`.
 - `dev` requires an RP id that is neither `app.dfx.swiss`, nor a host under it, nor a parent domain of it
-  (`dfx.swiss`, `swiss`) and an HTTPS origin whose hostname is that RP id. It additionally accepts exactly
-  `dev.app.dfx.swiss` with `https://dev.app.dfx.swiss`.
+  (`dfx.swiss`, `swiss`), nor `stg-app.dfx.swiss` or a host under it, and an HTTPS origin whose hostname is that
+  RP id. It additionally accepts exactly `dev-app.dfx.swiss` with `https://dev-app.dfx.swiss`.
 - `loc` requires an RP id that is neither `app.dfx.swiss`, nor a host under it, nor a parent domain of it
-  (`dfx.swiss`, `swiss`) and an origin whose hostname is that RP id. HTTPS or HTTP may be used.
-  `dev.app.dfx.swiss` is not accepted.
+  (`dfx.swiss`, `swiss`), nor `stg-app.dfx.swiss`, `dev-app.dfx.swiss`, or a host under either, and an origin whose
+  hostname is that RP id. HTTPS or HTTP may be used.
+
+The stg and dev hosts are not under `app.dfx.swiss`, so script on them cannot claim the production RP id. The former
+hosts `stg.app.dfx.swiss` and `dev.app.dfx.swiss` are under `app.dfx.swiss` and are accepted in no environment.
 
 Session tokens are HMAC-signed JWTs with issuer `wallet-api`, audience `wallet`, and a 12-hour lifetime. Revoking a
 credential locks that row before the clock is read. The same timestamp invalidates tokens issued in that second or
@@ -176,8 +179,8 @@ Browsers on the app origin call this API through the DFX API host. CORS allows o
 `loc`, also `PASSKEY_ORIGIN`) and no other:
 
 - `prd`: `https://app.dfx.swiss`
-- `stg`: `https://stg.app.dfx.swiss`
-- `dev`: `https://dev.app.dfx.swiss`
+- `stg`: `https://stg-app.dfx.swiss`
+- `dev`: `https://dev-app.dfx.swiss`
 - `loc`: `http://localhost:3000` and `PASSKEY_ORIGIN` when it is a bare origin
 
 Allowed methods are `GET`, `POST`, and `PUT`; allowed request headers are `Authorization` and `Content-Type`.
