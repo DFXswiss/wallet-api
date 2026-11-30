@@ -14,6 +14,9 @@ import {
 
 export const EVM_MAX_BATCH = 16;
 
+/** Largest Esplora answer read, for the proxy and for the wallet routes' own reads. */
+export const ESPLORA_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
+
 // Every Esplora blockchain id, Bitcoin and BitcoinRegtest included, belongs to the bitcoin family. The switch is
 // checked before the upstream lookup, so a family that is off answers 403 WalletFamilyDisabled and never 404.
 const ESPLORA_FAMILY: WalletFamily = 'bitcoin';
@@ -186,7 +189,7 @@ export class ProxyService {
       },
       body,
       timeoutMs: 15_000,
-      maxBytes: 10 * 1024 * 1024,
+      maxBytes: ESPLORA_MAX_RESPONSE_BYTES,
     });
     return {
       status: response.status,

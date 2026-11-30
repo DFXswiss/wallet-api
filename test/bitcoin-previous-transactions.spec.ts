@@ -1,5 +1,12 @@
 import * as btc from '@scure/btc-signer';
-import { MAX_PREVIOUS_TRANSACTIONS_BYTES, PSBT_BYTES_PER_INPUT, PSBT_FIXED_BYTES } from '../src/bitcoin/bitcoin-limits';
+import {
+  MAX_LIVE_PREPARES,
+  MAX_PREVIOUS_TRANSACTIONS_BYTES,
+  MAX_PREVIOUS_TRANSACTIONS_READ_BYTES,
+  PSBT_BYTES_PER_INPUT,
+  PSBT_FIXED_BYTES,
+} from '../src/bitcoin/bitcoin-limits';
+import { ESPLORA_MAX_RESPONSE_BYTES } from '../src/proxy/proxy.service';
 import { BITCOIN_NETWORKS, decodeWalletAddress } from '../src/bitcoin/bitcoin-network';
 import { MAX_INPUTS } from '../src/bitcoin/coin-selection';
 import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '../src/bitcoin/psbt-builder';
@@ -200,6 +207,151 @@ describe('previous transactions total bound', () => {
     expect(MAX_PREVIOUS_TRANSACTIONS_BYTES + MAX_INPUTS * PSBT_BYTES_PER_INPUT + PSBT_FIXED_BYTES).toBeLessThanOrEqual(
       (MAX_PSBT_BASE64_LENGTH / 4) * 3,
     );
+  });
+});
+
+/** A previous transaction paying `value` to each of `addresses` after `dummies` 1,000-sat outputs, registered. */
+function sharedPrevious(value: number, byte: string, addresses: string[], dummies: number) {
+  const raw = serializeWithoutWitness(
+    [{ txid: txid(byte), vout: 0 }],
+    [
+      ...Array.from({ length: dummies }, () => ({ value: 1_000, script: script(CHANGE) })),
+      ...addresses.map((address) => ({ value, script: script(address) })),
+    ],
+    FINAL_SEQUENCE,
+  );
+  const id = txidFromSerialization(raw);
+  PREVIOUS_TRANSACTIONS.set(id, raw.toString('hex'));
+  const utxo = (index: number) => ({ txid: id, vout: dummies + index, value, status: confirmedAt(100) });
+  return { id, raw, utxo };
+}
+
+/** `legacy` re-serialized as segwit with one witness item of `witnessBytes` bytes on its single input. */
+function withWitness(legacy: Buffer, witnessBytes: number): Buffer {
+  const length = Buffer.alloc(5);
+  length[0] = 0xfe;
+  length.writeUInt32LE(witnessBytes, 1);
+  return Buffer.concat([
+    legacy.subarray(0, 4),
+    Buffer.from([0x00, 0x01]),
+    legacy.subarray(4, legacy.length - 4),
+    Buffer.from([0x01]),
+    length,
+    Buffer.alloc(witnessBytes, 0xab),
+    legacy.subarray(legacy.length - 4),
+  ]);
+}
+
+describe('previous transactions counted per input', () => {
+  it('counts a previous transaction once for every input that spends it', async () => {
+    // Each copy is below the bound, two copies are above it.
+    const dummies = Math.ceil(DUMMIES_AT_BOUND * 0.6);
+    const shared = sharedPrevious(60_000, '8', [RECEIVE, CHANGE], dummies);
+    expect(shared.raw.length).toBeLessThan(MAX_PREVIOUS_TRANSACTIONS_BYTES);
+    expect(shared.raw.length * 2).toBeGreaterThan(MAX_PREVIOUS_TRANSACTIONS_BYTES);
+    const { service, store, transport } = setup({
+      routes: { [`address/${RECEIVE}/utxo`]: [shared.utxo(0)], [`address/${CHANGE}/utxo`]: [shared.utxo(1)] },
+    });
+    expect(
+      await walletCodeAsync(() => service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto({ amount: 'max' }))),
+    ).toEqual({ status: 422, code: 'PsbtTooLarge' });
+    expect(store.rows.size).toBe(0);
+    expect(hexRequests(transport)).toEqual([`tx/${shared.id}/hex`]);
+  });
+
+  it('keeps a prepare whose copies fit the bound submittable', async () => {
+    const shared = sharedPrevious(60_000, '9', [RECEIVE, CHANGE], Math.floor(DUMMIES_AT_BOUND * 0.45));
+    expect(shared.raw.length * 2).toBeLessThanOrEqual(MAX_PREVIOUS_TRANSACTIONS_BYTES);
+    const context = setup({
+      routes: { [`address/${RECEIVE}/utxo`]: [shared.utxo(0)], [`address/${CHANGE}/utxo`]: [shared.utxo(1)] },
+    });
+    const prepared = await context.service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto({ amount: 'max' }));
+    expect(prepared.inputs).toHaveLength(2);
+    const signed = Buffer.from(
+      deviceSign(
+        prepared.psbt,
+        prepared.inputs.map((input) => input.address),
+        false,
+      ).toPSBT(),
+    ).toString('base64');
+    expect(signed.length).toBeLessThanOrEqual(MAX_PSBT_BASE64_LENGTH);
+    await expect(
+      context.service.submit(ACCOUNT, 'BitcoinRegtest', { prepareId: prepared.prepareId, psbt: signed }),
+    ).resolves.toMatchObject({ txid: prepared.txid, alreadySubmitted: false });
+  });
+
+  it('answers 502 for a previous transaction that does not match its input even when it is too large', async () => {
+    const beyond = largeUtxo(100_000, 'f', RECEIVE, DUMMIES_AT_BOUND + 1);
+    const { service } = setup({
+      routes: fundedRoutes({ [`address/${RECEIVE}/utxo`]: [{ ...beyond.utxo, value: 99_999 }] }),
+    });
+    expect(await walletCodeAsync(() => service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto()))).toEqual({
+      status: 502,
+      code: 'OutboundRequestFailed',
+    });
+  });
+});
+
+describe('previous transactions read bound', () => {
+  it('relates the bounds to the Esplora response limit', () => {
+    expect(MAX_PREVIOUS_TRANSACTIONS_READ_BYTES).toBeGreaterThanOrEqual(MAX_PREVIOUS_TRANSACTION_BYTES);
+    // The hex answer of the largest previous transaction (two characters per byte) must fit one Esplora answer.
+    expect(2 * MAX_PREVIOUS_TRANSACTION_BYTES + 2).toBeLessThanOrEqual(ESPLORA_MAX_RESPONSE_BYTES);
+  });
+
+  it('refuses a prepare whose previous transactions read more than the bound, witness included', async () => {
+    const big = Math.ceil(MAX_PREVIOUS_TRANSACTIONS_READ_BYTES / 2);
+    const first = previousTransaction(60_000, 'b', RECEIVE);
+    const second = previousTransaction(60_000, 'c', CHANGE);
+    const firstId = txidFromSerialization(first);
+    const secondId = txidFromSerialization(second);
+    PREVIOUS_TRANSACTIONS.set(firstId, withWitness(first, big).toString('hex'));
+    PREVIOUS_TRANSACTIONS.set(secondId, withWitness(second, big).toString('hex'));
+    const { service, store } = setup({
+      routes: {
+        [`address/${RECEIVE}/utxo`]: [{ txid: firstId, vout: 0, value: 60_000, status: confirmedAt(100) }],
+        [`address/${CHANGE}/utxo`]: [{ txid: secondId, vout: 0, value: 60_000, status: confirmedAt(100) }],
+      },
+    });
+    expect(
+      await walletCodeAsync(() => service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto({ amount: 'max' }))),
+    ).toEqual({ status: 422, code: 'PsbtTooLarge' });
+    expect(store.rows.size).toBe(0);
+  });
+
+  it('accepts one witness-heavy previous transaction within the read bound', async () => {
+    const legacy = previousTransaction(100_000, 'd', RECEIVE);
+    const id = txidFromSerialization(legacy);
+    PREVIOUS_TRANSACTIONS.set(id, withWitness(legacy, 3_000_000).toString('hex'));
+    const { service } = setup({
+      routes: fundedRoutes({
+        [`address/${RECEIVE}/utxo`]: [{ txid: id, vout: 0, value: 100_000, status: confirmedAt(100) }],
+      }),
+    });
+    const prepared = await service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto());
+    expect(Buffer.from(prepared.psbt, 'base64').length).toBeLessThan(10_000);
+  });
+});
+
+describe('prepare at the live limit', () => {
+  it('answers 429 PrepareRateLimited before any Esplora request', async () => {
+    const { service, store, transport } = setup({ routes: fundedRoutes() });
+    const now = Date.now();
+    for (let index = 0; index < MAX_LIVE_PREPARES; index += 1) {
+      store.rows.set(`row-${index}`, {
+        walletAccountId: ACCOUNT,
+        expiresAt: new Date(now + 60_000),
+        submittedAt: null,
+      } as any);
+    }
+    expect(await walletCodeAsync(() => service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto()))).toEqual({
+      status: 429,
+      code: 'PrepareRateLimited',
+    });
+    expect(transport.request).not.toHaveBeenCalled();
+    await expect(service.prepare(OTHER_ACCOUNT, 'BitcoinRegtest', prepareDto())).resolves.toMatchObject({
+      amount: 40_000,
+    });
   });
 });
 

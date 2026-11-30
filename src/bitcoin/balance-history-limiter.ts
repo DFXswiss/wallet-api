@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
-import { walletError } from '../common/wallet-error';
 import { SlidingWindowLimiter } from '../common/sliding-window-limiter';
+import { walletError } from '../common/wallet-error';
 import {
   BALANCE_HISTORY_LIMITER_MAX_ACCOUNTS,
   BALANCE_HISTORY_REQUESTS_PER_WINDOW,

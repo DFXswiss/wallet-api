@@ -104,6 +104,12 @@ describe('non-public ranges', () => {
     '::ffff:a00:1',
     `::ffff:10.0.0.1`,
     '2001:db8::1',
+    '64:ff9b:1::1',
+    '100::1',
+    '2001:2::1',
+    '2001:10::1',
+    '3fff::1',
+    '5f00::1',
     'fc00::1',
     'fd12:3456::1',
     'FDFF::1',
@@ -117,13 +123,23 @@ describe('non-public ranges', () => {
     expect(getVerifiedIp(request({ 'x-forwarded-for': `${V4}, ${ip}` }))).toBe(V4);
   });
 
-  it.each([V4, '100.63.255.255', '100.128.0.1', '172.32.0.1', '198.20.0.1', '223.255.255.255', V6, 'fc::1', 'fe8::1'])(
-    'treats %s as public',
-    (ip) => {
-      expect(isNonPublicIp(ip)).toBe(false);
-      expect(isPublicIp(ip)).toBe(true);
-    },
-  );
+  it.each([
+    V4,
+    '100.63.255.255',
+    '100.128.0.1',
+    '172.32.0.1',
+    '198.20.0.1',
+    '223.255.255.255',
+    V6,
+    'fc::1',
+    'fe8::1',
+    '64:ff9b::81.2.69.160',
+    '2001:3::1',
+    '4000::1',
+  ])('treats %s as public', (ip) => {
+    expect(isNonPublicIp(ip)).toBe(false);
+    expect(isPublicIp(ip)).toBe(true);
+  });
 
   it('treats no address as neither', () => {
     expect(isNonPublicIp('unknown')).toBe(false);

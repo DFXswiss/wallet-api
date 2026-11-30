@@ -7,7 +7,10 @@ import { BlockList, isIP, isIPv4, isIPv6 } from 'node:net';
 // are dropped; an IPv4-mapped IPv6 address, in dotted or hex form, becomes its IPv4 address), and the ranges skipped
 // in `X-Forwarded-For` are checked on the parsed address against the list below rather than on its spelling.
 
-/** IPv4 ranges that are not a client's public address (IANA special-purpose ranges that are not globally reachable). */
+/**
+ * IPv4 ranges that are not a client's public address: the entries of the IANA IPv4 special-purpose address registry
+ * that are not globally reachable, plus multicast and the reserved 240.0.0.0/4.
+ */
 export const NON_PUBLIC_IPV4_RANGES: ReadonlyArray<[string, number]> = [
   ['0.0.0.0', 8],
   ['10.0.0.0', 8],
@@ -25,11 +28,21 @@ export const NON_PUBLIC_IPV4_RANGES: ReadonlyArray<[string, number]> = [
   ['240.0.0.0', 4],
 ];
 
-/** IPv6 ranges that are not a client's public address. IPv4-mapped addresses are converted to IPv4 before. */
+/**
+ * IPv6 ranges that are not a client's public address: the entries of the IANA IPv6 special-purpose address registry
+ * that are not globally reachable (IPv4-mapped addresses are converted to IPv4 before, see {@link normalizeIp}), plus
+ * the deprecated site-local fec0::/10 and multicast ff00::/8.
+ */
 export const NON_PUBLIC_IPV6_RANGES: ReadonlyArray<[string, number]> = [
   ['::', 128],
   ['::1', 128],
+  ['64:ff9b:1::', 48],
+  ['100::', 64],
+  ['2001:2::', 48],
+  ['2001:10::', 28],
   ['2001:db8::', 32],
+  ['3fff::', 20],
+  ['5f00::', 16],
   ['fc00::', 7],
   ['fe80::', 10],
   ['fec0::', 10],

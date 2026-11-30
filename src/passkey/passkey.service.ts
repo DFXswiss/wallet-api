@@ -10,9 +10,9 @@ import {
   type PublicKeyCredentialRequestOptionsJSON,
   type RegistrationResponseJSON,
 } from '@simplewebauthn/server';
-import { RelyingPartyService } from '../config/relying-party.service';
 import { ClientKeys } from '../common/client-key.service';
 import { walletError } from '../common/wallet-error';
+import { RelyingPartyService } from '../config/relying-party.service';
 import { PasskeyChallenge } from '../entities/passkey-challenge.entity';
 import { PasskeyCredential } from '../entities/passkey-credential.entity';
 import { WalletAccount } from '../entities/wallet-account.entity';

@@ -52,6 +52,12 @@ export class MemoryStore {
     }
   }
 
+  async countLive(walletAccountId: string, now: Date): Promise<number> {
+    return [...this.rows.values()].filter(
+      (row) => row.walletAccountId === walletAccountId && !row.submittedAt && row.expiresAt > now,
+    ).length;
+  }
+
   async find(id: string, walletAccountId: string, blockchain: string): Promise<StoredRow | null> {
     const row = this.rows.get(id);
     return row && row.walletAccountId === walletAccountId && row.blockchain === blockchain ? row : null;

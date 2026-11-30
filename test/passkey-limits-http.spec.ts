@@ -10,6 +10,7 @@ import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/commo
 import { RelyingPartyService } from '../src/config/relying-party.service';
 import { PasskeyConfiguredGuard } from '../src/passkey/passkey-configured.guard';
 import { PasskeyController } from '../src/passkey/passkey.controller';
+import { REGISTRATIONS_PER_WINDOW, RegistrationLimiter } from '../src/passkey/registration-limiter';
 import {
   MAX_LIVE_CHALLENGES_PER_CLIENT,
   MAX_LIVE_CHALLENGES_PER_NETWORK,
@@ -122,6 +123,7 @@ async function launch(store: ReturnType<typeof memoryChallenges>): Promise<INest
           ),
       },
       ClientKeyService,
+      RegistrationLimiter,
       PasskeyConfiguredGuard,
       SessionGuard,
     ],
@@ -240,6 +242,47 @@ describe('per-client limit of POST register/begin and authenticate/begin', () =>
     await expect(post(app, 'authenticate/begin', client)).resolves.toMatchObject({ status: 429 });
     store.rows.forEach((row) => (row.expiresAt = new Date(Date.now() - 1)));
     await expect(post(app, 'authenticate/begin', client)).resolves.toMatchObject({ status: 200 });
+  });
+});
+
+describe('per-client limit of POST register/finish', () => {
+  let app: INestApplication;
+
+  beforeAll(async () => {
+    app = await launch(memoryChallenges());
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  it('answers 429 RegistrationRateLimited to a client over its budget, before the service', async () => {
+    const client = { 'cf-connecting-ip': '81.2.72.10' };
+    // An empty body fails in the service (400 ChallengeInvalid) and still uses the budget.
+    for (let index = 0; index < REGISTRATIONS_PER_WINDOW; index += 1) {
+      await expect(post(app, 'register/finish', client)).resolves.toMatchObject({
+        status: 400,
+        body: { code: 'ChallengeInvalid' },
+      });
+    }
+    await expect(post(app, 'register/finish', client)).resolves.toEqual({
+      status: 429,
+      body: { statusCode: 429, code: 'RegistrationRateLimited', message: 'RegistrationRateLimited' },
+    });
+    await expect(post(app, 'register/finish', { 'cf-connecting-ip': '81.2.72.11' })).resolves.toMatchObject({
+      status: 400,
+    });
+  });
+
+  it('does not limit a finish without a public client address', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      for (let index = 0; index < REGISTRATIONS_PER_WINDOW + 2; index += 1) {
+        await expect(post(app, 'register/finish', {})).resolves.toMatchObject({ status: 400 });
+      }
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 

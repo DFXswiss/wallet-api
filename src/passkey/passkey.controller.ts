@@ -5,6 +5,7 @@ import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { ClientKeyService, ClientKeys } from '../common/client-key.service';
 import { PasskeyConfiguredGuard } from './passkey-configured.guard';
 import { PasskeyService } from './passkey.service';
+import { RegistrationLimiter } from './registration-limiter';
 
 /** At most one warning per this interval about requests without a public client address. */
 export const NO_CLIENT_WARNING_INTERVAL_MS = 60_000;
@@ -18,6 +19,7 @@ export class PasskeyController {
   constructor(
     private readonly passkeys: PasskeyService,
     private readonly clients: ClientKeyService,
+    private readonly registrations: RegistrationLimiter,
   ) {}
 
   /**
@@ -51,7 +53,12 @@ export class PasskeyController {
   @Post('register/finish')
   @HttpCode(200)
   @UseGuards(PasskeyConfiguredGuard)
-  finishRegistration(@Body() body: unknown) {
+  finishRegistration(@Req() request: Request, @Body() body: unknown) {
+    // Before the service: every finish of a known client uses its budget, also one that then fails.
+    const client = this.clientOf(request);
+    if (client) {
+      this.registrations.take(client.key);
+    }
     return this.passkeys.finishRegistration(body);
   }
 

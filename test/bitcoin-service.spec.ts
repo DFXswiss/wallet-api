@@ -945,6 +945,33 @@ describe('prepared payment store', () => {
     expect(now.getTime() - (seen.cutoff as Date).getTime()).toBe(PREPARE_RETENTION_MS);
   });
 
+  it('counts the live prepared payments of one account without a lock', async () => {
+    const clauses: string[] = [];
+    const params: Record<string, unknown> = {};
+    const query = {
+      where: (sql: string, values: Record<string, unknown>) => {
+        clauses.push(sql);
+        Object.assign(params, values);
+        return query;
+      },
+      andWhere: (sql: string, values: Record<string, unknown> = {}) => {
+        clauses.push(sql);
+        Object.assign(params, values);
+        return query;
+      },
+      getCount: async () => 7,
+    };
+    const store = new BitcoinPaymentStore({ createQueryBuilder: () => query } as any, {} as any);
+    const now = new Date();
+    await expect(store.countLive(ACCOUNT, now)).resolves.toBe(7);
+    expect(clauses).toEqual([
+      'payment.walletAccountId = :walletAccountId',
+      'payment.submittedAt IS NULL',
+      'payment.expiresAt > :now',
+    ]);
+    expect(params).toEqual({ walletAccountId: ACCOUNT, now });
+  });
+
   it('marks a payment submitted only for its own account and only once', async () => {
     const seen: { sql?: string; params?: Record<string, unknown>; set?: unknown; executed: number } = { executed: 0 };
     const update = {

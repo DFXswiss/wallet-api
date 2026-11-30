@@ -7,6 +7,7 @@ import { PasskeyChallenge } from '../entities/passkey-challenge.entity';
 import { PasskeyCredential } from '../entities/passkey-credential.entity';
 import { PasskeyController } from './passkey.controller';
 import { PasskeyService } from './passkey.service';
+import { RegistrationLimiter } from './registration-limiter';
 import { PasskeyConfiguredGuard } from './passkey-configured.guard';
 import { SimpleWebAuthnVerifier, WEBAUTHN_VERIFIER } from './webauthn.verifier';
 
@@ -15,6 +16,7 @@ import { SimpleWebAuthnVerifier, WEBAUTHN_VERIFIER } from './webauthn.verifier';
   controllers: [PasskeyController],
   providers: [
     ClientKeyService,
+    RegistrationLimiter,
     PasskeyService,
     PasskeyConfiguredGuard,
     SimpleWebAuthnVerifier,
