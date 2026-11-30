@@ -7,10 +7,14 @@ export type RelyingParty = {
 
 const PRODUCTION_RP_ID = 'app.dfx.swiss';
 const PRODUCTION_ORIGIN = 'https://app.dfx.swiss';
-const STAGING_RP_ID = 'stg.app.dfx.swiss';
-const STAGING_ORIGIN = 'https://stg.app.dfx.swiss';
-const DEVELOPMENT_RP_ID = 'dev.app.dfx.swiss';
-const DEVELOPMENT_ORIGIN = 'https://dev.app.dfx.swiss';
+const STAGING_RP_ID = 'stg-app.dfx.swiss';
+const STAGING_ORIGIN = 'https://stg-app.dfx.swiss';
+const DEVELOPMENT_RP_ID = 'dev-app.dfx.swiss';
+const DEVELOPMENT_ORIGIN = 'https://dev-app.dfx.swiss';
+
+function isHostOrUnder(rpId: string, host: string): boolean {
+  return rpId === host || rpId.endsWith(`.${host}`);
+}
 
 function evaluateOrigin(rpId: string, origin: string, environment: WalletEnvironment): boolean {
   let parsed: URL;
@@ -66,11 +70,14 @@ export function evaluateRelyingParty(
   }
 
   // An app.dfx.swiss credential works from any *.app.dfx.swiss page, so dev and loc reject the production RP id,
-  // its descendants, and its parent domains; the dev host uses its own RP id.
+  // its descendants, and its parent domains. The stg and dev hosts are siblings of app.dfx.swiss, not hosts under it;
+  // dev and loc reject the stg RP id and loc rejects the dev RP id, each with its descendants. dev accepts only the
+  // exact dev RP id (handled above) and rejects hosts under it.
   if (
-    rpIdInput === PRODUCTION_RP_ID ||
-    rpIdInput.endsWith(`.${PRODUCTION_RP_ID}`) ||
-    PRODUCTION_RP_ID.endsWith(`.${rpIdInput}`)
+    isHostOrUnder(rpIdInput, PRODUCTION_RP_ID) ||
+    PRODUCTION_RP_ID.endsWith(`.${rpIdInput}`) ||
+    isHostOrUnder(rpIdInput, STAGING_RP_ID) ||
+    isHostOrUnder(rpIdInput, DEVELOPMENT_RP_ID)
   ) {
     return { configured: false };
   }

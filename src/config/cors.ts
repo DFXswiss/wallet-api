@@ -4,8 +4,8 @@ import { WalletEnvironment } from './environment';
 
 export const CORS_ORIGINS: Readonly<Record<Exclude<WalletEnvironment, 'loc'>, readonly string[]>> = Object.freeze({
   prd: ['https://app.dfx.swiss'],
-  stg: ['https://stg.app.dfx.swiss'],
-  dev: ['https://dev.app.dfx.swiss'],
+  stg: ['https://stg-app.dfx.swiss'],
+  dev: ['https://dev-app.dfx.swiss'],
 });
 
 export const LOCAL_CORS_ORIGIN = 'http://localhost:3000';
