@@ -45,7 +45,8 @@ export const MAX_PREVIOUS_TRANSACTIONS_BYTES = 600_000;
 
 /**
  * Bytes (with witness data) of the previous transactions one prepare reads from Esplora, each txid once, counted when
- * each answer arrived; beyond this the prepare answers 422 `PsbtTooLarge`. Up to {@link ESPLORA_CONCURRENCY} answers
+ * each answer arrived; the txid whose answer passes it, and every txid not read yet once it is reached, cannot be used
+ * and its inputs are left out of the selection (`oversizedUtxos`). Up to {@link ESPLORA_CONCURRENCY} answers
  * of up to 10 MiB each are read at a time, so a prepare can download that much beyond it before it stops. It allows
  * one previous transaction of the largest size a block can hold (`MAX_PREVIOUS_TRANSACTION_BYTES`), whose hex answer
  * fits within the 10 MiB response limit of the Esplora proxy.

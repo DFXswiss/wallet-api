@@ -310,11 +310,15 @@ export class BitcoinService {
   }
 
   /**
-   * Selects the inputs and reads their previous transactions for the PSBT's `nonWitnessUtxo`. The PSBT holds a copy of
-   * a previous transaction (without witness) for every input that spends it, and these copies may add up to
-   * {@link MAX_PREVIOUS_TRANSACTIONS_BYTES}. While they add up to more, the input with the largest previous
-   * transaction is left out and the selection runs again; `oversized` counts the inputs left out. When the remaining
-   * UTXOs cannot pay the request, the prepare answers 422 `PsbtTooLarge` instead of the selection's own answer.
+   * Selects the inputs and reads their previous transactions for the PSBT's `nonWitnessUtxo`. Inputs are left out and
+   * the selection runs again, `oversized` counting them, in two cases:
+   * - Their previous transaction could not be read within {@link MAX_PREVIOUS_TRANSACTIONS_READ_BYTES} (see
+   *   {@link readPreviousTransactions}).
+   * - The PSBT holds a copy of a previous transaction (without witness) for every input that spends it, and these copies
+   *   may add up to {@link MAX_PREVIOUS_TRANSACTIONS_BYTES}. While they add up to more, the input with the largest
+   *   previous transaction is left out.
+   * When the remaining UTXOs cannot pay the request, the prepare answers 422 `PsbtTooLarge` instead of the selection's
+   * own answer.
    */
   private async selectWithinPsbtBound(
     blockchain: string,
@@ -323,6 +327,7 @@ export class BitcoinService {
     request: Omit<CoinSelectionRequest, 'utxos'>,
   ): Promise<{ selection: CoinSelection; spent: SpentInput[]; previous: PreviousTransactions; oversized: number }> {
     const previous: PreviousTransactions = new Map();
+    const unreadable = new Set<string>();
     const read = { bytes: 0 };
     const excluded = new Set<string>();
     for (;;) {
@@ -344,7 +349,12 @@ export class BitcoinService {
         value,
         script: scripts.get(address) as Uint8Array,
       }));
-      await this.readPreviousTransactions(blockchain, spent, previous, read);
+      await this.readPreviousTransactions(blockchain, spent, previous, unreadable, read);
+      const blocked = spent.filter((input) => unreadable.has(input.txid));
+      if (blocked.length > 0) {
+        blocked.forEach((input) => excluded.add(outpointKey(input.txid, input.vout)));
+        continue;
+      }
       const size = (input: SpentInput) => (previous.get(input.txid) as ParsedTransaction).withoutWitness.length;
       const embedded = spent.reduce((sum, input) => sum + size(input), 0);
       if (embedded <= MAX_PREVIOUS_TRANSACTIONS_BYTES) {
@@ -356,27 +366,35 @@ export class BitcoinService {
   }
 
   /**
-   * Reads from Esplora (`tx/:txid/hex`) every previous transaction of `inputs` that is not in `previous` yet, and
-   * checks every input against its previous transaction. Per txid, in this order:
-   * 1. The bytes of the answer (with witness) are added to `read` once it arrived; above
-   *    {@link MAX_PREVIOUS_TRANSACTIONS_READ_BYTES} for the whole prepare, 422 `PsbtTooLarge`.
+   * Reads from Esplora (`tx/:txid/hex`) every previous transaction of `inputs` that is neither in `previous` nor in
+   * `unreadable` yet, and checks every input against its read previous transaction. Per txid, in this order:
+   * 1. When `read` already reached {@link MAX_PREVIOUS_TRANSACTIONS_READ_BYTES}, the txid is not read and goes to
+   *    `unreadable`. Otherwise the bytes of the answer (with witness) are added to `read` once it arrived; when that
+   *    passes the bound, the txid goes to `unreadable` as well.
    * 2. The answer must be one transaction with the requested txid; else 502 `OutboundRequestFailed`.
-   * Then for every input, output `vout` of its previous transaction must pay exactly the UTXO's value to the wallet
-   * address's script; else 502 `OutboundRequestFailed`. Reads run in parallel, so when one txid exceeds the read bound
-   * and another is malformed, either answer can come first.
+   * Then for every input of a read previous transaction, output `vout` must pay exactly the UTXO's value to the wallet
+   * address's script; else 502 `OutboundRequestFailed`.
    */
   private async readPreviousTransactions(
     blockchain: string,
     inputs: SpentInput[],
     previous: PreviousTransactions,
+    unreadable: Set<string>,
     read: { bytes: number },
   ): Promise<void> {
-    const missing = [...new Set(inputs.map((input) => input.txid))].filter((txid) => !previous.has(txid));
+    const missing = [...new Set(inputs.map((input) => input.txid))].filter(
+      (txid) => !previous.has(txid) && !unreadable.has(txid),
+    );
     await mapLimit(missing, ESPLORA_CONCURRENCY, async (txid) => {
+      if (read.bytes >= MAX_PREVIOUS_TRANSACTIONS_READ_BYTES) {
+        unreadable.add(txid);
+        return;
+      }
       const hex = (await esploraText(this.proxy, blockchain, `tx/${txid}/hex`)).trim();
       read.bytes += hex.length / 2;
       if (read.bytes > MAX_PREVIOUS_TRANSACTIONS_READ_BYTES) {
-        throw walletError(422, 'PsbtTooLarge');
+        unreadable.add(txid);
+        return;
       }
       if (!/^(?:[0-9a-f]{2})+$/i.test(hex)) {
         throw walletError(502, 'OutboundRequestFailed');
@@ -392,7 +410,7 @@ export class BitcoinService {
       }
       previous.set(txid, parsed);
     });
-    for (const input of inputs) {
+    for (const input of inputs.filter((spent) => previous.has(spent.txid))) {
       const output = (previous.get(input.txid) as ParsedTransaction).outputs[input.vout];
       if (!output || output.value !== BigInt(input.value) || !output.script.equals(Buffer.from(input.script))) {
         throw walletError(502, 'OutboundRequestFailed');

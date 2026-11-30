@@ -328,24 +328,65 @@ describe('previous transactions read bound', () => {
     expect(2 * MAX_PREVIOUS_TRANSACTION_BYTES + 2).toBeLessThanOrEqual(ESPLORA_MAX_RESPONSE_BYTES);
   });
 
-  it('refuses a prepare whose previous transactions read more than the bound, witness included', async () => {
+  /** Two UTXOs whose previous transactions carry witnesses of half the read bound each. */
+  function witnessHeavyPair(first: string, second: string, value = 60_000) {
     const big = Math.ceil(MAX_PREVIOUS_TRANSACTIONS_READ_BYTES / 2);
-    const first = previousTransaction(60_000, 'b', RECEIVE);
-    const second = previousTransaction(60_000, 'c', CHANGE);
-    const firstId = txidFromSerialization(first);
-    const secondId = txidFromSerialization(second);
-    PREVIOUS_TRANSACTIONS.set(firstId, withWitness(first, big).toString('hex'));
-    PREVIOUS_TRANSACTIONS.set(secondId, withWitness(second, big).toString('hex'));
+    const [a, b] = [previousTransaction(value, first, RECEIVE), previousTransaction(value, second, CHANGE)];
+    const ids = [a, b].map((raw) => txidFromSerialization(raw));
+    PREVIOUS_TRANSACTIONS.set(ids[0], withWitness(a, big).toString('hex'));
+    PREVIOUS_TRANSACTIONS.set(ids[1], withWitness(b, big).toString('hex'));
+    const utxo = (id: string) => ({ txid: id, vout: 0, value, status: confirmedAt(100) });
+    return { ids, utxo };
+  }
+
+  it('leaves out what cannot be read within the bound, witness included, and spends the rest', async () => {
+    const heavy = witnessHeavyPair('b', 'c');
+    const { service, transport } = setup({
+      routes: {
+        [`address/${RECEIVE}/utxo`]: [spendableUtxo(100_000, 'a'), heavy.utxo(heavy.ids[0])],
+        [`address/${CHANGE}/utxo`]: [heavy.utxo(heavy.ids[1])],
+      },
+    });
+    const prepared = await service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto({ amount: 'max' }));
+    expect(prepared.inputs.map((input) => input.txid)).toContain(FUNDED_TXID);
+    expect(prepared.oversizedUtxos).toBe(1);
+    expect(prepared.inputs).toHaveLength(2);
+    // A txid that passed the bound is never read again in later selections.
+    const reads = hexRequests(transport);
+    expect(new Set(reads).size).toBe(reads.length);
+  });
+
+  it('answers 422 PsbtTooLarge when the UTXOs that can be read cannot pay the amount', async () => {
+    const heavy = witnessHeavyPair('d', 'e');
     const { service, store } = setup({
       routes: {
-        [`address/${RECEIVE}/utxo`]: [{ txid: firstId, vout: 0, value: 60_000, status: confirmedAt(100) }],
-        [`address/${CHANGE}/utxo`]: [{ txid: secondId, vout: 0, value: 60_000, status: confirmedAt(100) }],
+        [`address/${RECEIVE}/utxo`]: [heavy.utxo(heavy.ids[0])],
+        [`address/${CHANGE}/utxo`]: [heavy.utxo(heavy.ids[1])],
       },
     });
     expect(
-      await walletCodeAsync(() => service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto({ amount: 'max' }))),
+      await walletCodeAsync(() => service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto({ amount: '100000' }))),
     ).toEqual({ status: 422, code: 'PsbtTooLarge' });
     expect(store.rows.size).toBe(0);
+  });
+
+  it('keeps the read count across selections: a later selection can reach the read bound', async () => {
+    // Round 1 selects only the copy-bound breaker (read, then left out). Round 2 selects both witness-heavy UTXOs; their
+    // reads pass the read bound, so the second one is left out. Round 3 cannot pay with the one left: 422.
+    const breaker = largeUtxo(200_000, '2', RECEIVE, DUMMIES_AT_BOUND + 1);
+    const heavy = witnessHeavyPair('f', '9', 100_000);
+    const { service, transport } = setup({
+      routes: {
+        [`address/${RECEIVE}/utxo`]: [breaker.utxo, heavy.utxo(heavy.ids[0])],
+        [`address/${CHANGE}/utxo`]: [heavy.utxo(heavy.ids[1])],
+      },
+    });
+    expect(
+      await walletCodeAsync(() => service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto({ amount: '150000' }))),
+    ).toEqual({ status: 422, code: 'PsbtTooLarge' });
+    const reads = hexRequests(transport);
+    expect(reads).toHaveLength(3);
+    expect(new Set(reads).size).toBe(3);
   });
 
   it('accepts one witness-heavy previous transaction within the read bound', async () => {

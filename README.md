@@ -125,7 +125,7 @@ stay in the database and are listed again when their family is switched on. `GET
 ## Esplora proxy
 
 `GET /v1/wallet/esplora/:blockchain/*` needs no session. It forwards exactly these paths, compared exactly and
-without a query string (a trailing `/` is dropped first):
+without a query string (trailing `/` characters are dropped first):
 
 - `blocks/tip/height`
 - `blocks/tip/hash`
@@ -208,8 +208,9 @@ address with 20 begins every 10 minutes. A fixed-line subscriber or a site often
 or 65,536 /64 prefixes), so a /48 is held at 500 (25 /64 clients at their limit). The trade-off: a mobile carrier may
 hand single /64s of one /48 to many unrelated devices, which then share these 500; one of them needs 500 begins within
 10 minutes to block the others of that /48. Filling the global cap of 10,000 needs at least 500 IPv4 addresses or 20
-IPv6 /48 networks instead of one client at 1.7 requests per second. An attacker who controls that many addresses (for
-example a botnet) can still fill it for 10 minutes; the global cap stays as the last guard for the table size.
+IPv6 /48 networks; before these limits, one client could fill the former cap of 1000 at 1.7 requests per second. An
+attacker who controls that many addresses (for example a botnet) can still fill it for 10 minutes; the global cap
+stays as the last guard for the table size.
 
 One revocation needs one challenge, so 5 per account allow retries, and one account can no longer fill the global
 revocation cap: that needs 200 accounts, each with its own passkey. Anonymous ceremonies cannot fill the revocation
@@ -234,6 +235,8 @@ client address is found like in the DFX API (`getVerifiedIp`): `CF-Connecting-IP
 rightmost public address of `X-Forwarded-For`, else the socket address. Differences to the DFX API, because this
 address keys a limit:
 
+- When `CF-Connecting-IP` is a Cloudflare Pseudo IPv4 address (240.0.0.0/4, set in the "Overwrite headers" mode of
+  Pseudo IPv4) and `CF-Connecting-IPv6` holds an IPv6 address, that IPv6 address is the client address.
 - Every source is normalized the same way: `[...]` brackets, a port, and an IPv6 zone (`%eth0`) are dropped, an
   IPv4-mapped IPv6 address (`::ffff:a.b.c.d` or `::ffff:a00:1`, any case) counts as its IPv4 address, and any other
   IPv6 address is written in its RFC 5952 form.
@@ -241,7 +244,7 @@ address keys a limit:
   the IANA IPv4 and IPv6 special-purpose address registries that are not globally reachable (as of 2026-11),
   multicast, the reserved 240.0.0.0/4, the deprecated IPv4-compatible and IPv4-translated IPv6 forms, and the
   deprecated fec0::/10. These are: 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12,
-  192.0.0.0/24, 192.0.2.0/24, 192.88.99.2/32, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24,
+  192.0.0.0/24 (except 192.0.0.9 and 192.0.0.10), 192.0.2.0/24, 192.88.99.2/32, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24,
   224.0.0.0/4, 240.0.0.0/4, `::/96`, `::ffff:0:0:0/96`, 64:ff9b:1::/48, 100::/64, 100:0:0:1::/64, 2001::/23 (except
   its globally reachable allocations 2001:1::1, 2001:1::2, 2001:1::3, 2001:3::/32, 2001:4:112::/48, 2001:20::/28,
   and 2001:30::/28), 2001:db8::/32, 3fff::/20, 5f00::/16, fc00::/7, fe80::/10, fec0::/10, and ff00::/8. They are
@@ -443,31 +446,30 @@ estimate for the signed transaction.
 
 Response 201: `{ prepareId, expiresAt, blockchain, psbt, txid, destination, amount, fee, feeRate, change,
 changeAddress, changeAddedToFee, vsize, rbf, totalInput, uneconomicalUtxos, oversizedUtxos, inputs[], outputs[] }`.
-`psbt` is an
-unsigned BIP-174 PSBT in base64, version 2, lock time 0; every input carries `witnessUtxo`, `nonWitnessUtxo` (the
-previous transaction without witness data, read from Esplora `tx/:txid/hex` once per txid), and no BIP-32
-derivation. With `nonWitnessUtxo` the device can check each input amount against the txid instead of trusting it;
-with DFXswiss/packages#278, @dfx.swiss/wallet refuses an input without it. The witness is left out because neither the
-txid nor the outputs depend on it.
+`psbt` is an unsigned BIP-174 PSBT in base64, version 2, lock time 0; every input carries `witnessUtxo`,
+`nonWitnessUtxo` (the previous transaction without witness data, read from Esplora `tx/:txid/hex` once per txid), and
+no BIP-32 derivation. With `nonWitnessUtxo` the device can check each input amount against the txid instead of
+trusting it; with DFXswiss/packages#278, @dfx.swiss/wallet refuses an input without it. The witness is left out
+because neither the txid nor the outputs depend on it.
 
-Each previous transaction is read once per txid and checked:
+Each previous transaction is read once per txid. It must have the requested txid, and for every input spending it,
+output `vout` must pay exactly the UTXO's value to the wallet address's script; else 502 `OutboundRequestFailed`.
+Two bounds apply; an input that would exceed one is left out and the selection runs again, `oversizedUtxos` counting
+the inputs left out:
 
-1. The bytes of each answer, witness included, are added up for the whole prepare once the answer arrived; above
-   4,000,000 (the largest transaction a block can hold; its hex answer fits within the 10 MiB Esplora response
-   limit), 422 `PsbtTooLarge`. Up to 4 answers are read at a time, so a prepare can download more than this before it
-   stops: at most 4 answers of up to 10 MiB each beyond it.
-2. It must have the requested txid, and for every input spending it, output `vout` must pay exactly the UTXO's value
-   to the wallet address's script; else 502 `OutboundRequestFailed`.
+- Bytes read: the answers, witness included, may add up to 4,000,000 bytes per prepare (the largest transaction a
+  block can hold; its hex answer fits within the 10 MiB Esplora response limit). An answer is counted once it
+  arrived; the txid whose answer passes the bound, and every txid not read yet once it is reached, cannot be used. Up
+  to 4 answers are read at a time, so a prepare can download up to 4 answers of up to 10 MiB each beyond the bound.
+- Bytes carried: the PSBT carries a copy of a previous transaction, without witness data, for every input that spends
+  it. These copies may add up to 600,000 bytes, which keeps a signed PSBT of up to 200 inputs within the `psbt` limit
+  of `submit` (1,000,000 base64 characters). While the selected inputs exceed this, the input with the largest
+  previous transaction is left out.
 
-The PSBT carries a copy of a previous transaction, without witness data, for every input that spends it. These copies
-may add up to 600,000 bytes, which keeps a signed PSBT of up to 200 inputs within the `psbt` limit of `submit`
-(1,000,000 base64 characters). While the selected inputs exceed this, the input with the largest previous transaction
-is left out and the selection runs again; `oversizedUtxos` counts the inputs left out. So anyone who pays a wallet
-from large transactions cannot block it: `"max"` spends every UTXO that fits, and a fixed amount uses others when they
-suffice. When the UTXOs that fit cannot pay the amount, the answer is 422 `PsbtTooLarge`.
-
-Reads run in parallel, so when one txid exceeds the read bound and another is malformed, either answer can come first.
-Nothing is stored in these cases. The stored prepared payment keeps the PSBT without the previous transactions.
+So anyone who pays a wallet from large transactions, witness-heavy ones included, cannot block it: `"max"` spends
+every UTXO that can be used, and a fixed amount uses others when they suffice. When the UTXOs that can be used cannot
+pay the amount, the answer is 422 `PsbtTooLarge`. Nothing is stored in these cases. The stored prepared payment keeps
+the PSBT without the previous transactions.
 
 Each wallet account may send 10 prepares per minute (a sliding window, in each running instance, like
 `balance-history`); the next one answers 429 `PrepareRateLimited` before any Esplora request. Every request that
@@ -497,8 +499,7 @@ Errors:
 - 404 `EsploraNotConfigured`: unknown or unconfigured `:blockchain`.
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`, `PsbtTooLarge` (the
-  previous transactions read add up to more than 4,000,000 bytes, or the UTXOs whose copies fit the 600,000 bytes
-  cannot pay the amount).
+  UTXOs that can be used within the bounds on previous transactions cannot pay the amount).
 - 429 `PrepareRateLimited`: 20 unexpired, unsubmitted prepared payments per wallet, or 10 prepares in the last minute
   from the wallet account to this instance.
 - 502 `OutboundRequestFailed`: Esplora failed or answered something malformed, including a previous transaction that

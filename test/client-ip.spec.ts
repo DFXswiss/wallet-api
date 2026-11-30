@@ -2,6 +2,7 @@ import { Request } from 'express';
 import {
   NON_PUBLIC_IPV4_RANGES,
   NON_PUBLIC_IPV6_RANGES,
+  PUBLIC_IPV4_EXCEPTIONS,
   PUBLIC_IPV6_EXCEPTIONS,
   getVerifiedIp,
   ipv6Groups,
@@ -153,6 +154,8 @@ describe('non-public ranges', () => {
     '2001:20::1',
     '2001:30::1',
     '192.88.99.1',
+    '192.0.0.9',
+    '192.0.0.10',
     '4000::1',
   ])('treats %s as public', (ip) => {
     expect(isNonPublicIp(ip)).toBe(false);
@@ -171,6 +174,20 @@ describe('non-public ranges', () => {
       expect(address.startsWith('2001:')).toBe(true);
       expect(isPublicIp(address)).toBe(true);
     }
+    for (const [address] of PUBLIC_IPV4_EXCEPTIONS) {
+      expect(address.startsWith('192.0.0.')).toBe(true);
+      expect(isPublicIp(address)).toBe(true);
+    }
+    expect(isPublicIp('192.0.0.8')).toBe(false);
+  });
+
+  it('takes CF-Connecting-IPv6 when CF-Connecting-IP is a Cloudflare Pseudo IPv4 address', () => {
+    expect(getVerifiedIp(request({ 'cf-connecting-ip': '240.16.0.1', 'cf-connecting-ipv6': V6 }))).toBe(V6);
+    expect(getVerifiedIp(request({ 'cf-connecting-ip': '240.16.0.1', 'cf-connecting-ipv6': 'garbage' }))).toBe(
+      '240.16.0.1',
+    );
+    expect(getVerifiedIp(request({ 'cf-connecting-ip': '240.16.0.1' }))).toBe('240.16.0.1');
+    expect(getVerifiedIp(request({ 'cf-connecting-ip': V4, 'cf-connecting-ipv6': V6 }))).toBe(V4);
   });
 });
 
