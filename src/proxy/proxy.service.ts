@@ -4,7 +4,13 @@ import { walletError } from '../common/wallet-error';
 import { WalletFamilies, WalletFamily } from '../config/wallet-families';
 import { HTTP_TRANSPORT, HttpTransport, OutboundResponse } from '../outbound/http-transport';
 import { ESPLORA_REGTEST_BLOCKCHAIN, resolveEsploraRegtestUpstream } from './esplora-regtest';
-import { isValidEsploraPath, isValidEsploraQuery, parseHttpsOriginMap, parseHttpsUrlMap } from './proxy-config';
+import {
+  isPublicEsploraPath,
+  isValidEsploraPath,
+  isValidEsploraQuery,
+  parseHttpsOriginMap,
+  parseHttpsUrlMap,
+} from './proxy-config';
 
 export const EVM_MAX_BATCH = 16;
 
@@ -80,6 +86,29 @@ export class ProxyService {
       }
       throw walletError(502, 'OutboundRequestFailed');
     }
+  }
+
+  /**
+   * The unauthenticated Esplora GET of `GET /v1/wallet/esplora/:blockchain/*`. Checks in this order: family (403
+   * `WalletFamilyDisabled`), upstream (404 `EsploraNotConfigured`), path and query shape (400 `EsploraPathInvalid`),
+   * then the allowlist `PUBLIC_ESPLORA_PATHS` of proxy-config (403 `EsploraPathNotAllowed`). An allowlisted path takes no query
+   * (400 `EsploraPathInvalid`). The wallet's own reads use {@link esploraGet} and are not limited by the allowlist.
+   */
+  async esploraPublicGet(blockchain: string, path: string, query = ''): Promise<OutboundResponse> {
+    this.families.assertEnabled(ESPLORA_FAMILY);
+    if (!this.esploraBase(blockchain)) {
+      throw walletError(404, 'EsploraNotConfigured');
+    }
+    if (!isValidEsploraPath(path) || !isValidEsploraQuery(query)) {
+      throw walletError(400, 'EsploraPathInvalid');
+    }
+    if (!isPublicEsploraPath(path)) {
+      throw walletError(403, 'EsploraPathNotAllowed');
+    }
+    if (query) {
+      throw walletError(400, 'EsploraPathInvalid');
+    }
+    return this.esploraGet(blockchain, path);
   }
 
   async esploraPostTransaction(blockchain: string, body: Buffer): Promise<OutboundResponse> {

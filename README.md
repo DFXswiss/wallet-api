@@ -112,6 +112,7 @@ The routes per family:
   `balance-history`, `fees`, `prepare`, `submit`). The Esplora and Bitcoin routes belong to this family for every blockchain id (`Bitcoin`,
   `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before the upstream lookup, so an id
   without an upstream answers 403 rather than 404 while the family is off.
+  `GET /v1/wallet/esplora/:blockchain/*` needs no session and forwards only the paths in "Esplora proxy" below.
 - `spark`: `PUT /v1/wallet/addresses` with chain `spark`, `GET /v1/wallet/lnurl`, and
   `GET /v1/wallet/lightning-address/:address`. Lightning is paid only through Spark in this wallet.
 - `evm`: `POST /v1/wallet/evm/:chainId/rpc`, `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`, and
@@ -120,6 +121,22 @@ The routes per family:
 `GET /v1/wallet/chains` and `GET /v1/wallet/addresses` leave out the entries of a family that is off. Stored addresses
 stay in the database and are listed again when their family is switched on. `GET /v1/wallet/prices`,
 `GET /v1/wallet/prices/btc/history`, and `GET /v1/wallet/lists/:id` do not belong to a family.
+
+## Esplora proxy
+
+`GET /v1/wallet/esplora/:blockchain/*` needs no session. It forwards exactly these paths, compared exactly and
+without a query string (a trailing `/` is dropped first):
+
+- `blocks/tip/height`
+- `blocks/tip/hash`
+- `fee-estimates`
+
+The app and @dfx.swiss/wallet read every address, UTXO, transaction, and fee through the session routes
+`/v1/wallet/bitcoin/:blockchain/*`, which call Esplora themselves and are not limited by this list. The only client
+of the public passthrough is `WalletApi.esplora` of @dfx.swiss/core, documented with `blocks/tip/height`; neither the
+app nor @dfx.swiss/wallet calls it. The checks run in this order: family (403 `WalletFamilyDisabled`), upstream (404
+`EsploraNotConfigured`), path and query shape (400 `EsploraPathInvalid`), allowlist (403 `EsploraPathNotAllowed`); an
+allowlisted path with a query answers 400 `EsploraPathInvalid`. `POST /v1/wallet/esplora/:blockchain/tx` is unchanged.
 
 ## BTC price history
 
@@ -168,11 +185,33 @@ hosts `stg.app.dfx.swiss` and `dev.app.dfx.swiss` are under `app.dfx.swiss` and 
 
 Session tokens are HMAC-signed JWTs with issuer `wallet-api`, audience `wallet`, and a 12-hour lifetime. Revoking a
 credential locks that row before the clock is read. The same timestamp invalidates tokens issued in that second or
-earlier. A successful finish deletes the challenge. Storing a challenge deletes expired rows. Registration and
-authentication share a cap of 1000 live challenges. Revocation has its own cap of 1000. Either cap refuses the insert
-with 429 `ChallengeRateLimited`, and anonymous ceremonies cannot fill the revocation cap. Diagnostics accept a missing session. Rows older than 24 hours
-are deleted, and a further row is refused with 429 `DiagnosticRateLimited` once 500 remain. An EVM JSON-RPC batch of
-more than 16 calls is refused before any upstream request.
+earlier. A successful finish deletes the challenge. Storing a challenge deletes expired rows. A challenge lives 10
+minutes. The limits on live challenges, checked in this order, each refuse the insert with 429
+`ChallengeRateLimited` (`{ statusCode, code, message }` like every wallet error):
+
+| Limit                                   | Routes                                           | Live challenges |
+| --------------------------------------- | ------------------------------------------------ | --------------- |
+| Per client (see "Client address" below) | `POST register/begin`, `POST authenticate/begin` | 20              |
+| Per wallet account                      | `POST revoke/begin`                              | 5               |
+| Global, last guard for the table size   | register and authenticate together; revoke alone | 1000 each       |
+
+One login or registration needs one begin and a retry a second; 20 per client in 10 minutes leaves room for several
+people behind one NAT, and filling the global cap of 1000 needs at least 50 client buckets instead of one client at
+1.7 requests per second. One revocation needs one challenge, so 5 per account allow retries, and one account can no
+longer fill the global revocation cap: that needs 200 accounts, each with its own passkey. Anonymous ceremonies cannot
+fill the revocation cap. Diagnostics accept a missing session. Rows older than 24 hours are deleted, and a further row
+is refused with 429 `DiagnosticRateLimited` once 500 remain. An EVM JSON-RPC batch of more than 16 calls is refused
+before any upstream request.
+
+### Client address
+
+Wallet API runs behind Cloudflare Tunnel, then front-api; front-api passes `CF-Connecting-IP` through unchanged. The
+client address is found like in the DFX API (`getVerifiedIp`): `CF-Connecting-IP` when it is an IP address, else the
+rightmost non-private address of `X-Forwarded-For`, else the socket address. This relies on Cloudflare Tunnel being
+the only way to the origin; a client that reaches the origin directly can choose its address. The per-client limit
+counts an IPv4 address on its own and an IPv6 address by its /64 prefix, since one subscriber usually holds a whole
+/64. The database stores only an HMAC-SHA256 of that bucket (`passkey_challenge.client_key`), under a key derived from
+`WALLET_SESSION_SECRET`, and deletes it with the expired challenge.
 
 ## Browser access (CORS)
 
@@ -301,8 +340,14 @@ The total balance of the given addresses over time, valued in fiat, for the wall
   the BTC mainnet price. It is `false` on `Bitcoin`.
 - The answer carries `Cache-Control: no-store`.
 
-The checks run in this order: blockchain, `addresses`, `currency`, `period`, price history source; only then are
-Esplora and the price history source asked. A failure of either answers an error and no points.
+One request can cost about 600 Esplora requests (50 addresses, up to 4 pages each, read twice). Each wallet account
+may therefore send 10 requests per minute (a sliding window); the next one answers 429 `BalanceHistoryRateLimited`
+without any Esplora or price request. The budget is kept in the memory of each running instance, so with several
+instances an account can get up to 10 per minute from each, and it starts empty after a restart. Every request that
+passes the session check and the JSON type check uses the budget, also one that is then refused with 400 or 404.
+
+The checks run in this order: the per-account budget, blockchain, `addresses`, `currency`, `period`, price history
+source; only then are Esplora and the price history source asked. A failure of either answers an error and no points.
 
 Errors:
 
@@ -312,6 +357,7 @@ Errors:
 - 400 `CurrencyInvalid`: `currency` is not exactly `chf`, `eur`, or `usd`.
 - 400 `PeriodInvalid`: `period` is not exactly `1d`, `1w`, `1m`, `1y`, or `all`.
 - 404 `EsploraNotConfigured`: unknown or unconfigured `:blockchain`.
+- 429 `BalanceHistoryRateLimited`: the account sent 10 requests in the last minute to this instance.
 - 502 `OutboundRequestFailed`: Esplora or the price history source failed or answered something malformed (also a
   confirmed transaction without a block time, or an address whose confirmed state changed during both reads).
 - 503 `PriceSourceNotConfigured`: see `WALLET_PRICE_HISTORY_URL`; answered before any Esplora request.
@@ -351,7 +397,14 @@ estimate for the signed transaction.
 
 Response 201: `{ prepareId, expiresAt, blockchain, psbt, txid, destination, amount, fee, feeRate, change,
 changeAddress, changeAddedToFee, vsize, rbf, totalInput, uneconomicalUtxos, inputs[], outputs[] }`. `psbt` is an
-unsigned BIP-174 PSBT in base64, version 2, lock time 0; every input carries `witnessUtxo` and no BIP-32 derivation.
+unsigned BIP-174 PSBT in base64, version 2, lock time 0; every input carries `witnessUtxo`, `nonWitnessUtxo` (the full
+previous transaction, read from Esplora `tx/:txid/hex` once per txid), and no BIP-32 derivation. With
+`nonWitnessUtxo` the device can check each input amount against the txid instead of trusting it; @dfx.swiss/wallet
+refuses an input without it. Before the PSBT is built, each previous transaction must have the requested txid and pay
+exactly the UTXO's value to the wallet address's script at `vout`; otherwise prepare answers 502
+`OutboundRequestFailed` and stores nothing. A previous transaction may be up to 4,000,000 bytes, so a PSBT can be much
+larger than the transaction it pays: submit the signed transaction as `transactionHex` when the signed PSBT would be
+over the `psbt` limit of `submit`.
 `inputs[]` are `{ txid, vout, value, address }` in transaction order; the device signs input `i` with the key of
 `inputs[i].address`. `outputs[]` are `{ address, value, kind }` in transaction order, `kind` being `destination` or
 `change`. The prepared payment can be submitted for 10 minutes.
@@ -375,7 +428,8 @@ Errors:
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`.
 - 429 `PrepareRateLimited`: 20 unexpired, unsubmitted prepared payments per wallet.
-- 502 `OutboundRequestFailed`: Esplora failed or answered something malformed.
+- 502 `OutboundRequestFailed`: Esplora failed or answered something malformed, including a previous transaction that
+  does not match its input.
 - 503 `FeeEstimatesUnavailable`: `feeRate` was chosen and no estimate is available (see `GET fees`).
 
 ### `POST submit`

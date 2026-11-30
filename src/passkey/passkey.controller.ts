@@ -1,19 +1,24 @@
 import { Body, Controller, Get, HttpCode, Post, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { Request } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { ClientKeyService } from '../common/client-key.service';
 import { PasskeyConfiguredGuard } from './passkey-configured.guard';
 import { PasskeyService } from './passkey.service';
 
 @ApiTags('passkeys')
 @Controller('wallet')
 export class PasskeyController {
-  constructor(private readonly passkeys: PasskeyService) {}
+  constructor(
+    private readonly passkeys: PasskeyService,
+    private readonly clients: ClientKeyService,
+  ) {}
 
   @Post('register/begin')
   @HttpCode(200)
   @UseGuards(PasskeyConfiguredGuard)
-  async beginRegistration() {
-    const result = await this.passkeys.beginRegistration();
+  async beginRegistration(@Req() request: Request) {
+    const result = await this.passkeys.beginRegistration(this.clients.keyOf(request));
     return {
       ...result.options,
       rpId: result.rpId,
@@ -33,8 +38,8 @@ export class PasskeyController {
   @Post('authenticate/begin')
   @HttpCode(200)
   @UseGuards(PasskeyConfiguredGuard)
-  async beginAuthentication(@Body() body: { credentialId?: unknown } | undefined) {
-    const result = await this.passkeys.beginAuthentication(body?.credentialId);
+  async beginAuthentication(@Req() request: Request, @Body() body: { credentialId?: unknown } | undefined) {
+    const result = await this.passkeys.beginAuthentication(body?.credentialId, this.clients.keyOf(request));
     return { ...result.options, challengeId: result.challengeId };
   }
 

@@ -22,6 +22,7 @@ import {
   OTHER_ACCOUNT,
   RECEIVE,
   REGTEST_URL,
+  FUNDED_TXID,
   Setup,
   confirmedAt,
   deviceSign,
@@ -29,6 +30,7 @@ import {
   prepareDto,
   setup,
   signedHex,
+  spendableUtxo,
   utxoRoute,
 } from './bitcoin-service.fixtures';
 
@@ -335,7 +337,7 @@ describe('prepare', () => {
       vsize: 141,
       rbf: true,
       totalInput: 100_000,
-      inputs: [{ txid: txid('a'), vout: 0, value: 100_000, address: RECEIVE }],
+      inputs: [{ txid: FUNDED_TXID, vout: 0, value: 100_000, address: RECEIVE }],
     });
     expect(prepared.outputs).toHaveLength(2);
     expect(prepared.outputs).toEqual(
@@ -367,7 +369,7 @@ describe('prepare', () => {
 
   it('sends the maximum without change and without RBF', async () => {
     const { service } = setup({
-      routes: fundedRoutes({ [`address/${CHANGE}/utxo`]: [utxoRoute(50_000, 'b')] }),
+      routes: fundedRoutes({ [`address/${CHANGE}/utxo`]: [spendableUtxo(50_000, 'b', CHANGE)] }),
     });
     const prepared = await service.prepare(
       ACCOUNT,
@@ -390,13 +392,13 @@ describe('prepare', () => {
       amount: 40_000,
       totalInput: 100_000,
       uneconomicalUtxos: 2,
-      inputs: [{ txid: txid('a'), vout: 0, value: 100_000, address: RECEIVE }],
+      inputs: [{ txid: FUNDED_TXID, vout: 0, value: 100_000, address: RECEIVE }],
     });
     const max = await service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto({ amount: 'max' }));
     expect(max).toMatchObject({
       totalInput: 100_000,
       uneconomicalUtxos: 1,
-      inputs: [{ txid: txid('a'), vout: 0, value: 100_000, address: RECEIVE }],
+      inputs: [{ txid: FUNDED_TXID, vout: 0, value: 100_000, address: RECEIVE }],
     });
   });
 
@@ -476,7 +478,7 @@ describe('prepare', () => {
 
   it('spends unconfirmed UTXOs only when asked', async () => {
     const { service } = setup({
-      routes: fundedRoutes({ [`address/${RECEIVE}/utxo`]: [utxoRoute(100_000, 'a', false)] }),
+      routes: fundedRoutes({ [`address/${RECEIVE}/utxo`]: [spendableUtxo(100_000, 'a', RECEIVE, false)] }),
     });
     expect(await walletCodeAsync(() => service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto()))).toEqual({
       status: 422,
@@ -732,7 +734,7 @@ describe('submit', () => {
       ),
     ).toEqual({ status: 400, code: 'TransactionNotSigned' });
     const psbt = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(payment.psbt, 'base64')));
-    const inputs = [{ txid: txid('a'), vout: 0, value: 100_000, script: new Uint8Array(0) }];
+    const inputs = [{ txid: FUNDED_TXID, vout: 0 }];
     const outputs = Array.from({ length: psbt.outputsLength }, (_, index) => {
       const output = psbt.getOutput(index);
       return { value: Number(output.amount), script: output.script as Uint8Array };
@@ -941,6 +943,35 @@ describe('prepared payment store', () => {
     expect(seen.executed).toBe(1);
     expect(seen.sql).toBe('expires_at <= :cutoff');
     expect(now.getTime() - (seen.cutoff as Date).getTime()).toBe(PREPARE_RETENTION_MS);
+  });
+
+  it('marks a payment submitted only for its own account and only once', async () => {
+    const seen: { sql?: string; params?: Record<string, unknown>; set?: unknown; executed: number } = { executed: 0 };
+    const update = {
+      update: () => update,
+      set: (values: unknown) => {
+        seen.set = values;
+        return update;
+      },
+      where: (sql: string, params: Record<string, unknown>) => {
+        seen.sql = sql;
+        seen.params = params;
+        return update;
+      },
+      execute: async () => {
+        seen.executed++;
+        return { affected: 1 };
+      },
+    };
+    const store = new BitcoinPaymentStore({ createQueryBuilder: () => update } as any, {} as any);
+    const now = new Date();
+    await store.markSubmitted('prepare-id', ACCOUNT, now);
+    expect(seen).toEqual({
+      sql: 'id = :id AND wallet_account_id = :walletAccountId AND submitted_at IS NULL',
+      params: { id: 'prepare-id', walletAccountId: ACCOUNT },
+      set: { submittedAt: now },
+      executed: 1,
+    });
   });
 
   it('runs the sweep every interval while the module runs, and logs a failed sweep', async () => {

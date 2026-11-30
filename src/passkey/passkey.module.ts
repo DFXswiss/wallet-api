@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuthModule } from '../auth/auth.module';
+import { ClientKeyService } from '../common/client-key.service';
 import { WalletConfigModule } from '../config/config.module';
 import { PasskeyChallenge } from '../entities/passkey-challenge.entity';
 import { PasskeyCredential } from '../entities/passkey-credential.entity';
@@ -13,6 +14,7 @@ import { SimpleWebAuthnVerifier, WEBAUTHN_VERIFIER } from './webauthn.verifier';
   imports: [TypeOrmModule.forFeature([PasskeyCredential, PasskeyChallenge]), WalletConfigModule, AuthModule],
   controllers: [PasskeyController],
   providers: [
+    ClientKeyService,
     PasskeyService,
     PasskeyConfiguredGuard,
     SimpleWebAuthnVerifier,

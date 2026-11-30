@@ -26,7 +26,12 @@ import {
   decodeWalletAddress,
 } from './bitcoin-network';
 import { BitcoinPaymentStore } from './bitcoin-payment.store';
-import { decodeWalletAddresses, esploraJson as readEsploraJson, resolveBitcoinNetwork } from './bitcoin-request';
+import {
+  decodeWalletAddresses,
+  esploraText,
+  esploraJson as readEsploraJson,
+  resolveBitcoinNetwork,
+} from './bitcoin-request';
 import { AMOUNT_PATTERN, BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } from './bitcoin-prepare.dto';
 import { BitcoinSubmitRequestDto, BitcoinSubmitResponseDto } from './bitcoin-submit.dto';
 import { MAX_MONEY_SATS, SelectableUtxo, selectCoins } from './coin-selection';
@@ -39,6 +44,8 @@ import {
 } from './fee-estimates';
 import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from './psbt-builder';
 import {
+  MAX_PREVIOUS_TRANSACTION_BYTES,
+  ParsedTransaction,
   extractFromPsbt,
   isSignedP2wpkh,
   outpointKey,
@@ -178,13 +185,15 @@ export class BitcoinService {
       }
     }
     const sequence = rbf ? RBF_SEQUENCE : FINAL_SEQUENCE;
+    const spent = selection.inputs.map((input) => ({
+      txid: input.txid,
+      vout: input.vout,
+      value: input.value,
+      script: scripts.get(input.address) as Uint8Array,
+    }));
+    const previous = await this.previousTransactions(blockchain, spent);
     const unsigned = buildUnsignedPayment(
-      selection.inputs.map((input) => ({
-        txid: input.txid,
-        vout: input.vout,
-        value: input.value,
-        script: scripts.get(input.address) as Uint8Array,
-      })),
+      spent.map((input) => ({ ...input, previousTransaction: previous.get(input.txid) as Uint8Array })),
       outputs.map((output) => ({ value: output.value, script: output.script })),
       sequence,
     );
@@ -284,8 +293,46 @@ export class BitcoinService {
       throw walletError(410, 'PrepareExpired');
     }
     const alreadyKnown = await this.broadcast(blockchain, raw, record.txid);
-    await this.store.markSubmitted(record.id, new Date());
+    await this.store.markSubmitted(record.id, walletAccountId, new Date());
     return { txid: record.txid, prepareId: record.id, alreadySubmitted: alreadyKnown };
+  }
+
+  /**
+   * Reads the full previous transaction of every spent input from Esplora (`tx/:txid/hex`, once per txid) for the
+   * PSBT's `nonWitnessUtxo`. Each must be a transaction whose txid is the requested one and whose output `vout` pays
+   * exactly the UTXO's value to the wallet address's script; anything else (a failed read, no hex, a mismatch) answers
+   * 502 `OutboundRequestFailed` and stores nothing.
+   */
+  private async previousTransactions(
+    blockchain: string,
+    inputs: Array<{ txid: string; vout: number; value: number; script: Uint8Array }>,
+  ): Promise<Map<string, Buffer>> {
+    const txids = [...new Set(inputs.map((input) => input.txid))];
+    const raws = await mapLimit(txids, ESPLORA_CONCURRENCY, async (txid) => {
+      const hex = (await esploraText(this.proxy, blockchain, `tx/${txid}/hex`)).trim();
+      if (!/^(?:[0-9a-f]{2})+$/i.test(hex)) {
+        throw walletError(502, 'OutboundRequestFailed');
+      }
+      const raw = Buffer.from(hex, 'hex');
+      let parsed: ParsedTransaction;
+      try {
+        parsed = parseRawTransaction(raw, MAX_PREVIOUS_TRANSACTION_BYTES);
+      } catch {
+        throw walletError(502, 'OutboundRequestFailed');
+      }
+      if (parsed.txid !== txid) {
+        throw walletError(502, 'OutboundRequestFailed');
+      }
+      return { txid, raw, parsed };
+    });
+    const byTxid = new Map(raws.map((entry) => [entry.txid, entry]));
+    for (const input of inputs) {
+      const output = byTxid.get(input.txid)?.parsed.outputs[input.vout];
+      if (!output || output.value !== BigInt(input.value) || !output.script.equals(Buffer.from(input.script))) {
+        throw walletError(502, 'OutboundRequestFailed');
+      }
+    }
+    return new Map(raws.map((entry) => [entry.txid, entry.raw]));
   }
 
   /**

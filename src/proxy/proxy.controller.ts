@@ -14,7 +14,7 @@ export class ProxyController {
     const path = this.relativeEsploraPath(request.path);
     const queryIndex = request.originalUrl.indexOf('?');
     const query = queryIndex >= 0 ? request.originalUrl.slice(queryIndex) : '';
-    const result = await this.proxy.esploraGet(blockchain, path, query);
+    const result = await this.proxy.esploraPublicGet(blockchain, path, query);
     return this.writeResponse(response, result);
   }
 

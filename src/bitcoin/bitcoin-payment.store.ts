@@ -74,12 +74,13 @@ export class BitcoinPaymentStore implements OnModuleInit, OnModuleDestroy {
     return this.payments.findOneBy({ id, walletAccountId, blockchain });
   }
 
-  async markSubmitted(id: string, now: Date): Promise<void> {
+  /** Marks the account's own prepared payment as submitted; another account's id changes nothing. */
+  async markSubmitted(id: string, walletAccountId: string, now: Date): Promise<void> {
     await this.payments
       .createQueryBuilder()
       .update(BitcoinPreparedPayment)
       .set({ submittedAt: now })
-      .where('id = :id AND submitted_at IS NULL', { id })
+      .where('id = :id AND wallet_account_id = :walletAccountId AND submitted_at IS NULL', { id, walletAccountId })
       .execute();
   }
 

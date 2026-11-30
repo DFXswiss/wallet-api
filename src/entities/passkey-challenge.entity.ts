@@ -26,4 +26,8 @@ export class PasskeyChallenge {
 
   @Column({ name: 'used_at', type: 'timestamptz', nullable: true })
   usedAt: Date | null;
+
+  /** HMAC of the client bucket that began a register or authenticate ceremony; null for revocations. */
+  @Column({ name: 'client_key', type: 'text', nullable: true })
+  clientKey: string | null;
 }

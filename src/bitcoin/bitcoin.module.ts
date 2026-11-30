@@ -5,6 +5,7 @@ import { WalletConfigModule } from '../config/config.module';
 import { BitcoinPreparedPayment } from '../entities/bitcoin-prepared-payment.entity';
 import { PricesModule } from '../prices/prices.module';
 import { ProxyModule } from '../proxy/proxy.module';
+import { BalanceHistoryLimiter } from './balance-history-limiter';
 import { BitcoinBalanceHistoryController } from './bitcoin-balance-history.controller';
 import { BitcoinBalanceHistoryService } from './bitcoin-balance-history.service';
 import { BitcoinFamilyGuard } from './bitcoin-family.guard';
@@ -21,6 +22,12 @@ import { BitcoinService } from './bitcoin.service';
     PricesModule,
   ],
   controllers: [BitcoinController, BitcoinBalanceHistoryController],
-  providers: [BitcoinService, BitcoinBalanceHistoryService, BitcoinPaymentStore, BitcoinFamilyGuard],
+  providers: [
+    BitcoinService,
+    BitcoinBalanceHistoryService,
+    BalanceHistoryLimiter,
+    BitcoinPaymentStore,
+    BitcoinFamilyGuard,
+  ],
 })
 export class BitcoinModule {}

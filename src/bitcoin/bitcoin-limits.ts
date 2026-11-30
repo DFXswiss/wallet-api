@@ -21,5 +21,15 @@ export const PREPARE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 /** Unexpired, unsubmitted prepared payments per wallet account. The next prepare answers 429. */
 export const MAX_LIVE_PREPARES = 20;
 
+/**
+ * `balance-history` requests per wallet account and minute, in each running instance. One request can cost about 600
+ * Esplora requests (50 addresses, up to 4 pages each, read twice); the chart loads once per period switch, so 10 per
+ * minute serves a person and caps one session at roughly 6,000 upstream requests per minute and instance.
+ */
+export const BALANCE_HISTORY_REQUESTS_PER_WINDOW = 10;
+export const BALANCE_HISTORY_WINDOW_MS = 60 * 1000;
+/** Accounts tracked by the balance-history limiter of one instance; the least recently used one is dropped beyond. */
+export const BALANCE_HISTORY_LIMITER_MAX_ACCOUNTS = 100_000;
+
 /** Parallel Esplora requests per wallet request. */
 export const ESPLORA_CONCURRENCY = 4;

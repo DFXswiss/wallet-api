@@ -102,11 +102,17 @@ class Reader {
 }
 
 /**
- * Parses a serialized Bitcoin transaction (legacy or BIP-144 segwit). Throws 400 `TransactionInvalid` when the bytes
- * are not exactly one transaction.
+ * Upper bound for a previous transaction read from Esplora: a block holds at most 4,000,000 weight units, so no
+ * confirmed or relayed transaction is larger, standard or not.
  */
-export function parseRawTransaction(raw: Buffer): ParsedTransaction {
-  if (raw.length === 0 || raw.length > MAX_RAW_TRANSACTION_BYTES) {
+export const MAX_PREVIOUS_TRANSACTION_BYTES = 4_000_000;
+
+/**
+ * Parses a serialized Bitcoin transaction (legacy or BIP-144 segwit). Throws 400 `TransactionInvalid` when the bytes
+ * are not exactly one transaction or are longer than `maxBytes`.
+ */
+export function parseRawTransaction(raw: Buffer, maxBytes = MAX_RAW_TRANSACTION_BYTES): ParsedTransaction {
+  if (raw.length === 0 || raw.length > maxBytes) {
     throw walletError(400, 'TransactionInvalid');
   }
   try {
