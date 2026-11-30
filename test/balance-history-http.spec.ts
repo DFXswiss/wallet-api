@@ -1,0 +1,178 @@
+import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import { json } from 'express';
+import { SessionAccountService } from '../src/auth/session-account.service';
+import { SessionGuard } from '../src/auth/session.guard';
+import { BitcoinBalanceHistoryController } from '../src/bitcoin/bitcoin-balance-history.controller';
+import { BitcoinBalanceHistoryService } from '../src/bitcoin/bitcoin-balance-history.service';
+import { BitcoinFamilyGuard } from '../src/bitcoin/bitcoin-family.guard';
+import { walletError } from '../src/common/wallet-error';
+import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/common/wallet-exception.filter';
+import { WalletFamilies } from '../src/config/wallet-families';
+import { balanceSetup, stats } from './balance-history.fixtures';
+import { CHANGE, RECEIVE } from './bitcoin-service.fixtures';
+import { allFamiliesOff, allFamiliesOn } from './wallet-families.fixtures';
+
+const VALID_TOKEN = 'valid-session-token';
+
+const error = (statusCode: number, code: string) => ({ statusCode, code, message: code });
+
+async function launch(families: WalletFamilies, service: unknown, accounts: unknown): Promise<INestApplication> {
+  const moduleRef = await Test.createTestingModule({
+    controllers: [BitcoinBalanceHistoryController],
+    providers: [
+      { provide: WalletFamilies, useValue: families },
+      { provide: SessionAccountService, useValue: accounts },
+      { provide: BitcoinBalanceHistoryService, useValue: service },
+      SessionGuard,
+      BitcoinFamilyGuard,
+    ],
+  }).compile();
+  const app = moduleRef.createNestApplication({ bodyParser: false });
+  const filter = new WalletExceptionFilter();
+  app.use(json({ limit: '1mb' }));
+  app.use(walletParserErrorMiddleware(filter));
+  app.setGlobalPrefix('v1');
+  app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true, forbidNonWhitelisted: false }));
+  app.useGlobalFilters(filter);
+  await app.listen(0, '127.0.0.1');
+  return app;
+}
+
+async function post(app: INestApplication, path: string, body: unknown, token: string | null = VALID_TOKEN) {
+  const baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (token !== null) {
+    headers.authorization = `Bearer ${token}`;
+  }
+  const response = await fetch(`${baseUrl}/v1/wallet/bitcoin/${path}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
+  return {
+    status: response.status,
+    cacheControl: response.headers.get('cache-control'),
+    body: await response.json(),
+  };
+}
+
+// POST /v1/wallet/bitcoin/:blockchain/balance-history over HTTP with the real service (fake Esplora, stubbed price
+// history), the same guards as the other Bitcoin routes, and the global ValidationPipe and filter of src/main.ts.
+describe('POST /v1/wallet/bitcoin/:blockchain/balance-history', () => {
+  let app: INestApplication;
+  const accounts = {
+    requireAccountId: jest.fn(async (token: string) => {
+      if (token !== VALID_TOKEN) {
+        throw walletError(401, 'SessionInvalid');
+      }
+      return 'account';
+    }),
+  };
+  const context = balanceSetup({
+    routes: { [`address/${RECEIVE}`]: stats(0, 0), [`address/${CHANGE}`]: stats(2500, 0) },
+  });
+
+  beforeAll(async () => {
+    app = await launch(allFamiliesOn(), context.service, accounts);
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  const body = (overrides: Record<string, unknown> = {}) => ({
+    addresses: [RECEIVE, CHANGE],
+    currency: 'eur',
+    period: '1m',
+    ...overrides,
+  });
+
+  it('answers the balance history with a session and forbids caching it', async () => {
+    const response = await post(app, 'BitcoinRegtest/balance-history', body());
+    expect(response.status).toBe(200);
+    expect(response.cacheControl).toBe('no-store');
+    expect(response.body).toMatchObject({
+      blockchain: 'BitcoinRegtest',
+      currency: 'eur',
+      period: '1m',
+      testValue: true,
+      complete: true,
+    });
+    expect(response.body.points).toHaveLength(120);
+    expect(response.body.points[119]).toMatchObject({ btc: '2500', fiat: 1.25 });
+    expect(accounts.requireAccountId).toHaveBeenCalledWith(VALID_TOKEN);
+  });
+
+  it.each<[string, Record<string, unknown>, string]>([
+    ['no address', { addresses: [] }, 'AddressInvalid'],
+    ['a mainnet address', { addresses: ['bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4'] }, 'AddressInvalid'],
+    ['an unknown currency', { currency: 'btc' }, 'CurrencyInvalid'],
+    ['an upper-case currency', { currency: 'EUR' }, 'CurrencyInvalid'],
+    ['an unknown period', { period: '6m' }, 'PeriodInvalid'],
+  ])('answers 400 for %s', async (_case, overrides, code) => {
+    await expect(post(app, 'BitcoinRegtest/balance-history', body(overrides))).resolves.toMatchObject({
+      status: 400,
+      body: error(400, code),
+    });
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['a missing currency', { currency: undefined }],
+    ['a missing period', { period: undefined }],
+    ['a numeric currency', { currency: 1 }],
+    ['a null period', { period: null }],
+    ['addresses that are no array', { addresses: RECEIVE }],
+  ])('answers 400 BadRequest for %s', async (_case, overrides) => {
+    const response = await post(app, 'BitcoinRegtest/balance-history', body(overrides));
+    expect(response.status).toBe(400);
+    expect(response.body).toMatchObject({ statusCode: 400, code: 'BadRequest' });
+    expect(Array.isArray(response.body.message)).toBe(true);
+  });
+
+  it('answers 404 EsploraNotConfigured for an unknown blockchain', async () => {
+    await expect(post(app, 'Litecoin/balance-history', body())).resolves.toMatchObject({
+      status: 404,
+      body: error(404, 'EsploraNotConfigured'),
+    });
+  });
+
+  it('answers 401 SessionRequired without a session', async () => {
+    const before = context.transport.request.mock.calls.length;
+    await expect(post(app, 'BitcoinRegtest/balance-history', body(), null)).resolves.toMatchObject({
+      status: 401,
+      body: error(401, 'SessionRequired'),
+    });
+    expect(context.transport.request.mock.calls.length).toBe(before);
+  });
+
+  it('answers 401 SessionInvalid for an invalid session', async () => {
+    await expect(post(app, 'BitcoinRegtest/balance-history', body(), 'not-a-session')).resolves.toMatchObject({
+      status: 401,
+      body: error(401, 'SessionInvalid'),
+    });
+  });
+});
+
+describe('POST /v1/wallet/bitcoin/:blockchain/balance-history with the bitcoin family off', () => {
+  let app: INestApplication;
+  const accounts = { requireAccountId: jest.fn(async () => 'account') };
+  const service = { balanceHistory: jest.fn(async () => ({})) };
+
+  beforeAll(async () => {
+    app = await launch(allFamiliesOff(), service, accounts);
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  const request = { addresses: [RECEIVE], currency: 'chf', period: '1d' };
+
+  it.each([VALID_TOKEN, null, 'not-a-session'])('answers 403 before the session check (token %s)', async (token) => {
+    const response = await post(app, 'BitcoinRegtest/balance-history', request, token);
+    expect(response).toMatchObject({ status: 403, body: error(403, 'WalletFamilyDisabled') });
+    expect(accounts.requireAccountId).not.toHaveBeenCalled();
+    expect(service.balanceHistory).not.toHaveBeenCalled();
+  });
+});
