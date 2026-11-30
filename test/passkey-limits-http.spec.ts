@@ -1,4 +1,4 @@
-import { INestApplication } from '@nestjs/common';
+import { INestApplication, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { json } from 'express';
@@ -161,7 +161,7 @@ describe('per-client limit of POST register/begin and authenticate/begin', () =>
   });
 
   it('answers 429 to a client at its limit and keeps serving other clients', async () => {
-    const clientA = { 'cf-connecting-ip': '203.0.113.7' };
+    const clientA = { 'cf-connecting-ip': '81.2.69.7' };
     for (let index = 0; index < MAX_LIVE_CHALLENGES_PER_CLIENT; index += 1) {
       const path = index % 2 === 0 ? 'register/begin' : 'authenticate/begin';
       await expect(post(app, path, clientA)).resolves.toMatchObject({ status: 200 });
@@ -169,24 +169,24 @@ describe('per-client limit of POST register/begin and authenticate/begin', () =>
     await expect(post(app, 'register/begin', clientA)).resolves.toEqual({ status: 429, body: limited });
     await expect(post(app, 'authenticate/begin', clientA)).resolves.toEqual({ status: 429, body: limited });
     // The same client behind a proxy that does not set CF-Connecting-IP, and written IPv4-mapped.
-    await expect(post(app, 'authenticate/begin', { 'x-forwarded-for': '203.0.113.7, 10.0.0.2' })).resolves.toEqual({
+    await expect(post(app, 'authenticate/begin', { 'x-forwarded-for': '81.2.69.7, 10.0.0.2' })).resolves.toEqual({
       status: 429,
       body: limited,
     });
-    await expect(post(app, 'register/begin', { 'cf-connecting-ip': '::FFFF:203.0.113.7' })).resolves.toEqual({
+    await expect(post(app, 'register/begin', { 'cf-connecting-ip': '::FFFF:81.2.69.7' })).resolves.toEqual({
       status: 429,
       body: limited,
     });
     // Another address of the same IPv6 /64 counts for the same client; another /64 does not.
-    const v6 = (suffix: string) => ({ 'cf-connecting-ip': `2001:db8:1:2::${suffix}` });
+    const v6 = (suffix: string) => ({ 'cf-connecting-ip': `2a01:4f8:1:2::${suffix}` });
     for (let index = 0; index < MAX_LIVE_CHALLENGES_PER_CLIENT; index += 1) {
       await expect(post(app, 'authenticate/begin', v6(String(index + 1)))).resolves.toMatchObject({ status: 200 });
     }
     await expect(post(app, 'register/begin', v6('ffff'))).resolves.toEqual({ status: 429, body: limited });
-    await expect(post(app, 'register/begin', { 'cf-connecting-ip': '2001:db8:1:3::1' })).resolves.toMatchObject({
+    await expect(post(app, 'register/begin', { 'cf-connecting-ip': '2a01:4f8:1:3::1' })).resolves.toMatchObject({
       status: 200,
     });
-    await expect(post(app, 'register/begin', { 'cf-connecting-ip': '198.51.100.1' })).resolves.toMatchObject({
+    await expect(post(app, 'register/begin', { 'cf-connecting-ip': '81.2.70.1' })).resolves.toMatchObject({
       status: 200,
     });
     // The database holds keys, not addresses.
@@ -199,7 +199,7 @@ describe('per-client limit of POST register/begin and authenticate/begin', () =>
 
   it('answers 429 to an IPv6 /48 at its network limit, whichever /64 of it asks', async () => {
     const site = (subnet: number, host: number) => ({
-      'cf-connecting-ip': `2001:db8:9:${subnet.toString(16)}::${host.toString(16)}`,
+      'cf-connecting-ip': `2a01:4f8:9:${subnet.toString(16)}::${host.toString(16)}`,
     });
     const subnets = MAX_LIVE_CHALLENGES_PER_NETWORK / MAX_LIVE_CHALLENGES_PER_CLIENT;
     for (let subnet = 1; subnet <= subnets; subnet += 1) {
@@ -209,7 +209,7 @@ describe('per-client limit of POST register/begin and authenticate/begin', () =>
     }
     await expect(post(app, 'register/begin', site(subnets + 1, 1))).resolves.toEqual({ status: 429, body: limited });
     await expect(post(app, 'register/begin', site(0xffff, 1))).resolves.toEqual({ status: 429, body: limited });
-    await expect(post(app, 'register/begin', { 'cf-connecting-ip': '2001:db8:a::1' })).resolves.toMatchObject({
+    await expect(post(app, 'register/begin', { 'cf-connecting-ip': '2a01:4f8:a::1' })).resolves.toMatchObject({
       status: 200,
     });
     const networkKeys = new Set(store.rows.map((row) => row.clientNetworkKey).filter((key) => key !== null));
@@ -218,8 +218,22 @@ describe('per-client limit of POST register/begin and authenticate/begin', () =>
     }
   });
 
+  it('counts requests without a public client address against the global cap only and warns once', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      // No forwarding headers: the socket address is the local test client, which is not public.
+      for (let index = 0; index < MAX_LIVE_CHALLENGES_PER_CLIENT + 5; index += 1) {
+        await expect(post(app, 'authenticate/begin', {})).resolves.toMatchObject({ status: 200 });
+      }
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][0]).toMatch(/without a public client address/);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('lets a client begin again once its challenges expired', async () => {
-    const client = { 'cf-connecting-ip': '192.0.2.44' };
+    const client = { 'cf-connecting-ip': '81.2.71.44' };
     for (let index = 0; index < MAX_LIVE_CHALLENGES_PER_CLIENT; index += 1) {
       await post(app, 'authenticate/begin', client);
     }
@@ -242,13 +256,13 @@ describe('per-account limit of POST revoke/begin', () => {
   });
 
   it('answers 429 to an account at its limit and still serves another account', async () => {
-    const accountA = { authorization: 'Bearer account-a', 'cf-connecting-ip': '203.0.113.9' };
+    const accountA = { authorization: 'Bearer account-a', 'cf-connecting-ip': '81.2.69.9' };
     for (let index = 0; index < MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT; index += 1) {
       await expect(post(app, 'revoke/begin', accountA)).resolves.toMatchObject({ status: 200 });
     }
     await expect(post(app, 'revoke/begin', accountA)).resolves.toEqual({ status: 429, body: limited });
     await expect(
-      post(app, 'revoke/begin', { authorization: 'Bearer account-b', 'cf-connecting-ip': '203.0.113.9' }),
+      post(app, 'revoke/begin', { authorization: 'Bearer account-b', 'cf-connecting-ip': '81.2.69.9' }),
     ).resolves.toMatchObject({ status: 200 });
     expect(store.rows.every((row) => row.purpose === 'revoke' && row.clientKey === null)).toBe(true);
   });

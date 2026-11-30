@@ -33,6 +33,8 @@ export type ParsedTransaction = {
   outputs: ParsedOutput[];
   /** Double SHA-256 of the serialization without witness data, in display order. */
   txid: string;
+  /** The serialization without the segwit marker, flag, and witnesses; the preimage of `txid`. */
+  withoutWitness: Buffer;
 };
 
 class Reader {
@@ -172,7 +174,15 @@ export function parseRawTransaction(raw: Buffer, maxBytes = MAX_RAW_TRANSACTION_
       raw.subarray(bodyStart, bodyEnd),
       raw.subarray(raw.length - 4),
     ]);
-    return { version, locktime, segwit, inputs, outputs, txid: txidFromSerialization(withoutWitness) };
+    return {
+      version,
+      locktime,
+      segwit,
+      inputs,
+      outputs,
+      txid: txidFromSerialization(withoutWitness),
+      withoutWitness,
+    };
   } catch (error) {
     if (error && typeof error === 'object' && 'getStatus' in error) {
       throw error;

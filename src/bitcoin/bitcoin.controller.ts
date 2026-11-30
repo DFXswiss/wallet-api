@@ -8,6 +8,7 @@ import { BITCOIN_NETWORKS } from './bitcoin-network';
 import { BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } from './bitcoin-prepare.dto';
 import { BitcoinSubmitRequestDto, BitcoinSubmitResponseDto } from './bitcoin-submit.dto';
 import { BitcoinService } from './bitcoin.service';
+import { PrepareLimiter } from './prepare-limiter';
 
 // The `blockchain` path parameter of every route. `@ApiParam` is a method decorator in this @nestjs/swagger version,
 // so each route carries it.
@@ -25,7 +26,10 @@ const BlockchainParam = () =>
 @UseGuards(BitcoinFamilyGuard, SessionGuard)
 @Controller('wallet/bitcoin/:blockchain')
 export class BitcoinController {
-  constructor(private readonly bitcoin: BitcoinService) {}
+  constructor(
+    private readonly bitcoin: BitcoinService,
+    private readonly prepares: PrepareLimiter,
+  ) {}
 
   @Post('account')
   @HttpCode(200)
@@ -51,6 +55,8 @@ export class BitcoinController {
     @Param('blockchain') blockchain: string,
     @Body() dto: BitcoinPrepareRequestDto,
   ) {
+    // After the guards and the ValidationPipe, before any service check: every such request uses the budget.
+    this.prepares.take(request.walletAccountId as string);
     return this.bitcoin.prepare(request.walletAccountId, blockchain, dto);
   }
 

@@ -33,10 +33,33 @@ export const BALANCE_HISTORY_WINDOW_MS = 60 * 1000;
 export const BALANCE_HISTORY_LIMITER_MAX_ACCOUNTS = 100_000;
 
 /**
- * Bytes of all previous transactions one prepare puts into the PSBT (`nonWitnessUtxo`). Anyone can pay a wallet from a
- * large transaction, and a prepare spends up to 200 inputs; beyond this the prepare answers 422 `PsbtTooLarge`.
+ * Bytes (without witness data) of all previous transactions one prepare puts into the PSBT (`nonWitnessUtxo`); beyond
+ * this the prepare answers 422 `PsbtTooLarge`. Anyone can pay a wallet from a large transaction, and a prepare spends
+ * up to 200 inputs. The bound keeps the signed PSBT within the `psbt` limit of submit (`MAX_PSBT_BASE64_LENGTH`,
+ * 750,000 decoded bytes): with at most {@link PSBT_BYTES_PER_INPUT} per input and {@link PSBT_FIXED_BYTES} besides,
+ * a signed PSBT of 200 inputs stays below it (checked by a test).
  */
-export const MAX_PREVIOUS_TRANSACTIONS_BYTES = 5_000_000;
+export const MAX_PREVIOUS_TRANSACTIONS_BYTES = 600_000;
+
+/**
+ * Upper bound of the bytes a signed PSBT spends on one P2WPKH input apart from its previous transaction: the outpoint
+ * and sequence in the unsigned transaction (41), `witnessUtxo` (about 40), and the final witness or a partial
+ * signature with its key (about 115), each with its PSBT key and length bytes.
+ */
+export const PSBT_BYTES_PER_INPUT = 300;
+
+/** Upper bound of the rest of a signed PSBT: header, version, lock time, counts, and two outputs. */
+export const PSBT_FIXED_BYTES = 1_000;
+
+/**
+ * `prepare` requests per wallet account and minute, in each running instance. Each one reads the UTXOs of up to 50
+ * addresses and up to {@link MAX_PREVIOUS_TRANSACTIONS_BYTES} of previous transactions from Esplora before anything is
+ * stored or counted against {@link MAX_LIVE_PREPARES}; a person sends a few per payment.
+ */
+export const PREPARE_REQUESTS_PER_WINDOW = 10;
+export const PREPARE_WINDOW_MS = 60 * 1000;
+/** Accounts tracked by the prepare limiter of one instance; the least recently used one is dropped beyond. */
+export const PREPARE_LIMITER_MAX_ACCOUNTS = 100_000;
 
 /** Parallel Esplora requests per wallet request. */
 export const ESPLORA_CONCURRENCY = 4;

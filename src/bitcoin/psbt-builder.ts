@@ -29,20 +29,15 @@ export type PsbtOutput = {
 };
 
 export type UnsignedPayment = {
-  /** BIP-174 PSBT (version 0), base64. */
+  /** BIP-174 PSBT (version 0), base64, for the device: every input with `witnessUtxo` and `nonWitnessUtxo`. */
   psbt: string;
+  /** The same PSBT without `nonWitnessUtxo`, to store: the previous transactions are only needed for signing. */
+  storedPsbt: string;
   /** The txid of the transaction; for P2WPKH inputs it does not change when the device signs. */
   txid: string;
 };
 
-/**
- * Builds the unsigned PSBT. Every input carries its `witnessUtxo` (script and amount), which is what a BIP-143 signer
- * needs, and its `nonWitnessUtxo` (the full previous transaction), so the signer can verify that amount against the
- * txid instead of trusting it. No BIP-32 derivation is included: the device knows its paths and finds the key by the
- * input's address. The caller checks that each previous transaction matches its input (txid, output value, script):
- * btc-signer compares them only when it signs.
- */
-export function buildUnsignedPayment(inputs: PsbtInput[], outputs: PsbtOutput[], sequence: number): UnsignedPayment {
+function psbtOf(inputs: PsbtInput[], outputs: PsbtOutput[], sequence: number, withPrevious: boolean): string {
   const tx = new btc.Transaction({ version: TX_VERSION, lockTime: TX_LOCKTIME });
   for (const input of inputs) {
     tx.addInput({
@@ -51,14 +46,26 @@ export function buildUnsignedPayment(inputs: PsbtInput[], outputs: PsbtOutput[],
       index: input.vout,
       sequence,
       witnessUtxo: { script: input.script, amount: BigInt(input.value) },
-      nonWitnessUtxo: input.previousTransaction,
+      ...(withPrevious ? { nonWitnessUtxo: input.previousTransaction } : {}),
     });
   }
   for (const output of outputs) {
     tx.addOutput({ script: output.script, amount: BigInt(output.value) });
   }
+  return Buffer.from(tx.toPSBT()).toString('base64');
+}
+
+/**
+ * Builds the unsigned PSBT. Every input carries its `witnessUtxo` (script and amount), which is what a BIP-143 signer
+ * needs, and its `nonWitnessUtxo` (the previous transaction), so the signer can verify that amount against the txid
+ * instead of trusting it. No BIP-32 derivation is included: the device knows its paths and finds the key by the
+ * input's address. The caller checks that each previous transaction matches its input (txid, output value, script):
+ * btc-signer compares them only when it signs.
+ */
+export function buildUnsignedPayment(inputs: PsbtInput[], outputs: PsbtOutput[], sequence: number): UnsignedPayment {
   return {
-    psbt: Buffer.from(tx.toPSBT()).toString('base64'),
+    psbt: psbtOf(inputs, outputs, sequence, true),
+    storedPsbt: psbtOf(inputs, outputs, sequence, false),
     txid: unsignedTxid(inputs, outputs, sequence),
   };
 }

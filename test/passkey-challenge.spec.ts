@@ -272,15 +272,30 @@ describe('single-use passkey challenges', () => {
   });
 
   it.each<[string, string | null, ClientKeys | null]>([
-    ['register', null, null],
+    ['register', null, { key: '', networkKey: null }],
     ['authenticate', null, { key: '', networkKey: null }],
     ['revoke', null, CLIENT_A],
     ['revoke', '', null],
   ])('refuses a %s challenge without its owner before any database access', async (purpose, account, client) => {
     const events: string[] = [];
     const service = storeService(challengeRepository(events, [], {}));
-    await expect((service as any).storeChallenge('abc', purpose, account, client)).rejects.toThrow(/needs its/);
+    await expect((service as any).storeChallenge('abc', purpose, account, client)).rejects.toThrow(/needs/);
     expect(events).toEqual([]);
+  });
+
+  it('counts a ceremony without a known client against the global cap only', async () => {
+    const events: string[] = [];
+    const saved: SavedChallenge[] = [];
+    const service = storeService(challengeRepository(events, saved, { anonymous: MAX_LIVE_CHALLENGES - 1 }));
+    await expect((service as any).storeChallenge('abc', 'authenticate', null, null, 'id')).resolves.toMatchObject({
+      id: 'id',
+      clientKey: null,
+      clientNetworkKey: null,
+    });
+    expect(events).toEqual(['lock', 'sweep', 'count:global', 'save']);
+    const full = storeService(challengeRepository([], [], { anonymous: MAX_LIVE_CHALLENGES }));
+    const error = await captureError((full as any).storeChallenge('abc', 'register', null, null));
+    expect(error.getStatus()).toBe(429);
   });
 
   it('passes the client key of the request to register and authenticate', async () => {

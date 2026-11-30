@@ -192,36 +192,54 @@ message }` like every wallet error):
 | Limit                                   | Routes                                           | Live challenges |
 | --------------------------------------- | ------------------------------------------------ | --------------- |
 | Per client (see "Client address" below) | `POST register/begin`, `POST authenticate/begin` | 20              |
-| Per IPv6 /48 network of the client      | `POST register/begin`, `POST authenticate/begin` | 100             |
+| Per IPv6 /48 network of the client      | `POST register/begin`, `POST authenticate/begin` | 500             |
 | Per wallet account                      | `POST revoke/begin`                              | 5               |
-| Global, last guard for the table size   | register and authenticate together               | 1000            |
+| Global, last guard for the table size   | register and authenticate together               | 10,000          |
 | Global, last guard for the table size   | `POST revoke/begin`                              | 1000            |
 
 A register or authenticate begin is checked against its client, then (IPv6 only) its /48 network, then the global
-cap of 1000; a revoke begin against its account, then the global revoke cap of 1000. One login or registration needs
-one begin and a retry a second; 20 per client in 10 minutes leaves room for several people behind one NAT. One
-subscriber or site often holds a whole IPv6 /56 or /48 (256 or 65,536 /64 prefixes), so a /48 is held at 100 (five
-/64 clients at their limit). Filling the global cap of 1000 therefore needs at least 50 IPv4 addresses or 10 IPv6 /48
+cap of 10,000; a revoke begin against its account, then the global revoke cap of 1000. Without a public client
+address (see below) a register or authenticate begin is checked against the global cap only.
+
+One login or registration needs one begin and a retry a second; 20 per client in 10 minutes leaves room for several
+people behind one NAT. A fixed-line subscriber or a site often holds a whole IPv6 /56 or /48 (256 or 65,536 /64
+prefixes), so a /48 is held at 500 (25 /64 clients at their limit). The trade-off: a mobile carrier may hand single
+/64s of one /48 to many unrelated devices, which then share these 500; one of them needs 500 begins within 10 minutes
+to block the others of that /48. Filling the global cap of 10,000 needs at least 500 IPv4 addresses or 20 IPv6 /48
 networks instead of one client at 1.7 requests per second. An attacker who controls that many addresses (for example
-a botnet) can still fill it for 10 minutes; the global cap stays as the last guard for the table size. One revocation
-needs one challenge, so 5 per account allow retries, and one account can no longer fill the global revocation cap:
-that needs 200 accounts, each with its own passkey. Anonymous ceremonies cannot fill the revocation cap. Diagnostics accept a missing session. Rows older than 24 hours are deleted, and a further row
-is refused with 429 `DiagnosticRateLimited` once 500 remain. An EVM JSON-RPC batch of more than 16 calls is refused
-before any upstream request.
+a botnet) can still fill it for 10 minutes; the global cap stays as the last guard for the table size.
+
+One revocation needs one challenge, so 5 per account allow retries, and one account can no longer fill the global
+revocation cap: that needs 200 accounts, each with its own passkey. Anonymous ceremonies cannot fill the revocation
+cap.
+
+Diagnostics accept a missing session. Rows older than 24 hours are deleted, and a further row is refused with 429
+`DiagnosticRateLimited` once 500 remain. An EVM JSON-RPC batch of more than 16 calls is refused before any upstream
+request.
 
 ### Client address
 
 Wallet API runs behind Cloudflare Tunnel, then front-api; front-api passes `CF-Connecting-IP` through unchanged. The
 client address is found like in the DFX API (`getVerifiedIp`): `CF-Connecting-IP` when it is an IP address, else the
-rightmost public address of `X-Forwarded-For`, else the socket address. Two differences to the DFX API, because this
-address keys a limit: an IPv4-mapped address (`::ffff:a.b.c.d`, from any of the three sources) counts as its IPv4
-address, and the non-public ranges skipped in `X-Forwarded-For` are complete (0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10,
-127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, `::`, `::1`, fc00::/7, fe80::/10). This relies on
-Cloudflare Tunnel being the only way to the origin; a client that reaches the origin directly can choose its address.
-The per-client limit counts an IPv4 address on its own and an IPv6 address by its /64 prefix, since one subscriber
-usually holds a whole /64; an IPv6 client is also counted in its /48 network. The database stores only an HMAC-SHA256
-of each bucket (`passkey_challenge.client_key` and `client_network_key`), under a key derived from
-`WALLET_SESSION_SECRET`, and deletes them with the expired challenge.
+rightmost public address of `X-Forwarded-For`, else the socket address. Differences to the DFX API, because this
+address keys a limit:
+
+- Every source is normalized the same way: `[...]` brackets, a port, and an IPv6 zone (`%eth0`) are dropped, and an
+  IPv4-mapped IPv6 address (`::ffff:a.b.c.d` or `::ffff:a00:1`, any case) counts as its IPv4 address.
+- Whether an address is public is decided on the parsed address, not on its spelling. These ranges are not public:
+  0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24,
+  192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4, `::/128`, `::1/128`,
+  2001:db8::/32, fc00::/7, fe80::/10, fec0::/10, and ff00::/8. They are skipped in `X-Forwarded-For`.
+- When the address found is not public (for example front-api's own socket address because `CF-Connecting-IP` did
+  not arrive), all requests would share one bucket. Such a request is then counted against the global cap only, and a
+  warning is logged at most once a minute.
+
+This relies on Cloudflare Tunnel being the only way to the origin; a client that reaches the origin directly can
+choose its address. The per-client limit counts an IPv4 address on its own and an IPv6 address by its /64 prefix,
+since one subscriber usually holds a whole /64; an IPv6 client is also counted in its /48 network. The database stores
+only an HMAC-SHA256 of each bucket (`passkey_challenge.client_key` and `client_network_key`), under a key derived from
+`WALLET_SESSION_SECRET` (the service does not start without one of at least 32 characters), and deletes them with the
+expired challenge.
 
 ## Browser access (CORS)
 
@@ -351,11 +369,11 @@ The total balance of the given addresses over time, valued in fiat, for the wall
 - The answer carries `Cache-Control: no-store`.
 
 One request can cost about 600 Esplora requests: two attempts, each reading for 50 addresses the stats, up to 4
-pages, and the stats again, plus the chain tip before and after. Each wallet account
-may therefore send 10 requests per minute (a sliding window); the next one answers 429 `BalanceHistoryRateLimited`
-without any Esplora or price request. The budget is kept in the memory of each running instance, so with several
-instances an account can get up to 10 per minute from each, and it starts empty after a restart. Every request that
-passes the session check and the JSON type check uses the budget, also one that is then refused with 400 or 404.
+pages, and the stats again, plus the chain tip before and after. Each wallet account may therefore send 10 requests
+per minute (a sliding window); the next one answers 429 `BalanceHistoryRateLimited` without any Esplora or price
+request. The budget is kept in the memory of each running instance, so with several instances an account can get up
+to 10 per minute from each, and it starts empty after a restart. Every request that passes the session check and the
+JSON type check uses the budget, also one that is then refused with 400 or 404.
 
 The checks run in this order: the per-account budget, blockchain, `addresses`, `currency`, `period`, price history
 source; only then are Esplora and the price history source asked. A failure of either answers an error and no points.
@@ -408,15 +426,24 @@ estimate for the signed transaction.
 
 Response 201: `{ prepareId, expiresAt, blockchain, psbt, txid, destination, amount, fee, feeRate, change,
 changeAddress, changeAddedToFee, vsize, rbf, totalInput, uneconomicalUtxos, inputs[], outputs[] }`. `psbt` is an
-unsigned BIP-174 PSBT in base64, version 2, lock time 0; every input carries `witnessUtxo`, `nonWitnessUtxo` (the full
-previous transaction, read from Esplora `tx/:txid/hex` once per txid), and no BIP-32 derivation. With
-`nonWitnessUtxo` the device can check each input amount against the txid instead of trusting it; with
-DFXswiss/packages#278, @dfx.swiss/wallet refuses an input without it. Before the PSBT is built, each previous
-transaction must have the requested txid and pay exactly the UTXO's value to the wallet address's script at `vout`;
-otherwise prepare answers 502 `OutboundRequestFailed` and stores nothing. A previous transaction may be up to
-4,000,000 bytes, and all previous transactions of one prepare together up to 5,000,000 bytes (else 422
-`PsbtTooLarge`). A PSBT can therefore be much larger than the transaction it pays: submit the signed transaction as
-`transactionHex` when the signed PSBT would be over the `psbt` limit of `submit`.
+unsigned BIP-174 PSBT in base64, version 2, lock time 0; every input carries `witnessUtxo`, `nonWitnessUtxo` (the
+previous transaction without witness data, read from Esplora `tx/:txid/hex` once per txid), and no BIP-32
+derivation. With `nonWitnessUtxo` the device can check each input amount against the txid instead of trusting it;
+with DFXswiss/packages#278, @dfx.swiss/wallet refuses an input without it. The witness is left out because neither the
+txid nor the outputs depend on it.
+
+Before the PSBT is built, each previous transaction must have the requested txid and pay exactly the UTXO's value to
+the wallet address's script at `vout`; otherwise prepare answers 502 `OutboundRequestFailed`. A previous transaction
+may be up to 4,000,000 bytes as read; without witness data, the previous transactions of one prepare may add up to
+600,000 bytes, else 422 `PsbtTooLarge`. Reads run in parallel, so when one input exceeds the sum and another is
+malformed, either answer can come first. Nothing is stored in these cases. The bound keeps a signed PSBT of up to 200
+inputs within the `psbt` limit of `submit` (1,000,000 base64 characters). The stored prepared payment keeps the PSBT
+without the previous transactions.
+
+Each wallet account may send 10 prepares per minute (a sliding window, in each running instance, like
+`balance-history`); the next one answers 429 `PrepareRateLimited` before any Esplora request. Every request that
+passes the session check and the JSON type check uses this budget, also one that then fails.
+
 `inputs[]` are `{ txid, vout, value, address }` in transaction order; the device signs input `i` with the key of
 `inputs[i].address`. `outputs[]` are `{ address, value, kind }` in transaction order, `kind` being `destination` or
 `change`. The prepared payment can be submitted for 10 minutes.
@@ -439,8 +466,9 @@ Errors:
 - 404 `EsploraNotConfigured`: unknown or unconfigured `:blockchain`.
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`, `PsbtTooLarge` (the
-  previous transactions of the selected inputs add up to more than 5,000,000 bytes).
-- 429 `PrepareRateLimited`: 20 unexpired, unsubmitted prepared payments per wallet.
+  previous transactions of the selected inputs add up to more than 600,000 bytes without witness data).
+- 429 `PrepareRateLimited`: 20 unexpired, unsubmitted prepared payments per wallet, or 10 prepares in the last minute
+  from the wallet account to this instance.
 - 502 `OutboundRequestFailed`: Esplora failed or answered something malformed, including a previous transaction that
   does not match its input.
 - 503 `FeeEstimatesUnavailable`: `feeRate` was chosen and no estimate is available (see `GET fees`).
