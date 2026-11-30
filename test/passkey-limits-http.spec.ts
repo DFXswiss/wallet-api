@@ -12,6 +12,7 @@ import { PasskeyConfiguredGuard } from '../src/passkey/passkey-configured.guard'
 import { PasskeyController } from '../src/passkey/passkey.controller';
 import {
   MAX_LIVE_CHALLENGES_PER_CLIENT,
+  MAX_LIVE_CHALLENGES_PER_NETWORK,
   MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT,
   PasskeyService,
 } from '../src/passkey/passkey.service';
@@ -22,6 +23,7 @@ type Row = {
   purpose: string;
   walletAccountId: string | null;
   clientKey: string | null;
+  clientNetworkKey: string | null;
   expiresAt: Date;
 };
 
@@ -70,6 +72,7 @@ function memoryChallenges() {
               row.expiresAt > params.now &&
               (clause.includes('purpose = :purpose') ? row.purpose === 'revoke' : row.purpose !== 'revoke') &&
               (!clause.includes('client_key') || row.clientKey === params.clientKey) &&
+              (!clause.includes('client_network_key') || row.clientNetworkKey === params.clientNetworkKey) &&
               (!clause.includes('wallet_account_id') || row.walletAccountId === params.walletAccountId),
           ).length,
       };
@@ -165,8 +168,12 @@ describe('per-client limit of POST register/begin and authenticate/begin', () =>
     }
     await expect(post(app, 'register/begin', clientA)).resolves.toEqual({ status: 429, body: limited });
     await expect(post(app, 'authenticate/begin', clientA)).resolves.toEqual({ status: 429, body: limited });
-    // The same client behind a proxy that does not set CF-Connecting-IP.
+    // The same client behind a proxy that does not set CF-Connecting-IP, and written IPv4-mapped.
     await expect(post(app, 'authenticate/begin', { 'x-forwarded-for': '203.0.113.7, 10.0.0.2' })).resolves.toEqual({
+      status: 429,
+      body: limited,
+    });
+    await expect(post(app, 'register/begin', { 'cf-connecting-ip': '::FFFF:203.0.113.7' })).resolves.toEqual({
       status: 429,
       body: limited,
     });
@@ -186,6 +193,27 @@ describe('per-client limit of POST register/begin and authenticate/begin', () =>
     const keys = new Set(store.rows.map((row) => row.clientKey));
     expect(keys.size).toBe(4);
     for (const key of keys) {
+      expect(key).toMatch(/^[0-9a-f]{64}$/);
+    }
+  });
+
+  it('answers 429 to an IPv6 /48 at its network limit, whichever /64 of it asks', async () => {
+    const site = (subnet: number, host: number) => ({
+      'cf-connecting-ip': `2001:db8:9:${subnet.toString(16)}::${host.toString(16)}`,
+    });
+    const subnets = MAX_LIVE_CHALLENGES_PER_NETWORK / MAX_LIVE_CHALLENGES_PER_CLIENT;
+    for (let subnet = 1; subnet <= subnets; subnet += 1) {
+      for (let host = 1; host <= MAX_LIVE_CHALLENGES_PER_CLIENT; host += 1) {
+        await expect(post(app, 'authenticate/begin', site(subnet, host))).resolves.toMatchObject({ status: 200 });
+      }
+    }
+    await expect(post(app, 'register/begin', site(subnets + 1, 1))).resolves.toEqual({ status: 429, body: limited });
+    await expect(post(app, 'register/begin', site(0xffff, 1))).resolves.toEqual({ status: 429, body: limited });
+    await expect(post(app, 'register/begin', { 'cf-connecting-ip': '2001:db8:a::1' })).resolves.toMatchObject({
+      status: 200,
+    });
+    const networkKeys = new Set(store.rows.map((row) => row.clientNetworkKey).filter((key) => key !== null));
+    for (const key of networkKeys) {
       expect(key).toMatch(/^[0-9a-f]{64}$/);
     }
   });

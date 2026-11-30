@@ -186,20 +186,26 @@ hosts `stg.app.dfx.swiss` and `dev.app.dfx.swiss` are under `app.dfx.swiss` and 
 Session tokens are HMAC-signed JWTs with issuer `wallet-api`, audience `wallet`, and a 12-hour lifetime. Revoking a
 credential locks that row before the clock is read. The same timestamp invalidates tokens issued in that second or
 earlier. A successful finish deletes the challenge. Storing a challenge deletes expired rows. A challenge lives 10
-minutes. The limits on live challenges, checked in this order, each refuse the insert with 429
-`ChallengeRateLimited` (`{ statusCode, code, message }` like every wallet error):
+minutes. Each limit on live challenges refuses the insert with 429 `ChallengeRateLimited` (`{ statusCode, code,
+message }` like every wallet error):
 
 | Limit                                   | Routes                                           | Live challenges |
 | --------------------------------------- | ------------------------------------------------ | --------------- |
 | Per client (see "Client address" below) | `POST register/begin`, `POST authenticate/begin` | 20              |
+| Per IPv6 /48 network of the client      | `POST register/begin`, `POST authenticate/begin` | 100             |
 | Per wallet account                      | `POST revoke/begin`                              | 5               |
-| Global, last guard for the table size   | register and authenticate together; revoke alone | 1000 each       |
+| Global, last guard for the table size   | register and authenticate together               | 1000            |
+| Global, last guard for the table size   | `POST revoke/begin`                              | 1000            |
 
-One login or registration needs one begin and a retry a second; 20 per client in 10 minutes leaves room for several
-people behind one NAT, and filling the global cap of 1000 needs at least 50 client buckets instead of one client at
-1.7 requests per second. One revocation needs one challenge, so 5 per account allow retries, and one account can no
-longer fill the global revocation cap: that needs 200 accounts, each with its own passkey. Anonymous ceremonies cannot
-fill the revocation cap. Diagnostics accept a missing session. Rows older than 24 hours are deleted, and a further row
+A register or authenticate begin is checked against its client, then (IPv6 only) its /48 network, then the global
+cap of 1000; a revoke begin against its account, then the global revoke cap of 1000. One login or registration needs
+one begin and a retry a second; 20 per client in 10 minutes leaves room for several people behind one NAT. One
+subscriber or site often holds a whole IPv6 /56 or /48 (256 or 65,536 /64 prefixes), so a /48 is held at 100 (five
+/64 clients at their limit). Filling the global cap of 1000 therefore needs at least 50 IPv4 addresses or 10 IPv6 /48
+networks instead of one client at 1.7 requests per second. An attacker who controls that many addresses (for example
+a botnet) can still fill it for 10 minutes; the global cap stays as the last guard for the table size. One revocation
+needs one challenge, so 5 per account allow retries, and one account can no longer fill the global revocation cap:
+that needs 200 accounts, each with its own passkey. Anonymous ceremonies cannot fill the revocation cap. Diagnostics accept a missing session. Rows older than 24 hours are deleted, and a further row
 is refused with 429 `DiagnosticRateLimited` once 500 remain. An EVM JSON-RPC batch of more than 16 calls is refused
 before any upstream request.
 
@@ -207,11 +213,15 @@ before any upstream request.
 
 Wallet API runs behind Cloudflare Tunnel, then front-api; front-api passes `CF-Connecting-IP` through unchanged. The
 client address is found like in the DFX API (`getVerifiedIp`): `CF-Connecting-IP` when it is an IP address, else the
-rightmost non-private address of `X-Forwarded-For`, else the socket address. This relies on Cloudflare Tunnel being
-the only way to the origin; a client that reaches the origin directly can choose its address. The per-client limit
-counts an IPv4 address on its own and an IPv6 address by its /64 prefix, since one subscriber usually holds a whole
-/64. The database stores only an HMAC-SHA256 of that bucket (`passkey_challenge.client_key`), under a key derived from
-`WALLET_SESSION_SECRET`, and deletes it with the expired challenge.
+rightmost public address of `X-Forwarded-For`, else the socket address. Two differences to the DFX API, because this
+address keys a limit: an IPv4-mapped address (`::ffff:a.b.c.d`, from any of the three sources) counts as its IPv4
+address, and the non-public ranges skipped in `X-Forwarded-For` are complete (0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10,
+127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, `::`, `::1`, fc00::/7, fe80::/10). This relies on
+Cloudflare Tunnel being the only way to the origin; a client that reaches the origin directly can choose its address.
+The per-client limit counts an IPv4 address on its own and an IPv6 address by its /64 prefix, since one subscriber
+usually holds a whole /64; an IPv6 client is also counted in its /48 network. The database stores only an HMAC-SHA256
+of each bucket (`passkey_challenge.client_key` and `client_network_key`), under a key derived from
+`WALLET_SESSION_SECRET`, and deletes them with the expired challenge.
 
 ## Browser access (CORS)
 
@@ -340,7 +350,8 @@ The total balance of the given addresses over time, valued in fiat, for the wall
   the BTC mainnet price. It is `false` on `Bitcoin`.
 - The answer carries `Cache-Control: no-store`.
 
-One request can cost about 600 Esplora requests (50 addresses, up to 4 pages each, read twice). Each wallet account
+One request can cost about 600 Esplora requests: two attempts, each reading for 50 addresses the stats, up to 4
+pages, and the stats again, plus the chain tip before and after. Each wallet account
 may therefore send 10 requests per minute (a sliding window); the next one answers 429 `BalanceHistoryRateLimited`
 without any Esplora or price request. The budget is kept in the memory of each running instance, so with several
 instances an account can get up to 10 per minute from each, and it starts empty after a restart. Every request that
@@ -399,12 +410,13 @@ Response 201: `{ prepareId, expiresAt, blockchain, psbt, txid, destination, amou
 changeAddress, changeAddedToFee, vsize, rbf, totalInput, uneconomicalUtxos, inputs[], outputs[] }`. `psbt` is an
 unsigned BIP-174 PSBT in base64, version 2, lock time 0; every input carries `witnessUtxo`, `nonWitnessUtxo` (the full
 previous transaction, read from Esplora `tx/:txid/hex` once per txid), and no BIP-32 derivation. With
-`nonWitnessUtxo` the device can check each input amount against the txid instead of trusting it; @dfx.swiss/wallet
-refuses an input without it. Before the PSBT is built, each previous transaction must have the requested txid and pay
-exactly the UTXO's value to the wallet address's script at `vout`; otherwise prepare answers 502
-`OutboundRequestFailed` and stores nothing. A previous transaction may be up to 4,000,000 bytes, so a PSBT can be much
-larger than the transaction it pays: submit the signed transaction as `transactionHex` when the signed PSBT would be
-over the `psbt` limit of `submit`.
+`nonWitnessUtxo` the device can check each input amount against the txid instead of trusting it; with
+DFXswiss/packages#278, @dfx.swiss/wallet refuses an input without it. Before the PSBT is built, each previous
+transaction must have the requested txid and pay exactly the UTXO's value to the wallet address's script at `vout`;
+otherwise prepare answers 502 `OutboundRequestFailed` and stores nothing. A previous transaction may be up to
+4,000,000 bytes, and all previous transactions of one prepare together up to 5,000,000 bytes (else 422
+`PsbtTooLarge`). A PSBT can therefore be much larger than the transaction it pays: submit the signed transaction as
+`transactionHex` when the signed PSBT would be over the `psbt` limit of `submit`.
 `inputs[]` are `{ txid, vout, value, address }` in transaction order; the device signs input `i` with the key of
 `inputs[i].address`. `outputs[]` are `{ address, value, kind }` in transaction order, `kind` being `destination` or
 `change`. The prepared payment can be submitted for 10 minutes.
@@ -426,7 +438,8 @@ Errors:
   example `0`, `1001`, `1.5`).
 - 404 `EsploraNotConfigured`: unknown or unconfigured `:blockchain`.
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
-  P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`.
+  P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`, `PsbtTooLarge` (the
+  previous transactions of the selected inputs add up to more than 5,000,000 bytes).
 - 429 `PrepareRateLimited`: 20 unexpired, unsubmitted prepared payments per wallet.
 - 502 `OutboundRequestFailed`: Esplora failed or answered something malformed, including a previous transaction that
   does not match its input.

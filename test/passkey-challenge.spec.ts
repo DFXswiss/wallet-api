@@ -2,14 +2,19 @@ import { HttpException } from '@nestjs/common';
 import {
   MAX_LIVE_CHALLENGES,
   MAX_LIVE_CHALLENGES_PER_CLIENT,
+  MAX_LIVE_CHALLENGES_PER_NETWORK,
   MAX_LIVE_REVOKE_CHALLENGES,
   MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT,
   PasskeyService,
 } from '../src/passkey/passkey.service';
+import { ClientKeys } from '../src/common/client-key.service';
 import { WalletErrors } from '../src/common/wallet-error';
 
-const CLIENT_A = 'a'.repeat(64);
-const CLIENT_B = 'b'.repeat(64);
+const KEY_A = 'a'.repeat(64);
+const KEY_B = 'b'.repeat(64);
+const NETWORK = 'c'.repeat(64);
+const CLIENT_A: ClientKeys = { key: KEY_A, networkKey: null };
+const CLIENT_B: ClientKeys = { key: KEY_B, networkKey: null };
 
 async function captureError(operation: Promise<unknown>): Promise<HttpException> {
   try {
@@ -103,7 +108,7 @@ describe('single-use passkey challenges', () => {
     const openService = storeService(challengeRepository(accepted, saved, { anonymous: MAX_LIVE_CHALLENGES - 1 }));
     await expect(
       (openService as any).storeChallenge('abc', 'register', null, CLIENT_A, 'preset-id'),
-    ).resolves.toMatchObject({ id: 'preset-id', clientKey: CLIENT_A, walletAccountId: null });
+    ).resolves.toMatchObject({ id: 'preset-id', clientKey: KEY_A, clientNetworkKey: null, walletAccountId: null });
     expect(accepted).toEqual(['lock', 'sweep', 'count:client', 'count:global', 'save']);
     expect(saved).toHaveLength(1);
     expect(saved[0].id).toBe('preset-id');
@@ -115,7 +120,7 @@ describe('single-use passkey challenges', () => {
     const service = storeService(
       challengeRepository(events, saved, {
         anonymous: MAX_LIVE_CHALLENGES_PER_CLIENT,
-        perClient: { [CLIENT_A]: MAX_LIVE_CHALLENGES_PER_CLIENT },
+        perClient: { [KEY_A]: MAX_LIVE_CHALLENGES_PER_CLIENT },
       }),
     );
     for (const purpose of ['register', 'authenticate']) {
@@ -131,18 +136,69 @@ describe('single-use passkey challenges', () => {
     expect(events).toEqual(['lock', 'sweep', 'count:client', 'lock', 'sweep', 'count:client']);
     await expect(
       (service as any).storeChallenge('abc', 'authenticate', null, CLIENT_B, 'other-id'),
-    ).resolves.toMatchObject({ id: 'other-id', purpose: 'authenticate', clientKey: CLIENT_B });
+    ).resolves.toMatchObject({ id: 'other-id', purpose: 'authenticate', clientKey: KEY_B });
     expect(saved.map((record) => record.id)).toEqual(['other-id']);
   });
 
   it('stores a challenge one below the client limit', async () => {
     const saved: SavedChallenge[] = [];
     const service = storeService(
-      challengeRepository([], saved, { perClient: { [CLIENT_A]: MAX_LIVE_CHALLENGES_PER_CLIENT - 1 } }),
+      challengeRepository([], saved, { perClient: { [KEY_A]: MAX_LIVE_CHALLENGES_PER_CLIENT - 1 } }),
     );
     await expect((service as any).storeChallenge('abc', 'register', null, CLIENT_A, 'id')).resolves.toMatchObject({
       id: 'id',
     });
+  });
+
+  it('refuses an IPv6 network at its limit after the client limit and before the global cap', async () => {
+    const events: string[] = [];
+    const saved: SavedChallenge[] = [];
+    const service = storeService(
+      challengeRepository(events, saved, {
+        anonymous: MAX_LIVE_CHALLENGES_PER_NETWORK,
+        perNetwork: { [NETWORK]: MAX_LIVE_CHALLENGES_PER_NETWORK },
+      }),
+    );
+    // A fresh /64 of a full /48: its own count is 0, the network count refuses.
+    const error = await captureError(
+      (service as any).storeChallenge('abc', 'register', null, { key: KEY_A, networkKey: NETWORK }),
+    );
+    expect(error.getResponse()).toEqual({
+      statusCode: 429,
+      code: 'ChallengeRateLimited',
+      message: 'ChallengeRateLimited',
+    });
+    expect(events).toEqual(['lock', 'sweep', 'count:client', 'count:network']);
+    // Another /48 and an IPv4 client (no network key) are still served.
+    await expect(
+      (service as any).storeChallenge('abc', 'authenticate', null, { key: KEY_B, networkKey: 'd'.repeat(64) }, 'v6'),
+    ).resolves.toMatchObject({ id: 'v6', clientKey: KEY_B, clientNetworkKey: 'd'.repeat(64) });
+    await expect((service as any).storeChallenge('abc', 'register', null, CLIENT_B, 'v4')).resolves.toMatchObject({
+      id: 'v4',
+      clientNetworkKey: null,
+    });
+    expect(events.slice(4)).toEqual([
+      'lock',
+      'sweep',
+      'count:client',
+      'count:network',
+      'count:global',
+      'save',
+      'lock',
+      'sweep',
+      'count:client',
+      'count:global',
+      'save',
+    ]);
+  });
+
+  it('stores a challenge one below the network limit', async () => {
+    const service = storeService(
+      challengeRepository([], [], { perNetwork: { [NETWORK]: MAX_LIVE_CHALLENGES_PER_NETWORK - 1 } }),
+    );
+    await expect(
+      (service as any).storeChallenge('abc', 'register', null, { key: KEY_A, networkKey: NETWORK }, 'id'),
+    ).resolves.toMatchObject({ id: 'id', clientNetworkKey: NETWORK });
   });
 
   it('stores a revocation when anonymous ceremonies already fill their cap', async () => {
@@ -215,9 +271,9 @@ describe('single-use passkey challenges', () => {
     });
   });
 
-  it.each<[string, string | null, string | null]>([
+  it.each<[string, string | null, ClientKeys | null]>([
     ['register', null, null],
-    ['authenticate', null, ''],
+    ['authenticate', null, { key: '', networkKey: null }],
     ['revoke', null, CLIENT_A],
     ['revoke', '', null],
   ])('refuses a %s challenge without its owner before any database access', async (purpose, account, client) => {
@@ -532,13 +588,20 @@ function registrationFinishService(save: (value: unknown) => Promise<unknown>) {
   };
 }
 
-type SavedChallenge = { id?: string; purpose?: string; walletAccountId?: string | null; clientKey?: string | null };
+type SavedChallenge = {
+  id?: string;
+  purpose?: string;
+  walletAccountId?: string | null;
+  clientKey?: string | null;
+  clientNetworkKey?: string | null;
+};
 
 type LiveCounts = {
   anonymous?: number;
   revoke?: number;
   perClient?: Record<string, number>;
   perAccount?: Record<string, number>;
+  perNetwork?: Record<string, number>;
 };
 
 function storeService(challenges: ReturnType<typeof challengeRepository>): PasskeyService {
@@ -591,6 +654,11 @@ function challengeRepository(events: string[], saved: SavedChallenge[], counts: 
               expect(revocations).toBe(true);
               events.push('count:account');
               return counts.perAccount?.[params.walletAccountId as string] ?? 0;
+            }
+            if (clause.includes('challenge.client_network_key = :clientNetworkKey')) {
+              expect(ceremonies).toBe(true);
+              events.push('count:network');
+              return counts.perNetwork?.[params.clientNetworkKey as string] ?? 0;
             }
             events.push('count:global');
             return (revocations ? counts.revoke : counts.anonymous) ?? 0;

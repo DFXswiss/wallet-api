@@ -11,6 +11,7 @@ import {
   type RegistrationResponseJSON,
 } from '@simplewebauthn/server';
 import { RelyingPartyService } from '../config/relying-party.service';
+import { ClientKeys } from '../common/client-key.service';
 import { walletError } from '../common/wallet-error';
 import { PasskeyChallenge } from '../entities/passkey-challenge.entity';
 import { PasskeyCredential } from '../entities/passkey-credential.entity';
@@ -32,9 +33,15 @@ export const MAX_LIVE_REVOKE_CHALLENGES = 1000;
 /**
  * Live register and authenticate challenges per client bucket (an IPv4 address or an IPv6 /64), checked before the
  * global cap. One login or registration needs one begin, a retry a second; 20 within the 10-minute lifetime leaves room
- * for several people behind one NAT, while filling the global cap of 1000 needs at least 50 client buckets.
+ * for several people behind one NAT.
  */
 export const MAX_LIVE_CHALLENGES_PER_CLIENT = 20;
+/**
+ * Live register and authenticate challenges per IPv6 /48 network, checked after the client limit. One subscriber or
+ * site often holds a /56 or /48, that is 256 or 65,536 /64 buckets; this keeps such a holder at 100 (five /64 clients
+ * at their limit), so filling the global cap needs at least 10 such networks or 50 IPv4 addresses.
+ */
+export const MAX_LIVE_CHALLENGES_PER_NETWORK = 100;
 /** Live revoke challenges per wallet account; one revocation needs one. */
 export const MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT = 5;
 const CHALLENGE_ADVISORY_LOCK = '481201001';
@@ -85,8 +92,8 @@ export class PasskeyService {
     private readonly verifier: WebAuthnVerifier,
   ) {}
 
-  /** `clientKey` is the per-client key of the caller (`ClientKeyService`). */
-  async beginRegistration(clientKey: string): Promise<RegisterBeginResult> {
+  /** `client` holds the per-client keys of the caller (`ClientKeyService`). */
+  async beginRegistration(client: ClientKeys): Promise<RegisterBeginResult> {
     const rp = this.relyingParty.assertConfigured();
     const challengeId = randomUUID();
     const userHandle = Buffer.from(challengeId, 'utf8').toString('base64url');
@@ -106,7 +113,7 @@ export class PasskeyService {
       },
       extensions: undefined,
     });
-    const stored = await this.storeChallenge(options.challenge, 'register', null, clientKey, challengeId);
+    const stored = await this.storeChallenge(options.challenge, 'register', null, client, challengeId);
     return { options, challengeId: stored.id, userHandle, rpId: rp.rpId, rpName: 'DFX' };
   }
 
@@ -162,8 +169,8 @@ export class PasskeyService {
     }
   }
 
-  /** `clientKey` is the per-client key of the caller (`ClientKeyService`). */
-  async beginAuthentication(credentialIdInput: unknown, clientKey: string): Promise<AuthenticateBeginResult> {
+  /** `client` holds the per-client keys of the caller (`ClientKeyService`). */
+  async beginAuthentication(credentialIdInput: unknown, client: ClientKeys): Promise<AuthenticateBeginResult> {
     const rp = this.relyingParty.assertConfigured();
     let allowCredentials: { id: string; type: 'public-key'; transports?: any[] }[] | undefined;
     if (credentialIdInput !== undefined) {
@@ -187,7 +194,7 @@ export class PasskeyService {
       userVerification: 'required',
       allowCredentials,
     });
-    const stored = await this.storeChallenge(options.challenge, 'authenticate', null, clientKey);
+    const stored = await this.storeChallenge(options.challenge, 'authenticate', null, client);
     return { options, challengeId: stored.id };
   }
 
@@ -349,21 +356,24 @@ export class PasskeyService {
   /**
    * Stores a challenge under one global advisory lock after deleting expired rows. A revoke challenge is refused with
    * 429 `ChallengeRateLimited` once its account has {@link MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT} live ones, a
-   * register or authenticate challenge once its client has {@link MAX_LIVE_CHALLENGES_PER_CLIENT}. Only then are the
-   * global caps checked, as the last guard for the table size.
+   * register or authenticate challenge once its client has {@link MAX_LIVE_CHALLENGES_PER_CLIENT}, or its IPv6 /48
+   * network {@link MAX_LIVE_CHALLENGES_PER_NETWORK}. Only then are the global caps checked, as the last guard for the
+   * table size.
    */
   private async storeChallenge(
     challenge: string,
     purpose: 'register' | 'authenticate' | 'revoke',
     walletAccountId: string | null,
-    clientKey: string | null,
+    client: ClientKeys | null,
     id = randomUUID(),
   ): Promise<PasskeyChallenge> {
     const revoke = purpose === 'revoke';
     // Every challenge is owned by a client or an account; an unowned one would escape the per-owner limit.
-    if (revoke ? !walletAccountId : !clientKey) {
+    if (revoke ? !walletAccountId : !client?.key) {
       throw new Error(`A ${purpose} challenge needs its ${revoke ? 'wallet account' : 'client key'}`);
     }
+    const clientKey = revoke ? null : (client as ClientKeys).key;
+    const clientNetworkKey = revoke ? null : ((client as ClientKeys).networkKey ?? null);
     return this.dataSource.transaction(async (manager) => {
       await manager.query('SELECT pg_advisory_xact_lock($1::bigint)', [CHALLENGE_ADVISORY_LOCK]);
       const now = new Date();
@@ -387,6 +397,12 @@ export class PasskeyService {
       if ((await own.getCount()) >= ownCap) {
         throw walletError(429, 'ChallengeRateLimited');
       }
+      if (clientNetworkKey) {
+        const network = live().andWhere('challenge.client_network_key = :clientNetworkKey', { clientNetworkKey });
+        if ((await network.getCount()) >= MAX_LIVE_CHALLENGES_PER_NETWORK) {
+          throw walletError(429, 'ChallengeRateLimited');
+        }
+      }
       const cap = revoke ? MAX_LIVE_REVOKE_CHALLENGES : MAX_LIVE_CHALLENGES;
       if ((await live().getCount()) >= cap) {
         throw walletError(429, 'ChallengeRateLimited');
@@ -396,7 +412,8 @@ export class PasskeyService {
         challenge,
         purpose,
         walletAccountId,
-        clientKey: revoke ? null : clientKey,
+        clientKey,
+        clientNetworkKey,
         expiresAt: new Date(now.getTime() + CHALLENGE_TTL_SECONDS * 1000),
         usedAt: null,
       });

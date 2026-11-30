@@ -18,7 +18,7 @@ export class PasskeyController {
   @HttpCode(200)
   @UseGuards(PasskeyConfiguredGuard)
   async beginRegistration(@Req() request: Request) {
-    const result = await this.passkeys.beginRegistration(this.clients.keyOf(request));
+    const result = await this.passkeys.beginRegistration(this.clients.keysOf(request));
     return {
       ...result.options,
       rpId: result.rpId,
@@ -39,7 +39,7 @@ export class PasskeyController {
   @HttpCode(200)
   @UseGuards(PasskeyConfiguredGuard)
   async beginAuthentication(@Req() request: Request, @Body() body: { credentialId?: unknown } | undefined) {
-    const result = await this.passkeys.beginAuthentication(body?.credentialId, this.clients.keyOf(request));
+    const result = await this.passkeys.beginAuthentication(body?.credentialId, this.clients.keysOf(request));
     return { ...result.options, challengeId: result.challengeId };
   }
 

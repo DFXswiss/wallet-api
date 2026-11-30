@@ -30,4 +30,8 @@ export class PasskeyChallenge {
   /** HMAC of the client bucket that began a register or authenticate ceremony; null for revocations. */
   @Column({ name: 'client_key', type: 'text', nullable: true })
   clientKey: string | null;
+
+  /** HMAC of the /48 network of an IPv6 client of a register or authenticate ceremony; null for IPv4 and revocations. */
+  @Column({ name: 'client_network_key', type: 'text', nullable: true })
+  clientNetworkKey: string | null;
 }

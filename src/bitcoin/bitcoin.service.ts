@@ -17,7 +17,7 @@ import {
 } from './account-view';
 import { BitcoinAccountRequestDto } from './bitcoin-account.dto';
 import { BitcoinFeesResponseDto } from './bitcoin-fees.dto';
-import { ESPLORA_CONCURRENCY, PREPARE_TTL_MS } from './bitcoin-limits';
+import { ESPLORA_CONCURRENCY, MAX_PREVIOUS_TRANSACTIONS_BYTES, PREPARE_TTL_MS } from './bitcoin-limits';
 import {
   BitcoinNetwork,
   DUST_THRESHOLD,
@@ -301,17 +301,23 @@ export class BitcoinService {
    * Reads the full previous transaction of every spent input from Esplora (`tx/:txid/hex`, once per txid) for the
    * PSBT's `nonWitnessUtxo`. Each must be a transaction whose txid is the requested one and whose output `vout` pays
    * exactly the UTXO's value to the wallet address's script; anything else (a failed read, no hex, a mismatch) answers
-   * 502 `OutboundRequestFailed` and stores nothing.
+   * 502 `OutboundRequestFailed` and stores nothing. Once the previous transactions read add up to more than
+   * {@link MAX_PREVIOUS_TRANSACTIONS_BYTES}, the prepare answers 422 `PsbtTooLarge` and stores nothing.
    */
   private async previousTransactions(
     blockchain: string,
     inputs: Array<{ txid: string; vout: number; value: number; script: Uint8Array }>,
   ): Promise<Map<string, Buffer>> {
     const txids = [...new Set(inputs.map((input) => input.txid))];
+    let total = 0;
     const raws = await mapLimit(txids, ESPLORA_CONCURRENCY, async (txid) => {
       const hex = (await esploraText(this.proxy, blockchain, `tx/${txid}/hex`)).trim();
       if (!/^(?:[0-9a-f]{2})+$/i.test(hex)) {
         throw walletError(502, 'OutboundRequestFailed');
+      }
+      total += hex.length / 2;
+      if (total > MAX_PREVIOUS_TRANSACTIONS_BYTES) {
+        throw walletError(422, 'PsbtTooLarge');
       }
       const raw = Buffer.from(hex, 'hex');
       let parsed: ParsedTransaction;

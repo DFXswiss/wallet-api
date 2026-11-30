@@ -1,4 +1,5 @@
 import * as btc from '@scure/btc-signer';
+import { MAX_PREVIOUS_TRANSACTIONS_BYTES } from '../src/bitcoin/bitcoin-limits';
 import { BITCOIN_NETWORKS, decodeWalletAddress } from '../src/bitcoin/bitcoin-network';
 import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '../src/bitcoin/psbt-builder';
 import {
@@ -107,6 +108,19 @@ describe('prepare puts the full previous transactions into the PSBT', () => {
     expect(await walletCodeAsync(() => service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto()))).toEqual({
       status: 502,
       code: 'OutboundRequestFailed',
+    });
+    expect(store.rows.size).toBe(0);
+  });
+});
+
+describe('previous transactions total bound', () => {
+  it('answers 422 PsbtTooLarge and stores nothing once the previous transactions exceed the total', async () => {
+    expect(MAX_PREVIOUS_TRANSACTIONS_BYTES).toBe(5_000_000);
+    const oversized = '00'.repeat(MAX_PREVIOUS_TRANSACTIONS_BYTES + 1);
+    const { service, store } = setup({ routes: fundedRoutes({ [`tx/${FUNDED_TXID}/hex`]: oversized }) });
+    expect(await walletCodeAsync(() => service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto()))).toEqual({
+      status: 422,
+      code: 'PsbtTooLarge',
     });
     expect(store.rows.size).toBe(0);
   });

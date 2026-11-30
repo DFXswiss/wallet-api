@@ -3,17 +3,13 @@ import { ConfigService } from '@nestjs/config';
 import { Request } from 'express';
 import { createHmac } from 'node:crypto';
 import { isIPv6 } from 'node:net';
-import { getVerifiedIp } from './client-ip';
+import { getVerifiedIp, normalizeIp } from './client-ip';
 
 /** Label of the HMAC key derived from `WALLET_SESSION_SECRET`, so the stored key is no session MAC. */
 const CLIENT_KEY_LABEL = 'wallet-api client key v1';
 
-/**
- * The first four groups (the /64 prefix) of an IPv6 address, in lower case and without leading zeros. One
- * subscriber usually holds a whole /64, so counting single IPv6 addresses would give that subscriber 2^64 budgets.
- * Returns undefined for anything that is not an IPv6 address.
- */
-export function ipv6Prefix64(ip: string): string | undefined {
+/** The eight groups of an IPv6 address, in lower case and without leading zeros; undefined for anything else. */
+function ipv6Groups(ip: string): string[] | undefined {
   const address = ip.split('%')[0];
   if (!isIPv6(address)) {
     return undefined;
@@ -29,34 +25,66 @@ export function ipv6Prefix64(ip: string): string | undefined {
   const tailGroups = tail === undefined ? [] : tail ? tail.split(':') : [];
   const missing = 8 - headGroups.length - tailGroups.length;
   const groups = tail === undefined ? headGroups : [...headGroups, ...Array(missing).fill('0'), ...tailGroups];
-  return groups
-    .slice(0, 4)
-    .map((group) => parseInt(group, 16).toString(16))
-    .join(':');
-}
-
-/** The bucket a client is counted in: the IPv4 address, or the /64 prefix of an IPv6 address. */
-export function clientBucket(ip: string): string {
-  const prefix = ipv6Prefix64(ip);
-  return prefix === undefined ? ip : `${prefix}::/64`;
+  return groups.map((group) => parseInt(group, 16).toString(16));
 }
 
 /**
- * Turns the client IP of a request into the key under which per-client limits count it. The key is an HMAC of the
- * client bucket (see {@link clientBucket}) under a key derived from `WALLET_SESSION_SECRET`, so the database holds no
- * client address.
+ * The first four groups (the /64 prefix) of an IPv6 address, in lower case and without leading zeros. One
+ * subscriber usually holds a whole /64, so counting single IPv6 addresses would give that subscriber 2^64 budgets.
+ * Returns undefined for anything that is not an IPv6 address.
+ */
+export function ipv6Prefix64(ip: string): string | undefined {
+  return ipv6Groups(ip)?.slice(0, 4).join(':');
+}
+
+/** The first three groups (the /48 prefix) of an IPv6 address; undefined for anything that is not IPv6. */
+export function ipv6Prefix48(ip: string): string | undefined {
+  return ipv6Groups(ip)?.slice(0, 3).join(':');
+}
+
+/**
+ * The bucket a client is counted in: the IPv4 address (also when written IPv4-mapped, `::ffff:a.b.c.d`), or the /64
+ * prefix of an IPv6 address.
+ */
+export function clientBucket(ip: string): string {
+  const normalized = normalizeIp(ip);
+  const prefix = ipv6Prefix64(normalized);
+  return prefix === undefined ? normalized : `${prefix}::/64`;
+}
+
+/**
+ * The wider network an IPv6 client is also counted in: its /48 prefix, the usual size of one site's or one
+ * subscriber's allocation (a /56 or /48 holds 256 or 65,536 /64 prefixes). Undefined for IPv4 and anything else.
+ */
+export function networkBucket(ip: string): string | undefined {
+  const prefix = ipv6Prefix48(normalizeIp(ip));
+  return prefix === undefined ? undefined : `${prefix}::/48`;
+}
+
+/** The per-client keys of one request: the client bucket, and for IPv6 also its /48 network (else null). */
+export type ClientKeys = { key: string; networkKey: string | null };
+
+/**
+ * Turns the client IP of a request into the keys under which per-client limits count it. Each key is an HMAC of a
+ * bucket (see {@link clientBucket} and {@link networkBucket}) under a key derived from `WALLET_SESSION_SECRET`, so
+ * the database holds no client address.
  */
 @Injectable()
 export class ClientKeyService {
   constructor(private readonly config: ConfigService) {}
 
-  keyOf(request: Request): string {
-    return this.keyOfIp(getVerifiedIp(request));
+  keysOf(request: Request): ClientKeys {
+    return this.keysOfIp(getVerifiedIp(request));
   }
 
-  keyOfIp(ip: string): string {
+  keysOfIp(ip: string): ClientKeys {
+    const network = networkBucket(ip);
+    return { key: this.mac(clientBucket(ip)), networkKey: network === undefined ? null : this.mac(network) };
+  }
+
+  private mac(bucket: string): string {
     const secret = this.config.get<string>('WALLET_SESSION_SECRET') ?? '';
     const key = createHmac('sha256', secret).update(CLIENT_KEY_LABEL).digest();
-    return createHmac('sha256', key).update(clientBucket(ip)).digest('hex');
+    return createHmac('sha256', key).update(bucket).digest('hex');
   }
 }
