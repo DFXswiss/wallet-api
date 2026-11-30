@@ -10,7 +10,11 @@ import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/commo
 import { RelyingPartyService } from '../src/config/relying-party.service';
 import { PasskeyConfiguredGuard } from '../src/passkey/passkey-configured.guard';
 import { PasskeyController } from '../src/passkey/passkey.controller';
-import { REGISTRATIONS_PER_WINDOW, RegistrationLimiter } from '../src/passkey/registration-limiter';
+import {
+  REGISTRATIONS_PER_NETWORK_WINDOW,
+  REGISTRATIONS_PER_WINDOW,
+  RegistrationLimiter,
+} from '../src/passkey/registration-limiter';
 import {
   MAX_LIVE_CHALLENGES_PER_CLIENT,
   MAX_LIVE_CHALLENGES_PER_NETWORK,
@@ -270,6 +274,23 @@ describe('per-client limit of POST register/finish', () => {
       body: { statusCode: 429, code: 'RegistrationRateLimited', message: 'RegistrationRateLimited' },
     });
     await expect(post(app, 'register/finish', { 'cf-connecting-ip': '81.2.72.11' })).resolves.toMatchObject({
+      status: 400,
+    });
+  });
+
+  it('answers 429 to an IPv6 /48 over its network budget, whichever /64 of it asks', async () => {
+    const site = (subnet: number) => ({ 'cf-connecting-ip': `2a01:4f8:77:${subnet.toString(16)}::1` });
+    const subnets = REGISTRATIONS_PER_NETWORK_WINDOW / REGISTRATIONS_PER_WINDOW;
+    for (let subnet = 1; subnet <= subnets; subnet += 1) {
+      for (let index = 0; index < REGISTRATIONS_PER_WINDOW; index += 1) {
+        await expect(post(app, 'register/finish', site(subnet))).resolves.toMatchObject({ status: 400 });
+      }
+    }
+    await expect(post(app, 'register/finish', site(subnets + 1))).resolves.toMatchObject({
+      status: 429,
+      body: { code: 'RegistrationRateLimited' },
+    });
+    await expect(post(app, 'register/finish', { 'cf-connecting-ip': '2a01:4f8:78::1' })).resolves.toMatchObject({
       status: 400,
     });
   });

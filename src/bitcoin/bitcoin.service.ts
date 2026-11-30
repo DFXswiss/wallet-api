@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { HttpException, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomInt } from 'node:crypto';
 import { walletError } from '../common/wallet-error';
@@ -40,7 +40,7 @@ import {
 } from './bitcoin-request';
 import { AMOUNT_PATTERN, BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } from './bitcoin-prepare.dto';
 import { BitcoinSubmitRequestDto, BitcoinSubmitResponseDto } from './bitcoin-submit.dto';
-import { MAX_MONEY_SATS, SelectableUtxo, selectCoins } from './coin-selection';
+import { CoinSelection, CoinSelectionRequest, MAX_MONEY_SATS, SelectableUtxo, selectCoins } from './coin-selection';
 import {
   FEE_RATE_CHOICES,
   FeeRates,
@@ -64,6 +64,12 @@ const ALREADY_KNOWN =
   /txn-already-in-mempool|txn-already-known|already in (the )?block ?chain|outputs already in utxo set/i;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** A selected input with the script of its wallet address. */
+type SpentInput = { txid: string; vout: number; value: number; script: Uint8Array };
+
+/** Previous transactions read for one prepare, by txid. */
+type PreviousTransactions = Map<string, ParsedTransaction>;
 
 export async function mapLimit<T, R>(items: T[], limit: number, run: (item: T) => Promise<R>): Promise<R[]> {
   const results: R[] = new Array(items.length);
@@ -169,8 +175,7 @@ export class BitcoinService {
     lists.flat().forEach((utxo) => unique.set(`${utxo.txid}:${utxo.vout}`, utxo));
     const utxos = [...unique.values()].filter((utxo) => includeUnconfirmed || utxo.confirmed);
 
-    const selection = selectCoins({
-      utxos,
+    const { selection, spent, previous, oversized } = await this.selectWithinPsbtBound(blockchain, utxos, scripts, {
       amount,
       feeRate,
       destinationScriptLength: destination.script.length,
@@ -195,15 +200,11 @@ export class BitcoinService {
       }
     }
     const sequence = rbf ? RBF_SEQUENCE : FINAL_SEQUENCE;
-    const spent = selection.inputs.map((input) => ({
-      txid: input.txid,
-      vout: input.vout,
-      value: input.value,
-      script: scripts.get(input.address) as Uint8Array,
-    }));
-    const previous = await this.previousTransactions(blockchain, spent);
     const unsigned = buildUnsignedPayment(
-      spent.map((input) => ({ ...input, previousTransaction: previous.get(input.txid) as Uint8Array })),
+      spent.map((input) => ({
+        ...input,
+        previousTransaction: (previous.get(input.txid) as ParsedTransaction).withoutWitness,
+      })),
       outputs.map((output) => ({ value: output.value, script: output.script })),
       sequence,
     );
@@ -254,6 +255,7 @@ export class BitcoinService {
       rbf,
       totalInput: selection.totalInput,
       uneconomicalUtxos: selection.uneconomicalUtxos,
+      oversizedUtxos: oversized,
       inputs,
       outputs: storedOutputs,
     };
@@ -308,29 +310,72 @@ export class BitcoinService {
   }
 
   /**
-   * Reads the previous transaction of every spent input from Esplora (`tx/:txid/hex`, once per txid) for the PSBT's
-   * `nonWitnessUtxo`, and returns it without witness data: the txid and the outputs, all a signer checks, do not depend
-   * on the witness. Per txid, in this order:
-   * 1. The bytes read (with witness) count against {@link MAX_PREVIOUS_TRANSACTIONS_READ_BYTES} for the whole prepare.
-   * 2. The answer must be one transaction with the requested txid, and for every input spending it, output `vout` must
-   *    pay exactly the UTXO's value to the wallet address's script; else 502 `OutboundRequestFailed`.
-   * 3. Its bytes without witness count once for every input spending it, since the PSBT holds a copy per input, against
-   *    {@link MAX_PREVIOUS_TRANSACTIONS_BYTES}.
-   * A bound exceeded in 1 or 3 answers 422 `PsbtTooLarge`. Reads run in parallel, so when one txid exceeds a bound and
-   * another is malformed, either answer can come first. Nothing is stored in any of these cases.
+   * Selects the inputs and reads their previous transactions for the PSBT's `nonWitnessUtxo`. The PSBT holds a copy of
+   * a previous transaction (without witness) for every input that spends it, and these copies may add up to
+   * {@link MAX_PREVIOUS_TRANSACTIONS_BYTES}. While they add up to more, the input with the largest previous
+   * transaction is left out and the selection runs again; `oversized` counts the inputs left out. When the remaining
+   * UTXOs cannot pay the request, the prepare answers 422 `PsbtTooLarge` instead of the selection's own answer.
    */
-  private async previousTransactions(
+  private async selectWithinPsbtBound(
     blockchain: string,
-    inputs: Array<{ txid: string; vout: number; value: number; script: Uint8Array }>,
-  ): Promise<Map<string, Buffer>> {
-    const spending = new Map<string, typeof inputs>();
-    inputs.forEach((input) => spending.set(input.txid, [...(spending.get(input.txid) ?? []), input]));
-    let read = 0;
-    let embedded = 0;
-    const entries = await mapLimit([...spending.keys()], ESPLORA_CONCURRENCY, async (txid) => {
+    utxos: SelectableUtxo[],
+    scripts: Map<string, Uint8Array>,
+    request: Omit<CoinSelectionRequest, 'utxos'>,
+  ): Promise<{ selection: CoinSelection; spent: SpentInput[]; previous: PreviousTransactions; oversized: number }> {
+    const previous: PreviousTransactions = new Map();
+    const read = { bytes: 0 };
+    const excluded = new Set<string>();
+    for (;;) {
+      let selection: CoinSelection;
+      try {
+        selection = selectCoins({
+          ...request,
+          utxos: utxos.filter((utxo) => !excluded.has(outpointKey(utxo.txid, utxo.vout))),
+        });
+      } catch (error) {
+        if (excluded.size > 0 && error instanceof HttpException && error.getStatus() === 422) {
+          throw walletError(422, 'PsbtTooLarge');
+        }
+        throw error;
+      }
+      const spent = selection.inputs.map(({ txid, vout, value, address }) => ({
+        txid,
+        vout,
+        value,
+        script: scripts.get(address) as Uint8Array,
+      }));
+      await this.readPreviousTransactions(blockchain, spent, previous, read);
+      const size = (input: SpentInput) => (previous.get(input.txid) as ParsedTransaction).withoutWitness.length;
+      const embedded = spent.reduce((sum, input) => sum + size(input), 0);
+      if (embedded <= MAX_PREVIOUS_TRANSACTIONS_BYTES) {
+        return { selection, spent, previous, oversized: excluded.size };
+      }
+      const heaviest = spent.reduce((largest, input) => (size(input) > size(largest) ? input : largest));
+      excluded.add(outpointKey(heaviest.txid, heaviest.vout));
+    }
+  }
+
+  /**
+   * Reads from Esplora (`tx/:txid/hex`) every previous transaction of `inputs` that is not in `previous` yet, and
+   * checks every input against its previous transaction. Per txid, in this order:
+   * 1. The bytes of the answer (with witness) are added to `read` once it arrived; above
+   *    {@link MAX_PREVIOUS_TRANSACTIONS_READ_BYTES} for the whole prepare, 422 `PsbtTooLarge`.
+   * 2. The answer must be one transaction with the requested txid; else 502 `OutboundRequestFailed`.
+   * Then for every input, output `vout` of its previous transaction must pay exactly the UTXO's value to the wallet
+   * address's script; else 502 `OutboundRequestFailed`. Reads run in parallel, so when one txid exceeds the read bound
+   * and another is malformed, either answer can come first.
+   */
+  private async readPreviousTransactions(
+    blockchain: string,
+    inputs: SpentInput[],
+    previous: PreviousTransactions,
+    read: { bytes: number },
+  ): Promise<void> {
+    const missing = [...new Set(inputs.map((input) => input.txid))].filter((txid) => !previous.has(txid));
+    await mapLimit(missing, ESPLORA_CONCURRENCY, async (txid) => {
       const hex = (await esploraText(this.proxy, blockchain, `tx/${txid}/hex`)).trim();
-      read += hex.length / 2;
-      if (read > MAX_PREVIOUS_TRANSACTIONS_READ_BYTES) {
+      read.bytes += hex.length / 2;
+      if (read.bytes > MAX_PREVIOUS_TRANSACTIONS_READ_BYTES) {
         throw walletError(422, 'PsbtTooLarge');
       }
       if (!/^(?:[0-9a-f]{2})+$/i.test(hex)) {
@@ -345,20 +390,14 @@ export class BitcoinService {
       if (parsed.txid !== txid) {
         throw walletError(502, 'OutboundRequestFailed');
       }
-      const spenders = spending.get(txid) as typeof inputs;
-      for (const input of spenders) {
-        const output = parsed.outputs[input.vout];
-        if (!output || output.value !== BigInt(input.value) || !output.script.equals(Buffer.from(input.script))) {
-          throw walletError(502, 'OutboundRequestFailed');
-        }
-      }
-      embedded += parsed.withoutWitness.length * spenders.length;
-      if (embedded > MAX_PREVIOUS_TRANSACTIONS_BYTES) {
-        throw walletError(422, 'PsbtTooLarge');
-      }
-      return { txid, withoutWitness: parsed.withoutWitness };
+      previous.set(txid, parsed);
     });
-    return new Map(entries.map((entry) => [entry.txid, entry.withoutWitness]));
+    for (const input of inputs) {
+      const output = (previous.get(input.txid) as ParsedTransaction).outputs[input.vout];
+      if (!output || output.value !== BigInt(input.value) || !output.script.equals(Buffer.from(input.script))) {
+        throw walletError(502, 'OutboundRequestFailed');
+      }
+    }
   }
 
   /**

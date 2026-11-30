@@ -158,19 +158,48 @@ describe('previous transactions total bound', () => {
     expect(refused.store.rows.size).toBe(0);
   });
 
-  it('sums the previous transactions of all inputs', async () => {
+  it('sums the previous transactions of all inputs and leaves out the heaviest', async () => {
     const half = Math.ceil(DUMMIES_AT_BOUND / 2);
     const first = largeUtxo(60_000, '3', RECEIVE, half);
-    const second = largeUtxo(60_000, '4', CHANGE, half);
+    const second = largeUtxo(60_000, '4', CHANGE, half + 10);
     expect(first.size).toBeLessThan(MAX_PREVIOUS_TRANSACTIONS_BYTES);
     expect(first.size + second.size).toBeGreaterThan(MAX_PREVIOUS_TRANSACTIONS_BYTES);
+    const { service } = setup({
+      routes: { [`address/${RECEIVE}/utxo`]: [first.utxo], [`address/${CHANGE}/utxo`]: [second.utxo] },
+    });
+    const prepared = await service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto({ amount: 'max' }));
+    expect(prepared.inputs).toEqual([expect.objectContaining({ txid: first.utxo.txid })]);
+    expect(prepared.oversizedUtxos).toBe(1);
+    expect(prepared.totalInput).toBe(60_000);
+  });
+
+  it('answers 422 PsbtTooLarge when the UTXOs that fit cannot pay the amount', async () => {
+    const half = Math.ceil(DUMMIES_AT_BOUND / 2);
+    const first = largeUtxo(60_000, '3', RECEIVE, half);
+    const second = largeUtxo(60_000, '4', CHANGE, half + 10);
     const { service, store } = setup({
       routes: { [`address/${RECEIVE}/utxo`]: [first.utxo], [`address/${CHANGE}/utxo`]: [second.utxo] },
     });
     expect(
-      await walletCodeAsync(() => service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto({ amount: 'max' }))),
+      await walletCodeAsync(() => service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto({ amount: '100000' }))),
     ).toEqual({ status: 422, code: 'PsbtTooLarge' });
     expect(store.rows.size).toBe(0);
+  });
+
+  it('keeps a wallet spendable when someone pays it from heavy transactions', async () => {
+    // A light UTXO next to several heavy ones whose copies together exceed the bound.
+    const heavy = [5, 6, 7].map((n) => sharedPrevious(30_000, String(n), [RECEIVE], Math.ceil(DUMMIES_AT_BOUND * 0.4)));
+    const { service } = setup({
+      routes: fundedRoutes({
+        [`address/${RECEIVE}/utxo`]: [spendableUtxo(100_000, 'a'), ...heavy.map((h) => h.utxo(0))],
+      }),
+    });
+    const max = await service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto({ amount: 'max' }));
+    expect(max.inputs.map((input) => input.txid)).toContain(FUNDED_TXID);
+    expect(max.oversizedUtxos).toBeGreaterThan(0);
+    expect(max.inputs.length + max.oversizedUtxos).toBe(4);
+    const small = await service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto());
+    expect(small).toMatchObject({ oversizedUtxos: 0, inputs: [{ txid: FUNDED_TXID }] });
   });
 
   it('accepts a valid previous transaction larger than a submittable transaction', async () => {
@@ -244,18 +273,18 @@ function withWitness(legacy: Buffer, witnessBytes: number): Buffer {
 
 describe('previous transactions counted per input', () => {
   it('counts a previous transaction once for every input that spends it', async () => {
-    // Each copy is below the bound, two copies are above it.
+    // Each copy is below the bound, two copies are above it: one of the two inputs is left out.
     const dummies = Math.ceil(DUMMIES_AT_BOUND * 0.6);
     const shared = sharedPrevious(60_000, '8', [RECEIVE, CHANGE], dummies);
     expect(shared.raw.length).toBeLessThan(MAX_PREVIOUS_TRANSACTIONS_BYTES);
     expect(shared.raw.length * 2).toBeGreaterThan(MAX_PREVIOUS_TRANSACTIONS_BYTES);
-    const { service, store, transport } = setup({
+    const { service, transport } = setup({
       routes: { [`address/${RECEIVE}/utxo`]: [shared.utxo(0)], [`address/${CHANGE}/utxo`]: [shared.utxo(1)] },
     });
-    expect(
-      await walletCodeAsync(() => service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto({ amount: 'max' }))),
-    ).toEqual({ status: 422, code: 'PsbtTooLarge' });
-    expect(store.rows.size).toBe(0);
+    const prepared = await service.prepare(ACCOUNT, 'BitcoinRegtest', prepareDto({ amount: 'max' }));
+    expect(prepared.inputs).toHaveLength(1);
+    expect(prepared.oversizedUtxos).toBe(1);
+    // The previous transaction is read once, also across the two selections.
     expect(hexRequests(transport)).toEqual([`tx/${shared.id}/hex`]);
   });
 

@@ -14,7 +14,7 @@ export const NO_CLIENT_WARNING_INTERVAL_MS = 60_000;
 @Controller('wallet')
 export class PasskeyController {
   private readonly logger = new Logger(PasskeyController.name);
-  private lastNoClientWarning = Number.NEGATIVE_INFINITY;
+  private readonly lastNoClientWarning = new Map<string, number>();
 
   constructor(
     private readonly passkeys: PasskeyService,
@@ -24,14 +24,16 @@ export class PasskeyController {
 
   /**
    * The per-client keys of the request. Without a public client address (for example when `CF-Connecting-IP` does not
-   * arrive) the request counts against the global cap only, and a warning is logged at most once a minute.
+   * arrive) the per-client limits of `route` are skipped (`consequence` says what still applies), and a warning is
+   * logged at most once a minute per route.
    */
-  private clientOf(request: Request): ClientKeys | null {
+  private clientOf(request: Request, route: string, consequence: string): ClientKeys | null {
     const client = this.clients.keysOf(request);
     const now = Date.now();
-    if (client === null && now - this.lastNoClientWarning >= NO_CLIENT_WARNING_INTERVAL_MS) {
-      this.lastNoClientWarning = now;
-      this.logger.warn('Passkey begin without a public client address; only the global challenge cap applies');
+    const last = this.lastNoClientWarning.get(route) ?? Number.NEGATIVE_INFINITY;
+    if (client === null && now - last >= NO_CLIENT_WARNING_INTERVAL_MS) {
+      this.lastNoClientWarning.set(route, now);
+      this.logger.warn(`${route} without a public client address; per-client limits skipped, ${consequence}`);
     }
     return client;
   }
@@ -40,7 +42,9 @@ export class PasskeyController {
   @HttpCode(200)
   @UseGuards(PasskeyConfiguredGuard)
   async beginRegistration(@Req() request: Request) {
-    const result = await this.passkeys.beginRegistration(this.clientOf(request));
+    const result = await this.passkeys.beginRegistration(
+      this.clientOf(request, 'register/begin', 'only the global challenge cap applies'),
+    );
     return {
       ...result.options,
       rpId: result.rpId,
@@ -55,9 +59,9 @@ export class PasskeyController {
   @UseGuards(PasskeyConfiguredGuard)
   finishRegistration(@Req() request: Request, @Body() body: unknown) {
     // Before the service: every finish of a known client uses its budget, also one that then fails.
-    const client = this.clientOf(request);
+    const client = this.clientOf(request, 'register/finish', 'no registration limit applies');
     if (client) {
-      this.registrations.take(client.key);
+      this.registrations.take(client);
     }
     return this.passkeys.finishRegistration(body);
   }
@@ -66,7 +70,10 @@ export class PasskeyController {
   @HttpCode(200)
   @UseGuards(PasskeyConfiguredGuard)
   async beginAuthentication(@Req() request: Request, @Body() body: { credentialId?: unknown } | undefined) {
-    const result = await this.passkeys.beginAuthentication(body?.credentialId, this.clientOf(request));
+    const result = await this.passkeys.beginAuthentication(
+      body?.credentialId,
+      this.clientOf(request, 'authenticate/begin', 'only the global challenge cap applies'),
+    );
     return { ...result.options, challengeId: result.challengeId };
   }
 

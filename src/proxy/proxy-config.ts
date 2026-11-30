@@ -71,8 +71,8 @@ export function parseHttpsUrlMap(raw: string | undefined): Record<string, string
 /**
  * The only paths the unauthenticated `GET /v1/wallet/esplora/:blockchain/*` forwards, compared exactly. The app and
  * @dfx.swiss/wallet read every address, UTXO, transaction, and fee through the session routes
- * `/v1/wallet/bitcoin/:blockchain/*`; the public passthrough (`WalletApi.esplora` of @dfx.swiss/core) is documented with
- * `blocks/tip/height`. These paths say nothing about a wallet and have a small answer of fixed size.
+ * `/v1/wallet/bitcoin/:blockchain/*`; the public passthrough (`WalletApi.esplora` of @dfx.swiss/core) is documented
+ * with `blocks/tip/height`. These paths say nothing about a wallet and have a small answer of fixed size.
  */
 export const PUBLIC_ESPLORA_PATHS: ReadonlySet<string> = new Set([
   'blocks/tip/height',

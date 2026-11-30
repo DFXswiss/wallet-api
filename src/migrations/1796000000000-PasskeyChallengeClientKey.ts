@@ -10,7 +10,8 @@ export class PasskeyChallengeClientKey1796000000000 implements MigrationInterfac
       `CREATE INDEX "IDX_passkey_challenge_client_key" ON "passkey_challenge" ("client_key", "expires_at")`,
     );
     await queryRunner.query(
-      `CREATE INDEX "IDX_passkey_challenge_client_network_key" ON "passkey_challenge" ("client_network_key", "expires_at")`,
+      'CREATE INDEX "IDX_passkey_challenge_client_network_key" ON "passkey_challenge" ' +
+        '("client_network_key", "expires_at")',
     );
   }
 

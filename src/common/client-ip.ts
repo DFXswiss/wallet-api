@@ -9,7 +9,7 @@ import { BlockList, isIP, isIPv4, isIPv6 } from 'node:net';
 
 /**
  * IPv4 ranges that are not a client's public address: the entries of the IANA IPv4 special-purpose address registry
- * that are not globally reachable, plus multicast and the reserved 240.0.0.0/4.
+ * that are not globally reachable (as of 2026-11), plus multicast and the reserved 240.0.0.0/4.
  */
 export const NON_PUBLIC_IPV4_RANGES: ReadonlyArray<[string, number]> = [
   ['0.0.0.0', 8],
@@ -20,6 +20,7 @@ export const NON_PUBLIC_IPV4_RANGES: ReadonlyArray<[string, number]> = [
   ['172.16.0.0', 12],
   ['192.0.0.0', 24],
   ['192.0.2.0', 24],
+  ['192.88.99.2', 32],
   ['192.168.0.0', 16],
   ['198.18.0.0', 15],
   ['198.51.100.0', 24],
@@ -30,16 +31,18 @@ export const NON_PUBLIC_IPV4_RANGES: ReadonlyArray<[string, number]> = [
 
 /**
  * IPv6 ranges that are not a client's public address: the entries of the IANA IPv6 special-purpose address registry
- * that are not globally reachable (IPv4-mapped addresses are converted to IPv4 before, see {@link normalizeIp}), plus
- * the deprecated site-local fec0::/10 and multicast ff00::/8.
+ * that are not globally reachable (as of 2026-11; IPv4-mapped addresses are converted to IPv4 before, see
+ * {@link normalizeIp}), plus the deprecated IPv4-compatible ::/96 and IPv4-translated ::ffff:0:0:0/96 forms, the
+ * deprecated site-local fec0::/10, and multicast ff00::/8. 2001::/23 is not public except for
+ * {@link PUBLIC_IPV6_EXCEPTIONS}.
  */
 export const NON_PUBLIC_IPV6_RANGES: ReadonlyArray<[string, number]> = [
-  ['::', 128],
-  ['::1', 128],
+  ['::', 96],
+  ['::ffff:0:0:0', 96],
   ['64:ff9b:1::', 48],
   ['100::', 64],
-  ['2001:2::', 48],
-  ['2001:10::', 28],
+  ['100:0:0:1::', 64],
+  ['2001::', 23],
   ['2001:db8::', 32],
   ['3fff::', 20],
   ['5f00::', 16],
@@ -49,9 +52,22 @@ export const NON_PUBLIC_IPV6_RANGES: ReadonlyArray<[string, number]> = [
   ['ff00::', 8],
 ];
 
+/** The allocations inside 2001::/23 that the IANA registry lists as globally reachable. */
+export const PUBLIC_IPV6_EXCEPTIONS: ReadonlyArray<[string, number]> = [
+  ['2001:1::1', 128],
+  ['2001:1::2', 128],
+  ['2001:1::3', 128],
+  ['2001:3::', 32],
+  ['2001:4:112::', 48],
+  ['2001:20::', 28],
+  ['2001:30::', 28],
+];
+
 const NON_PUBLIC = new BlockList();
 NON_PUBLIC_IPV4_RANGES.forEach(([address, prefix]) => NON_PUBLIC.addSubnet(address, prefix, 'ipv4'));
 NON_PUBLIC_IPV6_RANGES.forEach(([address, prefix]) => NON_PUBLIC.addSubnet(address, prefix, 'ipv6'));
+const PUBLIC_EXCEPTIONS = new BlockList();
+PUBLIC_IPV6_EXCEPTIONS.forEach(([address, prefix]) => PUBLIC_EXCEPTIONS.addSubnet(address, prefix, 'ipv6'));
 
 /** The eight groups of an IPv6 address as numbers; undefined for anything that is not one. */
 export function ipv6Groups(ip: string): number[] | undefined {
@@ -74,10 +90,32 @@ export function ipv6Groups(ip: string): number[] | undefined {
   return groups.map((group) => parseInt(group, 16));
 }
 
+/** The RFC 5952 text of eight IPv6 groups: lower case, no leading zeros, the first longest run of zeros as `::`. */
+function canonicalIpv6(groups: number[]): string {
+  let bestStart = -1;
+  let bestLength = 1;
+  for (let start = 0; start < 8; start += 1) {
+    let length = 0;
+    while (start + length < 8 && groups[start + length] === 0) {
+      length += 1;
+    }
+    if (length > bestLength) {
+      bestStart = start;
+      bestLength = length;
+    }
+  }
+  const hex = groups.map((group) => group.toString(16));
+  if (bestStart < 0) {
+    return hex.join(':');
+  }
+  return `${hex.slice(0, bestStart).join(':')}::${hex.slice(bestStart + bestLength).join(':')}`;
+}
+
 /**
  * One address in one spelling: surrounding space, `[...]` brackets, a port after an IPv4 address or after `]`, and an
- * IPv6 zone (`%eth0`) are dropped, and an IPv4-mapped IPv6 address (`::ffff:a.b.c.d` or `::ffff:a00:1`, any case)
- * becomes its IPv4 address. Anything that is no IP address afterwards is returned as it is.
+ * IPv6 zone (`%eth0`) are dropped, an IPv4-mapped IPv6 address (`::ffff:a.b.c.d` or `::ffff:a00:1`, any case)
+ * becomes its IPv4 address, and any other IPv6 address is written in its RFC 5952 form. Anything that is no IP address
+ * afterwards is returned as it is.
  */
 export function normalizeIp(raw: string): string {
   let ip = raw.trim();
@@ -94,10 +132,13 @@ export function normalizeIp(raw: string): string {
     ip = ip.slice(0, zone);
   }
   const groups = ipv6Groups(ip);
-  if (groups && groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) {
+  if (!groups) {
+    return ip;
+  }
+  if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) {
     return [groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff].join('.');
   }
-  return isIPv6(ip) ? ip.toLowerCase() : ip;
+  return canonicalIpv6(groups);
 }
 
 /** True for an address in one of the non-public ranges above; false for a public address and for no address. */
@@ -107,7 +148,7 @@ export function isNonPublicIp(raw: string): boolean {
     return NON_PUBLIC.check(ip, 'ipv4');
   }
   if (isIPv6(ip)) {
-    return NON_PUBLIC.check(ip, 'ipv6');
+    return NON_PUBLIC.check(ip, 'ipv6') && !PUBLIC_EXCEPTIONS.check(ip, 'ipv6');
   }
   return false;
 }

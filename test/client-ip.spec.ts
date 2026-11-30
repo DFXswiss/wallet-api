@@ -2,6 +2,7 @@ import { Request } from 'express';
 import {
   NON_PUBLIC_IPV4_RANGES,
   NON_PUBLIC_IPV6_RANGES,
+  PUBLIC_IPV6_EXCEPTIONS,
   getVerifiedIp,
   ipv6Groups,
   isNonPublicIp,
@@ -70,6 +71,11 @@ describe('normalizeIp', () => {
     [`[${V6}]`, V6],
     ['FE80::1%eth0', 'fe80::1'],
     ['2A01:4F8::1', '2a01:4f8::1'],
+    ['2002:0a00:0001::1', '2002:a00:1::1'],
+    ['2001:db8:0:0:1:0:0:1', '2001:db8::1:0:0:1'],
+    ['1:0:0:2:0:0:0:3', '1:0:0:2::3'],
+    ['1:2:3:4:5:6:7:0', '1:2:3:4:5:6:7:0'],
+    ['0:0:0:0:0:0:0:0', '::'],
     [' unknown ', 'unknown'],
     ['[not-an-ip]', 'not-an-ip'],
   ])('normalizes %s to %s', (raw, expected) => {
@@ -106,8 +112,14 @@ describe('non-public ranges', () => {
     '2001:db8::1',
     '64:ff9b:1::1',
     '100::1',
+    '100:0:0:1::5',
+    '2001::1',
     '2001:2::1',
     '2001:10::1',
+    '2001:100::1',
+    '::1.2.3.4',
+    '::ffff:0:102:304',
+    '192.88.99.2',
     '3fff::1',
     '5f00::1',
     'fc00::1',
@@ -134,7 +146,13 @@ describe('non-public ranges', () => {
     'fc::1',
     'fe8::1',
     '64:ff9b::81.2.69.160',
+    '2001:1::1',
+    '2001:1::3',
     '2001:3::1',
+    '2001:4:112::1',
+    '2001:20::1',
+    '2001:30::1',
+    '192.88.99.1',
     '4000::1',
   ])('treats %s as public', (ip) => {
     expect(isNonPublicIp(ip)).toBe(false);
@@ -146,9 +164,13 @@ describe('non-public ranges', () => {
     expect(isPublicIp('unknown')).toBe(false);
   });
 
-  it('lists every range once', () => {
+  it('lists every range once and keeps the exceptions inside 2001::/23', () => {
     expect(new Set(NON_PUBLIC_IPV4_RANGES.map(([address]) => address)).size).toBe(NON_PUBLIC_IPV4_RANGES.length);
     expect(new Set(NON_PUBLIC_IPV6_RANGES.map(([address]) => address)).size).toBe(NON_PUBLIC_IPV6_RANGES.length);
+    for (const [address] of PUBLIC_IPV6_EXCEPTIONS) {
+      expect(address.startsWith('2001:')).toBe(true);
+      expect(isPublicIp(address)).toBe(true);
+    }
   });
 });
 

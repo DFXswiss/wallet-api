@@ -213,7 +213,7 @@ describe('single-use passkey challenges', () => {
     expect(saved[0].id).toBe('preset-id');
   });
 
-  it('refuses a revocation at the global revoke cap and still stores a registration below the anonymous cap', async () => {
+  it('refuses a revocation at the global revoke cap, still storing a registration below the other cap', async () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
     const service = storeService(
