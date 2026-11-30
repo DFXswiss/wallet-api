@@ -313,6 +313,21 @@ Errors:
 - 502 `OutboundRequestFailed`: Esplora failed, or answered 2xx without exactly the prepared txid; the prepared payment
   stays submittable until it expires.
 
+## Spark addresses
+
+`PUT /v1/wallet/addresses` with chain `spark` stores only a Spark address that the device can have derived. The rules
+are those of `decodeSparkAddress` in DFXswiss/packages. Spark runs on mainnet in every environment, so:
+
+- The address is bech32m with the prefix `spark1`, in lower case only, and exactly 68 characters long.
+- The payload is exactly the protobuf field 1 (`identity_public_key`) with a 33-byte compressed secp256k1 key (prefix
+  `02` or `03`, an x coordinate of a curve point). No other field is allowed, so Spark invoices and signed payloads are
+  refused.
+
+Anything else answers 400 `AddressInvalid` before any database access, including upper or mixed case, a bech32
+(BIP-173) checksum, a wrong checksum, the prefixes `sparkt`, `sparkrt`, `sparks`, `sparkl` and the legacy `sp1`, and a
+key that is not a compressed curve point. A body without an `address` string of 1 to 512 characters answers 400
+`BadRequest`. While the `spark` family is off, the route answers 403 `WalletFamilyDisabled` before this check.
+
 ## Database
 
 The schema belongs to this service. Run migrations before starting a deployed instance:
