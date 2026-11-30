@@ -156,8 +156,9 @@ RP ids and origin hosts are compared exactly, in lower case and without a traili
 - `prd` requires `app.dfx.swiss` and `https://app.dfx.swiss`.
 - `stg` requires `stg-app.dfx.swiss` and `https://stg-app.dfx.swiss`.
 - `dev` requires an RP id that is neither `app.dfx.swiss`, nor a host under it, nor a parent domain of it
-  (`dfx.swiss`, `swiss`), nor `stg-app.dfx.swiss` or a host under it, and an HTTPS origin whose hostname is that
-  RP id. It additionally accepts exactly `dev-app.dfx.swiss` with `https://dev-app.dfx.swiss`.
+  (`dfx.swiss`, `swiss`), nor `stg-app.dfx.swiss` or a host under it, nor a host under `dev-app.dfx.swiss`, and an
+  HTTPS origin whose hostname is that RP id. It additionally accepts exactly `dev-app.dfx.swiss` with
+  `https://dev-app.dfx.swiss`.
 - `loc` requires an RP id that is neither `app.dfx.swiss`, nor a host under it, nor a parent domain of it
   (`dfx.swiss`, `swiss`), nor `stg-app.dfx.swiss`, `dev-app.dfx.swiss`, or a host under either, and an origin whose
   hostname is that RP id. HTTPS or HTTP may be used.

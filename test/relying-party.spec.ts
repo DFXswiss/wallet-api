@@ -94,6 +94,10 @@ describe('relying party validation', () => {
     expect(evaluateRelyingParty('dev', rpId, `https://${rpId}`).configured).toBe(false);
   });
 
+  it('rejects a host under the dev rp id on dev', () => {
+    expect(evaluateRelyingParty('dev', 'x.dev-app.dfx.swiss', 'https://x.dev-app.dfx.swiss').configured).toBe(false);
+  });
+
   it.each(['dev-app.dfx.swiss', 'x.dev-app.dfx.swiss', 'stg-app.dfx.swiss'])('rejects the %s rp id on loc', (rpId) => {
     expect(evaluateRelyingParty('loc', rpId, `https://${rpId}`).configured).toBe(false);
   });

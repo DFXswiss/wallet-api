@@ -71,7 +71,8 @@ export function evaluateRelyingParty(
 
   // An app.dfx.swiss credential works from any *.app.dfx.swiss page, so dev and loc reject the production RP id,
   // its descendants, and its parent domains. The stg and dev hosts are siblings of app.dfx.swiss, not hosts under it;
-  // dev and loc reject the stg RP id and loc rejects the dev RP id, each with its descendants.
+  // dev and loc reject the stg RP id and loc rejects the dev RP id, each with its descendants. dev accepts only the
+  // exact dev RP id (handled above) and rejects hosts under it.
   if (
     isHostOrUnder(rpIdInput, PRODUCTION_RP_ID) ||
     PRODUCTION_RP_ID.endsWith(`.${rpIdInput}`) ||
