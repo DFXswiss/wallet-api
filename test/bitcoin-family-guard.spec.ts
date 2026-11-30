@@ -5,6 +5,7 @@ import { SessionGuard } from '../src/auth/session.guard';
 import { BitcoinFamilyGuard } from '../src/bitcoin/bitcoin-family.guard';
 import { BitcoinController } from '../src/bitcoin/bitcoin.controller';
 import { BitcoinService } from '../src/bitcoin/bitcoin.service';
+import { PrepareLimiter } from '../src/bitcoin/prepare-limiter';
 import { walletError } from '../src/common/wallet-error';
 import { WalletExceptionFilter } from '../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../src/config/wallet-families';
@@ -70,6 +71,7 @@ describe.each([
         { provide: WalletFamilies, useValue: families },
         { provide: SessionAccountService, useValue: accounts },
         { provide: BitcoinService, useValue: service },
+        PrepareLimiter,
         SessionGuard,
         BitcoinFamilyGuard,
       ],

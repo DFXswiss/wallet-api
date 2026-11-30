@@ -15,6 +15,11 @@ export type PsbtInput = {
   value: number;
   /** The P2WPKH output script being spent. */
   script: Uint8Array;
+  /**
+   * The full serialized previous transaction (Esplora `tx/:txid/hex`), whose output `vout` is `value` to `script`. It
+   * becomes the input's `nonWitnessUtxo`, so the signer can check the amount against the txid it commits to.
+   */
+  previousTransaction: Uint8Array;
 };
 
 export type PsbtOutput = {
@@ -24,17 +29,15 @@ export type PsbtOutput = {
 };
 
 export type UnsignedPayment = {
-  /** BIP-174 PSBT (version 0), base64. */
+  /** BIP-174 PSBT (version 0), base64, for the device: every input with `witnessUtxo` and `nonWitnessUtxo`. */
   psbt: string;
+  /** The same PSBT without `nonWitnessUtxo`, to store: the previous transactions are only needed for signing. */
+  storedPsbt: string;
   /** The txid of the transaction; for P2WPKH inputs it does not change when the device signs. */
   txid: string;
 };
 
-/**
- * Builds the unsigned PSBT. Every input carries its `witnessUtxo` (script and amount), which is what a BIP-143 signer
- * needs. No BIP-32 derivation is included: the device knows its paths and finds the key by the input's address.
- */
-export function buildUnsignedPayment(inputs: PsbtInput[], outputs: PsbtOutput[], sequence: number): UnsignedPayment {
+function psbtOf(inputs: PsbtInput[], outputs: PsbtOutput[], sequence: number, withPrevious: boolean): string {
   const tx = new btc.Transaction({ version: TX_VERSION, lockTime: TX_LOCKTIME });
   for (const input of inputs) {
     tx.addInput({
@@ -43,13 +46,26 @@ export function buildUnsignedPayment(inputs: PsbtInput[], outputs: PsbtOutput[],
       index: input.vout,
       sequence,
       witnessUtxo: { script: input.script, amount: BigInt(input.value) },
+      ...(withPrevious ? { nonWitnessUtxo: input.previousTransaction } : {}),
     });
   }
   for (const output of outputs) {
     tx.addOutput({ script: output.script, amount: BigInt(output.value) });
   }
+  return Buffer.from(tx.toPSBT()).toString('base64');
+}
+
+/**
+ * Builds the unsigned PSBT. Every input carries its `witnessUtxo` (script and amount), which is what a BIP-143 signer
+ * needs, and its `nonWitnessUtxo` (the previous transaction), so the signer can verify that amount against the txid
+ * instead of trusting it. No BIP-32 derivation is included: the device knows its paths and finds the key by the
+ * input's address. The caller checks that each previous transaction matches its input (txid, output value, script):
+ * btc-signer compares them only when it signs.
+ */
+export function buildUnsignedPayment(inputs: PsbtInput[], outputs: PsbtOutput[], sequence: number): UnsignedPayment {
   return {
-    psbt: Buffer.from(tx.toPSBT()).toString('base64'),
+    psbt: psbtOf(inputs, outputs, sequence, true),
+    storedPsbt: psbtOf(inputs, outputs, sequence, false),
     txid: unsignedTxid(inputs, outputs, sequence),
   };
 }
@@ -82,8 +98,11 @@ export function encodeVarInt(value: number): Buffer {
   return buffer;
 }
 
+/** What the txid commits to of an input: the outpoint (value and script are not serialized). */
+export type UnsignedInput = Pick<PsbtInput, 'txid' | 'vout'>;
+
 /** Serialization without witness data, the preimage of the txid. */
-export function serializeWithoutWitness(inputs: PsbtInput[], outputs: PsbtOutput[], sequence: number): Buffer {
+export function serializeWithoutWitness(inputs: UnsignedInput[], outputs: PsbtOutput[], sequence: number): Buffer {
   const parts: Buffer[] = [u32(TX_VERSION), encodeVarInt(inputs.length)];
   for (const input of inputs) {
     parts.push(Buffer.from(input.txid, 'hex').reverse(), u32(input.vout), Buffer.from([0]), u32(sequence));
@@ -101,6 +120,6 @@ export function txidFromSerialization(serialized: Buffer): string {
   return Buffer.from(createHash('sha256').update(once).digest()).reverse().toString('hex');
 }
 
-export function unsignedTxid(inputs: PsbtInput[], outputs: PsbtOutput[], sequence: number): string {
+export function unsignedTxid(inputs: UnsignedInput[], outputs: PsbtOutput[], sequence: number): string {
   return txidFromSerialization(serializeWithoutWitness(inputs, outputs, sequence));
 }

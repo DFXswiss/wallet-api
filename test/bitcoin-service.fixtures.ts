@@ -1,7 +1,8 @@
 import * as btc from '@scure/btc-signer';
 import { randomUUID } from 'node:crypto';
 import { PREPARE_RETENTION_MS } from '../src/bitcoin/bitcoin-limits';
-import { REGTEST_PARAMS } from '../src/bitcoin/bitcoin-network';
+import { BitcoinNetwork, REGTEST_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../src/bitcoin/bitcoin-network';
+import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '../src/bitcoin/psbt-builder';
 import { BitcoinPaymentStore, NewPreparedPayment } from '../src/bitcoin/bitcoin-payment.store';
 import { BitcoinPrepareRequestDto } from '../src/bitcoin/bitcoin-prepare.dto';
 import { BitcoinService } from '../src/bitcoin/bitcoin.service';
@@ -51,14 +52,20 @@ export class MemoryStore {
     }
   }
 
+  async countLive(walletAccountId: string, now: Date): Promise<number> {
+    return [...this.rows.values()].filter(
+      (row) => row.walletAccountId === walletAccountId && !row.submittedAt && row.expiresAt > now,
+    ).length;
+  }
+
   async find(id: string, walletAccountId: string, blockchain: string): Promise<StoredRow | null> {
     const row = this.rows.get(id);
     return row && row.walletAccountId === walletAccountId && row.blockchain === blockchain ? row : null;
   }
 
-  async markSubmitted(id: string, now: Date): Promise<void> {
+  async markSubmitted(id: string, walletAccountId: string, now: Date): Promise<void> {
     const row = this.rows.get(id);
-    if (row && !row.submittedAt) {
+    if (row && row.walletAccountId === walletAccountId && !row.submittedAt) {
       row.submittedAt = now;
       this.submitted.push(id);
     }
@@ -89,8 +96,16 @@ export function setup(options: Setup = {}) {
           : { status: 200, body: parseRawTransaction(Buffer.from(hex, 'hex')).txid };
         return { status: answer.status, headers: { 'content-type': 'text/plain' }, body: Buffer.from(answer.body) };
       }
+      const previous = /^tx\/([0-9a-f]{64})\/hex$/.exec(path);
+      if (previous && !Object.hasOwn(routes, path) && PREVIOUS_TRANSACTIONS.has(previous[1])) {
+        const hex = PREVIOUS_TRANSACTIONS.get(previous[1]) as string;
+        return { status: 200, headers: { 'content-type': 'text/plain' }, body: Buffer.from(hex) };
+      }
       if (!Object.hasOwn(routes, path)) {
         return { status: 404, headers: {}, body: Buffer.from('not found') };
+      }
+      if (typeof routes[path] === 'string') {
+        return { status: 200, headers: { 'content-type': 'text/plain' }, body: Buffer.from(routes[path] as string) };
       }
       return {
         status: 200,
@@ -117,9 +132,40 @@ export function utxoRoute(value: number, byte: string, confirmed = true, vout = 
   return { txid: txid(byte), vout, value, status: confirmed ? confirmedAt(100) : { confirmed: false } };
 }
 
+/** Previous transactions by txid (hex), answered by the fake Esplora of {@link setup} at `tx/:txid/hex`. */
+export const PREVIOUS_TRANSACTIONS = new Map<string, string>();
+
+/**
+ * A real legacy transaction whose output `vout` pays `value` to `address` (outputs before it pay 1,000 sats to
+ * {@link FOREIGN}). Its input spends the made-up outpoint `txid(byte):0`, so each `byte` gives another txid.
+ */
+export function previousTransaction(value: number, byte: string, address: string, vout = 0): Buffer {
+  const network = bitcoinNetwork('BitcoinRegtest') as BitcoinNetwork;
+  const script = (target: string) => decodeWalletAddress(network, target).script;
+  const outputs = [
+    ...Array.from({ length: vout }, () => ({ value: 1_000, script: script(FOREIGN) })),
+    { value, script: script(address) },
+  ];
+  return serializeWithoutWitness([{ txid: txid(byte), vout: 0 }], outputs, FINAL_SEQUENCE);
+}
+
+/**
+ * An Esplora UTXO of `address` with a real txid: the previous transaction is registered in
+ * {@link PREVIOUS_TRANSACTIONS}, so prepare can put it into the PSBT.
+ */
+export function spendableUtxo(value: number, byte: string, address = RECEIVE, confirmed = true, vout = 0) {
+  const raw = previousTransaction(value, byte, address, vout);
+  const id = txidFromSerialization(raw);
+  PREVIOUS_TRANSACTIONS.set(id, raw.toString('hex'));
+  return { txid: id, vout, value, status: confirmed ? confirmedAt(100) : { confirmed: false } };
+}
+
+/** The txid of the 100,000-sat UTXO of {@link RECEIVE} in {@link fundedRoutes}. */
+export const FUNDED_TXID = spendableUtxo(100_000, 'a').txid;
+
 export function fundedRoutes(extra: Record<string, unknown> = {}) {
   return {
-    [`address/${RECEIVE}/utxo`]: [utxoRoute(100_000, 'a')],
+    [`address/${RECEIVE}/utxo`]: [spendableUtxo(100_000, 'a')],
     [`address/${CHANGE}/utxo`]: [],
     ...extra,
   };

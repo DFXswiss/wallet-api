@@ -52,17 +52,25 @@ export class BitcoinPaymentStore implements OnModuleInit, OnModuleDestroy {
       ]);
       const payments = manager.withRepository(this.payments);
       await this.deleteExpired(payments, now);
-      const live = await payments
-        .createQueryBuilder('payment')
-        .where('payment.walletAccountId = :walletAccountId', { walletAccountId: payment.walletAccountId })
-        .andWhere('payment.submittedAt IS NULL')
-        .andWhere('payment.expiresAt > :now', { now })
-        .getCount();
-      if (live >= MAX_LIVE_PREPARES) {
+      if ((await this.liveCount(payments, payment.walletAccountId, now)) >= MAX_LIVE_PREPARES) {
         throw walletError(429, 'PrepareRateLimited');
       }
       return payments.save(payments.create({ ...payment, submittedAt: null }));
     });
+  }
+
+  /** Unexpired, unsubmitted prepared payments of the account, read without a lock (for an early refusal). */
+  async countLive(walletAccountId: string, now: Date): Promise<number> {
+    return this.liveCount(this.payments, walletAccountId, now);
+  }
+
+  private liveCount(payments: Repository<BitcoinPreparedPayment>, walletAccountId: string, now: Date) {
+    return payments
+      .createQueryBuilder('payment')
+      .where('payment.walletAccountId = :walletAccountId', { walletAccountId })
+      .andWhere('payment.submittedAt IS NULL')
+      .andWhere('payment.expiresAt > :now', { now })
+      .getCount();
   }
 
   /** Deletes every row (of any account) that expired more than {@link PREPARE_RETENTION_MS} before `now`. */
@@ -74,12 +82,13 @@ export class BitcoinPaymentStore implements OnModuleInit, OnModuleDestroy {
     return this.payments.findOneBy({ id, walletAccountId, blockchain });
   }
 
-  async markSubmitted(id: string, now: Date): Promise<void> {
+  /** Marks the account's own prepared payment as submitted; another account's id changes nothing. */
+  async markSubmitted(id: string, walletAccountId: string, now: Date): Promise<void> {
     await this.payments
       .createQueryBuilder()
       .update(BitcoinPreparedPayment)
       .set({ submittedAt: now })
-      .where('id = :id AND submitted_at IS NULL', { id })
+      .where('id = :id AND wallet_account_id = :walletAccountId AND submitted_at IS NULL', { id, walletAccountId })
       .execute();
   }
 
