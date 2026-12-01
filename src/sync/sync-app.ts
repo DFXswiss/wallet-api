@@ -1,3 +1,4 @@
+import { bitcoinModule } from './bitcoin/bitcoin-module';
 import { Env, SyncConfig, readSyncConfig } from './config';
 import { SyncDatabase } from './database';
 import { HealthServer } from './health-server';
@@ -48,7 +49,7 @@ export type SyncDependencies = {
 export const defaultDependencies = (): SyncDependencies => ({
   connect: (url) => SyncDatabase.connect(url),
   log: new JsonLogger(),
-  modules: [coreModule],
+  modules: [coreModule, bitcoinModule()],
 });
 
 export type RunningSync = {

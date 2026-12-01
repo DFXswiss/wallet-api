@@ -117,7 +117,8 @@ describe('startSync', () => {
     await job.run();
     expect(pool.query).toHaveBeenCalledWith('SELECT 1', []);
     const defaults = defaultDependencies();
-    expect(defaults.modules).toEqual([coreModule]);
+    expect(defaults.modules).toHaveLength(2);
+    expect(defaults.modules[0]).toBe(coreModule);
     const connected = defaults.connect('postgres://nobody@127.0.0.1:1/none');
     await connected.close();
   });
