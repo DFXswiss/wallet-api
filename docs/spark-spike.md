@@ -1,0 +1,217 @@
+# Spark under the architecture rule: spike
+
+This document belongs to [architecture-rule.md](architecture-rule.md) and [sync-migration-plan.md](sync-migration-plan.md).
+It answers the open questions of the approved Spark design with evidence from the SDK, the Spark operators and
+measurements. Nothing here changes code; the build steps follow in their own pull requests, after step 1 (sync service
+skeleton) of the migration plan.
+
+Spark stays switched off in every environment (`families.spark: false` in wallet-api, `enabled` off by default in
+`@dfx.swiss/wallet`) until the owner switches it on.
+
+## 1. The approved design
+
+Owner decision of 2026-12-01:
+
+- **The Breez SDK runs in the sync service**, not on the device: one SDK instance per wallet, built with
+  `SdkBuilder.newWithSigner(config, breezSigner, sparkSigner)` in the SDK's server mode (`defaultServerConfig`), its
+  state in Postgres. Only the sync service talks to the Spark operators, the Spark service provider (SSP), Breez, and
+  DFX's own Esplora server.
+- **The device signs.** The two signers the SDK gets are proxies: every signer call becomes a row, the device reads it
+  through wallet-api, checks it, signs locally and writes the answer through wallet-api. The device signs with
+  `defaultExternalSigners(mnemonic, null, 'mainnet', 1)` of the SDK's WebAssembly, which only computes; step S3
+  (section 7) proves with a test that the device opens no connection other than wallet-api.
+- **wallet-api only reads and writes its database**: sign requests and answers, payments, balances, receive and send
+  requests. It never talks to Spark, Breez or the SSP.
+- **No custody.** The mnemonic and every private key stay on the device. DFX holds no key that can move funds. DFX does
+  see the Spark balance and history in its own database, exactly as it sees Bitcoin data: the wallet reads only from the
+  wallet-api database.
+
+## 2. Sources and method
+
+- Breez SDK Spark `0.27.2` (the version pinned in `@dfx.swiss/wallet`): repository `breez/spark-sdk`, tag `0.27.2`
+  (commit `bc3a1150`), and the published npm package `@breeztech/breez-sdk-spark@0.27.2`. Paths below are relative to
+  `crates/` of that tag.
+- Spark operator software: repository `buildonspark/spark`, default branch at commit `467d3893` (2026-11-03). Paths
+  below are relative to `spark/so/`.
+- Measurements: the Node build of the SDK `0.27.2` on Spark **regtest** (play money, no API key), with signer proxies
+  that send every argument and result through JSON (as through a database row) and wait a fixed delay before each
+  call. The scripts are in [spark-spike/](spark-spike/).
+
+## 3. Key material stays with the signer
+
+**Answer: yes for every flow DFX needs, with two exceptions that the device refuses.**
+
+What leaves the signer, per method of `ExternalSparkSigner` (`breez-sdk/core/src/signer/external_spark.rs`,
+types in `external_spark_types.rs`, reference implementation `spark/src/signer/spark_signer_adapter.rs`):
+
+| Method                                                                      | What the SDK (and so the sync service) receives                                                                                                                                                                                            |
+| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `getIdentityPublicKey`, `getPublicKeyForLeaf`, `getStaticDepositPublicKey`  | public keys                                                                                                                                                                                                                                |
+| `signAuthenticationChallenge`, `signMessage`                                | an ECDSA signature with the identity key                                                                                                                                                                                                   |
+| `signFrost`, `signLeafRefundSpend`                                          | the user's FROST commitment and signature share, or a Schnorr signature                                                                                                                                                                    |
+| `prepareTransfer`                                                           | new leaf public keys, the transfer signature, and per operator a package ECIES-encrypted to that operator (`spark_signer_adapter.rs:411`); the new leaf secrets stay in the signer (`SecretSource::Encrypted`)                             |
+| `prepareClaim`                                                              | per operator an ECIES-encrypted package; the incoming leaf key is decrypted and re-split inside the signer (`spark_signer_adapter.rs:462`, 498)                                                                                            |
+| `prepareLightningReceive`                                                   | the payment hash and preimage shares ECIES-encrypted to the operators ("in-enclave preimage", `external_spark.rs`)                                                                                                                         |
+| `prepareStaticDeposit`                                                      | the static-deposit secret ECIES-encrypted to the SSP, plus FROST shares                                                                                                                                                                    |
+| **`prepareStaticDepositClaim`**                                             | **the static-deposit secret key in the clear** (`external_spark_types.rs:908` "exported in the clear for the SSP"; `spark_signer_adapter.rs:689`); the SDK then encrypts it to the SSP itself (`spark/src/services/deposit.rs` around 486) |
+| `startStaticDepositRefund` / `signStaticDepositRefund`, watchtower recovery | commitments and signatures                                                                                                                                                                                                                 |
+
+The SDK says itself that this interface is made for remote signers: `isRemote()` "Whether this signer is backed by a
+remote service, so its operations are network round-trips rather than local computation" (`external_spark.rs:43-51`),
+and Breez ships a remote signer of its own (`createTurnkeySigner`).
+
+**Exception 1: static deposits (on-chain Bitcoin into Spark).** `prepareStaticDepositClaim` hands the deposit secret
+in the clear to the SDK, so the sync service would see it. The device therefore refuses `prepareStaticDeposit` and
+`prepareStaticDepositClaim`, and DFX offers no Spark deposit address. On-chain Bitcoin stays the job of the Bitcoin
+family. Withdrawing from Spark to a Bitcoin address (cooperative exit) is not affected: it is a transfer to the SSP.
+
+**Exception 2: the Breez signer.** `defaultExternalSigners` builds the Breez signer on the identity key itself: its
+master is `identity_master_key` = account base `/0'` (`spark/src/signer/default_signer.rs:74-81`,
+`breez-sdk/core/src/signer/default_external.rs:53`), and it derives every key from a path the SDK passes
+(`breez-sdk/core/src/signer/breez.rs`). The empty path `m` is therefore the identity key, which also decrypts
+incoming leaf keys (they are ECIES-encrypted to the identity key). The device signs with the Breez signer only on an
+allow-list of paths and refuses `m` and every other path. In server mode the measured runs made **no** Breez signer
+call at all (section 4); the allow-list starts empty and grows only with a feature that needs it (for example LNURL-auth,
+`m/138'/…`).
+
+## 4. Timing over the database and the device
+
+**Answer: the protocol leaves minutes to hours; the limits that matter are our own.**
+
+Evidence from the code:
+
+- The SDK puts **no time limit on signer calls**: no timeout in `breez-sdk/core/src/signer/` or `spark/src/signer/`.
+- The gRPC client limits each **operator request** to 60 s (`spark/src/operator/rpc/transport/grpc_client.rs:72`). The
+  signer runs between requests, so its time does not count against that limit.
+- Operators keep the FROST nonces behind their commitments for **24 h** before they purge them (`task/task.go:842`,
+  task `purge_signing_nonces`).
+- Lightning receive invoices default to **30 days**, Lightning send transfers to **16 days**
+  (`spark/src/services/lightning.rs:35-36`). A BOLT11 invoice of a payee has its own expiry (usually minutes).
+
+Measurement on regtest (`spark-spike/latency-probe.mjs`): connect, first sync and creating a 1000-sat BOLT11 invoice,
+with every signer call delayed:
+
+| Delay per signer call | Config                | Signer calls                                                                                                                               | Connect and sync | BOLT11 invoice | Result |
+| --------------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ---------------- | -------------- | ------ |
+| 0 s                   | `defaultConfig`       | 30                                                                                                                                         | 5.1 s            | 1.0 s          | ok     |
+| 2 s                   | `defaultConfig`       | 33: `getIdentityPublicKey` 15, `breez.signEcdsaRecoverable` 11 (path `1220588449'/…`, real-time sync), auth 6, `prepareLightningReceive` 1 | 28.2 s           | 4.7 s          | ok     |
+| 10 s                  | `defaultConfig`       | 35, same kinds                                                                                                                             | 125.3 s          | 20.9 s         | ok     |
+| 65 s                  | `defaultConfig`       | running when this was written; the result follows in this pull request                                                                     | -                | -              | -      |
+| 2 s                   | `defaultServerConfig` | 18: `getIdentityPublicKey` 12, `signAuthenticationChallenge` 5, `prepareLightningReceive` 1; **no Breez signer call**                      | 24.1 s           | 5.5 s          | ok     |
+
+Every argument and result made the JSON round trip unchanged, so the signer calls can travel as database rows.
+
+Consequences for the build:
+
+- The proxy answers `getIdentityPublicKey` from the registered Spark identity and caches leaf public keys: no device
+  round trip for public data. That leaves the operator authentication (once per operator session; sessions are cached
+  by the SDK's session store) and the real signing calls.
+- Target per device round trip: ≤ 1 s (long-poll on the database with `LISTEN`, as for lookups in the migration plan).
+  A sign request that the device has not answered after 60 s fails, and the SDK call fails with it. The 60 s are ours
+  to choose: the protocol allows far more.
+
+**Still to measure** (needs funded regtest wallets; the Lightspark regtest faucet refuses automated use): a Spark
+transfer and its claim with delayed `prepareTransfer`, `signFrost` and `prepareClaim`.
+`spark-spike/transfer-probe.mjs` is ready for it (section 8).
+
+## 5. Device offline and the Lightning address
+
+**Answer: receiving works while the device is offline; claiming waits for the device, and nothing is lost meanwhile.**
+
+- **Lightning address.** Breez's LNURL server creates the invoice for the receiver's identity public key with its own
+  invoice wallet; the receiver's device is not involved (`breez-sdk/lnurl/src/routes.rs:689-700`,
+  `create_lightning_invoice(…, Some(pubkey), …)`). A payment to the Lightning address therefore arrives while the
+  device is offline.
+- **Claiming.** An incoming transfer is credited to the wallet only after `prepareClaim`, which needs the signer. While
+  the device is offline the transfer stays pending; the sync service claims it at the next device session.
+- **No loss while pending.** The sender can cancel a transfer only while it is `SENDER_INITIATED` (or for a preimage
+  swap `SENDER_KEY_TWEAK_PENDING`), or after it was returned (`handler/base_transfer_handler.go:1323-1336`), and never
+  once the preimage of a Lightning invoice is revealed (`:1355`). A transfer that has reached the receiver cannot be
+  taken back.
+- **Server mode.** With `defaultServerConfig` the SDK runs no background work ("no background service is started",
+  `breez-sdk/core/src/models/mod.rs:820-844`; preset `default_server_config`, `sdk/mod.rs:298-332`, "Builds a Config
+  suitable for multi-tenant server-mode deployments … the host orchestrates sync, claiming, and event delivery"). The
+  sync service starts sync and claims itself, only while the device holds a live Spark session. So every sign request
+  belongs to a job the sync service started and can name.
+- **Webhooks.** Breez can notify a server of incoming payments (`registerWebhook`). That would be inbound traffic to
+  the sync service, not to wallet-api. The first build uses polling (`syncWallet` while a device session is live); a
+  webhook is a later, separate decision.
+
+## 6. What the device can check before it signs
+
+**Answer: user sends are fully bound to what the user confirmed; background signing is bound to the job and protected
+by the operators.**
+
+### 6.1 Sends: client-signed packages
+
+SDK `0.27.2` has a send flow built for signing outside the SDK (`breez-sdk/core/src/sdk/payments/client_signing.rs`):
+`prepareSendPayment` → `buildUnsignedTransferPackage` → the client signs → `publishSignedTransferPackage`
+(also for LNURL-pay). The unsigned package carries, in the clear:
+
+- `target`: `spark { address, sparkInvoice }`, `lightning { bolt11, lnurlPay, feePolicy }` or
+  `coopExit { address, feeQuote, confirmationSpeed }`;
+- `amountSat` and `feeSat`;
+- `prepareTransfer`, the request the device signs, with `receiverPublicKey` and the leaves.
+
+Cross-chain sends and conversions are refused by the SDK in this mode (`client_signing.rs:67-74`, 143-145).
+
+The device checks before it signs:
+
+1. `target` equals what the user confirmed (address, invoice, LNURL), compared on the device.
+2. `receiverPublicKey` is the identity in the confirmed Spark address, or for Lightning and cooperative exit the SSP
+   identity pinned in the client.
+3. For BOLT11, the amount is read from the invoice on the device, not from the server.
+4. `amountSat + feeSat` stays within what the user confirmed.
+
+What the device cannot check: the value of each leaf (the package names leaves by id only). A dishonest server could
+therefore make the device transfer more value than confirmed, but only **to the receiver the user confirmed or to the
+SSP**, never to DFX. This is the remaining trust in the sync service and is stated as such.
+
+### 6.2 Background signing: policy per method
+
+Each sign request row carries the job that caused it (`claim`, `receive`, `send:<id>`, `session`). The device
+answers by this table and refuses everything else:
+
+| Method                                                                     | Allowed when                                                                                                                                                                                                                                                                                                                     |
+| -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `signAuthenticationChallenge`                                              | job `session`; it opens an operator session, which cannot move funds without the transfer signatures below                                                                                                                                                                                                                       |
+| `prepareClaim`                                                             | job `claim`; a claim only moves leaves to keys of this wallet                                                                                                                                                                                                                                                                    |
+| `prepareLightningReceive`                                                  | job `receive`, bound to a receive request the user started                                                                                                                                                                                                                                                                       |
+| `prepareTransfer`                                                          | only as part of a confirmed package (6.1), or for a leaf swap whose `receiverPublicKey` is the pinned SSP identity                                                                                                                                                                                                               |
+| `signFrost`, `signLeafRefundSpend`                                         | inside one of the jobs above. The sighash cannot be interpreted on the device; operators co-sign only transactions they have validated themselves (for example `handler/tree_creation_handler.go:161`, `handler/lightning_handler.go:491`), and a user share alone signs nothing. This is Spark's normal trust in the operators. |
+| `signMessage`                                                              | only for known message formats (for example the Lightning-address transfer), never free text                                                                                                                                                                                                                                     |
+| `signSparkInvoice`                                                         | job `receive`                                                                                                                                                                                                                                                                                                                    |
+| `prepareStaticDeposit`, `prepareStaticDepositClaim`, static-deposit refund | never (section 3)                                                                                                                                                                                                                                                                                                                |
+| token methods, watchtower recovery                                         | never at first; a later feature has to bring its own rule                                                                                                                                                                                                                                                                        |
+| Breez signer                                                               | never at first; allow-list of paths, never `m` (section 3)                                                                                                                                                                                                                                                                       |
+
+The device also never signs a DFX login text with a Spark key (`isDfxLoginText`, as today in `@dfx.swiss/wallet`).
+
+## 7. Consequences for the build steps
+
+These steps follow step 1 of the migration plan (the sync service skeleton) and run after the Bitcoin steps. Each is
+one pull request; Spark stays off until the owner switches it on.
+
+| Step | Repository        | Content                                                                                                                                                                                                                                                             |
+| ---- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| S1   | wallet-api        | Tables `spark_session`, `spark_sign_request`, `spark_payment`, `spark_receive_request`, `spark_send_request`; routes for the device (sign requests by long-poll, answers, balance, history, receive, send), database only, behind `families.spark`                  |
+| S2   | wallet-api (sync) | Spark job in the sync service: the SDK in server mode with Postgres storage, the signer proxies, sync and claim while a device session is live, client-signed sends, own Esplora as chain service, prices from `price_quote`, the LNURL client with the SSRF checks |
+| S3   | packages          | The device signer of `@dfx.swiss/wallet`: `defaultExternalSigners`, the checks of section 6, the wallet-api client; the on-device `SparkWallet` of #275 is replaced. A test proves that the device opens no connection other than wallet-api                        |
+| S4   | packages, app     | `useSparkWallet` and the Spark screens of the app                                                                                                                                                                                                                   |
+| S5   | DFXServer/server  | Breez API key and Spark settings for the sync container only                                                                                                                                                                                                        |
+| S6   | wallet-api        | Live STG test, then switching on, both only after the owner's decision                                                                                                                                                                                              |
+
+The measurement of section 4 that is still open is part of S2's acceptance: a transfer and its claim over the database
+path with the device delay of the target.
+
+## 8. Reproducing the measurements
+
+- `spark-spike/latency-probe.mjs`: `DELAY_MS=<ms> [SERVER=1] node latency-probe.mjs` connects a fresh regtest wallet
+  through delayed JSON signer proxies, syncs and creates a BOLT11 invoice; it prints the timings and every signer call.
+- `spark-spike/transfer-probe.mjs`: needs two regtest wallets `A` and `B`, with `A` funded from the Lightspark regtest
+  faucet (a person has to use it). It claims the funding, sends 1000 sats from `A` to `B` through
+  `buildUnsignedTransferPackage` / device signature / `publishSignedTransferPackage`, and lets `B` claim, all with
+  delayed signer calls.
+
+Both run with `npm i @breeztech/breez-sdk-spark@0.27.2 bip39` and Node 22 or later; they use regtest only and need no
+API key.
