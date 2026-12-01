@@ -32,11 +32,12 @@ import { SparkService } from './spark.service';
 /**
  * The Spark routes of the device (docs/spark-spike.md, step S1). Every route answers from the database of wallet-api
  * only; the sync service runs the Breez SDK and talks to Spark (docs/architecture-rule.md). All of them answer 403
- * `WalletFamilyDisabled` while the spark family is off.
+ * `WalletFamilyDisabled` while the spark family is off, before the session token is checked or looked up.
  */
 @ApiTags('spark')
 @ApiBearerAuth()
-@UseGuards(SessionGuard, SparkFamilyGuard)
+// The family check comes first: while spark is off, every route answers 403 before any token check or lookup.
+@UseGuards(SparkFamilyGuard, SessionGuard)
 @Controller('wallet/spark')
 export class SparkController {
   constructor(private readonly spark: SparkService) {}

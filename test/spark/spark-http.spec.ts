@@ -32,12 +32,16 @@ function fakeService(): FakeService {
   };
 }
 
-async function start(families: WalletFamilies, service: FakeService) {
+async function start(
+  families: WalletFamilies,
+  service: FakeService,
+  accounts = { requireAccountId: jest.fn(async () => ACCOUNT) },
+) {
   const moduleRef = await Test.createTestingModule({
     controllers: [SparkController],
     providers: [
       { provide: WalletFamilies, useValue: families },
-      { provide: SessionAccountService, useValue: { requireAccountId: jest.fn(async () => ACCOUNT) } },
+      { provide: SessionAccountService, useValue: accounts },
       { provide: SparkService, useValue: service },
       SessionGuard,
       SparkFamilyGuard,
@@ -87,14 +91,19 @@ describe('Spark routes while the spark family is off (every environment today)',
   let app: INestApplication;
   let baseUrl: string;
   const service = fakeService();
+  const accounts = { requireAccountId: jest.fn(async () => ACCOUNT) };
 
-  beforeAll(async () => ({ app, baseUrl } = await start(launchFamilies(), service)));
+  beforeAll(async () => ({ app, baseUrl } = await start(launchFamilies(), service, accounts)));
   afterAll(() => app?.close());
 
   it.each(ROUTES)('%s %s answers 403 WalletFamilyDisabled and touches nothing', async (method, path, body) => {
-    const response = await request(baseUrl, method, path, body);
-    expect(response.status).toBe(403);
-    await expect(response.json()).resolves.toMatchObject({ code: 'WalletFamilyDisabled' });
+    // With and without a session: the family check comes before the token check and the account lookup.
+    for (const session of [true, false]) {
+      const response = await request(baseUrl, method, path, body, session);
+      expect(response.status).toBe(403);
+      await expect(response.json()).resolves.toMatchObject({ code: 'WalletFamilyDisabled' });
+    }
+    expect(accounts.requireAccountId).not.toHaveBeenCalled();
     for (const call of Object.values(service)) {
       expect(call).not.toHaveBeenCalled();
     }

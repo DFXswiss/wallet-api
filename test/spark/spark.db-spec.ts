@@ -155,6 +155,59 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
           'the device signs the package',
         ],
         [SYNC_ROLE, `SELECT * FROM passkey_address`, 'denied', 'the sync service reads the identity from the session'],
+
+        // The endpoints insert the request only, never a value the SDK writes.
+        [
+          API_ROLE,
+          `INSERT INTO spark_receive_request (wallet_account_id, method, amount_sats, description) VALUES ('${ACCOUNT}', 'bolt11', 1, 'x')`,
+          'ok',
+          'the user starts a receive',
+        ],
+        [
+          API_ROLE,
+          `INSERT INTO spark_receive_request (wallet_account_id, method, payment_request) VALUES ('${ACCOUNT}', 'bolt11', 'lnbc1')`,
+          'denied',
+          'the endpoints cannot insert an invoice',
+        ],
+        [
+          API_ROLE,
+          `INSERT INTO spark_receive_request (wallet_account_id, method, status) VALUES ('${ACCOUNT}', 'bolt11', 'ready')`,
+          'denied',
+          'the endpoints cannot insert a receive as ready',
+        ],
+        [
+          API_ROLE,
+          `INSERT INTO spark_receive_request (wallet_account_id, method, error_code) VALUES ('${ACCOUNT}', 'bolt11', 'x')`,
+          'denied',
+          'the endpoints cannot insert an error code',
+        ],
+        [
+          API_ROLE,
+          `INSERT INTO spark_send_request (wallet_account_id, destination, amount_sats) VALUES ('${ACCOUNT}', 'x', 1)`,
+          'ok',
+          'the user starts a send',
+        ],
+        ...(
+          [
+            ['package', `'{}'`],
+            ['status', `'published'`],
+            ['amount_sat', '1'],
+            ['fee_sat', '1'],
+            ['target', `'{}'`],
+            ['payment_id', `'p'`],
+            ['published_at', 'now()'],
+            ['expires_at', 'now()'],
+            ['signature', `'{}'`],
+          ] as const
+        ).map(
+          ([column, value]) =>
+            [
+              API_ROLE,
+              `INSERT INTO spark_send_request (wallet_account_id, destination, ${column}) VALUES ('${ACCOUNT}', 'x', ${value})`,
+              'denied',
+              `the endpoints cannot insert a send with ${column}`,
+            ] as [string, string, string, string],
+        ),
       ];
       const results = [];
       for (const [role, sql, expected, why] of checks) {
