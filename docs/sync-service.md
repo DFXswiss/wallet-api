@@ -41,6 +41,39 @@ value.
 | `SYNC_HEALTH_PORT`         | no       | port of health and metrics, default `3001`                               |
 | `SYNC_STALE_AFTER_SECONDS` | no       | a job without success this long (at least 3 intervals) is unhealthy, 120 |
 
+## Spark
+
+The Spark part (`src/sync/spark/`, [spark-spike.md](spark-spike.md), step S2) runs only while the spark family of the
+environment is on (`src/config/environments/<env>.ts`; off everywhere today). Then:
+
+- **SDK.** Breez SDK Spark `0.27.2` (Node build) in server mode (`defaultServerConfig`, no background work), mainnet in
+  every environment. One instance per wallet whose device holds a live session (`spark_session`, seen within
+  `SPARK_SESSION_LIVE_SECONDS`); it is closed as soon as the session ends. Private mode is turned on at every open.
+- **Signers.** The SDK gets proxy signers. Every call becomes a row of `spark_sign_request` with the job that caused it
+  (`session`, `claim`, `receive`, `send`); the device answers through wallet-api. The identity public key comes from
+  the session, leaf public keys are cached; nothing else is signed here. The operator login waits at most
+  `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` (operators refuse after one minute), every other call `SPARK_SIGN_TIMEOUT_SECONDS`.
+- **Jobs.** `spark.sessions` opens and closes instances; `spark.sync` syncs (which claims incoming transfers) and stores
+  balance and the newest payments without preimages; `spark.requests` expires overdue sign requests, packages and
+  requests without a session, creates invoices and addresses, prepares send packages (`buildUnsignedTransferPackage`)
+  and publishes the ones the device signed (`publishSignedTransferPackage`); `spark.purge` removes closed sign requests
+  after a day. Errors are stored as short codes, never as SDK text.
+- **Wire format** of SDK values in the tables: a `Uint8Array` is `{"$bytes":"<hex>"}`, a `bigint` is
+  `{"$bigint":"<decimal>"}` (`src/sync/spark/spark-codec.ts`; the device uses the same).
+
+| Variable                           | Required         | Meaning                                                                |
+| ---------------------------------- | ---------------- | ---------------------------------------------------------------------- |
+| `SPARK_BREEZ_API_KEY`              | when spark is on | Breez API key; only the sync service reads it                          |
+| `SPARK_STORAGE`                    | when spark is on | `postgres://` URL of the SDK's own database, or a directory            |
+| `SPARK_SESSION_LIVE_SECONDS`       | no               | a session not seen this long is not live, 60                           |
+| `SPARK_SESSION_INTERVAL_SECONDS`   | no               | interval of `spark.sessions`, 5                                        |
+| `SPARK_SYNC_INTERVAL_SECONDS`      | no               | interval of `spark.sync`, 30                                           |
+| `SPARK_REQUEST_INTERVAL_SECONDS`   | no               | interval of `spark.requests`, 2                                        |
+| `SPARK_SIGN_TIMEOUT_SECONDS`       | no               | wait for the device's answer to a sign request, 60                     |
+| `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` | no               | the same for the operator login, 30 (at most 50)                       |
+| `SPARK_PACKAGE_LIFETIME_SECONDS`   | no               | how long a prepared send package may be signed, 300                    |
+| `SPARK_REQUEST_TIMEOUT_SECONDS`    | no               | a receive or send request without a live session fails after this, 600 |
+
 ## Health and metrics
 
 - `GET /health`: 200 `{"status":"ok","jobs":[...]}` while every job succeeded within its limit, else 503 with the

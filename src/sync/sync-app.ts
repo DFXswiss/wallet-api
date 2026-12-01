@@ -5,6 +5,7 @@ import { JobRunner, SyncJob } from './job-runner';
 import { JobStateStore } from './job-state.store';
 import { JsonLogger, SyncLogger } from './logger';
 import { SyncMetrics } from './metrics';
+import { sparkModule } from './spark/spark-module';
 
 /** What a part of the sync service (Bitcoin, later prices, lookups, ...) gets when it is built. */
 export type SyncContext = {
@@ -48,7 +49,7 @@ export type SyncDependencies = {
 export const defaultDependencies = (): SyncDependencies => ({
   connect: (url) => SyncDatabase.connect(url),
   log: new JsonLogger(),
-  modules: [coreModule],
+  modules: [coreModule, sparkModule()],
 });
 
 export type RunningSync = {

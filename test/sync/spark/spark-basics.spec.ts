@@ -1,0 +1,153 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { decodeSparkValue, encodeSparkValue } from '../../../src/sync/spark/spark-codec';
+import { readSparkSyncConfig } from '../../../src/sync/spark/spark-config';
+import { SparkSdkLoader, importSparkSdk } from '../../../src/sync/spark/sdk-port';
+
+describe('Spark codec (wire format shared with the device)', () => {
+  it('encodes bytes and bigints and round-trips nested values', () => {
+    const value = {
+      challenge: new Uint8Array([0, 1, 254, 255]),
+      amount: 2_100_000_000_000_000n,
+      list: [new Uint8Array([]), -5n, { bytes: [1, 2, 3] }],
+      text: 'x',
+      empty: null,
+      skipped: undefined,
+    };
+    const encoded = encodeSparkValue(value);
+    expect(encoded).toEqual({
+      challenge: { $bytes: '0001feff' },
+      amount: { $bigint: '2100000000000000' },
+      list: [{ $bytes: '' }, { $bigint: '-5' }, { bytes: [1, 2, 3] }],
+      text: 'x',
+      empty: null,
+    });
+    const decoded = decodeSparkValue(JSON.parse(JSON.stringify(encoded))) as typeof value;
+    expect(decoded.challenge).toEqual(new Uint8Array([0, 1, 254, 255]));
+    expect(decoded.amount).toBe(2_100_000_000_000_000n);
+    expect(decoded.list).toEqual([new Uint8Array([]), -5n, { bytes: [1, 2, 3] }]);
+    expect(decodeSparkValue(7)).toBe(7);
+  });
+
+  it.each([
+    ['upper-case hex', { $bytes: 'AB' }],
+    ['odd hex', { $bytes: 'abc' }],
+    ['a number as bytes', { $bytes: 1 }],
+    ['a fraction as bigint', { $bigint: '1.5' }],
+    ['a number as bigint', { $bigint: 1 }],
+  ])('refuses %s', (_label, value) => {
+    expect(() => decodeSparkValue([value])).toThrow(/malformed/);
+  });
+
+  it('keeps an object that only looks like a marker among other keys', () => {
+    expect(decodeSparkValue({ $bytes: 'zz', other: 1 })).toEqual({ $bytes: 'zz', other: 1 });
+  });
+});
+
+describe('Spark sync configuration', () => {
+  const on = () => true;
+  const required = { SPARK_BREEZ_API_KEY: 'key', SPARK_STORAGE: 'postgres://spark@db/spark' };
+
+  it('is off while the spark family is off, as in every environment today', () => {
+    for (const environment of ['loc', 'dev', 'stg', 'prd'] as const) {
+      expect(readSparkSyncConfig({}, environment)).toEqual({ enabled: false });
+    }
+  });
+
+  it('reads the defaults once the family is on', () => {
+    expect(readSparkSyncConfig(required, 'stg', on)).toEqual({
+      enabled: true,
+      apiKey: 'key',
+      storage: { kind: 'postgres', url: 'postgres://spark@db/spark' },
+      sessionLiveSeconds: 60,
+      sessionIntervalMs: 5000,
+      syncIntervalMs: 30000,
+      requestIntervalMs: 2000,
+      signTimeoutMs: 60000,
+      loginSignTimeoutMs: 30000,
+      packageLifetimeMs: 300000,
+      requestTimeoutMs: 600000,
+    });
+  });
+
+  it('takes a directory as storage and every limit from the environment', () => {
+    const config = readSparkSyncConfig(
+      {
+        ...required,
+        SPARK_STORAGE: '/var/lib/spark',
+        SPARK_LOGIN_SIGN_TIMEOUT_SECONDS: '50',
+        SPARK_SIGN_TIMEOUT_SECONDS: '90',
+        SPARK_SESSION_LIVE_SECONDS: '30',
+      },
+      'dev',
+      on,
+    );
+    expect(config).toMatchObject({
+      storage: { kind: 'directory', path: '/var/lib/spark' },
+      loginSignTimeoutMs: 50000,
+      signTimeoutMs: 90000,
+      sessionLiveSeconds: 30,
+    });
+  });
+
+  it.each([
+    [{ SPARK_STORAGE: 'x' }, 'SPARK_BREEZ_API_KEY is required'],
+    [{ SPARK_BREEZ_API_KEY: 'k' }, 'SPARK_STORAGE is required'],
+    [{ ...required, SPARK_LOGIN_SIGN_TIMEOUT_SECONDS: '60' }, 'SPARK_LOGIN_SIGN_TIMEOUT_SECONDS must be an integer'],
+  ])('refuses an incomplete configuration %#', (env, message) => {
+    expect(() => readSparkSyncConfig(env, 'prd', on)).toThrow(message);
+  });
+});
+
+describe('Spark SDK loader', () => {
+  const module = {
+    defaultServerConfig: jest.fn(),
+    postgresStorage: jest.fn(),
+    SdkBuilder: { newWithSigner: jest.fn() },
+  };
+
+  it('loads once and shares the module', async () => {
+    const importSdk = jest.fn(async () => module);
+    const loader = new SparkSdkLoader(importSdk);
+    const [a, b] = await Promise.all([loader.load(), loader.load()]);
+    expect(a).toBe(module);
+    expect(b).toBe(module);
+    expect(importSdk).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['no server config', { ...module, defaultServerConfig: undefined }],
+    ['no Postgres storage', { ...module, postgresStorage: undefined }],
+    ['no builder', { ...module, SdkBuilder: undefined }],
+  ])('refuses a module with %s and tries again later', async (_label, bad) => {
+    const importSdk = jest.fn().mockResolvedValueOnce(bad).mockResolvedValueOnce(module);
+    const loader = new SparkSdkLoader(importSdk);
+    await expect(loader.load()).rejects.toThrow('unexpected Breez SDK module');
+    await expect(loader.load()).resolves.toBe(module);
+  });
+
+  it('keeps a newer load when an older failed one settles late', async () => {
+    let fail: (error: Error) => void = () => undefined;
+    const importSdk = jest
+      .fn()
+      .mockReturnValueOnce(new Promise((_resolve, reject) => (fail = reject)))
+      .mockResolvedValue(module);
+    const loader = new SparkSdkLoader(importSdk);
+    const first = loader.load();
+    (loader as unknown as { loading?: Promise<unknown> }).loading = Promise.resolve(module);
+    fail(new Error('down'));
+    await expect(first).rejects.toThrow('down');
+    await expect(loader.load()).resolves.toBe(module);
+    expect(importSdk).toHaveBeenCalledTimes(1);
+  });
+
+  it('loads the real Node build of the SDK, pinned to 0.27.2, only when asked', async () => {
+    const sdk = (await importSparkSdk()) as { SdkBuilder: { newWithSigner: unknown }; defaultServerConfig: unknown };
+    expect(typeof sdk.SdkBuilder.newWithSigner).toBe('function');
+    expect(typeof sdk.defaultServerConfig).toBe('function');
+    const installed = JSON.parse(
+      readFileSync(join(__dirname, '../../../node_modules/@breeztech/breez-sdk-spark/package.json'), 'utf8'),
+    ) as { version: string };
+    expect(installed.version).toBe('0.27.2');
+  });
+});
