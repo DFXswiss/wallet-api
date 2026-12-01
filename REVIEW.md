@@ -21,8 +21,9 @@ Check every pull request for each of these points; each one that is not met is a
    the sync service.
 4. HTTP, RPC, and socket clients, provider settings, and provider credentials exist only in `src/sync/` and in the sync
    container. Code outside `src/sync/` does not import `src/sync/`.
-5. `npm run check:architecture` passed on the head of the pull request (run on agent.dfx.swiss, not in GitHub
-   Actions). This is required before every merge; without a passing run the pull request is not merged.
+5. `npm run check:architecture` and `npm run test:sync` passed on the head of the pull request (run on agent.dfx.swiss,
+   not in GitHub Actions), with the other required scripts of CONTRIBUTING.md. This is required before every merge;
+   without a passing run the pull request is not merged.
 6. `test/architecture/known-violations.ts` only shrinks. An added entry is a defect; an entry whose violation the pull
    request removes is removed in the same pull request (the check fails otherwise).
 7. Every route has a case in `test/architecture/endpoints-offline.spec.ts`. A pull request that adds a route adds its

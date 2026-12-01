@@ -1,4 +1,5 @@
-import { Pool, PoolClient, QueryResultRow } from 'pg';
+import { Pool, PoolClient, PoolConfig, QueryResultRow } from 'pg';
+import type { SyncLogger } from './logger';
 
 /** Anything that runs SQL: the pool or one transaction. */
 export interface Queryable {
@@ -18,8 +19,19 @@ type PoolLike = {
 export class SyncDatabase implements Queryable {
   constructor(private readonly pool: PoolLike) {}
 
-  static connect(url: string): SyncDatabase {
-    return new SyncDatabase(new Pool({ connectionString: url, application_name: 'wallet-sync', max: 5 }));
+  /**
+   * A pool of the sync service's database role. An idle connection that breaks (database restart, failover, network)
+   * makes the pool emit `error`; without a listener Node would end the process. It is logged instead (never with the
+   * URL); the pool opens a new connection for the next query, and the `database` job reports the outage meanwhile.
+   */
+  static connect(
+    url: string,
+    log: SyncLogger,
+    createPool: (config: PoolConfig) => Pool = (config) => new Pool(config),
+  ): SyncDatabase {
+    const pool = createPool({ connectionString: url, application_name: 'wallet-sync', max: 5 });
+    pool.on('error', (error) => log.error('database connection lost', { error }));
+    return new SyncDatabase(pool);
   }
 
   async query<R extends QueryResultRow = QueryResultRow>(sql: string, params: readonly unknown[] = []): Promise<R[]> {

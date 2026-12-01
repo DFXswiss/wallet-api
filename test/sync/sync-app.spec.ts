@@ -118,7 +118,7 @@ describe('startSync', () => {
     expect(pool.query).toHaveBeenCalledWith('SELECT 1', []);
     const defaults = defaultDependencies();
     expect(defaults.modules).toEqual([coreModule]);
-    const connected = defaults.connect('postgres://nobody@127.0.0.1:1/none');
+    const connected = defaults.connect('postgres://nobody@127.0.0.1:1/none', new MemoryLogger());
     await connected.close();
   });
 });
