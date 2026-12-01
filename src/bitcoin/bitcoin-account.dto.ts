@@ -3,6 +3,7 @@ import { IsArray, IsNumber, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from './account-view';
 import { MAX_WALLET_ADDRESSES } from './bitcoin-limits';
+import { BitcoinOutgoingDto } from './bitcoin-submit.dto';
 
 // The decorators check only JSON type and presence (400 `BadRequest`). Count, format, and range are checked by
 // BitcoinService, which answers the documented codes (`AddressInvalid`, `HistoryLimitInvalid`).
@@ -118,4 +119,12 @@ export class BitcoinAccountResponseDto {
 
   @ApiProperty({ description: 'False when older transactions exist that are not in `history`.' })
   historyComplete: boolean;
+
+  @ApiProperty({
+    type: [BitcoinOutgoingDto],
+    description:
+      'The account’s submitted transactions of this blockchain that are not final yet, and those that became final ' +
+      'in the last 7 days, newest first (at most 50).',
+  })
+  outgoing: BitcoinOutgoingDto[];
 }

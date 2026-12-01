@@ -9,6 +9,73 @@ services:
       - "5432:5432"
     volumes:
       - wallet-postgres-data:/var/lib/postgresql/data
+      - ./docker/postgres:/docker-entrypoint-initdb.d:ro
+
+  # The sync service (docs/sync-migration-plan.md, step 1): the same image as wallet-api, another start command, its
+  # own container and its own database role. It is the only container that reaches the outside. Start it with
+  # `docker compose --profile sync --profile regtest up -d` after wallet-api ran the migrations once.
+  wallet-sync:
+    profiles: ["sync"]
+    build: .
+    command: ["sync"]
+    restart: unless-stopped
+    depends_on:
+      - postgres
+    environment:
+      ENVIRONMENT: loc
+      SYNC_DATABASE_URL: postgres://wallet_sync_local:wallet_sync_local@postgres:5432/wallet
+      SYNC_HEALTH_PORT: "3001"
+      SYNC_BITCOIN_BLOCKCHAINS: BitcoinRegtest
+      # Electrum only, as on PRD: electrs passes fees and broadcasts on to its node; the sync has no RPC access.
+      SYNC_BITCOINREGTEST_ELECTRUM_URL: tcp://electrs:60401
+    ports:
+      - "127.0.0.1:3001:3001"
+
+  # Regtest chain for local development and the sync integration test (`npm run test:sync:regtest`): Bitcoin Core and
+  # romanz/electrs, the same two programs and versions as on dfxnode. Only electrs talks to bitcoind, with the cookie
+  # from bitcoind's data directory; bitcoind publishes no port. Play money only.
+  bitcoind:
+    profiles: ["regtest"]
+    # electrs 0.12 reads blocks over REST (`rest/blockpart`), which Bitcoin Core has from version 31 on.
+    image: bitcoin/bitcoin:31.3@sha256:bb5098778c3cb2fb27fc53669db68157877df5cbe9a04b210b0b702c5fc422fc
+    command:
+      - -regtest=1
+      - -server=1
+      - -rest=1
+      - -fallbackfee=0.0002
+      - -rpcbind=0.0.0.0
+      - -rpcallowip=0.0.0.0/0
+      - -rpccookieperms=all
+      - -printtoconsole=1
+    volumes:
+      - wallet-regtest-bitcoind:/home/bitcoin/.bitcoin
+
+  electrs:
+    profiles: ["regtest"]
+    # romanz/electrs v0.12.1 as on dfxnode, built from the tag at its pinned commit (docker/electrs/Dockerfile).
+    build: ./docker/electrs
+    image: wallet-api-regtest-electrs:v0.12.1
+    # Local only: reads the cookie in bitcoind's data directory, which only its owner may enter.
+    user: "0:0"
+    depends_on:
+      - bitcoind
+    restart: on-failure
+    command:
+      - --network=regtest
+      - --daemon-rpc-addr=bitcoind:18443
+      - --daemon-dir=/bitcoind
+      - --cookie-file=/bitcoind/regtest/.cookie
+      - --electrum-rpc-addr=0.0.0.0:60401
+      - --db-dir=/data
+      - --skip-default-conf-files
+      - --wait-duration-secs=1
+    volumes:
+      - wallet-regtest-bitcoind:/bitcoind:ro
+      - wallet-regtest-electrs:/data
+    ports:
+      - "127.0.0.1:60401:60401"
 
 volumes:
   wallet-postgres-data:
+  wallet-regtest-bitcoind:
+  wallet-regtest-electrs:

@@ -11,8 +11,9 @@ and other programs; the passkey wallet talks to this service only. The rule is
 request that adds an outbound call (HTTP, RPC, websocket, forwarding) to an endpoint, imports a network client outside
 `src/sync/`, or lets endpoint code call the sync service is rejected.
 
-`npm run check:architecture` checks the rule. It is a **required check before every merge** and must pass; it needs a
-Postgres database, see the rule. Checks run on agent.dfx.swiss, never in GitHub Actions. Today's violations are listed
+`npm run check:architecture` checks the rule. It is one of the **npm scripts required before every merge** (list below)
+and must pass; it needs a Postgres database, see the rule. Checks run on agent.dfx.swiss, never in GitHub Actions.
+Today's violations are listed
 in `test/architecture/known-violations.ts`: the check passes with them, fails on every violation that is not listed,
 and fails on every listed one that is gone, so each step of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)
 removes its entries. Nothing may be added to that list. From step 9 of the plan on, the check is part of `npm test`.
@@ -52,13 +53,22 @@ The standard is pinned at
 The guard guide is pinned at
 <https://github.com/DFXswiss/agent/blob/3528240c62d72e8f50f8ec5ddda0c4d213f0f04a/docs/a38-guard.md>.
 
-Before a pull request is marked ready for review:
+Required before a pull request is marked ready for review and before every merge: these npm scripts pass on the head of
+the pull request. They run on agent.dfx.swiss (or locally), never as GitHub Actions; the pull request names the run.
+There is no GitHub check for them; without a passing run the pull request is not merged.
 
 - `npm run format:check` passes.
 - `npm run lint` passes.
 - `npm test` passes.
 - `npm run build` passes.
-- `npm run check:architecture` passes (required before every merge).
+- `npm run check:architecture` passes (needs `ARCHITECTURE_TEST_DATABASE_URL`, see
+  [docs/architecture-rule.md](docs/architecture-rule.md)).
+- `npm run test:sync` passes (needs `SYNC_TEST_DATABASE_URL`, see [docs/sync-service.md](docs/sync-service.md)): the
+  database tests of the sync service and of sending through the database, among them the grants of the two database
+  roles, and 100 % coverage of their modules.
+
+The A38 job inventory (`.github/a38.json`) covers only the first four, which need no database; the last two are
+required all the same.
 
 Reviews follow [REVIEW.md](REVIEW.md).
 

@@ -1,0 +1,273 @@
+import { randomUUID } from 'node:crypto';
+import { PREPARE_RETENTION_MS } from '../../src/bitcoin/bitcoin-limits';
+import { BitcoinSendService, SubmitTiming } from '../../src/bitcoin/bitcoin-send.service';
+import {
+  BitcoinSendStore,
+  ChainTip,
+  NewOutgoing,
+  NewPrepared,
+  OutgoingRow,
+  PreparedRecord,
+  PreparedRow,
+  SpendableOutput,
+  SpendTransaction,
+  StoredFeeEstimates,
+  WatchedStatus,
+} from '../../src/bitcoin/bitcoin-send.store';
+import { isolatedConfig } from '../bitcoin-fixtures';
+import { PREVIOUS_TRANSACTIONS, RECEIVE, spendableUtxo } from '../bitcoin-service.fixtures';
+
+export {
+  ACCOUNT,
+  CHANGE,
+  DESTINATION,
+  FOREIGN,
+  OTHER_ACCOUNT,
+  RECEIVE,
+  deviceSign,
+  prepareDto,
+  previousTransaction,
+  signedHex,
+} from '../bitcoin-service.fixtures';
+
+type MemoryPrepared = PreparedRow & { psbt: string; feeRate: number };
+type MemoryOutgoing = OutgoingRow & {
+  blockchain: string;
+  walletAccountId: string;
+  rawHex: string;
+  inputs: NewOutgoing['inputs'];
+};
+
+/**
+ * BitcoinSendStore in memory, with the rules of the SQL: live prepares and queued or broadcast outgoing transactions
+ * reserve their inputs, an output spent in the mempool is not spendable, the clock is `now`.
+ */
+export class MemorySendStore {
+  now = () => Date.now();
+  tip: ChainTip | undefined = { height: 105, nodeHeight: 105, ageMs: 1_000 };
+  fees: StoredFeeEstimates | undefined = { estimates: { '1': 3, '6': 2, '144': 1 }, ageMs: 1_000 };
+  /** Watched addresses and their status; unknown ones are added as `pending`. */
+  readonly watched = new Map<string, WatchedStatus>();
+  readonly outputs: Array<SpendableOutput & { spentBy?: string }> = [];
+  readonly transactions = new Map<string, string>();
+  readonly prepared = new Map<string, MemoryPrepared>();
+  readonly outbox = new Map<string, MemoryOutgoing>();
+  readonly notifications: string[] = [];
+  readonly locks: Array<[string, string | null]> = [];
+  sweeps = 0;
+  /** What the broadcaster does with a row once it is queued (synchronously, or later by the test). */
+  onQueue: (row: MemoryOutgoing) => void = (row) => {
+    row.status = 'broadcast';
+    row.attempts = 1;
+  };
+
+  /** Funds `address` with a spendable output whose previous transaction is stored. */
+  fund(value: number, byte: string, address = RECEIVE, confirmed = true, vout = 0): SpendableOutput {
+    const utxo = spendableUtxo(value, byte, address, confirmed, vout);
+    const output = { txid: utxo.txid, vout, value, address, blockHeight: confirmed ? 100 : null };
+    this.outputs.push(output);
+    this.transactions.set(utxo.txid, PREVIOUS_TRANSACTIONS.get(utxo.txid) as string);
+    this.watched.set(address, 'synced');
+    return output;
+  }
+
+  /** Adds an output of a stored previous transaction (hex) and marks its address synced. */
+  addOutput(rawHex: string, txid: string, vout: number, value: number, address: string): SpendableOutput {
+    const output = { txid, vout, value, address, blockHeight: 100 };
+    this.outputs.push(output);
+    this.transactions.set(txid, rawHex);
+    this.watched.set(address, 'synced');
+    return output;
+  }
+
+  synced(...addresses: string[]): void {
+    addresses.forEach((address) => this.watched.set(address, 'synced'));
+  }
+
+  async chainTip(): Promise<ChainTip | undefined> {
+    return this.tip;
+  }
+
+  async feeEstimates(): Promise<StoredFeeEstimates | undefined> {
+    return this.fees;
+  }
+
+  async watch(
+    _blockchain: string,
+    _account: string,
+    addresses: readonly string[],
+  ): Promise<Map<string, WatchedStatus>> {
+    for (const address of addresses) {
+      if (!this.watched.has(address)) {
+        this.watched.set(address, 'pending');
+      }
+    }
+    return new Map(addresses.map((address) => [address, this.watched.get(address) as WatchedStatus]));
+  }
+
+  live(row: MemoryPrepared): boolean {
+    return row.expiresAt.getTime() > this.now();
+  }
+
+  async countLive(walletAccountId: string): Promise<number> {
+    return [...this.prepared.values()].filter(
+      (row) => row.walletAccountId === walletAccountId && !row.submittedAt && this.live(row),
+    ).length;
+  }
+
+  view(row: MemoryPrepared): PreparedRow {
+    return { ...row, live: this.live(row) };
+  }
+
+  async findPrepared(id: string, walletAccountId: string, blockchain: string): Promise<PreparedRow | undefined> {
+    const row = this.prepared.get(id);
+    return row && row.walletAccountId === walletAccountId && row.blockchain === blockchain ? this.view(row) : undefined;
+  }
+
+  async underSpendLock<T>(
+    blockchain: string,
+    walletAccountId: string | null,
+    work: (tx: SpendTransaction) => Promise<T>,
+  ): Promise<T> {
+    this.locks.push([blockchain, walletAccountId]);
+    return work(new MemorySpendTransaction(this, blockchain) as unknown as SpendTransaction);
+  }
+
+  async outgoing(blockchain: string, txid: string): Promise<OutgoingRow | undefined> {
+    const row = this.outbox.get(`${blockchain}:${txid}`);
+    return row ? { ...row } : undefined;
+  }
+
+  async outgoingOfAccount(walletAccountId: string, blockchain: string): Promise<OutgoingRow[]> {
+    return [...this.outbox.values()]
+      .filter((row) => row.walletAccountId === walletAccountId && row.blockchain === blockchain)
+      .reverse();
+  }
+}
+
+class MemorySpendTransaction {
+  constructor(
+    private readonly store: MemorySendStore,
+    readonly blockchain: string,
+  ) {}
+
+  private reserved(): Set<string> {
+    const keys = new Set<string>();
+    for (const row of this.store.prepared.values()) {
+      if (row.blockchain === this.blockchain && !row.submittedAt && this.store.live(row)) {
+        row.inputs.forEach((input) => keys.add(`${input.txid}:${input.vout}`));
+      }
+    }
+    for (const row of this.store.outbox.values()) {
+      if (row.blockchain === this.blockchain && (row.status === 'queued' || row.status === 'broadcast')) {
+        row.inputs.forEach((input) => keys.add(`${input.txid}:${input.vout}`));
+      }
+    }
+    return keys;
+  }
+
+  async spendableOutputs(addresses: readonly string[]): Promise<SpendableOutput[]> {
+    const reserved = this.reserved();
+    return this.store.outputs
+      .filter((output) => addresses.includes(output.address) && !output.spentBy)
+      .filter((output) => !reserved.has(`${output.txid}:${output.vout}`))
+      .map((output) => ({
+        txid: output.txid,
+        vout: output.vout,
+        value: output.value,
+        address: output.address,
+        blockHeight: output.blockHeight,
+      }));
+  }
+
+  async previousTransactions(txids: readonly string[]): Promise<Map<string, string>> {
+    return new Map(
+      txids
+        .filter((id) => this.store.transactions.has(id))
+        .map((id) => [id, this.store.transactions.get(id) as string]),
+    );
+  }
+
+  countLive(walletAccountId: string): Promise<number> {
+    return this.store.countLive(walletAccountId);
+  }
+
+  async sweepExpired(): Promise<void> {
+    this.store.sweeps++;
+    for (const [id, row] of this.store.prepared) {
+      if (row.expiresAt.getTime() <= this.store.now() - PREPARE_RETENTION_MS) {
+        this.store.prepared.delete(id);
+      }
+    }
+  }
+
+  async insertPrepared(payment: NewPrepared): Promise<PreparedRecord> {
+    const id = randomUUID();
+    const expiresAt = new Date(this.store.now() + payment.ttlMs);
+    this.store.prepared.set(id, {
+      id,
+      walletAccountId: payment.walletAccountId,
+      blockchain: payment.blockchain,
+      txid: payment.txid,
+      psbt: payment.psbt,
+      inputs: payment.inputs,
+      outputs: payment.outputs,
+      amount: String(payment.amount),
+      fee: String(payment.fee),
+      feeRate: payment.feeRate,
+      submittedAt: null,
+      expiresAt,
+      live: true,
+    });
+    return { id, expiresAt };
+  }
+
+  async lockPrepared(id: string, walletAccountId: string): Promise<PreparedRow | undefined> {
+    return this.store.findPrepared(id, walletAccountId, this.blockchain);
+  }
+
+  async queue(outgoing: NewOutgoing): Promise<boolean> {
+    const key = `${outgoing.blockchain}:${outgoing.txid}`;
+    const prepared = this.store.prepared.get(outgoing.prepareId) as MemoryPrepared;
+    prepared.submittedAt = new Date(this.store.now());
+    this.store.notifications.push(outgoing.blockchain);
+    if (this.store.outbox.has(key)) {
+      return false;
+    }
+    const row: MemoryOutgoing = {
+      blockchain: outgoing.blockchain,
+      walletAccountId: outgoing.walletAccountId,
+      rawHex: outgoing.rawHex,
+      inputs: outgoing.inputs,
+      txid: outgoing.txid,
+      prepareId: outgoing.prepareId,
+      status: 'queued',
+      attempts: 0,
+      lastError: null,
+      amount: String(outgoing.amount),
+      fee: String(outgoing.fee),
+      destination: outgoing.destination,
+      createdAt: new Date(this.store.now()),
+      broadcastAt: null,
+      confirmedAt: null,
+      blockHeight: null,
+    };
+    this.store.outbox.set(key, row);
+    this.store.onQueue(row);
+    return true;
+  }
+}
+
+export type SendSetup = { environment?: string; timing?: SubmitTiming };
+
+/** A BitcoinSendService over the memory store; the configuration never comes from process.env. */
+export function sendSetup(options: SendSetup = {}) {
+  const store = new MemorySendStore();
+  const config = isolatedConfig({ ENVIRONMENT: options.environment ?? 'stg' });
+  const service = new BitcoinSendService(
+    config,
+    store as unknown as BitcoinSendStore,
+    options.timing ?? { waitMs: 200, pollMs: 10 },
+  );
+  return { service, store };
+}

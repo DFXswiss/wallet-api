@@ -203,15 +203,6 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/esplora/BitcoinRegtest/blocks/tip/height',
     },
     {
-      route: 'POST /v1/wallet/esplora/:blockchain/tx',
-      label: 'Esplora transaction forwarding',
-      status: 502,
-      code: 'OutboundRequestFailed',
-      method: 'POST',
-      path: '/v1/wallet/esplora/BitcoinRegtest/tx',
-      text: '00',
-    },
-    {
       route: 'POST /v1/wallet/evm/:chainId/rpc',
       label: 'EVM JSON-RPC forwarding',
       status: 502,
@@ -244,8 +235,7 @@ function cases(context: Context): Case[] {
     {
       route: `POST ${bitcoinRoute}/prepare`,
       label: 'prepare a payment',
-      status: 502,
-      code: 'OutboundRequestFailed',
+      status: 201,
       method: 'POST',
       path: `${bitcoin}/prepare`,
       session: true,
@@ -260,8 +250,8 @@ function cases(context: Context): Case[] {
     {
       route: `POST ${bitcoinRoute}/submit`,
       label: 'submit a signed payment (send)',
-      status: 502,
-      code: 'OutboundRequestFailed',
+      // Queued in the outbox; the broadcaster of the sync service does not run here, so submit answers `queued`.
+      status: 202,
       method: 'POST',
       path: `${bitcoin}/submit`,
       session: true,
@@ -404,6 +394,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     const dataSource = app.get(DataSource);
     await dataSource.query('INSERT INTO wallet_account (id) VALUES ($1)', [ACCOUNT_ID]);
     token = app.get(SessionService).issue(ACCOUNT_ID);
+    await storeSyncedChain(dataSource);
     submitBody = await storeSignedPayment(dataSource);
     await registerPasskey(signer);
     revokerToken = await registerPasskey(revoked);
@@ -424,33 +415,38 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     }).toEqual({ routesWithoutCase: [], casesWithoutRoute: [] });
   });
 
-  // One test per case, so the report lists every endpoint that still reaches out.
+  // One test per case, so the report lists every endpoint that still reaches out. Submit waits up to 5 s on the
+  // database for the broadcaster of the sync service, which does not run here: the case has 20 s.
   const names = cases(context()).map((entry) => `${entry.route} (${entry.label})`);
-  it.each(names)('%s reaches nothing outside the database', async (name) => {
-    const entry = cases(context()).find((item) => `${item.route} (${item.label})` === name) as Case;
-    const json = typeof entry.json === 'function' ? await (entry.json as () => Promise<unknown>)() : entry.json;
-    guard.take();
-    const { status, code } = await call(entry, json);
-    // Work the request started without awaiting it counts as well.
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    const attempts = guard.take();
-    const known = Object.hasOwn(KNOWN_ENDPOINT_VIOLATIONS, name);
-    if (attempts.length > 0 && !known) {
-      const targets = [...new Set(attempts.map((attempt) => `${attempt.kind} ${attempt.target}`))].join(', ');
-      throw new Error(
-        `${entry.method} ${entry.path} answered ${status} after trying to reach ${targets}. ` +
-          'An endpoint of wallet-api reads and writes only its own database (docs/architecture-rule.md).',
-      );
-    }
-    if (attempts.length === 0 && known) {
-      throw new Error(
-        `${name} no longer reaches outside the database. Remove it from KNOWN_ENDPOINT_VIOLATIONS ` +
-          '(test/architecture/known-violations.ts).',
-      );
-    }
-    // The request must have reached the endpoint's logic: a refusal by a guard or a validation proves nothing.
-    expect({ status, code }).toEqual({ status: entry.status, code: entry.code });
-  });
+  it.each(names)(
+    '%s reaches nothing outside the database',
+    async (name) => {
+      const entry = cases(context()).find((item) => `${item.route} (${item.label})` === name) as Case;
+      const json = typeof entry.json === 'function' ? await (entry.json as () => Promise<unknown>)() : entry.json;
+      guard.take();
+      const { status, code } = await call(entry, json);
+      // Work the request started without awaiting it counts as well.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const attempts = guard.take();
+      const known = Object.hasOwn(KNOWN_ENDPOINT_VIOLATIONS, name);
+      if (attempts.length > 0 && !known) {
+        const targets = [...new Set(attempts.map((attempt) => `${attempt.kind} ${attempt.target}`))].join(', ');
+        throw new Error(
+          `${entry.method} ${entry.path} answered ${status} after trying to reach ${targets}. ` +
+            'An endpoint of wallet-api reads and writes only its own database (docs/architecture-rule.md).',
+        );
+      }
+      if (attempts.length === 0 && known) {
+        throw new Error(
+          `${name} no longer reaches outside the database. Remove it from KNOWN_ENDPOINT_VIOLATIONS ` +
+            '(test/architecture/known-violations.ts).',
+        );
+      }
+      // The request must have reached the endpoint's logic: a refusal by a guard or a validation proves nothing.
+      expect({ status, code }).toEqual({ status: entry.status, code: entry.code });
+    },
+    20_000,
+  );
 
   it('lists only known violations of existing cases', () => {
     const names = new Set(cases(context()).map((entry) => `${entry.route} (${entry.label})`));
@@ -531,6 +527,46 @@ export function registeredRoutes(app: INestApplication): string[] {
     }
   }
   return [...routes].sort();
+}
+
+/**
+ * Stores what the sync service would have synced for the test account on BitcoinRegtest: a current tip, both wallet
+ * addresses synced, one confirmed 100,000-sat output of RECEIVE and its previous transaction. The prepare case thereby
+ * runs its whole path (coin selection, PSBT, stored prepared payment) instead of stopping at 503 `ChainSyncStale`.
+ */
+async function storeSyncedChain(dataSource: DataSource): Promise<void> {
+  const network = bitcoinNetwork('BitcoinRegtest');
+  if (!network) {
+    throw new Error('BitcoinRegtest is not a known network');
+  }
+  const utxo = spendableUtxo(100_000, 'f');
+  await dataSource.query(
+    `INSERT INTO btc_chain_tip (blockchain, height, hash, node_height, synced_at)
+     VALUES ('BitcoinRegtest', 200, $1, 200, now())`,
+    ['00'.repeat(32)],
+  );
+  await dataSource.query(
+    `INSERT INTO btc_watched_address (blockchain, address, wallet_account_id, status, synced_at, synced_tip_height)
+     SELECT 'BitcoinRegtest', address, $1, 'synced', now(), 200 FROM unnest($2::text[]) AS address`,
+    [ACCOUNT_ID, [RECEIVE, CHANGE]],
+  );
+  const raw = PREVIOUS_TRANSACTIONS.get(utxo.txid) as string;
+  await dataSource.query(
+    `INSERT INTO btc_transaction (blockchain, txid, raw_hex, block_height, vsize, status, synced_at)
+     VALUES ('BitcoinRegtest', $1, $2, 100, $3, 'confirmed', now())`,
+    [utxo.txid, raw, raw.length / 2],
+  );
+  await dataSource.query(
+    `INSERT INTO btc_utxo (blockchain, txid, vout, address, value, script, block_height, synced_at)
+     VALUES ('BitcoinRegtest', $1, $2, $3, $4, $5, 100, now())`,
+    [
+      utxo.txid,
+      utxo.vout,
+      RECEIVE,
+      utxo.value,
+      Buffer.from(decodeWalletAddress(network, RECEIVE).script).toString('hex'),
+    ],
+  );
 }
 
 /**
