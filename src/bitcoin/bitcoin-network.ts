@@ -1,7 +1,7 @@
 import * as btc from '@scure/btc-signer';
 import { walletError } from '../common/wallet-error';
 import { ESPLORA_REGTEST_BLOCKCHAIN } from '../proxy/esplora-regtest';
-import { MAX_ADDRESS_LENGTH, MIN_ADDRESS_LENGTH } from './bitcoin-limits';
+import { MAX_ADDRESS_LENGTH, MAX_WALLET_ADDRESSES, MIN_ADDRESS_LENGTH } from './bitcoin-limits';
 import type { FeeRates } from './fee-estimates';
 
 /** Network parameters in the shape `@scure/btc-signer` expects. */
@@ -100,6 +100,19 @@ export function decodeWalletAddress(network: BitcoinNetwork, raw: string): Decod
     throw walletError(400, 'AddressInvalid');
   }
   return decoded;
+}
+
+/** 1 to 50 P2WPKH addresses on the network; duplicates (also in other case) are merged. Throws 400 `AddressInvalid`. */
+export function decodeWalletAddresses(network: BitcoinNetwork, raw: unknown): DecodedAddress[] {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_WALLET_ADDRESSES) {
+    throw walletError(400, 'AddressInvalid');
+  }
+  const decoded = new Map<string, DecodedAddress>();
+  for (const address of raw) {
+    const entry = decodeWalletAddress(network, address);
+    decoded.set(entry.address, entry);
+  }
+  return [...decoded.values()];
 }
 
 /**

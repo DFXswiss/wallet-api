@@ -7,10 +7,12 @@ import { SessionGuard } from '../src/auth/session.guard';
 import { BitcoinFamilyGuard } from '../src/bitcoin/bitcoin-family.guard';
 import { BitcoinController } from '../src/bitcoin/bitcoin.controller';
 import { BitcoinService } from '../src/bitcoin/bitcoin.service';
+import { ChainService } from '../src/bitcoin/chain/chain.service';
 import { PrepareLimiter } from '../src/bitcoin/prepare-limiter';
 import { MAX_PSBT_BASE64_LENGTH } from '../src/bitcoin/raw-transaction';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../src/config/wallet-families';
+import { emptyChainService } from './bitcoin-fixtures';
 import { ACCOUNT, CHANGE, DESTINATION, RECEIVE, fundedRoutes, setup, signedHex } from './bitcoin-service.fixtures';
 import { allFamiliesOn } from './wallet-families.fixtures';
 
@@ -33,6 +35,7 @@ describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
         { provide: WalletFamilies, useValue: allFamiliesOn() },
         { provide: SessionAccountService, useValue: { requireAccountId: async () => ACCOUNT } },
         { provide: BitcoinService, useValue: context.service },
+        { provide: ChainService, useValue: emptyChainService() },
         // The per-account prepare budget has its own spec (prepare-limit-http); here it never answers.
         { provide: PrepareLimiter, useValue: { take: () => undefined } },
         SessionGuard,
@@ -96,8 +99,15 @@ describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
       });
     });
 
+    // Without addresses the account answers from the registered descriptors (step 3); here there is none.
+    it('answers 404 DescriptorNotRegistered without addresses and without a descriptor', async () => {
+      await expect(call('POST', 'BitcoinRegtest/account', {})).resolves.toEqual({
+        status: 404,
+        body: error(404, 'DescriptorNotRegistered'),
+      });
+    });
+
     it.each<[string, unknown]>([
-      ['a missing addresses field', {}],
       ['addresses that are no array', { addresses: RECEIVE }],
       ['a non-string address', { addresses: [42] }],
       ['a string historyLimit', { addresses: [RECEIVE], historyLimit: '5' }],

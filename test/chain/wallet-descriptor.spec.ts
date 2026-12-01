@@ -1,7 +1,7 @@
 import { HDKey } from '@scure/bip32';
-import { BITCOIN_NETWORKS } from '../../../src/bitcoin/bitcoin-network';
-import { descriptorChecksum, deriveAddress, parseWalletDescriptor } from '../../../src/sync/bitcoin/descriptor';
-import { TEST_VERSIONS, testAccount } from '../support/chain-fixtures';
+import { BITCOIN_NETWORKS } from '../../src/bitcoin/bitcoin-network';
+import { descriptorChecksum, deriveAddress, parseWalletDescriptor } from '../../src/bitcoin/chain/wallet-descriptor';
+import { TEST_VERSIONS, testAccount } from '../sync/support/chain-fixtures';
 
 const regtest = BITCOIN_NETWORKS.BitcoinRegtest;
 const mainnet = BITCOIN_NETWORKS.Bitcoin;

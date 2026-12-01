@@ -226,7 +226,8 @@ function historyEntry(tx: EsploraTx, wallet: ReadonlySet<string>, tipHeight: num
   };
 }
 
-function compareHistory(a: HistoryView, b: HistoryView): number {
+/** Unconfirmed first, then newest first, then by txid. */
+export function compareHistory(a: HistoryView, b: HistoryView): number {
   if (a.confirmed !== b.confirmed) {
     return a.confirmed ? 1 : -1;
   }
@@ -236,7 +237,8 @@ function compareHistory(a: HistoryView, b: HistoryView): number {
   return a.txid < b.txid ? -1 : a.txid > b.txid ? 1 : 0;
 }
 
-function compareUtxos(a: UtxoView, b: UtxoView): number {
+/** Unconfirmed first, then newest first, then by txid and output. */
+export function compareUtxos(a: UtxoView, b: UtxoView): number {
   if (a.confirmed !== b.confirmed) {
     return a.confirmed ? 1 : -1;
   }

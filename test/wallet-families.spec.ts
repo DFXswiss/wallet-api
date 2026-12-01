@@ -18,6 +18,7 @@ import { EnsService } from '../src/ens/ens.service';
 import { LnurlService } from '../src/lnurl/lnurl.service';
 import { HTTP_TRANSPORT } from '../src/outbound/http-transport';
 import { ProxyModule } from '../src/proxy/proxy.module';
+import { ChainStore } from '../src/bitcoin/chain/chain.store';
 import { ProxyService } from '../src/proxy/proxy.service';
 import { WalletDataService } from '../src/wallet/wallet-data.service';
 import { VALID_SPARK_ADDRESS } from './spark-address.fixtures';
@@ -304,6 +305,9 @@ describe('GET /v1/wallet/config', () => {
     })
       .overrideProvider(HTTP_TRANSPORT)
       .useValue(transport)
+      // The Esplora paths read the database (ChainStore, step 3); this test has none.
+      .overrideProvider(ChainStore)
+      .useValue({})
       .compile();
     app = moduleRef.createNestApplication();
     app.setGlobalPrefix('v1');

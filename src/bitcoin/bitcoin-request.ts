@@ -1,7 +1,6 @@
 import { walletError } from '../common/wallet-error';
 import { ProxyService } from '../proxy/proxy.service';
-import { MAX_WALLET_ADDRESSES } from './bitcoin-limits';
-import { BitcoinNetwork, DecodedAddress, bitcoinNetwork, decodeWalletAddress } from './bitcoin-network';
+import { BitcoinNetwork, bitcoinNetwork } from './bitcoin-network';
 
 // Request steps shared by every /v1/wallet/bitcoin/:blockchain/* service, so each route resolves the blockchain,
 // checks the wallet addresses, and reads Esplora the same way.
@@ -15,18 +14,7 @@ export function resolveBitcoinNetwork(proxy: ProxyService, blockchain: string): 
   return network;
 }
 
-/** 1 to 50 P2WPKH addresses on the network; duplicates (also in other case) are merged. Throws 400 `AddressInvalid`. */
-export function decodeWalletAddresses(network: BitcoinNetwork, raw: unknown): DecodedAddress[] {
-  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_WALLET_ADDRESSES) {
-    throw walletError(400, 'AddressInvalid');
-  }
-  const decoded = new Map<string, DecodedAddress>();
-  for (const address of raw) {
-    const entry = decodeWalletAddress(network, address);
-    decoded.set(entry.address, entry);
-  }
-  return [...decoded.values()];
-}
+export { decodeWalletAddresses } from './bitcoin-network';
 
 /** An Esplora GET that must answer 200; anything else answers 502 `OutboundRequestFailed`. */
 export async function esploraText(proxy: ProxyService, blockchain: string, path: string): Promise<string> {

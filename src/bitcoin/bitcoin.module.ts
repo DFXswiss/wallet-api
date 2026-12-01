@@ -12,6 +12,7 @@ import { BitcoinFamilyGuard } from './bitcoin-family.guard';
 import { BitcoinPaymentStore } from './bitcoin-payment.store';
 import { BitcoinController } from './bitcoin.controller';
 import { BitcoinService } from './bitcoin.service';
+import { ChainModule } from './chain/chain.module';
 import { PrepareLimiter } from './prepare-limiter';
 
 @Module({
@@ -21,6 +22,7 @@ import { PrepareLimiter } from './prepare-limiter';
     ProxyModule,
     WalletConfigModule,
     PricesModule,
+    ChainModule,
   ],
   controllers: [BitcoinController, BitcoinBalanceHistoryController],
   providers: [

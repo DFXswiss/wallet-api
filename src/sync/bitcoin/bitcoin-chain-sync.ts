@@ -13,7 +13,12 @@ import {
   parseHeader,
   scripthash,
 } from './chain-data';
-import { AddressChain, WalletDescriptor, deriveAddress, parseWalletDescriptor } from './descriptor';
+import {
+  AddressChain,
+  WalletDescriptor,
+  deriveAddress,
+  parseWalletDescriptor,
+} from '../../bitcoin/chain/wallet-descriptor';
 import type { HealthCheck } from '../health-server';
 
 /** The part of the Electrum connection the sync uses. */

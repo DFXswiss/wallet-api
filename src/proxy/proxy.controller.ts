@@ -2,20 +2,30 @@ import { Body, Controller, Get, HttpCode, Param, Post, Req, Res } from '@nestjs/
 import { ApiTags } from '@nestjs/swagger';
 import { Request, Response } from 'express';
 import { walletError } from '../common/wallet-error';
+import { ChainService } from '../bitcoin/chain/chain.service';
 import { JsonRpcRequest, ProxyService } from './proxy.service';
 
 @ApiTags('proxy')
 @Controller('wallet')
 export class ProxyController {
-  constructor(private readonly proxy: ProxyService) {}
+  constructor(
+    private readonly proxy: ProxyService,
+    private readonly chain: ChainService,
+  ) {}
 
+  /**
+   * The public Esplora paths `blocks/tip/height`, `blocks/tip/hash`, and `fee-estimates`, answered from the database in
+   * Esplora's format (step 3 of docs/sync-migration-plan.md); every other path stays refused. No forwarding.
+   */
   @Get('esplora/:blockchain/*')
   async esplora(@Param('blockchain') blockchain: string, @Req() request: Request, @Res() response: Response) {
     const path = this.relativeEsploraPath(request.path);
     const queryIndex = request.originalUrl.indexOf('?');
     const query = queryIndex >= 0 ? request.originalUrl.slice(queryIndex) : '';
-    const result = await this.proxy.esploraPublicGet(blockchain, path, query);
-    return this.writeResponse(response, result);
+    const answer = await this.chain.esplora(blockchain, path, query);
+    response.setHeader('content-type', answer.contentType);
+    response.setHeader('cache-control', 'no-cache');
+    response.status(200).send(answer.body);
   }
 
   @Post('esplora/:blockchain/tx')

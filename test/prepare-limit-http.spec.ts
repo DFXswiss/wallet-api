@@ -7,10 +7,11 @@ import { BitcoinFamilyGuard } from '../src/bitcoin/bitcoin-family.guard';
 import { PREPARE_REQUESTS_PER_WINDOW } from '../src/bitcoin/bitcoin-limits';
 import { BitcoinController } from '../src/bitcoin/bitcoin.controller';
 import { BitcoinService } from '../src/bitcoin/bitcoin.service';
+import { ChainService } from '../src/bitcoin/chain/chain.service';
 import { PrepareLimiter } from '../src/bitcoin/prepare-limiter';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../src/config/wallet-families';
-import { walletCode } from './bitcoin-fixtures';
+import { emptyChainService, walletCode } from './bitcoin-fixtures';
 import { CHANGE, DESTINATION, RECEIVE } from './bitcoin-service.fixtures';
 import { allFamiliesOn } from './wallet-families.fixtures';
 
@@ -27,6 +28,7 @@ describe('POST /v1/wallet/bitcoin/:blockchain/prepare per-account limit', () => 
         { provide: WalletFamilies, useValue: allFamiliesOn() },
         { provide: SessionAccountService, useValue: { requireAccountId: async (token: string) => token } },
         { provide: BitcoinService, useValue: service },
+        { provide: ChainService, useValue: emptyChainService() },
         PrepareLimiter,
         SessionGuard,
         BitcoinFamilyGuard,

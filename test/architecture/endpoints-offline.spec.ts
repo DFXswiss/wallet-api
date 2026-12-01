@@ -1,4 +1,5 @@
 import { INestApplication } from '@nestjs/common';
+import { HDKey } from '@scure/bip32';
 import { Test } from '@nestjs/testing';
 import { DataSource } from 'typeorm';
 import { MAINNET_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
@@ -37,6 +38,11 @@ import { NetworkGuard } from './network-guard';
  */
 
 const ACCOUNT_ID = '00000000-0000-4000-8000-0000000000a1';
+
+/** A regtest account key (tpub) for the descriptor case, from a fixed seed. */
+const DESCRIPTOR_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 1), { private: 0x04358394, public: 0x043587cf }).derive(
+  "m/84'/1'/0'",
+).publicExtendedKey;
 
 const UPSTREAMS = {
   ESPLORA_BASE_URLS: JSON.stringify({ Bitcoin: 'https://esplora.example', BitcoinTestnet4: 'https://esplora.example' }),
@@ -148,18 +154,18 @@ function cases(context: Context): Case[] {
       json: { event: 'architecture-test' },
     },
 
-    // Esplora forwarding, BitcoinRegtest included.
+    // Public Esplora paths from the database (step 3), BitcoinRegtest included.
     {
       route: 'GET /v1/wallet/esplora/:blockchain/*',
-      label: 'Esplora forwarding, Bitcoin',
+      label: 'Esplora paths from the database, Bitcoin',
       method: 'GET',
       path: '/v1/wallet/esplora/Bitcoin/blocks/tip/height',
     },
     {
       route: 'GET /v1/wallet/esplora/:blockchain/*',
-      label: 'Esplora forwarding, BitcoinRegtest',
+      label: 'Esplora paths from the database, BitcoinRegtest',
       method: 'GET',
-      path: '/v1/wallet/esplora/BitcoinRegtest/blocks/tip/height',
+      path: '/v1/wallet/esplora/BitcoinRegtest/fee-estimates',
     },
     {
       route: 'POST /v1/wallet/esplora/:blockchain/tx',
@@ -191,6 +197,14 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: `${bitcoin}/fees`,
       session: true,
+    },
+    {
+      route: `POST ${bitcoinRoute}/descriptor`,
+      label: 'register a descriptor',
+      method: 'POST',
+      path: `${bitcoin}/descriptor`,
+      session: true,
+      json: { descriptor: `wpkh(${DESCRIPTOR_KEY}/<0;1>/*)` },
     },
     {
       route: `POST ${bitcoinRoute}/prepare`,

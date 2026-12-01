@@ -140,19 +140,20 @@ stay in the database and are listed again when their family is switched on. `GET
 
 ## Esplora proxy
 
-`GET /v1/wallet/esplora/:blockchain/*` needs no session. It forwards exactly these paths, compared exactly and
-without a query string (trailing `/` characters are dropped first):
+`GET /v1/wallet/esplora/:blockchain/*` needs no session and forwards nothing: it answers exactly these paths from the
+database, in Esplora's format, compared exactly and without a query string (trailing `/` characters are dropped
+first):
 
-- `blocks/tip/height`
-- `blocks/tip/hash`
-- `fee-estimates`
+- `blocks/tip/height` (plain text): the tip of the chain index, `btc_chain_tip.height`
+- `blocks/tip/hash` (plain text): its hash
+- `fee-estimates` (JSON, target blocks to sat/vB): `btc_fee_estimate.estimates`
 
-The app and @dfx.swiss/wallet read every address, UTXO, transaction, and fee through the session routes
-`/v1/wallet/bitcoin/:blockchain/*`, which call Esplora themselves and are not limited by this list. The only client
-of the public passthrough is `WalletApi.esplora` of @dfx.swiss/core, documented with `blocks/tip/height`; neither the
-app nor @dfx.swiss/wallet calls it. The checks run in this order: family (403 `WalletFamilyDisabled`), upstream (404
-`EsploraNotConfigured`), path and query shape (400 `EsploraPathInvalid`), allowlist (403 `EsploraPathNotAllowed`); an
-allowlisted path with a query answers 400 `EsploraPathInvalid`. `POST /v1/wallet/esplora/:blockchain/tx` is unchanged.
+The sync service writes these rows (docs/sync-service.md). Without them the path answers 503 `ChainNotSynced`. The
+answer carries `Cache-Control: no-cache`. The only client is `WalletApi.esplora` of @dfx.swiss/core, documented with
+`blocks/tip/height`; neither the app nor @dfx.swiss/wallet calls it. The checks run in this order: family (403
+`WalletFamilyDisabled`), blockchain (404 `EsploraNotConfigured`: unknown, or `BitcoinRegtest` on `prd`), path and query
+shape (400 `EsploraPathInvalid`), allowlist (403 `EsploraPathNotAllowed`); an allowlisted path with a query answers
+400 `EsploraPathInvalid`. `POST /v1/wallet/esplora/:blockchain/tx` is unchanged until step 6 of the sync migration.
 
 ## BTC price history
 
@@ -323,30 +324,52 @@ than 1 MB is refused before both steps with 413 `PayloadTooLarge`; every size li
 A body of another content type, or without a content type, is not read and gets no 413; the route then sees an empty
 body and answers 400 `BadRequest` for the missing required fields.
 
+`account`, `fees`, and `descriptor` answer from the database of this service (step 3 of
+[docs/sync-migration-plan.md](docs/sync-migration-plan.md)); the sync service fills it. They depend on no Esplora
+upstream: `:blockchain` is `Bitcoin` or `BitcoinTestnet4` everywhere and `BitcoinRegtest` on `stg`, `dev`, and `loc`.
+`prepare` and `submit` still read and send through Esplora until step 6.
+
+### `POST descriptor`
+
+Request: `{ "descriptor": string }`, the wallet's public BIP-84 account descriptor for receive and change:
+`wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)` (`tpub` on testnet and regtest), checksum optional and checked
+when given. Never a private key. Response 201: `{ descriptorId, descriptor, scannedAt }`; `descriptor` is the stored
+form (hardened steps written `h`, with its checksum), and `scannedAt` is null until the sync service has scanned the
+gap limit. The sync service derives the addresses and keeps 20 unused ones after the last used one per chain.
+Registering the same descriptor again answers its registration.
+
+Errors: 400 `BadRequest` (no string), 400 `DescriptorInvalid`, 404 `EsploraNotConfigured`, 409
+`DescriptorRegisteredElsewhere` (another wallet account registered it), 409 `TooManyDescriptors` (5 per account and
+blockchain).
+
 ### `POST account`
 
-Request: `{ "addresses": string[1..50], "historyLimit"?: 1..100 }` (default 50). Duplicate addresses (also the same
-bech32 address in upper and lower case) are merged. Response 200:
+Request: `{ "addresses"?: string[1..50], "historyLimit"?: 1..100 }` (default 50). Without `addresses` the account
+answers from the addresses of the registered descriptors (`POST descriptor`). Duplicate addresses (also the same
+bech32 address in upper and lower case) are merged. Given addresses the sync service does not watch yet are added
+for it and answered as `syncing` with no balance; their data follows within seconds. Response 200:
 
 - `balance`: `{ confirmed, unconfirmed, total }`. `unconfirmed` is negative while a spend is in the mempool.
-- `addresses[]`: `{ address, confirmed, unconfirmed, total, txCount, used }`. Gap-limit discovery stays on the device:
-  it derives the next batch until it sees 20 consecutive addresses with `used: false`.
+- `addresses[]`: `{ address, confirmed, unconfirmed, total, txCount, used, syncing }`.
+- `syncedAt`: the oldest sync time of the addresses (ISO), null while an address was never synced.
+- `complete`: true when every address is synced at the current tip and the chain index is at most 2 blocks behind its
+  node; false while addresses sync or the index catches up. The answer is then the last synced state.
 - `utxos[]`: `{ txid, vout, value, address, confirmed, height, confirmations }`, unconfirmed first. A zero-value UTXO is
   listed with `value: 0`; it is valid on chain, anyone can send one to a known address, and prepare never spends it.
 - `history[]`: `{ txid, confirmed, height, time, confirmations, netAmount, fee, direction }`, unconfirmed first, then
   newest first. `netAmount` is what the given addresses received minus what they spent, so an outgoing payment
   includes its fee. `direction` is `incoming`, `outgoing`, or `self`. `fee` is the whole transaction fee.
-- `tipHeight`, `historyLimit`, and `historyComplete`. History is bounded, not paginated: it holds each address's first
-  Esplora page (25 confirmed plus the unconfirmed transactions), merged and cut at `historyLimit`. `historyComplete` is
-  `false` when older transactions exist.
+- `tipHeight` (the tip of the chain index), `historyLimit`, and `historyComplete`. History is bounded, not paginated:
+  the full history of the addresses, cut at `historyLimit`. `historyComplete` is `false` when older transactions exist.
 
 Errors:
 
-- 400 `BadRequest`: `addresses` missing or not an array of strings; `historyLimit` not a number (including `null`).
+- 400 `BadRequest`: `addresses` not an array of strings (including `null`); `historyLimit` not a number (including
+  `null`).
 - 400 `AddressInvalid`: no address, more than 50, or one that is not P2WPKH on the network (including a wrong length).
 - 400 `HistoryLimitInvalid`: `historyLimit` not an integer from 1 to 100 (for example `0`, `101`, `1.5`).
-- 404 `EsploraNotConfigured`: unknown or unconfigured `:blockchain`.
-- 502 `OutboundRequestFailed`: Esplora failed or answered something malformed.
+- 404 `DescriptorNotRegistered`: no `addresses` and no registered descriptor.
+- 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 
 ### `POST balance-history`
 
@@ -429,16 +452,18 @@ Errors:
 
 ### `GET fees`
 
-Response 200: `{ blockchain, source, unit: "sat/vB", rates: { fast, normal, slow } }`. Rates are integers taken from
-Esplora `fee-estimates` for the targets 1, 6, and 144 blocks (the next target above, or the largest present), rounded
-up after subtracting 0.05 sat/vB (`ceil(rate - 0.05)`, no further rounding: 1.05 gives 1, 1.0501 gives 2), at least 1,
-and with `fast >= normal >= slow`.
+Response 200: `{ blockchain, source, unit: "sat/vB", rates: { fast, normal, slow }, syncedAt, stale }`. Rates are
+integers taken from the node's estimates that the sync service stores (`btc_fee_estimate`) for the targets 1, 6, and
+144 blocks (the next target above, or the largest present), rounded up after subtracting 0.05 sat/vB
+(`ceil(rate - 0.05)`, no further rounding: 1.05 gives 1, 1.0501 gives 2), at least 1, and with
+`fast >= normal >= slow`. `source` is `sync`; `syncedAt` is when they were stored, and `stale` is true when that is
+more than 2 minutes ago.
 
-When Esplora answers with no estimate (regtest usually answers `{}`), `BitcoinTestnet4` and `BitcoinRegtest` use the
-fallback `{ fast: 3, normal: 2, slow: 1 }` with `source: "fallback"`, outside `prd` only. `Bitcoin` has no fallback in any
+When there is no estimate (regtest usually has none), `BitcoinTestnet4` and `BitcoinRegtest` use the fallback
+`{ fast: 3, normal: 2, slow: 1 }` with `source: "fallback"`, outside `prd` only. `Bitcoin` has no fallback in any
 environment and nothing has one on `prd`: those answer 503 `FeeEstimatesUnavailable`.
 
-Errors: 404 `EsploraNotConfigured` (unknown or unconfigured `:blockchain`); 502 `OutboundRequestFailed`; 503
+Errors: 404 `EsploraNotConfigured` (unknown `:blockchain`, or `BitcoinRegtest` on `prd`); 503
 `FeeEstimatesUnavailable`.
 
 ### `POST prepare`

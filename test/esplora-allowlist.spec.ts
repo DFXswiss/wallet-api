@@ -1,5 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { ChainService } from '../src/bitcoin/chain/chain.service';
+import { ChainStore } from '../src/bitcoin/chain/chain.store';
 import { WalletExceptionFilter } from '../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../src/config/wallet-families';
 import { PUBLIC_ESPLORA_PATHS, isPublicEsploraPath } from '../src/proxy/proxy-config';
@@ -8,18 +10,15 @@ import { ProxyService } from '../src/proxy/proxy.service';
 import { isolatedConfig, walletCodeAsync } from './bitcoin-fixtures';
 import { allFamiliesOff, allFamiliesOn } from './wallet-families.fixtures';
 
-const BASE = 'https://esplora.example.com';
-
-function proxy(families: WalletFamilies = allFamiliesOn()) {
-  const transport = {
-    request: jest.fn(async () => ({
-      status: 200,
-      headers: { 'content-type': 'text/plain' },
-      body: Buffer.from('105'),
-    })),
+// The public Esplora paths are answered from the database (step 3 of docs/sync-migration-plan.md); this store stands
+// in for it. Nothing is forwarded any more.
+function chain(families: WalletFamilies = allFamiliesOn()) {
+  const store = {
+    tip: jest.fn(async () => ({ height: 105, hash: 'ab'.repeat(32), nodeHeight: 105, syncedAt: new Date() })),
+    fees: jest.fn(async () => ({ estimates: { '1': 4.5, '6': 2 }, syncedAt: new Date() })),
   };
-  const config = isolatedConfig({ ENVIRONMENT: 'stg', ESPLORA_BASE_URLS: JSON.stringify({ Bitcoin: BASE }) });
-  return { service: new ProxyService(config, transport as any, families), transport };
+  const config = isolatedConfig({ ENVIRONMENT: 'stg' });
+  return { service: new ChainService(config, store as unknown as ChainStore, families), store };
 }
 
 describe('public Esplora allowlist', () => {
@@ -27,11 +26,20 @@ describe('public Esplora allowlist', () => {
     expect([...PUBLIC_ESPLORA_PATHS].sort()).toEqual(['blocks/tip/hash', 'blocks/tip/height', 'fee-estimates']);
   });
 
-  it.each([...PUBLIC_ESPLORA_PATHS])('forwards %s once, without a query', async (path) => {
-    const { service, transport } = proxy();
-    await expect(service.esploraPublicGet('Bitcoin', path)).resolves.toMatchObject({ status: 200 });
-    expect(transport.request).toHaveBeenCalledTimes(1);
-    expect(transport.request).toHaveBeenCalledWith(expect.objectContaining({ url: `${BASE}/${path}`, method: 'GET' }));
+  it('answers the three paths from the database', async () => {
+    const { service } = chain();
+    await expect(service.esplora('Bitcoin', 'blocks/tip/height')).resolves.toEqual({
+      contentType: 'text/plain',
+      body: '105',
+    });
+    await expect(service.esplora('Bitcoin', 'blocks/tip/hash')).resolves.toEqual({
+      contentType: 'text/plain',
+      body: 'ab'.repeat(32),
+    });
+    await expect(service.esplora('Bitcoin', 'fee-estimates')).resolves.toEqual({
+      contentType: 'application/json',
+      body: '{"1":4.5,"6":2}',
+    });
   });
 
   it.each([
@@ -46,18 +54,18 @@ describe('public Esplora allowlist', () => {
     'mempool/recent',
     'v1/fees/recommended',
     'blocks/tip/%68eight',
-  ])('refuses %s with 403 before any request', async (path) => {
-    const { service, transport } = proxy();
+  ])('refuses %s with 403 before reading anything', async (path) => {
+    const { service, store } = chain();
     expect(isPublicEsploraPath(path)).toBe(false);
-    expect(await walletCodeAsync(() => service.esploraPublicGet('Bitcoin', path))).toEqual({
+    expect(await walletCodeAsync(() => service.esplora('Bitcoin', path))).toEqual({
       status: 403,
       code: 'EsploraPathNotAllowed',
     });
-    expect(transport.request).not.toHaveBeenCalled();
+    expect(store.tip).not.toHaveBeenCalled();
   });
 
   it('refuses a query on an allowlisted path and a malformed path with 400', async () => {
-    const { service, transport } = proxy();
+    const { service, store } = chain();
     for (const [path, query] of [
       ['fee-estimates', '?x=1'],
       ['blocks/tip/height', '?'],
@@ -65,43 +73,39 @@ describe('public Esplora allowlist', () => {
       ['//evil.invalid/tx', ''],
       ['fee-estimates', '?a=..'],
     ]) {
-      expect(await walletCodeAsync(() => service.esploraPublicGet('Bitcoin', path, query))).toEqual({
+      expect(await walletCodeAsync(() => service.esplora('Bitcoin', path, query))).toEqual({
         status: 400,
         code: 'EsploraPathInvalid',
       });
     }
-    expect(transport.request).not.toHaveBeenCalled();
+    expect(store.fees).not.toHaveBeenCalled();
   });
 
-  it('answers the family and upstream checks first', async () => {
-    const off = proxy(allFamiliesOff());
-    expect(await walletCodeAsync(() => off.service.esploraPublicGet('Bitcoin', 'address/x'))).toEqual({
+  it('answers the family and blockchain checks first', async () => {
+    const off = chain(allFamiliesOff());
+    expect(await walletCodeAsync(() => off.service.esplora('Bitcoin', 'address/x'))).toEqual({
       status: 403,
       code: 'WalletFamilyDisabled',
     });
-    const { service, transport } = proxy();
-    expect(await walletCodeAsync(() => service.esploraPublicGet('Litecoin', 'address/x'))).toEqual({
+    const { service } = chain();
+    expect(await walletCodeAsync(() => service.esplora('Litecoin', 'address/x'))).toEqual({
       status: 404,
       code: 'EsploraNotConfigured',
     });
-    expect(transport.request).not.toHaveBeenCalled();
-  });
-
-  it('leaves the wallet routes their own Esplora reads', async () => {
-    const { service, transport } = proxy();
-    await expect(service.esploraGet('Bitcoin', 'address/x/utxo')).resolves.toMatchObject({ status: 200 });
-    expect(transport.request).toHaveBeenCalledTimes(1);
   });
 });
 
 describe('GET /v1/wallet/esplora/:blockchain/*', () => {
   let app: INestApplication;
-  const context = proxy();
+  const context = chain();
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
       controllers: [ProxyController],
-      providers: [{ provide: ProxyService, useValue: context.service }],
+      providers: [
+        { provide: ProxyService, useValue: {} },
+        { provide: ChainService, useValue: context.service },
+      ],
     }).compile();
     app = moduleRef.createNestApplication();
     app.setGlobalPrefix('v1');
@@ -116,16 +120,26 @@ describe('GET /v1/wallet/esplora/:blockchain/*', () => {
   async function get(path: string) {
     const baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
     const response = await fetch(`${baseUrl}/v1/wallet/esplora/${path}`);
-    return { status: response.status, text: await response.text() };
+    return {
+      status: response.status,
+      type: response.headers.get('content-type'),
+      cache: response.headers.get('cache-control'),
+      text: await response.text(),
+    };
   }
 
-  it('answers an allowlisted path without a session', async () => {
-    await expect(get('Bitcoin/blocks/tip/height')).resolves.toEqual({ status: 200, text: '105' });
-    await expect(get('Bitcoin/fee-estimates/')).resolves.toEqual({ status: 200, text: '105' });
+  it('answers an allowlisted path without a session, in Esplora format', async () => {
+    await expect(get('Bitcoin/blocks/tip/height')).resolves.toMatchObject({
+      status: 200,
+      text: '105',
+      cache: 'no-cache',
+    });
+    const fees = await get('Bitcoin/fee-estimates/');
+    expect(fees).toMatchObject({ status: 200, text: '{"1":4.5,"6":2}' });
+    expect(fees.type).toContain('application/json');
   });
 
   it('answers 403 EsploraPathNotAllowed in the wallet error format for any other path', async () => {
-    const calls = context.transport.request.mock.calls.length;
     const response = await get('Bitcoin/address/bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4/utxo');
     expect(response.status).toBe(403);
     expect(JSON.parse(response.text)).toEqual({
@@ -134,6 +148,5 @@ describe('GET /v1/wallet/esplora/:blockchain/*', () => {
       message: 'EsploraPathNotAllowed',
     });
     await expect(get('Bitcoin/blocks/tip/height?cachebust=1')).resolves.toMatchObject({ status: 400 });
-    expect(context.transport.request.mock.calls.length).toBe(calls);
   });
 });

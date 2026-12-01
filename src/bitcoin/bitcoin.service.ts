@@ -4,19 +4,7 @@ import { randomInt } from 'node:crypto';
 import { walletError } from '../common/wallet-error';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
 import { ProxyService } from '../proxy/proxy.service';
-import {
-  AccountView,
-  AddressData,
-  DEFAULT_HISTORY_LIMIT,
-  MAX_HISTORY_LIMIT,
-  buildAccountView,
-  parseAddressStats,
-  parseTipHeight,
-  parseTransactions,
-  parseUtxos,
-} from './account-view';
-import { BitcoinAccountRequestDto } from './bitcoin-account.dto';
-import { BitcoinFeesResponseDto } from './bitcoin-fees.dto';
+import { parseUtxos } from './account-view';
 import {
   ESPLORA_CONCURRENCY,
   MAX_LIVE_PREPARES,
@@ -113,31 +101,8 @@ export class BitcoinService {
     private readonly store: BitcoinPaymentStore,
   ) {}
 
-  async account(blockchain: string, dto: BitcoinAccountRequestDto): Promise<AccountView> {
-    const network = this.network(blockchain);
-    const addresses = this.walletAddresses(network, dto.addresses).map((decoded) => decoded.address);
-    const historyLimit = dto.historyLimit ?? DEFAULT_HISTORY_LIMIT;
-    if (!Number.isInteger(historyLimit) || historyLimit < 1 || historyLimit > MAX_HISTORY_LIMIT) {
-      throw walletError(400, 'HistoryLimitInvalid');
-    }
-    const tipHeight = parseTipHeight(await this.esploraJson(blockchain, 'blocks/tip/height'));
-    const data = await mapLimit(addresses, ESPLORA_CONCURRENCY, async (address): Promise<AddressData> => {
-      const stats = parseAddressStats(await this.esploraJson(blockchain, `address/${address}`));
-      if (stats.chainTxCount + stats.mempoolTxCount === 0) {
-        return { address, stats, utxos: [], transactions: [] };
-      }
-      const utxos = parseUtxos(await this.esploraJson(blockchain, `address/${address}/utxo`));
-      const transactions = parseTransactions(await this.esploraJson(blockchain, `address/${address}/txs`));
-      return { address, stats, utxos, transactions };
-    });
-    return buildAccountView(blockchain, tipHeight, data, historyLimit);
-  }
-
-  async fees(blockchain: string): Promise<BitcoinFeesResponseDto> {
-    const network = this.network(blockchain);
-    const { rates, source } = await this.feeRates(network);
-    return { blockchain, source, unit: 'sat/vB', rates };
-  }
+  // `account` and `fees` answer from the database (src/bitcoin/chain/chain.service.ts, step 3 of
+  // docs/sync-migration-plan.md). `prepare` and `submit` follow with step 6.
 
   async prepare(
     walletAccountId: string,

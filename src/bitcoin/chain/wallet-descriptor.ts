@@ -1,6 +1,6 @@
 import { HDKey } from '@scure/bip32';
 import * as btc from '@scure/btc-signer';
-import type { BitcoinNetwork } from '../../bitcoin/bitcoin-network';
+import type { BitcoinNetwork } from '../bitcoin-network';
 
 const INPUT_CHARSET =
   '0123456789()[],\'/*abcdefgh@:$%{}IJKLMNOPQRSTUVWXYZ&+-.;<=>?!^_|~ijklmnopqrstuvwxyzABCDEFGH`#"\\ ';
@@ -90,6 +90,19 @@ export function parseWalletDescriptor(descriptor: string, network: BitcoinNetwor
     throw new Error('descriptor holds a private key');
   }
   return { key, network };
+}
+
+/**
+ * The one stored form of a valid descriptor: hardened steps written `h`, with its checksum. Two spellings of the same
+ * descriptor give the same text, so the unique key of `btc_wallet_descriptor` holds. Call it after
+ * {@link parseWalletDescriptor}.
+ */
+export function normalizedDescriptor(descriptor: string): string {
+  const body = descriptor
+    .trim()
+    .split('#')[0]
+    .replace(/(\/[0-9]+)['H]/g, '$1h');
+  return `${body}#${descriptorChecksum(body)}`;
 }
 
 export type DerivedAddress = { chain: AddressChain; index: number; address: string; script: Buffer };

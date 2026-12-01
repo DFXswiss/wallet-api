@@ -3,6 +3,10 @@ import { ConfigService } from '@nestjs/config';
 import * as btc from '@scure/btc-signer';
 import { createECDH } from 'node:crypto';
 import { BitcoinNetworkParams } from '../src/bitcoin/bitcoin-network';
+import { ChainService } from '../src/bitcoin/chain/chain.service';
+import { ChainStore } from '../src/bitcoin/chain/chain.store';
+import { WalletFamilies } from '../src/config/wallet-families';
+import { allFamiliesOn } from './wallet-families.fixtures';
 
 /**
  * A ConfigService that answers only from `values`. `new ConfigService(values)` reads `process.env` first, so an
@@ -11,6 +15,30 @@ import { BitcoinNetworkParams } from '../src/bitcoin/bitcoin-network';
 export function isolatedConfig(values: Record<string, string | undefined>): ConfigService {
   const get = (key: string, fallback?: unknown) => (Object.hasOwn(values, key) ? values[key] : fallback);
   return { get } as unknown as ConfigService;
+}
+
+/**
+ * The read routes' service (account, fees, Esplora paths, descriptors) over an empty database: no tip, no fees, no
+ * addresses, no descriptor. For the HTTP tests of the controllers; the database side has its own tests (test/chain/).
+ */
+export function emptyChainService(environment = 'loc', families: WalletFamilies = allFamiliesOn()): ChainService {
+  const store = {
+    tip: async () => undefined,
+    fees: async () => undefined,
+    requestAddresses: async () => undefined,
+    descriptorAddresses: async () => [],
+    countDescriptors: async () => 0,
+    addresses: async () => [],
+    utxos: async () => [],
+    history: async () => [],
+    findDescriptor: async () => undefined,
+    registerDescriptor: async (_blockchain: string, walletAccountId: string) => ({
+      id: '00000000-0000-4000-8000-0000000000d1',
+      walletAccountId,
+      scannedAt: null,
+    }),
+  };
+  return new ChainService(isolatedConfig({ ENVIRONMENT: environment }), store as unknown as ChainStore, families);
 }
 
 /** Test-only keys. A key is 32 bytes of the same value; never use such keys with real funds. */

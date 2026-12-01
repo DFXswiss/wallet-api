@@ -2,6 +2,8 @@ import { Body, Controller, Get, HttpCode, Param, Post, Req, UseGuards } from '@n
 import { ApiBearerAuth, ApiCreatedResponse, ApiOkResponse, ApiParam, ApiTags } from '@nestjs/swagger';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { BitcoinAccountRequestDto, BitcoinAccountResponseDto } from './bitcoin-account.dto';
+import { BitcoinDescriptorRequestDto, BitcoinDescriptorResponseDto } from './bitcoin-descriptor.dto';
+import { ChainService } from './chain/chain.service';
 import { BitcoinFamilyGuard } from './bitcoin-family.guard';
 import { BitcoinFeesResponseDto } from './bitcoin-fees.dto';
 import { BITCOIN_NETWORKS } from './bitcoin-network';
@@ -28,22 +30,42 @@ const BlockchainParam = () =>
 export class BitcoinController {
   constructor(
     private readonly bitcoin: BitcoinService,
+    private readonly chain: ChainService,
     private readonly prepares: PrepareLimiter,
   ) {}
 
+  /** From the database: the given addresses, or without addresses the registered descriptors' addresses. */
   @Post('account')
   @HttpCode(200)
   @BlockchainParam()
   @ApiOkResponse({ type: BitcoinAccountResponseDto })
-  account(@Param('blockchain') blockchain: string, @Body() dto: BitcoinAccountRequestDto) {
-    return this.bitcoin.account(blockchain, dto);
+  account(
+    @Req() request: AuthenticatedRequest,
+    @Param('blockchain') blockchain: string,
+    @Body() dto: BitcoinAccountRequestDto,
+  ) {
+    return this.chain.account(request.walletAccountId as string, blockchain, dto);
   }
 
+  /** From the database, with the time of the estimates. */
   @Get('fees')
   @BlockchainParam()
   @ApiOkResponse({ type: BitcoinFeesResponseDto })
   fees(@Param('blockchain') blockchain: string) {
-    return this.bitcoin.fees(blockchain);
+    return this.chain.fees(blockchain);
+  }
+
+  /** Registers the wallet's public BIP-84 account descriptor once; the sync service derives and watches its addresses. */
+  @Post('descriptor')
+  @HttpCode(201)
+  @BlockchainParam()
+  @ApiCreatedResponse({ type: BitcoinDescriptorResponseDto })
+  descriptor(
+    @Req() request: AuthenticatedRequest,
+    @Param('blockchain') blockchain: string,
+    @Body() dto: BitcoinDescriptorRequestDto,
+  ) {
+    return this.chain.registerDescriptor(request.walletAccountId as string, blockchain, dto.descriptor);
   }
 
   @Post('prepare')
