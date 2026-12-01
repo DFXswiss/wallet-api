@@ -1,3 +1,4 @@
+import { builtinModules } from 'node:module';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import * as ts from 'typescript';
@@ -5,10 +6,13 @@ import { KNOWN_CLIENT_PACKAGE_USERS, KNOWN_SOURCE_FINDINGS, compareWithKnown } f
 
 /**
  * Architecture rule, docs/architecture-rule.md, rules 2 and 3, checked on the source: only the sync service
- * (`src/sync/`) may contain an HTTP, RPC, or socket client. Route, controller, and service modules, and everything else
- * under `src/`, may not:
+ * (`src/sync/`) may contain an HTTP, RPC, or socket client or start another program. Route, controller, and service
+ * modules, and everything else under `src/`, may not:
  * - import a network client module (`node:http`, `node:https`, `node:http2`, `node:net` sockets, `node:tls`,
- *   `node:dgram`, `node:dns`, `undici`, `axios`, `ws`, an EVM client, ...);
+ *   `node:dgram`, `node:dns`, `undici`, `axios`, `ws`, an EVM client, ...) or a module that starts or reaches another
+ *   program (`node:child_process`, `node:worker_threads`, `node:cluster`, `@nestjs/microservices`);
+ * - import any other package or Node.js module that is not on the allow list below (packages that open no connection
+ *   of their own): a provider SDK that no list names is caught as well;
  * - use a network global (`fetch`, `WebSocket`, `XMLHttpRequest`, `EventSource`);
  * - import the sync service: endpoints and the sync service share only the database.
  *
@@ -47,7 +51,57 @@ const NETWORK_MODULES = new Set([
   'viem',
   'web3',
   'jayson',
+  'child_process',
+  'worker_threads',
+  'cluster',
+  '@nestjs/microservices',
 ]);
+
+/**
+ * Packages that code outside `src/sync/` may import: they open no connection of their own. The database connection of
+ * `typeorm` and `@nestjs/typeorm` is the one the rule allows. A package added here needs the same review as a change of
+ * the rule.
+ */
+const ALLOWED_PACKAGES = new Set([
+  '@nestjs/common',
+  '@nestjs/config',
+  '@nestjs/core',
+  '@nestjs/jwt',
+  '@nestjs/swagger',
+  '@nestjs/typeorm',
+  '@scure/btc-signer',
+  '@simplewebauthn/server',
+  'class-validator',
+  'dotenv',
+  'express',
+  'reflect-metadata',
+  'typeorm',
+]);
+
+/** Node.js modules that code outside `src/sync/` may import: they reach no other host or program. */
+const ALLOWED_NODE_MODULES = new Set([
+  'assert',
+  'buffer',
+  'crypto',
+  'events',
+  'fs',
+  'fs/promises',
+  'path',
+  'stream',
+  'string_decoder',
+  'timers',
+  'url',
+  'util',
+  'zlib',
+]);
+
+const NODE_MODULES = new Set(builtinModules);
+
+/** The package name of a bare specifier: `@scope/name` or `name`, without a subpath. */
+function packageName(specifier: string): string {
+  const parts = specifier.split('/');
+  return specifier.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
+}
 
 /** `node:net` exports that open no connection. */
 const NET_ADDRESS_HELPERS = new Set(['isIP', 'isIPv4', 'isIPv6', 'BlockList', 'SocketAddress']);
@@ -104,6 +158,19 @@ export function checkFile(path: string, text = readFileSync(path, 'utf8')): Find
           `imports the sync service ('${specifier}'); endpoints and the sync service share only the database`,
         );
       }
+      return;
+    }
+    if (specifier.startsWith('node:') || NODE_MODULES.has(module)) {
+      if (!ALLOWED_NODE_MODULES.has(module)) {
+        report(node, `imports the Node.js module '${specifier}', which is not on the allow list`);
+      }
+      return;
+    }
+    if (!ALLOWED_PACKAGES.has(packageName(specifier))) {
+      report(
+        node,
+        `imports the package '${specifier}', which is not on the allow list of packages that open no connection`,
+      );
     }
   };
 
@@ -186,29 +253,54 @@ function isGlobalReference(node: ts.Identifier): boolean {
   return true;
 }
 
-/** The modules of `src/` that a file imports, directly, by relative path. */
-function localImports(path: string): string[] {
-  const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true);
+/**
+ * The modules of `src/` that a file uses, directly, by relative path: imports, re-exports (`export … from`), and
+ * `import()` or `require` with a literal path. A re-export makes its importers users of the re-exported file.
+ */
+export function localImports(path: string, text = readFileSync(path, 'utf8')): string[] {
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
   const imports: string[] = [];
-  source.forEachChild((node) => {
+  const add = (specifier: string) => {
+    if (!specifier.startsWith('.')) {
+      return;
+    }
+    const base = resolve(dirname(path), specifier);
+    const candidate = [`${base}.ts`, join(base, 'index.ts')].find((file) => {
+      try {
+        readFileSync(file);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (candidate) {
+      imports.push(candidate);
+    }
+  };
+  const visit = (node: ts.Node) => {
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier) && !node.importClause?.isTypeOnly) {
-      const specifier = node.moduleSpecifier.text;
-      if (specifier.startsWith('.')) {
-        const base = resolve(dirname(path), specifier);
-        const candidate = [`${base}.ts`, join(base, 'index.ts')].find((file) => {
-          try {
-            readFileSync(file);
-            return true;
-          } catch {
-            return false;
-          }
-        });
-        if (candidate) {
-          imports.push(candidate);
-        }
+      add(node.moduleSpecifier.text);
+    } else if (
+      ts.isExportDeclaration(node) &&
+      node.moduleSpecifier &&
+      ts.isStringLiteral(node.moduleSpecifier) &&
+      !node.isTypeOnly
+    ) {
+      add(node.moduleSpecifier.text);
+    } else if (ts.isCallExpression(node)) {
+      const [first] = node.arguments;
+      const isRequire = ts.isIdentifier(node.expression) && node.expression.text === 'require';
+      if (
+        (isRequire || node.expression.kind === ts.SyntaxKind.ImportKeyword) &&
+        first &&
+        ts.isStringLiteralLike(first)
+      ) {
+        add(first.text);
       }
     }
-  });
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
   return imports;
 }
 
@@ -287,6 +379,22 @@ describe('the source check itself', () => {
     ['await fetch(url);', "uses the network global 'fetch'"],
     ['new WebSocket(url);', "uses the network global 'WebSocket'"],
     ['await globalThis.fetch(url);', "uses the network global 'globalThis.fetch'"],
+    ["import { spawn } from 'node:child_process';", "imports the network client module 'node:child_process'"],
+    ["import { Worker } from 'worker_threads';", "imports the network client module 'worker_threads'"],
+    ["import cluster from 'node:cluster';", "imports the network client module 'node:cluster'"],
+    [
+      "import { ClientProxyFactory } from '@nestjs/microservices';",
+      "imports the network client module '@nestjs/microservices'",
+    ],
+    [
+      "import Stripe from 'stripe';",
+      "imports the package 'stripe', which is not on the allow list of packages that open no connection",
+    ],
+    [
+      "const sdk = await import('@some-provider/sdk/client');",
+      "imports the package '@some-provider/sdk/client', which is not on the allow list of packages that open no connection",
+    ],
+    ["import { createSocket } from 'node:os';", "imports the Node.js module 'node:os', which is not on the allow list"],
   ])('reports %s', (text, finding) => {
     expect(findings(text)).toContain(finding);
   });
@@ -298,7 +406,31 @@ describe('the source check itself', () => {
     'this.safeFetch.fetch(url);',
     'const value = { fetch: 1 };',
     "import { Repository } from 'typeorm';",
+    "import { Injectable } from '@nestjs/common';",
+    "import { CorsOptions } from '@nestjs/common/interfaces/external/cors-options.interface';",
+    "import { randomUUID } from 'node:crypto';",
+    "import { readFile } from 'node:fs/promises';",
+    "import type { Stripe } from 'stripe';",
   ])('accepts %s', (text) => {
     expect(findings(text)).toEqual([]);
+  });
+});
+
+describe('the module graph of the source check', () => {
+  const file = (name: string) => join(SOURCE, 'outbound', name);
+  const existing = join(SOURCE, 'outbound', 'outbound.module.ts');
+
+  it.each([
+    ["export * from './outbound.module';", 're-export'],
+    ["export { OutboundModule } from './outbound.module';", 'named re-export'],
+    ["const m = await import('./outbound.module');", 'dynamic import()'],
+    ["const m = require('./outbound.module');", 'require'],
+    ["import { OutboundModule } from './outbound.module';", 'import'],
+  ])('follows %s (%s)', (text) => {
+    expect(localImports(file('example.ts'), text)).toEqual([existing]);
+  });
+
+  it('does not follow a type-only re-export', () => {
+    expect(localImports(file('example.ts'), "export type { OutboundModule } from './outbound.module';")).toEqual([]);
   });
 });

@@ -1,4 +1,3 @@
-import { Type } from 'class-transformer';
 import { IsDefined, IsIn, IsInt, IsOptional, IsString, Length, Matches, Max, MaxLength, Min } from 'class-validator';
 
 /** 21 million BTC in sats: no amount can be larger. */
@@ -13,14 +12,15 @@ export class StartSparkSessionDto {
   identityPublicKey: string;
 }
 
+/**
+ * Query values arrive as strings. They are checked as decimal strings of an exact range here and turned into numbers by
+ * the controller, so no transformation package is needed (the architecture rule allows only listed packages).
+ */
 export class SignRequestsQueryDto {
-  /** Long poll: how long to wait for a pending request when none is there yet (0 answers at once). */
+  /** Long poll: how long to wait for a pending request when none is there yet (0 answers at once), 0 to 25. */
   @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @Min(0)
-  @Max(25)
-  waitSeconds?: number;
+  @Matches(/^(?:[0-9]|1[0-9]|2[0-5])$/)
+  waitSeconds?: string;
 }
 
 export class AnswerSignRequestDto {
@@ -36,19 +36,20 @@ export class RefuseSignRequestDto {
 }
 
 export class SparkPaymentsQueryDto {
+  /** 0 to 10000. */
   @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @Min(0)
-  @Max(10_000)
-  offset?: number;
+  @Matches(/^(?:[0-9]{1,4}|10000)$/)
+  offset?: string;
 
+  /** 1 to 100. */
   @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
-  @Max(100)
-  limit?: number;
+  @Matches(/^(?:[1-9][0-9]?|100)$/)
+  limit?: string;
+}
+
+/** A query value checked by the DTOs above, as a number; undefined stays undefined. */
+export function queryNumber(value: string | undefined): number | undefined {
+  return value === undefined ? undefined : Number(value);
 }
 
 export class CreateSparkReceiveDto {

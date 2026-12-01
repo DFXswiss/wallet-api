@@ -26,6 +26,7 @@ import {
   SignSparkSendDto,
   SparkPaymentsQueryDto,
   StartSparkSessionDto,
+  queryNumber,
 } from './spark.dto';
 import { SparkService } from './spark.service';
 
@@ -71,7 +72,7 @@ export class SparkController {
         signal.aborted = true;
       }
     });
-    return this.spark.signRequests(request.walletAccountId as string, query.waitSeconds ?? 0, signal);
+    return this.spark.signRequests(request.walletAccountId as string, queryNumber(query.waitSeconds) ?? 0, signal);
   }
 
   @Post('sign-requests/:id/answer')
@@ -96,7 +97,7 @@ export class SparkController {
 
   @Get('payments')
   payments(@Req() request: AuthenticatedRequest, @Query() query: SparkPaymentsQueryDto) {
-    return this.spark.payments(request.walletAccountId as string, query.offset, query.limit);
+    return this.spark.payments(request.walletAccountId as string, queryNumber(query.offset), queryNumber(query.limit));
   }
 
   @Post('receive')
