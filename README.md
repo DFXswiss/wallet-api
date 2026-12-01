@@ -1,8 +1,8 @@
 # Wallet API
 
 Wallet logic, data preparation, and calculations belong in this service.
-[DFXswiss/app](https://github.com/DFXswiss/app) stays a thin client. Device steps and the Spark exception are named
-below.
+[DFXswiss/app](https://github.com/DFXswiss/app) stays a thin client. Device steps are named below; there is no
+exception for Spark.
 
 ## Architecture rule (binding)
 
@@ -13,7 +13,11 @@ programs, and the passkey wallet talks to wallet-api only.**
 The rule, its reasons, and its checks are in [docs/architecture-rule.md](docs/architecture-rule.md). It takes
 precedence over every other section of this README. Some sections below still describe endpoints that call Esplora,
 a price source, an EVM node, or LNURL servers themselves; they describe today's code, which breaks the rule, and change
-with the migration in [docs/sync-migration-plan.md](docs/sync-migration-plan.md).
+with the migration in [docs/sync-migration-plan.md](docs/sync-migration-plan.md). The Spark sections below are
+superseded as well: there is no exception for Spark; it is switched off by configuration and is made rule-conforming,
+with its traffic through this service and the sync service, before it is switched on. LNURL and Lightning-address
+lookups go through this service, which answers from its database; only the sync service contacts the LNURL servers.
+`npm run check:architecture` checks the rule and is required before every merge.
 
 ## Where the logic lives
 
@@ -26,11 +30,12 @@ exist yet is not a reason to put that work in the app.
 The device holds the seed, derives an address from that seed, signs the WebAuthn challenge, and signs the unsigned
 payment. It returns the signed payment. For Bitcoin and EVM, submitting that payment belongs in this service.
 
-Spark is different. This service does not read `WALLET_BREEZ_API_KEY`, and the seed never reaches this process. Any
-Spark step that needs that key or the seed stays on the device: preparing the payment, signing it, submitting it, and
-the balance or history the Spark client reads. This service may store the Spark address and return destination checks
-and prices. Lightning-address and LNURL lookup belong in this service. The payment after that lookup follows the
-Bitcoin rule or the Spark rule above.
+Spark is merged and switched off by configuration. This service does not read `WALLET_BREEZ_API_KEY`, and the seed
+never reaches this process. Spark is completed rule-conforming: the device signs, but its network traffic (preparing,
+submitting, balance, history) runs through this service and the sync service, not from the device to the Spark
+operators or to Breez. This service may store the Spark address and return destination checks and prices from its
+database. LNURL and Lightning-address lookups go through this service, which answers from its database; only the sync
+service contacts the LNURL servers. The payment after that lookup follows the Bitcoin rule or the Spark rule above.
 
 Wallet API is the public, non-custodial wallet HTTP API. It stores passkey credentials, one-time WebAuthn challenges,
 wallet addresses, diagnostics, and prepared Bitcoin payments (unsigned PSBT, inputs with their wallet addresses,

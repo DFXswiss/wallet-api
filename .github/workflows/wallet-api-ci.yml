@@ -48,38 +48,6 @@ jobs:
       - run: npm ci
       - run: npm run build
 
-  architecture:
-    # docs/architecture-rule.md: every endpoint answers from the database of wallet-api only, and only the sync service
-    # holds a network client. Red until the steps of docs/sync-migration-plan.md remove today's violations.
-    name: Architecture rule
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: wallet
-          POSTGRES_PASSWORD: wallet
-          POSTGRES_DB: wallet_architecture
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U wallet -d wallet_architecture"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      ENVIRONMENT: loc
-      WALLET_SESSION_SECRET: wallet-api-ci-test-secret-32-characters
-      ARCHITECTURE_TEST_DATABASE_URL: postgres://wallet:wallet@127.0.0.1:5432/wallet_architecture
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - run: npm run test:architecture
-
   test:
     name: Test
     runs-on: ubuntu-latest

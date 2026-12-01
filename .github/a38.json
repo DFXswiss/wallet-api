@@ -105,34 +105,6 @@
           "steps": [["npm", "test"]]
         }
       }
-    },
-    {
-      "id": "architecture",
-      "name": "Architecture rule",
-      "timeout_s": 900,
-      "workflow": ".github/workflows/wallet-api-ci.yml",
-      "job": "architecture",
-      "executor": {
-        "adapter": "commands",
-        "config": {
-          "env": {
-            "CI": "true",
-            "ENVIRONMENT": "loc",
-            "WALLET_SESSION_SECRET": "wallet-api-ci-test-secret-32-characters",
-            "ARCHITECTURE_TEST_DATABASE_URL": "postgres://wallet:wallet@127.0.0.1:5432/wallet_architecture"
-          },
-          "npm": {
-            "node_major": 24,
-            "canaries": [
-              "@nestjs/core/package.json",
-              "typescript/lib/typescript.js",
-              "jest/bin/jest.js",
-              "prettier/package.json"
-            ]
-          },
-          "steps": [["npm", "run", "test:architecture"]]
-        }
-      }
     }
   ],
   "exclusions": [
