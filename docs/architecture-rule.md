@@ -54,13 +54,13 @@ In English:
 - The sync service is a process of its own. Endpoint code never imports or calls it; the two share only the database.
 - Only the sync service holds an HTTP, RPC, or socket client, and only its container may reach the outside. The
   wallet-api process needs only its database.
-- The chain data source behind the sync service on `prd` is DFX's own Electrum index, with Bitcoin Core RPC of DFX's
-  node for tip, fees, and broadcast; not an external provider such as mempool.space or blockstream.info: customer
-  addresses never go to a third party (owner decision of 2026-12-01). Only the sync service talks to them. The index
-  answers the scripthashes of customer addresses, so it runs on DFX's customer-data host next to wallet-api and the
-  sync service; towards the node go only requests for public chain data (D5 in the migration plan). Broadcasting a
-  signed customer transaction through the node waits for the owner's decision D6. Which source the sync service uses
-  is its configuration alone; endpoints and clients do not change when it changes.
+- The chain data source behind the sync service on `prd` is DFX's own Electrum index (romanz/electrs next to DFX's
+  Bitcoin node), and only that: tip, headers, history, unspent outputs, transactions, fees, and broadcast all go over
+  the Electrum protocol; electrs passes fees and broadcasts on to its node. The sync service has no RPC access to
+  Bitcoin Core. Not an external provider such as mempool.space or blockstream.info: customer addresses never go to a
+  third party (owner decisions of 2026-12-01). Only the sync service talks to the index. Broadcasting a signed customer
+  transaction through the node waits for the owner's decision D6. Which source the sync service uses is its
+  configuration alone; endpoints and clients do not change when it changes.
 - In the client, every wallet call goes through `WalletApi` of `@dfx.swiss/core` (or `useWalletApi` of
   `@dfx.swiss/react`), which addresses only `<api>/v1/wallet/`.
 

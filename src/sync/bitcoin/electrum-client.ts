@@ -1,0 +1,161 @@
+import { EventEmitter } from 'node:events';
+import { connect as netConnect } from 'node:net';
+import type { ElectrumEndpoint } from './bitcoin-config';
+
+/** The part of a socket the client uses. */
+export interface ElectrumSocket {
+  write(data: string): unknown;
+  destroy(): void;
+  on(event: 'data', listener: (chunk: Buffer | string) => void): unknown;
+  on(event: 'close', listener: () => void): unknown;
+  on(event: 'error', listener: (error: Error) => void): unknown;
+}
+
+export type Connector = (endpoint: ElectrumEndpoint, timeoutMs: number) => Promise<ElectrumSocket>;
+
+/** Opens the TCP connection to the Electrum server (electrs speaks plain TCP; it runs in DFX's own network). */
+export const socketConnector: Connector = (endpoint, timeoutMs) => connectWith(netConnect, endpoint, timeoutMs);
+
+export function connectWith(
+  open: typeof netConnect,
+  endpoint: ElectrumEndpoint,
+  timeoutMs: number,
+): Promise<ElectrumSocket> {
+  return new Promise((resolve, reject) => {
+    const socket = open({ host: endpoint.host, port: endpoint.port, timeout: timeoutMs }, () => done());
+    const fail = (error: Error) => {
+      socket.destroy();
+      reject(error);
+    };
+    const timeout = () => fail(new Error('Electrum connect timed out'));
+    const done = () => {
+      socket.off('error', fail);
+      socket.off('timeout', timeout);
+      socket.setTimeout(0);
+      socket.setKeepAlive(true, 30_000);
+      resolve(socket);
+    };
+    socket.once('error', fail);
+    socket.once('timeout', timeout);
+  });
+}
+
+export class ElectrumError extends Error {
+  constructor(
+    message: string,
+    readonly code?: number,
+  ) {
+    super(message);
+    this.name = 'ElectrumError';
+  }
+}
+
+/** Longest line the client accepts; a longer answer closes the connection. */
+export const MAX_LINE_BYTES = 64 * 1024 * 1024;
+
+type Pending = { resolve(value: unknown): void; reject(error: Error): void; timer: NodeJS.Timeout };
+
+/**
+ * One Electrum connection (protocol 1.4): newline-delimited JSON-RPC. Answers resolve their request; notifications
+ * (`blockchain.scripthash.subscribe`, `blockchain.headers.subscribe`) are emitted as `notification`. A request that
+ * times out closes the connection, since an Electrum server answers in order and a silent one is broken. On close
+ * every open request fails and `close` is emitted once.
+ */
+export class ElectrumClient extends EventEmitter {
+  private buffer = '';
+  private nextId = 1;
+  private closed = false;
+  private readonly pending = new Map<number, Pending>();
+
+  constructor(
+    private readonly socket: ElectrumSocket,
+    private readonly requestTimeoutMs: number,
+  ) {
+    super();
+    socket.on('data', (chunk) => this.receive(chunk.toString()));
+    socket.on('error', () => this.close());
+    socket.on('close', () => this.close());
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  request<T>(method: string, params: readonly unknown[] = []): Promise<T> {
+    if (this.closed) {
+      return Promise.reject(new ElectrumError('Electrum connection closed'));
+    }
+    const id = this.nextId++;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new ElectrumError(`Electrum ${method} timed out`));
+        this.close();
+      }, this.requestTimeoutMs);
+      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
+      this.socket.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+  }
+
+  close(): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    this.socket.destroy();
+    for (const [id, pending] of this.pending) {
+      clearTimeout(pending.timer);
+      pending.reject(new ElectrumError('Electrum connection closed'));
+      this.pending.delete(id);
+    }
+    this.emit('close');
+  }
+
+  private receive(text: string): void {
+    this.buffer += text;
+    if (this.buffer.length > MAX_LINE_BYTES) {
+      this.close();
+      return;
+    }
+    let newline = this.buffer.indexOf('\n');
+    while (newline >= 0) {
+      const line = this.buffer.slice(0, newline).trim();
+      this.buffer = this.buffer.slice(newline + 1);
+      if (line) {
+        this.handle(line);
+      }
+      newline = this.buffer.indexOf('\n');
+    }
+  }
+
+  private handle(line: string): void {
+    let message: { id?: unknown; result?: unknown; error?: unknown; method?: unknown; params?: unknown };
+    try {
+      message = JSON.parse(line);
+    } catch {
+      this.close();
+      return;
+    }
+    if (typeof message.method === 'string') {
+      this.emit('notification', message.method, Array.isArray(message.params) ? message.params : []);
+      return;
+    }
+    const pending = typeof message.id === 'number' ? this.pending.get(message.id) : undefined;
+    if (!pending) {
+      return;
+    }
+    this.pending.delete(message.id as number);
+    clearTimeout(pending.timer);
+    if (message.error !== undefined && message.error !== null) {
+      const error = message.error as { message?: unknown; code?: unknown };
+      pending.reject(
+        new ElectrumError(
+          typeof error.message === 'string' ? error.message : 'Electrum error',
+          typeof error.code === 'number' ? error.code : undefined,
+        ),
+      );
+      return;
+    }
+    pending.resolve(message.result);
+  }
+}

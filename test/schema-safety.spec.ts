@@ -7,6 +7,7 @@ const migrations = [
   'src/migrations/1795824000000-BitcoinPreparedPayment.ts',
   'src/migrations/1796000000000-PasskeyChallengeClientKey.ts',
   'src/migrations/1797000000000-SyncJobState.ts',
+  'src/migrations/1797000100000-BitcoinSync.ts',
   'src/migrations/1797000200000-SparkWallet.ts',
 ];
 const files = [
@@ -49,6 +50,14 @@ describe('wallet schema safety', () => {
       'passkey_diagnostic',
       'bitcoin_prepared_payment',
       'sync_job_state',
+      'btc_chain_tip',
+      'btc_fee_estimate',
+      'btc_block',
+      'btc_wallet_descriptor',
+      'btc_watched_address',
+      'btc_transaction',
+      'btc_address_transaction',
+      'btc_utxo',
       'spark_session',
       'spark_wallet_state',
       'spark_sign_request',
