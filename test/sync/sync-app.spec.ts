@@ -1,0 +1,162 @@
+import { SyncDatabase } from '../../src/sync/database';
+import {
+  SyncDependencies,
+  SyncModuleFactory,
+  coreModule,
+  databaseJob,
+  defaultDependencies,
+  runFromProcess,
+  startSync,
+} from '../../src/sync/sync-app';
+import { MemoryLogger } from './support/fakes';
+
+const env = {
+  ENVIRONMENT: 'loc',
+  SYNC_DATABASE_URL: 'postgres://sync@db/wallet',
+  SYNC_HEALTH_HOST: '127.0.0.1',
+  SYNC_HEALTH_PORT: '0',
+};
+
+function fakeDb() {
+  const pool = {
+    query: jest.fn(async () => ({ rows: [] })),
+    connect: jest.fn(),
+    end: jest.fn(async () => undefined),
+  };
+  return { db: new SyncDatabase(pool), pool };
+}
+
+function deps(modules: SyncModuleFactory[], db = fakeDb().db): SyncDependencies & { log: MemoryLogger } {
+  return { connect: () => db, log: new MemoryLogger(), modules };
+}
+
+describe('startSync', () => {
+  it('starts the jobs of every module and the health listener, and stops them in reverse order', async () => {
+    const order: string[] = [];
+    const { db, pool } = fakeDb();
+    let triggered: ((job: string) => void) | undefined;
+    const run = jest.fn(async () => undefined);
+    const first: SyncModuleFactory = async (context) => {
+      triggered = context.trigger;
+      expect(context.config.environment).toBe('loc');
+      expect(context.env).toBe(env);
+      return {
+        jobs: [{ name: 'first', intervalMs: 60_000, run }],
+        start: async () => void order.push('start first'),
+        stop: async () => void order.push('stop first'),
+      };
+    };
+    const second: SyncModuleFactory = () => ({
+      jobs: [],
+      stop: async () => {
+        order.push('stop second');
+        throw new Error('stop failed');
+      },
+    });
+    const dependencies = deps([coreModule, first, second], db);
+    const running = await startSync(env, dependencies);
+    expect(running.runner.health().map((job) => job.job)).toEqual(['database', 'first']);
+    const health = await fetch(`http://127.0.0.1:${running.port}/health`);
+    expect(health.status).toBe(200);
+    triggered?.('first');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(run).toHaveBeenCalled();
+    expect(pool.query).toHaveBeenCalledWith('SELECT 1', []);
+    await Promise.all([running.stop(), running.stop()]);
+    expect(order).toEqual(['start first', 'stop second', 'stop first']);
+    expect(pool.end).toHaveBeenCalledTimes(1);
+    expect(dependencies.log.messages()).toEqual([
+      'sync service started',
+      'module did not stop cleanly',
+      'sync service stopped',
+    ]);
+  });
+
+  it('closes what it opened when a module fails to start', async () => {
+    const { db, pool } = fakeDb();
+    pool.end.mockRejectedValueOnce(new Error('already closed'));
+    const stop = jest.fn(async () => {
+      throw new Error('ignored');
+    });
+    const dependencies = deps(
+      [
+        () => ({ jobs: [], stop }),
+        () => ({
+          jobs: [],
+          start: async () => {
+            throw new Error('electrum unreachable');
+          },
+        }),
+      ],
+      db,
+    );
+    await expect(startSync(env, dependencies)).rejects.toThrow('electrum unreachable');
+    expect(stop).toHaveBeenCalled();
+    expect(pool.end).toHaveBeenCalled();
+  });
+
+  it('refuses a configuration error before it opens anything', async () => {
+    const connect = jest.fn();
+    await expect(startSync({ ENVIRONMENT: 'loc' }, { connect, log: new MemoryLogger(), modules: [] })).rejects.toThrow(
+      'SYNC_DATABASE_URL is required',
+    );
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it('closes the database also when that fails on stop', async () => {
+    const { db, pool } = fakeDb();
+    pool.end.mockRejectedValueOnce(new Error('gone'));
+    const running = await startSync(env, deps([], db));
+    await running.stop();
+  });
+
+  it('has a database job and default dependencies', async () => {
+    const { db, pool } = fakeDb();
+    const job = databaseJob(db);
+    expect(job).toMatchObject({ name: 'database', intervalMs: 15_000 });
+    await job.run();
+    expect(pool.query).toHaveBeenCalledWith('SELECT 1', []);
+    const defaults = defaultDependencies();
+    expect(defaults.modules).toEqual([coreModule]);
+    const connected = defaults.connect('postgres://nobody@127.0.0.1:1/none');
+    await connected.close();
+  });
+});
+
+describe('runFromProcess', () => {
+  it('starts and stops on SIGTERM', async () => {
+    const handlers = new Map<string, () => void>();
+    const proc = { env, once: (signal: string, handler: () => void) => handlers.set(signal, handler) };
+    const running = await runFromProcess(proc, deps([]));
+    expect(running).toBeDefined();
+    expect([...handlers.keys()]).toEqual(['SIGTERM', 'SIGINT']);
+    handlers.get('SIGTERM')?.();
+    await running?.stop();
+  });
+
+  it('sets the exit code when the start fails', async () => {
+    const dependencies = deps([]);
+    const proc: { env: Record<string, string>; exitCode?: number | string; once: jest.Mock } = {
+      env: { ENVIRONMENT: 'loc' },
+      once: jest.fn(),
+    };
+    await expect(runFromProcess(proc, dependencies)).resolves.toBeUndefined();
+    expect(proc.exitCode).toBe(1);
+    expect(dependencies.log.messages('error')).toEqual(['sync service did not start']);
+  });
+
+  it('reads process and the default dependencies when none are given', async () => {
+    const saved = process.exitCode;
+    const write = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const savedUrl = process.env.SYNC_DATABASE_URL;
+    delete process.env.SYNC_DATABASE_URL;
+    try {
+      await expect(runFromProcess()).resolves.toBeUndefined();
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = saved;
+      process.env.SYNC_DATABASE_URL = savedUrl;
+      write.mockRestore();
+    }
+  });
+});

@@ -1,0 +1,170 @@
+import { JobStateStore } from './job-state.store';
+import { SyncLogger } from './logger';
+import { SyncMetrics } from './metrics';
+
+/** What a run reports: the lag of the data it keeps, in seconds, when the job knows it. */
+export type JobResult = { lagSeconds?: number } | void;
+
+export type SyncJob = {
+  /** Unique name, the key of `sync_job_state`. */
+  name: string;
+  intervalMs: number;
+  run(): Promise<JobResult>;
+};
+
+export type JobHealth = {
+  job: string;
+  lastSuccessAt: string | null;
+  lastError: string | null;
+  healthy: boolean;
+};
+
+type Timers = {
+  setTimeout(callback: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+};
+
+type JobSlot = {
+  job: SyncJob;
+  timer?: unknown;
+  running?: Promise<void>;
+  again: boolean;
+  lastSuccessAt: number | null;
+  lastError: string | null;
+};
+
+const realTimers: Timers = {
+  setTimeout: (callback, ms) => setTimeout(callback, ms).unref(),
+  clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
+};
+
+/**
+ * Runs every job in its own loop: a run, then a pause of its interval. A run never overlaps itself; a trigger during
+ * a run starts the next run right after it. Every run is recorded in `sync_job_state` and in the metrics; a failing
+ * job does not stop the others.
+ */
+export class JobRunner {
+  private readonly slots = new Map<string, JobSlot>();
+  private readonly startedAt: number;
+  private stopped = true;
+
+  constructor(
+    jobs: readonly SyncJob[],
+    private readonly state: JobStateStore,
+    private readonly metrics: SyncMetrics,
+    private readonly log: SyncLogger,
+    private readonly staleAfterMs: number,
+    private readonly now: () => number = Date.now,
+    private readonly timers: Timers = realTimers,
+  ) {
+    for (const job of jobs) {
+      if (this.slots.has(job.name)) {
+        throw new Error(`duplicate sync job ${job.name}`);
+      }
+      this.slots.set(job.name, { job, again: false, lastSuccessAt: null, lastError: null });
+    }
+    this.startedAt = now();
+  }
+
+  start(): void {
+    this.stopped = false;
+    for (const slot of this.slots.values()) {
+      this.schedule(slot, 0);
+    }
+  }
+
+  /** Runs the job now (or right after its current run). Unknown names are ignored. */
+  trigger(name: string): void {
+    const slot = this.slots.get(name);
+    if (!slot || this.stopped) {
+      return;
+    }
+    if (slot.running) {
+      slot.again = true;
+      return;
+    }
+    this.schedule(slot, 0);
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    for (const slot of this.slots.values()) {
+      if (slot.timer !== undefined) {
+        this.timers.clearTimeout(slot.timer);
+        slot.timer = undefined;
+      }
+    }
+    await Promise.all([...this.slots.values()].map((slot) => slot.running));
+  }
+
+  /** Healthy while every job succeeded within max(staleAfterMs, 3 intervals), counted from the start. */
+  health(): JobHealth[] {
+    const now = this.now();
+    return [...this.slots.values()].map(({ job, lastSuccessAt, lastError }) => {
+      const limit = Math.max(this.staleAfterMs, 3 * job.intervalMs);
+      return {
+        job: job.name,
+        lastSuccessAt: lastSuccessAt === null ? null : new Date(lastSuccessAt).toISOString(),
+        lastError,
+        healthy: now - (lastSuccessAt ?? this.startedAt) <= limit,
+      };
+    });
+  }
+
+  private schedule(slot: JobSlot, delay: number): void {
+    if (slot.timer !== undefined) {
+      this.timers.clearTimeout(slot.timer);
+    }
+    slot.timer = this.timers.setTimeout(() => {
+      slot.timer = undefined;
+      slot.running = this.runOnce(slot).finally(() => {
+        slot.running = undefined;
+        if (!this.stopped) {
+          const again = slot.again;
+          slot.again = false;
+          this.schedule(slot, again ? 0 : slot.job.intervalMs);
+        }
+      });
+    }, delay);
+  }
+
+  /** One run of a job; never throws. */
+  private async runOnce(slot: JobSlot): Promise<void> {
+    const { name } = slot.job;
+    const started = this.now();
+    await this.state.recordRun(name).catch((error) => this.log.warn('job state not recorded', { job: name, error }));
+    try {
+      const result = await slot.job.run();
+      const lagSeconds = result && typeof result.lagSeconds === 'number' ? result.lagSeconds : null;
+      slot.lastSuccessAt = this.now();
+      slot.lastError = null;
+      this.metrics.inc('wallet_sync_job_runs_total', 'Runs of a sync job by result.', { job: name, result: 'ok' });
+      this.metrics.set(
+        'wallet_sync_job_last_success_timestamp_seconds',
+        'Time of the last successful run of a sync job.',
+        { job: name },
+        Math.floor(slot.lastSuccessAt / 1000),
+      );
+      if (lagSeconds !== null) {
+        this.metrics.set('wallet_sync_job_lag_seconds', 'Lag of the data a sync job keeps.', { job: name }, lagSeconds);
+      }
+      await this.state
+        .recordSuccess(name, lagSeconds)
+        .catch((error) => this.log.warn('job state not recorded', { job: name, error }));
+    } catch (error) {
+      slot.lastError = error instanceof Error ? error.message : String(error);
+      this.metrics.inc('wallet_sync_job_runs_total', 'Runs of a sync job by result.', { job: name, result: 'error' });
+      this.log.error('sync job failed', { job: name, error });
+      await this.state
+        .recordFailure(name, error)
+        .catch((stateError) => this.log.warn('job state not recorded', { job: name, error: stateError }));
+    } finally {
+      this.metrics.set(
+        'wallet_sync_job_duration_seconds',
+        'Duration of the last run of a sync job.',
+        { job: name },
+        (this.now() - started) / 1000,
+      );
+    }
+  }
+}
