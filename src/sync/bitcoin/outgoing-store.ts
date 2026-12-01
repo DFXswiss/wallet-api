@@ -1,0 +1,176 @@
+import type { Queryable, SyncDatabase } from '../database';
+
+/**
+ * The channel wallet-api notifies after it queued a transaction (`NOTIFY btc_outgoing, '<blockchain>'`). The same
+ * name as `OUTGOING_CHANNEL` of src/bitcoin/bitcoin-send.store.ts; the sync service does not import endpoint code.
+ */
+export const OUTGOING_CHANNEL = 'btc_outgoing';
+
+/** A row the broadcaster sends now: queued, or broadcast but not seen by the chain sync. */
+export type DueTransaction = {
+  id: string;
+  txid: string;
+  rawHex: string;
+  status: 'queued' | 'broadcast';
+  attempts: number;
+  /** Since the row was queued, by the database clock. */
+  ageMs: number;
+};
+
+/** What one broadcast attempt leads to. */
+export type BroadcastOutcome =
+  | { kind: 'broadcast'; nextAttemptMs: number }
+  | { kind: 'retry'; error: string; nextAttemptMs: number }
+  | { kind: 'rejected'; error: string }
+  | { kind: 'failed'; error: string };
+
+/** The txids whose status followed the chain sync in one run. */
+export type ChainFollow = {
+  /** In a block (also again in another block after a reorg). */
+  confirmed: string[];
+  /** In the mempool: queued ones the node has, and confirmed ones a reorg sent back. */
+  seen: string[];
+  /** Confirmed before, in no block and not in the mempool any more after a reorg: sent again. */
+  unconfirmed: string[];
+  /** Broadcast, then dropped from the mempool: sent again. */
+  dropped: string[];
+};
+
+export type OutgoingCounts = { queued: number; broadcast: number; oldestQueuedSeconds: number };
+
+type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
+
+const txids = (rows: { txid: string }[]) => rows.map((row) => row.txid).sort();
+
+/**
+ * The outbox `btc_outgoing_transaction` as the broadcaster of one blockchain sees it. wallet-api inserts the rows; the
+ * sync service writes only their status columns. The status follows `btc_transaction`, which the chain sync keeps
+ * (docs/sync-migration-plan.md, 1.5).
+ */
+export class OutgoingStore {
+  constructor(
+    private readonly db: Database,
+    readonly blockchain: string,
+  ) {}
+
+  /**
+   * Brings the status in line with the chain sync, in one transaction: a transaction in a block is `confirmed` (with
+   * its block's height and time, whatever its status was); one in the mempool is `broadcast`; a confirmed one that a
+   * reorg removed from every block and from the mempool goes back to `broadcast` and is sent again at once, and so is a
+   * broadcast one the chain sync saw dropped since the last attempt. `rebroadcastMs` is the pause before a transaction
+   * in the mempool is sent again should it drop out.
+   */
+  async followChain(rebroadcastMs: number): Promise<ChainFollow> {
+    return this.db.transaction(async (tx) => {
+      const confirmed = await tx.query<{ txid: string }>(
+        `UPDATE "btc_outgoing_transaction" o SET "status" = 'confirmed',
+           "confirmed_at" = COALESCE(t."block_time", now()), "block_height" = t."block_height",
+           "broadcast_at" = COALESCE(o."broadcast_at", now()), "last_error" = NULL, "updated_at" = now()
+         FROM "btc_transaction" t
+         WHERE o."blockchain" = $1 AND t."blockchain" = o."blockchain" AND t."txid" = o."txid"
+           AND t."status" = 'confirmed' AND t."block_height" IS NOT NULL
+           AND (o."status" <> 'confirmed' OR o."block_height" IS DISTINCT FROM t."block_height")
+         RETURNING o."txid"`,
+        [this.blockchain],
+      );
+      const seen = await tx.query<{ txid: string }>(
+        `UPDATE "btc_outgoing_transaction" o SET "status" = 'broadcast',
+           "broadcast_at" = COALESCE(o."broadcast_at", now()), "confirmed_at" = NULL, "block_height" = NULL,
+           "last_error" = NULL, "next_attempt_at" = now() + make_interval(secs => $2::double precision / 1000),
+           "updated_at" = now()
+         FROM "btc_transaction" t
+         WHERE o."blockchain" = $1 AND t."blockchain" = o."blockchain" AND t."txid" = o."txid"
+           AND t."status" = 'mempool' AND o."status" <> 'broadcast'
+         RETURNING o."txid"`,
+        [this.blockchain, rebroadcastMs],
+      );
+      const unconfirmed = await tx.query<{ txid: string }>(
+        `UPDATE "btc_outgoing_transaction" o SET "status" = 'broadcast', "confirmed_at" = NULL,
+           "block_height" = NULL, "next_attempt_at" = now(), "updated_at" = now()
+         WHERE o."blockchain" = $1 AND o."status" = 'confirmed'
+           AND NOT EXISTS (SELECT 1 FROM "btc_transaction" t
+                           WHERE t."blockchain" = o."blockchain" AND t."txid" = o."txid"
+                             AND t."status" IN ('mempool', 'confirmed'))
+         RETURNING o."txid"`,
+        [this.blockchain],
+      );
+      const dropped = await tx.query<{ txid: string }>(
+        `UPDATE "btc_outgoing_transaction" o SET "next_attempt_at" = now(), "updated_at" = now()
+         FROM "btc_transaction" t
+         WHERE o."blockchain" = $1 AND t."blockchain" = o."blockchain" AND t."txid" = o."txid"
+           AND o."status" = 'broadcast' AND t."status" = 'dropped' AND t."synced_at" > o."updated_at"
+         RETURNING o."txid"`,
+        [this.blockchain],
+      );
+      return {
+        confirmed: txids(confirmed),
+        seen: txids(seen),
+        unconfirmed: txids(unconfirmed),
+        dropped: txids(dropped),
+      };
+    });
+  }
+
+  /**
+   * Takes the next due row (`FOR UPDATE SKIP LOCKED`, so a second instance takes another one), hands it to `send`, and
+   * writes the outcome, all in one transaction: a crash in between leaves the row due, and the next run sends it again
+   * (a repeated broadcast is answered as already known). Answers the row, or undefined when none is due.
+   */
+  async sendNext(send: (row: DueTransaction) => Promise<BroadcastOutcome>): Promise<DueTransaction | undefined> {
+    return this.db.transaction(async (tx) => {
+      const [row] = await tx.query<DueTransaction>(
+        `SELECT o."id", o."txid", o."raw_hex" AS "rawHex", o."status", o."attempts",
+           (extract(epoch FROM now() - o."created_at") * 1000)::double precision AS "ageMs"
+         FROM "btc_outgoing_transaction" o
+         WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast') AND o."next_attempt_at" <= now()
+           AND NOT EXISTS (SELECT 1 FROM "btc_transaction" t
+                           WHERE t."blockchain" = o."blockchain" AND t."txid" = o."txid"
+                             AND t."status" IN ('mempool', 'confirmed'))
+         ORDER BY o."next_attempt_at", o."created_at"
+         LIMIT 1 FOR UPDATE SKIP LOCKED`,
+        [this.blockchain],
+      );
+      if (!row) {
+        return undefined;
+      }
+      const outcome = await send(row);
+      if (outcome.kind === 'broadcast') {
+        await tx.query(
+          `UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast', "broadcast_at" = COALESCE("broadcast_at", now()),
+             "attempts" = "attempts" + 1, "last_error" = NULL,
+             "next_attempt_at" = now() + make_interval(secs => $2::double precision / 1000), "updated_at" = now()
+           WHERE "id" = $1`,
+          [row.id, outcome.nextAttemptMs],
+        );
+      } else if (outcome.kind === 'retry') {
+        await tx.query(
+          `UPDATE "btc_outgoing_transaction" SET "attempts" = "attempts" + 1, "last_error" = $2,
+             "next_attempt_at" = now() + make_interval(secs => $3::double precision / 1000), "updated_at" = now()
+           WHERE "id" = $1`,
+          [row.id, outcome.error, outcome.nextAttemptMs],
+        );
+      } else {
+        await tx.query(
+          `UPDATE "btc_outgoing_transaction" SET "status" = $2, "attempts" = "attempts" + $3, "last_error" = $4,
+             "updated_at" = now()
+           WHERE "id" = $1`,
+          [row.id, outcome.kind, outcome.kind === 'rejected' ? 1 : 0, outcome.error],
+        );
+      }
+      return row;
+    });
+  }
+
+  /** Rows waiting for the node, and the age of the oldest queued one (the lag of the broadcaster). */
+  async counts(): Promise<OutgoingCounts> {
+    const [row] = await this.db.query<{ queued: string; broadcast: string; oldest: number | null }>(
+      `SELECT count(*) FILTER (WHERE "status" = 'queued') AS "queued",
+         count(*) FILTER (WHERE "status" = 'broadcast') AS "broadcast",
+         (max(extract(epoch FROM now() - "created_at")) FILTER (WHERE "status" = 'queued'))::double precision
+           AS "oldest"
+       FROM "btc_outgoing_transaction" WHERE "blockchain" = $1`,
+      [this.blockchain],
+    );
+    return { queued: Number(row.queued), broadcast: Number(row.broadcast), oldestQueuedSeconds: row.oldest ?? 0 };
+  }
+}

@@ -1,7 +1,6 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
-import { json, raw, urlencoded } from 'express';
-import type { IncomingMessage } from 'node:http';
+import { json, urlencoded } from 'express';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from './common/wallet-exception.filter';
 import { configureCors } from './config/cors';
 import { WalletEnvironment } from './config/environment';
@@ -16,12 +15,6 @@ export function configureWalletApp(
   passkeyOrigin: string | undefined,
 ): void {
   configureCors(app, environment, passkeyOrigin);
-  app.use(
-    raw({
-      type: (request: IncomingMessage) => /\/wallet\/esplora\/[^/?]+\/tx$/.test((request.url ?? '').split('?')[0]),
-      limit: '10mb',
-    }),
-  );
   app.use(json({ limit: '1mb' }));
   app.use(urlencoded({ extended: true, limit: '1mb' }));
   const filter = new WalletExceptionFilter();

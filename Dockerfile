@@ -14,5 +14,6 @@ COPY --from=build /app/dist ./dist
 COPY docker/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 USER node
-EXPOSE 3000
+# 3000: wallet-api. 3001: health and metrics of the sync service (start command `sync`).
+EXPOSE 3000 3001
 ENTRYPOINT ["/entrypoint.sh"]

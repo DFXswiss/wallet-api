@@ -18,22 +18,6 @@ export class ProxyController {
     return this.writeResponse(response, result);
   }
 
-  @Post('esplora/:blockchain/tx')
-  async esploraTransaction(
-    @Param('blockchain') blockchain: string,
-    @Req() request: Request & { rawBody?: Buffer },
-    @Res() response: Response,
-  ) {
-    const rawBody = request.rawBody ?? request.body;
-    const raw = Buffer.isBuffer(rawBody)
-      ? rawBody
-      : typeof rawBody === 'string'
-        ? Buffer.from(rawBody, 'utf8')
-        : Buffer.alloc(0);
-    const result = await this.proxy.esploraPostTransaction(blockchain, raw);
-    return this.writeResponse(response, result);
-  }
-
   @Post('evm/:chainId/rpc')
   @HttpCode(200)
   evm(@Param('chainId') chainId: string, @Body() body: JsonRpcRequest | JsonRpcRequest[]) {
