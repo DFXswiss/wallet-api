@@ -28,7 +28,9 @@ Check every pull request for each of these points; each one that is not met is a
 7. Every route has a case in `test/architecture/endpoints-offline.spec.ts`. A pull request that adds a route adds its
    case.
 8. Client changes (`@dfx.swiss/core`, `@dfx.swiss/wallet`, the app) address only wallet-api (`<api>/v1/wallet/`), never
-   a provider or another service. The only exception is the one named in the rule (DFX login for buy and sell); wallet
-   data never comes through it. There is no exception for Spark: it stays off by configuration until its traffic runs
-   through wallet-api and the sync service; a change that switches it on before that is a defect.
+   a provider or another service. The only exception is the one named in rule 1: the DFX login
+   (`passkey-dfx-account.ts` of the app) and the app's existing buy and sell flows may use the DFX API; wallet data
+   never comes through it, and swap, KYC, banking or any other DFX API use in the wallet is not covered. There is no
+   exception for Spark: it stays off by configuration until its traffic runs through wallet-api and the sync service; a
+   change that switches it on before that is a defect.
 9. A document that contradicts the rule is corrected in the same pull request.
