@@ -144,6 +144,13 @@ export class BitcoinPrepareResponseDto {
   @ApiProperty({ description: 'UTXOs not spent because they cost more to spend than they are worth.' })
   uneconomicalUtxos: number;
 
+  @ApiProperty({
+    description:
+      'UTXOs left out because the PSBT would carry too many bytes of previous transactions with them (the heaviest ' +
+      'first). 0 when every selected UTXO fits.',
+  })
+  oversizedUtxos: number;
+
   @ApiProperty({ type: [BitcoinPreparedInputDto] })
   inputs: BitcoinPreparedInputDto[];
 

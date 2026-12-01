@@ -7,6 +7,7 @@ import { SessionGuard } from '../src/auth/session.guard';
 import { BitcoinFamilyGuard } from '../src/bitcoin/bitcoin-family.guard';
 import { BitcoinController } from '../src/bitcoin/bitcoin.controller';
 import { BitcoinService } from '../src/bitcoin/bitcoin.service';
+import { PrepareLimiter } from '../src/bitcoin/prepare-limiter';
 import { MAX_PSBT_BASE64_LENGTH } from '../src/bitcoin/raw-transaction';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../src/config/wallet-families';
@@ -32,6 +33,8 @@ describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
         { provide: WalletFamilies, useValue: allFamiliesOn() },
         { provide: SessionAccountService, useValue: { requireAccountId: async () => ACCOUNT } },
         { provide: BitcoinService, useValue: context.service },
+        // The per-account prepare budget has its own spec (prepare-limit-http); here it never answers.
+        { provide: PrepareLimiter, useValue: { take: () => undefined } },
         SessionGuard,
         BitcoinFamilyGuard,
       ],

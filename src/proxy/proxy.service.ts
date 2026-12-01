@@ -4,9 +4,18 @@ import { walletError } from '../common/wallet-error';
 import { WalletFamilies, WalletFamily } from '../config/wallet-families';
 import { HTTP_TRANSPORT, HttpTransport, OutboundResponse } from '../outbound/http-transport';
 import { ESPLORA_REGTEST_BLOCKCHAIN, resolveEsploraRegtestUpstream } from './esplora-regtest';
-import { isValidEsploraPath, isValidEsploraQuery, parseHttpsOriginMap, parseHttpsUrlMap } from './proxy-config';
+import {
+  isPublicEsploraPath,
+  isValidEsploraPath,
+  isValidEsploraQuery,
+  parseHttpsOriginMap,
+  parseHttpsUrlMap,
+} from './proxy-config';
 
 export const EVM_MAX_BATCH = 16;
+
+/** Largest Esplora answer read, for the proxy and for the wallet routes' own reads. */
+export const ESPLORA_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 
 // Every Esplora blockchain id, Bitcoin and BitcoinRegtest included, belongs to the bitcoin family. The switch is
 // checked before the upstream lookup, so a family that is off answers 403 WalletFamilyDisabled and never 404.
@@ -80,6 +89,30 @@ export class ProxyService {
       }
       throw walletError(502, 'OutboundRequestFailed');
     }
+  }
+
+  /**
+   * The unauthenticated Esplora GET of `GET /v1/wallet/esplora/:blockchain/*`. Checks in this order: family (403
+   * `WalletFamilyDisabled`), upstream (404 `EsploraNotConfigured`), path and query shape (400 `EsploraPathInvalid`),
+   * then the allowlist `PUBLIC_ESPLORA_PATHS` of proxy-config (403 `EsploraPathNotAllowed`). An allowlisted path takes
+   * no query (400 `EsploraPathInvalid`). The wallet's own reads use {@link esploraGet} and are not limited by the
+   * allowlist.
+   */
+  async esploraPublicGet(blockchain: string, path: string, query = ''): Promise<OutboundResponse> {
+    this.families.assertEnabled(ESPLORA_FAMILY);
+    if (!this.esploraBase(blockchain)) {
+      throw walletError(404, 'EsploraNotConfigured');
+    }
+    if (!isValidEsploraPath(path) || !isValidEsploraQuery(query)) {
+      throw walletError(400, 'EsploraPathInvalid');
+    }
+    if (!isPublicEsploraPath(path)) {
+      throw walletError(403, 'EsploraPathNotAllowed');
+    }
+    if (query) {
+      throw walletError(400, 'EsploraPathInvalid');
+    }
+    return this.esploraGet(blockchain, path);
   }
 
   async esploraPostTransaction(blockchain: string, body: Buffer): Promise<OutboundResponse> {
@@ -157,7 +190,7 @@ export class ProxyService {
       },
       body,
       timeoutMs: 15_000,
-      maxBytes: 10 * 1024 * 1024,
+      maxBytes: ESPLORA_MAX_RESPONSE_BYTES,
     });
     return {
       status: response.status,

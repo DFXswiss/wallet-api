@@ -18,14 +18,14 @@ describe('relying party validation', () => {
 
   it('rejects trailing-dot production rp ids on dev and loc', () => {
     for (const environment of ['dev', 'loc'] as const) {
-      for (const rpId of ['app.dfx.swiss.', 'stg.app.dfx.swiss.', 'dev.app.dfx.swiss.']) {
+      for (const rpId of ['app.dfx.swiss.', 'stg-app.dfx.swiss.', 'dev-app.dfx.swiss.']) {
         expect(evaluateRelyingParty(environment, rpId, `https://${rpId}`).configured).toBe(false);
       }
     }
   });
 
   it('rejects a trailing-dot origin hostname on dev', () => {
-    expect(evaluateRelyingParty('dev', 'dev.app.dfx.swiss', 'https://dev.app.dfx.swiss.').configured).toBe(false);
+    expect(evaluateRelyingParty('dev', 'dev-app.dfx.swiss', 'https://dev-app.dfx.swiss.').configured).toBe(false);
     expect(evaluateRelyingParty('loc', 'localhost', 'http://localhost.').configured).toBe(false);
     expect(evaluateRelyingParty('dev', 'example.com', 'https://example.com.').configured).toBe(false);
   });
@@ -43,28 +43,39 @@ describe('relying party validation', () => {
   });
 
   it('accepts the exact stg pair', () => {
-    expect(evaluateRelyingParty('stg', 'stg.app.dfx.swiss', 'https://stg.app.dfx.swiss')).toEqual({
+    expect(evaluateRelyingParty('stg', 'stg-app.dfx.swiss', 'https://stg-app.dfx.swiss')).toEqual({
       configured: true,
-      rpId: 'stg.app.dfx.swiss',
-      origin: 'https://stg.app.dfx.swiss',
+      rpId: 'stg-app.dfx.swiss',
+      origin: 'https://stg-app.dfx.swiss',
     });
   });
 
   it('accepts the exact dev pair', () => {
-    expect(evaluateRelyingParty('dev', 'dev.app.dfx.swiss', 'https://dev.app.dfx.swiss')).toEqual({
+    expect(evaluateRelyingParty('dev', 'dev-app.dfx.swiss', 'https://dev-app.dfx.swiss')).toEqual({
       configured: true,
-      rpId: 'dev.app.dfx.swiss',
-      origin: 'https://dev.app.dfx.swiss',
+      rpId: 'dev-app.dfx.swiss',
+      origin: 'https://dev-app.dfx.swiss',
     });
   });
 
+  it('rejects the former stg host on stg', () => {
+    expect(evaluateRelyingParty('stg', 'stg.app.dfx.swiss', 'https://stg.app.dfx.swiss').configured).toBe(false);
+  });
+
+  it.each(['dev', 'loc'] as const)('rejects the former dev and stg hosts on %s', (environment) => {
+    for (const rpId of ['dev.app.dfx.swiss', 'stg.app.dfx.swiss']) {
+      expect(evaluateRelyingParty(environment, rpId, `https://${rpId}`).configured).toBe(false);
+    }
+  });
+
   it.each([
-    'http://dev.app.dfx.swiss',
-    'https://dev.app.dfx.swiss:3000',
-    'https://dev.app.dfx.swiss/passkey',
+    'http://dev-app.dfx.swiss',
+    'https://dev-app.dfx.swiss:3000',
+    'https://dev-app.dfx.swiss/passkey',
+    'https://dev.app.dfx.swiss',
     'https://other.example',
   ])('rejects the dev rp id with origin %s', (origin) => {
-    expect(evaluateRelyingParty('dev', 'dev.app.dfx.swiss', origin).configured).toBe(false);
+    expect(evaluateRelyingParty('dev', 'dev-app.dfx.swiss', origin).configured).toBe(false);
   });
 
   it('rejects the prd rp id on stg', () => {
@@ -79,12 +90,20 @@ describe('relying party validation', () => {
     expect(evaluateRelyingParty('dev', 'evil.app.dfx.swiss', 'https://evil.app.dfx.swiss').configured).toBe(false);
   });
 
-  it.each(['stg.app.dfx.swiss', 'x.app.dfx.swiss'])('rejects the %s rp id on dev', (rpId) => {
+  it.each(['stg-app.dfx.swiss', 'x.stg-app.dfx.swiss', 'x.app.dfx.swiss'])('rejects the %s rp id on dev', (rpId) => {
     expect(evaluateRelyingParty('dev', rpId, `https://${rpId}`).configured).toBe(false);
   });
 
-  it('rejects the dev rp id on loc', () => {
-    expect(evaluateRelyingParty('loc', 'dev.app.dfx.swiss', 'https://dev.app.dfx.swiss').configured).toBe(false);
+  it('rejects a host under the dev rp id on dev', () => {
+    expect(evaluateRelyingParty('dev', 'x.dev-app.dfx.swiss', 'https://x.dev-app.dfx.swiss').configured).toBe(false);
+  });
+
+  it.each(['dev-app.dfx.swiss', 'x.dev-app.dfx.swiss', 'stg-app.dfx.swiss'])('rejects the %s rp id on loc', (rpId) => {
+    expect(evaluateRelyingParty('loc', rpId, `https://${rpId}`).configured).toBe(false);
+  });
+
+  it('rejects the dev rp id on stg', () => {
+    expect(evaluateRelyingParty('stg', 'dev-app.dfx.swiss', 'https://dev-app.dfx.swiss').configured).toBe(false);
   });
 
   it('accepts plain http localhost on loc', () => {

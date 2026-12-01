@@ -3,7 +3,9 @@ import { Test } from '@nestjs/testing';
 import { json } from 'express';
 import { SessionAccountService } from '../src/auth/session-account.service';
 import { SessionGuard } from '../src/auth/session.guard';
+import { BalanceHistoryLimiter } from '../src/bitcoin/balance-history-limiter';
 import { BitcoinBalanceHistoryController } from '../src/bitcoin/bitcoin-balance-history.controller';
+import { BALANCE_HISTORY_REQUESTS_PER_WINDOW } from '../src/bitcoin/bitcoin-limits';
 import { BitcoinBalanceHistoryService } from '../src/bitcoin/bitcoin-balance-history.service';
 import { BitcoinFamilyGuard } from '../src/bitcoin/bitcoin-family.guard';
 import { walletError } from '../src/common/wallet-error';
@@ -24,6 +26,7 @@ async function launch(families: WalletFamilies, service: unknown, accounts: unkn
       { provide: WalletFamilies, useValue: families },
       { provide: SessionAccountService, useValue: accounts },
       { provide: BitcoinBalanceHistoryService, useValue: service },
+      BalanceHistoryLimiter,
       SessionGuard,
       BitcoinFamilyGuard,
     ],
@@ -61,12 +64,15 @@ async function post(app: INestApplication, path: string, body: unknown, token: s
 // history), the same guards as the other Bitcoin routes, and the global ValidationPipe and filter of src/main.ts.
 describe('POST /v1/wallet/bitcoin/:blockchain/balance-history', () => {
   let app: INestApplication;
+  let sessions = 0;
+  // Every request comes from another account, so the per-account limit (tested below) never answers here.
   const accounts = {
     requireAccountId: jest.fn(async (token: string) => {
       if (token !== VALID_TOKEN) {
         throw walletError(401, 'SessionInvalid');
       }
-      return 'account';
+      sessions += 1;
+      return `account-${sessions}`;
     }),
   };
   const context = balanceSetup({
@@ -150,6 +156,49 @@ describe('POST /v1/wallet/bitcoin/:blockchain/balance-history', () => {
     await expect(post(app, 'BitcoinRegtest/balance-history', body(), 'not-a-session')).resolves.toMatchObject({
       status: 401,
       body: error(401, 'SessionInvalid'),
+    });
+  });
+});
+
+describe('POST /v1/wallet/bitcoin/:blockchain/balance-history per-account limit', () => {
+  let app: INestApplication;
+  const accounts = {
+    requireAccountId: jest.fn(async (token: string) => token),
+  };
+  const service = { balanceHistory: jest.fn(async () => ({ points: [] })) };
+
+  beforeAll(async () => {
+    app = await launch(allFamiliesOn(), service, accounts);
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  const request = { addresses: [RECEIVE], currency: 'chf', period: '1d' };
+
+  it('answers 429 BalanceHistoryRateLimited to an account over its budget and serves another account', async () => {
+    for (let index = 0; index < BALANCE_HISTORY_REQUESTS_PER_WINDOW; index += 1) {
+      await expect(post(app, 'BitcoinRegtest/balance-history', request, 'account-a')).resolves.toMatchObject({
+        status: 200,
+      });
+    }
+    const refused = await post(app, 'BitcoinRegtest/balance-history', request, 'account-a');
+    expect(refused).toMatchObject({ status: 429, body: error(429, 'BalanceHistoryRateLimited') });
+    expect(service.balanceHistory).toHaveBeenCalledTimes(BALANCE_HISTORY_REQUESTS_PER_WINDOW);
+    await expect(post(app, 'BitcoinRegtest/balance-history', request, 'account-b')).resolves.toMatchObject({
+      status: 200,
+    });
+  });
+
+  it('does not use the budget for a body that fails the type check', async () => {
+    for (let index = 0; index < BALANCE_HISTORY_REQUESTS_PER_WINDOW + 1; index += 1) {
+      await expect(
+        post(app, 'BitcoinRegtest/balance-history', { ...request, period: null }, 'account-c'),
+      ).resolves.toMatchObject({ status: 400 });
+    }
+    await expect(post(app, 'BitcoinRegtest/balance-history', request, 'account-c')).resolves.toMatchObject({
+      status: 200,
     });
   });
 });
