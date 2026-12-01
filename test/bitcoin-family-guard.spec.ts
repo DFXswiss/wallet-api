@@ -3,6 +3,8 @@ import { Test } from '@nestjs/testing';
 import { SessionAccountService } from '../src/auth/session-account.service';
 import { SessionGuard } from '../src/auth/session.guard';
 import { BitcoinFamilyGuard } from '../src/bitcoin/bitcoin-family.guard';
+import { BitcoinSendController } from '../src/bitcoin/bitcoin-send.controller';
+import { BitcoinSendService } from '../src/bitcoin/bitcoin-send.service';
 import { BitcoinController } from '../src/bitcoin/bitcoin.controller';
 import { BitcoinService } from '../src/bitcoin/bitcoin.service';
 import { PrepareLimiter } from '../src/bitcoin/prepare-limiter';
@@ -61,16 +63,18 @@ describe.each([
     account: jest.fn(async () => ({})),
     fees: jest.fn(async (blockchain: string) => ({ blockchain })),
     prepare: jest.fn(async () => ({})),
-    submit: jest.fn(async () => ({})),
+    submit: jest.fn(async () => ({ httpStatus: 200, body: {} })),
+    outgoing: jest.fn(async () => []),
   };
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
-      controllers: [BitcoinController],
+      controllers: [BitcoinController, BitcoinSendController],
       providers: [
         { provide: WalletFamilies, useValue: families },
         { provide: SessionAccountService, useValue: accounts },
         { provide: BitcoinService, useValue: service },
+        { provide: BitcoinSendService, useValue: service },
         PrepareLimiter,
         SessionGuard,
         BitcoinFamilyGuard,
@@ -114,6 +118,7 @@ describe.each([
     expect(service.fees).not.toHaveBeenCalled();
     expect(service.prepare).not.toHaveBeenCalled();
     expect(service.submit).not.toHaveBeenCalled();
+    expect(service.outgoing).not.toHaveBeenCalled();
   }
 
   if (enabled) {

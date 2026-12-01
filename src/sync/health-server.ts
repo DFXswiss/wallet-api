@@ -2,12 +2,18 @@ import { IncomingMessage, Server, ServerResponse, createServer } from 'node:http
 import type { JobHealth } from './job-runner';
 import type { SyncMetrics } from './metrics';
 
-export type HealthSource = { health(): JobHealth[] };
+/** A check of a module besides its jobs, for example the lag of the Electrum index behind its node. */
+export type HealthCheck = { name: string; status: 'ok' | 'degraded'; reason?: string } & Record<string, unknown>;
+
+export type HealthSource = { health(): JobHealth[]; checks(): HealthCheck[] };
 
 /**
- * The sync service's own small HTTP listener for the container platform: `GET /health` (200 while every job is
- * healthy, else 503, with the jobs as JSON) and `GET /metrics` (Prometheus text). It serves nothing else and reaches
- * nothing; wallet-api never calls it.
+ * The sync service's own small HTTP listener for the container platform: `GET /health` and `GET /metrics`
+ * (Prometheus text). It serves nothing else and reaches nothing; wallet-api never calls it.
+ *
+ * `/health` answers `unhealthy` (503) while a job has no recent success, `degraded` (200, the data is served but
+ * behind, for example while the Electrum index catches up with its node) while a check is degraded, and `ok` (200)
+ * otherwise; the body names the jobs and the checks.
  */
 export function healthHandler(source: HealthSource, metrics: SyncMetrics) {
   return (request: IncomingMessage, response: ServerResponse): void => {
@@ -18,10 +24,15 @@ export function healthHandler(source: HealthSource, metrics: SyncMetrics) {
     }
     if (path === '/health') {
       const jobs = source.health();
-      const healthy = jobs.every((job) => job.healthy);
+      const checks = source.checks();
+      const status = !jobs.every((job) => job.healthy)
+        ? 'unhealthy'
+        : checks.some((check) => check.status !== 'ok')
+          ? 'degraded'
+          : 'ok';
       response
-        .writeHead(healthy ? 200 : 503, { 'content-type': 'application/json' })
-        .end(JSON.stringify({ status: healthy ? 'ok' : 'unhealthy', jobs }));
+        .writeHead(status === 'unhealthy' ? 503 : 200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ status, jobs, checks }));
       return;
     }
     if (path === '/metrics') {

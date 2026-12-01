@@ -44,6 +44,7 @@ describe('startSync', () => {
         jobs: [{ name: 'first', intervalMs: 60_000, run }],
         start: async () => void order.push('start first'),
         stop: async () => void order.push('stop first'),
+        checks: () => [{ name: 'first.index', status: 'degraded', reason: 'behind' }],
       };
     };
     const second: SyncModuleFactory = () => ({
@@ -58,6 +59,11 @@ describe('startSync', () => {
     expect(running.runner.health().map((job) => job.job)).toEqual(['database', 'first']);
     const health = await fetch(`http://127.0.0.1:${running.port}/health`);
     expect(health.status).toBe(200);
+    // The checks of the modules reach /health.
+    expect(await health.json()).toMatchObject({
+      status: 'degraded',
+      checks: [{ name: 'first.index', status: 'degraded', reason: 'behind' }],
+    });
     triggered?.('first');
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(run).toHaveBeenCalled();
@@ -117,8 +123,8 @@ describe('startSync', () => {
     await job.run();
     expect(pool.query).toHaveBeenCalledWith('SELECT 1', []);
     const defaults = defaultDependencies();
-    // The core module and the Spark module (which has no jobs while the spark family is off).
-    expect(defaults.modules).toHaveLength(2);
+    // The core, Bitcoin and Spark modules (Spark has no jobs while the spark family is off).
+    expect(defaults.modules).toHaveLength(3);
     expect(defaults.modules[0]).toBe(coreModule);
     const connected = defaults.connect('postgres://nobody@127.0.0.1:1/none', new MemoryLogger());
     await connected.close();
