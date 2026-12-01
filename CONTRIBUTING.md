@@ -3,6 +3,16 @@
 Changes to Wallet API come through a draft pull request against `develop`. Pull requests must not target `main` or
 `staging` directly.
 
+## Architecture rule
+
+Every endpoint reads and writes only the database of this service; only the separate sync service reaches providers
+and other programs; the passkey wallet talks to this service only. The rule is
+[docs/architecture-rule.md](docs/architecture-rule.md). It is binding and comes before every other section here. A pull
+request that adds an outbound call (HTTP, RPC, websocket, forwarding) to an endpoint, imports a network client outside
+`src/sync/`, or lets endpoint code call the sync service is rejected. `npm run test:architecture` checks it (it needs a
+Postgres database, see the rule). Its CI job "Architecture rule" stays red until the migration in
+[docs/sync-migration-plan.md](docs/sync-migration-plan.md) is done; a pull request must not add a red case to it.
+
 ## Where the logic lives
 
 Wallet logic, data preparation, and calculations belong in this repository. DFXswiss/app stays a thin client. A pull
@@ -42,6 +52,9 @@ Before a pull request is marked ready for review:
 - `npm run lint` passes.
 - `npm test` passes.
 - `npm run build` passes.
+- `npm run test:architecture` has no red case that the base branch does not have.
+
+Reviews follow [REVIEW.md](REVIEW.md).
 
 Commits must be signed.
 
