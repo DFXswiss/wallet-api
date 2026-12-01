@@ -1,0 +1,378 @@
+import type { Queryable, SyncDatabase } from '../database';
+import { errorText } from '../job-state.store';
+
+export type StoredBlock = { height: number; hash: string; time: Date };
+
+export type WatchedAddress = {
+  address: string;
+  scripthash: string | null;
+  status: 'pending' | 'synced' | 'error';
+  electrumStatus: string | null;
+  descriptorId: string | null;
+};
+
+export type DescriptorRow = {
+  id: string;
+  walletAccountId: string | null;
+  descriptor: string;
+  gapLimit: number | null;
+  nextReceiveIndex: number;
+  nextChangeIndex: number;
+  scannedAt: Date | null;
+};
+
+export type NewWatchedAddress = {
+  address: string;
+  scripthash: string;
+  walletAccountId: string | null;
+  descriptorId: string;
+  chain: 0 | 1;
+  index: number;
+};
+
+export type StoredTransaction = { rawHex: string; vsize: number };
+
+export type TransactionRow = {
+  txid: string;
+  rawHex: string;
+  blockHeight: number | null;
+  blockHash: string | null;
+  blockTime: Date | null;
+  fee: bigint | null;
+  vsize: number;
+};
+
+export type AddressTransactionRow = {
+  txid: string;
+  received: bigint;
+  sent: bigint;
+  blockHeight: number | null;
+  blockTime: Date | null;
+};
+
+export type UtxoRow = {
+  txid: string;
+  vout: number;
+  value: bigint;
+  script: string;
+  blockHeight: number | null;
+  spentByTxid: string | null;
+};
+
+export type AddressSync = {
+  address: string;
+  electrumStatus: string | null;
+  tipHeight: number | null;
+  confirmedBalance: bigint;
+  unconfirmedBalance: bigint;
+  transactions: TransactionRow[];
+  addressTransactions: AddressTransactionRow[];
+  utxos: UtxoRow[];
+};
+
+const big = (value: bigint | null) => (value === null ? null : value.toString());
+
+type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
+
+/** The Bitcoin tables of the sync service (docs/sync-migration-plan.md, 2.3), per blockchain. */
+export class BitcoinStore {
+  constructor(
+    private readonly db: Database,
+    readonly blockchain: string,
+  ) {}
+
+  /**
+   * The tip of the Electrum index (`height`, `hash`) and the height of its node (`node_height`, null when unknown).
+   * wallet-api answers `complete: false` while the index is behind (step 3).
+   */
+  async saveTip(height: number, hash: string, nodeHeight: number | null): Promise<void> {
+    await this.db.query(
+      `INSERT INTO "btc_chain_tip" ("blockchain", "height", "hash", "node_height", "synced_at")
+       VALUES ($1, $2, $3, $4, now())
+       ON CONFLICT ("blockchain") DO UPDATE SET "height" = $2, "hash" = $3, "node_height" = $4, "synced_at" = now()`,
+      [this.blockchain, height, hash, nodeHeight],
+    );
+  }
+
+  async saveFees(estimates: Record<string, number>): Promise<void> {
+    await this.db.query(
+      `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "synced_at") VALUES ($1, $2, now())
+       ON CONFLICT ("blockchain") DO UPDATE SET "estimates" = $2, "synced_at" = now()`,
+      [this.blockchain, JSON.stringify(estimates)],
+    );
+  }
+
+  /** The newest stored blocks, newest first. */
+  async recentBlocks(limit: number): Promise<StoredBlock[]> {
+    return this.db.query<StoredBlock>(
+      `SELECT "height", "hash", "time" FROM "btc_block" WHERE "blockchain" = $1 ORDER BY "height" DESC LIMIT $2`,
+      [this.blockchain, limit],
+    );
+  }
+
+  async blocksAt(heights: readonly number[]): Promise<Map<number, StoredBlock>> {
+    const rows = await this.db.query<StoredBlock>(
+      `SELECT "height", "hash", "time" FROM "btc_block" WHERE "blockchain" = $1 AND "height" = ANY($2::int[])`,
+      [this.blockchain, heights],
+    );
+    return new Map(rows.map((row) => [row.height, row]));
+  }
+
+  async saveBlocks(blocks: readonly StoredBlock[]): Promise<void> {
+    for (const block of blocks) {
+      await this.db.query(
+        `INSERT INTO "btc_block" ("blockchain", "height", "hash", "time") VALUES ($1, $2, $3, $4)
+         ON CONFLICT ("blockchain", "height") DO UPDATE SET "hash" = $3, "time" = $4`,
+        [this.blockchain, block.height, block.hash, block.time],
+      );
+    }
+  }
+
+  /**
+   * Rolls back everything above `forkHeight` in one transaction: the blocks go, transactions above it are back in the
+   * mempool until the chain shows them again, and every address with such a transaction is synced again. Answers the
+   * number of addresses marked for a new sync.
+   */
+  async rollback(forkHeight: number): Promise<number> {
+    return this.db.transaction(async (tx) => {
+      const params = [this.blockchain, forkHeight];
+      const affected = await tx.query<{ address: string }>(
+        `SELECT DISTINCT "address" FROM "btc_address_transaction" WHERE "blockchain" = $1 AND "block_height" > $2`,
+        params,
+      );
+      await tx.query(`DELETE FROM "btc_block" WHERE "blockchain" = $1 AND "height" > $2`, params);
+      await tx.query(
+        `UPDATE "btc_transaction" SET "block_height" = NULL, "block_hash" = NULL, "block_time" = NULL,
+           "status" = 'mempool', "synced_at" = now()
+         WHERE "blockchain" = $1 AND "block_height" > $2`,
+        params,
+      );
+      await tx.query(
+        `UPDATE "btc_address_transaction" SET "block_height" = NULL, "block_time" = NULL
+         WHERE "blockchain" = $1 AND "block_height" > $2`,
+        params,
+      );
+      await tx.query(
+        `UPDATE "btc_utxo" SET "block_height" = NULL WHERE "blockchain" = $1 AND "block_height" > $2`,
+        params,
+      );
+      await tx.query(
+        `UPDATE "btc_watched_address" SET "status" = 'pending', "electrum_status" = NULL
+         WHERE "blockchain" = $1 AND "address" = ANY($2::text[])`,
+        [this.blockchain, affected.map((row) => row.address)],
+      );
+      return affected.length;
+    });
+  }
+
+  async descriptors(): Promise<DescriptorRow[]> {
+    return this.db.query<DescriptorRow>(
+      `SELECT "id", "wallet_account_id" AS "walletAccountId", "descriptor", "gap_limit" AS "gapLimit",
+         "next_receive_index" AS "nextReceiveIndex", "next_change_index" AS "nextChangeIndex",
+         "scanned_at" AS "scannedAt"
+       FROM "btc_wallet_descriptor" WHERE "blockchain" = $1 ORDER BY "created_at", "id"`,
+      [this.blockchain],
+    );
+  }
+
+  /** Per chain (0, 1) the highest derivation index of the descriptor that has a transaction. */
+  async lastUsedIndexes(descriptorId: string): Promise<Map<number, number>> {
+    const rows = await this.db.query<{ chain: number; used: number }>(
+      `SELECT w."chain", max(w."derivation_index") AS "used" FROM "btc_watched_address" w
+       WHERE w."descriptor_id" = $1 AND EXISTS (
+         SELECT 1 FROM "btc_address_transaction" a WHERE a."blockchain" = w."blockchain" AND a."address" = w."address")
+       GROUP BY w."chain"`,
+      [descriptorId],
+    );
+    return new Map(rows.map((row) => [Number(row.chain), Number(row.used)]));
+  }
+
+  async pendingOfDescriptor(descriptorId: string): Promise<number> {
+    const [row] = await this.db.query<{ count: string }>(
+      `SELECT count(*) AS "count" FROM "btc_watched_address" WHERE "descriptor_id" = $1 AND "status" <> 'synced'`,
+      [descriptorId],
+    );
+    return Number(row.count);
+  }
+
+  /**
+   * Adds derived addresses and moves the descriptor's indexes, in one transaction. An address that wallet-api added
+   * before (without descriptor) is linked to the descriptor.
+   */
+  async addDerived(descriptorId: string, rows: readonly NewWatchedAddress[], next: [number, number]): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      for (const row of rows) {
+        await tx.query(
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
+             "derivation_index", "scripthash")
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT ("blockchain", "address") DO UPDATE SET "descriptor_id" = $4, "chain" = $5,
+             "derivation_index" = $6, "scripthash" = $7,
+             "wallet_account_id" = COALESCE("btc_watched_address"."wallet_account_id", $3)
+           WHERE "btc_watched_address"."descriptor_id" IS NULL`,
+          [this.blockchain, row.address, row.walletAccountId, row.descriptorId, row.chain, row.index, row.scripthash],
+        );
+      }
+      await tx.query(
+        `UPDATE "btc_wallet_descriptor" SET "next_receive_index" = $2, "next_change_index" = $3, "scanned_at" = NULL,
+           "last_error" = NULL
+         WHERE "id" = $1`,
+        [descriptorId, next[0], next[1]],
+      );
+    });
+  }
+
+  async markDescriptorScanned(descriptorId: string): Promise<void> {
+    await this.db.query(
+      `UPDATE "btc_wallet_descriptor" SET "scanned_at" = now(), "last_error" = NULL WHERE "id" = $1`,
+      [descriptorId],
+    );
+  }
+
+  async markDescriptorError(descriptorId: string, error: unknown): Promise<void> {
+    await this.db.query(`UPDATE "btc_wallet_descriptor" SET "last_error" = $2 WHERE "id" = $1`, [
+      descriptorId,
+      errorText(error),
+    ]);
+  }
+
+  private async addresses(where: string, params: readonly unknown[]): Promise<WatchedAddress[]> {
+    return this.db.query<WatchedAddress>(
+      `SELECT "address", "scripthash", "status", "electrum_status" AS "electrumStatus", "descriptor_id" AS "descriptorId"
+       FROM "btc_watched_address" WHERE "blockchain" = $1 AND (${where}) ORDER BY "first_requested_at", "address"`,
+      [this.blockchain, ...params],
+    );
+  }
+
+  allAddresses(): Promise<WatchedAddress[]> {
+    return this.addresses('true', []);
+  }
+
+  /**
+   * Addresses that need a sync: new, rolled back, or failed last time (tried again on every run). An address refused as
+   * no address of this network (`error` without scripthash) is not tried again; it stays visible as an error.
+   */
+  pendingAddresses(): Promise<WatchedAddress[]> {
+    return this.addresses(`"status" <> 'synced' AND NOT ("status" = 'error' AND "scripthash" IS NULL)`, []);
+  }
+
+  addressesByScripthash(scripthashes: readonly string[]): Promise<WatchedAddress[]> {
+    return this.addresses(`"scripthash" = ANY($2::text[])`, [scripthashes]);
+  }
+
+  async countAddresses(): Promise<number> {
+    const [row] = await this.db.query<{ count: string }>(
+      `SELECT count(*) AS "count" FROM "btc_watched_address" WHERE "blockchain" = $1`,
+      [this.blockchain],
+    );
+    return Number(row.count);
+  }
+
+  async setScripthash(address: string, scripthash: string): Promise<void> {
+    await this.db.query(
+      `UPDATE "btc_watched_address" SET "scripthash" = $3 WHERE "blockchain" = $1 AND "address" = $2`,
+      [this.blockchain, address, scripthash],
+    );
+  }
+
+  async markAddressError(address: string, error: unknown): Promise<void> {
+    await this.db.query(
+      `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $3 WHERE "blockchain" = $1 AND "address" = $2`,
+      [this.blockchain, address, errorText(error)],
+    );
+  }
+
+  async transactions(txids: readonly string[]): Promise<Map<string, StoredTransaction>> {
+    const rows = await this.db.query<{ txid: string; rawHex: string; vsize: number }>(
+      `SELECT "txid", "raw_hex" AS "rawHex", "vsize" FROM "btc_transaction"
+       WHERE "blockchain" = $1 AND "txid" = ANY($2::text[])`,
+      [this.blockchain, txids],
+    );
+    return new Map(rows.map((row) => [row.txid, { rawHex: row.rawHex, vsize: row.vsize }]));
+  }
+
+  /**
+   * Writes the result of one address sync in one transaction: its transactions, its rows of
+   * `btc_address_transaction` and `btc_utxo` (rows that are gone are deleted; a mempool transaction that no watched
+   * address shows any more is marked dropped), and its status and balances.
+   */
+  async saveAddressSync(sync: AddressSync): Promise<void> {
+    const { address } = sync;
+    await this.db.transaction(async (tx) => {
+      for (const row of sync.transactions) {
+        await tx.query(
+          `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "block_hash", "block_time",
+             "fee", "vsize", "status", "synced_at")
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+           ON CONFLICT ("blockchain", "txid") DO UPDATE SET "block_height" = $4, "block_hash" = $5, "block_time" = $6,
+             "fee" = COALESCE($7, "btc_transaction"."fee"), "status" = $9, "synced_at" = now()`,
+          [
+            this.blockchain,
+            row.txid,
+            row.rawHex,
+            row.blockHeight,
+            row.blockHash,
+            row.blockTime,
+            big(row.fee),
+            row.vsize,
+            row.blockHeight === null ? 'mempool' : 'confirmed',
+          ],
+        );
+      }
+      const current = sync.addressTransactions.map((row) => row.txid);
+      const removed = await tx.query<{ txid: string }>(
+        `DELETE FROM "btc_address_transaction"
+         WHERE "blockchain" = $1 AND "address" = $2 AND NOT ("txid" = ANY($3::text[])) RETURNING "txid"`,
+        [this.blockchain, address, current],
+      );
+      for (const row of sync.addressTransactions) {
+        await tx.query(
+          `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height",
+             "block_time")
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT ("blockchain", "address", "txid") DO UPDATE SET "received" = $4, "sent" = $5,
+             "block_height" = $6, "block_time" = $7`,
+          [this.blockchain, address, row.txid, big(row.received), big(row.sent), row.blockHeight, row.blockTime],
+        );
+      }
+      if (removed.length > 0) {
+        await tx.query(
+          `UPDATE "btc_transaction" t SET "status" = 'dropped', "synced_at" = now()
+           WHERE t."blockchain" = $1 AND t."txid" = ANY($2::text[]) AND t."status" = 'mempool'
+             AND NOT EXISTS (SELECT 1 FROM "btc_address_transaction" a
+                             WHERE a."blockchain" = t."blockchain" AND a."txid" = t."txid")`,
+          [this.blockchain, removed.map((row) => row.txid)],
+        );
+      }
+      const outpoints = sync.utxos.map((row) => `${row.txid}:${row.vout}`);
+      await tx.query(
+        `DELETE FROM "btc_utxo" WHERE "blockchain" = $1 AND "address" = $2
+           AND NOT ("txid" || ':' || "vout" = ANY($3::text[]))`,
+        [this.blockchain, address, outpoints],
+      );
+      for (const row of sync.utxos) {
+        await tx.query(
+          `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height",
+             "spent_by_txid", "synced_at")
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+           ON CONFLICT ("blockchain", "txid", "vout") DO UPDATE SET "address" = $4, "value" = $5, "script" = $6,
+             "block_height" = $7, "spent_by_txid" = $8, "synced_at" = now()`,
+          [this.blockchain, row.txid, row.vout, address, big(row.value), row.script, row.blockHeight, row.spentByTxid],
+        );
+      }
+      await tx.query(
+        `UPDATE "btc_watched_address" SET "electrum_status" = $3, "synced_at" = now(), "synced_tip_height" = $4,
+           "confirmed_balance" = $5, "unconfirmed_balance" = $6, "status" = 'synced', "last_error" = NULL
+         WHERE "blockchain" = $1 AND "address" = $2`,
+        [
+          this.blockchain,
+          address,
+          sync.electrumStatus,
+          sync.tipHeight,
+          big(sync.confirmedBalance),
+          big(sync.unconfirmedBalance),
+        ],
+      );
+    });
+  }
+}

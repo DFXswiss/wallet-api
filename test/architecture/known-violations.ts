@@ -16,12 +16,9 @@
 export const KNOWN_ENDPOINT_VIOLATIONS: Readonly<Record<string, string>> = {
   'GET /v1/wallet/esplora/:blockchain/* (Esplora forwarding, Bitcoin)': 'E1, step 3',
   'GET /v1/wallet/esplora/:blockchain/* (Esplora forwarding, BitcoinRegtest)': 'E2, step 3',
-  'POST /v1/wallet/esplora/:blockchain/tx (Esplora transaction forwarding)': 'E3, step 6',
   'POST /v1/wallet/evm/:chainId/rpc (EVM JSON-RPC forwarding)': 'E4, step 8',
   'POST /v1/wallet/bitcoin/:blockchain/account (account view (balance, UTXOs, history))': 'E5, step 3',
   'GET /v1/wallet/bitcoin/:blockchain/fees (fee rates)': 'E6, step 3',
-  'POST /v1/wallet/bitcoin/:blockchain/prepare (prepare a payment)': 'E7, step 6',
-  'POST /v1/wallet/bitcoin/:blockchain/submit (submit a signed payment (send))': 'E8, step 6',
   'POST /v1/wallet/bitcoin/:blockchain/balance-history (balance history)': 'E9, step 5',
 };
 
