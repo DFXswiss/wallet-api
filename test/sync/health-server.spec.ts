@@ -1,32 +1,51 @@
-import { HealthServer, healthHandler } from '../../src/sync/health-server';
+import { HealthCheck, HealthServer, healthHandler } from '../../src/sync/health-server';
 import type { JobHealth } from '../../src/sync/job-runner';
 import { SyncMetrics } from '../../src/sync/metrics';
 
 describe('HealthServer', () => {
   let jobs: JobHealth[];
+  let checks: HealthCheck[];
   let server: HealthServer;
   let base: string;
   const metrics = new SyncMetrics();
   metrics.inc('wallet_sync_test_total', 'Test.');
+  const empty = { health: () => [], checks: () => [] };
 
   beforeAll(async () => {
-    server = new HealthServer({ health: () => jobs }, metrics);
+    server = new HealthServer({ health: () => jobs, checks: () => checks }, metrics);
     base = `http://127.0.0.1:${await server.listen(0, '127.0.0.1')}`;
   });
 
   afterAll(() => server.close());
 
   const healthyJob: JobHealth = { job: 'a', lastSuccessAt: null, lastError: null, healthy: true };
+  const okCheck: HealthCheck = { name: 'bitcoin.Bitcoin.index', status: 'ok', lagBlocks: 0 };
+  const behind: HealthCheck = {
+    name: 'bitcoin.Bitcoin.index',
+    status: 'degraded',
+    reason: 'index behind node',
+    lagBlocks: 5,
+  };
 
-  it('answers 200 while every job is healthy', async () => {
+  it('answers 200 ok while every job is healthy and every check ok', async () => {
     jobs = [healthyJob];
+    checks = [okCheck];
     const response = await fetch(`${base}/health?x=1`);
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ status: 'ok', jobs });
+    expect(await response.json()).toEqual({ status: 'ok', jobs, checks });
   });
 
-  it('answers 503 when a job is not', async () => {
+  it('answers 200 degraded with the check while the data is behind', async () => {
+    jobs = [healthyJob];
+    checks = [okCheck, behind];
+    const response = await fetch(`${base}/health`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ status: 'degraded', jobs, checks });
+  });
+
+  it('answers 503 unhealthy when a job is not, also with a degraded check', async () => {
     jobs = [healthyJob, { ...healthyJob, job: 'b', healthy: false, lastError: 'down' }];
+    checks = [behind];
     const response = await fetch(`${base}/health`);
     expect(response.status).toBe(503);
     expect((await response.json()).status).toBe('unhealthy');
@@ -48,14 +67,12 @@ describe('HealthServer', () => {
 
   it('treats a request without a URL as the root path', () => {
     const response = { writeHead: jest.fn(() => response), end: jest.fn() };
-    healthHandler({ health: () => [] }, metrics)({ method: 'GET' } as never, response as never);
+    healthHandler(empty, metrics)({ method: 'GET' } as never, response as never);
     expect(response.writeHead).toHaveBeenCalledWith(404);
   });
 
   it('rejects when the port is taken', async () => {
     const port = Number(new URL(base).port);
-    await expect(new HealthServer({ health: () => [] }, metrics).listen(port, '127.0.0.1')).rejects.toThrow(
-      'EADDRINUSE',
-    );
+    await expect(new HealthServer(empty, metrics).listen(port, '127.0.0.1')).rejects.toThrow('EADDRINUSE');
   });
 });

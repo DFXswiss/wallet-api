@@ -9,7 +9,14 @@ module.exports = {
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
   collectCoverage: true,
-  collectCoverageFrom: ['src/sync/**/*.ts', 'src/database/**/*.ts', 'src/migrations/1797000000000-SyncJobState.ts'],
+  collectCoverageFrom: [
+    'src/sync/**/*.ts',
+    'src/database/**/*.ts',
+    'src/migrations/1797000000000-SyncJobState.ts',
+    'src/migrations/1797000100000-BitcoinSync.ts',
+  ],
+  // The regtest integration test runs on its own: `npm run test:sync:regtest`.
+  testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],
   coverageReporters: ['text', 'text-summary'],
   coverageThreshold: { global: { branches: 100, functions: 100, lines: 100, statements: 100 } },
 };
