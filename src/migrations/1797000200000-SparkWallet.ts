@@ -45,7 +45,12 @@ export const SPARK_GRANTS: readonly Grant[] = [
   { role: SYNC_ROLE, table: 'spark_payment', privileges: 'SELECT, INSERT, UPDATE, DELETE' },
   { role: API_ROLE, table: 'spark_payment', privileges: 'SELECT' },
 
-  { role: API_ROLE, table: 'spark_receive_request', privileges: 'SELECT, INSERT' },
+  // The endpoints insert only the request; status, invoice and error keep their defaults until the sync service writes them.
+  {
+    role: API_ROLE,
+    table: 'spark_receive_request',
+    privileges: 'SELECT, INSERT ("wallet_account_id", "method", "amount_sats", "description")',
+  },
   {
     role: SYNC_ROLE,
     table: 'spark_receive_request',
@@ -55,7 +60,9 @@ export const SPARK_GRANTS: readonly Grant[] = [
   {
     role: API_ROLE,
     table: 'spark_send_request',
-    privileges: 'SELECT, INSERT, UPDATE ("status", "signature", "signed_at", "updated_at")',
+    privileges:
+      'SELECT, INSERT ("wallet_account_id", "destination", "amount_sats"), ' +
+      'UPDATE ("status", "signature", "signed_at", "updated_at")',
   },
   {
     role: SYNC_ROLE,

@@ -114,7 +114,8 @@ While a family is off, its routes answer 403 with code `WalletFamilyDisabled`. T
 lookups, database access, and outbound requests. `PUT /v1/wallet/addresses` checks the session first: without a valid
 session it answers 401. After the session check, the refusal comes before body validation, lookups, database access,
 and outbound requests. The `/v1/wallet/bitcoin/:blockchain/*` routes check the family first: while `bitcoin` is off
-they answer 403 even without a session or with an invalid one, and no session lookup happens. The body parsers run
+they answer 403 even without a session or with an invalid one, and no session lookup happens. The
+`/v1/wallet/spark/*` routes do the same while `spark` is off. The body parsers run
 before any of these checks. On every route except `POST /v1/wallet/esplora/:blockchain/tx`, a JSON
 (`application/json`) or form (`application/x-www-form-urlencoded`) body that cannot be parsed is answered with 400,
 and one larger than 1 MB with 413 `PayloadTooLarge`. A body of any other content type, or without a content type, is
@@ -129,14 +130,54 @@ The routes per family:
   `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before the upstream lookup, so an id
   without an upstream answers 403 rather than 404 while the family is off.
   `GET /v1/wallet/esplora/:blockchain/*` needs no session and forwards only the paths in "Esplora proxy" below.
-- `spark`: `PUT /v1/wallet/addresses` with chain `spark`, `GET /v1/wallet/lnurl`, and
-  `GET /v1/wallet/lightning-address/:address`. Lightning is paid only through Spark in this wallet.
+- `spark`: `PUT /v1/wallet/addresses` with chain `spark`, `GET /v1/wallet/lnurl`,
+  `GET /v1/wallet/lightning-address/:address`, and the twelve `/v1/wallet/spark/*` routes of "Spark" below
+  (`PUT` and `DELETE session`, `GET state`, `GET sign-requests`, `POST sign-requests/:id/answer`,
+  `POST sign-requests/:id/refusal`, `GET payments`, `POST receive`, `GET receive/:id`, `POST send`, `GET send/:id`,
+  `POST send/:id/signature`). Lightning is paid only through Spark in this wallet.
 - `evm`: `POST /v1/wallet/evm/:chainId/rpc`, `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`, and
   `PUT /v1/wallet/addresses` with chain `ethereum`.
 
 `GET /v1/wallet/chains` and `GET /v1/wallet/addresses` leave out the entries of a family that is off. Stored addresses
 stay in the database and are listed again when their family is switched on. `GET /v1/wallet/prices`,
 `GET /v1/wallet/prices/btc/history`, and `GET /v1/wallet/lists/:id` do not belong to a family.
+
+## Spark
+
+The Breez SDK runs in the sync service; the device only signs ([docs/spark-spike.md](docs/spark-spike.md)). These
+routes connect the two through the database of wallet-api only: they read and write the Spark tables of migration
+`1797000200000-SparkWallet` and reach nothing else.
+
+**Guard order:** the spark family first (403 `WalletFamilyDisabled` while it is off, before the token check and any
+lookup), then the session (401 without a valid session), then body and parameter validation (400), then the route.
+
+| Route                                             | Does                                                                                                   |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `PUT /v1/wallet/spark/session`                    | starts or renews the device session; `identityPublicKey` must be that of the account's Spark address   |
+| `DELETE /v1/wallet/spark/session`                 | ends the session (204)                                                                                 |
+| `GET /v1/wallet/spark/state`                      | session (live or not), wallet status, balance, sync time                                               |
+| `GET /v1/wallet/spark/sign-requests`              | the pending sign requests; `waitSeconds` 0–25 waits on the database; every call marks the session seen |
+| `POST /v1/wallet/spark/sign-requests/:id/answer`  | stores the device's answer (204)                                                                       |
+| `POST /v1/wallet/spark/sign-requests/:id/refusal` | stores the device's refusal, a short code only (204)                                                   |
+| `GET /v1/wallet/spark/payments`                   | the payment history, `offset` 0–10000, `limit` 1–100                                                   |
+| `POST /v1/wallet/spark/receive`                   | a receive request (`bolt11` or `sparkAddress`)                                                         |
+| `GET /v1/wallet/spark/receive/:id`                | its status and, once ready, the invoice or address                                                     |
+| `POST /v1/wallet/spark/send`                      | a send request (destination, optional amount)                                                          |
+| `GET /v1/wallet/spark/send/:id`                   | its status and, once prepared, the package the device checks and signs                                 |
+| `POST /v1/wallet/spark/send/:id/signature`        | stores the device's signature of a prepared, unexpired package                                         |
+
+Error codes of these routes, besides `WalletFamilyDisabled`, `SessionRequired`, and validation errors:
+
+| Code                       | Status | When                                                                                    |
+| -------------------------- | ------ | --------------------------------------------------------------------------------------- |
+| `SparkAddressMissing`      | 409    | the account has no stored Spark address, so no session can be started                   |
+| `SparkIdentityMismatch`    | 409    | the session's identity is not that of the stored Spark address                          |
+| `SparkSessionRequired`     | 409    | sign requests are polled without a live device session                                  |
+| `SparkRequestNotFound`     | 404    | no sign, receive, or send request of this id for the account                            |
+| `SparkRequestClosed`       | 409    | the request was already answered, refused, signed, or is not in the state for this step |
+| `SparkRequestExpired`      | 410    | the sign request or the prepared package has expired                                    |
+| `SparkAnswerTooLarge`      | 413    | an answer or signature is larger than 64 KB, or not JSON                                |
+| `SparkTooManyOpenRequests` | 429    | the account already has 10 open receive requests, or 10 open sends                      |
 
 ## Esplora proxy
 

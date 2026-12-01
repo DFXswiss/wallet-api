@@ -7,6 +7,7 @@ const migrations = [
   'src/migrations/1795824000000-BitcoinPreparedPayment.ts',
   'src/migrations/1796000000000-PasskeyChallengeClientKey.ts',
   'src/migrations/1797000000000-SyncJobState.ts',
+  'src/migrations/1797000200000-SparkWallet.ts',
 ];
 const files = [
   ...migrations,
@@ -48,6 +49,12 @@ describe('wallet schema safety', () => {
       'passkey_diagnostic',
       'bitcoin_prepared_payment',
       'sync_job_state',
+      'spark_session',
+      'spark_wallet_state',
+      'spark_sign_request',
+      'spark_payment',
+      'spark_receive_request',
+      'spark_send_request',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }
