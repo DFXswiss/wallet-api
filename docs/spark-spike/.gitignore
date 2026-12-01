@@ -1,0 +1,4 @@
+regtest-mnemonic-*.txt
+probe-*/
+node_modules/
+package*.json
