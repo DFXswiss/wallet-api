@@ -54,8 +54,10 @@ In English:
 - The sync service is a process of its own. Endpoint code never imports or calls it; the two share only the database.
 - Only the sync service holds an HTTP, RPC, or socket client, and only its container may reach the outside. The
   wallet-api process needs only its database.
-- The provider behind the sync service (for example mempool.space or an own Esplora server) is a decision of the sync
-  service alone. Endpoints and clients do not change when it changes.
+- The chain data source behind the sync service on `prd` is an own Esplora (electrs) server operated by DFX, not an
+  external provider such as mempool.space or blockstream.info: customer addresses never go to a third party (owner
+  decision of 2026-12-01). Only the sync service talks to that server. Which source the sync service uses is its
+  configuration alone; endpoints and clients do not change when it changes.
 - In the client, every wallet call goes through `WalletApi` of `@dfx.swiss/core` (or `useWalletApi` of
   `@dfx.swiss/react`), which addresses only `<api>/v1/wallet/`. Buy, sell, swap, KYC, and banking are the DFX customer
   part of the app, not wallet data; they stay on the DFX API as before.
@@ -69,8 +71,9 @@ In English:
 - **Security.** An endpoint that cannot reach the outside cannot be used to reach the outside: no server-side request
   forgery through LNURL, Lightning address, or proxy routes, no amplification of client requests into provider
   requests, no provider credentials in the API process.
-- **Privacy.** The client never shows its addresses or its IP address to a third party; only the sync service talks
-  to providers, and it can batch and mix the addresses of all users.
+- **Privacy.** The client never shows its addresses or its IP address to a third party. Chain data on `prd` comes from
+  DFX's own Esplora server, so no customer address leaves DFX; what the sync service asks external providers (prices)
+  carries no customer data.
 - **Replaceable providers.** Moving from one Esplora provider to another, or to an own server, touches only the sync
   service.
 - **Testable.** Endpoints can be tested completely against a database, without network mocks.

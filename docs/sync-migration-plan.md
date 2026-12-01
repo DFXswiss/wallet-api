@@ -139,9 +139,11 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
   rows and the status columns; `wallet_api` writes requests (watched addresses, lookups, outgoing transactions) and
   reads everything. The grants make a write of the wrong side fail.
 - **Wake-up.** Endpoints send `NOTIFY` on new requests; jobs also poll, so a lost notification only delays.
-- **Provider.** A `ChainSource` interface with an Esplora implementation. Which Esplora (mempool.space or an own
-  server) is configured in the sync service only and is a separate, later decision; nothing in wallet-api or in the
-  clients depends on it. The same holds for the price source behind `PriceSource`.
+- **Chain source.** A `ChainSource` interface with one implementation for the Esplora HTTP API. Nothing in
+  wallet-api or in the clients depends on which server answers it. See 2.2 for the sources per environment.
+- **Price source.** `PriceSource` behind `WALLET_PRICE_URL` and `WALLET_PRICE_HISTORY_URL` (CoinGecko today). Price
+  requests name only the asset, the fiat currency, and the period; they carry no customer data. On `prd` the price
+  source is reached by the sync service only, never by wallet-api.
 - **Configuration.** `ESPLORA_BASE_URLS`, `ESPLORA_REGTEST_URL` (with today's rules: never on `prd`),
   `EVM_RPC_URLS`, `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, and `WALLET_PRICE_HISTORY_URL` move to the sync service.
   wallet-api gets the list of its blockchains per environment in `src/config/environments/<env>.ts`, like the wallet
@@ -150,7 +152,43 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
   answers `syncedAt` from the data rows; the health route may report a stalled job from `sync_job_state` (a database
   read).
 
-### 2.2 Tables
+### 2.2 Chain source: DFX's own Esplora server
+
+Owner decision of 2026-12-01 (recorded in the infrastructure pull request of the passkey wallet stacks): on `prd`, the
+sync service takes all Bitcoin chain data from an **own Esplora (electrs) server operated by DFX**, not from an
+external provider such as mempool.space. Otherwise every customer address would go to a third party. The sync service
+is that server's only client.
+
+| Environment  | Blockchain       | Chain source                                                                                                |
+| ------------ | ---------------- | ----------------------------------------------------------------------------------------------------------- |
+| `prd`        | `Bitcoin`        | DFX's own Esplora server on Bitcoin mainnet; no external provider, no fallback to one                       |
+| `stg`, `dev` | `BitcoinRegtest` | the regtest Esplora of STG (play money, no customer data; the named exception of the infrastructure policy) |
+| `loc`        | `BitcoinRegtest` | a local regtest Esplora                                                                                     |
+
+The server:
+
+- **Software.** A Bitcoin Core full node (mainnet) with an electrs indexer that serves the Esplora HTTP API (the
+  Blockstream or the mempool fork of electrs). The sync service needs these paths: `blocks/tip/height`,
+  `blocks/tip/hash`, `fee-estimates`, `address/:address`, `address/:address/utxo`, `address/:address/txs`,
+  `address/:address/txs/chain/:last_seen_txid`, `tx/:txid/hex`, `tx/:txid/status`, and `POST tx`. Fee estimates and
+  broadcast go through the node behind electrs, so no transaction of a customer goes to a third party either.
+- **Network.** Reachable only from the sync container, over the internal network of the environment; no public host
+  name, no route from the wallet-api container, no access from clients. Its own outbound traffic is the peer-to-peer
+  network of Bitcoin Core.
+- **Operation.** It belongs to DFXServer/server (its own stack, monitoring of node sync height against the network
+  and of the electrs index). Until it is in sync, the PRD sync service has no source and the PRD wallet stays off;
+  wallet-api answers from the database with `syncedAt`, so a later outage of the server makes the data stale, never
+  sends a request elsewhere.
+- **Sync design for an own server.** There is no third-party rate limit, so the sync service can follow every new
+  block at once (poll `blocks/tip/hash` every 5 s) and re-read the mempool part of addresses in use every 15 s. Load
+  is bounded by the sync service's own concurrency (a fixed number of parallel requests per job), not by quotas. One
+  server is a single point of failure for freshness only; a second instance behind the same `ChainSource` can be added
+  without changes elsewhere.
+- **Guard.** On `prd` the sync service refuses to start when an Esplora origin points to a known public provider
+  (mempool.space, blockstream.info, and their subdomains), and it has no fallback list. Which internal host it uses is
+  set in the infrastructure repository, not in this public repository.
+
+### 2.3 Tables
 
 | Table                      | Key                                       | Columns (main)                                                                                                                                                                                                | Written by                           |
 | -------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
@@ -171,32 +209,39 @@ Existing tables stay as they are: `wallet_account`, `passkey_credential`, `passk
 `external_lookup` get limits like today's challenge limits (per client, per network, global cap), so the tables cannot
 be filled from outside.
 
-### 2.3 Steps
+### 2.4 Steps
 
 Each step is one pull request, unless named otherwise. A step leaves every environment working; the red cases of the
 endpoint test go down step by step, and no step adds one. Client pull requests of a step are opened together with it
 and released after it.
 
-| Step | Repository                   | Pull request                                                                                                                                                                                                                                                                                                             | Removes             |
-| ---- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------- |
-| 0    | wallet-api, packages, app    | This change: the rule, its checks (red as expected), this document.                                                                                                                                                                                                                                                      | -                   |
-| 1    | wallet-api                   | Sync service skeleton: `src/sync/` with its own entry and job runner, `sync_job_state`, the two database roles, a second container in `docker-compose.yml`, the start command in the image. No endpoint changes.                                                                                                         | -                   |
-| 1a   | DFXServer/server             | The sync container in each environment; the provider settings move to it; the wallet-api container loses its route out (applied after step 9).                                                                                                                                                                           | -                   |
-| 2    | wallet-api                   | Bitcoin chain sync: `btc_chain_tip`, `btc_fee_estimate`, `btc_watched_address`, `btc_transaction`, `btc_address_transaction`, `btc_utxo`, for every configured blockchain including `BitcoinRegtest`. Endpoints unchanged; a test compares the synced rows with the provider answers of the same fixtures.               | -                   |
-| 3    | wallet-api (+ packages, app) | Read routes from the database: `account`, `fees`, and the public Esplora paths. `account` and `PUT addresses` add addresses to the watch list. Answers carry `syncedAt` and `complete`. packages: the new fields in `@dfx.swiss/core`; app: a "syncing" state on the wallet card.                                        | E1, E2, E5, E6      |
-| 4    | wallet-api                   | Price sync (`price_quote`, `price_point`), `prices` and `prices/btc/history` from the database.                                                                                                                                                                                                                          | E10, E11            |
-| 5    | wallet-api                   | `balance-history` from the database (needs 3 and 4).                                                                                                                                                                                                                                                                     | E9                  |
-| 6    | wallet-api (+ packages, app) | Sending through the database: `prepare` from `btc_utxo` and `btc_transaction` with reservation, `submit` into `btc_outgoing_transaction`, the broadcaster, status in `account`; `POST esplora/:blockchain/tx` removed. packages: `BitcoinSend` handles `queued`; app: shows a queued payment.                            | E3, E7, E8          |
-| 7    | wallet-api                   | Lookups through `external_lookup`: LNURL, Lightning address, ENS forward and reverse; the SSRF checks of `SafeFetchService` move into the sync service.                                                                                                                                                                  | E12 to E15          |
-| 8    | wallet-api                   | EVM JSON-RPC passthrough removed (EVM is off everywhere).                                                                                                                                                                                                                                                                | E4                  |
-| 9    | wallet-api                   | The API process without a network client: `src/outbound/` moves to `src/sync/`, `OutboundModule` leaves `AppModule`, `ProxyService` keeps no outbound code. The "Architecture rule" job is green and becomes a required check in `.github/pr-guard.json`.                                                                | the static findings |
-| 10   | packages                     | `@dfx.swiss/wallet` without other data paths: `EsploraClient`, `DfxData`, `PricePolicy`, `Blocklists.refresh` over `WalletDataApi`, and `PasskeyAuth` removed or rebuilt on `WalletApi`; `WalletDataApi`/`EsploraApi` and `PasskeyApi` of `@dfx.swiss/core` removed after their last user. Breaking change, new version. | C1 to C6            |
-| 11   | app                          | Pin the release of step 10; no other change expected, since the app's wallet already uses only `WalletApi`.                                                                                                                                                                                                              | -                   |
+| Step | Repository                   | Pull request                                                                                                                                                                                                                                                                                                                                                              | Removes             |
+| ---- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| 0    | wallet-api, packages, app    | This change: the rule, its checks (red as expected), this document.                                                                                                                                                                                                                                                                                                       | -                   |
+| 1    | wallet-api                   | Sync service skeleton: `src/sync/` with its own entry and job runner, `sync_job_state`, the two database roles, a second container in `docker-compose.yml`, the start command in the image. No endpoint changes.                                                                                                                                                          | -                   |
+| 1a   | DFXServer/server             | The sync container in each environment; the provider settings move to it; the PRD compose takes CoinGecko only through the sync service; the wallet-api container loses its route out (applied after step 9).                                                                                                                                                             | -                   |
+| 1b   | DFXServer/server             | DFX's own Esplora server for PRD (Bitcoin Core mainnet and electrs, 2.2): stack, internal network reachable only from the sync container, monitoring. Can start at once; the initial node sync and index take days. The PRD wallet goes live only after it is in sync.                                                                                                    | -                   |
+| 2    | wallet-api                   | Bitcoin chain sync against the Esplora API: `btc_chain_tip`, `btc_fee_estimate`, `btc_watched_address`, `btc_transaction`, `btc_address_transaction`, `btc_utxo`, for every configured blockchain including `BitcoinRegtest`; the `prd` guard against public providers (2.2). Endpoints unchanged; a test compares the synced rows with the answers of the same fixtures. | -                   |
+| 3    | wallet-api (+ packages, app) | Read routes from the database: `account`, `fees`, and the public Esplora paths. `account` and `PUT addresses` add addresses to the watch list. Answers carry `syncedAt` and `complete`. packages: the new fields in `@dfx.swiss/core`; app: a "syncing" state on the wallet card.                                                                                         | E1, E2, E5, E6      |
+| 4    | wallet-api                   | Price sync (`price_quote`, `price_point`), `prices` and `prices/btc/history` from the database.                                                                                                                                                                                                                                                                           | E10, E11            |
+| 5    | wallet-api                   | `balance-history` from the database (needs 3 and 4).                                                                                                                                                                                                                                                                                                                      | E9                  |
+| 6    | wallet-api (+ packages, app) | Sending through the database: `prepare` from `btc_utxo` and `btc_transaction` with reservation, `submit` into `btc_outgoing_transaction`, the broadcaster, status in `account`; `POST esplora/:blockchain/tx` removed. packages: `BitcoinSend` handles `queued`; app: shows a queued payment.                                                                             | E3, E7, E8          |
+| 7    | wallet-api                   | Lookups through `external_lookup`: LNURL, Lightning address, ENS forward and reverse; the SSRF checks of `SafeFetchService` move into the sync service.                                                                                                                                                                                                                   | E12 to E15          |
+| 8    | wallet-api                   | EVM JSON-RPC passthrough removed (EVM is off everywhere).                                                                                                                                                                                                                                                                                                                 | E4                  |
+| 9    | wallet-api                   | The API process without a network client: `src/outbound/` moves to `src/sync/`, `OutboundModule` leaves `AppModule`, `ProxyService` keeps no outbound code. The "Architecture rule" job is green and becomes a required check in `.github/pr-guard.json`.                                                                                                                 | the static findings |
+| 10   | packages                     | `@dfx.swiss/wallet` without other data paths: `EsploraClient`, `DfxData`, `PricePolicy`, `Blocklists.refresh` over `WalletDataApi`, and `PasskeyAuth` removed or rebuilt on `WalletApi`; `WalletDataApi`/`EsploraApi` and `PasskeyApi` of `@dfx.swiss/core` removed after their last user. Breaking change, new version.                                                  | C1 to C6            |
+| 11   | app                          | Pin the release of step 10; no other change expected, since the app's wallet already uses only `WalletApi`.                                                                                                                                                                                                                                                               | -                   |
 
-Steps 4, 7, 8, and 10 do not depend on each other or on 2 and 3, and can run in parallel. Step 5 needs 3 and 4; step
-6 needs 2 and 3; step 9 needs 3 to 8.
+Steps 1b, 4, 7, 8, and 10 do not depend on each other or on 2 and 3, and can run in parallel. Step 5 needs 3 and 4;
+step 6 needs 2 and 3; step 9 needs 3 to 8. On `prd`, steps 3 and 6 go live only with 1b in sync.
 
-### 2.4 Open decisions
+### 2.5 Decisions
+
+- **D3 Chain source (decided 2026-12-01).** PRD uses DFX's own Esplora (electrs) server, reached only by the sync
+  service; no external provider, mempool.space dropped (2.2). Prices stay with CoinGecko, reached only by the sync
+  service.
+
+Open:
 
 - **D1 Spark.** The Breez SDK on the device talks to the Spark operators and to Breez itself (packages#275 adds the
   loader). That contradicts rule 1, while the current CONTRIBUTING.md of all three repositories keeps the Spark steps
@@ -206,5 +251,3 @@ Steps 4, 7, 8, and 10 do not depend on each other or on 2 and 3, and can run in 
   environment (it is today) and no Spark client code is merged.
 - **D2 EVM.** EVM is off everywhere. When it is switched on, it gets named endpoints (balances, nonce, gas, token
   balances, receipts, sending through an outbox like Bitcoin), not a JSON-RPC passthrough.
-- **D3 Provider.** mempool.space or an own Esplora server behind the sync service; also the price source. Separate
-  decision, it changes only the sync service's configuration.
