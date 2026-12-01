@@ -1,0 +1,58 @@
+import { Inject, Injectable } from '@nestjs/common';
+import { DataSource } from 'typeorm';
+import { Queryable } from '../database/read-snapshot';
+import { PRICE_ASSET, PriceCurrency, PricePeriod } from './price-periods';
+
+export type PriceQuoteRow = {
+  currency: string;
+  price: number;
+  sourceTime: Date;
+  syncedAt: Date;
+};
+
+export type PriceSeriesRows = {
+  /** Oldest first, Unix seconds. */
+  points: { time: number; price: number }[];
+  /** When the sync service wrote the series (the oldest row, if they differ). */
+  syncedAt: Date;
+};
+
+/**
+ * Reads the prices that the sync service keeps in `price_quote` and `price_point` (docs/sync-migration-plan.md, step
+ * 4). The endpoints only read these tables; the database role `wallet_api` may not write them. Built on the
+ * DataSource, or on the query runner of a read snapshot (`readSnapshot`, used by `balance-history`).
+ */
+@Injectable()
+export class PriceStore {
+  constructor(@Inject(DataSource) private readonly dataSource: Queryable) {}
+
+  async quotes(): Promise<PriceQuoteRow[]> {
+    const rows: { currency: string; price: number; source_time: Date; synced_at: Date }[] = await this.dataSource.query(
+      `SELECT "currency", "price", "source_time", "synced_at" FROM "price_quote" WHERE "asset" = $1 ORDER BY "currency"`,
+      [PRICE_ASSET],
+    );
+    return rows.map((row) => ({
+      currency: row.currency,
+      price: Number(row.price),
+      sourceTime: new Date(row.source_time),
+      syncedAt: new Date(row.synced_at),
+    }));
+  }
+
+  /** The stored series of (currency, period), or null while the sync service has not written it. */
+  async series(currency: PriceCurrency, period: PricePeriod): Promise<PriceSeriesRows | null> {
+    const rows: { time: string | number; price: number; synced_at: Date }[] = await this.dataSource.query(
+      `SELECT extract(epoch FROM "time")::bigint AS "time", "price", "synced_at" FROM "price_point"
+       WHERE "asset" = $1 AND "currency" = $2 AND "resolution" = $3 ORDER BY "time"`,
+      [PRICE_ASSET, currency, period],
+    );
+    if (rows.length === 0) {
+      return null;
+    }
+    const syncedAt = rows.reduce((oldest, row) => Math.min(oldest, new Date(row.synced_at).getTime()), Infinity);
+    return {
+      points: rows.map((row) => ({ time: Number(row.time), price: Number(row.price) })),
+      syncedAt: new Date(syncedAt),
+    };
+  }
+}

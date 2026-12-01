@@ -12,8 +12,9 @@ export class PricePointDto {
   price: number;
 }
 
-// Public, no session. The answer is the same for every caller, so the CDN may cache it for the remaining lifetime of
-// the cached series. Errors are sent with `Cache-Control: no-store`.
+// Public, no session. The answer is the same for every caller. `Last-Modified` is the time the sync service wrote the
+// series (a header every browser may read across origins), and the CDN may cache a fresh series for what is left of its
+// freshness limit; a stale one is answered with `no-cache`. Errors are sent with `Cache-Control: no-store`.
 @ApiTags('prices')
 @Controller('wallet/prices')
 export class PriceHistoryController {
@@ -24,7 +25,7 @@ export class PriceHistoryController {
   @ApiQuery({ name: 'period', enum: PRICE_HISTORY_PERIODS })
   @ApiOkResponse({
     type: [PricePointDto],
-    description: `At most ${MAX_HISTORY_POINTS} points, oldest first.`,
+    description: `At most ${MAX_HISTORY_POINTS} points, oldest first. Last-Modified: when the series was synced.`,
   })
   async btcHistory(
     @Query('currency') currency: unknown,
@@ -32,8 +33,9 @@ export class PriceHistoryController {
     @Res({ passthrough: true }) response: Response,
   ): Promise<PricePoint[]> {
     response.setHeader('Cache-Control', 'no-store');
-    const result = await this.history.history(currency, period);
-    response.setHeader('Cache-Control', `public, max-age=${result.maxAgeSeconds}`);
-    return result.points;
+    const { points, freshness } = await this.history.history(currency, period);
+    response.setHeader('Cache-Control', freshness.stale ? 'no-cache' : `public, max-age=${freshness.maxAgeSeconds}`);
+    response.setHeader('Last-Modified', new Date(freshness.syncedAt).toUTCString());
+    return points;
   }
 }

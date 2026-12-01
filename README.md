@@ -76,13 +76,10 @@ Optional variables:
   answers 403 `WalletFamilyDisabled` before any of these checks. Path, query, and transaction checks are the same as
   for `ESPLORA_BASE_URLS`.
 - `EVM_RPC_URLS`: a JSON object mapping a chain id string to an HTTPS JSON-RPC URL.
-- `WALLET_PRICE_URL`: an HTTPS price source URL. Prices return 503 while it is unset.
-- `WALLET_PRICE_HOSTS`: comma-separated hosts permitted for `WALLET_PRICE_URL` and `WALLET_PRICE_HISTORY_URL`.
-- `WALLET_PRICE_HISTORY_URL`: the HTTPS BTC price history source, a URL template with the placeholders `{currency}`
-  (`chf`, `eur`, `usd`) and `{days}` (`1`, `7`, `30`, `365`, `max`), both required. Its host must be in
-  `WALLET_PRICE_HOSTS`, like `WALLET_PRICE_URL`. The answer must have the CoinGecko `market_chart` shape, for example
-  `https://api.coingecko.com/api/v3/coins/bitcoin/market_chart?vs_currency={currency}&days={days}`. Price history and
-  balance history return 503 `PriceSourceNotConfigured` while it is unset, lacks a placeholder, or names another host.
+
+wallet-api does not read `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, or `WALLET_PRICE_HISTORY_URL` any more: since step
+4 of the sync migration the sync service reads them and fills `price_quote` and `price_point`
+([docs/sync-service.md](docs/sync-service.md)); the price routes answer from these tables.
 
 The HTTP server listens on `PORT` (default `3000`). Every public route has the path prefix `/v1/wallet`.
 
@@ -164,24 +161,38 @@ parameters are required and are compared exactly, in lower case. Response 200 is
 [{ "time": 1764288000, "price": 72514.31 }]
 ```
 
-`time` is Unix seconds, `price` the price of 1 BTC in `currency`. The source series is read from
-`WALLET_PRICE_HISTORY_URL` (`{days}` is `1`, `7`, `30`, `365`, or `max` for the five periods) and downsampled on this
-server to at most 120 points, evenly spaced by index, always with the first and the last point.
+`time` is Unix seconds, `price` the price of 1 BTC in `currency`. The series is read from `price_point`, which the
+sync service keeps per (currency, period), and downsampled on this server to at most 120 points, evenly spaced by
+index, always with the first and the last point. The route reaches nothing outside the database.
 
-Each (currency, period) series is cached in each running instance: 5 minutes for `1d`, 15 minutes for `1w`, 1 hour
-for `1m`, `1y`, and `all`. Concurrent requests for a series that is not cached share one source request; a failed
-source request is not cached. A 200 answer carries `Cache-Control: public, max-age=<seconds>`, the remaining lifetime
-of the cached series, so the CDN in front of this service may keep it that long. Error answers carry
-`Cache-Control: no-store`.
+How fresh the series is: `Last-Modified` is the time the sync service wrote it. A series counts as fresh for 5 minutes
+(`1d`), 15 minutes (`1w`), or 1 hour (`1m`, `1y`, `all`). A fresh series carries `Cache-Control: public,
+max-age=<seconds>`, what is left of that time, so the CDN may keep it that long; an older one is still answered, with
+`Cache-Control: no-cache`. Error answers carry `Cache-Control: no-store`.
 
 Errors:
 
 - 400 `CurrencyInvalid`: `currency` missing, repeated, or not exactly `chf`, `eur`, or `usd`.
 - 400 `PeriodInvalid`: `period` missing, repeated, or not exactly `1d`, `1w`, `1m`, `1y`, or `all`.
-- 502 `OutboundRequestFailed`: the source failed, redirected to a host outside `WALLET_PRICE_HOSTS`, or answered
-  something that is not a complete series (any malformed entry, a price that is not a positive number, or no points).
-  No partial series is returned.
-- 503 `PriceSourceNotConfigured`: see `WALLET_PRICE_HISTORY_URL`.
+- 503 `PricesNotSynced`: the sync service has not written this series yet.
+
+## Prices
+
+`GET /v1/wallet/prices` needs no session and answers from `price_quote`:
+
+```json
+{
+  "bitcoin": { "chf": 72514.31, "eur": 77810.2, "usd": 90233.5 },
+  "sourceTime": "2026-12-01T10:00:00.000Z",
+  "syncedAt": "2026-12-01T10:00:05.000Z",
+  "ageSeconds": 12,
+  "stale": false
+}
+```
+
+`sourceTime` is the time the price source gave, `syncedAt` the time the sync service wrote the prices (the oldest of
+them), `ageSeconds` the seconds since then. `stale` is `true` once the prices are older than 60 seconds; they are still
+answered. 503 `PricesNotSynced` while no price is stored.
 
 Passkey relying party settings are strict:
 
@@ -434,8 +445,8 @@ request. The budget is kept in the memory of each running instance, so with seve
 to 10 per minute from each, and it starts empty after a restart. Every request that passes the session check and the
 JSON type check uses the budget, also one that is then refused with 400 or 404.
 
-The checks run in this order: the per-account budget, blockchain, `addresses`, `currency`, `period`, price history
-source; only then are Esplora and the price history source asked. A failure of either answers an error and no points.
+The checks run in this order: the per-account budget, blockchain, `addresses`, `currency`, `period`, the stored price
+series (`price_point`, see "BTC price history"); only then is Esplora asked. A failure answers an error and no points.
 
 Errors:
 
@@ -446,9 +457,9 @@ Errors:
 - 400 `PeriodInvalid`: `period` is not exactly `1d`, `1w`, `1m`, `1y`, or `all`.
 - 404 `EsploraNotConfigured`: unknown or unconfigured `:blockchain`.
 - 429 `BalanceHistoryRateLimited`: the account sent 10 requests in the last minute to this instance.
-- 502 `OutboundRequestFailed`: Esplora or the price history source failed or answered something malformed (also a
-  confirmed transaction without a block time, or an address whose confirmed state changed during both reads).
-- 503 `PriceSourceNotConfigured`: see `WALLET_PRICE_HISTORY_URL`; answered before any Esplora request.
+- 502 `OutboundRequestFailed`: Esplora failed or answered something malformed (also a confirmed transaction without a
+  block time, or an address whose confirmed state changed during both reads).
+- 503 `PricesNotSynced`: the price series is not in the database yet; answered before any Esplora request.
 
 ### `GET fees`
 

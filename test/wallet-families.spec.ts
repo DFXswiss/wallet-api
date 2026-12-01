@@ -18,6 +18,7 @@ import { EnsService } from '../src/ens/ens.service';
 import { LnurlService } from '../src/lnurl/lnurl.service';
 import { HTTP_TRANSPORT } from '../src/outbound/http-transport';
 import { ProxyModule } from '../src/proxy/proxy.module';
+import { ChainBalanceHistoryService } from '../src/bitcoin/chain/chain-balance-history.service';
 import { ChainStore } from '../src/bitcoin/chain/chain.store';
 import { ProxyService } from '../src/proxy/proxy.service';
 import { WalletDataService } from '../src/wallet/wallet-data.service';
@@ -305,8 +306,10 @@ describe('GET /v1/wallet/config', () => {
     })
       .overrideProvider(HTTP_TRANSPORT)
       .useValue(transport)
-      // The Esplora paths read the database (ChainStore, step 3); this test has none.
+      // The Esplora paths and balance-history read the database (steps 3 and 5); this test has none.
       .overrideProvider(ChainStore)
+      .useValue({})
+      .overrideProvider(ChainBalanceHistoryService)
       .useValue({})
       .compile();
     app = moduleRef.createNestApplication();

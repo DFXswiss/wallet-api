@@ -8,6 +8,7 @@ import {
   runFromProcess,
   startSync,
 } from '../../src/sync/sync-app';
+import { pricesModule } from '../../src/sync/prices/prices.module';
 import { MemoryLogger } from './support/fakes';
 
 const env = {
@@ -123,8 +124,8 @@ describe('startSync', () => {
     await job.run();
     expect(pool.query).toHaveBeenCalledWith('SELECT 1', []);
     const defaults = defaultDependencies();
-    expect(defaults.modules).toHaveLength(2);
-    expect(defaults.modules[0]).toBe(coreModule);
+    expect(defaults.modules).toHaveLength(3);
+    expect(defaults.modules.slice(0, 2)).toEqual([coreModule, pricesModule]);
     const connected = defaults.connect('postgres://nobody@127.0.0.1:1/none', new MemoryLogger());
     await connected.close();
   });

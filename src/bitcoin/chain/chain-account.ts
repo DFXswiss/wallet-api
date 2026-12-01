@@ -55,6 +55,37 @@ function historyEntries(rows: readonly HistoryRow[], tipHeight: number): History
   });
 }
 
+export type SyncState = {
+  /** The oldest sync time of the addresses, ISO; null while an address was never synced or no tip is known. */
+  syncedAt: string | null;
+  /** True when every address is synced at the current tip and the index is no more than 2 blocks behind its node. */
+  complete: boolean;
+};
+
+/** How far the rows of the sync service cover the addresses; `account` and `balance-history` answer it. */
+export function syncState(
+  tip: TipRow | undefined,
+  addresses: readonly string[],
+  rows: readonly AddressRow[],
+): SyncState {
+  const byAddress = new Map(rows.map((row) => [row.address, row]));
+  const synced = addresses.map((address) => byAddress.get(address));
+  const tipHeight = tip?.height ?? 0;
+  const indexCurrent =
+    tip !== undefined && tip.nodeHeight !== null && tip.nodeHeight - tip.height <= MAX_INDEX_LAG_BLOCKS;
+  // No address yet (a descriptor whose addresses the sync has not derived) is not complete either.
+  const complete =
+    indexCurrent &&
+    synced.length > 0 &&
+    synced.every((row) => row !== undefined && row.status === 'synced' && (row.syncedTipHeight ?? -1) >= tipHeight);
+  const times = synced.map((row) => row?.syncedAt ?? null);
+  const syncedAt =
+    tip === undefined || times.length === 0 || times.some((time) => time === null)
+      ? null
+      : new Date(Math.min(...times.map((time) => (time as Date).getTime()))).toISOString();
+  return { syncedAt, complete };
+}
+
 export type ChainAccountInput = {
   blockchain: string;
   /** The wallet's addresses, in the order of the answer. */
@@ -107,19 +138,7 @@ export function buildChainAccountView(input: ChainAccountInput): ChainAccountVie
 
   const history = historyEntries(input.history, tipHeight).sort(compareHistory);
 
-  const synced = input.addresses.map((address) => rows.get(address));
-  const indexCurrent =
-    tip !== undefined && tip.nodeHeight !== null && tip.nodeHeight - tip.height <= MAX_INDEX_LAG_BLOCKS;
-  // No address yet (a descriptor whose addresses the sync has not derived) is not complete either.
-  const complete =
-    indexCurrent &&
-    synced.length > 0 &&
-    synced.every((row) => row !== undefined && row.status === 'synced' && (row.syncedTipHeight ?? -1) >= tipHeight);
-  const times = synced.map((row) => row?.syncedAt ?? null);
-  const syncedAt =
-    tip === undefined || times.length === 0 || times.some((time) => time === null)
-      ? null
-      : new Date(Math.min(...times.map((time) => (time as Date).getTime()))).toISOString();
+  const { syncedAt, complete } = syncState(tip, input.addresses, input.rows);
 
   return {
     blockchain: input.blockchain,

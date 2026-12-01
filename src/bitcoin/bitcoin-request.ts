@@ -34,12 +34,3 @@ export async function esploraJson(proxy: ProxyService, blockchain: string, path:
     throw walletError(502, 'OutboundRequestFailed');
   }
 }
-
-/** The hash of the chain tip (`blocks/tip/hash`, plain text); anything else answers 502 `OutboundRequestFailed`. */
-export async function esploraTipHash(proxy: ProxyService, blockchain: string): Promise<string> {
-  const hash = (await esploraText(proxy, blockchain, 'blocks/tip/hash')).trim();
-  if (!/^[0-9a-f]{64}$/.test(hash)) {
-    throw walletError(502, 'OutboundRequestFailed');
-  }
-  return hash;
-}

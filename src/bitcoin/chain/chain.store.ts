@@ -1,5 +1,6 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
+import { Queryable } from '../../database/read-snapshot';
 
 /** `btc_chain_tip`: the tip of the Electrum index and the height of its node. */
 export type TipRow = { height: number; hash: string; nodeHeight: number | null; syncedAt: Date };
@@ -35,13 +36,17 @@ export type DescriptorRegistration = { id: string; walletAccountId: string | nul
 const number = (value: unknown): number => Number(value);
 const nullableNumber = (value: unknown): number | null => (value === null ? null : Number(value));
 
+/** The wallet's net change through one confirmed transaction; `time` is its block time, null while it is unknown. */
+export type ConfirmedNetRow = { txid: string; time: number | null; net: number };
+
 /**
  * The reads (and the request writes) of the Bitcoin routes on the tables the sync service fills
- * (docs/sync-migration-plan.md, 2.3). It reaches nothing but the database of wallet-api.
+ * (docs/sync-migration-plan.md, 2.3). It reaches nothing but the database of wallet-api. Built on the DataSource for
+ * the routes, or on the query runner of a read snapshot (`readSnapshot`).
  */
 @Injectable()
 export class ChainStore {
-  constructor(private readonly db: DataSource) {}
+  constructor(@Inject(DataSource) private readonly db: Queryable) {}
 
   async tip(blockchain: string): Promise<TipRow | undefined> {
     const [row] = await this.db.query(
@@ -147,6 +152,25 @@ export class ChainStore {
       blockTime: row.block_time as Date | null,
       fee: nullableNumber(row.fee),
       rawHex: row.raw_hex as string,
+    }));
+  }
+
+  /**
+   * The net change of the given addresses together per confirmed transaction: a transaction between two of them counts
+   * once, with the fee as its change.
+   */
+  async confirmedNets(blockchain: string, addresses: readonly string[]): Promise<ConfirmedNetRow[]> {
+    const rows = await this.db.query(
+      `SELECT "txid", sum("received" - "sent") AS "net", min(extract(epoch FROM "block_time"))::bigint AS "time"
+       FROM "btc_address_transaction"
+       WHERE "blockchain" = $1 AND "address" = ANY($2::text[]) AND "block_height" IS NOT NULL
+       GROUP BY "txid"`,
+      [blockchain, addresses],
+    );
+    return rows.map((row: Record<string, unknown>) => ({
+      txid: row.txid as string,
+      time: nullableNumber(row.time),
+      net: number(row.net),
     }));
   }
 

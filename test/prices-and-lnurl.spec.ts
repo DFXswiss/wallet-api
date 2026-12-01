@@ -1,6 +1,4 @@
 import { allFamiliesOn } from './wallet-families.fixtures';
-import { ConfigService } from '@nestjs/config';
-import { PricesService } from '../src/prices/prices.service';
 import { LnurlService } from '../src/lnurl/lnurl.service';
 import { SafeFetchService } from '../src/outbound/safe-fetch.service';
 
@@ -8,27 +6,7 @@ function safeFetchWith(resolver: { resolve: jest.Mock }, transport?: { request: 
   return new SafeFetchService((transport ?? { request: jest.fn() }) as any, resolver as any);
 }
 
-describe('prices and LNURL configuration', () => {
-  it('returns 503 for prices without WALLET_PRICE_URL', async () => {
-    const config = new ConfigService({ WALLET_PRICE_HOSTS: 'prices.example.com' });
-    const service = new PricesService(config, safeFetchWith({ resolve: jest.fn() }));
-    await expect(service.prices()).rejects.toMatchObject({ status: 503 });
-  });
-
-  it('passes the price host allowlist into the fetch', async () => {
-    const fetchJson = jest.fn(async (_url: string, options?: { allowedHosts?: ReadonlySet<string> }) => {
-      return { ok: true, hosts: options?.allowedHosts };
-    });
-    const config = new ConfigService({
-      WALLET_PRICE_URL: 'https://prices.example.com/v1/rates',
-      WALLET_PRICE_HOSTS: 'prices.example.com',
-    });
-    const service = new PricesService(config, { fetchJson } as any);
-    const result = await service.prices();
-    expect(result).toMatchObject({ ok: true });
-    expect((result as { hosts?: ReadonlySet<string> }).hosts?.has('prices.example.com')).toBe(true);
-  });
-
+describe('safe fetch and LNURL configuration', () => {
   it('refuses a price redirect onto a host outside the allowlist', async () => {
     const transport = {
       request: jest.fn(async () => ({
@@ -69,15 +47,6 @@ describe('prices and LNURL configuration', () => {
       }),
     ).resolves.toEqual({ ok: true });
     expect(transport.request).toHaveBeenCalledTimes(2);
-  });
-
-  it('returns 503 when the price host is not allow-listed', async () => {
-    const config = new ConfigService({
-      WALLET_PRICE_URL: 'https://prices.example.com/v1/rates',
-      WALLET_PRICE_HOSTS: 'other.example.com',
-    });
-    const service = new PricesService(config, safeFetchWith({ resolve: jest.fn() }));
-    await expect(service.prices()).rejects.toMatchObject({ status: 503 });
   });
 
   it('refuses an LNURL http URL without opening a socket', async () => {
