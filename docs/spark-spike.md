@@ -76,11 +76,18 @@ call at all (section 4); the allow-list starts empty and grows only with a featu
 
 ## 4. Timing over the database and the device
 
-**Answer: the protocol leaves minutes to hours; the limits that matter are our own.**
+**Answer: one hard limit of about one minute, for the operator login; everything else leaves minutes to hours, and the
+limits that matter are our own.**
 
 Evidence from the code:
 
-- The SDK puts **no time limit on signer calls**: no timeout in `breez-sdk/core/src/signer/` or `spark/src/signer/`.
+- **Operator login: 60 s.** An operator session starts with a challenge that the identity key signs
+  (`signAuthenticationChallenge`). Operators refuse an answer older than `--challenge-timeout`, default one minute
+  (`buildonspark/spark` paths `spark/bin/operator/main.go:163` and `spark/so/grpc/spark_authn_server.go`, error
+  `challenge expired`). The 65 s run
+  below fails exactly there.
+- Apart from that, the SDK puts **no time limit on signer calls**: no timeout in `breez-sdk/core/src/signer/` or
+  `spark/src/signer/`.
 - The gRPC client limits each **operator request** to 60 s (`spark/src/operator/rpc/transport/grpc_client.rs:72`). The
   signer runs between requests, so its time does not count against that limit.
 - Operators keep the FROST nonces behind their commitments for **24 h** before they purge them (`task/task.go:842`,
@@ -96,7 +103,7 @@ with every signer call delayed:
 | 0 s                   | `defaultConfig`       | 30                                                                                                                                         | 5.1 s            | 1.0 s          | ok     |
 | 2 s                   | `defaultConfig`       | 33: `getIdentityPublicKey` 15, `breez.signEcdsaRecoverable` 11 (path `1220588449'/…`, real-time sync), auth 6, `prepareLightningReceive` 1 | 28.2 s           | 4.7 s          | ok     |
 | 10 s                  | `defaultConfig`       | 35, same kinds                                                                                                                             | 125.3 s          | 20.9 s         | ok     |
-| 65 s                  | `defaultConfig`       | running when this was written; the result follows in this pull request                                                                     | -                | -              | -      |
+| 65 s                  | `defaultConfig`       | 84, then refused: `challenge validation failed: challenge expired: challenge expired 7 seconds ago`                                        | -                | -              | failed |
 | 2 s                   | `defaultServerConfig` | 18: `getIdentityPublicKey` 12, `signAuthenticationChallenge` 5, `prepareLightningReceive` 1; **no Breez signer call**                      | 24.1 s           | 5.5 s          | ok     |
 
 Every argument and result made the JSON round trip unchanged, so the signer calls can travel as database rows.
@@ -107,8 +114,11 @@ Consequences for the build:
   round trip for public data. That leaves the operator authentication (once per operator session; sessions are cached
   by the SDK's session store) and the real signing calls.
 - Target per device round trip: ≤ 1 s (long-poll on the database with `LISTEN`, as for lookups in the migration plan).
-  A sign request that the device has not answered after 60 s fails, and the SDK call fails with it. The 60 s are ours
-  to choose: the protocol allows far more.
+- Limits of the proxy: `signAuthenticationChallenge` fails after 30 s, well inside the operators' 60 s. Every other
+  sign request fails after 60 s, and the SDK call fails with it; those 60 s are ours to choose, the protocol allows far
+  more.
+- The sync service opens operator sessions only while the device is online and answering, so a login is never left
+  waiting for an absent device.
 
 **Still to measure** (needs funded regtest wallets; the Lightspark regtest faucet refuses automated use): a Spark
 transfer and its claim with delayed `prepareTransfer`, `signFrost` and `prepareClaim`.
