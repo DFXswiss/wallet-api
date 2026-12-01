@@ -1,5 +1,5 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
-import { API_ROLE, DatabaseRole, SYNC_ROLE, forRoleSql } from '../database/database-roles';
+import { API_ROLE, DatabaseRole, SYNC_ROLE, requireRoleSql } from '../database/database-roles';
 
 /**
  * The Spark tables of docs/spark-spike.md (step S1). The Breez SDK runs in the sync service; the device signs. Every
@@ -77,6 +77,9 @@ export class SparkWallet1797000200000 implements MigrationInterface {
   name = 'SparkWallet1797000200000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
+    // As in SyncJobState: the roles must exist or be creatable, so the migration never counts as done without grants.
+    await queryRunner.query(requireRoleSql(API_ROLE));
+    await queryRunner.query(requireRoleSql(SYNC_ROLE));
     await queryRunner.query(`CREATE TABLE "spark_session" (
       "wallet_account_id" uuid PRIMARY KEY REFERENCES "wallet_account" ("id") ON DELETE CASCADE,
       "identity_public_key" text NOT NULL CHECK ("identity_public_key" ~ '^0[23][0-9a-f]{64}$'),
@@ -172,9 +175,7 @@ export class SparkWallet1797000200000 implements MigrationInterface {
     );
 
     for (const grant of SPARK_GRANTS) {
-      await queryRunner.query(
-        forRoleSql(grant.role, `GRANT ${grant.privileges} ON "${grant.table}" TO "${grant.role}"`),
-      );
+      await queryRunner.query(`GRANT ${grant.privileges} ON "${grant.table}" TO "${grant.role}"`);
     }
   }
 

@@ -5,30 +5,31 @@
  * - `wallet_api`: the endpoints. Reads everything, writes its own tables and the request columns of the sync tables.
  * - `wallet_sync`: the sync service. Writes the synced rows and the status columns, reads the requests.
  *
- * The grants make a write of the wrong side fail. The migrations create the roles when the migrating user may
- * (superuser or CREATEROLE); otherwise the infrastructure creates them first, and the grants follow on the next
- * migration that runs. A grant to a role that does not exist is skipped, so no environment breaks on it.
+ * The grants make a write of the wrong side fail. A migration that grants to the roles first requires them
+ * ({@link requireRoleSql}): it creates a missing role when the migrating user may (superuser or CREATEROLE), and fails
+ * otherwise, so the migration is not recorded without its grants. Where the migrating user may not create roles, the
+ * infrastructure creates both roles before the first deploy of the sync service.
  */
 export const API_ROLE = 'wallet_api';
 export const SYNC_ROLE = 'wallet_sync';
 
 export type DatabaseRole = typeof API_ROLE | typeof SYNC_ROLE;
 
-/** SQL that creates the role without login unless it exists or the migrating user may not create roles. */
-export function createRoleSql(role: DatabaseRole): string {
-  return `DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${role}')
-     AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user AND (rolsuper OR rolcreaterole)) THEN
-    CREATE ROLE "${role}" NOLOGIN;
-  END IF;
-END $$`;
-}
+/** Start of the error a migration raises for a missing role. */
+export const MISSING_ROLE_ERROR = 'database role';
 
-/** SQL that runs `statement` (a GRANT or REVOKE naming the role) only when the role exists. */
-export function forRoleSql(role: DatabaseRole, statement: string): string {
+/**
+ * SQL that makes sure the role exists: it creates it without login when it is missing and the migrating user may
+ * create roles, and raises an error when it is missing otherwise.
+ */
+export function requireRoleSql(role: DatabaseRole): string {
   return `DO $$ BEGIN
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${role}') THEN
-    EXECUTE '${statement.replace(/'/g, "''")}';
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${role}') THEN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user AND (rolsuper OR rolcreaterole)) THEN
+      CREATE ROLE "${role}" NOLOGIN;
+    ELSE
+      RAISE EXCEPTION '${MISSING_ROLE_ERROR} ${role} is missing and % may not create it: create the roles ${API_ROLE} and ${SYNC_ROLE} first (docs/sync-service.md)', current_user;
+    END IF;
   END IF;
 END $$`;
 }

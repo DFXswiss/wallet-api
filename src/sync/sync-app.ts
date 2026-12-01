@@ -41,13 +41,13 @@ export function databaseJob(db: SyncDatabase, intervalMs = 15_000): SyncJob {
 export const coreModule: SyncModuleFactory = ({ db }) => ({ jobs: [databaseJob(db)] });
 
 export type SyncDependencies = {
-  connect(url: string): SyncDatabase;
+  connect(url: string, log: SyncLogger): SyncDatabase;
   log: SyncLogger;
   modules: readonly SyncModuleFactory[];
 };
 
 export const defaultDependencies = (): SyncDependencies => ({
-  connect: (url) => SyncDatabase.connect(url),
+  connect: (url, log) => SyncDatabase.connect(url, log),
   log: new JsonLogger(),
   modules: [coreModule, sparkModule()],
 });
@@ -61,7 +61,7 @@ export type RunningSync = {
 /** Builds and starts the sync service: database, modules, job runner, health listener. */
 export async function startSync(env: Env, deps: SyncDependencies): Promise<RunningSync> {
   const config = readSyncConfig(env);
-  const db = deps.connect(config.databaseUrl);
+  const db = deps.connect(config.databaseUrl, deps.log);
   const metrics = new SyncMetrics();
   const modules: SyncModule[] = [];
   let runner: JobRunner | undefined;
