@@ -18,6 +18,7 @@ services:
     profiles: ["sync"]
     build: .
     command: ["sync"]
+    restart: unless-stopped
     depends_on:
       - postgres
     environment:

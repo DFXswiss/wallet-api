@@ -1,4 +1,6 @@
+import { Pool } from 'pg';
 import { SyncDatabase } from '../../src/sync/database';
+import { MemoryLogger } from './support/fakes';
 
 function fakePool(fail?: string) {
   const statements: string[] = [];
@@ -59,7 +61,39 @@ describe('SyncDatabase', () => {
   });
 
   it('connects a pg pool without opening a connection', async () => {
-    const db = SyncDatabase.connect('postgres://nobody@127.0.0.1:1/none');
+    const db = SyncDatabase.connect('postgres://nobody@127.0.0.1:1/none', new MemoryLogger());
     await db.close();
+  });
+
+  it('logs an error of an idle connection, without the URL, and keeps the process running', async () => {
+    const log = new MemoryLogger();
+    let pool: Pool | undefined;
+    const db = SyncDatabase.connect('postgres://sync:secret@127.0.0.1:1/wallet', log, (config) => {
+      pool = new Pool(config);
+      return pool;
+    });
+    const uncaught = jest.fn();
+    process.on('uncaughtException', uncaught);
+    try {
+      // What pg does when an idle client loses its connection; without a listener this would throw.
+      expect(() => pool?.emit('error', new Error('terminating connection due to administrator command'))).not.toThrow();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(uncaught).not.toHaveBeenCalled();
+      expect(log.entries).toEqual([
+        {
+          level: 'error',
+          message: 'database connection lost',
+          fields: {
+            error: expect.objectContaining({ message: 'terminating connection due to administrator command' }),
+          },
+        },
+      ]);
+      expect(JSON.stringify(log.entries)).not.toContain('secret');
+      // The pool stays usable: a later query is tried again (here it fails, since nobody listens).
+      await expect(db.query('SELECT 1')).rejects.toThrow();
+    } finally {
+      process.off('uncaughtException', uncaught);
+      await db.close();
+    }
   });
 });
