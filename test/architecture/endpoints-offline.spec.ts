@@ -41,8 +41,9 @@ const ACCOUNT_ID = '00000000-0000-4000-8000-0000000000a1';
 const UPSTREAMS = {
   ESPLORA_BASE_URLS: JSON.stringify({ Bitcoin: 'https://esplora.example', BitcoinTestnet4: 'https://esplora.example' }),
   ESPLORA_REGTEST_URL: 'http://regtest-esplora.example:3000',
+  // No endpoint reads these any more (step 4 prices, step 8 EVM); set here so an endpoint that still read them would
+  // show it.
   EVM_RPC_URLS: JSON.stringify({ '1': 'https://evm-rpc.example' }),
-  // Read by the sync service only since step 4; set here so an endpoint that still read them would show it.
   WALLET_PRICE_URL: 'https://prices.example/api/v3/simple/price?ids=bitcoin&vs_currencies=chf',
   WALLET_PRICE_HOSTS: 'prices.example',
   WALLET_PRICE_HISTORY_URL:
@@ -168,13 +169,6 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: '/v1/wallet/esplora/BitcoinRegtest/tx',
       text: '00',
-    },
-    {
-      route: 'POST /v1/wallet/evm/:chainId/rpc',
-      label: 'EVM JSON-RPC forwarding',
-      method: 'POST',
-      path: '/v1/wallet/evm/1/rpc',
-      json: { jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] },
     },
 
     // Bitcoin wallet routes.

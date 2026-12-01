@@ -4,15 +4,7 @@ import { walletError } from '../common/wallet-error';
 import { WalletFamilies, WalletFamily } from '../config/wallet-families';
 import { HTTP_TRANSPORT, HttpTransport, OutboundResponse } from '../outbound/http-transport';
 import { ESPLORA_REGTEST_BLOCKCHAIN, resolveEsploraRegtestUpstream } from './esplora-regtest';
-import {
-  isPublicEsploraPath,
-  isValidEsploraPath,
-  isValidEsploraQuery,
-  parseHttpsOriginMap,
-  parseHttpsUrlMap,
-} from './proxy-config';
-
-export const EVM_MAX_BATCH = 16;
+import { isPublicEsploraPath, isValidEsploraPath, isValidEsploraQuery, parseHttpsOriginMap } from './proxy-config';
 
 /** Largest Esplora answer read, for the proxy and for the wallet routes' own reads. */
 export const ESPLORA_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
@@ -21,24 +13,8 @@ export const ESPLORA_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 // checked before the upstream lookup, so a family that is off answers 403 WalletFamilyDisabled and never 404.
 const ESPLORA_FAMILY: WalletFamily = 'bitcoin';
 
-export const EVM_ALLOWED_METHODS = new Set([
-  'eth_chainId',
-  'eth_blockNumber',
-  'eth_getBalance',
-  'eth_getTransactionCount',
-  'eth_call',
-  'eth_estimateGas',
-  'eth_getTransactionReceipt',
-  'eth_sendRawTransaction',
-  'net_version',
-]);
-
-export type JsonRpcRequest = {
-  jsonrpc?: string;
-  id?: string | number | null;
-  method?: string;
-  params?: unknown[];
-};
+// The EVM JSON-RPC passthrough (`POST /v1/wallet/evm/:chainId/rpc`) is removed (docs/sync-migration-plan.md, step 8):
+// when EVM is switched on, it gets named endpoints over tables like Bitcoin's (decision D2), not a passthrough.
 
 @Injectable()
 export class ProxyService {
@@ -63,10 +39,6 @@ export class ProxyService {
       );
     }
     return configuredUrl(this.esploraBases, blockchain);
-  }
-
-  get evmUrls(): Record<string, string> {
-    return parseHttpsUrlMap(this.config.get<string>('EVM_RPC_URLS'));
   }
 
   async esploraGet(blockchain: string, path: string, query = ''): Promise<OutboundResponse> {
@@ -132,52 +104,6 @@ export class ProxyService {
       }
       throw walletError(502, 'OutboundRequestFailed');
     }
-  }
-
-  async evmRpc(chainId: string, body: JsonRpcRequest | JsonRpcRequest[]): Promise<unknown> {
-    this.families.assertEnabled('evm');
-    const endpoint = configuredUrl(this.evmUrls, chainId);
-    if (!endpoint) {
-      throw walletError(404, 'EvmChainNotFound');
-    }
-    const calls = Array.isArray(body) ? body : [body];
-    if (calls.length === 0 || calls.length > EVM_MAX_BATCH || calls.some((call) => !call || typeof call !== 'object')) {
-      throw walletError(400, 'EvmMethodNotAllowed');
-    }
-    for (const call of calls) {
-      if (typeof call.method !== 'string' || !EVM_ALLOWED_METHODS.has(call.method)) {
-        throw walletError(400, 'EvmMethodNotAllowed');
-      }
-      if (call.params !== undefined && !Array.isArray(call.params)) {
-        throw walletError(400, 'EvmMethodNotAllowed');
-      }
-    }
-    let response;
-    try {
-      response = await this.transport.request({
-        url: endpoint,
-        method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify(body),
-        timeoutMs: 15_000,
-        maxBytes: 1024 * 1024,
-      });
-    } catch {
-      throw walletError(502, 'OutboundRequestFailed');
-    }
-    try {
-      return JSON.parse(Buffer.from(response.body).toString('utf8')) as unknown;
-    } catch {
-      throw walletError(502, 'OutboundRequestFailed');
-    }
-  }
-
-  get ethereumRpc(): string | undefined {
-    return configuredUrl(this.evmUrls, '1');
-  }
-
-  async ethereumEthCall(to: string, data: string): Promise<unknown> {
-    return this.evmRpc('1', { jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to, data }, 'latest'] });
   }
 
   private async forward(url: string, method: 'GET' | 'POST' = 'GET', body?: Buffer, contentType?: string) {

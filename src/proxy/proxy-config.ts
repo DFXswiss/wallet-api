@@ -38,36 +38,6 @@ export function parseHttpsOriginMap(raw: string | undefined): Record<string, str
   return result;
 }
 
-export function parseHttpsUrlMap(raw: string | undefined): Record<string, string> {
-  if (!raw) {
-    return emptyUrlMap();
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return emptyUrlMap();
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return emptyUrlMap();
-  }
-  const result = emptyUrlMap();
-  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-    if (typeof value !== 'string') {
-      continue;
-    }
-    try {
-      const url = new URL(value);
-      if (url.protocol === 'https:' && !url.username && !url.password) {
-        result[key] = url.toString();
-      }
-    } catch {
-      continue;
-    }
-  }
-  return result;
-}
-
 /**
  * The only paths the unauthenticated `GET /v1/wallet/esplora/:blockchain/*` forwards, compared exactly. The app and
  * @dfx.swiss/wallet read every address, UTXO, transaction, and fee through the session routes
@@ -132,11 +102,4 @@ export function isValidEsploraQuery(query: string): boolean {
     return false;
   }
   return !decoded.includes('..') && !decoded.includes('\\') && !/^[a-z][a-z0-9+.-]*:/i.test(decoded);
-}
-
-export function parsePriceHosts(raw: string | undefined): string[] {
-  return (raw ?? '')
-    .split(',')
-    .map((host) => host.trim().toLowerCase())
-    .filter(Boolean);
 }

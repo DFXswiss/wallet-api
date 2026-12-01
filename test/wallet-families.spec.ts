@@ -64,7 +64,6 @@ function proxyWith(families: WalletFamilies) {
   };
   const config = new ConfigService({
     ESPLORA_BASE_URLS: JSON.stringify({ bitcoin: 'https://esplora.example.com' }),
-    EVM_RPC_URLS: JSON.stringify({ '1': 'https://rpc.example.com' }),
   });
   return { service: new ProxyService(config, transport as any, families), transport };
 }
@@ -160,13 +159,6 @@ describe('wallet families in the launch configuration', () => {
     expect(families.toResponse()).toEqual({ families: { bitcoin: true, spark: false, evm: false } });
   });
 
-  it('refuses EVM JSON-RPC before any upstream request', async () => {
-    const { service, transport } = proxyWith(families);
-    await expectFamilyDisabled(service.evmRpc('1', { jsonrpc: '2.0', id: 1, method: 'eth_chainId' }));
-    await expectFamilyDisabled(service.evmRpc('137', { method: 'debug_traceTransaction' }));
-    expect(transport.request).not.toHaveBeenCalled();
-  });
-
   it('serves the Bitcoin Esplora proxy', async () => {
     const { service, transport } = proxyWith(families);
     await expect(service.esploraGet('bitcoin', 'blocks/tip/height')).resolves.toMatchObject({ status: 200 });
@@ -214,14 +206,6 @@ describe('wallet families with every family on', () => {
 
   it('returns every family as on', () => {
     expect(families.toResponse()).toEqual({ families: { bitcoin: true, spark: true, evm: true } });
-  });
-
-  it('forwards EVM JSON-RPC', async () => {
-    const { service, transport } = proxyWith(families);
-    await expect(service.evmRpc('1', { jsonrpc: '2.0', id: 1, method: 'eth_chainId' })).resolves.toEqual({
-      result: '0x1',
-    });
-    expect(transport.request).toHaveBeenCalledTimes(1);
   });
 
   it('still refuses ENS and LNURL lookups, which have no sync yet', async () => {
@@ -310,18 +294,13 @@ describe('GET /v1/wallet/config', () => {
     await expect(response.json()).resolves.toEqual({ families: { bitcoin: true, spark: false, evm: false } });
   });
 
-  it('refuses the EVM JSON-RPC route with 403 WalletFamilyDisabled', async () => {
+  it('has no EVM JSON-RPC route any more', async () => {
     const response = await fetch(`${baseUrl}/v1/wallet/evm/1/rpc`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_chainId' }),
     });
-    expect(response.status).toBe(403);
-    await expect(response.json()).resolves.toEqual({
-      statusCode: 403,
-      code: 'WalletFamilyDisabled',
-      message: 'WalletFamilyDisabled',
-    });
+    expect(response.status).toBe(404);
     expect(transport.request).not.toHaveBeenCalled();
   });
 });

@@ -1,8 +1,8 @@
-import { Body, Controller, Get, HttpCode, Param, Post, Req, Res } from '@nestjs/common';
+import { Controller, Get, Param, Post, Req, Res } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { Request, Response } from 'express';
 import { walletError } from '../common/wallet-error';
-import { JsonRpcRequest, ProxyService } from './proxy.service';
+import { ProxyService } from './proxy.service';
 
 @ApiTags('proxy')
 @Controller('wallet')
@@ -32,12 +32,6 @@ export class ProxyController {
         : Buffer.alloc(0);
     const result = await this.proxy.esploraPostTransaction(blockchain, raw);
     return this.writeResponse(response, result);
-  }
-
-  @Post('evm/:chainId/rpc')
-  @HttpCode(200)
-  evm(@Param('chainId') chainId: string, @Body() body: JsonRpcRequest | JsonRpcRequest[]) {
-    return this.proxy.evmRpc(chainId, body);
   }
 
   private relativeEsploraPath(fullPath: string): string {

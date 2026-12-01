@@ -75,7 +75,6 @@ Optional variables:
   used. `BitcoinRegtest` belongs to the `bitcoin` family like every Esplora blockchain id: while `bitcoin` is off it
   answers 403 `WalletFamilyDisabled` before any of these checks. Path, query, and transaction checks are the same as
   for `ESPLORA_BASE_URLS`.
-- `EVM_RPC_URLS`: a JSON object mapping a chain id string to an HTTPS JSON-RPC URL.
 
 wallet-api does not read `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, or `WALLET_PRICE_HISTORY_URL` any more: since step
 4 of the sync migration the sync service reads them and fills `price_quote` and `price_point`
@@ -128,8 +127,9 @@ The routes per family:
   `GET /v1/wallet/esplora/:blockchain/*` needs no session and forwards only the paths in "Esplora proxy" below.
 - `spark`: `PUT /v1/wallet/addresses` with chain `spark`, `GET /v1/wallet/lnurl`, and
   `GET /v1/wallet/lightning-address/:address`. Lightning is paid only through Spark in this wallet.
-- `evm`: `POST /v1/wallet/evm/:chainId/rpc`, `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`, and
-  `PUT /v1/wallet/addresses` with chain `ethereum`.
+- `evm`: `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`, and `PUT /v1/wallet/addresses` with chain
+  `ethereum`. The EVM JSON-RPC passthrough `POST /v1/wallet/evm/:chainId/rpc` is removed (step 8 of the sync
+  migration); when EVM is switched on, it gets named endpoints over the database, and `EVM_RPC_URLS` is no longer read.
 
 ### Lookups
 
@@ -261,8 +261,7 @@ address is not limited. Each window tracks at most 100,000 clients or networks p
 recently used one is dropped and starts again with a full budget.
 
 Diagnostics accept a missing session. Rows older than 24 hours are deleted, and a further row is refused with 429
-`DiagnosticRateLimited` once 500 remain. An EVM JSON-RPC batch of more than 16 calls is refused before any upstream
-request.
+`DiagnosticRateLimited` once 500 remain.
 
 ### Client address
 
