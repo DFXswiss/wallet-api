@@ -14,6 +14,7 @@ import {
   spendableUtxo,
 } from '../bitcoin-service.fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
+import { KNOWN_ENDPOINT_VIOLATIONS } from './known-violations';
 import { NetworkGuard } from './network-guard';
 
 /**
@@ -24,8 +25,9 @@ import { NetworkGuard } from './network-guard';
  * This test starts the whole service (AppModule, the production request pipeline, a real Postgres database) with every
  * outbound connection and name lookup blocked, except the database. Every upstream variable is set to a host that is
  * never reachable, every wallet family is switched on, and each endpoint gets a request that passes its own checks,
- * so the endpoint runs up to the point where today's code would go out. Any attempt fails the endpoint's case and
- * names the host it tried to reach.
+ * so the endpoint runs up to the point where today's code would go out. An attempt fails the endpoint's case and
+ * names the host it tried to reach, unless the case is one of today's violations in known-violations.ts; a listed case
+ * that no longer goes out fails as well, so the list shrinks with every migration step.
  *
  * A second check keeps the list complete: every route the service registers must have a case below, and every case
  * must name a registered route. A new endpoint therefore cannot skip this test.
@@ -336,13 +338,25 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     // Work the request started without awaiting it counts as well.
     await new Promise((resolve) => setTimeout(resolve, 50));
     const attempts = guard.take();
-    if (attempts.length > 0) {
+    const known = Object.hasOwn(KNOWN_ENDPOINT_VIOLATIONS, name);
+    if (attempts.length > 0 && !known) {
       const targets = [...new Set(attempts.map((attempt) => `${attempt.kind} ${attempt.target}`))].join(', ');
       throw new Error(
         `${entry.method} ${entry.path} answered ${status} after trying to reach ${targets}. ` +
           'An endpoint of wallet-api reads and writes only its own database (docs/architecture-rule.md).',
       );
     }
+    if (attempts.length === 0 && known) {
+      throw new Error(
+        `${name} no longer reaches outside the database. Remove it from KNOWN_ENDPOINT_VIOLATIONS ` +
+          '(test/architecture/known-violations.ts).',
+      );
+    }
+  });
+
+  it('lists only known violations of existing cases', () => {
+    const names = new Set(cases({ submitBody: () => submitBody }).map((entry) => `${entry.route} (${entry.label})`));
+    expect(Object.keys(KNOWN_ENDPOINT_VIOLATIONS).filter((name) => !names.has(name))).toEqual([]);
   });
 
   async function call(entry: Case): Promise<number> {

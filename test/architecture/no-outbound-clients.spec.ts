@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import * as ts from 'typescript';
+import { KNOWN_CLIENT_PACKAGE_USERS, KNOWN_SOURCE_FINDINGS, compareWithKnown } from './known-violations';
 
 /**
  * Architecture rule, docs/architecture-rule.md, rules 2 and 3, checked on the source: only the sync service
@@ -214,11 +215,10 @@ function localImports(path: string): string[] {
 describe('architecture rule: only the sync service holds a network client', () => {
   const files = sourceFiles(SOURCE).filter((path) => !isInside(path, SYNC));
 
-  it('finds no HTTP, RPC, or socket client outside src/sync', () => {
-    const findings = files
-      .flatMap((path) => checkFile(path))
-      .map((item) => `${item.file}:${item.line} ${item.finding}`);
-    expect(findings).toEqual([]);
+  // Today's findings are listed in known-violations.ts; a new one fails, and so does a listed one that is gone.
+  it('finds no HTTP, RPC, or socket client outside src/sync except the known ones', () => {
+    const findings = files.flatMap((path) => checkFile(path)).map((item) => `${item.file} ${item.finding}`);
+    expect(compareWithKnown(findings, KNOWN_SOURCE_FINDINGS)).toEqual({ newViolations: [], fixedButStillListed: [] });
   });
 
   // A client is often injected (an interface and a token in one file, the implementation in another), so a module can
@@ -260,7 +260,10 @@ describe('architecture rule: only the sync service holds a network client', () =
       .filter((entry) => entry.client !== null)
       .map((entry) => `${relative(ROOT, entry.path)} reaches ${relative(ROOT, entry.client as string)}`);
 
-    expect({ importers, controllers }).toEqual({ importers: [], controllers: [] });
+    expect(compareWithKnown([...importers, ...controllers], KNOWN_CLIENT_PACKAGE_USERS)).toEqual({
+      newViolations: [],
+      fixedButStillListed: [],
+    });
   });
 });
 

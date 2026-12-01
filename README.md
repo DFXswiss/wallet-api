@@ -13,7 +13,9 @@ programs, and the passkey wallet talks to wallet-api only.**
 The rule, its reasons, and its checks are in [docs/architecture-rule.md](docs/architecture-rule.md). It takes
 precedence over every other section of this README. Some sections below still describe endpoints that call Esplora,
 a price source, an EVM node, or LNURL servers themselves; they describe today's code, which breaks the rule, and change
-with the migration in [docs/sync-migration-plan.md](docs/sync-migration-plan.md).
+with the migration in [docs/sync-migration-plan.md](docs/sync-migration-plan.md). The Spark sections below are
+superseded as well: there is no exception for Spark, and it stays off until its traffic runs through this service and
+the sync service. `npm run check:architecture` checks the rule and is required before every merge.
 
 ## Where the logic lives
 
