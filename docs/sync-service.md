@@ -60,16 +60,17 @@ value.
 Bitcoin (step 2). `SYNC_BITCOIN_BLOCKCHAINS` lists the blockchains to sync; per blockchain the variables are named
 `SYNC_<BLOCKCHAIN>_...` in upper case, for example `SYNC_BITCOINREGTEST_ELECTRUM_URL`.
 
-| Variable                                | Required       | Meaning                                                                          |
-| --------------------------------------- | -------------- | -------------------------------------------------------------------------------- |
-| `SYNC_BITCOIN_BLOCKCHAINS`              | no             | comma-separated: `Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest` (not on `prd`)   |
-| `SYNC_<BLOCKCHAIN>_ELECTRUM_URL`        | per blockchain | `tcp://host:port` of the Electrum server (romanz/electrs), the only chain source |
-| `SYNC_BITCOIN_GAP_LIMIT`                | no             | unused addresses after the last used one, per chain, default 20                  |
-| `SYNC_BITCOIN_REORG_DEPTH`              | no             | newest blocks compared for a reorg on every tip run, default 100                 |
-| `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS`     | no             | `/health` is `degraded` while the index is more blocks behind its node, 2        |
-| `SYNC_BITCOIN_TIP_INTERVAL_SECONDS`     | no             | tip and reorg check, default 5                                                   |
-| `SYNC_BITCOIN_FEE_INTERVAL_SECONDS`     | no             | fee estimates, default 60                                                        |
-| `SYNC_BITCOIN_ADDRESS_INTERVAL_SECONDS` | no             | address work besides notifications, default 5                                    |
+| Variable                                  | Required       | Meaning                                                                          |
+| ----------------------------------------- | -------------- | -------------------------------------------------------------------------------- |
+| `SYNC_BITCOIN_BLOCKCHAINS`                | no             | comma-separated: `Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest` (not on `prd`)   |
+| `SYNC_<BLOCKCHAIN>_ELECTRUM_URL`          | per blockchain | `tcp://host:port` of the Electrum server (romanz/electrs), the only chain source |
+| `SYNC_BITCOIN_GAP_LIMIT`                  | no             | unused addresses after the last used one, per chain, default 20                  |
+| `SYNC_BITCOIN_REORG_DEPTH`                | no             | newest blocks compared for a reorg on every tip run, default 100                 |
+| `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS`       | no             | `/health` is `degraded` while the index is more blocks behind its node, 2        |
+| `SYNC_BITCOIN_TIP_INTERVAL_SECONDS`       | no             | tip and reorg check, default 5                                                   |
+| `SYNC_BITCOIN_FEE_INTERVAL_SECONDS`       | no             | fee estimates, default 60                                                        |
+| `SYNC_BITCOIN_ADDRESS_INTERVAL_SECONDS`   | no             | address work besides notifications, default 5                                    |
+| `SYNC_BITCOIN_BROADCAST_INTERVAL_SECONDS` | no             | broadcaster run besides the `NOTIFY` of wallet-api, default 5                    |
 
 On `prd` the sync service refuses to start when the Electrum host is, or resolves to, a public internet address
 (`src/sync/bitcoin/endpoint-guard.ts`): it talks only to DFX's own index (a private address or a local tunnel
@@ -77,8 +78,8 @@ endpoint) and has no list of public servers.
 
 ## Bitcoin
 
-Per blockchain one Electrum connection (`src/sync/bitcoin/`) and three jobs: `bitcoin.<blockchain>.tip`, `.fees`, and
-`.addresses`. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
+Per blockchain one Electrum connection (`src/sync/bitcoin/`) and four jobs: `bitcoin.<blockchain>.tip`, `.fees`,
+`.addresses`, and `.broadcast`. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
 to Bitcoin Core, no `rpcauth` user, and no port of the node. electrs answers everything; fees, verbose transactions,
 and broadcasts it passes on to its node with its own cookie. The methods used are listed in `ELECTRUM_METHODS`
 (`src/sync/bitcoin/bitcoin-chain-sync.ts`).
@@ -98,7 +99,23 @@ and broadcasts it passes on to its node with its own cookie. The methods used ar
   When this cannot be measured, `node_height` is null.
 - **Fees.** `blockchain.estimatefee` per target (1, 2, 3, 6, 12, 24, 144, 504, 1008 blocks), stored in sat/vB in
   `btc_fee_estimate`; targets the node cannot estimate yet (answer -1) are left out.
-- **Broadcast** (step 6): `blockchain.transaction.broadcast`; the regtest test already sends a spend this way.
+- **Broadcast** (step 6, `src/sync/bitcoin/bitcoin-broadcaster.ts`). `submit` of wallet-api writes the signed
+  transaction to `btc_outgoing_transaction` (status `queued`) and sends `NOTIFY btc_outgoing, '<blockchain>'`. One
+  `LISTEN` connection of the sync service (`src/sync/database-listener.ts`, reconnects with backoff) wakes the job
+  `.broadcast`; the job also runs every `SYNC_BITCOIN_BROADCAST_INTERVAL_SECONDS`, and once after every connect of the
+  listener, so a lost notification only delays. Each run:
+  1. lets the status follow the chain sync (`btc_transaction`): in a block is `confirmed` (with the block's height and
+     time, whatever the status was), in the mempool is `broadcast`; a confirmed transaction that a reorg took out of
+     every block goes back to `broadcast` and is sent again, and so is a broadcast one the chain sync saw dropped;
+  2. takes the due rows one by one (`FOR UPDATE SKIP LOCKED`, the attempt and its result in one database transaction,
+     so a crash leaves the row due) and sends each with `blockchain.transaction.broadcast`: the txid back, or "already
+     in the mempool / in the chain", is `broadcast`; a reason of the node for a transaction it will not take (spent
+     inputs, conflict, fee too low, non-standard) is `rejected` with the reason in `last_error`; anything else (no
+     connection, timeout, a passing state of the node) stays `queued` with `attempts` and `next_attempt_at` (backoff 5 s
+     doubling up to 5 min); a row never accepted within 24 h is `failed`. A broadcast row that the chain sync does not
+     see is sent again every 10 min.
+     The sync service writes only the status columns of the outbox; wallet-api only inserts (`test/send/` checks the
+     grants).
 - **Addresses.** A new or changed address is read with `blockchain.scripthash.get_history` and `.listunspent`; missing
   transactions with `blockchain.transaction.get` (they are also the previous transactions of the PSBT's
   `nonWitnessUtxo`). One database transaction writes `btc_transaction` (without witness), `btc_address_transaction`
@@ -139,7 +156,11 @@ and broadcasts it passes on to its node with its own cookie. The methods used ar
   `wallet_sync_bitcoin_tip_height{blockchain,source}` (`node`, `electrum`), `wallet_sync_bitcoin_index_lag_blocks`,
   `wallet_sync_bitcoin_reorgs_total`, `wallet_sync_bitcoin_watched_addresses`, `wallet_sync_bitcoin_address_syncs_total`,
   `wallet_sync_bitcoin_derived_addresses_total`, `wallet_sync_electrum_connected`, `wallet_sync_electrum_connects_total`,
-  `wallet_sync_electrum_disconnects_total`, `wallet_sync_electrum_subscriptions`.
+  `wallet_sync_electrum_disconnects_total`, `wallet_sync_electrum_subscriptions`; for the broadcaster
+  `wallet_sync_bitcoin_broadcasts_total{blockchain,result}` (`broadcast`, `known`, `rejected`, `retry`, `failed`),
+  `wallet_sync_bitcoin_outgoing{blockchain,status}` (`queued`, `broadcast`),
+  `wallet_sync_bitcoin_outgoing_changes_total{blockchain,change}`, and `wallet_sync_database_listening`. The lag of
+  the job `.broadcast` is the age of the oldest queued transaction.
 
 ## Local run
 
@@ -162,7 +183,8 @@ merge (CONTRIBUTING.md).
 
 - `npm test` runs the unit tests of `test/sync/` with the others, without a database.
 - `npm run test:sync` runs them together with the database tests (`*.db-spec.ts`, the proof of the grants) and
-  requires 100 % coverage of `src/sync/`, `src/database/`, and the sync migrations. It needs a Postgres server of its
+  requires 100 % coverage of `src/sync/`, `src/database/`, the sync migrations, and the endpoint side of sending
+  (`src/bitcoin/bitcoin-send.*`, tests in `test/send/`, as the role `wallet_api`). It needs a Postgres server of its
   own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and drop and recreate the roles `wallet_api` and
   `wallet_sync` (roles belong to the server). Its user must be a superuser:
 
@@ -179,4 +201,8 @@ subscriptions, history, unspent outputs, spends, dropped transactions, the gap l
 - `npm run test:sync:regtest` is the integration test against the regtest chain (`npm run regtest:up` first, the same
   `SYNC_TEST_DATABASE_URL`): the tip and the node height through electrs, `/health` ok, fees, payments in the mempool
   and in blocks, a spend sent with `blockchain.transaction.broadcast`, the gap limit, a reorg with `invalidateblock`,
-  and an electrs restart. `npm run regtest:down` removes the chain.
+  and an electrs restart. `bitcoin-send.regtest-spec.ts` sends through the database end to end (step 6): prepare as
+  the role `wallet_api` from the synced outputs, the device's signature, submit, the broadcaster over electrs (200
+  within 5 s), the confirmation, a reorg that takes it out of its block and back, a double spend (422
+  `BroadcastRejected`), a payment queued while electrs is down, and one queued while the sync service is stopped.
+  `npm run regtest:down` removes the chain.

@@ -168,13 +168,6 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/esplora/BitcoinRegtest/fee-estimates',
     },
     {
-      route: 'POST /v1/wallet/esplora/:blockchain/tx',
-      label: 'Esplora transaction forwarding',
-      method: 'POST',
-      path: '/v1/wallet/esplora/BitcoinRegtest/tx',
-      text: '00',
-    },
-    {
       route: 'POST /v1/wallet/evm/:chainId/rpc',
       label: 'EVM JSON-RPC forwarding',
       method: 'POST',
@@ -341,32 +334,37 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     }).toEqual({ routesWithoutCase: [], casesWithoutRoute: [] });
   });
 
-  // One test per case, so the report lists every endpoint that still reaches out.
+  // One test per case, so the report lists every endpoint that still reaches out. Submit waits up to 5 s on the
+  // database for the broadcaster of the sync service, which does not run here: the case has 20 s.
   const names = cases({ submitBody: () => undefined }).map((entry) => `${entry.route} (${entry.label})`);
-  it.each(names)('%s reaches nothing outside the database', async (name) => {
-    const entry = cases({ submitBody: () => submitBody }).find(
-      (item) => `${item.route} (${item.label})` === name,
-    ) as Case;
-    guard.take();
-    const status = await call(entry);
-    // Work the request started without awaiting it counts as well.
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    const attempts = guard.take();
-    const known = Object.hasOwn(KNOWN_ENDPOINT_VIOLATIONS, name);
-    if (attempts.length > 0 && !known) {
-      const targets = [...new Set(attempts.map((attempt) => `${attempt.kind} ${attempt.target}`))].join(', ');
-      throw new Error(
-        `${entry.method} ${entry.path} answered ${status} after trying to reach ${targets}. ` +
-          'An endpoint of wallet-api reads and writes only its own database (docs/architecture-rule.md).',
-      );
-    }
-    if (attempts.length === 0 && known) {
-      throw new Error(
-        `${name} no longer reaches outside the database. Remove it from KNOWN_ENDPOINT_VIOLATIONS ` +
-          '(test/architecture/known-violations.ts).',
-      );
-    }
-  });
+  it.each(names)(
+    '%s reaches nothing outside the database',
+    async (name) => {
+      const entry = cases({ submitBody: () => submitBody }).find(
+        (item) => `${item.route} (${item.label})` === name,
+      ) as Case;
+      guard.take();
+      const status = await call(entry);
+      // Work the request started without awaiting it counts as well.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const attempts = guard.take();
+      const known = Object.hasOwn(KNOWN_ENDPOINT_VIOLATIONS, name);
+      if (attempts.length > 0 && !known) {
+        const targets = [...new Set(attempts.map((attempt) => `${attempt.kind} ${attempt.target}`))].join(', ');
+        throw new Error(
+          `${entry.method} ${entry.path} answered ${status} after trying to reach ${targets}. ` +
+            'An endpoint of wallet-api reads and writes only its own database (docs/architecture-rule.md).',
+        );
+      }
+      if (attempts.length === 0 && known) {
+        throw new Error(
+          `${name} no longer reaches outside the database. Remove it from KNOWN_ENDPOINT_VIOLATIONS ` +
+            '(test/architecture/known-violations.ts).',
+        );
+      }
+    },
+    20_000,
+  );
 
   it('lists only known violations of existing cases', () => {
     const names = new Set(cases({ submitBody: () => submitBody }).map((entry) => `${entry.route} (${entry.label})`));

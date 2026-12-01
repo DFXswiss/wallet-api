@@ -14,7 +14,7 @@ import {
 import { BitcoinBalanceHistoryRequestDto, BitcoinBalanceHistoryResponseDto } from './bitcoin-balance-history.dto';
 import { ESPLORA_CONCURRENCY } from './bitcoin-limits';
 import { decodeWalletAddresses, esploraJson, esploraTipHash, resolveBitcoinNetwork } from './bitcoin-request';
-import { mapLimit } from './bitcoin.service';
+import { mapLimit } from './map-limit';
 
 /** The only network whose coins have a market value; every other one is valued with its price and flagged. */
 const MAINNET_BLOCKCHAIN = 'Bitcoin';

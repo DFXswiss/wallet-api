@@ -85,25 +85,6 @@ export class ProxyService {
     }
   }
 
-  async esploraPostTransaction(blockchain: string, body: Buffer): Promise<OutboundResponse> {
-    this.families.assertEnabled(ESPLORA_FAMILY);
-    const base = this.esploraBase(blockchain);
-    if (!base) {
-      throw walletError(404, 'EsploraNotConfigured');
-    }
-    if (body.length === 0) {
-      throw walletError(400, 'EsploraTransactionInvalid');
-    }
-    try {
-      return await this.forward(`${base}/tx`, 'POST', body, 'text/plain');
-    } catch (error) {
-      if (isWalletHttpException(error)) {
-        throw error;
-      }
-      throw walletError(502, 'OutboundRequestFailed');
-    }
-  }
-
   async evmRpc(chainId: string, body: JsonRpcRequest | JsonRpcRequest[]): Promise<unknown> {
     this.families.assertEnabled('evm');
     const endpoint = configuredUrl(this.evmUrls, chainId);
@@ -150,15 +131,11 @@ export class ProxyService {
     return this.evmRpc('1', { jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to, data }, 'latest'] });
   }
 
-  private async forward(url: string, method: 'GET' | 'POST' = 'GET', body?: Buffer, contentType?: string) {
+  private async forward(url: string) {
     const response = await this.transport.request({
       url,
-      method,
-      headers: {
-        accept: 'application/json',
-        ...(contentType ? { 'content-type': contentType } : {}),
-      },
-      body,
+      method: 'GET',
+      headers: { accept: 'application/json' },
       timeoutMs: 15_000,
       maxBytes: ESPLORA_MAX_RESPONSE_BYTES,
     });

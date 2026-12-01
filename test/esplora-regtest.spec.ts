@@ -180,20 +180,6 @@ describe('regtest Esplora proxy', () => {
     );
   });
 
-  it.each(['stg', 'dev', 'loc'])('forwards POST tx to the regtest origin on %s', async (environment) => {
-    const { proxy, transport } = service({ ENVIRONMENT: environment, ESPLORA_REGTEST_URL: `${REGTEST_HTTPS}/` });
-    const body = Buffer.from('0200000001abcdef');
-    await expect(proxy.esploraPostTransaction('BitcoinRegtest', body)).resolves.toMatchObject({ status: 200 });
-    expect(transport.request).toHaveBeenCalledWith(
-      expect.objectContaining({
-        url: `${REGTEST_HTTPS}/tx`,
-        method: 'POST',
-        body,
-        headers: expect.objectContaining({ 'content-type': 'text/plain' }),
-      }),
-    );
-  });
-
   it('answers 404 EsploraNotConfigured on prd even when the variables are present', async () => {
     const { proxy, transport } = service({
       ENVIRONMENT: 'prd',
@@ -201,9 +187,6 @@ describe('regtest Esplora proxy', () => {
       ESPLORA_BASE_URLS: JSON.stringify({ BitcoinRegtest: REGTEST_HTTPS }),
     });
     await expect(proxy.esploraGet('BitcoinRegtest', 'blocks/tip/height')).rejects.toMatchObject({ status: 404 });
-    await expect(proxy.esploraPostTransaction('BitcoinRegtest', Buffer.from('00'))).rejects.toMatchObject({
-      status: 404,
-    });
     await expect(proxy.esploraGet('BitcoinRegtest', 'blocks/tip/height')).rejects.toMatchObject({
       response: expect.objectContaining({ code: 'EsploraNotConfigured' }),
     });
@@ -213,9 +196,6 @@ describe('regtest Esplora proxy', () => {
   it.each(['stg', 'dev', 'loc'])('answers 404 on %s when ESPLORA_REGTEST_URL is unset', async (environment) => {
     const { proxy, transport } = service({ ENVIRONMENT: environment });
     await expect(proxy.esploraGet('BitcoinRegtest', 'blocks/tip/height')).rejects.toMatchObject({ status: 404 });
-    await expect(proxy.esploraPostTransaction('BitcoinRegtest', Buffer.from('00'))).rejects.toMatchObject({
-      status: 404,
-    });
     expect(transport.request).not.toHaveBeenCalled();
   });
 
@@ -244,14 +224,11 @@ describe('regtest Esplora proxy', () => {
     await expect(proxy.esploraGet('Testnet', 'blocks/tip/height')).rejects.toMatchObject({ status: 404 });
   });
 
-  it('applies path, query, and body validation to regtest', async () => {
+  it('applies path and query validation to regtest', async () => {
     const { proxy, transport } = service({ ENVIRONMENT: 'loc', ESPLORA_REGTEST_URL: REGTEST_HTTP });
     await expect(proxy.esploraGet('BitcoinRegtest', '../secret')).rejects.toMatchObject({ status: 400 });
     await expect(proxy.esploraGet('BitcoinRegtest', '//evil.invalid/tx')).rejects.toMatchObject({ status: 400 });
     await expect(proxy.esploraGet('BitcoinRegtest', 'tx/abc', '?a=..')).rejects.toMatchObject({ status: 400 });
-    await expect(proxy.esploraPostTransaction('BitcoinRegtest', Buffer.alloc(0))).rejects.toMatchObject({
-      status: 400,
-    });
     expect(transport.request).not.toHaveBeenCalled();
   });
 
@@ -261,9 +238,6 @@ describe('regtest Esplora proxy', () => {
     await expect(proxy.esploraGet('BitcoinRegtest', 'blocks/tip/height')).rejects.toMatchObject({
       status: 403,
       response: expect.objectContaining({ code: 'WalletFamilyDisabled' }),
-    });
-    await expect(proxy.esploraPostTransaction('BitcoinRegtest', Buffer.from('00'))).rejects.toMatchObject({
-      status: 403,
     });
     await expect(proxy.esploraGet('BitcoinRegtest', '../secret')).rejects.toMatchObject({ status: 403 });
     expect(transport.request).not.toHaveBeenCalled();

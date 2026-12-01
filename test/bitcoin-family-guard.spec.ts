@@ -3,8 +3,9 @@ import { Test } from '@nestjs/testing';
 import { SessionAccountService } from '../src/auth/session-account.service';
 import { SessionGuard } from '../src/auth/session.guard';
 import { BitcoinFamilyGuard } from '../src/bitcoin/bitcoin-family.guard';
+import { BitcoinSendController } from '../src/bitcoin/bitcoin-send.controller';
+import { BitcoinSendService } from '../src/bitcoin/bitcoin-send.service';
 import { BitcoinController } from '../src/bitcoin/bitcoin.controller';
-import { BitcoinService } from '../src/bitcoin/bitcoin.service';
 import { ChainService } from '../src/bitcoin/chain/chain.service';
 import { PrepareLimiter } from '../src/bitcoin/prepare-limiter';
 import { walletError } from '../src/common/wallet-error';
@@ -60,7 +61,8 @@ describe.each([
   };
   const service = {
     prepare: jest.fn(async () => ({})),
-    submit: jest.fn(async () => ({})),
+    submit: jest.fn(async () => ({ httpStatus: 200, body: {} })),
+    outgoing: jest.fn(async () => []),
   };
   // account, fees, and descriptor answer from the database (ChainService, step 3).
   const chain = {
@@ -71,12 +73,12 @@ describe.each([
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
-      controllers: [BitcoinController],
+      controllers: [BitcoinController, BitcoinSendController],
       providers: [
         { provide: WalletFamilies, useValue: families },
         { provide: SessionAccountService, useValue: accounts },
-        { provide: BitcoinService, useValue: service },
         { provide: ChainService, useValue: chain },
+        { provide: BitcoinSendService, useValue: service },
         PrepareLimiter,
         SessionGuard,
         BitcoinFamilyGuard,
@@ -121,6 +123,7 @@ describe.each([
     expect(chain.registerDescriptor).not.toHaveBeenCalled();
     expect(service.prepare).not.toHaveBeenCalled();
     expect(service.submit).not.toHaveBeenCalled();
+    expect(service.outgoing).not.toHaveBeenCalled();
   }
 
   if (enabled) {
