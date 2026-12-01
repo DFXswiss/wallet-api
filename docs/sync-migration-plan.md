@@ -144,13 +144,14 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
   rows and the status columns; `wallet_api` writes requests (watched addresses, lookups, outgoing transactions) and
   reads everything. The grants make a write of the wrong side fail.
 - **Wake-up.** Endpoints send `NOTIFY` on new requests; jobs also poll, so a lost notification only delays.
-- **Chain source.** A `ChainSource` interface with two parts: an Electrum client (`blockchain.scripthash.*` with
-  subscriptions, transactions, block headers) against DFX's own Electrum index, and a Bitcoin Core RPC client for the
-  tip, fees, and broadcast (2.2). Nothing in wallet-api or in the clients depends on which servers answer.
+- **Chain source.** A `ChainSource` interface over DFX's Bitcoin Core node: REST for headers, blocks, BIP 158
+  block filters, and mempool transactions; RPC for the tip, the mempool txid list, fee estimates, and broadcast
+  (2.2). Matching against customer scripts happens only in the sync service. Nothing in wallet-api or in the clients
+  depends on which servers answer.
 - **Price source.** `PriceSource` behind `WALLET_PRICE_URL` and `WALLET_PRICE_HISTORY_URL` (CoinGecko today). Price
   requests name only the asset, the fiat currency, and the period; they carry no customer data. On `prd` the price
   source is reached by the sync service only, never by wallet-api.
-- **Configuration.** Per blockchain the sync service gets an Electrum endpoint and a Bitcoin Core RPC endpoint with
+- **Configuration.** Per blockchain the sync service gets one Bitcoin Core endpoint (REST and RPC) with
   the credentials of its own RPC user, set in the infrastructure repository; on `prd` only DFX's own servers (2.2).
   `ESPLORA_BASE_URLS` and `ESPLORA_REGTEST_URL` are dropped with the forwarding routes; `EVM_RPC_URLS`,
   `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, and `WALLET_PRICE_HISTORY_URL` move to the sync service. wallet-api gets the
@@ -160,191 +161,152 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
   answers `syncedAt` from the data rows; the health route may report a stalled job from `sync_job_state` (a database
   read).
 
-### 2.2 Chain source: DFX's own Electrum index and Bitcoin Core RPC
+### 2.2 Chain source: public data from DFX's node, matched on the customer-data host
 
-**Decision (owner, 2026-12-01, replaces the light-mode Esplora decision of the same day).** The sync service does not
-need the Esplora API. On `prd` it uses:
+**Decisions (owner, 2026-12-01, final version of the day; they replace the Electrum and Esplora decisions of the same
+day).** Two rules hold at once, without exception:
 
-- a lean **Electrum index, [romanz/electrs](https://github.com/romanz/electrs)**, for everything per address (history,
-  UTXOs, subscriptions for new payments) and for raw transactions and block headers. It runs in a VM of its own on the
-  customer-data host, next to wallet-api and the sync service (D5). It is built once on the node host from public block
-  data only, with no query port, and copied to the customer-data host;
-- **Bitcoin Core directly over RPC** for the tip, fees (`estimatesmartfee`), and broadcast (`sendrawtransaction`), with
-  an `rpcwhitelist` of exactly these methods: at DFX's pruned wallet node on the customer-data host, which DFX builds
-  for the DFX API's wallets in a separate change (see "Dependency" below), not at the full node on the node host. No
-  wallet RPC, although that node also holds the wallets of the DFX API.
+- No node and no index on the customer-data host. Everything that belongs to a node (Bitcoin Core, indexes) runs on
+  DFX's node host.
+- DFX's infrastructure rule on customer data: wallet addresses with customer assignment stay on the customer-data host;
+  no other server receives them.
 
-**Dependency on the wallet node of the DFX API.** A separate infrastructure change (phase 1 and
-phase 2) builds a pruned Bitcoin Core node on the customer-data host that gets its blocks only over P2P from the full
-node, and then moves the DFX API's wallets there; its owner decision is pending. The index does not depend on it: a
-pruned node cannot build the index from the genesis block, so the full node on the node host stays the source for the
-build and for following the tip. Tip, fees, and broadcast of the sync service need phase 1 only. A regtest trial
-(Bitcoin Core 31.2, a pruned node whose only peer is a full node, the sync service's user with the whitelist above)
-showed: `getblockchaininfo` answers; `sendrawtransaction` of a transaction signed elsewhere is accepted and reaches the
-full node's mempool; `estimatesmartfee` gives the same values as the full node once the pruned node has seen the
-transactions in its mempool before they confirm; wallet methods and `getrawtransaction` are refused. Limits: no fee
-estimates during the node's initial sync or for some hours after a stop of more than 60 hours (the sync service keeps
-its last values with their time), and the broadcast transaction reaches the network through the full node as P2P
-relay, like the DFX API's payouts after phase 2.
+So the sync service on the customer-data host takes only public data from DFX's Bitcoin Core node, the same data for
+every customer, and decides locally which of it concerns a customer. No scripthash, no address, and no query for a
+single confirmed transaction goes to the node. There is no Electrum and no Esplora index anywhere.
 
-Built only as pull requests in the infrastructure repository (step 1b); nothing is changed live by this plan. Host
-names, addresses, and ports are in the infrastructure repository only.
+**What the sync service reads from the node.** Over the existing restricted path to the node (one port, REST and RPC):
 
-**Why not Esplora.** DFX ran Esplora itself (mempool/electrs v3.3.0, 2026-05 to 2026-08/09; parked since). Its own
-measurements in the infrastructure repository: a full index of about 2 TB (`history` about 1.2 TB, `txstore` about
-0.8 TB), an initial index of about four days with a compaction phase that starts over on every restart, and memory
-above 10 GiB with OOM kills. Light mode saves only `txstore`; the 1.2 TB of `history` do not fit the about 826 GB free
-on the node host.
+| Data                             | Interface                                                           | When                                                       |
+| -------------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------- |
+| Tip, block headers               | RPC `getblockchaininfo`, REST `headers`                             | every 5 s                                                  |
+| Block filters (BIP 158, `basic`) | REST `blockfilter/basic/<hash>`; the node sets `blockfilterindex=1` | every new block; once from the start of the passkey wallet |
+| Blocks                           | REST `block/<hash>.bin`                                             | every new block, whole; ranges for a rescan (below)        |
+| Mempool                          | RPC `getrawmempool` (txids), REST `tx/<txid>.bin`                   | every 5 s; every new transaction, not a selection          |
+| Fee estimates                    | RPC `estimatesmartfee`                                              | every minute                                               |
+| Broadcast                        | RPC `sendrawtransaction`                                            | per payment (D6)                                           |
 
-**Starting point (measured 2026-12-01, read only).** Node host: SSD 2.0 TB, 1.2 TB used, 826 GB free; Bitcoin Core data
-918 GB (blocks 836 GB, txindex 71 GB, chainstate 11 GB) with `txindex=1`, `rest=1`, `dbcache=4000`; 12 cores and 32 GB
-RAM, of which the node VMs take 18 GB.
+Its own `rpcauth` user with `rpcwhitelist=getblockchaininfo,getrawmempool,estimatesmartfee,sendrawtransaction`; no
+wallet method and no `getrawtransaction` (with the node's `txindex`, asking for one confirmed txid would show interest
+in exactly that transaction). REST has no authentication and serves only public chain data.
 
-**Sizing, with sources.**
+**What the sync service decides locally.**
 
-| Item      | Plan                                                     | Basis                                                                                                                                                                                                                                                                            |
-| --------- | -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Index     | about 59 GB, about 117 GB peak during the build          | romanz/electrs [usage.md](https://github.com/romanz/electrs/blob/master/doc/usage.md) (July 2026): final index about 7 % of `blocks/*.dat`, up to about 14 % before the full compaction. 836 GB blocks give about 59 GB final, about 117 GB peak. Older doc state (2023): 42 GB. |
-| Operation | VM with 4 vCPU, 4 GB RAM, 160 GB data disk               | Room for the final index and its growth, and for a rebuild in place (117 GB peak) if the node host is unavailable; in the normal case the build runs on the node host. Counted against the wallet node and the rest of the customer-data host in the infrastructure repository.  |
-| Build     | VM with 4 vCPU, 6 GB RAM on the node host, deleted after | Same source: first index about 2 hours for about 800 GB of blocks on a 6-core CPU with 32 GB RAM and NVMe; about 18 hours on an 8-core ARM board with 2 GB RAM. With 4 vCPU expect a few hours.                                                                                  |
-| RAM       | process limit 3 GB                                       | Same source: the index runs on a 2 GB board. The limit is set from the measurement (below), not guessed; the lesson of the Esplora instance is a limit that is measured, not copied.                                                                                             |
-| Growth    | about 4 to 6 GB a year                                   | about 7 % of the block growth (about 60 to 90 GB a year).                                                                                                                                                                                                                        |
+- **New blocks.** It fetches every new block whole and evaluates it against all customer scripts (outputs to them) and
+  all customer UTXOs (inputs spending them). The block filter is only a check here: with many customers almost every
+  block matches anyway (measurements below), and fetching every block reveals nothing.
+- **Unconfirmed payments.** Every 5 s the txid list of the mempool, compared with the previous one; every new
+  transaction fetched and checked locally against a hash set of customer scripts and UTXOs.
+- **Rescans.** Only when scripts become known after the fact: the descriptors of existing wallets are registered (step
+  3), the gap limit grows past a script that was already used, or the tables are lost. A wallet restored on a new device
+  with the same passkey already has its history in the database. The sync service keeps the block filters from the
+  start of the passkey wallet locally (public data; about 75 MB today, about 1.1 GB a year) and matches them locally
+  from the wallet's birth block (creation of its `wallet_account`). Matching needs no request to the node.
+- **Which blocks a rescan fetches.** The owner's instruction says: only the blocks with matches. That sends no address,
+  but the set of fetched blocks is a trace: the scripts that occur in all fetched blocks of one wallet can be found on
+  the node by intersection. Recommendation: while the range from the start of the passkey wallet is small (about 3,700
+  blocks, 6.4 GB today; about 250 MB more a day), a rescan fetches every block from the birth block and uses the
+  filters only to limit the evaluation to the matches; only above a limit (proposed: 20,000 blocks, about 35 GB) it
+  fetches matches only, batched over all pending rescans and mixed with randomly chosen blocks. Owner decision open
+  (D7).
 
-The CPU, memory, and disk of the customer-data host were checked against these figures in the infrastructure
-repository. The first build measures them (index size before and after compaction, duration, peak memory and CPU), and
-the VM is resized before production relies on it if they differ.
+**Measurements (2026-12-01, a throwaway VM with 4 vCPU, public data only).**
 
-**Where the index is built: evaluation.** Built on the node host and copied, or built on the customer-data host over
-the node tunnel:
+- **Size of the filter index.** 9,000 real mainnet filters fetched over BIP 157 (`getcfilters`) from public nodes that
+  serve them, 1,000 each up to heights 200,000 to 880,000 in steps of 100,000 and up to the tip at 978,317. The latest
+  1,000 average 20.6 kB and 7,828 elements; summed over the chain about 14 GB. Sources agree on the order:
+  12.2 GiB for `indexes/blockfilter` on a mainnet node in 2026
+  ([Delving Bitcoin](https://delvingbitcoin.org/t/reducing-bitcoin-full-node-storage-without-consensus-changes/2790)),
+  9.4 GB in 2023
+  ([Start9](https://community.start9.com/t/blockchain-size-is-suppose-be-roughly-523gb-but-its-taking-more-space-on-ssd/760)),
+  about 4 GiB in 2019 ([release notes 0.19.0.1](https://bitcoin.org/en/release/v0.19.0.1)). Plan: about 15 GB on the
+  node host.
+- **Build time.** No current measurement found: about 2 h in 2020
+  ([bitcoin#18222](https://github.com/bitcoin/bitcoin/issues/18222)), about 1 h in 2019
+  ([Trezor](https://blog.trezor.io/bip158-compact-block-filters-9b813b07a878)); the chain has about doubled since, and
+  the index reads every block and its undo data. Expected: a few hours, in the background while the node answers
+  ([review club](https://bitcoincore.reviews/15845)). Step 1b measures it.
+- **Matching cost** (`MatchAny` of btcd `gcs`, one core, the latest 1,000 real filters): 40 scripts (one wallet)
+  0.15 ms per filter; 1,000 scripts 0.22 ms; 10,000 scripts 0.52 ms; 100,000 scripts 1.95 ms; 1,000,000 scripts 8.6 ms;
+  2,500,000 scripts 10.9 ms. Filters with a false match: 0, 2, 21, 199, 831, and 981 of 1,000. A new block thus costs
+  about 11 ms even with millions of scripts; one wallet's rescan over the filters since the start of the passkey wallet
+  takes about 0.6 s, over the whole chain about 2.5 minutes on one core.
+- **Blocks.** The 50 blocks up to height 978,300: 1.73 MB and about 4,000 transactions on average (about 6.7 per
+  second).
+- **Mempool.** Bitcoin Core 31.2 on regtest with `blockfilterindex=1`: `getrawmempool` took 2.0, 8.2, and 12.0 ms and returned 136, 544, and 816 kB at 2,000, 8,000, and 12,000 transactions, so about 1 ms and 68 kB per 1,000 transactions; one mempool transaction over REST 0.3 to 0.5 ms, one filter over REST 0.25 to 0.6 ms, `estimatesmartfee` under 1 ms. The mainnet mempool held 71,864 transactions on 2026-12-01 (public explorer), so one txid list costs about 72 ms and 4.9 MB. A round every 2 s would move 2.4 MB/s (about 210 GB a day) over the restricted path, every 5 s about 1 MB/s (about 85 GB a day), every 10 s about 0.5 MB/s. Planned: every 5 s. Bitcoin Core offers no RPC or REST call for only the new transactions; ZMQ (`sequence`) would, at about 3 kB/s, but needs another port through the restricted path (owner decision, not planned).
+- **Latency of an unconfirmed payment.** The transaction's way to the node (Bitcoin Core announces new transactions to
+  outbound peers every 2 s and to inbound peers every 5 s on average, per hop;
+  [`net_processing.cpp`](https://github.com/bitcoin/bitcoin/blob/master/src/net_processing.cpp)), on average 2.5 s until
+  the next mempool round (every 5 s), the round itself, and the database write; then the app's next read. Expected: a
+  few seconds after the transaction reaches the node. A push over ZMQ would be faster but needs another port through
+  the restricted path and is not planned.
+- **Load on the node.** Once: building the filter index (reads all blocks and undo data, a few hours, in the
+  background), about 15 GB of disk, and one restart of Bitcoin Core for the new configuration. Ongoing: one block and
+  one filter every 10 minutes (about 250 MB a day), every mempool transaction once (about 250 MB a day), the mempool
+  txid list every 5 s (about 72 ms and 4.9 MB at 72,000 transactions), fee estimates once a minute. Rescans read blocks from the birth block, today at most about 6.4 GB.
 
-| Item        | Build on the node host, then copy                                                 | Build on the customer-data host over the tunnel                                       |
-| ----------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| Time        | the indexing itself (a few hours), then about 10 minutes to copy 59 GB in the LAN | the same indexing, plus at least 2 hours to move 836 GB of blocks through one channel |
-| Space       | the 117 GB peak on the node host (826 GB free)                                    | the 117 GB peak on the customer-data host, whose disk is the scarcer one              |
-| Tunnel load | none; the copy uses a separate, read-only connection                              | hours at full load, next to the DFX API's calls to the node                           |
+**Broadcast and the customer-data rule (D6).** The sync service sends the signed transaction with `sendrawtransaction`
+to the node, without a customer ID, account, or IP address; the transaction is public afterwards. The infrastructure
+rule's wording does not clearly cover this: it forbids any other server to receive wallet addresses with customer
+assignment and requires proof that what leaves the customer-data host is free of customer data. The transaction
+carries addresses but no assignment to a person; yet the node receives it from the sync service's login, so its inputs
+are recognisable as a DFX customer's and the inputs of several payments of one wallet can be linked. The same flow
+exists today for the DFX API's payouts. Proposal for a named exception, for both services: only `sendrawtransaction` of
+fully signed transactions over the restricted path, no customer identifier, no RPC debug logging on the node, no
+storage except the mempool. Until the owner decides, step 6 does not go live on `prd`.
 
-Recommendation and plan: build on the node host, then copy. After the copy, electrs follows the tip through the tunnel
-and fetches only the blocks since the build.
+**An index on the node host: would it justify an exception?** An Electrum or Esplora index on the node host would answer
+per-address queries directly: no block downloads for rescans, push notifications per address, less CPU on the
+customer-data host. Every one of these needs the scripthashes or addresses of customers on the node host, which is
+exactly what the rule forbids, and the index keeps them as subscriptions and query patterns. The gains are small here:
+all passkey wallets are younger than 2026-11-04, so rescans cover a few thousand blocks; a new block costs about 11 ms
+of matching; unconfirmed payments show within seconds. No advantage justifies an exception; not planned.
 
-**How electrs reaches Bitcoin Core.** electrs 0.12 reads the blocks over the REST interface of Bitcoin Core (`rest=1`
-is already set) and needs no `txindex` and no access to the block files. It authenticates with its own `rpcauth` user,
-given in its config file (electrs accepts a password only there, see its
-[config.md](https://github.com/romanz/electrs/blob/master/doc/config.md)), restricted by `rpcwhitelist` to the methods
-it calls. A regtest trial of the same version recorded them: `getblockchaininfo`, `getmempoolinfo`, `getrawmempool`,
-`getmempoolentry`, `getrawtransaction`; over REST it read `block`, `blockpart`, `spenttxouts`, `headers`,
-`blockhashbyheight`, and `chaininfo`. The first build on mainnet confirms the list. The REST interface has no
-authentication of its own and serves only public chain data. Version: romanz/electrs v0.12.0, pinned by image digest
-(romanz publishes no image of its own; the image used builds that release); v0.12.1 of 2026-11-10 follows once an
-image of it is pinned the same way.
+**Lessons of the Esplora instance, kept.** Fixed address of the node: the restricted path ends at a fixed address that
+does not change with a restart of VM, tunnel, or node. Measured limits: memory and CPU limits of the sync service from
+the measurement of step 1b, with an OOM alarm. Alarms as metrics, since logs of these hosts do not reach the central
+log store.
 
-**Lessons of the Esplora instance, built in.**
+**Space and alarms.** Disk of both hosts above 80 % (warning) and 90 % (critical); the sync service's lag (last
+evaluated block more than 2 behind the node's tip for 15 minutes), a stalled mempool round, and the node's filter
+index not synced, as metrics without customer data.
 
-- **Fixed bitcoind address.** electrs resolves its daemon address once at start and stays on a stale IP after a
-  bitcoind restart with a new address (two episodes, 5 days unnoticed; alarm `electrs-daemon-unreachable`). The VM
-  reaches the node through the tunnel endpoint, a fixed address that changes with no restart of VM, tunnel, or node;
-  if the tunnel fails, electrs fails at the same address and catches up once the tunnel is back. A metric alarm on the
-  index lag covers a stalled index; the log alarm does not reach these hosts.
-- **No restart during compaction.** A restart during the compaction of the initial index starts it over. The build
-  container does not restart by itself, has a long stop timeout and no automatic deploy, and the build plan forbids
-  restarts of container, VM, and node until the compaction is finished.
-- **Measured memory limit.** The Esplora index ran into a 10 GiB limit three times (OOM). The process limit is set from
-  the measured peak of the first build plus margin, with an OOM alarm.
+**Measurement before production.** Step 1b records the filter index (build time, size, restart outage) and 7 days of
+the sync service: lag, latency of test payments from sending to the database row (p50, p95), duration of a mempool
+round and of a new block, a rescan of a test wallet, bytes per day over the restricted path, memory and CPU.
+Acceptance: index synced; 7 days without OOM and without restart caused by errors; lag at most 1 block; unconfirmed test
+payments p95 under 15 s; mempool round p95 under 1 s; no call outside the whitelist and no request for a single
+confirmed transaction.
 
-**Reuse from the infrastructure repository** (paths there): start parameters and limits of the parked mainnet electrs
-stack (commit `f12b3469e`: stop timeout 2 minutes, `nofile` 131072, pids limit, healthcheck with a long start period,
-non-blocking logs, Prometheus address); the lean electrs service of the STG regtest stack (small memory and CPU limits,
-RPC import, healthcheck); the host disk alarms. The log alarm `electrs-daemon-unreachable` is replaced by metric
-alarms, since logs of these hosts do not reach the central log store.
+**STG and other environments.** The STG regtest node also sets `blockfilterindex=1`, so the sync service runs the same
+code path as on `prd` (filters, whole blocks, mempool rounds; regtest reorgs are easy to provoke). LOC runs a regtest
+node with `blockfilterindex=1` in the wallet-api compose file for integration tests. The regtest Esplora of STG stays
+for its other consumers.
 
-**Reachability.** The sync service reaches the Electrum port inside its own VM only; no other container, no public
-host name, no route from the wallet-api container, no access from clients. The VM gets no new path: electrs reaches
-the full node only through the existing restricted tunnel (no shell, no other target), and the sync service reaches
-the wallet node through the same local forward the DFX API uses; its firewall drops every other port. The index copy
-runs over the operator session, without a key of its own. A named exception in the isolation policy covers this.
+**Guard.** On `prd` the sync service refuses to start when its node endpoint is not DFX's own (no list of public
+servers, no fallback).
 
-**Bitcoin Core RPC of the sync service.** Its own `rpcauth` user at the wallet node with
-`rpcwhitelist=getblockchaininfo,estimatesmartfee,sendrawtransaction`: the tip (height and best block hash), fees,
-broadcast. No wallet method, no other method. The sync service has no RPC user at the full node; electrs has its own
-there.
-
-**How the sync service uses Electrum** (Electrum protocol 1.4,
-[methods](https://electrum-protocol.readthedocs.io/en/latest/protocol-methods.html)).
-
-- **Scripthashes.** Every watched address becomes the Electrum scripthash (SHA-256 of the output script, byte-reversed,
-  hex). The sync service keeps one TCP connection (`server.version`, then `server.ping` as keep-alive) and reconnects
-  with backoff; after a reconnect it subscribes again and compares the status hashes.
-- **New payments.** `blockchain.scripthash.subscribe` for every watched scripthash. A notification (new status hash)
-  triggers `blockchain.scripthash.get_history` (confirmed with height, mempool with height 0 or -1) and
-  `blockchain.scripthash.listunspent`; the rows of `btc_address_transaction`, `btc_utxo`, and `btc_transaction` are
-  updated in one database transaction.
-- **Transactions and times.** `blockchain.transaction.get` gives the raw transaction (also the previous transactions for
-  the PSBT's `nonWitnessUtxo`); `blockchain.block.header` gives the 80-byte header with the block time, cached per
-  height.
-- **Tip and reorgs.** Bitcoin Core `getblockchaininfo` every 5 s. On a new tip the sync service compares the stored
-  block hashes of the last blocks with the headers; on a mismatch it rolls back the rows above the fork point and reads
-  the histories of the affected scripthashes again. The Electrum tip (`blockchain.headers.subscribe`) is compared with
-  the node tip for the lag alarm.
-- **Gap-limit scan in the sync service.** The device registers the public account descriptors of its wallet once
-  (BIP-84 receive `/0/*` and change `/1/*`; no private key), stored on the customer-data host. The sync service derives
-  the addresses, subscribes them, and keeps the gap limit (20 unused addresses after the last used one per chain,
-  configurable): when an address within the last 20 gets a history, it derives and subscribes the next ones. The
-  device no longer sends address lists; its own discovery becomes a check against wallet-api's answer.
-- **Fees and broadcast.** `estimatesmartfee` for the targets of today's fee choices, converted to sat/vB;
-  `sendrawtransaction` from `btc_outgoing_transaction`, with "already in the mempool" and "already in the chain" counted
-  as broadcast. The scripthash notifications then confirm the payment.
-
-**Customer-data rule (D5, decided).** The scripthashes of customer addresses identify those addresses, so the index
-that answers them runs on the customer-data host; DFX's infrastructure rule is not extended. Towards the node host go
-only requests for public chain data: blocks by hash or height, headers, and the mempool. The index built on the node
-host contains only public block data. Tip, fees, and broadcast stay on the customer-data host (the wallet node). The
-broadcast transaction then reaches the network through the node host as P2P relay, the same flow as the DFX API's
-payouts after the wallet move; the infrastructure rule does not name it today. Its classification belongs to the
-owner decision on the wallet move and is not requested separately (D6).
-
-**Space and memory alarms.** Disk of both hosts above 80 % (warning) and 90 % (critical); index size over 120 GB, the
-Electrum tip more than 3 blocks behind the node for 15 minutes, a stalled index, and an OOM of electrs, as metrics. If
-space runs short on the node host during the build, Bitcoin Core is protected first: the build is stopped and
-repeated; Bitcoin Core is never pruned and `txindex` is never dropped (the DFX API relies on the node).
-
-**Measurement before production.** The build records duration, peak memory and CPU, and the index size before and
-after compaction; 7 days of operation record lag, answer times of `blockchain.scripthash.get_history`, `listunspent`,
-and `blockchain.transaction.get` for an address with a long history, memory, OOM, and restarts. Acceptance: 7 days
-without OOM and without restart, tip lag at most 1 block, p95 of each of the three queries under 1 s, the memory limit
-set from the measured peak, and the `rpcwhitelist` of electrs equal to the measured method list.
-
-**STG and other environments: recommendation.** STG also gets an Electrum index: a small romanz/electrs for regtest
-next to the existing regtest node (the lean limits of the regtest stack), and the existing regtest Esplora stays for
-its other consumers. Reasons: the sync service keeps a single chain implementation, so STG tests exactly the code path
-of PRD, including subscriptions and reorgs (regtest reorgs are easy to provoke); an Esplora adapter would be a second
-code path that runs only on STG and is never tested against PRD's server; and a regtest index is tiny and builds in
-seconds. LOC runs the same two containers (regtest node and romanz/electrs) in the wallet-api compose file for
-integration tests. The regtest node of STG stays the named exception of the infrastructure policy (play money, no
-customer data).
-
-**Guard.** On `prd` the sync service refuses to start when its chain endpoints are not DFX's own (it has no list of
-public servers and no fallback).
-
-**Ways not taken.** A full Esplora index (about 2 TB) and light-mode Esplora (about 1.2 TB history) do not fit the node
-host's disk. Matching blocks in the sync service (b2) and a watch-only wallet in the node (b1) were evaluated as well;
-b1 would need wallet RPC at the production node. The older electrs node of older migration documents is not valid any
-more; its index is not used.
+**Ways not taken.** Electrum index on the customer-data host (owner: no node and no index there); Electrum or Esplora
+index on the node host (customer scripthashes on the node host, above); a pruned node on the customer-data host for
+fees and broadcast (no node there); a watch-only wallet in the node (customer addresses on the node host).
 
 ### 2.3 Tables
 
-| Table                      | Key                                       | Columns (main)                                                                                                                                                                                                                                                                        | Written by                             |
-| -------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
-| `sync_job_state`           | `job`                                     | `last_run_at`, `last_success_at`, `last_error`, `lag_seconds`                                                                                                                                                                                                                         | sync                                   |
-| `btc_chain_tip`            | `blockchain`                              | `height`, `hash`, `synced_at`                                                                                                                                                                                                                                                         | sync                                   |
-| `btc_fee_estimate`         | `blockchain`                              | `estimates` (jsonb, target blocks → sat/vB), `synced_at`                                                                                                                                                                                                                              | sync                                   |
-| `btc_wallet_descriptor`    | `id`; unique `blockchain`, `descriptor`   | `wallet_account_id`, `descriptor` (public BIP-84 account descriptor, receive and change), `gap_limit`, `next_receive_index`, `next_change_index`, `scanned_at`                                                                                                                        | api inserts; sync advances the indexes |
-| `btc_watched_address`      | `blockchain`, `address`                   | `wallet_account_id`, `descriptor_id`, `chain` (0 receive, 1 change), `derivation_index`, `scripthash`, `first_requested_at`, `last_requested_at` (api or sync); `electrum_status`, `synced_at`, `synced_tip_height`, confirmed and unconfirmed balance, `status`, `last_error` (sync) | sync derives; sync syncs               |
-| `btc_transaction`          | `blockchain`, `txid`                      | `raw_hex` (without witness), `block_height`, `block_hash`, `block_time`, `fee`, `vsize`, `status` (`mempool`, `confirmed`, `dropped`), `synced_at`                                                                                                                                    | sync                                   |
-| `btc_address_transaction`  | `blockchain`, `address`, `txid`           | `received`, `sent` (sats, for this address), `block_height`, `block_time`                                                                                                                                                                                                             | sync                                   |
-| `btc_utxo`                 | `blockchain`, `txid`, `vout`              | `address`, `value`, `script`, `block_height` (null in the mempool), `spent_by_txid`, `synced_at`                                                                                                                                                                                      | sync                                   |
-| `btc_outgoing_transaction` | `id`; unique `blockchain`, `txid`         | `prepare_id`, `wallet_account_id`, `raw_hex`, `status` (`queued`, `broadcast`, `rejected`, `failed`, `confirmed`), `attempts`, `next_attempt_at`, `last_error`, `broadcast_at`, `confirmed_at`, `created_at`                                                                          | api inserts; sync updates the status   |
-| `price_quote`              | `asset`, `currency`                       | `price`, `source_time`, `synced_at`                                                                                                                                                                                                                                                   | sync                                   |
-| `price_point`              | `asset`, `currency`, `resolution`, `time` | `price`                                                                                                                                                                                                                                                                               | sync                                   |
-| `external_lookup`          | `kind`, `key`                             | `status` (`pending`, `resolved`, `not_found`, `failed`), `result` (jsonb), `error_code`, `requested_at`, `resolved_at`, `expires_at`, `request_count`                                                                                                                                 | api requests; sync resolves            |
+| Table                      | Key                                       | Columns (main)                                                                                                                                                                                                                                                 | Written by                             |
+| -------------------------- | ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| `sync_job_state`           | `job`                                     | `last_run_at`, `last_success_at`, `last_error`, `lag_seconds`                                                                                                                                                                                                  | sync                                   |
+| `btc_chain_tip`            | `blockchain`                              | `height`, `hash`, `synced_at`                                                                                                                                                                                                                                  | sync                                   |
+| `btc_fee_estimate`         | `blockchain`                              | `estimates` (jsonb, target blocks → sat/vB), `synced_at`                                                                                                                                                                                                       | sync                                   |
+| `btc_wallet_descriptor`    | `id`; unique `blockchain`, `descriptor`   | `wallet_account_id`, `descriptor` (public BIP-84 account descriptor, receive and change), `gap_limit`, `next_receive_index`, `next_change_index`, `scanned_at`                                                                                                 | api inserts; sync advances the indexes |
+| `btc_watched_address`      | `blockchain`, `address`                   | `wallet_account_id`, `descriptor_id`, `chain` (0 receive, 1 change), `derivation_index`, `script`, `first_requested_at`, `last_requested_at` (api or sync); `synced_at`, `synced_tip_height`, confirmed and unconfirmed balance, `status`, `last_error` (sync) | sync derives; sync syncs               |
+| `btc_block_filter`         | `blockchain`, `height`                    | `block_hash`, `filter` (BIP 158 `basic`, public data), from the start of the passkey wallet                                                                                                                                                                    | sync                                   |
+| `btc_transaction`          | `blockchain`, `txid`                      | `raw_hex` (without witness), `block_height`, `block_hash`, `block_time`, `fee`, `vsize`, `status` (`mempool`, `confirmed`, `dropped`), `synced_at`                                                                                                             | sync                                   |
+| `btc_address_transaction`  | `blockchain`, `address`, `txid`           | `received`, `sent` (sats, for this address), `block_height`, `block_time`                                                                                                                                                                                      | sync                                   |
+| `btc_utxo`                 | `blockchain`, `txid`, `vout`              | `address`, `value`, `script`, `block_height` (null in the mempool), `spent_by_txid`, `synced_at`                                                                                                                                                               | sync                                   |
+| `btc_outgoing_transaction` | `id`; unique `blockchain`, `txid`         | `prepare_id`, `wallet_account_id`, `raw_hex`, `status` (`queued`, `broadcast`, `rejected`, `failed`, `confirmed`), `attempts`, `next_attempt_at`, `last_error`, `broadcast_at`, `confirmed_at`, `created_at`                                                   | api inserts; sync updates the status   |
+| `price_quote`              | `asset`, `currency`                       | `price`, `source_time`, `synced_at`                                                                                                                                                                                                                            | sync                                   |
+| `price_point`              | `asset`, `currency`, `resolution`, `time` | `price`                                                                                                                                                                                                                                                        | sync                                   |
+| `external_lookup`          | `kind`, `key`                             | `status` (`pending`, `resolved`, `not_found`, `failed`), `result` (jsonb), `error_code`, `requested_at`, `resolved_at`, `expires_at`, `request_count`                                                                                                          | api requests; sync resolves            |
 
 Existing tables stay as they are: `wallet_account`, `passkey_credential`, `passkey_challenge`, `passkey_address`,
 `passkey_diagnostic`, `bitcoin_prepared_payment`. Inserts by unauthenticated routes into `btc_watched_address` and
@@ -358,56 +320,55 @@ Each step is one pull request, unless named otherwise. A step leaves every envir
 `test/architecture/known-violations.ts` (the check fails otherwise), and it adds none. Client pull requests of a step
 are opened together with it and released after it.
 
-| Step | Repository                   | Pull request                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Removes             |
-| ---- | ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
-| 0    | wallet-api, packages, app    | This change: the rule, its checks with today's violations as known entries, this document.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | -                   |
-| 1    | wallet-api                   | Sync service skeleton: `src/sync/` with its own entry and job runner, `sync_job_state`, the two database roles, a second container in `docker-compose.yml`, the start command in the image. No endpoint changes.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | -                   |
-| 1a   | DFXServer/server             | The sync container in each environment; the provider settings move to it; the PRD compose takes CoinGecko only through the sync service; the wallet-api container loses its route out (applied after step 9).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | -                   |
-| 1b   | DFXServer/server             | DFX's own Electrum index for PRD (2.2), as pull requests only, nothing live (DFXServer/server#3734): build VM on the node host (public block data only, no query port), the VM of the index on the customer-data host (4 vCPU, 4 GB, 160 GB data disk) with romanz/electrs pinned by digest, the copy of the index over the operator session, its own `rpcauth` user for electrs at the full node, the existing tunnel and the wallet node's local forward with a firewall in the VM and a named exception in the isolation policy; the `rpcauth` user of the sync service at the wallet node (`rpcwhitelist=getblockchaininfo,estimatesmartfee,sendrawtransaction`) follows once that node's change is merged; disk alarms and planned lag, OOM and size alarms, the measurement protocol with the acceptance criteria. On STG a small romanz/electrs for regtest next to the regtest node. | -                   |
-| 2    | wallet-api                   | Bitcoin chain sync over Electrum and Bitcoin Core RPC (2.2): connection manager with reconnect and resubscribe, scripthash subscriptions, history and UTXO ingestion, header cache, reorg rollback, gap-limit derivation from stored descriptors, tip and fees from Core RPC; tables `btc_wallet_descriptor`, `btc_chain_tip`, `btc_fee_estimate`, `btc_watched_address`, `btc_transaction`, `btc_address_transaction`, `btc_utxo`; the `prd` guard. Integration tests against a regtest node and romanz/electrs in compose (subscriptions, reorgs, gap limit). Endpoints unchanged.                                                                                                                                                                                                                                                                                                         | -                   |
-| 3    | wallet-api (+ packages, app) | Read routes from the database: `account`, `fees`, and the public Esplora paths. New route to register the public account descriptors (once per wallet); `account` answers from the descriptor's addresses. Answers carry `syncedAt` and `complete`. packages: the new fields and the descriptor registration in `@dfx.swiss/core` and `@dfx.swiss/wallet` (export of the public account descriptors from the key ring); app: registers the descriptors once, a "syncing" state on the wallet card.                                                                                                                                                                                                                                                                                                                                                                                           | E1, E2, E5, E6      |
-| 4    | wallet-api                   | Price sync (`price_quote`, `price_point`), `prices` and `prices/btc/history` from the database.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | E10, E11            |
-| 5    | wallet-api                   | `balance-history` from the database (needs 3 and 4).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | E9                  |
-| 6    | wallet-api (+ packages, app) | Sending through the database: `prepare` from `btc_utxo` and `btc_transaction` with reservation, `submit` into `btc_outgoing_transaction`, the broadcaster over Core RPC `sendrawtransaction`, status in `account`; `POST esplora/:blockchain/tx` removed. packages: `BitcoinSend` handles `queued`; app: shows a queued payment.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | E3, E7, E8          |
-| 7    | wallet-api                   | Lookups through `external_lookup`: LNURL, Lightning address, ENS forward and reverse; the SSRF checks of `SafeFetchService` move into the sync service.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | E12 to E15          |
-| 8    | wallet-api                   | EVM JSON-RPC passthrough removed (EVM is off everywhere).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | E4                  |
-| 9    | wallet-api                   | The API process without a network client: `src/outbound/` moves to `src/sync/`, `OutboundModule` leaves `AppModule`, `ProxyService` keeps no outbound code. The known-violation lists of wallet-api are empty and removed; the architecture checks become part of `npm test`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | the static findings |
-| 10   | packages                     | `@dfx.swiss/wallet` without other data paths: `EsploraClient`, `DfxData`, `PricePolicy`, `Blocklists.refresh` over `WalletDataApi`, and `PasskeyAuth` removed or rebuilt on `WalletApi`; `WalletDataApi`/`EsploraApi` and `PasskeyApi` of `@dfx.swiss/core` removed after their last user. Breaking change, new version.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | C1 to C6            |
-| 11   | app                          | Pin the release of step 10; no other change expected, since the app's wallet already uses only `WalletApi`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | -                   |
+| Step | Repository                   | Pull request                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Removes             |
+| ---- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| 0    | wallet-api, packages, app    | This change: the rule, its checks with today's violations as known entries, this document.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | -                   |
+| 1    | wallet-api                   | Sync service skeleton: `src/sync/` with its own entry and job runner, `sync_job_state`, the two database roles, a second container in `docker-compose.yml`, the start command in the image. No endpoint changes.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | -                   |
+| 1a   | DFXServer/server             | The sync container in each environment; the provider settings move to it; the PRD compose takes CoinGecko only through the sync service; the wallet-api container loses its route out (applied after step 9).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | -                   |
+| 1b   | DFXServer/server             | Chain source for PRD (2.2), as pull requests only, nothing live (DFXServer/server#3734): on the node host `blockfilterindex=1` and an `rpcauth` user for the sync service with `rpcwhitelist=getblockchaininfo,getrawmempool,estimatesmartfee,sendrawtransaction`; on the customer-data host a VM of its own for the sync service, without node and without index, reaching only the existing restricted path, with a named exception in the isolation policy; disk alarms and planned lag alarms; the measurement protocol with the acceptance criteria. On STG `blockfilterindex=1` on the regtest node.                                                                                    | -                   |
+| 2    | wallet-api                   | Bitcoin chain sync from public node data (2.2): headers and tip with reorg rollback, every new block fetched and matched locally, mempool rounds every 5 s matched locally, local BIP 158 filters from the start of the passkey wallet, rescans from the birth block, gap-limit derivation from stored descriptors, fees from `estimatesmartfee`; tables `btc_wallet_descriptor`, `btc_chain_tip`, `btc_fee_estimate`, `btc_block_filter`, `btc_watched_address`, `btc_transaction`, `btc_address_transaction`, `btc_utxo`; the `prd` guard. Integration tests against a regtest node with `blockfilterindex=1` in compose (blocks, mempool, reorgs, gap limit, rescan). Endpoints unchanged. | -                   |
+| 3    | wallet-api (+ packages, app) | Read routes from the database: `account`, `fees`, and the public Esplora paths. New route to register the public account descriptors (once per wallet); `account` answers from the descriptor's addresses. Answers carry `syncedAt` and `complete`. packages: the new fields and the descriptor registration in `@dfx.swiss/core` and `@dfx.swiss/wallet` (export of the public account descriptors from the key ring); app: registers the descriptors once, a "syncing" state on the wallet card.                                                                                                                                                                                            | E1, E2, E5, E6      |
+| 4    | wallet-api                   | Price sync (`price_quote`, `price_point`), `prices` and `prices/btc/history` from the database.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | E10, E11            |
+| 5    | wallet-api                   | `balance-history` from the database (needs 3 and 4).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | E9                  |
+| 6    | wallet-api (+ packages, app) | Sending through the database: `prepare` from `btc_utxo` and `btc_transaction` with reservation, `submit` into `btc_outgoing_transaction`, the broadcaster over Core RPC `sendrawtransaction`, status in `account`; `POST esplora/:blockchain/tx` removed. packages: `BitcoinSend` handles `queued`; app: shows a queued payment.                                                                                                                                                                                                                                                                                                                                                              | E3, E7, E8          |
+| 7    | wallet-api                   | Lookups through `external_lookup`: LNURL, Lightning address, ENS forward and reverse; the SSRF checks of `SafeFetchService` move into the sync service.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | E12 to E15          |
+| 8    | wallet-api                   | EVM JSON-RPC passthrough removed (EVM is off everywhere).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | E4                  |
+| 9    | wallet-api                   | The API process without a network client: `src/outbound/` moves to `src/sync/`, `OutboundModule` leaves `AppModule`, `ProxyService` keeps no outbound code. The known-violation lists of wallet-api are empty and removed; the architecture checks become part of `npm test`.                                                                                                                                                                                                                                                                                                                                                                                                                 | the static findings |
+| 10   | packages                     | `@dfx.swiss/wallet` without other data paths: `EsploraClient`, `DfxData`, `PricePolicy`, `Blocklists.refresh` over `WalletDataApi`, and `PasskeyAuth` removed or rebuilt on `WalletApi`; `WalletDataApi`/`EsploraApi` and `PasskeyApi` of `@dfx.swiss/core` removed after their last user. Breaking change, new version.                                                                                                                                                                                                                                                                                                                                                                      | C1 to C6            |
+| 11   | app                          | Pin the release of step 10; no other change expected, since the app's wallet already uses only `WalletApi`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | -                   |
 
 Steps 1b, 4, 7, 8, and 10 do not depend on each other or on 2 and 3, and can run in parallel. Step 5 needs 3 and 4;
 step 6 needs 2 and 3; step 9 needs 3 to 8. On `prd`, steps 3 and 6 go live only with 1b measured and accepted (2.2)
-and the sync service at the tip; fees (step 3) and sending (step 6) also need the wallet node (phase 1 of the wallet
-move), and step 6 needs D6.
+and the sync service at the tip; step 6 also needs D6.
 
 ### 2.5 Decisions
 
-- **D3 Chain source (decided 2026-12-01, final version of the day).** PRD uses DFX's own Electrum index (romanz/electrs)
-  built from DFX's full Bitcoin node and Bitcoin Core RPC of DFX's pruned wallet node for tip, fees, and broadcast
-  (2.2), reached only by the sync service;
-  no external provider, mempool.space dropped, no Esplora. STG gets a small Electrum index for regtest. Prices stay
-  with CoinGecko, reached only by the sync service.
+- **D3 Chain source (decided 2026-12-01, final version of the day).** PRD takes only public data from DFX's Bitcoin
+  Core node (headers, blocks, BIP 158 filters, mempool, fee estimates) and matches customer scripts on the
+  customer-data host (2.2); no index anywhere, no external provider, mempool.space dropped, no Electrum, no Esplora.
+  STG sets `blockfilterindex=1` on its regtest node. Prices stay with CoinGecko, reached only by the sync service.
 - **D1 Spark (decided 2026-12-01).** No exception. Spark is merged (packages#275) and switched off by configuration
   (the `spark` family is `false` in every environment). A task of its own completes it with low priority and makes it
   rule-conforming: its traffic runs through wallet-api and the sync service (requests and answers as rows; interactive
   signing rounds need a transport hook in the SDK) instead of from the device to the Spark operators and Breez. Until
   then the loader is known violation C7 in DFXswiss/packages; that task removes it and only then switches Spark on.
-- **D5 Customer-data rule for the Electrum queries (decided 2026-12-01).** No extension of the infrastructure rule.
-  The index runs on the customer-data host next to wallet-api and the sync service, so the scripthashes never leave
-  it. It may be built on the node host from public block data and copied. Following the tip uses only public blocks
-  and the mempool through the existing node tunnel. Owner instruction of the same day: no second path to the node
-  host; tip, fees, and broadcast through the pruned wallet node on the customer-data host, which the regtest trial
-  showed suitable, instead of RPC to the node host (2.2).
+- **D5 Customer data and nodes (decided 2026-12-01, final version of the day).** No node and no index on the
+  customer-data host; everything that belongs to a node runs on the node host. No extension of the infrastructure
+  rule: no scripthash, no address, and no query for a single confirmed transaction goes to the node; the sync
+  service matches locally (2.2). This replaces the earlier decisions of the day (an Electrum index on the
+  customer-data host, and fees and broadcast through a pruned node there).
 - **D4 DFX login (decided 2026-12-01).** The DFX login for buy and sell is the one named exception of the rule, drawn
   narrowly: only the login and the app's existing buy and sell flows. Wallet data never comes through the DFX API, so
   C2 to C4 stay violations.
 
 Open:
 
-- **D6 Broadcast of signed customer transactions.** The sync service broadcasts at the wallet node on the
-  customer-data host; from there the transaction reaches the network through the node host as P2P relay, like the
-  DFX API's payouts after the wallet move. The infrastructure repository's customer-data rule does not name this flow
-  (DFXServer/server#3734). It is part of the pending owner decision on the wallet move and is not
-  requested separately; until it is decided, step 6 does not go live on `prd`.
+- **D6 Broadcast of signed customer transactions.** `sendrawtransaction` to the node carries a signed transaction
+  without customer identifier; the infrastructure rule's wording does not clearly cover it (2.2), the same as the
+  DFX API's payouts today. The owner decides on a named exception for both; until then step 6 does not go live on
+  `prd`.
+- **D7 Blocks fetched by a rescan.** Every block from the wallet's birth block up to a limit (proposed 20,000
+  blocks), above it only matching blocks, batched and mixed with random blocks; or only matching blocks always, as
+  instructed, with the intersection trace described in 2.2.
 - **D2 EVM.** EVM is off everywhere. When it is switched on, it gets named endpoints (balances, nonce, gas, token
   balances, receipts, sending through an outbox like Bitcoin), not a JSON-RPC passthrough.

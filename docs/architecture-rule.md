@@ -54,13 +54,13 @@ In English:
 - The sync service is a process of its own. Endpoint code never imports or calls it; the two share only the database.
 - Only the sync service holds an HTTP, RPC, or socket client, and only its container may reach the outside. The
   wallet-api process needs only its database.
-- The chain data source behind the sync service on `prd` is DFX's own Electrum index, with Bitcoin Core RPC of DFX's
-  pruned wallet node on the customer-data host for tip, fees, and broadcast; not an external provider such as mempool.space or blockstream.info: customer
-  addresses never go to a third party (owner decision of 2026-12-01). Only the sync service talks to them. The index
-  answers the scripthashes of customer addresses, so it runs on DFX's customer-data host next to wallet-api and the
-  sync service; towards the full node on the node host go only requests for public chain data (D5 in the migration
-  plan). Sending on `prd` waits for the owner's decision D6, which is part of the decision on the wallet node. Which source the sync service uses
-  is its configuration alone; endpoints and clients do not change when it changes.
+- The chain data source behind the sync service on `prd` is DFX's own Bitcoin Core node, not an external provider such
+  as mempool.space or blockstream.info: customer addresses never go to a third party (owner decision of 2026-12-01).
+  Only the sync service talks to it, and only for public data: headers, whole blocks, BIP 158 block filters, the
+  whole mempool, fee estimates. Which data concerns a customer the sync service decides on the customer-data host;
+  no scripthash, no address, and no query for a single confirmed transaction goes to the node, and there is no index
+  (D3, D5 in the migration plan). Broadcasting a signed transaction waits for the owner's decision D6. Which source
+  the sync service uses is its configuration alone; endpoints and clients do not change when it changes.
 - In the client, every wallet call goes through `WalletApi` of `@dfx.swiss/core` (or `useWalletApi` of
   `@dfx.swiss/react`), which addresses only `<api>/v1/wallet/`.
 
@@ -91,7 +91,7 @@ when it follows this rule. Any sentence elsewhere that keeps Spark steps on the 
   forgery through LNURL, Lightning address, or proxy routes, no amplification of client requests into provider
   requests, no provider credentials in the API process.
 - **Privacy.** The client never shows its addresses or its IP address to a third party. Chain data on `prd` comes from
-  DFX's own Electrum index and Bitcoin node, so no customer address goes to a third party; what the sync service asks
+  DFX's own Bitcoin node as public data only, so no customer address goes to a third party or to the node; what the sync service asks
   external providers (prices) carries no customer data.
 - **Replaceable sources.** Moving to another node or source touches only the sync service.
 - **Testable.** Endpoints can be tested completely against a database, without network mocks.
