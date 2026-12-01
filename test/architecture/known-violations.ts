@@ -14,10 +14,7 @@
  * inventory number of docs/sync-migration-plan.md and the plan step that removes them.
  */
 export const KNOWN_ENDPOINT_VIOLATIONS: Readonly<Record<string, string>> = {
-  'POST /v1/wallet/esplora/:blockchain/tx (Esplora transaction forwarding)': 'E3, step 6',
   'POST /v1/wallet/evm/:chainId/rpc (EVM JSON-RPC forwarding)': 'E4, step 8',
-  'POST /v1/wallet/bitcoin/:blockchain/prepare (prepare a payment)': 'E7, step 6',
-  'POST /v1/wallet/bitcoin/:blockchain/submit (submit a signed payment (send))': 'E8, step 6',
   'GET /v1/wallet/lnurl (LNURL lookup)': 'E12, step 7',
   'GET /v1/wallet/lightning-address/:address (Lightning address lookup)': 'E13, step 7',
   'GET /v1/wallet/ens/address (ENS name to address)': 'E14, step 7',
@@ -42,7 +39,6 @@ export const KNOWN_CLIENT_PACKAGE_USERS: readonly string[] = [
   'src/lnurl/lnurl.service.ts imports src/outbound/safe-fetch.service.ts',
   'src/proxy/proxy.module.ts imports src/outbound/outbound.module.ts',
   'src/proxy/proxy.service.ts imports src/outbound/http-transport.ts',
-  'src/bitcoin/bitcoin.controller.ts reaches src/outbound/http-transport.ts',
   'src/ens/ens.controller.ts reaches src/outbound/http-transport.ts',
   'src/lnurl/lnurl.controller.ts reaches src/outbound/safe-fetch.service.ts',
   'src/proxy/proxy.controller.ts reaches src/outbound/http-transport.ts',

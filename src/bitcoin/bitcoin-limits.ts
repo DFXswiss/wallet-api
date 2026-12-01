@@ -43,16 +43,6 @@ export const BALANCE_HISTORY_LIMITER_MAX_ACCOUNTS = 100_000;
 export const MAX_PREVIOUS_TRANSACTIONS_BYTES = 600_000;
 
 /**
- * Bytes (with witness data) of the previous transactions one prepare reads from Esplora, each txid once, counted when
- * each answer arrived; the txid whose answer passes it, and every txid not read yet once it is reached, cannot be used
- * and its inputs are left out of the selection (`oversizedUtxos`). Up to {@link ESPLORA_CONCURRENCY} answers
- * of up to 10 MiB each are read at a time, so a prepare can download that much beyond it before it stops. It allows
- * one previous transaction of the largest size a block can hold (`MAX_PREVIOUS_TRANSACTION_BYTES`), whose hex answer
- * fits within the 10 MiB response limit of the Esplora proxy.
- */
-export const MAX_PREVIOUS_TRANSACTIONS_READ_BYTES = 4_000_000;
-
-/**
  * Upper bound of the bytes a signed PSBT spends on one P2WPKH input apart from its previous transaction: the outpoint
  * and sequence in the unsigned transaction (41), `witnessUtxo` (about 40), and the final witness or a partial
  * signature with its key (about 115), each with its PSBT key and length bytes.
@@ -63,14 +53,14 @@ export const PSBT_BYTES_PER_INPUT = 300;
 export const PSBT_FIXED_BYTES = 1_000;
 
 /**
- * `prepare` requests per wallet account and minute, in each running instance. Each one can read the UTXOs of up to 50
- * addresses and up to {@link MAX_PREVIOUS_TRANSACTIONS_READ_BYTES} of previous transactions from Esplora before
- * anything is stored; a person sends a few per payment.
+ * `prepare` requests per wallet account and minute, in each running instance. Each one reads the outputs of up to 50
+ * addresses and their previous transactions from the database, under the spend lock of its blockchain; a person sends
+ * a few per payment.
  */
 export const PREPARE_REQUESTS_PER_WINDOW = 10;
 export const PREPARE_WINDOW_MS = 60 * 1000;
 /** Accounts tracked by the prepare limiter of one instance; the least recently used one is dropped beyond. */
 export const PREPARE_LIMITER_MAX_ACCOUNTS = 100_000;
 
-/** Parallel Esplora requests per wallet request. */
+/** Parallel Esplora requests per wallet request (the account view until step 3). */
 export const ESPLORA_CONCURRENCY = 4;

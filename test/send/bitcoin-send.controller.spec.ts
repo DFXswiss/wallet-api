@@ -1,0 +1,76 @@
+import { HttpException } from '@nestjs/common';
+import { Response } from 'express';
+import { AuthenticatedRequest } from '../../src/auth/session.guard';
+import { BitcoinSendController } from '../../src/bitcoin/bitcoin-send.controller';
+import { BitcoinSendService, RETRY_LATER_CODES } from '../../src/bitcoin/bitcoin-send.service';
+import { PrepareLimiter } from '../../src/bitcoin/prepare-limiter';
+import { walletError } from '../../src/common/wallet-error';
+
+function setup(service: Partial<Record<'prepare' | 'submit', jest.Mock>>) {
+  const limiter = { take: jest.fn() };
+  const controller = new BitcoinSendController(
+    service as unknown as BitcoinSendService,
+    limiter as unknown as PrepareLimiter,
+  );
+  const headers: Record<string, string> = {};
+  const response = {
+    statusCode: 200,
+    setHeader: (name: string, value: string) => (headers[name] = value),
+    status(code: number) {
+      this.statusCode = code;
+      return this;
+    },
+  };
+  return { controller, limiter, headers, response, request: { walletAccountId: 'acc' } as AuthenticatedRequest };
+}
+
+describe('BitcoinSendController', () => {
+  it('takes the prepare budget, then answers the service', async () => {
+    const prepare = jest.fn(async () => ({ prepareId: 'p' }));
+    const { controller, limiter, request, response, headers } = setup({ prepare });
+    await expect(
+      controller.prepare(request, 'BitcoinRegtest', {} as never, response as unknown as Response),
+    ).resolves.toEqual({
+      prepareId: 'p',
+    });
+    expect(limiter.take).toHaveBeenCalledWith('acc');
+    expect(prepare).toHaveBeenCalledWith('acc', 'BitcoinRegtest', {});
+    expect(headers).toEqual({});
+  });
+
+  it.each([...RETRY_LATER_CODES])('adds Retry-After to %s', async (code) => {
+    const status = code === 'AccountSyncPending' ? 409 : 503;
+    const { controller, request, response, headers } = setup({
+      prepare: jest.fn(async () => Promise.reject(walletError(status, code))),
+    });
+    await expect(
+      controller.prepare(request, 'BitcoinRegtest', {} as never, response as unknown as Response),
+    ).rejects.toMatchObject({
+      response: expect.objectContaining({ code }),
+    });
+    expect(headers).toEqual({ 'Retry-After': '5' });
+  });
+
+  it.each<[string, unknown]>([
+    ['another wallet error', walletError(422, 'InsufficientFunds')],
+    ['an exception with a text body', new HttpException('text', 500)],
+    ['an error that is no HTTP exception', new Error('boom')],
+  ])('passes %s on without Retry-After', async (_case, error) => {
+    const { controller, request, response, headers } = setup({ prepare: jest.fn(async () => Promise.reject(error)) });
+    await expect(
+      controller.prepare(request, 'BitcoinRegtest', {} as never, response as unknown as Response),
+    ).rejects.toBe(error);
+    expect(headers).toEqual({});
+  });
+
+  it('answers submit with the status code of the result', async () => {
+    const body = { txid: 't', prepareId: 'p', status: 'queued', alreadySubmitted: false };
+    const submit = jest.fn(async () => ({ httpStatus: 202, body }));
+    const { controller, request, response } = setup({ submit });
+    await expect(
+      controller.submit(request, 'BitcoinRegtest', { prepareId: 'p' }, response as unknown as Response),
+    ).resolves.toBe(body);
+    expect(response.statusCode).toBe(202);
+    expect(submit).toHaveBeenCalledWith('acc', 'BitcoinRegtest', { prepareId: 'p' });
+  });
+});

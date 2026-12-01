@@ -5,30 +5,28 @@ import { SessionAccountService } from '../src/auth/session-account.service';
 import { SessionGuard } from '../src/auth/session.guard';
 import { BitcoinFamilyGuard } from '../src/bitcoin/bitcoin-family.guard';
 import { PREPARE_REQUESTS_PER_WINDOW } from '../src/bitcoin/bitcoin-limits';
-import { BitcoinController } from '../src/bitcoin/bitcoin.controller';
-import { BitcoinService } from '../src/bitcoin/bitcoin.service';
-import { ChainService } from '../src/bitcoin/chain/chain.service';
+import { BitcoinSendController } from '../src/bitcoin/bitcoin-send.controller';
+import { BitcoinSendService } from '../src/bitcoin/bitcoin-send.service';
 import { PrepareLimiter } from '../src/bitcoin/prepare-limiter';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../src/config/wallet-families';
-import { emptyChainService, walletCode } from './bitcoin-fixtures';
+import { walletCode } from './bitcoin-fixtures';
 import { CHANGE, DESTINATION, RECEIVE } from './bitcoin-service.fixtures';
 import { allFamiliesOn } from './wallet-families.fixtures';
 
 // POST /v1/wallet/bitcoin/:blockchain/prepare: the per-account budget applies after the guards and the
-// ValidationPipe and before the service, so a refused request reads nothing from Esplora.
+// ValidationPipe and before the service, so a refused request reads nothing from the database.
 describe('POST /v1/wallet/bitcoin/:blockchain/prepare per-account limit', () => {
   let app: INestApplication;
   const service = { prepare: jest.fn(async () => ({ prepareId: 'p' })) };
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
-      controllers: [BitcoinController],
+      controllers: [BitcoinSendController],
       providers: [
         { provide: WalletFamilies, useValue: allFamiliesOn() },
         { provide: SessionAccountService, useValue: { requireAccountId: async (token: string) => token } },
-        { provide: BitcoinService, useValue: service },
-        { provide: ChainService, useValue: emptyChainService() },
+        { provide: BitcoinSendService, useValue: service },
         PrepareLimiter,
         SessionGuard,
         BitcoinFamilyGuard,

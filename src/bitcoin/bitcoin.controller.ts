@@ -3,14 +3,11 @@ import { ApiBearerAuth, ApiCreatedResponse, ApiOkResponse, ApiParam, ApiTags } f
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { BitcoinAccountRequestDto, BitcoinAccountResponseDto } from './bitcoin-account.dto';
 import { BitcoinDescriptorRequestDto, BitcoinDescriptorResponseDto } from './bitcoin-descriptor.dto';
-import { ChainService } from './chain/chain.service';
 import { BitcoinFamilyGuard } from './bitcoin-family.guard';
 import { BitcoinFeesResponseDto } from './bitcoin-fees.dto';
 import { BITCOIN_NETWORKS } from './bitcoin-network';
-import { BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } from './bitcoin-prepare.dto';
-import { BitcoinSubmitRequestDto, BitcoinSubmitResponseDto } from './bitcoin-submit.dto';
-import { BitcoinService } from './bitcoin.service';
-import { PrepareLimiter } from './prepare-limiter';
+import { BitcoinSendService } from './bitcoin-send.service';
+import { ChainService } from './chain/chain.service';
 
 // The `blockchain` path parameter of every route. `@ApiParam` is a method decorator in this @nestjs/swagger version,
 // so each route carries it.
@@ -18,33 +15,37 @@ const BlockchainParam = () =>
   ApiParam({
     name: 'blockchain',
     enum: Object.keys(BITCOIN_NETWORKS),
-    description: 'An Esplora blockchain id that is configured in this environment; others answer 404.',
+    description: 'A Bitcoin blockchain id; BitcoinRegtest only outside production. Others answer 404.',
   });
 
 // Guard order: BitcoinFamilyGuard (403 WalletFamilyDisabled while the bitcoin family is off), then SessionGuard,
-// then the ValidationPipe, then the service.
+// then the ValidationPipe, then the service. `prepare` and `submit` are in BitcoinSendController.
 @ApiTags('bitcoin')
 @ApiBearerAuth()
 @UseGuards(BitcoinFamilyGuard, SessionGuard)
 @Controller('wallet/bitcoin/:blockchain')
 export class BitcoinController {
   constructor(
-    private readonly bitcoin: BitcoinService,
     private readonly chain: ChainService,
-    private readonly prepares: PrepareLimiter,
+    private readonly send: BitcoinSendService,
   ) {}
 
-  /** From the database: the given addresses, or without addresses the registered descriptors' addresses. */
+  /**
+   * From the database: the given addresses, or without addresses the registered descriptors' addresses, with the
+   * account's outgoing transactions from the outbox (`outgoing`).
+   */
   @Post('account')
   @HttpCode(200)
   @BlockchainParam()
   @ApiOkResponse({ type: BitcoinAccountResponseDto })
-  account(
+  async account(
     @Req() request: AuthenticatedRequest,
     @Param('blockchain') blockchain: string,
     @Body() dto: BitcoinAccountRequestDto,
   ) {
-    return this.chain.account(request.walletAccountId as string, blockchain, dto);
+    const walletAccountId = request.walletAccountId as string;
+    const view = await this.chain.account(walletAccountId, blockchain, dto);
+    return { ...view, outgoing: await this.send.outgoing(walletAccountId, blockchain) };
   }
 
   /** From the database, with the time of the estimates. */
@@ -66,31 +67,5 @@ export class BitcoinController {
     @Body() dto: BitcoinDescriptorRequestDto,
   ) {
     return this.chain.registerDescriptor(request.walletAccountId as string, blockchain, dto.descriptor);
-  }
-
-  @Post('prepare')
-  @HttpCode(201)
-  @BlockchainParam()
-  @ApiCreatedResponse({ type: BitcoinPrepareResponseDto })
-  prepare(
-    @Req() request: AuthenticatedRequest,
-    @Param('blockchain') blockchain: string,
-    @Body() dto: BitcoinPrepareRequestDto,
-  ) {
-    // After the guards and the ValidationPipe, before any service check: every such request uses the budget.
-    this.prepares.take(request.walletAccountId as string);
-    return this.bitcoin.prepare(request.walletAccountId, blockchain, dto);
-  }
-
-  @Post('submit')
-  @HttpCode(200)
-  @BlockchainParam()
-  @ApiOkResponse({ type: BitcoinSubmitResponseDto })
-  submit(
-    @Req() request: AuthenticatedRequest,
-    @Param('blockchain') blockchain: string,
-    @Body() dto: BitcoinSubmitRequestDto,
-  ) {
-    return this.bitcoin.submit(request.walletAccountId, blockchain, dto);
   }
 }
