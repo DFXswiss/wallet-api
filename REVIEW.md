@@ -21,8 +21,13 @@ Check every pull request for each of these points; each one that is not met is a
    the sync service.
 4. HTTP, RPC, and socket clients, provider settings, and provider credentials exist only in `src/sync/` and in the sync
    container. Code outside `src/sync/` does not import `src/sync/`.
-5. The CI job "Architecture rule" has no red case that the base branch does not have; every route has a case in
-   `test/architecture/endpoints-offline.spec.ts`. A pull request that adds a route adds its case.
-6. Client changes (`@dfx.swiss/core`, `@dfx.swiss/wallet`, the app) address only wallet-api (`<api>/v1/wallet/`), never
-   a provider or another service.
-7. A document that contradicts the rule is corrected in the same pull request.
+5. `npm run check:architecture` passed on the head of the pull request (run on agent.dfx.swiss, not in GitHub
+   Actions). This is required before every merge; without a passing run the pull request is not merged.
+6. `test/architecture/known-violations.ts` only shrinks. An added entry is a defect; an entry whose violation the pull
+   request removes is removed in the same pull request (the check fails otherwise).
+7. Every route has a case in `test/architecture/endpoints-offline.spec.ts`. A pull request that adds a route adds its
+   case.
+8. Client changes (`@dfx.swiss/core`, `@dfx.swiss/wallet`, the app) address only wallet-api (`<api>/v1/wallet/`), never
+   a provider or another service. The only exception is the one named in the rule (DFX login for buy and sell); wallet
+   data never comes through it. There is no exception for Spark.
+9. A document that contradicts the rule is corrected in the same pull request.
