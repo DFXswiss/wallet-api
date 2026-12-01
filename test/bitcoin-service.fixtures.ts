@@ -1,12 +1,8 @@
 import * as btc from '@scure/btc-signer';
-import { randomUUID } from 'node:crypto';
-import { PREPARE_RETENTION_MS } from '../src/bitcoin/bitcoin-limits';
 import { BitcoinNetwork, REGTEST_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../src/bitcoin/bitcoin-network';
 import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '../src/bitcoin/psbt-builder';
-import { BitcoinPaymentStore, NewPreparedPayment } from '../src/bitcoin/bitcoin-payment.store';
 import { BitcoinPrepareRequestDto } from '../src/bitcoin/bitcoin-prepare.dto';
 import { BitcoinService } from '../src/bitcoin/bitcoin.service';
-import { parseRawTransaction } from '../src/bitcoin/raw-transaction';
 import { OutboundRequest } from '../src/outbound/http-transport';
 import { ProxyService } from '../src/proxy/proxy.service';
 import { isolatedConfig, p2wpkh, privateKey, txid } from './bitcoin-fixtures';
@@ -23,79 +19,21 @@ export const FOREIGN = p2wpkh(9, REGTEST_PARAMS);
 
 export const confirmedAt = (height: number) => ({ confirmed: true, block_height: height, block_time: 1_700_000_000 });
 
-export type StoredRow = NewPreparedPayment & { id: string; submittedAt: Date | null; createdAt: Date };
-
-/** In-memory BitcoinPaymentStore with the same retention rule as the real one. */
-export class MemoryStore {
-  readonly rows = new Map<string, StoredRow>();
-  submitted: string[] = [];
-  sweeps: Date[] = [];
-  failSweep = false;
-
-  async create(payment: NewPreparedPayment, now: Date): Promise<StoredRow> {
-    await this.sweepExpired(now);
-    const row = { ...payment, id: randomUUID(), submittedAt: null, createdAt: now };
-    this.rows.set(row.id, row);
-    return row;
-  }
-
-  async sweepExpired(now: Date): Promise<void> {
-    this.sweeps.push(now);
-    if (this.failSweep) {
-      throw new Error('database unavailable');
-    }
-    const cutoff = now.getTime() - PREPARE_RETENTION_MS;
-    for (const [id, row] of this.rows) {
-      if (row.expiresAt.getTime() <= cutoff) {
-        this.rows.delete(id);
-      }
-    }
-  }
-
-  async countLive(walletAccountId: string, now: Date): Promise<number> {
-    return [...this.rows.values()].filter(
-      (row) => row.walletAccountId === walletAccountId && !row.submittedAt && row.expiresAt > now,
-    ).length;
-  }
-
-  async find(id: string, walletAccountId: string, blockchain: string): Promise<StoredRow | null> {
-    const row = this.rows.get(id);
-    return row && row.walletAccountId === walletAccountId && row.blockchain === blockchain ? row : null;
-  }
-
-  async markSubmitted(id: string, walletAccountId: string, now: Date): Promise<void> {
-    const row = this.rows.get(id);
-    if (row && row.walletAccountId === walletAccountId && !row.submittedAt) {
-      row.submittedAt = now;
-      this.submitted.push(id);
-    }
-  }
-}
-
 export type Setup = {
   environment?: string;
   routes?: Record<string, unknown>;
-  post?: (hex: string) => { status: number; body: string };
 };
 
 /**
- * A BitcoinService with a fake Esplora transport and an in-memory store. The configuration comes only from the
- * values below (never from process.env), so the test runner's environment cannot change the result.
+ * A BitcoinService (account and fees, still from Esplora until step 3) with a fake Esplora transport. The
+ * configuration comes only from the values below (never from process.env), so the test runner's environment cannot
+ * change the result. Sending has its own fixtures: test/send/send.fixtures.ts.
  */
 export function setup(options: Setup = {}) {
   const routes: Record<string, unknown> = { 'fee-estimates': {}, 'blocks/tip/height': 105, ...options.routes };
-  const posts: string[] = [];
   const transport = {
     request: jest.fn(async (request: OutboundRequest) => {
       const path = new URL(request.url).pathname.slice(1);
-      if (request.method === 'POST') {
-        const hex = Buffer.from(request.body as Uint8Array).toString('utf8');
-        posts.push(hex);
-        const answer = options.post
-          ? options.post(hex)
-          : { status: 200, body: parseRawTransaction(Buffer.from(hex, 'hex')).txid };
-        return { status: answer.status, headers: { 'content-type': 'text/plain' }, body: Buffer.from(answer.body) };
-      }
       const previous = /^tx\/([0-9a-f]{64})\/hex$/.exec(path);
       if (previous && !Object.hasOwn(routes, path) && PREVIOUS_TRANSACTIONS.has(previous[1])) {
         const hex = PREVIOUS_TRANSACTIONS.get(previous[1]) as string;
@@ -123,9 +61,8 @@ export function setup(options: Setup = {}) {
     }),
   });
   const proxy = new ProxyService(config, transport as any, allFamiliesOn());
-  const store = new MemoryStore();
-  const service = new BitcoinService(config, proxy, store as unknown as BitcoinPaymentStore);
-  return { service, transport, store, posts, routes };
+  const service = new BitcoinService(config, proxy);
+  return { service, transport, routes };
 }
 
 export function utxoRoute(value: number, byte: string, confirmed = true, vout = 0) {

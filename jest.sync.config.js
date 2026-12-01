@@ -1,6 +1,7 @@
-// The tests of the sync service and of the routes that read its tables, with 100 % coverage of these modules:
-// `npm run test:sync`. The `*.db-spec.ts` tests need a Postgres database that they wipe, named by
-// SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the `*.spec.ts` tests as well, without the database.
+// The tests of the sync service, of sending through the database, and of the routes that read the price tables, with
+// 100 % coverage of their modules: `npm run test:sync`. The `*.db-spec.ts` tests need a Postgres database that they
+// wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the `*.spec.ts` tests as well, without
+// the database.
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
@@ -8,6 +9,8 @@ module.exports = {
   testMatch: [
     '<rootDir>/test/sync/**/*.spec.ts',
     '<rootDir>/test/sync/**/*.db-spec.ts',
+    '<rootDir>/test/send/**/*.spec.ts',
+    '<rootDir>/test/send/**/*.db-spec.ts',
     '<rootDir>/test/price-history.spec.ts',
     '<rootDir>/test/price-history-http.spec.ts',
   ],
@@ -17,10 +20,19 @@ module.exports = {
   collectCoverageFrom: [
     'src/sync/**/*.ts',
     'src/database/**/*.ts',
-    'src/prices/**/*.ts',
     'src/migrations/1797000000000-SyncJobState.ts',
+    'src/migrations/1797000100000-BitcoinSync.ts',
+    'src/migrations/1797000600000-BitcoinOutgoing.ts',
     'src/migrations/1798000000000-PriceSync.ts',
+    // Step 6: sending through the database (endpoint side).
+    'src/bitcoin/bitcoin-send.controller.ts',
+    'src/bitcoin/bitcoin-send.service.ts',
+    'src/bitcoin/bitcoin-send.store.ts',
+    // Step 4: the price routes (endpoint side).
+    'src/prices/**/*.ts',
   ],
+  // The regtest integration tests run on their own: `npm run test:sync:regtest`.
+  testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],
   coverageReporters: ['text', 'text-summary'],
   coverageThreshold: { global: { branches: 100, functions: 100, lines: 100, statements: 100 } },
 };

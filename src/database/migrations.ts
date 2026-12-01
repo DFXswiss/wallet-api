@@ -2,6 +2,8 @@ import { WalletSchema1740000000000 } from '../migrations/1740000000000-WalletSch
 import { BitcoinPreparedPayment1795824000000 } from '../migrations/1795824000000-BitcoinPreparedPayment';
 import { PasskeyChallengeClientKey1796000000000 } from '../migrations/1796000000000-PasskeyChallengeClientKey';
 import { SyncJobState1797000000000 } from '../migrations/1797000000000-SyncJobState';
+import { BitcoinSync1797000100000 } from '../migrations/1797000100000-BitcoinSync';
+import { BitcoinOutgoing1797000600000 } from '../migrations/1797000600000-BitcoinOutgoing';
 import { PriceSync1798000000000 } from '../migrations/1798000000000-PriceSync';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
@@ -10,5 +12,7 @@ export const WALLET_MIGRATIONS = [
   BitcoinPreparedPayment1795824000000,
   PasskeyChallengeClientKey1796000000000,
   SyncJobState1797000000000,
+  BitcoinSync1797000100000,
+  BitcoinOutgoing1797000600000,
   PriceSync1798000000000,
 ];

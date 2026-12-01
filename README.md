@@ -112,15 +112,13 @@ lookups, database access, and outbound requests. `PUT /v1/wallet/addresses` chec
 session it answers 401. After the session check, the refusal comes before body validation, lookups, database access,
 and outbound requests. The `/v1/wallet/bitcoin/:blockchain/*` routes check the family first: while `bitcoin` is off
 they answer 403 even without a session or with an invalid one, and no session lookup happens. The body parsers run
-before any of these checks. On every route except `POST /v1/wallet/esplora/:blockchain/tx`, a JSON
-(`application/json`) or form (`application/x-www-form-urlencoded`) body that cannot be parsed is answered with 400,
-and one larger than 1 MB with 413 `PayloadTooLarge`. A body of any other content type, or without a content type, is
-not read by these parsers and gets neither answer, whatever its size. `POST /v1/wallet/esplora/:blockchain/tx` is
-chosen by its URL alone, whatever its content type: its body is read raw up to 10 MB, is never parsed as JSON, and
-answers 413 `PayloadTooLarge` only above 10 MB.
+before any of these checks. On every route, a JSON (`application/json`) or form
+(`application/x-www-form-urlencoded`) body that cannot be parsed is answered with 400, and one larger than 1 MB with 413
+`PayloadTooLarge`. A body of any other content type, or without a content type, is not read by these parsers and gets
+neither answer, whatever its size.
 The routes per family:
 
-- `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`, `POST /v1/wallet/esplora/:blockchain/tx`,
+- `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
   `PUT /v1/wallet/addresses` with chain `bitcoin`, and every `/v1/wallet/bitcoin/:blockchain/*` route (`account`,
   `balance-history`, `fees`, `prepare`, `submit`). The Esplora and Bitcoin routes belong to this family for every blockchain id (`Bitcoin`,
   `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before the upstream lookup, so an id
@@ -149,7 +147,9 @@ The app and @dfx.swiss/wallet read every address, UTXO, transaction, and fee thr
 of the public passthrough is `WalletApi.esplora` of @dfx.swiss/core, documented with `blocks/tip/height`; neither the
 app nor @dfx.swiss/wallet calls it. The checks run in this order: family (403 `WalletFamilyDisabled`), upstream (404
 `EsploraNotConfigured`), path and query shape (400 `EsploraPathInvalid`), allowlist (403 `EsploraPathNotAllowed`); an
-allowlisted path with a query answers 400 `EsploraPathInvalid`. `POST /v1/wallet/esplora/:blockchain/tx` is unchanged.
+allowlisted path with a query answers 400 `EsploraPathInvalid`. There is no raw broadcast route: a signed transaction
+goes out only through `POST /v1/wallet/bitcoin/:blockchain/submit` and the sync service (step 6 of
+docs/sync-migration-plan.md).
 
 ## BTC price history
 
@@ -319,7 +319,10 @@ a body of another content type is not read by the parser and is not checked for 
 and any Esplora request. While it is on, every route requires a wallet session (`Authorization: Bearer <token>`).
 `:blockchain` is `Bitcoin`, `BitcoinTestnet4`, or `BitcoinRegtest`, and only when its Esplora upstream is configured:
 `ESPLORA_BASE_URLS` for the first two, `ESPLORA_REGTEST_URL` for regtest, which is never available on `prd`. Any other
-or unconfigured id answers 404 `EsploraNotConfigured`, like the Esplora proxy. Wallet addresses must be P2WPKH on that
+or unconfigured id answers 404 `EsploraNotConfigured`, like the Esplora proxy. `prepare` and `submit` read and write
+only the database (step 6 of docs/sync-migration-plan.md): there `:blockchain` is any of the three ids, `BitcoinRegtest`
+only on `stg`, `dev`, and `loc`; any other id answers 404 `EsploraNotConfigured` as well, and a known id the sync
+service does not sync answers 503 `ChainSyncStale`. Wallet addresses must be P2WPKH on that
 network (`bc1q`, `tb1q`, `bcrt1q`); bech32 addresses are accepted in all lower or all upper case and are returned in
 lower case. All amounts are integer sats.
 
@@ -350,6 +353,13 @@ bech32 address in upper and lower case) are merged. Response 200:
 - `tipHeight`, `historyLimit`, and `historyComplete`. History is bounded, not paginated: it holds each address's first
   Esplora page (25 confirmed plus the unconfirmed transactions), merged and cut at `historyLimit`. `historyComplete` is
   `false` when older transactions exist.
+- `outgoing[]`: the wallet account's submitted transactions of this blockchain (from the database), those not final
+  yet and those that became final in the last 7 days, newest first, at most 50: `{ txid, prepareId, status, amount,
+fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, reason }`. `status` is `queued` (the
+  sync service has not sent it yet), `broadcast` (the node took it), `confirmed` (in a block; back to `broadcast` if a
+  reorg removes the block), `rejected` (the node refused it, for example because its inputs were spent elsewhere), or
+  `failed` (not sent within 24 hours); `reason` is the node's reason for `rejected` and `failed`. Show a `queued` or
+  `broadcast` transaction as pending until `history` has it: its inputs are reserved, and prepare does not spend them.
 
 Errors:
 
@@ -474,35 +484,38 @@ estimate for the signed transaction.
 Response 201: `{ prepareId, expiresAt, blockchain, psbt, txid, destination, amount, fee, feeRate, change,
 changeAddress, changeAddedToFee, vsize, rbf, totalInput, uneconomicalUtxos, oversizedUtxos, inputs[], outputs[] }`.
 `psbt` is an unsigned BIP-174 PSBT in base64, version 2, lock time 0; every input carries `witnessUtxo`,
-`nonWitnessUtxo` (the previous transaction without witness data, read from Esplora `tx/:txid/hex` once per txid), and
-no BIP-32 derivation. With `nonWitnessUtxo` the device can check each input amount against the txid instead of
-trusting it; with DFXswiss/packages#278, @dfx.swiss/wallet refuses an input without it. The witness is left out
-because neither the txid nor the outputs depend on it.
+`nonWitnessUtxo` (the previous transaction without witness data, as the sync service stored it), and no BIP-32
+derivation. With `nonWitnessUtxo` the device can check each input amount against the txid instead of trusting it;
+with DFXswiss/packages#278, @dfx.swiss/wallet refuses an input without it. The witness is left out because neither the
+txid nor the outputs depend on it.
 
-Each previous transaction is read once per txid. It must have the requested txid, and for every input spending it,
-output `vout` must pay exactly the UTXO's value to the wallet address's script; else 502 `OutboundRequestFailed`.
-Two bounds apply; an input that would exceed one is left out and the selection runs again, `oversizedUtxos` counting
-the inputs left out:
+Prepare reads only the database, which the sync service fills (docs/sync-migration-plan.md, 1.5): the unspent outputs
+of the addresses (`btc_utxo`), their previous transactions (`btc_transaction`), and, for `feeRate`, the fee estimates
+(`btc_fee_estimate`). It adds every address and `changeAddress` to the addresses the sync service watches. It answers
+409 `AccountSyncPending` while one of `addresses` is not synced yet (new, being synced again after a reorg, or failed
+last time), and 503 `ChainSyncStale` while the sync service has no chain tip of the last 60 seconds or its Electrum
+index is more than 2 blocks behind its node; both carry `Retry-After: 5`. Outputs that an unconfirmed transaction
+spends are not used, and neither are the inputs of an unexpired, unsubmitted prepared payment or of a submitted
+transaction that is `queued` or `broadcast`: reading the free outputs and storing the prepared payment happen in one
+database transaction under a lock per blockchain, so two prepares never spend the same output.
 
-- Bytes read: the answers, witness included, may add up to 4,000,000 bytes per prepare (the largest transaction a
-  block can hold; its hex answer fits within the 10 MiB Esplora response limit). An answer is counted once it
-  arrived; the txid whose answer passes the bound, and every txid not read yet once it is reached, cannot be used. Up
-  to 4 answers are read at a time, so a prepare can download up to 4 answers of up to 10 MiB each beyond the bound.
-- Bytes carried: the PSBT carries a copy of a previous transaction, without witness data, for every input that spends
-  it. These copies may add up to 600,000 bytes, which keeps a signed PSBT of up to 200 inputs within the `psbt` limit
-  of `submit` (1,000,000 base64 characters). While the selected inputs exceed this, the input with the largest
-  previous transaction is left out.
+Each previous transaction must be stored, have the requested txid, and for every input spending it, output `vout` must
+pay exactly the output's value to the wallet address's script; else 409 `AccountSyncPending` (the sync service is in
+the middle of an update). The PSBT carries a copy of a previous transaction, without witness data, for every input
+that spends it. These copies may add up to 600,000 bytes, which keeps a signed PSBT of up to 200 inputs within the
+`psbt` limit of `submit` (1,000,000 base64 characters). While the selected inputs exceed this, the input with the
+largest previous transaction is left out and the selection runs again, `oversizedUtxos` counting the inputs left out.
 
-So anyone who pays a wallet from large transactions, witness-heavy ones included, cannot block it: `"max"` spends
-every UTXO that can be used, and a fixed amount uses others when they suffice. When the UTXOs that can be used cannot
-pay the amount, the answer is 422 `PsbtTooLarge`. Nothing is stored in these cases. The stored prepared payment keeps
-the PSBT without the previous transactions.
+So anyone who pays a wallet from large transactions cannot block it: `"max"` spends every UTXO that can be used, and a
+fixed amount uses others when they suffice. When the UTXOs that can be used cannot pay the amount, the answer is 422
+`PsbtTooLarge`. Nothing is stored in these cases. The stored prepared payment keeps the PSBT without the previous
+transactions.
 
 Each wallet account may send 10 prepares per minute (a sliding window, in each running instance, like
-`balance-history`); the next one answers 429 `PrepareRateLimited` before any Esplora request. Every request that
-passes the session check and the JSON type check uses this budget, also one that then fails. An account that already
-has 20 unexpired, unsubmitted prepared payments is refused with 429 `PrepareRateLimited` after the request checks and
-before any Esplora request as well.
+`balance-history`); the next one answers 429 `PrepareRateLimited` before any database read. Every request that passes
+the session check and the JSON type check uses this budget, also one that then fails. An account that already has 20
+unexpired, unsubmitted prepared payments is refused with 429 `PrepareRateLimited` after the request checks, and again
+under the lock when the payment is stored.
 
 `inputs[]` are `{ txid, vout, value, address }` in transaction order; the device signs input `i` with the key of
 `inputs[i].address`. `outputs[]` are `{ address, value, kind }` in transaction order, `kind` being `destination` or
@@ -523,15 +536,20 @@ Errors:
 - 400 `FeeRateChoiceInvalid`: none or both of `feeRate` and `feeRateSatPerVb`, a `feeRate` other than `fast`,
   `normal`, `slow` (for example `"instant"`), or a `feeRateSatPerVb` that is not an integer from 1 to 1000 (for
   example `0`, `1001`, `1.5`).
-- 404 `EsploraNotConfigured`: unknown or unconfigured `:blockchain`.
+- 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
+- 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet, or a stored previous transaction
+  does not match its output.
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`, `PsbtTooLarge` (the
-  UTXOs that can be used within the bounds on previous transactions cannot pay the amount).
+  UTXOs that can be used within the bound on previous transactions cannot pay the amount).
 - 429 `PrepareRateLimited`: 20 unexpired, unsubmitted prepared payments per wallet, or 10 prepares in the last minute
   from the wallet account to this instance.
-- 502 `OutboundRequestFailed`: Esplora failed or answered something malformed, including a previous transaction that
-  does not match its input.
-- 503 `FeeEstimatesUnavailable`: `feeRate` was chosen and no estimate is available (see `GET fees`).
+- 503 `ChainSyncStale` (with `Retry-After`): no chain tip of the sync service in the last 60 seconds, or its index more
+  than 2 blocks behind its node.
+- 503 `FeeEstimatesStale` (with `Retry-After`): `feeRate` was chosen and the stored estimates are missing or older than
+  2 minutes.
+- 503 `FeeEstimatesUnavailable`: `feeRate` was chosen and the stored estimates have none; `BitcoinTestnet4` and
+  `BitcoinRegtest` use the fallback rates of `GET fees` outside `prd`.
 
 ### `POST submit`
 
@@ -543,19 +561,29 @@ cover, so the txid is equal exactly when the transaction spends the prepared inp
 prepared sequence, version, and lock time. Because the txid says nothing about signatures, every input must also be a
 complete P2WPKH spend of the prepared input: an empty script signature and a witness of exactly two items, a non-empty
 signature of at most 73 bytes and a compressed public key whose P2WPKH script is the script of the prepared input's
-`address`. This is checked right after the txid, before the repeat and expiry checks. The transaction is then broadcast
-through Esplora. The broadcast counts as done only when Esplora answers 2xx with a body that is exactly the prepared
-`txid` (surrounding whitespace ignored). Any other 2xx body (empty, HTML, JSON, another txid) answers 502
-`OutboundRequestFailed`, and the prepared payment stays submittable.
+`address`. This is checked right after the txid, before the repeat and expiry checks.
 
-Response 200: `{ txid, prepareId, alreadySubmitted }`. Repeating a submit of the same signed transaction answers the
-same `txid` with `alreadySubmitted: true` and does not broadcast again; so does a first submit when the node already
-knows the transaction. A repeat with the unsigned transaction or an incomplete witness answers 400
-`TransactionNotSigned`, never `alreadySubmitted: true`.
+The service does not send the transaction itself (docs/architecture-rule.md). In one database transaction it writes the
+signed transaction to the outbox `btc_outgoing_transaction` (status `queued`), marks the prepared payment submitted,
+and notifies the sync service, which sends it with Electrum `blockchain.transaction.broadcast` through DFX's own
+electrs to its node. The request then waits up to 5 seconds on the database for the first result:
 
-Prepared payments are deleted once they expired more than 24 hours ago. The delete runs in every prepare, in every
-submit before the lookup, and once an hour in each running instance, so a payment is gone at the latest about 25 hours
-after it expired even without further requests. After that, its `prepareId` answers 404 `PrepareNotFound`.
+- 200 `{ txid, prepareId, status: "broadcast", alreadySubmitted }`: the node took the transaction (or already had it);
+  `status` is `confirmed` once it is in a block.
+- 202 `{ txid, prepareId, status: "queued", alreadySubmitted }`: not sent yet (the sync service is busy, cannot reach
+  electrs, or the node did not answer). The sync service keeps trying, with growing pauses up to 5 minutes, for 24
+  hours; follow the status in `outgoing` of `POST account`.
+- 422 `BroadcastRejected`: the node refused the transaction (for example, its inputs were spent elsewhere, or the fee
+  is too low); the reason is in `outgoing`. Prepare a new payment; its inputs are free again.
+- 502 `BroadcastFailed`: the transaction could not be sent within 24 hours.
+
+A repeated submit of the same payment queues nothing again: it answers the status of the queued transaction with
+`alreadySubmitted: true`, also after the prepared payment expired. A repeat with the unsigned transaction or an
+incomplete witness answers 400 `TransactionNotSigned`, never `alreadySubmitted: true`.
+
+Prepared payments are deleted once they expired more than 24 hours ago. The delete runs in every prepare and once an
+hour in each running instance, so a payment is gone at the latest about 25 hours after it expired even without further
+requests. After that, its `prepareId` answers 404 `PrepareNotFound`; its transaction stays in `outgoing`.
 
 Errors:
 
@@ -567,14 +595,12 @@ Errors:
 - 400 `TransactionNotSigned`: an input is no complete P2WPKH spend of the prepared input (no witness, a witness not of
   two items, an empty or longer than 73-byte signature, a public key that is not compressed or not the key of the
   prepared input's address), also on a repeat after a successful submit; or the PSBT cannot be finalized.
-- 404 `EsploraNotConfigured`: unknown or unconfigured `:blockchain`.
+- 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id.
-- 410 `PrepareExpired`.
+- 410 `PrepareExpired`: the prepared payment expired before it was submitted.
 - 413 `PayloadTooLarge`: JSON or form request body larger than 1 MB.
 - 422 `TransactionMismatch`: the transaction's txid differs from the prepared one.
-- 422 `BroadcastRejected`: the node refused the transaction; the prepared payment stays submittable until it expires.
-- 502 `OutboundRequestFailed`: Esplora failed, or answered 2xx without exactly the prepared txid; the prepared payment
-  stays submittable until it expires.
+- 422 `BroadcastRejected`, 502 `BroadcastFailed`: see above.
 
 ## Spark addresses
 
