@@ -1,6 +1,11 @@
 import { AddressInfo, Server, Socket, createServer } from 'node:net';
+import { parseHeader } from '../../../src/sync/bitcoin/chain-data';
 
 type Handler = (params: unknown[], socket: Socket) => unknown;
+
+/** The genesis header the mock serves by default, and its hash. */
+export const MOCK_GENESIS_HEX = '00'.repeat(80);
+export const MOCK_GENESIS_HASH = parseHeader(MOCK_GENESIS_HEX).hash;
 
 /**
  * An Electrum server for tests: newline-delimited JSON-RPC over TCP on 127.0.0.1. Methods answer from `handlers`;
@@ -18,6 +23,7 @@ export class ElectrumMock {
   handlers: Record<string, Handler> = {
     'server.version': () => ['mock', '1.4'],
     'server.ping': () => null,
+    'blockchain.block.header': () => MOCK_GENESIS_HEX,
     'blockchain.headers.subscribe': () => this.tip,
     'blockchain.scripthash.subscribe': ([hash], socket) => {
       const set = this.subscribers.get(hash as string) ?? new Set<Socket>();

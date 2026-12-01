@@ -47,6 +47,7 @@ export function bitcoinModule(
       const connection = new ElectrumConnection(
         blockchain,
         chain.electrum,
+        chain.genesisHash,
         sync,
         log,
         metrics,

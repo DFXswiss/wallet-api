@@ -5,7 +5,7 @@ import {
   RESUBSCRIBE_BATCH,
 } from '../../../src/sync/bitcoin/electrum-connection';
 import { SyncMetrics } from '../../../src/sync/metrics';
-import { ElectrumMock } from '../support/electrum-mock';
+import { ElectrumMock, MOCK_GENESIS_HASH } from '../support/electrum-mock';
 import { MemoryLogger } from '../support/fakes';
 
 const FAST = { requestTimeoutMs: 300, pingIntervalMs: 30, minBackoffMs: 10, maxBackoffMs: 40 };
@@ -28,10 +28,11 @@ describe('ElectrumConnection (Electrum mock)', () => {
   const metrics = new SyncMetrics();
   const log = new MemoryLogger();
 
-  const build = (options = FAST, connector = socketConnector) =>
+  const build = (options = FAST, connector = socketConnector, genesis = MOCK_GENESIS_HASH) =>
     new ElectrumConnection(
       'BitcoinRegtest',
       { host: '127.0.0.1', port: mock.port },
+      genesis,
       { onStatus: (hash, status) => statuses.push([hash, status]), onHeader: (height) => headers.push(height) },
       log,
       metrics,
@@ -52,12 +53,13 @@ describe('ElectrumConnection (Electrum mock)', () => {
     await mock.close();
   });
 
-  it('says hello with server.version, subscribes to headers, and keeps the tip', async () => {
+  it('says hello with server.version, checks the genesis header, subscribes to headers, and keeps the tip', async () => {
     expect(connection.connected).toBe(false);
     connection.start();
     await until(() => connection.connected);
-    expect(mock.calls.slice(0, 2)).toEqual([
+    expect(mock.calls.slice(0, 3)).toEqual([
       { method: 'server.version', params: ['wallet-sync', '1.4'] },
+      { method: 'blockchain.block.header', params: [0] },
       { method: 'blockchain.headers.subscribe', params: [] },
     ]);
     expect(connection.tip?.height).toBe(100);
@@ -159,17 +161,62 @@ describe('ElectrumConnection (Electrum mock)', () => {
     await until(() => connection.connected);
   });
 
-  it('does not reconnect when a resubscription fails on an open connection', async () => {
+  it('never uses a server of another chain, also after a reconnect', async () => {
+    const wrong = build(FAST, socketConnector, 'ff'.repeat(32));
+    try {
+      wrong.start();
+      await until(() => mock.connections >= 2);
+      expect(wrong.connected).toBe(false);
+      expect(mock.calls.map((call) => call.method)).not.toContain('blockchain.headers.subscribe');
+      // The logger is shared by the tests of this file; one of its entries is the refused chain.
+      expect(
+        log.entries.some(
+          (entry) =>
+            entry.message === 'Electrum connect failed' &&
+            String(entry.fields.error).includes('Electrum serves another chain than BitcoinRegtest'),
+        ),
+      ).toBe(true);
+      await expect(wrong.request('server.ping')).rejects.toThrow('not connected');
+    } finally {
+      await wrong.stop();
+    }
+  });
+
+  it('counts a scripthash as subscribed only when the server confirmed it', async () => {
     connection.start();
     await until(() => connection.connected);
-    await connection.subscribe(['aa']);
-    mock.handlers['blockchain.scripthash.subscribe'] = () => {
-      throw new Error('busy');
+    const original = mock.handlers['blockchain.scripthash.subscribe'];
+    mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) => {
+      if (params[0] === 'cc') {
+        throw new Error('busy');
+      }
+      return original(params, socket);
+    };
+    await expect(connection.subscribe(['dd', 'cc'])).rejects.toThrow('1 of 2 scripthash subscriptions failed');
+    expect(connection.isSubscribed('dd')).toBe(true);
+    expect(connection.isSubscribed('cc')).toBe(false);
+    expect(connection.subscribed).toBe(1);
+  });
+
+  it('treats a failed resubscription as a lost connection and reconnects until every scripthash is watched', async () => {
+    connection.start();
+    await until(() => connection.connected);
+    await connection.subscribe(['aa', 'bb']);
+    const original = mock.handlers['blockchain.scripthash.subscribe'];
+    let refuse = true;
+    mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) => {
+      if (refuse && params[0] === 'bb') {
+        throw new Error('busy');
+      }
+      return original(params, socket);
     };
     mock.dropAll();
-    await until(() => mock.connections === 2 && connection.connected);
-    await until(() => log.messages('warn').includes('Electrum connect failed'));
-    expect(connection.connected).toBe(true);
+    await until(() => mock.connections >= 3);
+    expect(log.messages('warn')).toContain('Electrum connect failed');
+    expect(connection.isSubscribed('bb')).toBe(false);
+    refuse = false;
+    await until(() => connection.connected && connection.isSubscribed('bb'));
+    expect(connection.isSubscribed('aa')).toBe(true);
   });
 
   it('stops during the handshake without keeping the connection', async () => {
@@ -214,6 +261,7 @@ describe('ElectrumConnection (Electrum mock)', () => {
     const defaults = new ElectrumConnection(
       'Bitcoin',
       { host: '127.0.0.1', port: 1 },
+      MOCK_GENESIS_HASH,
       { onStatus: () => undefined, onHeader: () => undefined },
       log,
       metrics,

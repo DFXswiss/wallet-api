@@ -1,4 +1,10 @@
+import { GENESIS_HASHES } from '../../../src/sync/bitcoin/bitcoin-config';
 import { bitcoinJobName, bitcoinModule } from '../../../src/sync/bitcoin/bitcoin-module';
+import { parseHeader } from '../../../src/sync/bitcoin/chain-data';
+
+/** The genesis block header of Bitcoin Core's regtest. */
+const REGTEST_GENESIS_HEX =
+  '0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4adae5494dffff7f2002000000';
 import { readSyncConfig } from '../../../src/sync/config';
 import { SyncDatabase } from '../../../src/sync/database';
 import { SyncMetrics } from '../../../src/sync/metrics';
@@ -35,6 +41,9 @@ describe('bitcoinModule', () => {
 
   it('builds the jobs of each blockchain and its Electrum connection', async () => {
     const mock = new ElectrumMock();
+    // The genesis header of regtest, so the connection accepts the mock as a regtest server.
+    expect(parseHeader(REGTEST_GENESIS_HEX).hash).toBe(GENESIS_HASHES.BitcoinRegtest);
+    mock.handlers['blockchain.block.header'] = () => REGTEST_GENESIS_HEX;
     const port = await mock.listen();
     const { value, triggered } = context({
       SYNC_BITCOIN_BLOCKCHAINS: 'BitcoinRegtest',
@@ -60,7 +69,7 @@ describe('bitcoinModule', () => {
       expect(triggered).toContain('bitcoin.BitcoinRegtest.tip');
       mock.notify('aa', 'bb');
       // Every job reaches its part of the sync over the one connection (this mock knows neither headers nor fees).
-      await expect(module.jobs[0].run()).rejects.toThrow('unknown blockchain.block.header');
+      await expect(module.jobs[0].run()).rejects.toThrow('unknown blockchain.block.headers');
       await expect(module.jobs[1].run()).rejects.toThrow('unknown blockchain.estimatefee');
       await expect(module.jobs[2].run()).resolves.toBeUndefined();
       expect(module.checks?.()).toEqual([

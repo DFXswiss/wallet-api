@@ -83,11 +83,14 @@ to Bitcoin Core, no `rpcauth` user, and no port of the node. electrs answers eve
 and broadcasts it passes on to its node with its own cookie. The methods used are listed in `ELECTRUM_METHODS`
 (`src/sync/bitcoin/bitcoin-chain-sync.ts`).
 
-- **Electrum**, one TCP connection: `server.version`, then `server.ping` as keep-alive and
-  `blockchain.headers.subscribe`. A lost connection is opened again with exponential backoff; every known scripthash is
-  subscribed again, and each status hash is compared with the stored one (`btc_watched_address.electrum_status`).
-  Only addresses whose status changed are read again. Once per process the genesis header (`blockchain.block.header`
-  at height 0) must be the configured network's.
+- **Electrum**, one TCP connection: `server.version`, then the genesis header (`blockchain.block.header` at height 0)
+  must be the configured network's, on every connect; a server of another chain is never used, so no job writes
+  anything from it. Then `blockchain.headers.subscribe` and `server.ping` as keep-alive. A lost connection is opened
+  again with exponential backoff; every wanted scripthash is subscribed again, and each status hash is compared with
+  the stored one (`btc_watched_address.electrum_status`). Only addresses whose status changed are read again. A
+  scripthash counts as subscribed only once the server confirmed it on the current connection; a failed subscription
+  fails the address run (it is tried again on the next), and a failed resubscription after a connect counts as a lost
+  connection (closed and opened again, with growing backoff).
 - **Tip and node height.** `btc_chain_tip` holds the tip of the index (`height`, `hash`) and the height of its node
   (`node_height`). Electrum has no method for the node's height, so it is measured through electrs: the coinbase of
   the index tip (`blockchain.transaction.id_from_pos`) is read verbose (`blockchain.transaction.get`, which electrs
@@ -101,7 +104,9 @@ and broadcasts it passes on to its node with its own cookie. The methods used ar
   `nonWitnessUtxo`). One database transaction writes `btc_transaction` (without witness), `btc_address_transaction`
   (received and sent per address), `btc_utxo` (an output spent by an unconfirmed transaction stays, with
   `spent_by_txid`), and the status and balances of the address. A mempool transaction that no address shows any more is
-  marked `dropped`. An address that failed is tried again on the next run.
+  marked `dropped`. An address that failed is tried again on the next run. A row that is no address of the
+  blockchain's network is marked `error` (`not an address of <blockchain>`, no scripthash), left out, and not tried
+  again; it never stops the other addresses.
 - **Blocks and reorgs.** `btc_block` keeps hash and time per height: the newest `SYNC_BITCOIN_REORG_DEPTH` blocks
   (from `blockchain.block.headers`) and the heights of the transactions (from `blockchain.block.header`). On every tip
   run the stored hashes are compared with the server's headers from the top down; on a mismatch everything above the

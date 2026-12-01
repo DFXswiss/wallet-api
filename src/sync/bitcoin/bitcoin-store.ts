@@ -248,9 +248,12 @@ export class BitcoinStore {
     return this.addresses('true', []);
   }
 
-  /** Addresses that need a sync: new, rolled back, or failed last time (tried again on every run). */
+  /**
+   * Addresses that need a sync: new, rolled back, or failed last time (tried again on every run). An address refused as
+   * no address of this network (`error` without scripthash) is not tried again; it stays visible as an error.
+   */
   pendingAddresses(): Promise<WatchedAddress[]> {
-    return this.addresses(`"status" <> 'synced' OR "scripthash" IS NULL`, []);
+    return this.addresses(`"status" <> 'synced' AND NOT ("status" = 'error' AND "scripthash" IS NULL)`, []);
   }
 
   addressesByScripthash(scripthashes: readonly string[]): Promise<WatchedAddress[]> {

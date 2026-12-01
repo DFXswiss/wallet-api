@@ -92,7 +92,6 @@ export class BitcoinChainSync {
   private readonly notified = new Map<string, string | null>();
   private readonly descriptors = new Map<string, WalletDescriptor>();
   private loadedAll = false;
-  private networkChecked = false;
   private index: { indexHeight: number; nodeHeight: number | null; lagBlocks: number | null } | undefined;
   private readonly lock = new Mutex();
 
@@ -143,7 +142,6 @@ export class BitcoinChainSync {
       this.index = undefined;
       throw new Error(`${this.blockchain} Electrum not connected`);
     }
-    await this.checkNetwork();
     const tipHash = parseHeader(tip.hex).hash;
     const nodeHeight = await this.nodeHeight(tip.height);
     await this.lock.run(async () => {
@@ -191,18 +189,6 @@ export class BitcoinChainSync {
     return lagBlocks > this.settings.maxIndexLag
       ? { name, status: 'degraded', reason: 'index behind node', indexHeight, nodeHeight, lagBlocks }
       : { name, status: 'ok', indexHeight, nodeHeight, lagBlocks };
-  }
-
-  /** The Electrum server must serve the configured network: its genesis header is checked once. */
-  private async checkNetwork(): Promise<void> {
-    if (this.networkChecked) {
-      return;
-    }
-    const genesis = (await this.header(0)).hash;
-    if (genesis !== this.chain.genesisHash) {
-      throw new Error(`Electrum serves another chain than ${this.blockchain} (genesis ${genesis})`);
-    }
-    this.networkChecked = true;
   }
 
   private async nodeHeight(indexHeight: number): Promise<number | null> {
@@ -349,22 +335,54 @@ export class BitcoinChainSync {
   private async syncChangedAddresses(): Promise<{ failed: number; descriptorUsed: boolean }> {
     const statuses = new Map(this.notified);
     this.notified.clear();
-    const rows = this.loadedAll ? await this.store.pendingAddresses() : await this.store.allAddresses();
-    this.loadedAll = true;
-    const loaded = new Set(rows.map((row) => row.address));
-    const notifiedRows = await this.store.addressesByScripthash([...statuses.keys()]);
-    rows.push(...notifiedRows.filter((row) => !loaded.has(row.address)));
+    try {
+      return await this.syncAddressRows(statuses);
+    } catch (error) {
+      // Nothing of this run is lost: its notifications are compared again on the next run.
+      statuses.forEach((status, hash) => {
+        if (!this.notified.has(hash)) {
+          this.notified.set(hash, status);
+        }
+      });
+      throw error;
+    }
+  }
 
-    for (const row of rows) {
+  private async syncAddressRows(
+    statuses: Map<string, string | null>,
+  ): Promise<{ failed: number; descriptorUsed: boolean }> {
+    const loaded = this.loadedAll ? await this.store.pendingAddresses() : await this.store.allAddresses();
+    const names = new Set(loaded.map((row) => row.address));
+    const notifiedRows = await this.store.addressesByScripthash([...statuses.keys()]);
+    const candidates = [...loaded, ...notifiedRows.filter((row) => !names.has(row.address))];
+
+    // An address that is no address of this network is marked as an error and left out; it never stops the others.
+    const rows: WatchedAddress[] = [];
+    for (const row of candidates) {
       if (row.scripthash === null) {
-        row.scripthash = scripthash(addressScript(row.address, this.chain.network));
-        await this.store.setScripthash(row.address, row.scripthash);
+        let hash: string;
+        try {
+          hash = scripthash(addressScript(row.address, this.chain.network));
+        } catch {
+          this.log.warn('address refused', { blockchain: this.blockchain, reason: 'not an address of this network' });
+          this.metrics.inc('wallet_sync_bitcoin_address_syncs_total', 'Address syncs by result.', {
+            ...this.labels,
+            result: 'invalid',
+          });
+          await this.store.markAddressError(row.address, new Error(`not an address of ${this.blockchain}`));
+          continue;
+        }
+        row.scripthash = hash;
+        await this.store.setScripthash(row.address, hash);
       }
+      rows.push(row);
     }
     const unsubscribed = rows
       .map((row) => row.scripthash as string)
       .filter((hash) => !this.electrum.isSubscribed(hash));
+    // Throws when a subscription failed; the next run loads and subscribes the rows again.
     (await this.electrum.subscribe(unsubscribed)).forEach((status, hash) => statuses.set(hash, status));
+    this.loadedAll = true;
 
     const changed = rows.filter(
       (row) =>
