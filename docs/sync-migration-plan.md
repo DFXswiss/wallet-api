@@ -375,19 +375,18 @@ are opened together with it and released after it.
 | 10   | packages                     | `@dfx.swiss/wallet` without other data paths: `EsploraClient`, `DfxData`, `PricePolicy`, `Blocklists.refresh` over `WalletDataApi`, and `PasskeyAuth` removed or rebuilt on `WalletApi`; `WalletDataApi`/`EsploraApi` and `PasskeyApi` of `@dfx.swiss/core` removed after their last user. Breaking change, new version.                                                                                                                                                                                                                                                                                                                                                                               | C1 to C6            |
 | 11   | app                          | Pin the release of step 10; no other change expected, since the app's wallet already uses only `WalletApi`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | -                   |
 
-**Step 6 and step 3, shared tables.** Step 6 is built on step 2 next to step 3 (#43). It adds only
+**Step 6 and step 3, shared tables.** Step 6 was built on step 2 next to step 3. It adds only
 `btc_outgoing_transaction` (migration `1797000600000-BitcoinOutgoing`; step 3 adds none, step 4 uses `1798000000000`)
 and reads the tables of step 2 as they are. It writes `btc_watched_address` the way step 3 does
 (`INSERT ... ON CONFLICT DO UPDATE SET last_requested_at`), within the grants of step 2. Sending has its own files
-(`src/bitcoin/bitcoin-send.*`); `prepare` and `submit` left `BitcoinService` and `BitcoinController`, which keep
-`account` and `fees` for step 3. In `BitcoinController` step 6 changes only `account`: it adds `outgoing`, the
-account's transactions of the outbox (`BitcoinSendService.outgoing`). When step 3 (`ChainService.account`) and step 6
-meet, `account` keeps `outgoing`, and the balance leaves the inputs of `queued` and `broadcast` transactions out of the
-spendable amount until the chain sync shows the spend (`btc_utxo.spent_by_txid`). Sending resolves the blockchain by
-the rule of step 3 (`chainNetwork`: a known network, `BitcoinRegtest` only on stg, dev, and loc, else 404
-`EsploraNotConfigured`); a known network the sync service does not sync has no tip row and answers 503
-`ChainSyncStale`. Once both are merged, `sendNetwork` and `decodeSpendingAddresses` give way to `chainNetwork` and
-`decodeWalletAddresses` of step 3.
+(`src/bitcoin/bitcoin-send.*`). With both steps `BitcoinService` is gone: `account`, `fees`, and `descriptor` are in
+`BitcoinController` over `ChainService`, `prepare` and `submit` in `BitcoinSendController`. `account` answers
+`outgoing`, the account's transactions of the outbox (`BitcoinSendService.outgoing`), and its `utxos` leave the inputs
+of `queued` and `broadcast` transactions out until the chain sync shows the spend (`btc_utxo.spent_by_txid`); the
+balance stays the chain's. Sending resolves the blockchain with `chainNetwork` of step 3 (a known network,
+`BitcoinRegtest` only on stg, dev, and loc, else 404 `EsploraNotConfigured`) and decodes the spending addresses with
+`decodeWalletAddresses`; a known network the sync service does not sync has no tip row and answers 503
+`ChainSyncStale`.
 
 Steps 1b, 4, 7, 8, and 10 do not depend on each other or on 2 and 3, and can run in parallel. Step 5 needs 3 and 4;
 step 6 needs 2 and 3; step 9 needs 3 to 8. On `prd`, steps 3 and 6 go live only with 1b measured and accepted (2.2)

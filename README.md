@@ -353,7 +353,9 @@ for it and answered as `syncing` with no balance; their data follows within seco
 - `syncedAt`: the oldest sync time of the addresses (ISO), null while an address was never synced.
 - `complete`: true when every address is synced at the current tip and the chain index is at most 2 blocks behind its
   node; false while addresses sync or the index catches up. The answer is then the last synced state.
-- `utxos[]`: `{ txid, vout, value, address, confirmed, height, confirmations }`, unconfirmed first. A zero-value UTXO is
+- `utxos[]`: `{ txid, vout, value, address, confirmed, height, confirmations }`, unconfirmed first. An input of a
+  `queued` or `broadcast` transaction of `outgoing` is left out until the chain sync shows its spend; `balance` stays the
+  chain's. A zero-value UTXO is
   listed with `value: 0`; it is valid on chain, anyone can send one to a known address, and prepare never spends it.
 - `history[]`: `{ txid, confirmed, height, time, confirmations, netAmount, fee, direction }`, unconfirmed first, then
   newest first. `netAmount` is what the given addresses received minus what they spent, so an outgoing payment

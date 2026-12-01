@@ -1,17 +1,21 @@
 import * as btc from '@scure/btc-signer';
 import { randomUUID } from 'node:crypto';
 import { MAX_LIVE_PREPARES, PREPARE_RETENTION_MS, PREPARE_TTL_MS } from '../../src/bitcoin/bitcoin-limits';
-import { MAINNET_PARAMS, REGTEST_PARAMS, TESTNET_PARAMS } from '../../src/bitcoin/bitcoin-network';
+import {
+  MAINNET_PARAMS,
+  REGTEST_PARAMS,
+  TESTNET_PARAMS,
+  decodeWalletAddresses,
+} from '../../src/bitcoin/bitcoin-network';
+import { chainNetwork } from '../../src/bitcoin/chain/chain-networks';
 import { BitcoinPrepareRequestDto } from '../../src/bitcoin/bitcoin-prepare.dto';
 import {
   DEFAULT_SUBMIT_TIMING,
   MAX_FEE_AGE_MS,
   MAX_INDEX_LAG_BLOCKS,
   MAX_TIP_AGE_MS,
-  decodeSpendingAddresses,
   outgoingView,
   parseAmount,
-  sendNetwork,
   storedEstimates,
 } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
@@ -41,34 +45,35 @@ function funded(options: Parameters<typeof sendSetup>[0] = {}) {
   return { ...context, funding };
 }
 
+// Sending resolves the network and decodes the spending addresses with the functions of the read routes (step 3).
 describe('the network of a sending route', () => {
   it.each(['Litecoin', 'toString', '__proto__', 'bitcoin'])('answers 404 for %s', (blockchain) => {
-    expect(walletCode(() => sendNetwork('stg', blockchain))).toEqual({ status: 404, code: 'EsploraNotConfigured' });
+    expect(walletCode(() => chainNetwork('stg', blockchain))).toEqual({ status: 404, code: 'EsploraNotConfigured' });
   });
 
   it('never sends on regtest on prd, like the read routes', () => {
     for (const environment of ['prd', undefined, '']) {
-      expect(walletCode(() => sendNetwork(environment, 'BitcoinRegtest'))).toEqual({
+      expect(walletCode(() => chainNetwork(environment, 'BitcoinRegtest'))).toEqual({
         status: 404,
         code: 'EsploraNotConfigured',
       });
     }
     for (const environment of ['stg', 'dev', 'loc']) {
-      expect(sendNetwork(environment, 'BitcoinRegtest').blockchain).toBe('BitcoinRegtest');
+      expect(chainNetwork(environment, 'BitcoinRegtest').blockchain).toBe('BitcoinRegtest');
     }
     for (const blockchain of ['Bitcoin', 'BitcoinTestnet4']) {
-      expect(sendNetwork('prd', blockchain).blockchain).toBe(blockchain);
+      expect(chainNetwork('prd', blockchain).blockchain).toBe(blockchain);
     }
   });
 
   it('decodes 1 to 50 spending addresses and merges duplicates', () => {
-    const network = sendNetwork('stg', REGTEST);
-    expect(decodeSpendingAddresses(network, [RECEIVE, RECEIVE.toUpperCase(), CHANGE]).map((a) => a.address)).toEqual([
+    const network = chainNetwork('stg', REGTEST);
+    expect(decodeWalletAddresses(network, [RECEIVE, RECEIVE.toUpperCase(), CHANGE]).map((a) => a.address)).toEqual([
       RECEIVE,
       CHANGE,
     ]);
     for (const raw of [[], new Array(51).fill(RECEIVE), RECEIVE, [p2wpkh(1, MAINNET_PARAMS)]]) {
-      expect(walletCode(() => decodeSpendingAddresses(network, raw))).toEqual({ status: 400, code: 'AddressInvalid' });
+      expect(walletCode(() => decodeWalletAddresses(network, raw))).toEqual({ status: 400, code: 'AddressInvalid' });
     }
   });
 });

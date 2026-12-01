@@ -55,7 +55,7 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
   beforeEach(async () => {
     await source.query(
       'TRUNCATE "btc_utxo", "btc_address_transaction", "btc_transaction", "btc_watched_address", ' +
-        '"btc_wallet_descriptor", "btc_chain_tip", "btc_fee_estimate"',
+        '"btc_wallet_descriptor", "btc_chain_tip", "btc_fee_estimate", "btc_outgoing_transaction"',
     );
     environment = 'loc';
     service = build();
@@ -152,6 +152,37 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       expect(await source.query(`SELECT "wallet_account_id" FROM "btc_watched_address"`)).toEqual([
         { wallet_account_id: OTHER_ACCOUNT },
       ]);
+    });
+
+    it('leaves the inputs of queued and broadcast outgoing transactions out of the outputs (step 6)', async () => {
+      await tip(101, 101);
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status", "synced_at",
+           "synced_tip_height", "confirmed_balance", "scripthash")
+         VALUES ('BitcoinRegtest', $1, $2, 'synced', now(), 101, 6000, 'x')`,
+        [A, ACCOUNT],
+      );
+      const [queued, broadcast, rejected, free] = ['a1', 'b2', 'c3', 'd4'].map((byte) => byte.repeat(32));
+      await source.query(
+        `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height",
+           "spent_by_txid", "synced_at")
+         SELECT 'BitcoinRegtest', t, 0, $1, 1500, '00', 101, NULL, now() FROM unnest($2::text[]) AS t`,
+        [A, [queued, broadcast, rejected, free]],
+      );
+      const outgoing = (txid: string, input: string, status: string) =>
+        source.query(
+          `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs",
+             "amount", "fee", "destination", "status")
+           VALUES ('BitcoinRegtest', $1, $2, '00', $3, 1, 1, 'x', $4)`,
+          [txid, ACCOUNT, JSON.stringify([{ txid: input, vout: 0 }]), status],
+        );
+      await outgoing('e5'.repeat(32), queued, 'queued');
+      await outgoing('f6'.repeat(32), broadcast, 'broadcast');
+      await outgoing('a7'.repeat(32), rejected, 'rejected');
+      const view = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A] });
+      expect(view.utxos.map((utxo) => utxo.txid).sort()).toEqual([rejected, free].sort());
+      // The balance is the chain's; the reservation only keeps the outputs from being offered again.
+      expect(view.balance.confirmed).toBe(6000);
     });
 
     it('answers from the registered descriptors without addresses', async () => {
