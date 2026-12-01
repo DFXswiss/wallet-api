@@ -5,17 +5,19 @@ import { DataSource } from 'typeorm';
 import { REGTEST_PARAMS } from '../../../src/bitcoin/bitcoin-network';
 import { bitcoinModule } from '../../../src/sync/bitcoin/bitcoin-module';
 import { descriptorChecksum } from '../../../src/sync/bitcoin/descriptor';
-import { socketConnector } from '../../../src/sync/bitcoin/electrum-client';
+import { ElectrumClient, socketConnector } from '../../../src/sync/bitcoin/electrum-client';
 import { SyncDatabase } from '../../../src/sync/database';
 import { RunningSync, coreModule, startSync } from '../../../src/sync/sync-app';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
-import { cli, cliJson, compose, cookieFile, fundedWallet, mine, send, waitFor } from './regtest-chain';
+import { cli, cliJson, compose, fundedWallet, mine, send, waitFor } from './regtest-chain';
 
 /**
  * The Bitcoin sync against a real regtest chain: Bitcoin Core and romanz/electrs from docker-compose.yml
- * (`npm run regtest:up`), and the Postgres database of SYNC_TEST_DATABASE_URL. Covers subscriptions, history and
- * unspent outputs, previous transactions, the gap limit, a reorg, and a reconnect after an electrs restart.
+ * (`npm run regtest:up`), and the Postgres database of SYNC_TEST_DATABASE_URL. The sync service talks to electrs only.
+ * Covers the tip and the node height through electrs, fees, subscriptions, history and unspent outputs, previous
+ * transactions, a broadcast through electrs, the gap limit, a reorg, and a reconnect after an electrs restart.
+ * `bitcoin-cli` only plays the other side: the miner and the payers.
  */
 jest.setTimeout(180_000);
 
@@ -53,9 +55,8 @@ describe('Bitcoin sync against regtest (bitcoind + electrs)', () => {
         SYNC_HEALTH_HOST: '127.0.0.1',
         SYNC_HEALTH_PORT: '0',
         SYNC_BITCOIN_BLOCKCHAINS: 'BitcoinRegtest',
+        // Electrum only: the sync service has no RPC access to bitcoind.
         SYNC_BITCOINREGTEST_ELECTRUM_URL: 'tcp://127.0.0.1:60401',
-        SYNC_BITCOINREGTEST_RPC_URL: 'http://127.0.0.1:18443',
-        SYNC_BITCOINREGTEST_RPC_COOKIE_FILE: cookieFile(),
         SYNC_BITCOIN_TIP_INTERVAL_SECONDS: '1',
         SYNC_BITCOIN_ADDRESS_INTERVAL_SECONDS: '1',
         SYNC_BITCOIN_FEE_INTERVAL_SECONDS: '5',
@@ -84,26 +85,44 @@ describe('Bitcoin sync against regtest (bitcoind + electrs)', () => {
     await source?.destroy();
   });
 
-  const tip = () => one<{ height: number; hash: string }>(`SELECT * FROM "btc_chain_tip"`);
+  const tip = () => one<{ height: number; hash: string; node_height: number | null }>(`SELECT * FROM "btc_chain_tip"`);
+
+  /** Sends a raw transaction the way the sync service will (step 6): `blockchain.transaction.broadcast` at electrs. */
+  async function broadcast(hex: string): Promise<string> {
+    const client = new ElectrumClient(await socketConnector({ host: '127.0.0.1', port: 60401 }, 5000), 10_000);
+    try {
+      return await client.request<string>('blockchain.transaction.broadcast', [hex]);
+    } finally {
+      client.close();
+    }
+  }
   const nodeHeight = () => Number(cli('getblockcount'));
   const watched = (address: string) =>
     one<Record<string, unknown>>(`SELECT * FROM "btc_watched_address" WHERE "address" = $1`, [address]);
   const utxos = (address: string) =>
     source.query(`SELECT * FROM "btc_utxo" WHERE "address" = $1 ORDER BY "txid", "vout"`, [address]);
 
-  it('follows the tip of the node and stores the block headers', async () => {
+  it('follows the tip over Electrum, measures the node height through electrs, and reports health ok', async () => {
     const height = nodeHeight();
     const row = await waitFor('the tip', async () => {
       const current = await tip();
       return current?.height === height ? current : undefined;
     });
     expect(row.hash).toBe(cli('getblockhash', String(height)));
-    // The tip comes from the node, the header from Electrum, a moment later.
-    const block = await waitFor('the header', () =>
-      one<{ hash: string }>(`SELECT "hash" FROM "btc_block" WHERE "height" = $1`, [height]),
-    );
+    // The node height comes from the confirmations of the tip's coinbase (verbose blockchain.transaction.get).
+    expect(row.node_height).toBe(height);
+    const block = await one<{ hash: string }>(`SELECT "hash" FROM "btc_block" WHERE "height" = $1`, [height]);
     expect(block.hash).toBe(row.hash);
+    // blockchain.estimatefee: regtest has no estimates yet, so the row exists with what the node knows.
     await waitFor('fee estimates', () => one(`SELECT * FROM "btc_fee_estimate" WHERE "blockchain" = 'BitcoinRegtest'`));
+    const health = await waitFor('health ok', async () => {
+      const response = await fetch(`http://127.0.0.1:${running.port}/health`);
+      const body = await response.json();
+      return response.status === 200 && body.status === 'ok' ? body : undefined;
+    });
+    expect(health.checks).toEqual([
+      { name: 'bitcoin.BitcoinRegtest.index', status: 'ok', indexHeight: height, nodeHeight: height, lagBlocks: 0 },
+    ]);
   });
 
   it('derives 20 receive and 20 change addresses and finishes the gap scan', async () => {
@@ -148,7 +167,7 @@ describe('Bitcoin sync against regtest (bitcoind + electrs)', () => {
     ).toEqual({ received: '150000000', sent: '0' });
   });
 
-  it('records a spend: reserved in the mempool, gone once confirmed', async () => {
+  it('sends a spend through electrs: reserved in the mempool, gone once confirmed', async () => {
     const address = addressOf(0, 0);
     const spend = new btc.Transaction();
     spend.addInput({
@@ -159,7 +178,9 @@ describe('Bitcoin sync against regtest (bitcoind + electrs)', () => {
     spend.addOutputAddress(minerAddress, 149_990_000n, REGTEST_PARAMS);
     spend.sign(key(0, 0).privateKey as Uint8Array);
     spend.finalize();
-    const spendTxid = cli('sendrawtransaction', spend.hex);
+    const spendTxid = await broadcast(spend.hex);
+    expect(spendTxid).toBe(spend.id);
+    expect(cliJson<string[]>('getrawmempool')).toContain(spendTxid);
     await waitFor('the reserved output', async () => (await utxos(address))[0]?.spent_by_txid === spendTxid);
     expect(await watched(address)).toMatchObject({ unconfirmed_balance: '-150000000' });
     const spendRow = await one<{ fee: string }>(`SELECT "fee" FROM "btc_transaction" WHERE "txid" = $1`, [spendTxid]);
@@ -210,7 +231,8 @@ describe('Bitcoin sync against regtest (bitcoind + electrs)', () => {
     });
     expect(tx).toMatchObject({ status: 'confirmed', block_height: height });
     expect(log.messages('warn')).toContain('reorg rolled back');
-    expect((await tip()).height).toBe(height + 1);
+    // The tip row follows with the next tip run; the address job may have been first.
+    await waitFor('the new tip', async () => (await tip()).height === height + 1);
   });
 
   it('reconnects after an electrs restart, subscribes again, and catches up by the status hashes', async () => {

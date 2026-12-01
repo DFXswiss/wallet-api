@@ -1,7 +1,7 @@
 import { bitcoinModule } from './bitcoin/bitcoin-module';
 import { Env, SyncConfig, readSyncConfig } from './config';
 import { SyncDatabase } from './database';
-import { HealthServer } from './health-server';
+import { HealthCheck, HealthServer } from './health-server';
 import { JobRunner, SyncJob } from './job-runner';
 import { JobStateStore } from './job-state.store';
 import { JsonLogger, SyncLogger } from './logger';
@@ -18,11 +18,15 @@ export type SyncContext = {
   trigger(job: string): void;
 };
 
-/** A part of the sync service: its jobs, and optionally connections it opens before and closes after them. */
+/**
+ * A part of the sync service: its jobs, optionally connections it opens before and closes after them, and checks for
+ * `/health` besides the jobs.
+ */
 export type SyncModule = {
   jobs: SyncJob[];
   start?(): Promise<void>;
   stop?(): Promise<void>;
+  checks?(): HealthCheck[];
 };
 
 export type SyncModuleFactory = (context: SyncContext) => Promise<SyncModule> | SyncModule;
@@ -93,7 +97,13 @@ export async function startSync(env: Env, deps: SyncDependencies): Promise<Runni
     throw error;
   }
   const activeRunner = runner;
-  const server = new HealthServer(activeRunner, metrics);
+  const server = new HealthServer(
+    {
+      health: () => activeRunner.health(),
+      checks: () => modules.flatMap((module) => module.checks?.() ?? []),
+    },
+    metrics,
+  );
   const port = await server.listen(config.health.port, config.health.host);
   activeRunner.start();
   deps.log.info('sync service started', {

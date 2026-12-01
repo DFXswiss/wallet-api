@@ -4,16 +4,11 @@ import { Env, integerVariable } from '../config';
 
 export type ElectrumEndpoint = { host: string; port: number };
 
-export type CoreRpcAuth = { kind: 'password'; user: string; password: string } | { kind: 'cookie'; file: string };
-
-export type CoreRpcEndpoint = { url: string; host: string; auth: CoreRpcAuth };
-
 export type BitcoinChainConfig = {
   network: BitcoinNetwork;
-  /** `chain` of Bitcoin Core's `getblockchaininfo` for this network; the sync refuses another node. */
-  coreChain: string;
+  /** Hash of the network's genesis block; the sync refuses an Electrum server of another chain. */
+  genesisHash: string;
   electrum: ElectrumEndpoint;
-  rpc: CoreRpcEndpoint;
 };
 
 export type BitcoinSyncConfig = {
@@ -21,15 +16,17 @@ export type BitcoinSyncConfig = {
   gapLimit: number;
   /** How many of the newest blocks are compared for a reorg on every tip run. */
   reorgDepth: number;
+  /** `/health` is degraded while the Electrum index is more blocks than this behind its node. */
+  maxIndexLag: number;
   tipIntervalMs: number;
   feeIntervalMs: number;
   addressIntervalMs: number;
 };
 
-const CORE_CHAINS: Readonly<Record<string, string>> = {
-  Bitcoin: 'main',
-  BitcoinTestnet4: 'testnet4',
-  BitcoinRegtest: 'regtest',
+export const GENESIS_HASHES: Readonly<Record<string, string>> = {
+  Bitcoin: '000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f',
+  BitcoinTestnet4: '00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043',
+  BitcoinRegtest: '0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206',
 };
 
 /** The blockchains a sync environment may name; regtest is play money and never on `prd`. */
@@ -45,11 +42,17 @@ export function chainVariable(blockchain: string, name: string): string {
   return `SYNC_${blockchain.toUpperCase()}_${name}`;
 }
 
-function parseUrl(raw: string | undefined, name: string, protocols: readonly string[]): URL {
-  const invalid = new Error(`${name} must be a ${protocols.join(' or ')}//host:port URL without credentials or path`);
+/** Host name of a URL without the brackets of an IPv6 literal. */
+export function bareHost(url: URL): string {
+  return url.hostname.replace(/^\[(.*)\]$/, '$1');
+}
+
+/** Parses `tcp://host:port`; the error names the variable, never the value. */
+export function parseElectrumUrl(raw: string | undefined, name: string): ElectrumEndpoint {
   if (!raw || !raw.trim()) {
     throw new Error(`${name} is required`);
   }
+  const invalid = new Error(`${name} must be a tcp://host:port URL without credentials or path`);
   let url: URL;
   try {
     url = new URL(raw.trim());
@@ -57,7 +60,7 @@ function parseUrl(raw: string | undefined, name: string, protocols: readonly str
     throw invalid;
   }
   if (
-    !protocols.includes(url.protocol) ||
+    url.protocol !== 'tcp:' ||
     url.username ||
     url.password ||
     !url.port ||
@@ -67,46 +70,14 @@ function parseUrl(raw: string | undefined, name: string, protocols: readonly str
   ) {
     throw invalid;
   }
-  return url;
-}
-
-/** Host name of a URL without the brackets of an IPv6 literal. */
-export function bareHost(url: URL): string {
-  return url.hostname.replace(/^\[(.*)\]$/, '$1');
-}
-
-export function parseElectrumUrl(raw: string | undefined, name: string): ElectrumEndpoint {
-  const url = parseUrl(raw, name, ['tcp:']);
   return { host: bareHost(url), port: Number(url.port) };
-}
-
-function readRpc(env: Env, blockchain: string): CoreRpcEndpoint {
-  const urlName = chainVariable(blockchain, 'RPC_URL');
-  const url = parseUrl(env[urlName], urlName, ['http:', 'https:']);
-  const userName = chainVariable(blockchain, 'RPC_USER');
-  const passwordName = chainVariable(blockchain, 'RPC_PASSWORD');
-  const cookieName = chainVariable(blockchain, 'RPC_COOKIE_FILE');
-  const user = env[userName]?.trim();
-  const password = env[passwordName];
-  const cookie = env[cookieName]?.trim();
-  let auth: CoreRpcAuth;
-  if (user && password) {
-    if (cookie) {
-      throw new Error(`set either ${userName} and ${passwordName} or ${cookieName}, not both`);
-    }
-    auth = { kind: 'password', user, password };
-  } else if (cookie && !user && !password) {
-    auth = { kind: 'cookie', file: cookie };
-  } else {
-    throw new Error(`${userName} and ${passwordName}, or ${cookieName}, are required`);
-  }
-  return { url: url.origin, host: bareHost(url), auth };
 }
 
 /**
  * Reads the Bitcoin part of the sync configuration. `SYNC_BITCOIN_BLOCKCHAINS` lists the blockchains to sync
- * (comma-separated, empty: none); each needs its Electrum endpoint and its Bitcoin Core RPC endpoint with the
- * credentials of the sync service's own RPC user. Nothing has a default host.
+ * (comma-separated, empty: none); each needs only its Electrum endpoint (romanz/electrs). The sync service has no RPC
+ * access to Bitcoin Core: electrs passes fees, verbose transactions, and broadcasts on to its node. Nothing has a
+ * default host.
  */
 export function readBitcoinSyncConfig(env: Env, environment: WalletEnvironment): BitcoinSyncConfig {
   const names = (env.SYNC_BITCOIN_BLOCKCHAINS ?? '')
@@ -123,15 +94,15 @@ export function readBitcoinSyncConfig(env: Env, environment: WalletEnvironment):
     const electrumName = chainVariable(blockchain, 'ELECTRUM_URL');
     return {
       network: BITCOIN_NETWORKS[blockchain],
-      coreChain: CORE_CHAINS[blockchain],
+      genesisHash: GENESIS_HASHES[blockchain],
       electrum: parseElectrumUrl(env[electrumName], electrumName),
-      rpc: readRpc(env, blockchain),
     };
   });
   return {
     chains,
     gapLimit: integerVariable(env, 'SYNC_BITCOIN_GAP_LIMIT', 20, 1, 1000),
     reorgDepth: integerVariable(env, 'SYNC_BITCOIN_REORG_DEPTH', 100, 6, 2016),
+    maxIndexLag: integerVariable(env, 'SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS', 2, 0, 1000),
     tipIntervalMs: integerVariable(env, 'SYNC_BITCOIN_TIP_INTERVAL_SECONDS', 5, 1, 3600) * 1000,
     feeIntervalMs: integerVariable(env, 'SYNC_BITCOIN_FEE_INTERVAL_SECONDS', 60, 5, 3600) * 1000,
     addressIntervalMs: integerVariable(env, 'SYNC_BITCOIN_ADDRESS_INTERVAL_SECONDS', 5, 1, 3600) * 1000,

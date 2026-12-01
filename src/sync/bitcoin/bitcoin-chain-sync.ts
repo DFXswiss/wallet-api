@@ -13,8 +13,8 @@ import {
   parseHeader,
   scripthash,
 } from './chain-data';
-import type { BlockchainInfo, SmartFee } from './core-rpc';
 import { AddressChain, WalletDescriptor, deriveAddress, parseWalletDescriptor } from './descriptor';
+import type { HealthCheck } from '../health-server';
 
 /** The part of the Electrum connection the sync uses. */
 export type ElectrumApi = {
@@ -25,15 +25,29 @@ export type ElectrumApi = {
   isSubscribed(scripthash: string): boolean;
 };
 
-/** The part of the Bitcoin Core RPC client the sync uses. */
-export type CoreApi = {
-  getBlockchainInfo(): Promise<BlockchainInfo>;
-  estimateSmartFee(target: number): Promise<SmartFee>;
-};
+export type ChainSyncSettings = { gapLimit: number; reorgDepth: number; maxIndexLag: number };
 
-export type ChainSyncSettings = { gapLimit: number; reorgDepth: number };
+/**
+ * The Electrum methods the sync service calls. All of them are answered by electrs; fees, verbose transactions, and
+ * the broadcast (step 6) electrs passes on to its node with its own credentials. The sync service has no RPC access to
+ * Bitcoin Core.
+ */
+export const ELECTRUM_METHODS = [
+  'server.version',
+  'server.ping',
+  'blockchain.headers.subscribe',
+  'blockchain.block.header',
+  'blockchain.block.headers',
+  'blockchain.estimatefee',
+  'blockchain.scripthash.subscribe',
+  'blockchain.scripthash.get_history',
+  'blockchain.scripthash.listunspent',
+  'blockchain.transaction.get',
+  'blockchain.transaction.id_from_pos',
+  'blockchain.transaction.broadcast',
+] as const;
 
-/** Confirmation targets asked at `estimatesmartfee`; they cover today's fee choices (1, 6, 144) and the Esplora set. */
+/** Confirmation targets asked at `blockchain.estimatefee`; they cover today's fee choices (1, 6, 144) and Esplora's. */
 export const FEE_TARGETS = [1, 2, 3, 6, 12, 24, 144, 504, 1008];
 
 /** Rounds of gap extension per address run; more continue in the next run. */
@@ -69,15 +83,17 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, work: (item: T
 }
 
 /**
- * The Bitcoin sync of one blockchain (docs/sync-migration-plan.md, 2.2): the tip and fees from Bitcoin Core, every
- * watched address over Electrum (subscription, history, unspent outputs, raw transactions), block headers per height
- * for times and reorg detection, and the gap limit of the registered descriptors. Tip and address work never run at
- * the same time, so a rollback never interleaves with an address write.
+ * The Bitcoin sync of one blockchain (docs/sync-migration-plan.md, 2.2), over Electrum only: the tip, the lag of the
+ * index behind its node, fees, every watched address (subscription, history, unspent outputs, raw transactions), block
+ * headers per height for times and reorg detection, and the gap limit of the registered descriptors. Tip and address
+ * work never run at the same time, so a rollback never interleaves with an address write.
  */
 export class BitcoinChainSync {
   private readonly notified = new Map<string, string | null>();
   private readonly descriptors = new Map<string, WalletDescriptor>();
   private loadedAll = false;
+  private networkChecked = false;
+  private index: { indexHeight: number; nodeHeight: number | null; lagBlocks: number | null } | undefined;
   private readonly lock = new Mutex();
 
   constructor(
@@ -86,7 +102,6 @@ export class BitcoinChainSync {
     private readonly store: BitcoinStore,
     /** The Electrum connection; a function, since the connection is built with this sync as its handler. */
     private readonly electrumOf: () => ElectrumApi,
-    private readonly core: CoreApi,
     private readonly metrics: SyncMetrics,
     private readonly log: SyncLogger,
     private readonly trigger: (job: 'tip' | 'addresses') => void,
@@ -116,32 +131,95 @@ export class BitcoinChainSync {
 
   // ---- tip and reorgs ----------------------------------------------------------------------------------------------
 
+  /**
+   * The tip of the Electrum index (`blockchain.headers.subscribe`), reorg detection and new headers, and the height of
+   * the node behind the index, measured through the index: the coinbase of the index tip
+   * (`blockchain.transaction.id_from_pos`) has `confirmations` in electrs' verbose `blockchain.transaction.get`, which
+   * is the node's `getrawtransaction`; the node is `confirmations - 1` blocks ahead of the index.
+   */
   async syncTip(): Promise<JobResult> {
-    const info = await this.core.getBlockchainInfo();
-    if (info.chain !== this.chain.coreChain) {
-      throw new Error(`Bitcoin Core runs the chain ${info.chain}, expected ${this.chain.coreChain}`);
+    const tip = this.electrum.connected ? this.electrum.tip : undefined;
+    if (!tip) {
+      this.index = undefined;
+      throw new Error(`${this.blockchain} Electrum not connected`);
     }
+    await this.checkNetwork();
+    const tipHash = parseHeader(tip.hex).hash;
+    const nodeHeight = await this.nodeHeight(tip.height);
+    await this.lock.run(async () => {
+      await this.detectReorg(tip.height);
+      await this.addNewBlocks(tip.height);
+    });
+    await this.store.saveTip(tip.height, tipHash, nodeHeight);
+    const lagBlocks = nodeHeight === null ? null : Math.max(0, nodeHeight - tip.height);
+    this.index = { indexHeight: tip.height, nodeHeight, lagBlocks };
     this.metrics.set(
       'wallet_sync_bitcoin_tip_height',
       'Newest block height by source.',
-      { ...this.labels, source: 'node' },
-      info.blocks,
+      { ...this.labels, source: 'electrum' },
+      tip.height,
     );
-    const electrumTip = this.electrum.connected ? this.electrum.tip : undefined;
-    await this.store.saveTip(info.blocks, info.bestblockhash, electrumTip?.height ?? null);
-    if (!electrumTip) {
-      throw new Error(`${this.blockchain} Electrum not connected`);
+    if (nodeHeight !== null) {
+      this.metrics.set(
+        'wallet_sync_bitcoin_tip_height',
+        'Newest block height by source.',
+        { ...this.labels, source: 'node' },
+        nodeHeight,
+      );
+      this.metrics.set(
+        'wallet_sync_bitcoin_index_lag_blocks',
+        'Blocks the Electrum index is behind its node.',
+        this.labels,
+        lagBlocks as number,
+      );
     }
-    this.metrics.set(
-      'wallet_sync_bitcoin_electrum_lag_blocks',
-      'Blocks the Electrum index is behind the node.',
-      this.labels,
-      Math.max(0, info.blocks - electrumTip.height),
-    );
-    await this.lock.run(async () => {
-      await this.detectReorg(electrumTip.height);
-      await this.addNewBlocks(electrumTip.height);
-    });
+  }
+
+  /** The index state for `/health`: degraded while the index is more than `maxIndexLag` blocks behind, or unknown. */
+  indexHealth(): HealthCheck {
+    const name = `bitcoin.${this.blockchain}.index`;
+    if (!this.electrum.connected) {
+      return { name, status: 'degraded', reason: 'Electrum not connected' };
+    }
+    if (!this.index) {
+      return { name, status: 'degraded', reason: 'index not reached yet' };
+    }
+    const { indexHeight, nodeHeight, lagBlocks } = this.index;
+    if (lagBlocks === null) {
+      return { name, status: 'degraded', reason: 'node height unknown', indexHeight, nodeHeight, lagBlocks };
+    }
+    return lagBlocks > this.settings.maxIndexLag
+      ? { name, status: 'degraded', reason: 'index behind node', indexHeight, nodeHeight, lagBlocks }
+      : { name, status: 'ok', indexHeight, nodeHeight, lagBlocks };
+  }
+
+  /** The Electrum server must serve the configured network: its genesis header is checked once. */
+  private async checkNetwork(): Promise<void> {
+    if (this.networkChecked) {
+      return;
+    }
+    const genesis = (await this.header(0)).hash;
+    if (genesis !== this.chain.genesisHash) {
+      throw new Error(`Electrum serves another chain than ${this.blockchain} (genesis ${genesis})`);
+    }
+    this.networkChecked = true;
+  }
+
+  private async nodeHeight(indexHeight: number): Promise<number | null> {
+    try {
+      const coinbase = await this.electrum.request<string>('blockchain.transaction.id_from_pos', [indexHeight, 0]);
+      const tx = await this.electrum.request<{ confirmations?: unknown }>('blockchain.transaction.get', [
+        coinbase,
+        true,
+      ]);
+      if (typeof tx.confirmations === 'number' && tx.confirmations > 0) {
+        return indexHeight + tx.confirmations - 1;
+      }
+      this.log.warn('node height unknown', { blockchain: this.blockchain, reason: 'no confirmations' });
+    } catch (error) {
+      this.log.warn('node height unknown', { blockchain: this.blockchain, error });
+    }
+    return null;
   }
 
   private async header(height: number): Promise<StoredBlock> {
@@ -218,14 +296,20 @@ export class BitcoinChainSync {
 
   // ---- fees --------------------------------------------------------------------------------------------------------
 
-  /** `estimatesmartfee` per target in sat/vB; targets the node cannot estimate yet are left out. */
+  /**
+   * `blockchain.estimatefee` per target (electrs asks its node's `estimatesmartfee`), stored in sat/vB; targets the
+   * node cannot estimate yet (answer -1) are left out.
+   */
   async syncFees(): Promise<void> {
+    if (!this.electrum.connected) {
+      throw new Error(`${this.blockchain} Electrum not connected`);
+    }
     const estimates: Record<string, number> = {};
     for (const target of FEE_TARGETS) {
-      const answer = await this.core.estimateSmartFee(target);
-      if (typeof answer.feerate === 'number' && answer.feerate > 0) {
+      const answer = await this.electrum.request<number | null>('blockchain.estimatefee', [target]);
+      if (typeof answer === 'number' && answer > 0) {
         // BTC/kvB to sat/vB.
-        estimates[String(target)] = Math.round(answer.feerate * 1e8) / 1000;
+        estimates[String(target)] = Math.round(answer * 1e8) / 1000;
       }
     }
     await this.store.saveFees(estimates);

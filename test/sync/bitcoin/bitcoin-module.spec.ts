@@ -39,8 +39,6 @@ describe('bitcoinModule', () => {
     const { value, triggered } = context({
       SYNC_BITCOIN_BLOCKCHAINS: 'BitcoinRegtest',
       SYNC_BITCOINREGTEST_ELECTRUM_URL: `tcp://127.0.0.1:${port}`,
-      SYNC_BITCOINREGTEST_RPC_URL: 'http://127.0.0.1:1',
-      SYNC_BITCOINREGTEST_RPC_COOKIE_FILE: '/nonexistent',
       SYNC_BITCOIN_TIP_INTERVAL_SECONDS: '2',
     });
     const module = await bitcoinModule({
@@ -61,10 +59,13 @@ describe('bitcoinModule', () => {
       }
       expect(triggered).toContain('bitcoin.BitcoinRegtest.tip');
       mock.notify('aa', 'bb');
-      // Every job reaches its part of the sync: the RPC fails (no node), the address job runs on the connection.
-      await expect(module.jobs[0].run()).rejects.toThrow('cookie file not readable');
-      await expect(module.jobs[1].run()).rejects.toThrow('cookie file not readable');
+      // Every job reaches its part of the sync over the one connection (this mock knows neither headers nor fees).
+      await expect(module.jobs[0].run()).rejects.toThrow('unknown blockchain.block.header');
+      await expect(module.jobs[1].run()).rejects.toThrow('unknown blockchain.estimatefee');
       await expect(module.jobs[2].run()).resolves.toBeUndefined();
+      expect(module.checks?.()).toEqual([
+        { name: 'bitcoin.BitcoinRegtest.index', status: 'degraded', reason: 'index not reached yet' },
+      ]);
     } finally {
       await module.stop?.();
       await mock.close();
@@ -75,8 +76,6 @@ describe('bitcoinModule', () => {
     const { value } = context({
       SYNC_BITCOIN_BLOCKCHAINS: 'Bitcoin',
       SYNC_BITCOIN_ELECTRUM_URL: 'tcp://8.8.8.8:50001',
-      SYNC_BITCOIN_RPC_URL: 'http://10.0.0.1:8332',
-      SYNC_BITCOIN_RPC_COOKIE_FILE: '/c',
     });
     value.config = { ...value.config, environment: 'prd' };
     await expect(bitcoinModule()(value)).rejects.toThrow("is not one of DFX's own servers");

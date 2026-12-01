@@ -45,35 +45,42 @@ value.
 Bitcoin (step 2). `SYNC_BITCOIN_BLOCKCHAINS` lists the blockchains to sync; per blockchain the variables are named
 `SYNC_<BLOCKCHAIN>_...` in upper case, for example `SYNC_BITCOINREGTEST_ELECTRUM_URL`.
 
-| Variable                                | Required          | Meaning                                                                        |
-| --------------------------------------- | ----------------- | ------------------------------------------------------------------------------ |
-| `SYNC_BITCOIN_BLOCKCHAINS`              | no                | comma-separated: `Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest` (not on `prd`) |
-| `SYNC_<BLOCKCHAIN>_ELECTRUM_URL`        | per blockchain    | `tcp://host:port` of the Electrum server (romanz/electrs)                      |
-| `SYNC_<BLOCKCHAIN>_RPC_URL`             | per blockchain    | `http(s)://host:port` of Bitcoin Core, without credentials                     |
-| `SYNC_<BLOCKCHAIN>_RPC_USER`            | or the cookie     | the sync service's own RPC user                                                |
-| `SYNC_<BLOCKCHAIN>_RPC_PASSWORD`        | with the user     | its password                                                                   |
-| `SYNC_<BLOCKCHAIN>_RPC_COOKIE_FILE`     | or user, password | the node's cookie file (local regtest)                                         |
-| `SYNC_BITCOIN_GAP_LIMIT`                | no                | unused addresses after the last used one, per chain, default 20                |
-| `SYNC_BITCOIN_REORG_DEPTH`              | no                | newest blocks compared for a reorg on every tip run, default 100               |
-| `SYNC_BITCOIN_TIP_INTERVAL_SECONDS`     | no                | tip and reorg check, default 5                                                 |
-| `SYNC_BITCOIN_FEE_INTERVAL_SECONDS`     | no                | fee estimates, default 60                                                      |
-| `SYNC_BITCOIN_ADDRESS_INTERVAL_SECONDS` | no                | address work besides notifications, default 5                                  |
+| Variable                                | Required       | Meaning                                                                          |
+| --------------------------------------- | -------------- | -------------------------------------------------------------------------------- |
+| `SYNC_BITCOIN_BLOCKCHAINS`              | no             | comma-separated: `Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest` (not on `prd`)   |
+| `SYNC_<BLOCKCHAIN>_ELECTRUM_URL`        | per blockchain | `tcp://host:port` of the Electrum server (romanz/electrs), the only chain source |
+| `SYNC_BITCOIN_GAP_LIMIT`                | no             | unused addresses after the last used one, per chain, default 20                  |
+| `SYNC_BITCOIN_REORG_DEPTH`              | no             | newest blocks compared for a reorg on every tip run, default 100                 |
+| `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS`     | no             | `/health` is `degraded` while the index is more blocks behind its node, 2        |
+| `SYNC_BITCOIN_TIP_INTERVAL_SECONDS`     | no             | tip and reorg check, default 5                                                   |
+| `SYNC_BITCOIN_FEE_INTERVAL_SECONDS`     | no             | fee estimates, default 60                                                        |
+| `SYNC_BITCOIN_ADDRESS_INTERVAL_SECONDS` | no             | address work besides notifications, default 5                                    |
 
-On `prd` the sync service refuses to start when an Electrum or RPC host is, or resolves to, a public internet address
-(`src/sync/bitcoin/endpoint-guard.ts`): it talks only to DFX's own servers and has no list of public ones.
+On `prd` the sync service refuses to start when the Electrum host is, or resolves to, a public internet address
+(`src/sync/bitcoin/endpoint-guard.ts`): it talks only to DFX's own index (a private address or a local tunnel
+endpoint) and has no list of public servers.
 
 ## Bitcoin
 
-Per blockchain one Electrum connection and one Bitcoin Core RPC client (`src/sync/bitcoin/`), and three jobs:
-`bitcoin.<blockchain>.tip`, `.fees`, and `.addresses`.
+Per blockchain one Electrum connection (`src/sync/bitcoin/`) and three jobs: `bitcoin.<blockchain>.tip`, `.fees`, and
+`.addresses`. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
+to Bitcoin Core, no `rpcauth` user, and no port of the node. electrs answers everything; fees, verbose transactions,
+and broadcasts it passes on to its node with its own cookie. The methods used are listed in `ELECTRUM_METHODS`
+(`src/sync/bitcoin/bitcoin-chain-sync.ts`).
 
-- **Bitcoin Core RPC**, only `getblockchaininfo` (tip) and `estimatesmartfee` (fees); `sendrawtransaction` follows with
-  the broadcaster in step 6. The node's `rpcwhitelist` for the sync service's user is exactly these three methods. The
-  sync refuses a node that runs another chain than the configured one.
 - **Electrum**, one TCP connection: `server.version`, then `server.ping` as keep-alive and
   `blockchain.headers.subscribe`. A lost connection is opened again with exponential backoff; every known scripthash is
   subscribed again, and each status hash is compared with the stored one (`btc_watched_address.electrum_status`).
-  Only addresses whose status changed are read again.
+  Only addresses whose status changed are read again. Once per process the genesis header (`blockchain.block.header`
+  at height 0) must be the configured network's.
+- **Tip and node height.** `btc_chain_tip` holds the tip of the index (`height`, `hash`) and the height of its node
+  (`node_height`). Electrum has no method for the node's height, so it is measured through electrs: the coinbase of
+  the index tip (`blockchain.transaction.id_from_pos`) is read verbose (`blockchain.transaction.get`, which electrs
+  answers with the node's `getrawtransaction`); its `confirmations` minus 1 is the lag of the index behind the node.
+  When this cannot be measured, `node_height` is null.
+- **Fees.** `blockchain.estimatefee` per target (1, 2, 3, 6, 12, 24, 144, 504, 1008 blocks), stored in sat/vB in
+  `btc_fee_estimate`; targets the node cannot estimate yet (answer -1) are left out.
+- **Broadcast** (step 6): `blockchain.transaction.broadcast`; the regtest test already sends a spend this way.
 - **Addresses.** A new or changed address is read with `blockchain.scripthash.get_history` and `.listunspent`; missing
   transactions with `blockchain.transaction.get` (they are also the previous transactions of the PSBT's
   `nonWitnessUtxo`). One database transaction writes `btc_transaction` (without witness), `btc_address_transaction`
@@ -95,20 +102,30 @@ Per blockchain one Electrum connection and one Bitcoin Core RPC client (`src/syn
 
 ## Health and metrics
 
-- `GET /health`: 200 `{"status":"ok","jobs":[...]}` while every job succeeded within its limit, else 503 with the
-  same body. The container platform uses it; wallet-api does not call it, it may read `sync_job_state` instead.
+- `GET /health`, body `{"status":...,"jobs":[...],"checks":[...]}`:
+  - `unhealthy` (503) while a job has not succeeded within its limit, for example while Electrum is unreachable;
+  - `degraded` (200) while a check is not ok: per blockchain `bitcoin.<blockchain>.index` with `indexHeight`,
+    `nodeHeight`, and `lagBlocks`, degraded while the index is more than `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS` (2) behind
+    its node, while the lag cannot be measured, while the Electrum connection is down (at once), and before the first
+    tip run after a connect; this is the state while electrs catches up after its first index;
+  - `ok` (200) otherwise.
+
+  The container platform uses it; wallet-api does not call it. The endpoints see the same state in the database:
+  `btc_chain_tip.height` against `node_height`, and `synced_at` of the rows; from step 3 they answer with `syncedAt`
+  and `complete: false` while the index is behind.
+
 - `GET /metrics`: Prometheus text. `wallet_sync_job_runs_total{job,result}`, `wallet_sync_job_duration_seconds`,
   `wallet_sync_job_last_success_timestamp_seconds`, `wallet_sync_job_lag_seconds`; for Bitcoin
-  `wallet_sync_bitcoin_tip_height{blockchain,source}` (`node`, `electrum`), `wallet_sync_bitcoin_electrum_lag_blocks`,
+  `wallet_sync_bitcoin_tip_height{blockchain,source}` (`node`, `electrum`), `wallet_sync_bitcoin_index_lag_blocks`,
   `wallet_sync_bitcoin_reorgs_total`, `wallet_sync_bitcoin_watched_addresses`, `wallet_sync_bitcoin_address_syncs_total`,
   `wallet_sync_bitcoin_derived_addresses_total`, `wallet_sync_electrum_connected`, `wallet_sync_electrum_connects_total`,
   `wallet_sync_electrum_disconnects_total`, `wallet_sync_electrum_subscriptions`.
 
 ## Local run
 
-The regtest chain of `docker-compose.yml` is Bitcoin Core and romanz/electrs, the same programs and protocols as on STG
-and PRD. electrs 0.12 reads blocks over Bitcoin Core's REST interface (`rest/blockpart`), which needs Bitcoin Core 31 or
-newer.
+The regtest chain of `docker-compose.yml` is Bitcoin Core and romanz/electrs v0.12.1, the same programs and versions as
+on dfxnode, and the sync container reaches only electrs, as on PRD. electrs 0.12 reads blocks over Bitcoin Core's REST
+interface (`rest/blockpart`), which needs Bitcoin Core 31 or newer.
 
 ```sh
 docker compose up -d postgres
@@ -133,9 +150,10 @@ SYNC_TEST_DATABASE_URL=postgres://wallet:wallet@127.0.0.1:55432/wallet_sync_test
 ```
 
 The Bitcoin tests of `test:sync` run against an Electrum mock (`test/sync/support/electrum-mock.ts`, a TCP server) and
-the real database, as the role `wallet_sync`: subscriptions, history, unspent outputs, spends, dropped transactions,
-the gap limit, reorgs, and reconnects.
+the real database, as the role `wallet_sync`: tip, node height and lag (`degraded`), the network check, fees,
+subscriptions, history, unspent outputs, spends, dropped transactions, the gap limit, reorgs, and reconnects.
 
 - `npm run test:sync:regtest` is the integration test against the regtest chain (`npm run regtest:up` first, the same
-  `SYNC_TEST_DATABASE_URL`): payments in the mempool and in blocks, a spend, the gap limit, a reorg with
-  `invalidateblock`, and an electrs restart. `npm run regtest:down` removes the chain.
+  `SYNC_TEST_DATABASE_URL`): the tip and the node height through electrs, `/health` ok, fees, payments in the mempool
+  and in blocks, a spend sent with `blockchain.transaction.broadcast`, the gap limit, a reorg with `invalidateblock`,
+  and an electrs restart. `npm run regtest:down` removes the chain.

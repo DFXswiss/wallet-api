@@ -3,7 +3,6 @@ import type { SyncModuleFactory } from '../sync-app';
 import { readBitcoinSyncConfig } from './bitcoin-config';
 import { BitcoinChainSync } from './bitcoin-chain-sync';
 import { BitcoinStore } from './bitcoin-store';
-import { CoreRpcClient } from './core-rpc';
 import { Connector, socketConnector } from './electrum-client';
 import { DEFAULT_ELECTRUM_OPTIONS, ElectrumConnection, ElectrumConnectionOptions } from './electrum-connection';
 import { Resolve, assertOwnChainEndpoints } from './endpoint-guard';
@@ -20,8 +19,9 @@ export function bitcoinJobName(blockchain: string, kind: 'tip' | 'fees' | 'addre
 }
 
 /**
- * The Bitcoin part of the sync service: per configured blockchain one Electrum connection, one Bitcoin Core RPC
- * client, and the jobs tip (with reorgs), fees, and addresses. No blockchain configured: no jobs.
+ * The Bitcoin part of the sync service: per configured blockchain one Electrum connection (its only chain source),
+ * the jobs tip (with reorgs and the index lag), fees, and addresses, and the index check of `/health`. No blockchain
+ * configured: no jobs.
  */
 export function bitcoinModule(
   deps: BitcoinModuleDependencies = { connector: socketConnector, electrumOptions: DEFAULT_ELECTRUM_OPTIONS },
@@ -30,16 +30,16 @@ export function bitcoinModule(
     const bitcoin = readBitcoinSyncConfig(env, config.environment);
     await assertOwnChainEndpoints(config.environment, bitcoin, deps.resolve);
     const connections: ElectrumConnection[] = [];
+    const syncs: BitcoinChainSync[] = [];
     const jobs: SyncJob[] = [];
     for (const chain of bitcoin.chains) {
       const blockchain = chain.network.blockchain;
       const ref: { electrum?: ElectrumConnection } = {};
       const sync = new BitcoinChainSync(
         chain,
-        { gapLimit: bitcoin.gapLimit, reorgDepth: bitcoin.reorgDepth },
+        { gapLimit: bitcoin.gapLimit, reorgDepth: bitcoin.reorgDepth, maxIndexLag: bitcoin.maxIndexLag },
         new BitcoinStore(db, blockchain),
         () => ref.electrum as ElectrumConnection,
-        new CoreRpcClient(chain.rpc),
         metrics,
         log,
         (kind) => trigger(bitcoinJobName(blockchain, kind)),
@@ -55,6 +55,7 @@ export function bitcoinModule(
       );
       ref.electrum = connection;
       connections.push(connection);
+      syncs.push(sync);
       jobs.push(
         { name: bitcoinJobName(blockchain, 'tip'), intervalMs: bitcoin.tipIntervalMs, run: () => sync.syncTip() },
         { name: bitcoinJobName(blockchain, 'fees'), intervalMs: bitcoin.feeIntervalMs, run: () => sync.syncFees() },
@@ -67,6 +68,7 @@ export function bitcoinModule(
     }
     return {
       jobs,
+      checks: () => syncs.map((sync) => sync.indexHealth()),
       start: async () => connections.forEach((connection) => connection.start()),
       stop: async () => {
         await Promise.all(connections.map((connection) => connection.stop()));

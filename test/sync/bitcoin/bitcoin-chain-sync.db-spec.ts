@@ -3,7 +3,6 @@ import { BITCOIN_NETWORKS } from '../../../src/bitcoin/bitcoin-network';
 import { BitcoinChainSync, FEE_TARGETS, MAX_GAP_ROUNDS, Mutex } from '../../../src/sync/bitcoin/bitcoin-chain-sync';
 import { BitcoinStore } from '../../../src/sync/bitcoin/bitcoin-store';
 import { HistoryItem, electrumStatus, scripthash } from '../../../src/sync/bitcoin/chain-data';
-import type { BlockchainInfo, SmartFee } from '../../../src/sync/bitcoin/core-rpc';
 import { ElectrumConnection } from '../../../src/sync/bitcoin/electrum-connection';
 import { SyncDatabase } from '../../../src/sync/database';
 import { SyncMetrics } from '../../../src/sync/metrics';
@@ -40,7 +39,6 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
   let connection: ElectrumConnection;
   let sync: BitcoinChainSync;
   let chain: Block[];
-  let coreChain: string;
   let triggers: string[];
   let log: MemoryLogger;
   let metrics: SyncMetrics;
@@ -53,17 +51,9 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
   const watched = (address: string) =>
     one<Record<string, unknown>>(`SELECT * FROM "btc_watched_address" WHERE "address" = $1`, [address]);
 
-  const core = {
-    getBlockchainInfo: async (): Promise<BlockchainInfo> => ({
-      chain: coreChain,
-      blocks: chain.length - 1,
-      headers: chain.length - 1,
-      bestblockhash: chain[chain.length - 1].hash,
-      initialblockdownload: false,
-    }),
-    estimateSmartFee: async (target: number): Promise<SmartFee> =>
-      target <= 6 ? { feerate: 0.00012345, blocks: target } : { errors: ['Insufficient data'], blocks: target },
-  };
+  /** How many blocks the node behind the mock index is ahead of it. */
+  let nodeAhead: number;
+  const GENESIS = makeChain(0)[0].hash;
 
   /**
    * Sets what the server knows about an address and notifies its subscribers. The server answers in order, so once a
@@ -109,7 +99,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
     triggers = [];
     log = new MemoryLogger();
     metrics = new SyncMetrics();
-    coreChain = 'regtest';
+    nodeAhead = 0;
     chain = makeChain(100);
     mock = new ElectrumMock();
     mock.tip = { height: 100, hex: chain[100].hex };
@@ -120,21 +110,27 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
     };
     mock.handlers['blockchain.scripthash.get_history'] = ([hash]) => histories.get(hash as string) ?? [];
     mock.handlers['blockchain.scripthash.listunspent'] = ([hash]) => unspent.get(hash as string) ?? [];
-    mock.handlers['blockchain.transaction.get'] = ([txid]) => {
+    // Like electrs: the coinbase of a block, and verbose transactions as the node's getrawtransaction.
+    mock.handlers['blockchain.transaction.id_from_pos'] = ([height, position]) => `coinbase:${height}:${position}`;
+    mock.handlers['blockchain.transaction.get'] = ([txid, verbose]) => {
+      const coinbase = /^coinbase:(\d+):0$/.exec(txid as string);
+      if (verbose && coinbase) {
+        return { txid, confirmations: chain.length - 1 + nodeAhead - Number(coinbase[1]) + 1 };
+      }
       const hex = txs.get(txid as string);
       if (!hex) {
         throw new Error('unknown transaction');
       }
       return hex;
     };
+    mock.handlers['blockchain.estimatefee'] = ([target]) => ((target as number) <= 6 ? 0.00012345 : -1);
     await mock.listen();
     db = syncRoleDatabase();
     sync = new BitcoinChainSync(
-      { network: REGTEST, coreChain: 'regtest', electrum: { host: '127.0.0.1', port: mock.port }, rpc: {} as never },
-      { gapLimit: GAP, reorgDepth: DEPTH },
+      { network: REGTEST, genesisHash: GENESIS, electrum: { host: '127.0.0.1', port: mock.port } },
+      { gapLimit: GAP, reorgDepth: DEPTH, maxIndexLag: 2 },
       new BitcoinStore(db, 'BitcoinRegtest'),
       () => connection,
-      core,
       metrics,
       log,
       (job) => triggers.push(job),
@@ -167,14 +163,26 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
     )[0].id as string;
 
   describe('tip, headers, and fees', () => {
-    it('stores the tip of the node and the newest headers of Electrum', async () => {
+    it('stores the tip of the index, the height of its node, and the newest headers', async () => {
       await connect();
       expect(sync.blockchain).toBe('BitcoinRegtest');
+      expect(sync.indexHealth()).toEqual({
+        name: 'bitcoin.BitcoinRegtest.index',
+        status: 'degraded',
+        reason: 'index not reached yet',
+      });
       await sync.syncTip();
-      expect(await one(`SELECT "height", "hash", "electrum_height" FROM "btc_chain_tip"`)).toEqual({
+      expect(await one(`SELECT "height", "hash", "node_height" FROM "btc_chain_tip"`)).toEqual({
         height: 100,
         hash: chain[100].hash,
-        electrum_height: 100,
+        node_height: 100,
+      });
+      expect(sync.indexHealth()).toEqual({
+        name: 'bitcoin.BitcoinRegtest.index',
+        status: 'ok',
+        indexHeight: 100,
+        nodeHeight: 100,
+        lagBlocks: 0,
       });
       const blocks = await source.query(`SELECT "height", "hash", "time" FROM "btc_block" ORDER BY "height"`);
       expect(blocks.map((block: { height: number }) => block.height)).toEqual([95, 96, 97, 98, 99, 100]);
@@ -185,7 +193,55 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       await sync.syncTip();
       await sync.syncTip();
       expect((await one<{ count: string }>(`SELECT count(*) FROM "btc_block"`)).count).toBe('8');
-      expect(metrics.get('wallet_sync_bitcoin_electrum_lag_blocks', { blockchain: 'BitcoinRegtest' })).toBe(0);
+      expect(metrics.get('wallet_sync_bitcoin_index_lag_blocks', { blockchain: 'BitcoinRegtest' })).toBe(0);
+      // The genesis header is checked once per process.
+      expect(
+        mock.calls.filter((call) => call.method === 'blockchain.block.header' && call.params[0] === 0),
+      ).toHaveLength(1);
+    });
+
+    it('reports a degraded index while it is more than maxIndexLag blocks behind its node', async () => {
+      await connect();
+      nodeAhead = 2;
+      await sync.syncTip();
+      expect(sync.indexHealth()).toMatchObject({ status: 'ok', lagBlocks: 2 });
+      nodeAhead = 3;
+      await sync.syncTip();
+      expect(sync.indexHealth()).toEqual({
+        name: 'bitcoin.BitcoinRegtest.index',
+        status: 'degraded',
+        reason: 'index behind node',
+        indexHeight: 100,
+        nodeHeight: 103,
+        lagBlocks: 3,
+      });
+      expect(await one(`SELECT "height", "node_height" FROM "btc_chain_tip"`)).toEqual({
+        height: 100,
+        node_height: 103,
+      });
+      expect(metrics.get('wallet_sync_bitcoin_tip_height', { blockchain: 'BitcoinRegtest', source: 'node' })).toBe(103);
+    });
+
+    it('reports a degraded index when the node height cannot be measured', async () => {
+      await connect();
+      mock.handlers['blockchain.transaction.get'] = () => ({ txid: 'x' });
+      await sync.syncTip();
+      expect(sync.indexHealth()).toMatchObject({
+        status: 'degraded',
+        reason: 'node height unknown',
+        nodeHeight: null,
+        lagBlocks: null,
+      });
+      expect(await one(`SELECT "node_height" FROM "btc_chain_tip"`)).toEqual({ node_height: null });
+      delete mock.handlers['blockchain.transaction.id_from_pos'];
+      await sync.syncTip();
+      expect(log.messages('warn').filter((message) => message === 'node height unknown')).toHaveLength(2);
+    });
+
+    it('refuses an Electrum server of another chain', async () => {
+      await connect();
+      chain[0] = { ...chain[0], ...makeHeader('22'.repeat(32), 1) };
+      await expect(sync.syncTip()).rejects.toThrow('Electrum serves another chain than BitcoinRegtest');
     });
 
     it('starts at height 0 on a short chain', async () => {
@@ -196,17 +252,18 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect((await one<{ count: string }>(`SELECT count(*) FROM "btc_block"`)).count).toBe('3');
     });
 
-    it('saves the node tip and fails while Electrum is down', async () => {
-      await expect(sync.syncTip()).rejects.toThrow('BitcoinRegtest Electrum not connected');
-      expect(await one(`SELECT "height", "electrum_height" FROM "btc_chain_tip"`)).toEqual({
-        height: 100,
-        electrum_height: null,
+    it('fails while Electrum is down and forgets the index state', async () => {
+      await connect();
+      await sync.syncTip();
+      await connection.stop();
+      // At once, not only after the next tip run.
+      expect(sync.indexHealth()).toEqual({
+        name: 'bitcoin.BitcoinRegtest.index',
+        status: 'degraded',
+        reason: 'Electrum not connected',
       });
-    });
-
-    it('refuses a node of another chain', async () => {
-      coreChain = 'main';
-      await expect(sync.syncTip()).rejects.toThrow('Bitcoin Core runs the chain main, expected regtest');
+      await expect(sync.syncTip()).rejects.toThrow('BitcoinRegtest Electrum not connected');
+      await expect(sync.syncFees()).rejects.toThrow('BitcoinRegtest Electrum not connected');
     });
 
     it('stops at a header that does not link and waits for the next run', async () => {
@@ -220,7 +277,8 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect(top.height).toBe(101);
     });
 
-    it('stores fee estimates in sat/vB for the targets the node can estimate', async () => {
+    it('stores fee estimates of blockchain.estimatefee in sat/vB for the targets the node can estimate', async () => {
+      await connect();
       await sync.syncFees();
       const row = await one<{ estimates: Record<string, number> }>(`SELECT "estimates" FROM "btc_fee_estimate"`);
       expect(row.estimates).toEqual({ '1': 12.345, '2': 12.345, '3': 12.345, '6': 12.345 });

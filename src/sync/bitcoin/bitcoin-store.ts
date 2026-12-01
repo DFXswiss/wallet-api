@@ -81,12 +81,16 @@ export class BitcoinStore {
     readonly blockchain: string,
   ) {}
 
-  async saveTip(height: number, hash: string, electrumHeight: number | null): Promise<void> {
+  /**
+   * The tip of the Electrum index (`height`, `hash`) and the height of its node (`node_height`, null when unknown).
+   * wallet-api answers `complete: false` while the index is behind (step 3).
+   */
+  async saveTip(height: number, hash: string, nodeHeight: number | null): Promise<void> {
     await this.db.query(
-      `INSERT INTO "btc_chain_tip" ("blockchain", "height", "hash", "electrum_height", "synced_at")
+      `INSERT INTO "btc_chain_tip" ("blockchain", "height", "hash", "node_height", "synced_at")
        VALUES ($1, $2, $3, $4, now())
-       ON CONFLICT ("blockchain") DO UPDATE SET "height" = $2, "hash" = $3, "electrum_height" = $4, "synced_at" = now()`,
-      [this.blockchain, height, hash, electrumHeight],
+       ON CONFLICT ("blockchain") DO UPDATE SET "height" = $2, "hash" = $3, "node_height" = $4, "synced_at" = now()`,
+      [this.blockchain, height, hash, nodeHeight],
     );
   }
 

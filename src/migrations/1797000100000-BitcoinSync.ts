@@ -24,7 +24,7 @@ export class BitcoinSync1797000100000 implements MigrationInterface {
       "blockchain" text PRIMARY KEY,
       "height" integer NOT NULL,
       "hash" text NOT NULL,
-      "electrum_height" integer NULL,
+      "node_height" integer NULL,
       "synced_at" timestamptz NOT NULL
     )`);
     await queryRunner.query(`CREATE TABLE "btc_fee_estimate" (

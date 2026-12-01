@@ -1,7 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 
 const ROOT = resolve(__dirname, '../../..');
 
@@ -21,14 +19,6 @@ export function cli(...args: string[]): string {
 
 export function cliJson<T>(...args: string[]): T {
   return JSON.parse(cli(...args)) as T;
-}
-
-/** The cookie of bitcoind, copied to a file of this test run, for the sync service's RPC client. */
-export function cookieFile(): string {
-  const cookie = compose('exec', '-T', 'bitcoind', 'cat', '/home/bitcoin/.bitcoin/regtest/.cookie');
-  const file = join(mkdtempSync(join(tmpdir(), 'wallet-sync-regtest-')), 'cookie');
-  writeFileSync(file, cookie, { mode: 0o600 });
-  return file;
 }
 
 /** A funded wallet `t` in the node (created or loaded). */
