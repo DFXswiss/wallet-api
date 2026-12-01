@@ -16,6 +16,7 @@ import {
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { KNOWN_ENDPOINT_VIOLATIONS } from './known-violations';
 import { NetworkGuard } from './network-guard';
+import { TestAuthenticator } from './test-authenticator';
 
 /**
  * Architecture rule, docs/architecture-rule.md, rule 2: every endpoint of wallet-api reads and writes only the
@@ -23,14 +24,20 @@ import { NetworkGuard } from './network-guard';
  * no HTTP, no RPC, no websocket, no forwarding.
  *
  * This test starts the whole service (AppModule, the production request pipeline, a real Postgres database) with every
- * outbound connection and name lookup blocked, except the database. Every upstream variable is set to a host that is
- * never reachable, every wallet family is switched on, and each endpoint gets a request that passes its own checks,
- * so the endpoint runs up to the point where today's code would go out. An attempt fails the endpoint's case and
- * names the host it tried to reach, unless the case is one of today's violations in known-violations.ts; a listed case
- * that no longer goes out fails as well, so the list shrinks with every migration step.
+ * outbound connection, name lookup, datagram and child process blocked (network-guard.ts), except the database's
+ * host:port and the test server's own port; other ports on localhost are blocked as well. Every upstream variable is
+ * set to a host that is never reachable, every wallet family is switched on, and each endpoint gets a request that
+ * passes its own checks, so the endpoint runs up to the point where today's code would go out. An attempt fails the
+ * endpoint's case and names what it tried to reach, unless the case is one of today's violations in
+ * known-violations.ts; a listed case that no longer goes out fails as well, so the list shrinks with every migration
+ * step.
  *
- * A second check keeps the list complete: every route the service registers must have a case below, and every case
- * must name a registered route. A new endpoint therefore cannot skip this test.
+ * Each case also names the status (and, for an error, the error code) its endpoint answers. A request that a guard, a
+ * validation, a family switch or a missing row refuses early would prove nothing, so a different answer fails the
+ * case. The passkey ceremonies run their success paths with a software authenticator (test-authenticator.ts).
+ *
+ * A second check keeps the list complete: every route the service registers must have a case below (`@All()` routes
+ * as `ALL`), and every case must name a registered route. A new endpoint therefore cannot skip this test.
  *
  * Needs ARCHITECTURE_TEST_DATABASE_URL: a Postgres database that this test wipes and migrates. It is never
  * DATABASE_URL, so a local run cannot wipe a development database by accident.
@@ -55,27 +62,44 @@ type Case = {
   label: string;
   method: 'GET' | 'POST' | 'PUT';
   path: string;
-  session?: boolean;
-  json?: unknown;
+  /** Session of the test account (`true`) or of the account whose passkey the revoke cases revoke. */
+  session?: boolean | 'revoker';
+  /** The body, or a function that builds it right before the request (a passkey ceremony needs a fresh challenge). */
+  json?: unknown | (() => Promise<unknown>);
   text?: string;
+  /** The status the endpoint answers when the request reached its logic. */
+  status: number;
+  /** The `code` of the error body, for a case whose endpoint answers with an error. */
+  code?: string;
 };
 
-type Context = { submitBody: () => unknown };
+type Context = {
+  submitBody: () => unknown;
+  registerBody: () => Promise<unknown>;
+  authenticateBody: () => Promise<unknown>;
+  revokeBody: () => Promise<unknown>;
+};
 
 function cases(context: Context): Case[] {
   const bitcoin = '/v1/wallet/bitcoin/BitcoinRegtest';
   const bitcoinRoute = '/v1/wallet/bitcoin/:blockchain';
   return [
-    { route: 'GET /v1/wallet/health', label: 'health', method: 'GET', path: '/v1/wallet/health' },
-    { route: 'GET /v1/wallet/config', label: 'wallet families', method: 'GET', path: '/v1/wallet/config' },
-    { route: 'GET /v1/wallet/chains', label: 'chain list', method: 'GET', path: '/v1/wallet/chains' },
-    { route: 'GET /v1/wallet/lists/:id', label: 'blocklist', method: 'GET', path: '/v1/wallet/lists/blocklist' },
+    { route: 'GET /v1/wallet/health', label: 'health', status: 200, method: 'GET', path: '/v1/wallet/health' },
+    { route: 'GET /v1/wallet/config', label: 'wallet families', status: 200, method: 'GET', path: '/v1/wallet/config' },
+    { route: 'GET /v1/wallet/chains', label: 'chain list', status: 200, method: 'GET', path: '/v1/wallet/chains' },
+    {
+      route: 'GET /v1/wallet/lists/:id',
+      label: 'blocklist',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/lists/blocklist',
+    },
 
-    // Passkey ceremonies: the requests pass the routing and the relying party check and are refused by the
-    // verification; begin stores a challenge.
+    // Passkey ceremonies, success paths: a software authenticator answers fresh challenges (test-authenticator.ts).
     {
       route: 'POST /v1/wallet/register/begin',
       label: 'register begin',
+      status: 200,
       method: 'POST',
       path: '/v1/wallet/register/begin',
       json: {},
@@ -83,13 +107,15 @@ function cases(context: Context): Case[] {
     {
       route: 'POST /v1/wallet/register/finish',
       label: 'register finish',
+      status: 200,
       method: 'POST',
       path: '/v1/wallet/register/finish',
-      json: { challengeId: ACCOUNT_ID, response: {} },
+      json: () => context.registerBody(),
     },
     {
       route: 'POST /v1/wallet/authenticate/begin',
       label: 'authenticate begin',
+      status: 200,
       method: 'POST',
       path: '/v1/wallet/authenticate/begin',
       json: {},
@@ -97,29 +123,33 @@ function cases(context: Context): Case[] {
     {
       route: 'POST /v1/wallet/authenticate/finish',
       label: 'authenticate finish',
+      status: 200,
       method: 'POST',
       path: '/v1/wallet/authenticate/finish',
-      json: { challengeId: ACCOUNT_ID, response: {} },
+      json: () => context.authenticateBody(),
     },
     {
       route: 'POST /v1/wallet/revoke/begin',
       label: 'revoke begin',
+      status: 200,
       method: 'POST',
       path: '/v1/wallet/revoke/begin',
-      session: true,
+      session: 'revoker',
       json: {},
     },
     {
       route: 'POST /v1/wallet/revoke/finish',
       label: 'revoke finish',
+      status: 200,
       method: 'POST',
       path: '/v1/wallet/revoke/finish',
-      session: true,
-      json: { challengeId: ACCOUNT_ID, response: {} },
+      session: 'revoker',
+      json: () => context.revokeBody(),
     },
     {
       route: 'GET /v1/wallet/credentials',
       label: 'credential list',
+      status: 200,
       method: 'GET',
       path: '/v1/wallet/credentials',
       session: true,
@@ -128,6 +158,7 @@ function cases(context: Context): Case[] {
     {
       route: 'PUT /v1/wallet/addresses',
       label: 'store a bitcoin address',
+      status: 200,
       method: 'PUT',
       path: '/v1/wallet/addresses',
       session: true,
@@ -136,6 +167,7 @@ function cases(context: Context): Case[] {
     {
       route: 'GET /v1/wallet/addresses',
       label: 'address list',
+      status: 200,
       method: 'GET',
       path: '/v1/wallet/addresses',
       session: true,
@@ -143,27 +175,38 @@ function cases(context: Context): Case[] {
     {
       route: 'POST /v1/wallet/diagnostics',
       label: 'diagnostics',
+      status: 201,
       method: 'POST',
       path: '/v1/wallet/diagnostics',
       json: { event: 'architecture-test' },
     },
 
+    // Today's violations (known-violations.ts) answer from their outbound step: 502 OutboundRequestFailed when the
+    // blocked connection fails, 400 OutboundUrlRefused when the blocked name lookup makes the URL check refuse it.
+    // Either answer shows that the request passed validation and guards and reached the endpoint's logic.
+
     // Esplora forwarding, BitcoinRegtest included.
     {
       route: 'GET /v1/wallet/esplora/:blockchain/*',
       label: 'Esplora forwarding, Bitcoin',
+      status: 502,
+      code: 'OutboundRequestFailed',
       method: 'GET',
       path: '/v1/wallet/esplora/Bitcoin/blocks/tip/height',
     },
     {
       route: 'GET /v1/wallet/esplora/:blockchain/*',
       label: 'Esplora forwarding, BitcoinRegtest',
+      status: 502,
+      code: 'OutboundRequestFailed',
       method: 'GET',
       path: '/v1/wallet/esplora/BitcoinRegtest/blocks/tip/height',
     },
     {
       route: 'POST /v1/wallet/esplora/:blockchain/tx',
       label: 'Esplora transaction forwarding',
+      status: 502,
+      code: 'OutboundRequestFailed',
       method: 'POST',
       path: '/v1/wallet/esplora/BitcoinRegtest/tx',
       text: '00',
@@ -171,6 +214,8 @@ function cases(context: Context): Case[] {
     {
       route: 'POST /v1/wallet/evm/:chainId/rpc',
       label: 'EVM JSON-RPC forwarding',
+      status: 502,
+      code: 'OutboundRequestFailed',
       method: 'POST',
       path: '/v1/wallet/evm/1/rpc',
       json: { jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] },
@@ -180,6 +225,8 @@ function cases(context: Context): Case[] {
     {
       route: `POST ${bitcoinRoute}/account`,
       label: 'account view (balance, UTXOs, history)',
+      status: 502,
+      code: 'OutboundRequestFailed',
       method: 'POST',
       path: `${bitcoin}/account`,
       session: true,
@@ -188,6 +235,8 @@ function cases(context: Context): Case[] {
     {
       route: `GET ${bitcoinRoute}/fees`,
       label: 'fee rates',
+      status: 502,
+      code: 'OutboundRequestFailed',
       method: 'GET',
       path: `${bitcoin}/fees`,
       session: true,
@@ -195,6 +244,8 @@ function cases(context: Context): Case[] {
     {
       route: `POST ${bitcoinRoute}/prepare`,
       label: 'prepare a payment',
+      status: 502,
+      code: 'OutboundRequestFailed',
       method: 'POST',
       path: `${bitcoin}/prepare`,
       session: true,
@@ -209,6 +260,8 @@ function cases(context: Context): Case[] {
     {
       route: `POST ${bitcoinRoute}/submit`,
       label: 'submit a signed payment (send)',
+      status: 502,
+      code: 'OutboundRequestFailed',
       method: 'POST',
       path: `${bitcoin}/submit`,
       session: true,
@@ -217,6 +270,8 @@ function cases(context: Context): Case[] {
     {
       route: `POST ${bitcoinRoute}/balance-history`,
       label: 'balance history',
+      status: 502,
+      code: 'OutboundRequestFailed',
       method: 'POST',
       path: `${bitcoin}/balance-history`,
       session: true,
@@ -224,10 +279,19 @@ function cases(context: Context): Case[] {
     },
 
     // Prices.
-    { route: 'GET /v1/wallet/prices', label: 'prices', method: 'GET', path: '/v1/wallet/prices' },
+    {
+      route: 'GET /v1/wallet/prices',
+      label: 'prices',
+      status: 400,
+      code: 'OutboundUrlRefused',
+      method: 'GET',
+      path: '/v1/wallet/prices',
+    },
     {
       route: 'GET /v1/wallet/prices/btc/history',
       label: 'price history',
+      status: 502,
+      code: 'OutboundRequestFailed',
       method: 'GET',
       path: '/v1/wallet/prices/btc/history?currency=chf&period=1w',
     },
@@ -236,12 +300,16 @@ function cases(context: Context): Case[] {
     {
       route: 'GET /v1/wallet/lnurl',
       label: 'LNURL lookup',
+      status: 400,
+      code: 'OutboundUrlRefused',
       method: 'GET',
       path: `/v1/wallet/lnurl?url=${encodeURIComponent('https://lnurl.example/lnurlp/alice')}`,
     },
     {
       route: 'GET /v1/wallet/lightning-address/:address',
       label: 'Lightning address lookup',
+      status: 400,
+      code: 'OutboundUrlRefused',
       method: 'GET',
       path: '/v1/wallet/lightning-address/alice@lightning.example',
     },
@@ -250,12 +318,16 @@ function cases(context: Context): Case[] {
     {
       route: 'GET /v1/wallet/ens/address',
       label: 'ENS name to address',
+      status: 502,
+      code: 'OutboundRequestFailed',
       method: 'GET',
       path: '/v1/wallet/ens/address?name=wallet.eth',
     },
     {
       route: 'GET /v1/wallet/ens/name',
       label: 'ENS address to name',
+      status: 502,
+      code: 'OutboundRequestFailed',
       method: 'GET',
       path: `/v1/wallet/ens/name?address=0x${'ab'.repeat(20)}`,
     },
@@ -267,12 +339,33 @@ const DOCUMENTATION_ROUTES = /^GET \/v1\/wallet\/docs(?:-json|-yaml|\/.*)?$/;
 
 describe('architecture rule: every wallet-api endpoint answers from its own database only', () => {
   const databaseUrl = process.env.ARCHITECTURE_TEST_DATABASE_URL;
-  const databaseHost = databaseUrl ? new URL(databaseUrl).hostname : undefined;
-  const guard = new NetworkGuard(new Set(databaseHost ? [databaseHost] : []));
+  const guard = new NetworkGuard(databaseUrl ? [databaseEndpoint(databaseUrl)] : []);
   let app: INestApplication;
   let baseUrl: string;
   let token: string;
+  let revokerToken: string;
   let submitBody: unknown;
+  // Two software passkeys: one signs the authenticate case, the other belongs to the account the revoke cases revoke.
+  const signer = new TestAuthenticator('localhost', 'http://localhost:3000');
+  const revoked = new TestAuthenticator('localhost', 'http://localhost:3000');
+  const context = (): Context => ({
+    submitBody: () => submitBody,
+    registerBody: async () => {
+      const begin = await post('/v1/wallet/register/begin', {});
+      return {
+        challengeId: begin.challengeId,
+        response: new TestAuthenticator('localhost', 'http://localhost:3000').register(begin.challenge),
+      };
+    },
+    authenticateBody: async () => {
+      const begin = await post('/v1/wallet/authenticate/begin', {});
+      return { challengeId: begin.challengeId, response: signer.authenticate(begin.challenge) };
+    },
+    revokeBody: async () => {
+      const begin = await post('/v1/wallet/revoke/begin', {}, revokerToken);
+      return { challengeId: begin.challengeId, response: revoked.authenticate(begin.challenge) };
+    },
+  });
 
   beforeAll(async () => {
     if (!databaseUrl) {
@@ -305,11 +398,15 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     configureWalletApp(app, 'loc', process.env.PASSKEY_ORIGIN);
     await app.listen(0, '127.0.0.1');
     baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
+    // The test talks to the service over HTTP; its own port is the only other one allowed.
+    guard.allow({ host: '127.0.0.1', port: new URL(baseUrl).port });
 
     const dataSource = app.get(DataSource);
     await dataSource.query('INSERT INTO wallet_account (id) VALUES ($1)', [ACCOUNT_ID]);
     token = app.get(SessionService).issue(ACCOUNT_ID);
     submitBody = await storeSignedPayment(dataSource);
+    await registerPasskey(signer);
+    revokerToken = await registerPasskey(revoked);
     guard.take();
   }, 60_000);
 
@@ -320,7 +417,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
 
   it('has a case for every registered route and no case for a route that does not exist', () => {
     const registered = registeredRoutes(app).filter((route) => !DOCUMENTATION_ROUTES.test(route));
-    const covered = new Set(cases({ submitBody: () => submitBody }).map((entry) => entry.route));
+    const covered = new Set(cases(context()).map((entry) => entry.route));
     expect({
       routesWithoutCase: registered.filter((route) => !covered.has(route)),
       casesWithoutRoute: [...covered].filter((route) => !registered.includes(route)),
@@ -328,13 +425,12 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
   });
 
   // One test per case, so the report lists every endpoint that still reaches out.
-  const names = cases({ submitBody: () => undefined }).map((entry) => `${entry.route} (${entry.label})`);
+  const names = cases(context()).map((entry) => `${entry.route} (${entry.label})`);
   it.each(names)('%s reaches nothing outside the database', async (name) => {
-    const entry = cases({ submitBody: () => submitBody }).find(
-      (item) => `${item.route} (${item.label})` === name,
-    ) as Case;
+    const entry = cases(context()).find((item) => `${item.route} (${item.label})` === name) as Case;
+    const json = typeof entry.json === 'function' ? await (entry.json as () => Promise<unknown>)() : entry.json;
     guard.take();
-    const status = await call(entry);
+    const { status, code } = await call(entry, json);
     // Work the request started without awaiting it counts as well.
     await new Promise((resolve) => setTimeout(resolve, 50));
     const attempts = guard.take();
@@ -352,33 +448,77 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
           '(test/architecture/known-violations.ts).',
       );
     }
+    // The request must have reached the endpoint's logic: a refusal by a guard or a validation proves nothing.
+    expect({ status, code }).toEqual({ status: entry.status, code: entry.code });
   });
 
   it('lists only known violations of existing cases', () => {
-    const names = new Set(cases({ submitBody: () => submitBody }).map((entry) => `${entry.route} (${entry.label})`));
+    const names = new Set(cases(context()).map((entry) => `${entry.route} (${entry.label})`));
     expect(Object.keys(KNOWN_ENDPOINT_VIOLATIONS).filter((name) => !names.has(name))).toEqual([]);
   });
 
-  async function call(entry: Case): Promise<number> {
+  async function call(entry: Case, json: unknown): Promise<{ status: number; code?: string }> {
     const headers: Record<string, string> = {};
     let body: string | undefined;
     if (entry.session) {
-      headers.authorization = `Bearer ${token}`;
+      headers.authorization = `Bearer ${entry.session === 'revoker' ? revokerToken : token}`;
     }
-    if (entry.json !== undefined) {
+    if (json !== undefined) {
       headers['content-type'] = 'application/json';
-      body = JSON.stringify(entry.json);
+      body = JSON.stringify(json);
     } else if (entry.text !== undefined) {
       headers['content-type'] = 'text/plain';
       body = entry.text;
     }
     const response = await fetch(`${baseUrl}${entry.path}`, { method: entry.method, headers, body });
-    await response.arrayBuffer();
-    return response.status;
+    const text = await response.text();
+    let code: string | undefined;
+    if (response.status >= 400) {
+      try {
+        code = (JSON.parse(text) as { code?: string }).code;
+      } catch {
+        code = undefined;
+      }
+    }
+    return { status: response.status, code };
+  }
+
+  async function post(path: string, json: unknown, session?: string): Promise<any> {
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (session) {
+      headers.authorization = `Bearer ${session}`;
+    }
+    const response = await fetch(`${baseUrl}${path}`, { method: 'POST', headers, body: JSON.stringify(json) });
+    const body = await response.json();
+    if (response.status !== 200) {
+      throw new Error(`${path} answered ${response.status}: ${JSON.stringify(body)}`);
+    }
+    return body;
+  }
+
+  /** Registers a passkey through the service itself and returns the session of its new account. */
+  async function registerPasskey(authenticator: TestAuthenticator): Promise<string> {
+    const begin = await post('/v1/wallet/register/begin', {});
+    const finish = await post('/v1/wallet/register/finish', {
+      challengeId: begin.challengeId,
+      response: authenticator.register(begin.challenge),
+    });
+    return finish.token;
   }
 });
 
-function registeredRoutes(app: INestApplication): string[] {
+/** The database's host and port from its URL (default port 5432), or its unix socket. */
+function databaseEndpoint(url: string): { host?: string; port?: number | string; path?: string } {
+  const parsed = new URL(url);
+  const port = parsed.port || '5432';
+  const socketDirectory = parsed.searchParams.get('host');
+  if (socketDirectory?.startsWith('/')) {
+    return { path: `${socketDirectory}/.s.PGSQL.${port}` };
+  }
+  return { host: parsed.hostname, port };
+}
+
+export function registeredRoutes(app: INestApplication): string[] {
   const router = (app.getHttpAdapter().getInstance() as { _router: { stack: any[] } })._router;
   const routes = new Set<string>();
   for (const layer of router.stack) {
@@ -386,9 +526,8 @@ function registeredRoutes(app: INestApplication): string[] {
       continue;
     }
     for (const method of Object.keys(layer.route.methods)) {
-      if (method !== '_all') {
-        routes.add(`${method.toUpperCase()} ${layer.route.path}`);
-      }
+      // Express 4 marks an `@All()` route with `_all`; it needs a case like every other route.
+      routes.add(`${method === '_all' ? 'ALL' : method.toUpperCase()} ${layer.route.path}`);
     }
   }
   return [...routes].sort();
@@ -440,3 +579,18 @@ async function storeSignedPayment(dataSource: DataSource): Promise<unknown> {
   );
   return { prepareId: row.id, transactionHex: signedHex({ psbt: unsigned.psbt, inputs }) };
 }
+
+describe('the route list of the endpoint test', () => {
+  it('names an @All() route ALL, so it needs a case like every other route', () => {
+    const layers = [
+      { route: { path: '/v1/wallet/any', methods: { _all: true } } },
+      { route: { path: '/v1/wallet/health', methods: { get: true } } },
+      { name: 'jsonParser' },
+    ];
+    const app = { getHttpAdapter: () => ({ getInstance: () => ({ _router: { stack: layers } }) }) };
+    expect(registeredRoutes(app as unknown as INestApplication)).toEqual([
+      'ALL /v1/wallet/any',
+      'GET /v1/wallet/health',
+    ]);
+  });
+});
