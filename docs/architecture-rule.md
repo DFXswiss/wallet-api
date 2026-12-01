@@ -54,12 +54,13 @@ In English:
 - The sync service is a process of its own. Endpoint code never imports or calls it; the two share only the database.
 - Only the sync service holds an HTTP, RPC, or socket client, and only its container may reach the outside. The
   wallet-api process needs only its database.
-- The chain data source behind the sync service on `prd` is an own Esplora (electrs) server operated by DFX, not an
-  external provider such as mempool.space or blockstream.info: customer addresses never go to a third party (owner
-  decision of 2026-12-01). Only the sync service talks to that server. Wallet addresses that DFX watches for its
-  customers are customer data, so that server runs where DFX's infrastructure rules allow customer data, not merely
-  somewhere inside DFX. Which source the sync service uses is its configuration alone; endpoints and clients do not
-  change when it changes.
+- The chain data source behind the sync service on `prd` is DFX's own Bitcoin Core node, not an external provider such
+  as mempool.space or blockstream.info: customer addresses never go to a third party (owner decision of 2026-12-01).
+  Only the sync service talks to that node, over its JSON-RPC, and asks it only for chain data (blocks, mempool, fees,
+  transactions, broadcast). Wallet addresses that DFX watches for its customers are customer data; the sync service
+  matches them itself where DFX's infrastructure rules allow customer data, so the node host never receives or stores
+  them. Which source the sync service uses is its configuration alone; endpoints and clients do not change when it
+  changes.
 - In the client, every wallet call goes through `WalletApi` of `@dfx.swiss/core` (or `useWalletApi` of
   `@dfx.swiss/react`), which addresses only `<api>/v1/wallet/`.
 
@@ -90,10 +91,9 @@ when it follows this rule. Any sentence elsewhere that keeps Spark steps on the 
   forgery through LNURL, Lightning address, or proxy routes, no amplification of client requests into provider
   requests, no provider credentials in the API process.
 - **Privacy.** The client never shows its addresses or its IP address to a third party. Chain data on `prd` comes from
-  DFX's own Esplora server inside the zone that may hold customer data, so no customer address leaves it; what the
-  sync service asks external providers (prices) carries no customer data.
-- **Replaceable providers.** Moving from one Esplora provider to another, or to an own server, touches only the sync
-  service.
+  DFX's own Bitcoin node, and the customer addresses stay on the host that may hold customer data; what the sync
+  service asks external providers (prices) carries no customer data.
+- **Replaceable sources.** Moving to another node or source touches only the sync service.
 - **Testable.** Endpoints can be tested completely against a database, without network mocks.
 
 ## How the rule is enforced
