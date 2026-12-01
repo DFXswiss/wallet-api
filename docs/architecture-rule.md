@@ -57,9 +57,8 @@ In English:
 - The chain data source behind the sync service on `prd` is DFX's own Electrum index next to DFX's Bitcoin node on the
   node host, with Bitcoin Core RPC for tip, headers, fees, and broadcast; not an external provider such as
   mempool.space or blockstream.info: customer addresses never go to a third party (owner decision of 2026-12-01).
-  Only the sync service talks to them. Public addresses and scripthashes may leave the customer-data host; the
-  assignment of an address to a customer (user ID, name, wallet name, label) never does (D5 in the migration plan,
-  with its check item). Which source the sync service uses is its configuration alone; endpoints and clients do not
+  Only the sync service talks to them; the node host is internal DFX infrastructure (D5 in the migration plan). Which
+  source the sync service uses is its configuration alone; endpoints and clients do not
   change when it changes.
 - In the client, every wallet call goes through `WalletApi` of `@dfx.swiss/core` (or `useWalletApi` of
   `@dfx.swiss/react`), which addresses only `<api>/v1/wallet/`.
