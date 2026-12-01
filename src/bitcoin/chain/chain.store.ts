@@ -119,11 +119,18 @@ export class ChainStore {
     }));
   }
 
-  /** Unspent outputs; an output a mempool transaction spends already is left out. */
+  /**
+   * Unspent outputs. An output a mempool transaction spends already is left out, and so is an input of a queued or
+   * broadcast outgoing transaction (step 6) until the chain sync shows its spend: it is reserved and cannot be spent.
+   */
   async utxos(blockchain: string, addresses: readonly string[]): Promise<UtxoRow[]> {
     const rows = await this.db.query(
-      `SELECT "txid", "vout", "address", "value", "block_height" FROM "btc_utxo"
-       WHERE "blockchain" = $1 AND "address" = ANY($2::text[]) AND "spent_by_txid" IS NULL`,
+      `SELECT u."txid", u."vout", u."address", u."value", u."block_height" FROM "btc_utxo" u
+       WHERE u."blockchain" = $1 AND u."address" = ANY($2::text[]) AND u."spent_by_txid" IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") i
+           WHERE o."blockchain" = u."blockchain" AND o."status" IN ('queued', 'broadcast')
+             AND i->>'txid' = u."txid" AND (i->>'vout')::int = u."vout")`,
       [blockchain, addresses],
     );
     return rows.map((row: Record<string, unknown>) => ({
