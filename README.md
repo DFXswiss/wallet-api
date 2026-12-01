@@ -4,6 +4,17 @@ Wallet logic, data preparation, and calculations belong in this service.
 [DFXswiss/app](https://github.com/DFXswiss/app) stays a thin client. Device steps and the Spark exception are named
 below.
 
+## Architecture rule (binding)
+
+**Every endpoint of wallet-api reads and writes only the database of wallet-api. No endpoint reaches an external
+service or another program while it answers a request. Only a separate sync service talks to providers and other
+programs, and the passkey wallet talks to wallet-api only.**
+
+The rule, its reasons, and its checks are in [docs/architecture-rule.md](docs/architecture-rule.md). It takes
+precedence over every other section of this README. Some sections below still describe endpoints that call Esplora,
+a price source, an EVM node, or LNURL servers themselves; they describe today's code, which breaks the rule, and change
+with the migration in [docs/sync-migration-plan.md](docs/sync-migration-plan.md).
+
 ## Where the logic lives
 
 The app shows what this API returns and sends the user's intent back. It does not talk to a chain node.

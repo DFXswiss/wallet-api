@@ -1,0 +1,301 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
+import * as ts from 'typescript';
+
+/**
+ * Architecture rule, docs/architecture-rule.md, rules 2 and 3, checked on the source: only the sync service
+ * (`src/sync/`) may contain an HTTP, RPC, or socket client. Route, controller, and service modules, and everything else
+ * under `src/`, may not:
+ * - import a network client module (`node:http`, `node:https`, `node:http2`, `node:net` sockets, `node:tls`,
+ *   `node:dgram`, `node:dns`, `undici`, `axios`, `ws`, an EVM client, ...);
+ * - use a network global (`fetch`, `WebSocket`, `XMLHttpRequest`, `EventSource`);
+ * - import the sync service: endpoints and the sync service share only the database.
+ *
+ * Type-only imports are allowed: they create no client. So are the address helpers of `node:net` (`isIP`, `BlockList`,
+ * ...), which open no connection.
+ */
+
+const ROOT = resolve(__dirname, '../..');
+const SOURCE = join(ROOT, 'src');
+const SYNC = join(SOURCE, 'sync');
+
+const NETWORK_MODULES = new Set([
+  'http',
+  'https',
+  'http2',
+  'tls',
+  'dgram',
+  'dns',
+  'dns/promises',
+  'undici',
+  'axios',
+  '@nestjs/axios',
+  'node-fetch',
+  'cross-fetch',
+  'isomorphic-fetch',
+  'got',
+  'ky',
+  'superagent',
+  'needle',
+  'request',
+  'ws',
+  'isomorphic-ws',
+  'socket.io-client',
+  '@grpc/grpc-js',
+  'ethers',
+  'viem',
+  'web3',
+  'jayson',
+]);
+
+/** `node:net` exports that open no connection. */
+const NET_ADDRESS_HELPERS = new Set(['isIP', 'isIPv4', 'isIPv6', 'BlockList', 'SocketAddress']);
+
+const NETWORK_GLOBALS = new Set(['fetch', 'WebSocket', 'XMLHttpRequest', 'EventSource']);
+
+export type Finding = { file: string; line: number; finding: string };
+
+function sourceFiles(directory: string): string[] {
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      return sourceFiles(path);
+    }
+    return entry.name.endsWith('.ts') && !entry.name.endsWith('.d.ts') ? [path] : [];
+  });
+}
+
+function bareModule(specifier: string): string {
+  return specifier.startsWith('node:') ? specifier.slice('node:'.length) : specifier;
+}
+
+function isInside(path: string, directory: string): boolean {
+  const rel = relative(directory, path);
+  return rel === '' || (!rel.startsWith('..') && !rel.startsWith('/'));
+}
+
+/** The findings of one file outside `src/sync/`. */
+export function checkFile(path: string, text = readFileSync(path, 'utf8')): Finding[] {
+  const file = relative(ROOT, path);
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+  const findings: Finding[] = [];
+  const report = (node: ts.Node, finding: string) =>
+    findings.push({ file, line: source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1, finding });
+
+  const checkSpecifier = (node: ts.Node, specifier: string, importedNames: string[] | 'all') => {
+    const module = bareModule(specifier);
+    if (NETWORK_MODULES.has(module) || [...NETWORK_MODULES].some((name) => module.startsWith(`${name}/`))) {
+      report(node, `imports the network client module '${specifier}'`);
+      return;
+    }
+    if (module === 'net') {
+      const clients = importedNames === 'all' ? ['*'] : importedNames.filter((name) => !NET_ADDRESS_HELPERS.has(name));
+      if (clients.length > 0) {
+        report(node, `imports socket functions from '${specifier}' (${clients.join(', ')})`);
+      }
+      return;
+    }
+    if (specifier.startsWith('.')) {
+      const target = resolve(dirname(path), specifier);
+      if (isInside(target, SYNC)) {
+        report(
+          node,
+          `imports the sync service ('${specifier}'); endpoints and the sync service share only the database`,
+        );
+      }
+    }
+  };
+
+  const visit = (node: ts.Node) => {
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+      const clause = node.importClause;
+      if (!clause?.isTypeOnly) {
+        const names: string[] = [];
+        let all = Boolean(clause?.name) || !clause;
+        const bindings = clause?.namedBindings;
+        if (bindings && ts.isNamespaceImport(bindings)) {
+          all = true;
+        } else if (bindings && ts.isNamedImports(bindings)) {
+          bindings.elements
+            .filter((element) => !element.isTypeOnly)
+            .forEach((element) => names.push((element.propertyName ?? element.name).text));
+        }
+        if (all || names.length > 0) {
+          checkSpecifier(node, node.moduleSpecifier.text, all ? 'all' : names);
+        }
+      }
+    } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+      const expression = node.moduleReference.expression;
+      if (ts.isStringLiteral(expression) && !node.isTypeOnly) {
+        checkSpecifier(node, expression.text, 'all');
+      }
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+      if (!node.isTypeOnly) {
+        checkSpecifier(node, node.moduleSpecifier.text, 'all');
+      }
+    } else if (ts.isCallExpression(node)) {
+      const [first] = node.arguments;
+      const isRequire = ts.isIdentifier(node.expression) && node.expression.text === 'require';
+      const isDynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
+      if ((isRequire || isDynamicImport) && first && ts.isStringLiteralLike(first)) {
+        checkSpecifier(node, first.text, 'all');
+      }
+    }
+    if (ts.isIdentifier(node) && NETWORK_GLOBALS.has(node.text) && isGlobalReference(node)) {
+      report(node, `uses the network global '${node.text}'`);
+    }
+    if (
+      ts.isPropertyAccessExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      ['globalThis', 'global', 'window', 'self'].includes(node.expression.text) &&
+      NETWORK_GLOBALS.has(node.name.text)
+    ) {
+      report(node, `uses the network global '${node.expression.text}.${node.name.text}'`);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return findings;
+}
+
+/** An identifier that names the global itself, not a property, a declaration, a parameter, or a type. */
+function isGlobalReference(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  if (ts.isPropertyAccessExpression(parent) && parent.name === node) {
+    return false;
+  }
+  if (
+    (ts.isPropertyAssignment(parent) ||
+      ts.isPropertyDeclaration(parent) ||
+      ts.isMethodDeclaration(parent) ||
+      ts.isPropertySignature(parent) ||
+      ts.isMethodSignature(parent) ||
+      ts.isFunctionDeclaration(parent) ||
+      ts.isVariableDeclaration(parent) ||
+      ts.isParameter(parent) ||
+      ts.isImportSpecifier(parent) ||
+      ts.isBindingElement(parent)) &&
+    parent.name === node
+  ) {
+    return false;
+  }
+  if (ts.isTypeReferenceNode(parent) || ts.isTypeQueryNode(parent) || ts.isQualifiedName(parent)) {
+    return false;
+  }
+  return true;
+}
+
+/** The modules of `src/` that a file imports, directly, by relative path. */
+function localImports(path: string): string[] {
+  const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true);
+  const imports: string[] = [];
+  source.forEachChild((node) => {
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier) && !node.importClause?.isTypeOnly) {
+      const specifier = node.moduleSpecifier.text;
+      if (specifier.startsWith('.')) {
+        const base = resolve(dirname(path), specifier);
+        const candidate = [`${base}.ts`, join(base, 'index.ts')].find((file) => {
+          try {
+            readFileSync(file);
+            return true;
+          } catch {
+            return false;
+          }
+        });
+        if (candidate) {
+          imports.push(candidate);
+        }
+      }
+    }
+  });
+  return imports;
+}
+
+describe('architecture rule: only the sync service holds a network client', () => {
+  const files = sourceFiles(SOURCE).filter((path) => !isInside(path, SYNC));
+
+  it('finds no HTTP, RPC, or socket client outside src/sync', () => {
+    const findings = files
+      .flatMap((path) => checkFile(path))
+      .map((item) => `${item.file}:${item.line} ${item.finding}`);
+    expect(findings).toEqual([]);
+  });
+
+  // A client is often injected (an interface and a token in one file, the implementation in another), so a module can
+  // use it without importing the file that opens the connection. The directory of such a file is therefore a client
+  // package as a whole, and importing any of its files counts.
+  it('lets no module outside a client package import one, and no controller reach one', () => {
+    const clientPackages = new Set(files.filter((path) => checkFile(path).length > 0).map((path) => dirname(path)));
+    const inClientPackage = (path: string) => clientPackages.has(dirname(path));
+    const importers = files
+      .filter((path) => !inClientPackage(path))
+      .flatMap((path) =>
+        localImports(path)
+          .filter(inClientPackage)
+          .map((target) => `${relative(ROOT, path)} imports ${relative(ROOT, target)}`),
+      );
+
+    const reaches = new Map<string, string | null>();
+    const via = (path: string, seen: Set<string>): string | null => {
+      if (reaches.has(path)) {
+        return reaches.get(path) as string | null;
+      }
+      if (inClientPackage(path)) {
+        return path;
+      }
+      if (seen.has(path)) {
+        return null;
+      }
+      seen.add(path);
+      const found = localImports(path)
+        .filter((target) => !isInside(target, SYNC))
+        .map((target) => via(target, seen))
+        .find((result) => result !== null);
+      reaches.set(path, found ?? null);
+      return found ?? null;
+    };
+    const controllers = files
+      .filter((path) => path.endsWith('.controller.ts'))
+      .map((path) => ({ path, client: via(path, new Set()) }))
+      .filter((entry) => entry.client !== null)
+      .map((entry) => `${relative(ROOT, entry.path)} reaches ${relative(ROOT, entry.client as string)}`);
+
+    expect({ importers, controllers }).toEqual({ importers: [], controllers: [] });
+  });
+});
+
+describe('the source check itself', () => {
+  const file = join(SOURCE, 'example', 'example.service.ts');
+  const findings = (text: string) => checkFile(file, text).map((item) => item.finding);
+
+  it.each([
+    ["import { request } from 'node:https';", "imports the network client module 'node:https'"],
+    ["import * as http from 'http';", "imports the network client module 'http'"],
+    ["import axios from 'axios';", "imports the network client module 'axios'"],
+    ["import { WebSocket } from 'ws';", "imports the network client module 'ws'"],
+    ["import { lookup } from 'node:dns/promises';", "imports the network client module 'node:dns/promises'"],
+    ["import { connect } from 'node:net';", "imports socket functions from 'node:net' (connect)"],
+    ["const tls = require('node:tls');", "imports the network client module 'node:tls'"],
+    ["const x = await import('undici');", "imports the network client module 'undici'"],
+    [
+      "import { EsploraSync } from '../sync/esplora.sync';",
+      "imports the sync service ('../sync/esplora.sync'); endpoints and the sync service share only the database",
+    ],
+    ['await fetch(url);', "uses the network global 'fetch'"],
+    ['new WebSocket(url);', "uses the network global 'WebSocket'"],
+    ['await globalThis.fetch(url);', "uses the network global 'globalThis.fetch'"],
+  ])('reports %s', (text, finding) => {
+    expect(findings(text)).toContain(finding);
+  });
+
+  it.each([
+    "import type { IncomingMessage } from 'node:http';",
+    "import { isIP, BlockList } from 'node:net';",
+    "import { type Agent } from 'node:https';",
+    'this.safeFetch.fetch(url);',
+    'const value = { fetch: 1 };',
+    "import { Repository } from 'typeorm';",
+  ])('accepts %s', (text) => {
+    expect(findings(text)).toEqual([]);
+  });
+});

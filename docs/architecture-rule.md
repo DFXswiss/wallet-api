@@ -1,0 +1,105 @@
+# Architecture rule: wallet-api answers from its own database only
+
+This rule is binding for this repository, for the passkey wallet in
+[DFXswiss/packages](https://github.com/DFXswiss/packages) (`@dfx.swiss/wallet`), and for the wallet in
+[DFXswiss/app](https://github.com/DFXswiss/app). It takes precedence over every other document of these repositories.
+A text that says otherwise is out of date and is corrected to this rule; until then, this rule applies.
+
+## The rule
+
+The owner's instruction of 2026-12-01, verbatim:
+
+> das wichtigste ist, dass die passkey wallet ausschliesslich aus der wallet-api datenbank abruft, niemals darf ein
+> wallet-api endpoint auf einen externen service zugreifen. immer wallet-api auf die interne datenbank, dahinter darf
+> es einen sync service interne datenbank zu anderen programmen oder externe anbieter geben. verstehst du ? das muss
+> unmissverständlich klar im projekt als regel definiert sein
+
+The rule, as it applies here (German wording binding, English translation below):
+
+1. Die Passkey-Wallet (App und packages/wallet) spricht ausschliesslich mit wallet-api. Es gibt keinen direkten Aufruf
+   eines anderen Dienstes aus dem Client: kein Esplora, kein mempool.space, kein CoinGecko, kein RPC.
+2. Jeder Endpunkt von wallet-api liest und schreibt ausschliesslich die interne Datenbank von wallet-api. Kein Endpunkt
+   greift während einer Anfrage auf einen externen Dienst oder ein anderes Programm zu: kein HTTP, kein RPC, kein
+   Websocket, keine Weiterleitung.
+3. Externe Anbieter und andere Programme erreicht nur ein getrennter Sync-Dienst. Er gleicht die interne Datenbank mit
+   ihnen ab, in beide Richtungen. Was hinausgehen muss, etwa eine signierte Transaktion zum Senden, legt der Endpunkt in
+   die Datenbank, und der Sync-Dienst bringt es hinaus.
+
+In English:
+
+1. The passkey wallet (the app and packages/wallet) talks to wallet-api only. The client calls no other service
+   directly: no Esplora, no mempool.space, no CoinGecko, no RPC.
+2. Every endpoint of wallet-api reads and writes only the internal database of wallet-api. No endpoint reaches an
+   external service or another program while it answers a request: no HTTP, no RPC, no websocket, no forwarding.
+3. Only a separate sync service reaches external providers and other programs. It synchronises the internal database
+   with them, in both directions. What has to go out, for example a signed transaction to be sent, the endpoint puts
+   into the database, and the sync service takes it out.
+
+```text
+  passkey wallet            wallet-api                 sync service              outside
+  (app, @dfx.swiss/wallet)  (HTTP endpoints)           (own process)             (Esplora, prices, ...)
+
+        ── HTTPS ──>   endpoint ── SQL ──> database <── SQL ── sync jobs ── HTTP/RPC/WS ──> providers
+                                   (only)                      (only here)
+```
+
+## What the rule means in practice
+
+- An endpoint answers from rows in the database. When the rows are missing or too old, it says so (for example "not
+  synced yet" with the time of the last sync) instead of asking a provider.
+- An endpoint may write rows: a request for data it does not have yet (an address to watch, a name to look up), or
+  something that has to go out (a signed transaction). The sync service picks these rows up.
+- An endpoint may wait for the database (for example until the sync service has written a row), but never for a
+  provider.
+- The sync service is a process of its own. Endpoint code never imports or calls it; the two share only the database.
+- Only the sync service holds an HTTP, RPC, or socket client, and only its container may reach the outside. The
+  wallet-api process needs only its database.
+- The provider behind the sync service (for example mempool.space or an own Esplora server) is a decision of the sync
+  service alone. Endpoints and clients do not change when it changes.
+- In the client, every wallet call goes through `WalletApi` of `@dfx.swiss/core` (or `useWalletApi` of
+  `@dfx.swiss/react`), which addresses only `<api>/v1/wallet/`. Buy, sell, swap, KYC, and banking are the DFX customer
+  part of the app, not wallet data; they stay on the DFX API as before.
+
+## Why
+
+- **One source of truth.** The wallet shows what the database holds. Balances, history, fees, and prices on every
+  screen come from the same rows, so two screens never disagree because two provider calls answered differently.
+- **Availability.** A slow, rate-limited, or failing provider slows down or breaks the sync service, not the
+  endpoints. The wallet keeps answering from the last synced state and says how old it is.
+- **Security.** An endpoint that cannot reach the outside cannot be used to reach the outside: no server-side request
+  forgery through LNURL, Lightning address, or proxy routes, no amplification of client requests into provider
+  requests, no provider credentials in the API process.
+- **Privacy.** The client never shows its addresses or its IP address to a third party; only the sync service talks
+  to providers, and it can batch and mix the addresses of all users.
+- **Replaceable providers.** Moving from one Esplora provider to another, or to an own server, touches only the sync
+  service.
+- **Testable.** Endpoints can be tested completely against a database, without network mocks.
+
+## How the rule is enforced
+
+| Check                                            | Where                                                         | What fails it                                                                                                   |
+| ------------------------------------------------ | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| Every endpoint with the outbound network blocked | `test/architecture/endpoints-offline.spec.ts`                 | An endpoint that opens a connection or resolves a name other than the database; a route without a test case     |
+| No network client outside the sync service       | `test/architecture/no-outbound-clients.spec.ts`               | A network module, network global, or client package imported outside `src/sync/`; an import of the sync service |
+| CI job "Architecture rule"                       | `.github/workflows/wallet-api-ci.yml`                         | Either check above                                                                                              |
+| `@dfx.swiss/wallet` calls no other service       | DFXswiss/packages, `packages/wallet/src/__tests__/`           | `fetch`, sockets, network modules, Breez or WalletConnect SDKs, DFX API clients other than `WalletApi`          |
+| `WalletApi` addresses only `<api>/v1/wallet/`    | DFXswiss/packages, `packages/core/src/__tests__/`             | A `WalletApi` call or a `WalletApiUrl` entry outside `wallet/`                                                  |
+| The app's wallet calls no other service          | DFXswiss/app, `src/__tests__/passkey-wallet-api-only.test.ts` | The same as for `@dfx.swiss/wallet`, and a `WalletApi` of the app that leaves `<api>/v1/wallet/`                |
+| Review                                           | [REVIEW.md](../REVIEW.md)                                     | Any deviation is a defect                                                                                       |
+
+Run the checks of this repository with `npm run test:architecture`. The endpoint test needs a Postgres database that
+it wipes, named by `ARCHITECTURE_TEST_DATABASE_URL`, for example:
+
+```bash
+docker run -d --name wallet-architecture -e POSTGRES_USER=wallet -e POSTGRES_PASSWORD=wallet \
+  -e POSTGRES_DB=wallet_architecture -p 127.0.0.1:5432:5432 postgres:16
+ARCHITECTURE_TEST_DATABASE_URL=postgres://wallet:wallet@127.0.0.1:5432/wallet_architecture \
+  ENVIRONMENT=loc npm run test:architecture
+```
+
+## Current state
+
+Today's code does not follow this rule yet. The checks above are red and name every violation; that is expected until
+the migration removes them. [sync-migration-plan.md](sync-migration-plan.md) lists every violation with file and line
+and the migration in steps, one pull request each. No new violation may be added in the meantime: a pull request that
+adds an outbound call to an endpoint, or a direct call to another service in the client, is rejected.
