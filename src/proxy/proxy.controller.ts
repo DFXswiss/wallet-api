@@ -1,4 +1,4 @@
-import { Controller, Get, Param, Post, Req, Res } from '@nestjs/common';
+import { Controller, Get, Param, Req, Res } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { Request, Response } from 'express';
 import { walletError } from '../common/wallet-error';
@@ -15,22 +15,6 @@ export class ProxyController {
     const queryIndex = request.originalUrl.indexOf('?');
     const query = queryIndex >= 0 ? request.originalUrl.slice(queryIndex) : '';
     const result = await this.proxy.esploraPublicGet(blockchain, path, query);
-    return this.writeResponse(response, result);
-  }
-
-  @Post('esplora/:blockchain/tx')
-  async esploraTransaction(
-    @Param('blockchain') blockchain: string,
-    @Req() request: Request & { rawBody?: Buffer },
-    @Res() response: Response,
-  ) {
-    const rawBody = request.rawBody ?? request.body;
-    const raw = Buffer.isBuffer(rawBody)
-      ? rawBody
-      : typeof rawBody === 'string'
-        ? Buffer.from(rawBody, 'utf8')
-        : Buffer.alloc(0);
-    const result = await this.proxy.esploraPostTransaction(blockchain, raw);
     return this.writeResponse(response, result);
   }
 

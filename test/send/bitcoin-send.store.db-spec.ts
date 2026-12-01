@@ -1,0 +1,459 @@
+import { Logger } from '@nestjs/common';
+import { DataSource } from 'typeorm';
+import { PREPARE_RETENTION_MS, PREPARE_SWEEP_INTERVAL_MS } from '../../src/bitcoin/bitcoin-limits';
+import {
+  BITCOIN_SPEND_ADVISORY_LOCK,
+  BitcoinSendStore,
+  NewOutgoing,
+  NewPrepared,
+  OUTGOING_CHANNEL,
+} from '../../src/bitcoin/bitcoin-send.store';
+import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { DatabaseListener, pgListenClient } from '../../src/sync/database-listener';
+import { SyncMetrics } from '../../src/sync/metrics';
+import { freshSchema, testDatabaseUrl } from '../sync/support/database';
+import { MemoryLogger } from '../sync/support/fakes';
+
+const ACCOUNT = '00000000-0000-4000-8000-0000000000c1';
+const OTHER = '00000000-0000-4000-8000-0000000000c2';
+const REGTEST = 'BitcoinRegtest';
+const ADDRESS = 'bcrt1qaddress0';
+const CHANGE = 'bcrt1qaddress1';
+const txid = (byte: string) => byte.repeat(64);
+
+/** A connection URL of the test database as `role`. */
+function roleUrl(role: string): string {
+  const url = new URL(testDatabaseUrl());
+  url.searchParams.set('options', `-c role=${role}`);
+  return url.toString();
+}
+
+const prepared = (change: Partial<NewPrepared> = {}): NewPrepared => ({
+  walletAccountId: ACCOUNT,
+  blockchain: REGTEST,
+  txid: txid('9'),
+  psbt: 'cHNidP8=',
+  inputs: [{ txid: txid('a'), vout: 0, value: 1_000, address: ADDRESS }],
+  outputs: [{ address: 'bcrt1qdestination', value: 500, kind: 'destination' }],
+  amount: 500,
+  fee: 100,
+  feeRate: 2,
+  ttlMs: 60_000,
+  ...change,
+});
+
+/** Runs `sql` as `role` in a transaction that is rolled back; answers the error message or 'ok'. */
+async function asRole(source: DataSource, role: string, sql: string): Promise<string> {
+  const runner = source.createQueryRunner();
+  await runner.startTransaction();
+  try {
+    await runner.query(`SET LOCAL ROLE "${role}"`);
+    await runner.query(sql);
+    return 'ok';
+  } catch (error) {
+    return (error as Error).message;
+  } finally {
+    await runner.rollbackTransaction();
+    await runner.release();
+  }
+}
+
+describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
+  let owner: DataSource;
+  let api: DataSource;
+  let store: BitcoinSendStore;
+
+  beforeAll(async () => {
+    owner = await freshSchema();
+    api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
+    await api.initialize();
+    store = new BitcoinSendStore(api);
+  });
+
+  afterAll(async () => {
+    await api?.destroy();
+    await owner?.destroy();
+  });
+
+  beforeEach(async () => {
+    for (const table of [
+      'btc_outgoing_transaction',
+      'bitcoin_prepared_payment',
+      'btc_utxo',
+      'btc_transaction',
+      'btc_watched_address',
+      'btc_chain_tip',
+      'btc_fee_estimate',
+      'wallet_account',
+    ]) {
+      await owner.query(`DELETE FROM "${table}"`);
+    }
+    await owner.query('INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)', [ACCOUNT, OTHER]);
+  });
+
+  /** A synced output of a watched address (written as the owner, the way the sync service would). */
+  async function utxo(
+    byte: string,
+    vout: number,
+    address = ADDRESS,
+    spentBy: string | null = null,
+    blockchain = REGTEST,
+  ) {
+    await owner.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "status") VALUES ($1, $2, 'synced')
+       ON CONFLICT DO NOTHING`,
+      [blockchain, address],
+    );
+    await owner.query(
+      `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height",
+         "spent_by_txid", "synced_at")
+       VALUES ($1, $2, $3, $4, 1000, '0014', $5, $6, now())`,
+      [blockchain, txid(byte), vout, address, vout === 9 ? null : 100, spentBy],
+    );
+  }
+
+  const outgoing = (change: Partial<NewOutgoing> = {}): NewOutgoing => ({
+    blockchain: REGTEST,
+    txid: txid('9'),
+    prepareId: '',
+    walletAccountId: ACCOUNT,
+    rawHex: '0200',
+    inputs: [{ txid: txid('a'), vout: 0, value: 1_000, address: ADDRESS }],
+    amount: 500,
+    fee: 100,
+    destination: 'bcrt1qdestination',
+    ...change,
+  });
+
+  it('reads the tip and the fee estimates with their age by the database clock', async () => {
+    await expect(store.chainTip(REGTEST)).resolves.toBeUndefined();
+    await expect(store.feeEstimates(REGTEST)).resolves.toBeUndefined();
+    await owner.query(`INSERT INTO "btc_chain_tip" VALUES ($1, 105, 'h', 106, now() - interval '10 seconds')`, [
+      REGTEST,
+    ]);
+    await owner.query(`INSERT INTO "btc_fee_estimate" VALUES ($1, '{"1": 3.5}', now() - interval '3 minutes')`, [
+      REGTEST,
+    ]);
+    const tip = await store.chainTip(REGTEST);
+    expect(tip).toMatchObject({ height: 105, nodeHeight: 106 });
+    expect(tip?.ageMs).toBeGreaterThanOrEqual(10_000);
+    expect(tip?.ageMs).toBeLessThan(20_000);
+    const fees = await store.feeEstimates(REGTEST);
+    expect(fees?.estimates).toEqual({ '1': 3.5 });
+    expect(fees?.ageMs).toBeGreaterThanOrEqual(180_000);
+  });
+
+  it('requests watched addresses and answers their sync status', async () => {
+    await owner.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "status", "last_requested_at")
+      VALUES ($1, $2, 'synced', now() - interval '1 day')`,
+      [REGTEST, ADDRESS],
+    );
+    const statuses = await store.watch(REGTEST, ACCOUNT, [ADDRESS, CHANGE]);
+    expect(statuses).toEqual(
+      new Map([
+        [ADDRESS, 'synced'],
+        [CHANGE, 'pending'],
+      ]),
+    );
+    const rows = await owner.query(
+      `SELECT "address", "wallet_account_id", "last_requested_at" > now() - interval '1 minute' AS "fresh"
+       FROM "btc_watched_address" ORDER BY "address"`,
+    );
+    expect(rows).toEqual([
+      { address: ADDRESS, wallet_account_id: null, fresh: true },
+      { address: CHANGE, wallet_account_id: ACCOUNT, fresh: true },
+    ]);
+  });
+
+  it('leaves out outputs spent in the mempool, reserved by a live prepare, or by a queued or broadcast transaction', async () => {
+    await utxo('a', 0); // reserved by the live prepare
+    await utxo('a', 1); // reserved by an expired prepare: free again
+    await utxo('b', 0, ADDRESS, txid('e')); // spent in the mempool
+    await utxo('c', 0); // input of a queued transaction
+    await utxo('c', 1); // input of a broadcast transaction
+    await utxo('c', 2); // input of a rejected transaction: free again
+    await utxo('d', 9, CHANGE); // unconfirmed, free
+    await utxo('d', 0, CHANGE, null, 'BitcoinTestnet4'); // another blockchain
+    await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+      await tx.insertPrepared(prepared());
+      await tx.insertPrepared(
+        prepared({ txid: txid('8'), inputs: [{ txid: txid('a'), vout: 1, value: 1, address: ADDRESS }], ttlMs: -1 }),
+      );
+      const queued = await tx.insertPrepared(prepared({ txid: txid('7'), inputs: [] }));
+      await tx.queue(
+        outgoing({
+          txid: txid('7'),
+          prepareId: queued.id,
+          inputs: [{ txid: txid('c'), vout: 0, value: 1, address: ADDRESS }],
+        }),
+      );
+    });
+    await owner.query(
+      `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount", "fee",
+         "destination", "status")
+       VALUES ($1, $2, $3, '00', $4, 1, 1, 'x', 'broadcast'), ($1, $5, $3, '00', $6, 1, 1, 'x', 'rejected')`,
+      [
+        REGTEST,
+        txid('6'),
+        ACCOUNT,
+        JSON.stringify([{ txid: txid('c'), vout: 1 }]),
+        txid('5'),
+        JSON.stringify([{ txid: txid('c'), vout: 2 }]),
+      ],
+    );
+    const spendable = await store.underSpendLock(REGTEST, null, (tx) => tx.spendableOutputs([ADDRESS, CHANGE]));
+    expect(spendable).toEqual([
+      { txid: txid('a'), vout: 1, value: 1000, address: ADDRESS, blockHeight: 100 },
+      { txid: txid('c'), vout: 2, value: 1000, address: ADDRESS, blockHeight: 100 },
+      { txid: txid('d'), vout: 9, value: 1000, address: CHANGE, blockHeight: null },
+    ]);
+  });
+
+  it('reads stored previous transactions', async () => {
+    await owner.query(
+      `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "vsize", "status", "synced_at")
+       VALUES ($1, $2, 'beef', 10, 'confirmed', now()), ('BitcoinTestnet4', $3, 'dead', 10, 'confirmed', now())`,
+      [REGTEST, txid('a'), txid('b')],
+    );
+    const found = await store.underSpendLock(REGTEST, null, (tx) => tx.previousTransactions([txid('a'), txid('b')]));
+    expect(found).toEqual(new Map([[txid('a'), 'beef']]));
+  });
+
+  it('stores prepared payments, counts the live ones per account, and sweeps those past retention', async () => {
+    const record = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+      expect(await tx.countLive(ACCOUNT)).toBe(0);
+      const inserted = await tx.insertPrepared(prepared());
+      await tx.insertPrepared(prepared({ txid: txid('8'), ttlMs: -1 }));
+      await tx.insertPrepared(prepared({ txid: txid('7'), walletAccountId: OTHER }));
+      expect(await tx.countLive(ACCOUNT)).toBe(1);
+      return inserted;
+    });
+    expect(record.expiresAt.getTime()).toBeGreaterThan(Date.now() + 50_000);
+    await expect(store.countLive(ACCOUNT)).resolves.toBe(1);
+    const found = await store.findPrepared(record.id, ACCOUNT, REGTEST);
+    expect(found).toMatchObject({
+      id: record.id,
+      walletAccountId: ACCOUNT,
+      blockchain: REGTEST,
+      txid: txid('9'),
+      amount: '500',
+      fee: '100',
+      submittedAt: null,
+      live: true,
+      inputs: prepared().inputs,
+      outputs: prepared().outputs,
+    });
+    await expect(store.findPrepared(record.id, OTHER, REGTEST)).resolves.toBeUndefined();
+    await expect(store.findPrepared(record.id, ACCOUNT, 'BitcoinTestnet4')).resolves.toBeUndefined();
+
+    await owner.query(
+      `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() - make_interval(secs => $1::double precision / 1000 + 1)
+       WHERE "txid" = $2`,
+      [PREPARE_RETENTION_MS, txid('8')],
+    );
+    await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.sweepExpired());
+    expect(
+      (await owner.query('SELECT "txid" FROM "bitcoin_prepared_payment" ORDER BY "txid"')).map(
+        (r: { txid: string }) => r.txid,
+      ),
+    ).toEqual([txid('7'), txid('9')]);
+    await owner.query(
+      `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() - make_interval(secs => $1::double precision / 1000 + 1)`,
+      [PREPARE_RETENTION_MS],
+    );
+    await store.sweepExpired();
+    expect(await owner.query('SELECT * FROM "bitcoin_prepared_payment"')).toEqual([]);
+  });
+
+  it('queues a transaction once, marks the payment submitted, and notifies the sync service on commit', async () => {
+    const listener = new DatabaseListener(
+      roleUrl(SYNC_ROLE),
+      new MemoryLogger(),
+      new SyncMetrics(),
+      {
+        minBackoffMs: 10,
+        maxBackoffMs: 20,
+      },
+      pgListenClient,
+    );
+    const payloads: Array<string | undefined> = [];
+    listener.on(OUTGOING_CHANNEL, (payload) => payloads.push(payload));
+    listener.start();
+    try {
+      while (!listener.listening) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      const record = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared()));
+      const first = await store.underSpendLock(REGTEST, null, async (tx) => {
+        const locked = await tx.lockPrepared(record.id, ACCOUNT);
+        expect(locked).toMatchObject({ id: record.id, live: true, submittedAt: null });
+        await expect(tx.lockPrepared(record.id, OTHER)).resolves.toBeUndefined();
+        const queued = await tx.queue(outgoing({ prepareId: record.id }));
+        expect(payloads).toEqual([undefined]);
+        return queued;
+      });
+      expect(first).toBe(true);
+      const started = Date.now();
+      while (payloads.length < 2 && Date.now() - started < 3_000) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(payloads).toEqual([undefined, REGTEST]);
+      await expect(
+        store.underSpendLock(REGTEST, null, (tx) => tx.queue(outgoing({ prepareId: record.id }))),
+      ).resolves.toBe(false);
+      expect((await store.findPrepared(record.id, ACCOUNT, REGTEST))?.submittedAt).toBeInstanceOf(Date);
+      const row = await store.outgoing(REGTEST, txid('9'));
+      expect(row).toMatchObject({
+        txid: txid('9'),
+        prepareId: record.id,
+        status: 'queued',
+        attempts: 0,
+        lastError: null,
+        amount: '500',
+        fee: '100',
+        destination: 'bcrt1qdestination',
+        broadcastAt: null,
+        confirmedAt: null,
+        blockHeight: null,
+      });
+      expect(row?.createdAt).toBeInstanceOf(Date);
+      await expect(store.outgoing(REGTEST, txid('1'))).resolves.toBeUndefined();
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it('lists the account’s outgoing transactions that are open or became final recently', async () => {
+    const insert = (byte: string, account: string, status: string, updated: string, blockchain = REGTEST) =>
+      owner.query(
+        `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+           "fee", "destination", "status", "updated_at", "created_at")
+         VALUES ($1, $2, $3, '00', '[]', 1, 1, 'x', $4, ${updated}, ${updated})`,
+        [blockchain, txid(byte), account, status],
+      );
+    await insert('a', ACCOUNT, 'queued', `now() - interval '30 days'`);
+    await insert('b', ACCOUNT, 'broadcast', `now() - interval '20 days'`);
+    await insert('c', ACCOUNT, 'confirmed', `now() - interval '1 day'`);
+    await insert('d', ACCOUNT, 'confirmed', `now() - interval '10 days'`);
+    await insert('e', OTHER, 'queued', 'now()');
+    await insert('f', ACCOUNT, 'rejected', 'now()', 'BitcoinTestnet4');
+    const rows = await store.outgoingOfAccount(ACCOUNT, REGTEST, 7 * 24 * 3_600_000, 50);
+    expect(rows.map((row) => [row.txid, row.status])).toEqual([
+      [txid('c'), 'confirmed'],
+      [txid('b'), 'broadcast'],
+      [txid('a'), 'queued'],
+    ]);
+    expect(await store.outgoingOfAccount(ACCOUNT, REGTEST, 7 * 24 * 3_600_000, 1)).toHaveLength(1);
+  });
+
+  it('serializes the spend work of a blockchain', async () => {
+    const order: string[] = [];
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const first = store.underSpendLock(REGTEST, ACCOUNT, async () => {
+      order.push('first in');
+      await held;
+      order.push('first out');
+    });
+    while (order.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const second = store.underSpendLock(REGTEST, null, async () => {
+      order.push('second');
+    });
+    const otherChain = store.underSpendLock('BitcoinTestnet4', OTHER, async () => {
+      order.push('other blockchain');
+    });
+    await otherChain;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(order).toEqual(['first in', 'other blockchain']);
+    release();
+    await Promise.all([first, second]);
+    expect(order).toEqual(['first in', 'other blockchain', 'first out', 'second']);
+    expect(BITCOIN_SPEND_ADVISORY_LOCK).toBe(481201006);
+  });
+
+  it('sweeps every interval while the module runs, and logs a failed sweep', async () => {
+    jest.useFakeTimers();
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const query = jest.fn().mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('down'));
+    const timed = new BitcoinSendStore({ query } as unknown as DataSource);
+    try {
+      timed.onModuleInit();
+      await jest.advanceTimersByTimeAsync(PREPARE_SWEEP_INTERVAL_MS);
+      expect(query).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(PREPARE_SWEEP_INTERVAL_MS);
+      expect(warn).toHaveBeenCalledWith('Sweeping expired prepared payments failed');
+      timed.onModuleDestroy();
+      await jest.advanceTimersByTimeAsync(PREPARE_SWEEP_INTERVAL_MS);
+      expect(query).toHaveBeenCalledTimes(2);
+    } finally {
+      timed.onModuleDestroy();
+      warn.mockRestore();
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('btc_outgoing_transaction grants', () => {
+  let source: DataSource;
+
+  beforeAll(async () => {
+    source = await freshSchema();
+    await source.query('INSERT INTO "wallet_account" ("id") VALUES ($1)', [ACCOUNT]);
+  });
+
+  afterAll(() => source.destroy());
+
+  const insert = `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs",
+    "amount", "fee", "destination") VALUES ('BitcoinRegtest', '${txid('a')}', '${ACCOUNT}', '00', '[]', 1, 1, 'x')`;
+
+  it('lets wallet-api queue and read, and only the sync service write the status', async () => {
+    expect(await asRole(source, API_ROLE, insert)).toBe('ok');
+    expect(await asRole(source, API_ROLE, 'SELECT * FROM "btc_outgoing_transaction"')).toBe('ok');
+    expect(await asRole(source, SYNC_ROLE, insert)).toContain('permission denied');
+    await source.query(insert);
+    for (const column of ['status', 'attempts', 'last_error', 'next_attempt_at']) {
+      expect(await asRole(source, API_ROLE, `UPDATE "btc_outgoing_transaction" SET "${column}" = DEFAULT`)).toContain(
+        'permission denied',
+      );
+    }
+    expect(await asRole(source, SYNC_ROLE, `UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast'`)).toBe('ok');
+    for (const column of ['raw_hex', 'inputs', 'txid', 'wallet_account_id']) {
+      expect(
+        await asRole(source, SYNC_ROLE, `UPDATE "btc_outgoing_transaction" SET "${column}" = "${column}"`),
+      ).toContain('permission denied');
+    }
+    expect(await asRole(source, API_ROLE, 'DELETE FROM "btc_outgoing_transaction"')).toContain('permission denied');
+    expect(await asRole(source, SYNC_ROLE, 'DELETE FROM "btc_outgoing_transaction"')).toContain('permission denied');
+    expect(
+      await asRole(
+        source,
+        API_ROLE,
+        insert
+          .replace(`'${txid('a')}'`, `'${txid('b')}'`)
+          .replace('"destination")', '"destination", "status")')
+          .replace("'x')", "'x', 'broadcast')"),
+      ),
+    ).toContain('permission denied');
+  });
+
+  it('checks the txid and the raw transaction', async () => {
+    expect(await asRole(source, API_ROLE, insert.replace(`'${txid('a')}'`, "'xyz'"))).toContain(
+      'CHK_btc_outgoing_transaction_txid',
+    );
+    expect(
+      await asRole(source, API_ROLE, insert.replace(`'${txid('a')}'`, `'${txid('c')}'`).replace("'00'", "'0'")),
+    ).toContain('CHK_btc_outgoing_transaction_raw_hex');
+  });
+
+  it('migrates down and up again', async () => {
+    while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'BitcoinOutgoing%'`)).length > 0) {
+      await source.undoLastMigration();
+    }
+    expect(await source.query(`SELECT to_regclass('btc_outgoing_transaction') AS t`)).toEqual([{ t: null }]);
+    await source.runMigrations();
+    expect(await asRole(source, API_ROLE, 'SELECT * FROM "btc_outgoing_transaction"')).toBe('ok');
+  });
+});

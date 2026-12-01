@@ -64,8 +64,8 @@ There is no GitHub check for them; without a passing run the pull request is not
 - `npm run check:architecture` passes (needs `ARCHITECTURE_TEST_DATABASE_URL`, see
   [docs/architecture-rule.md](docs/architecture-rule.md)).
 - `npm run test:sync` passes (needs `SYNC_TEST_DATABASE_URL`, see [docs/sync-service.md](docs/sync-service.md)): the
-  database tests of the sync service, among them the grants of the two database roles, and 100 % coverage of its
-  modules.
+  database tests of the sync service, of sending through the database, and of the price routes, among them the grants
+  of the two database roles, and 100 % coverage of their modules.
 
 The A38 job inventory (`.github/a38.json`) covers only the first four, which need no database; the last two are
 required all the same.

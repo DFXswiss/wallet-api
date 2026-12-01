@@ -162,8 +162,7 @@ describe('wallet families in the launch configuration', () => {
   it('serves the Bitcoin Esplora proxy', async () => {
     const { service, transport } = proxyWith(families);
     await expect(service.esploraGet('bitcoin', 'blocks/tip/height')).resolves.toMatchObject({ status: 200 });
-    await expect(service.esploraPostTransaction('bitcoin', Buffer.from('00'))).resolves.toMatchObject({ status: 200 });
-    expect(transport.request).toHaveBeenCalledTimes(2);
+    expect(transport.request).toHaveBeenCalledTimes(1);
   });
 
   it('refuses ENS lookups with the family switch', async () => {
@@ -243,7 +242,6 @@ describe('wallet families with Bitcoin off', () => {
   it('refuses the Esplora proxy before any upstream request', async () => {
     const { service, transport } = proxyWith(families);
     await expectFamilyDisabled(service.esploraGet('bitcoin', 'blocks/tip/height'));
-    await expectFamilyDisabled(service.esploraPostTransaction('bitcoin', Buffer.from('00')));
     expect(transport.request).not.toHaveBeenCalled();
   });
 
