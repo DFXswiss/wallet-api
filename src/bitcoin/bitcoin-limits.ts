@@ -22,10 +22,9 @@ export const PREPARE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 export const MAX_LIVE_PREPARES = 20;
 
 /**
- * `balance-history` requests per wallet account and minute, in each running instance. One request can cost about 600
- * Esplora requests: two attempts, each reading for 50 addresses the stats, up to 4 pages, and the stats again (300),
- * plus the chain tip before and after. The chart loads once per period switch, so 10 per minute serves a person and
- * caps one account at roughly 6,000 upstream requests per minute and instance.
+ * `balance-history` requests per wallet account and minute, in each running instance. One request reads the whole
+ * history of up to 50 addresses and a price series from the database in one snapshot. The chart loads once per period
+ * switch, so 10 per minute serves a person and bounds the database work one account can cause.
  */
 export const BALANCE_HISTORY_REQUESTS_PER_WINDOW = 10;
 export const BALANCE_HISTORY_WINDOW_MS = 60 * 1000;

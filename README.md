@@ -335,8 +335,8 @@ than 1 MB is refused before both steps with 413 `PayloadTooLarge`; every size li
 A body of another content type, or without a content type, is not read and gets no 413; the route then sees an empty
 body and answers 400 `BadRequest` for the missing required fields.
 
-`account`, `fees`, and `descriptor` answer from the database of this service (step 3 of
-[docs/sync-migration-plan.md](docs/sync-migration-plan.md)); the sync service fills it. They depend on no Esplora
+`account`, `fees`, and `descriptor` (step 3 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)) and
+`balance-history` (step 5) answer from the database of this service; the sync service fills it. They depend on no Esplora
 upstream: `:blockchain` is `Bitcoin` or `BitcoinTestnet4` everywhere and `BitcoinRegtest` on `stg`, `dev`, and `loc`.
 `prepare` and `submit` still read and send through Esplora until step 6.
 
@@ -384,9 +384,11 @@ Errors:
 
 ### `POST balance-history`
 
-The total balance of the given addresses over time, valued in fiat, for the wallet chart. Request:
-`{ "addresses": string[1..50], "currency": "chf" | "eur" | "usd", "period": "1d" | "1w" | "1m" | "1y" | "all" }`.
-`addresses` follows the rules of `account` (P2WPKH on the network, duplicates merged). Response 200:
+The total balance of the wallet over time, valued in fiat, for the wallet chart. Request:
+`{ "addresses"?: string[1..50], "currency": "chf" | "eur" | "usd", "period": "1d" | "1w" | "1m" | "1y" | "all" }`.
+`addresses` follows the rules of `account` (P2WPKH on the network, duplicates merged); without `addresses` the
+history is of the addresses of the registered descriptors (`POST descriptor`). Given addresses the sync service does
+not watch yet are added for it, as in `account`. Response 200:
 
 ```json
 {
@@ -394,72 +396,53 @@ The total balance of the given addresses over time, valued in fiat, for the wall
   "currency": "chf",
   "period": "1m",
   "testValue": false,
+  "syncedAt": "2026-12-01T12:00:00.000Z",
   "complete": true,
   "points": [{ "time": 1764288000, "btc": "150000", "fiat": 108.77 }]
 }
 ```
 
-- `points[]`: at most 120 points, oldest first, evenly spaced in time from the first point to now. The first point is
-  the period start, or later when the history is incomplete (`complete` is `false`, see below). `time` is Unix
-  seconds, `btc` the balance in sats as a decimal string, `fiat` that balance valued at the BTC price at `time` (the
-  last price at or before it from the price history of the same currency and period, see "BTC price history", or
-  the first price of that series when `time` is older than it), rounded to 2 decimals. The first price can lie
-  slightly after the first point for `1d` and `1w` (the source's series starts a little after `now - period`), and
-  for `all` it values every point before the source's series starts. For `all`, the points start at the oldest
-  transaction only when every transaction of every address was read (`complete` is `true`), and at the first price
-  when the addresses have no transaction. When an address has unread transactions (the history is capped or Esplora
-  answered a short page), they do not start at the oldest transaction read but at the time from which the balance is
-  known exactly: the block time of the last transaction read (the oldest by height) plus 3 hours, see below. Then
-  `complete` is `false`.
+- `points[]`: at most 120 points, oldest first, evenly spaced in time from the period start to now (for `all`: from
+  the oldest confirmed transaction, or from the first price when the addresses have none). `time` is Unix seconds,
+  `btc` the balance in sats as a decimal string, `fiat` that balance valued at the BTC price at `time` (the last price
+  at or before it from the price history of the same currency and period, see "BTC price history", or the first price
+  of that series when `time` is older than it), rounded to 2 decimals.
 - The balance is reconstructed backwards from the current one: at a time before now it is the confirmed balance minus
-  the net change of every confirmed transaction with a later block time. The last point (now) is the confirmed plus
-  unconfirmed balance, like `balance.total` of `account`; unconfirmed transactions appear only there. Block times are
-  not strictly ordered by height, so a short negative dip that this can give is shown as 0.
-- History is read per address from Esplora `address/:address/txs/chain` (newest block first), 25 confirmed
-  transactions per page, until every transaction is read, at most 4 pages (100 transactions) per address. Paging never
-  stops at a block time: block times are not ordered by height, so an older page can still hold a transaction inside
-  the period. When an address has unread transactions, they lie in blocks not above the last transaction read (the
-  oldest block read, by height), whose times are assumed to be at most 3 hours later than the block time of that
-  last transaction (a block may be 2 hours ahead of the network time and only needs to be later than the median of
-  the 11 blocks before it). The earliest block time read is not used: it can belong to a newer block. The balance is
-  then exact from the block time of the last transaction read plus 3 hours on (when several addresses have unread
-  transactions, from the latest of these times): when this lies after the period start (always for `all`), the points
-  start there and `complete` is `false`; otherwise `complete` is `true`.
-- The balances (`address/:address`) and the transactions of all addresses must come from one wallet state, or a
-  transaction that touches two wallet addresses (for example a transfer between them) would be counted in no balance
-  or in both: a confirmed one would shift every past point, an unconfirmed one (which leaves the chain tip as it is)
-  the last point. The chain tip (`blocks/tip/hash`) is read before and after all addresses, and after the
-  transactions of all addresses the balances of every address are read again, both the confirmed (`chain_stats`) and
-  the unconfirmed part (`mempool_stats`). The read is used only when the tip and every balance are unchanged: every
-  first balance read then ends before any second one starts, so the wallet held exactly these balances at one moment.
-  Otherwise (a block arrived or replaced the tip, or a transaction entered or left the mempool), every address is read
-  once more. When anything changes again, the answer is 502 `OutboundRequestFailed`.
+  the net change of every confirmed transaction with a later block time. A transaction between two wallet addresses
+  counts once, with its fee as its change. The last point (now) is the confirmed plus unconfirmed balance, like
+  `balance.total` of `account`; unconfirmed transactions appear only there. Block times are not strictly ordered by
+  height, so a short negative dip that this can give is shown as 0.
+- Everything comes from the database, read in one read-only snapshot: the balances (`btc_watched_address`), the
+  transactions (`btc_address_transaction`), and the price series (`price_point`) are of one moment, also while the
+  sync service writes. Nothing is asked outside the database.
+- `syncedAt` and `complete` as in `account`: `complete` is `false` while an address is not synced at the current tip
+  (a new one is answered with what is known, at first nothing), while the chain index is more than 2 blocks behind its
+  node, or while a confirmed transaction has no block time yet (it is then left out).
 - `testValue` is `true` on `BitcoinTestnet4` and `BitcoinRegtest`: their coins have no market value, and `fiat` uses
   the BTC mainnet price. It is `false` on `Bitcoin`.
 - The answer carries `Cache-Control: no-store`.
 
-One request can cost about 600 Esplora requests: two attempts, each reading for 50 addresses the stats, up to 4
-pages, and the stats again, plus the chain tip before and after. Each wallet account may therefore send 10 requests
-per minute (a sliding window); the next one answers 429 `BalanceHistoryRateLimited` without any Esplora or price
-request. The budget is kept in the memory of each running instance, so with several instances an account can get up
-to 10 per minute from each, and it starts empty after a restart. Every request that passes the session check and the
-JSON type check uses the budget, also one that is then refused with 400 or 404.
+Each wallet account may send 10 requests per minute (a sliding window); the next one answers 429
+`BalanceHistoryRateLimited` before any database read. The budget is kept in the memory of each running instance, so
+with several instances an account can get up to 10 per minute from each, and it starts empty after a restart. Every
+request that passes the session check and the JSON type check uses the budget, also one that is then refused with 400
+or 404.
 
-The checks run in this order: the per-account budget, blockchain, `addresses`, `currency`, `period`, the stored price
-series (`price_point`, see "BTC price history"); only then is Esplora asked. A failure answers an error and no points.
+The checks run in this order: the per-account budget, blockchain, `addresses`, `currency`, `period`; then the
+database: the registered descriptors when no `addresses` are given, the stored price series. A failure answers an
+error and no points.
 
 Errors:
 
-- 400 `BadRequest`: `addresses` missing or not an array of strings; `currency` or `period` missing or not a string
-  (including `null`).
+- 400 `BadRequest`: `addresses` not an array of strings (including `null`); `currency` or `period` missing or not a
+  string (including `null`).
 - 400 `AddressInvalid`: as for `account`.
 - 400 `CurrencyInvalid`: `currency` is not exactly `chf`, `eur`, or `usd`.
 - 400 `PeriodInvalid`: `period` is not exactly `1d`, `1w`, `1m`, `1y`, or `all`.
-- 404 `EsploraNotConfigured`: unknown or unconfigured `:blockchain`.
+- 404 `DescriptorNotRegistered`: no `addresses` and no registered descriptor.
+- 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 429 `BalanceHistoryRateLimited`: the account sent 10 requests in the last minute to this instance.
-- 502 `OutboundRequestFailed`: Esplora failed or answered something malformed (also a confirmed transaction without a
-  block time, or an address whose confirmed state changed during both reads).
-- 503 `PricesNotSynced`: the price series is not in the database yet; answered before any Esplora request.
+- 503 `PricesNotSynced`: the price series is not in the database yet.
 
 ### `GET fees`
 
