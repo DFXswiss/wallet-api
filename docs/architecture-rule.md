@@ -75,9 +75,10 @@ There is exactly one exception, decided by the owner on 2026-12-01 and narrowly 
 
 There is **no exception for Spark** (owner decision of 2026-12-01). The Breez SDK on the device talks to the Spark
 operators and to Breez itself, which breaks rule 1. Spark stays switched off in every environment until its traffic
-can run through wallet-api and the sync service within this rule. DFXswiss/packages#275 (the Breez SDK loader) is not
-merged while it contradicts the rule, and no other Spark client code is merged either. Any sentence elsewhere that
-keeps Spark steps on the device is superseded by this one.
+can run through wallet-api and the sync service within this rule. No Spark client code is merged while it
+contradicts the rule. DFXswiss/packages#275 (the Breez SDK loader) reached `develop` of DFXswiss/packages on 2026-12-01
+against this decision; the client check there reports its loader as a new violation, and it is not added to the list
+of known violations. Any sentence elsewhere that keeps Spark steps on the device is superseded by this one.
 
 ## Why
 
