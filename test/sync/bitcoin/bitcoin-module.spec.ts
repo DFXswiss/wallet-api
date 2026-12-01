@@ -5,17 +5,27 @@ import { parseHeader } from '../../../src/sync/bitcoin/chain-data';
 /** The genesis block header of Bitcoin Core's regtest. */
 const REGTEST_GENESIS_HEX =
   '0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4adae5494dffff7f2002000000';
+import { DEFAULT_BROADCAST_SETTINGS } from '../../../src/sync/bitcoin/bitcoin-broadcaster';
 import { readSyncConfig } from '../../../src/sync/config';
 import { SyncDatabase } from '../../../src/sync/database';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { ElectrumMock } from '../support/electrum-mock';
-import { MemoryLogger } from '../support/fakes';
+import { FakeListenClient, MemoryLogger } from '../support/fakes';
 
 function context(env: Record<string, string>) {
   const triggered: string[] = [];
+  // One transaction connection: the broadcaster finds one due row in it.
+  const client = {
+    query: jest.fn(async (sql: string) => ({
+      rows: sql.includes('FOR UPDATE SKIP LOCKED')
+        ? [{ id: 'row', txid: 'ab'.repeat(32), rawHex: '00', status: 'queued', attempts: 0, ageMs: 1 }]
+        : [],
+    })),
+    release: jest.fn(),
+  };
   const db = new SyncDatabase({
     query: jest.fn(async (sql: string) => ({ rows: sql.includes('count(*)') ? [{ count: '0' }] : [] })),
-    connect: jest.fn(),
+    connect: jest.fn(async () => client),
     end: jest.fn(async () => undefined),
   });
   return {
@@ -50,17 +60,39 @@ describe('bitcoinModule', () => {
       SYNC_BITCOINREGTEST_ELECTRUM_URL: `tcp://127.0.0.1:${port}`,
       SYNC_BITCOIN_TIP_INTERVAL_SECONDS: '2',
     });
+    const listen = new FakeListenClient();
+    const urls: string[] = [];
     const module = await bitcoinModule({
       connector: (await import('../../../src/sync/bitcoin/electrum-client')).socketConnector,
       electrumOptions: { requestTimeoutMs: 500, pingIntervalMs: 10_000, minBackoffMs: 10, maxBackoffMs: 20 },
+      listenClient: (url) => {
+        urls.push(url);
+        return listen;
+      },
+      listenOptions: { minBackoffMs: 10, maxBackoffMs: 20 },
+      broadcast: { ...DEFAULT_BROADCAST_SETTINGS, batch: 1 },
     })(value);
     try {
       expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([
         ['bitcoin.BitcoinRegtest.tip', 2000],
         ['bitcoin.BitcoinRegtest.fees', 60000],
         ['bitcoin.BitcoinRegtest.addresses', 5000],
+        ['bitcoin.BitcoinRegtest.broadcast', 5000],
       ]);
       await module.start?.();
+      // The listener uses the sync service's own database URL and wakes the broadcaster: once after it connected,
+      // then on every notification for its blockchain.
+      while (!triggered.includes('bitcoin.BitcoinRegtest.broadcast')) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(urls).toEqual(['postgres://x@y/z']);
+      expect(listen.queries).toEqual(['LISTEN "btc_outgoing"']);
+      const wakes = () => triggered.filter((job) => job === 'bitcoin.BitcoinRegtest.broadcast').length;
+      expect(wakes()).toBe(1);
+      listen.emit('notification', { channel: 'btc_outgoing', payload: 'Bitcoin' });
+      expect(wakes()).toBe(1);
+      listen.emit('notification', { channel: 'btc_outgoing', payload: 'BitcoinRegtest' });
+      expect(wakes()).toBe(2);
       // The connection is built with the sync as its handler: a new header triggers the tip job.
       const started = Date.now();
       while (!triggered.includes('bitcoin.BitcoinRegtest.tip') && Date.now() - started < 2000) {
@@ -72,6 +104,10 @@ describe('bitcoinModule', () => {
       await expect(module.jobs[0].run()).rejects.toThrow('unknown blockchain.block.headers');
       await expect(module.jobs[1].run()).rejects.toThrow('unknown blockchain.estimatefee');
       await expect(module.jobs[2].run()).resolves.toBeUndefined();
+      // The broadcaster sends over the same connection (this mock does not know the method: tried again later); its
+      // batch of one is full, so it wakes itself for the rest.
+      await expect(module.jobs[3].run()).resolves.toEqual({ lagSeconds: 0 });
+      expect(wakes()).toBe(3);
       expect(module.checks?.()).toEqual([
         { name: 'bitcoin.BitcoinRegtest.index', status: 'degraded', reason: 'index not reached yet' },
       ]);
@@ -79,6 +115,7 @@ describe('bitcoinModule', () => {
       await module.stop?.();
       await mock.close();
     }
+    expect(listen.ended).toBe(true);
   });
 
   it('refuses public endpoints on prd', async () => {
@@ -92,5 +129,15 @@ describe('bitcoinModule', () => {
 
   it('names the jobs', () => {
     expect(bitcoinJobName('Bitcoin', 'fees')).toBe('bitcoin.Bitcoin.fees');
+    expect(bitcoinJobName('Bitcoin', 'broadcast')).toBe('bitcoin.Bitcoin.broadcast');
+  });
+
+  it('listens with a pg client by default', async () => {
+    const { value } = context({
+      SYNC_BITCOIN_BLOCKCHAINS: 'BitcoinRegtest',
+      SYNC_BITCOINREGTEST_ELECTRUM_URL: 'tcp://127.0.0.1:1',
+    });
+    const module = await bitcoinModule()(value);
+    expect(module.jobs.map((job) => job.name)).toContain('bitcoin.BitcoinRegtest.broadcast');
   });
 });

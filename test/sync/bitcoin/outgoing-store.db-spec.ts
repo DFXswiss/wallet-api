@@ -1,0 +1,220 @@
+import { DataSource } from 'typeorm';
+import { BroadcastOutcome, OUTGOING_CHANNEL, OutgoingStore } from '../../../src/sync/bitcoin/outgoing-store';
+import { OUTGOING_CHANNEL as API_OUTGOING_CHANNEL } from '../../../src/bitcoin/bitcoin-send.store';
+import { SyncDatabase } from '../../../src/sync/database';
+import { freshSchema, testDatabaseUrl } from '../support/database';
+import { MemoryLogger } from '../support/fakes';
+
+const ACCOUNT = '00000000-0000-4000-8000-0000000000b1';
+const REGTEST = 'BitcoinRegtest';
+const txid = (byte: string) => byte.repeat(64);
+
+/** The database as the sync service's role sees it. */
+function syncRoleDatabase(): SyncDatabase {
+  const url = new URL(testDatabaseUrl());
+  url.searchParams.set('options', '-c role=wallet_sync');
+  return SyncDatabase.connect(url.toString(), new MemoryLogger());
+}
+
+describe('OutgoingStore (Postgres, role wallet_sync)', () => {
+  let source: DataSource;
+  let db: SyncDatabase;
+  let store: OutgoingStore;
+
+  beforeAll(async () => {
+    source = await freshSchema();
+    db = syncRoleDatabase();
+    store = new OutgoingStore(db, REGTEST);
+  });
+
+  afterAll(async () => {
+    await db?.close();
+    await source?.destroy();
+  });
+
+  beforeEach(async () => {
+    await source.query('DELETE FROM "btc_outgoing_transaction"');
+    await source.query('DELETE FROM "btc_transaction"');
+    await source.query('DELETE FROM "wallet_account"');
+    await source.query('INSERT INTO "wallet_account" ("id") VALUES ($1)', [ACCOUNT]);
+  });
+
+  /** A row as wallet-api queues it, with the given status columns (written as the owner). */
+  async function outgoing(byte: string, columns: Record<string, unknown> = {}, blockchain = REGTEST): Promise<void> {
+    const names = Object.keys(columns);
+    await source.query(
+      `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+         "fee", "destination"${names.map((name) => `, "${name}"`).join('')})
+       VALUES ($1, $2, $3, $4, '[]', 1000, 100, 'bcrt1qdestination'${names.map((_, index) => `, $${index + 5}`).join('')})`,
+      [blockchain, txid(byte), ACCOUNT, `${byte}${byte}00`, ...Object.values(columns)],
+    );
+  }
+
+  async function chain(byte: string, status: string, height: number | null, syncedAt = 'now()'): Promise<void> {
+    await source.query(
+      `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "block_hash", "block_time", "vsize",
+         "status", "synced_at")
+       VALUES ($1, $2, '00', $3, $4, $5, 100, $6, ${syncedAt})`,
+      [
+        REGTEST,
+        txid(byte),
+        height,
+        height === null ? null : 'f'.repeat(64),
+        height === null ? null : new Date('2026-12-01T12:00:00Z'),
+        status,
+      ],
+    );
+  }
+
+  const row = async (byte: string) =>
+    (await source.query(`SELECT * FROM "btc_outgoing_transaction" WHERE "txid" = $1`, [txid(byte)]))[0];
+
+  it('uses the channel wallet-api notifies', () => {
+    expect(OUTGOING_CHANNEL).toBe(API_OUTGOING_CHANNEL);
+  });
+
+  it('follows confirmations, the mempool, reorgs, and drops of the chain sync', async () => {
+    await outgoing('a'); // queued, now in a block
+    await outgoing('b', { status: 'rejected', last_error: 'txn-mempool-conflict' }); // in a block after all
+    await outgoing('c'); // queued, in the mempool
+    await outgoing('d', { status: 'confirmed', block_height: 101, confirmed_at: new Date() }); // back in the mempool
+    await outgoing('e', { status: 'confirmed', block_height: 101, confirmed_at: new Date() }); // in no block any more
+    await outgoing('f', { status: 'confirmed', block_height: 101, confirmed_at: new Date() }); // in another block
+    await outgoing('1', {
+      status: 'broadcast',
+      next_attempt_at: new Date(Date.now() + 3_600_000),
+      updated_at: new Date(Date.now() - 60_000),
+    });
+    await outgoing('2', { status: 'broadcast', next_attempt_at: new Date(Date.now() + 3_600_000) }); // dropped long ago
+    await outgoing('3', { status: 'confirmed', block_height: 102 }); // unchanged
+    await outgoing('4', {}, 'BitcoinTestnet4'); // another blockchain
+    await chain('a', 'confirmed', 102);
+    await chain('b', 'confirmed', 102);
+    await chain('c', 'mempool', null);
+    await chain('d', 'mempool', null);
+    await chain('e', 'dropped', null);
+    await chain('f', 'confirmed', 103);
+    await chain('1', 'dropped', null);
+    await chain('2', 'dropped', null, `now() - interval '1 day'`);
+    await chain('3', 'confirmed', 102);
+    await chain('4', 'confirmed', 102);
+
+    await expect(store.followChain(600_000)).resolves.toEqual({
+      confirmed: [txid('a'), txid('b'), txid('f')],
+      seen: [txid('c'), txid('d')],
+      unconfirmed: [txid('e')],
+      dropped: [txid('1')],
+    });
+    expect(await row('a')).toMatchObject({ status: 'confirmed', block_height: 102, last_error: null });
+    expect((await row('a')).confirmed_at).toEqual(new Date('2026-12-01T12:00:00Z'));
+    expect((await row('a')).broadcast_at).toBeInstanceOf(Date);
+    expect(await row('b')).toMatchObject({ status: 'confirmed', last_error: null });
+    expect(await row('c')).toMatchObject({ status: 'broadcast', confirmed_at: null });
+    expect((await row('c')).next_attempt_at.getTime()).toBeGreaterThan(Date.now() + 500_000);
+    expect(await row('d')).toMatchObject({ status: 'broadcast', confirmed_at: null, block_height: null });
+    expect(await row('e')).toMatchObject({ status: 'broadcast', confirmed_at: null, block_height: null });
+    expect((await row('e')).next_attempt_at.getTime()).toBeLessThanOrEqual(Date.now());
+    expect(await row('f')).toMatchObject({ status: 'confirmed', block_height: 103 });
+    expect((await row('1')).next_attempt_at.getTime()).toBeLessThanOrEqual(Date.now());
+    expect((await row('2')).next_attempt_at.getTime()).toBeGreaterThan(Date.now());
+    expect(await row('4')).toMatchObject({ status: 'queued' });
+
+    // Nothing changes on the next run.
+    await expect(store.followChain(600_000)).resolves.toEqual({
+      confirmed: [],
+      seen: [],
+      unconfirmed: [],
+      dropped: [],
+    });
+  });
+
+  it('sends due rows in order, skips rows the chain sync sees, and writes each outcome', async () => {
+    await outgoing('a', { next_attempt_at: new Date(Date.now() - 3_000) });
+    await outgoing('b', { next_attempt_at: new Date(Date.now() - 2_000) });
+    await outgoing('c', { next_attempt_at: new Date(Date.now() - 1_000), status: 'broadcast', attempts: 1 });
+    await outgoing('d', { next_attempt_at: new Date(Date.now() - 500) });
+    await outgoing('e', { next_attempt_at: new Date(Date.now() + 60_000) }); // not due
+    await outgoing('f', { next_attempt_at: new Date(Date.now() - 4_000) }); // in the mempool already
+    await outgoing('9', { next_attempt_at: new Date(Date.now() - 5_000), status: 'rejected' }); // final
+    await chain('f', 'mempool', null);
+    const outcomes: BroadcastOutcome[] = [
+      { kind: 'broadcast', nextAttemptMs: 600_000 },
+      { kind: 'retry', error: 'timeout', nextAttemptMs: 5_000 },
+      { kind: 'rejected', error: 'bad-txns-inputs-missingorspent' },
+      { kind: 'failed', error: 'not accepted by the node within 24 hours' },
+    ];
+    const seen: string[] = [];
+    for (;;) {
+      const sent = await store.sendNext(async (due) => {
+        seen.push(due.txid);
+        expect(due.ageMs).toBeGreaterThanOrEqual(0);
+        return outcomes.shift() as BroadcastOutcome;
+      });
+      if (!sent) {
+        break;
+      }
+    }
+    expect(seen).toEqual([txid('a'), txid('b'), txid('c'), txid('d')]);
+    expect(await row('a')).toMatchObject({ status: 'broadcast', attempts: 1, last_error: null });
+    expect((await row('a')).broadcast_at).toBeInstanceOf(Date);
+    expect((await row('a')).next_attempt_at.getTime()).toBeGreaterThan(Date.now() + 500_000);
+    expect(await row('b')).toMatchObject({ status: 'queued', attempts: 1, last_error: 'timeout', broadcast_at: null });
+    expect(await row('c')).toMatchObject({
+      status: 'rejected',
+      attempts: 2,
+      last_error: 'bad-txns-inputs-missingorspent',
+    });
+    expect(await row('d')).toMatchObject({
+      status: 'failed',
+      attempts: 0,
+      last_error: 'not accepted by the node within 24 hours',
+    });
+    // b (tried once), e (not due yet), and f (the chain sync sees it; the next followChain marks it broadcast).
+    expect(await store.counts()).toEqual({ queued: 3, broadcast: 1, oldestQueuedSeconds: expect.any(Number) });
+  });
+
+  it('keeps a row unchanged and due when the attempt throws (as after a crash)', async () => {
+    await outgoing('a', { next_attempt_at: new Date(Date.now() - 1_000) });
+    await expect(
+      store.sendNext(async () => {
+        throw new Error('process died');
+      }),
+    ).rejects.toThrow('process died');
+    expect(await row('a')).toMatchObject({ status: 'queued', attempts: 0 });
+    await expect(store.sendNext(async () => ({ kind: 'broadcast', nextAttemptMs: 1_000 }))).resolves.toMatchObject({
+      txid: txid('a'),
+    });
+  });
+
+  it('lets a second instance take another row while one is being sent (FOR UPDATE SKIP LOCKED)', async () => {
+    await outgoing('a', { next_attempt_at: new Date(Date.now() - 2_000) });
+    await outgoing('b', { next_attempt_at: new Date(Date.now() - 1_000) });
+    const otherDb = syncRoleDatabase();
+    const other = new OutgoingStore(otherDb, REGTEST);
+    try {
+      let release: () => void = () => undefined;
+      const holding = new Promise<void>((resolve) => (release = resolve));
+      let firstTook = '';
+      const first = store.sendNext(async (due) => {
+        firstTook = due.txid;
+        await holding;
+        return { kind: 'broadcast', nextAttemptMs: 600_000 };
+      });
+      while (!firstTook) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      const second = await other.sendNext(async () => ({ kind: 'broadcast', nextAttemptMs: 600_000 }));
+      expect(firstTook).toBe(txid('a'));
+      expect(second?.txid).toBe(txid('b'));
+      await expect(other.sendNext(async () => ({ kind: 'broadcast', nextAttemptMs: 1 }))).resolves.toBeUndefined();
+      release();
+      await first;
+    } finally {
+      await otherDb.close();
+    }
+  });
+
+  it('counts nothing for an empty outbox', async () => {
+    await expect(store.counts()).resolves.toEqual({ queued: 0, broadcast: 0, oldestQueuedSeconds: 0 });
+  });
+});
