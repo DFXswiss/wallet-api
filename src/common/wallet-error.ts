@@ -34,4 +34,12 @@ export const WalletErrors = {
   challengeRateLimited: () => walletError(429, 'ChallengeRateLimited'),
   diagnosticRateLimited: () => walletError(429, 'DiagnosticRateLimited'),
   walletFamilyDisabled: () => walletError(403, 'WalletFamilyDisabled'),
+  sparkAddressMissing: () => walletError(409, 'SparkAddressMissing'),
+  sparkIdentityMismatch: () => walletError(409, 'SparkIdentityMismatch'),
+  sparkSessionRequired: () => walletError(409, 'SparkSessionRequired'),
+  sparkRequestNotFound: () => walletError(404, 'SparkRequestNotFound'),
+  sparkRequestClosed: () => walletError(409, 'SparkRequestClosed'),
+  sparkRequestExpired: () => walletError(410, 'SparkRequestExpired'),
+  sparkAnswerTooLarge: () => walletError(413, 'SparkAnswerTooLarge'),
+  sparkTooManyOpenRequests: () => walletError(429, 'SparkTooManyOpenRequests'),
 };

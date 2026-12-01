@@ -1,0 +1,179 @@
+import { MigrationInterface, QueryRunner } from 'typeorm';
+import { API_ROLE, DatabaseRole, SYNC_ROLE, forRoleSql } from '../database/database-roles';
+
+/**
+ * The Spark tables of docs/spark-spike.md (step S1). The Breez SDK runs in the sync service; the device signs. Every
+ * request and answer between the two goes through these tables, so no wallet-api endpoint reaches Spark, Breez or the
+ * SSP (docs/architecture-rule.md).
+ *
+ * Who writes what is fixed by the grants, down to the column:
+ *
+ * - `spark_session`: the device's live session (endpoints). The sync service runs an SDK instance only while it is live.
+ * - `spark_wallet_state`: the SDK state, balance and sync time of a wallet (sync service).
+ * - `spark_sign_request`: a signer call of the SDK (sync service); the device's answer or refusal (endpoints, only the
+ *   answer columns).
+ * - `spark_payment`: the payment history as the SDK reports it, without preimages (sync service).
+ * - `spark_receive_request`: a receive the user started (endpoints); its invoice or address (sync service).
+ * - `spark_send_request`: a send the user started (endpoints); the unsigned package and the outcome (sync service); the
+ *   device's signature of the package (endpoints).
+ */
+export const SPARK_TABLES = [
+  'spark_session',
+  'spark_wallet_state',
+  'spark_sign_request',
+  'spark_payment',
+  'spark_receive_request',
+  'spark_send_request',
+] as const;
+
+type Grant = { role: DatabaseRole; table: (typeof SPARK_TABLES)[number]; privileges: string };
+
+export const SPARK_GRANTS: readonly Grant[] = [
+  { role: API_ROLE, table: 'spark_session', privileges: 'SELECT, INSERT, UPDATE, DELETE' },
+  { role: SYNC_ROLE, table: 'spark_session', privileges: 'SELECT' },
+
+  { role: SYNC_ROLE, table: 'spark_wallet_state', privileges: 'SELECT, INSERT, UPDATE, DELETE' },
+  { role: API_ROLE, table: 'spark_wallet_state', privileges: 'SELECT' },
+
+  { role: SYNC_ROLE, table: 'spark_sign_request', privileges: 'SELECT, INSERT, UPDATE, DELETE' },
+  {
+    role: API_ROLE,
+    table: 'spark_sign_request',
+    privileges: 'SELECT, UPDATE ("status", "answer", "refusal_code", "answered_at")',
+  },
+
+  { role: SYNC_ROLE, table: 'spark_payment', privileges: 'SELECT, INSERT, UPDATE, DELETE' },
+  { role: API_ROLE, table: 'spark_payment', privileges: 'SELECT' },
+
+  { role: API_ROLE, table: 'spark_receive_request', privileges: 'SELECT, INSERT' },
+  {
+    role: SYNC_ROLE,
+    table: 'spark_receive_request',
+    privileges: 'SELECT, UPDATE ("status", "payment_request", "error_code", "updated_at"), DELETE',
+  },
+
+  {
+    role: API_ROLE,
+    table: 'spark_send_request',
+    privileges: 'SELECT, INSERT, UPDATE ("status", "signature", "signed_at", "updated_at")',
+  },
+  {
+    role: SYNC_ROLE,
+    table: 'spark_send_request',
+    privileges:
+      'SELECT, UPDATE ("status", "package", "amount_sat", "fee_sat", "target", "payment_id", "error_code", ' +
+      '"prepared_at", "published_at", "expires_at", "updated_at"), DELETE',
+  },
+];
+
+export class SparkWallet1797000200000 implements MigrationInterface {
+  name = 'SparkWallet1797000200000';
+
+  async up(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query(`CREATE TABLE "spark_session" (
+      "wallet_account_id" uuid PRIMARY KEY REFERENCES "wallet_account" ("id") ON DELETE CASCADE,
+      "identity_public_key" text NOT NULL CHECK ("identity_public_key" ~ '^0[23][0-9a-f]{64}$'),
+      "started_at" timestamptz NOT NULL DEFAULT now(),
+      "last_seen_at" timestamptz NOT NULL DEFAULT now(),
+      "ended_at" timestamptz NULL
+    )`);
+
+    await queryRunner.query(`CREATE TABLE "spark_wallet_state" (
+      "wallet_account_id" uuid PRIMARY KEY REFERENCES "wallet_account" ("id") ON DELETE CASCADE,
+      "status" text NOT NULL CHECK ("status" IN ('connecting', 'ready', 'failed', 'closed')),
+      "error_code" text NULL,
+      "balance_sats" bigint NULL CHECK ("balance_sats" >= 0),
+      "synced_at" timestamptz NULL,
+      "updated_at" timestamptz NOT NULL DEFAULT now()
+    )`);
+
+    await queryRunner.query(`CREATE TABLE "spark_sign_request" (
+      "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      "wallet_account_id" uuid NOT NULL REFERENCES "wallet_account" ("id") ON DELETE CASCADE,
+      "job" text NOT NULL CHECK ("job" IN ('session', 'claim', 'receive', 'send')),
+      "job_ref" uuid NULL,
+      "signer" text NOT NULL CHECK ("signer" IN ('spark', 'breez')),
+      "method" text NOT NULL,
+      "request" jsonb NOT NULL,
+      "status" text NOT NULL DEFAULT 'pending' CHECK ("status" IN ('pending', 'answered', 'refused', 'expired')),
+      "answer" jsonb NULL,
+      "refusal_code" text NULL,
+      "created_at" timestamptz NOT NULL DEFAULT now(),
+      "expires_at" timestamptz NOT NULL,
+      "answered_at" timestamptz NULL
+    )`);
+    await queryRunner.query(
+      `CREATE INDEX "IDX_spark_sign_request_pending" ON "spark_sign_request" ("wallet_account_id", "created_at") WHERE "status" = 'pending'`,
+    );
+
+    await queryRunner.query(`CREATE TABLE "spark_payment" (
+      "wallet_account_id" uuid NOT NULL REFERENCES "wallet_account" ("id") ON DELETE CASCADE,
+      "id" text NOT NULL,
+      "direction" text NOT NULL CHECK ("direction" IN ('send', 'receive')),
+      "method" text NOT NULL,
+      "status" text NOT NULL CHECK ("status" IN ('pending', 'completed', 'failed')),
+      "amount_sats" bigint NOT NULL CHECK ("amount_sats" >= 0),
+      "fee_sats" bigint NOT NULL DEFAULT 0 CHECK ("fee_sats" >= 0),
+      "paid_at" timestamptz NOT NULL,
+      "details" jsonb NOT NULL DEFAULT '{}',
+      "updated_at" timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY ("wallet_account_id", "id")
+    )`);
+    await queryRunner.query(
+      `CREATE INDEX "IDX_spark_payment_history" ON "spark_payment" ("wallet_account_id", "paid_at" DESC, "id")`,
+    );
+
+    await queryRunner.query(`CREATE TABLE "spark_receive_request" (
+      "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      "wallet_account_id" uuid NOT NULL REFERENCES "wallet_account" ("id") ON DELETE CASCADE,
+      "method" text NOT NULL CHECK ("method" IN ('bolt11', 'sparkAddress')),
+      "amount_sats" bigint NULL CHECK ("amount_sats" > 0),
+      "description" text NULL,
+      "status" text NOT NULL DEFAULT 'requested' CHECK ("status" IN ('requested', 'ready', 'failed')),
+      "payment_request" text NULL,
+      "error_code" text NULL,
+      "created_at" timestamptz NOT NULL DEFAULT now(),
+      "updated_at" timestamptz NOT NULL DEFAULT now()
+    )`);
+    await queryRunner.query(
+      `CREATE INDEX "IDX_spark_receive_request_account" ON "spark_receive_request" ("wallet_account_id", "created_at")`,
+    );
+
+    await queryRunner.query(`CREATE TABLE "spark_send_request" (
+      "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      "wallet_account_id" uuid NOT NULL REFERENCES "wallet_account" ("id") ON DELETE CASCADE,
+      "destination" text NOT NULL,
+      "amount_sats" bigint NULL CHECK ("amount_sats" > 0),
+      "status" text NOT NULL DEFAULT 'requested'
+        CHECK ("status" IN ('requested', 'prepared', 'signed', 'published', 'failed', 'refused', 'expired')),
+      "package" jsonb NULL,
+      "amount_sat" bigint NULL,
+      "fee_sat" bigint NULL,
+      "target" jsonb NULL,
+      "signature" jsonb NULL,
+      "payment_id" text NULL,
+      "error_code" text NULL,
+      "created_at" timestamptz NOT NULL DEFAULT now(),
+      "prepared_at" timestamptz NULL,
+      "signed_at" timestamptz NULL,
+      "published_at" timestamptz NULL,
+      "expires_at" timestamptz NULL,
+      "updated_at" timestamptz NOT NULL DEFAULT now()
+    )`);
+    await queryRunner.query(
+      `CREATE INDEX "IDX_spark_send_request_account" ON "spark_send_request" ("wallet_account_id", "created_at")`,
+    );
+
+    for (const grant of SPARK_GRANTS) {
+      await queryRunner.query(
+        forRoleSql(grant.role, `GRANT ${grant.privileges} ON "${grant.table}" TO "${grant.role}"`),
+      );
+    }
+  }
+
+  async down(queryRunner: QueryRunner): Promise<void> {
+    for (const table of [...SPARK_TABLES].reverse()) {
+      await queryRunner.query(`DROP TABLE IF EXISTS "${table}"`);
+    }
+  }
+}

@@ -1,0 +1,129 @@
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  HttpCode,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  Put,
+  Query,
+  Req,
+  Res,
+  UseGuards,
+} from '@nestjs/common';
+import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { Response } from 'express';
+import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { SparkFamilyGuard } from './spark-family.guard';
+import {
+  AnswerSignRequestDto,
+  CreateSparkReceiveDto,
+  CreateSparkSendDto,
+  RefuseSignRequestDto,
+  SignRequestsQueryDto,
+  SignSparkSendDto,
+  SparkPaymentsQueryDto,
+  StartSparkSessionDto,
+} from './spark.dto';
+import { SparkService } from './spark.service';
+
+/**
+ * The Spark routes of the device (docs/spark-spike.md, step S1). Every route answers from the database of wallet-api
+ * only; the sync service runs the Breez SDK and talks to Spark (docs/architecture-rule.md). All of them answer 403
+ * `WalletFamilyDisabled` while the spark family is off.
+ */
+@ApiTags('spark')
+@ApiBearerAuth()
+@UseGuards(SessionGuard, SparkFamilyGuard)
+@Controller('wallet/spark')
+export class SparkController {
+  constructor(private readonly spark: SparkService) {}
+
+  @Put('session')
+  startSession(@Req() request: AuthenticatedRequest, @Body() dto: StartSparkSessionDto) {
+    return this.spark.startSession(request.walletAccountId as string, dto.identityPublicKey);
+  }
+
+  @Delete('session')
+  @HttpCode(204)
+  async endSession(@Req() request: AuthenticatedRequest): Promise<void> {
+    await this.spark.endSession(request.walletAccountId as string);
+  }
+
+  @Get('state')
+  state(@Req() request: AuthenticatedRequest) {
+    return this.spark.state(request.walletAccountId as string);
+  }
+
+  @Get('sign-requests')
+  signRequests(
+    @Req() request: AuthenticatedRequest,
+    @Res({ passthrough: true }) response: Response,
+    @Query() query: SignRequestsQueryDto,
+  ) {
+    const signal = { aborted: false };
+    // `close` also follows a normal answer; only a close before the answer was written means the client has gone.
+    response.on('close', () => {
+      if (!response.writableFinished) {
+        signal.aborted = true;
+      }
+    });
+    return this.spark.signRequests(request.walletAccountId as string, query.waitSeconds ?? 0, signal);
+  }
+
+  @Post('sign-requests/:id/answer')
+  @HttpCode(204)
+  async answer(
+    @Req() request: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: AnswerSignRequestDto,
+  ): Promise<void> {
+    await this.spark.answerSignRequest(request.walletAccountId as string, id, dto.answer);
+  }
+
+  @Post('sign-requests/:id/refusal')
+  @HttpCode(204)
+  async refuse(
+    @Req() request: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: RefuseSignRequestDto,
+  ): Promise<void> {
+    await this.spark.refuseSignRequest(request.walletAccountId as string, id, dto.code);
+  }
+
+  @Get('payments')
+  payments(@Req() request: AuthenticatedRequest, @Query() query: SparkPaymentsQueryDto) {
+    return this.spark.payments(request.walletAccountId as string, query.offset, query.limit);
+  }
+
+  @Post('receive')
+  createReceive(@Req() request: AuthenticatedRequest, @Body() dto: CreateSparkReceiveDto) {
+    return this.spark.createReceive(request.walletAccountId as string, dto);
+  }
+
+  @Get('receive/:id')
+  receive(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.spark.receive(request.walletAccountId as string, id);
+  }
+
+  @Post('send')
+  createSend(@Req() request: AuthenticatedRequest, @Body() dto: CreateSparkSendDto) {
+    return this.spark.createSend(request.walletAccountId as string, dto);
+  }
+
+  @Get('send/:id')
+  send(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.spark.send(request.walletAccountId as string, id);
+  }
+
+  @Post('send/:id/signature')
+  signSend(
+    @Req() request: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: SignSparkSendDto,
+  ) {
+    return this.spark.signSend(request.walletAccountId as string, id, dto.signature);
+  }
+}

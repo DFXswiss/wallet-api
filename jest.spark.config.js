@@ -1,0 +1,15 @@
+// The tests of the Spark endpoints with 100 % coverage of their modules: `npm run test:spark`. The `*.db-spec.ts`
+// tests need a Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (as `npm run test:sync`). `npm test`
+// runs the `*.spec.ts` tests of test/spark as well, without the database.
+module.exports = {
+  preset: 'ts-jest',
+  testEnvironment: 'node',
+  roots: ['<rootDir>/test/spark'],
+  testMatch: ['**/*.spec.ts', '**/*.db-spec.ts'],
+  moduleFileExtensions: ['ts', 'js', 'json'],
+  clearMocks: true,
+  collectCoverage: true,
+  collectCoverageFrom: ['src/spark/**/*.ts', 'src/migrations/1797000200000-SparkWallet.ts'],
+  coverageReporters: ['text', 'text-summary'],
+  coverageThreshold: { global: { branches: 100, functions: 100, lines: 100, statements: 100 } },
+};

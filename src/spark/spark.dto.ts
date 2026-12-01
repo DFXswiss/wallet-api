@@ -1,0 +1,87 @@
+import { Type } from 'class-transformer';
+import { IsDefined, IsIn, IsInt, IsOptional, IsString, Length, Matches, Max, MaxLength, Min } from 'class-validator';
+
+/** 21 million BTC in sats: no amount can be larger. */
+export const MAX_SATS = 2_100_000_000_000_000;
+
+/** BOLT11 descriptions are at most 639 bytes; longer text never fits an invoice. */
+export const MAX_DESCRIPTION_LENGTH = 639;
+
+export class StartSparkSessionDto {
+  /** The compressed identity public key of the device's Spark signer (hex); must match the stored Spark address. */
+  @Matches(/^0[23][0-9a-fA-F]{64}$/)
+  identityPublicKey: string;
+}
+
+export class SignRequestsQueryDto {
+  /** Long poll: how long to wait for a pending request when none is there yet (0 answers at once). */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(25)
+  waitSeconds?: number;
+}
+
+export class AnswerSignRequestDto {
+  /** The signer's result, as the device's signer returned it (an object or a list). */
+  @IsDefined()
+  answer: unknown;
+}
+
+export class RefuseSignRequestDto {
+  /** Why the device refused, for example `policy` or `user-declined`; never free text. */
+  @Matches(/^[a-z][a-z-]{0,39}$/)
+  code: string;
+}
+
+export class SparkPaymentsQueryDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(10_000)
+  offset?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  limit?: number;
+}
+
+export class CreateSparkReceiveDto {
+  @IsIn(['bolt11', 'sparkAddress'])
+  method: 'bolt11' | 'sparkAddress';
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(MAX_SATS)
+  amountSats?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(MAX_DESCRIPTION_LENGTH)
+  description?: string;
+}
+
+export class CreateSparkSendDto {
+  /** What the user pasted or scanned: a Spark address, a BOLT11 invoice, a Lightning address, an LNURL. */
+  @IsString()
+  @Length(1, 2048)
+  destination: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(MAX_SATS)
+  amountSats?: number;
+}
+
+export class SignSparkSendDto {
+  /** The device's signature of the prepared package (the SDK's `TransferSignature`). */
+  @IsDefined()
+  signature: unknown;
+}
