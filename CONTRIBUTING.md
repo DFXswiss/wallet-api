@@ -27,8 +27,10 @@ For Bitcoin and EVM, balances, prices, fees, input selection, destination checks
 submission belong in this service. The device holds the seed, derives an address from that seed, signs the WebAuthn
 challenge, and signs the unsigned payment. It returns the signed payment.
 
-Any Spark step that needs `WALLET_BREEZ_API_KEY` or the seed stays on the device. This service may store the Spark
-address and return destination checks and prices. Lightning-address and LNURL lookup belong in this service. A pull
+Spark is merged and switched off by configuration; it is completed rule-conforming, with its network traffic through
+this service and the sync service, not from the device (there is no exception for Spark). This service may store the
+Spark address and return destination checks and prices from its database. LNURL and Lightning-address lookups go
+through this service, which answers from its database; only the sync service contacts the LNURL servers. A pull
 request that moves the seed or the private key into this service is incomplete.
 
 The repository starts with `main` only. The `ensure-branches.yml` workflow creates `develop` when that ref is absent.
