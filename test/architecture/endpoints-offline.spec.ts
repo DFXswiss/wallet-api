@@ -42,6 +42,7 @@ const UPSTREAMS = {
   ESPLORA_BASE_URLS: JSON.stringify({ Bitcoin: 'https://esplora.example', BitcoinTestnet4: 'https://esplora.example' }),
   ESPLORA_REGTEST_URL: 'http://regtest-esplora.example:3000',
   EVM_RPC_URLS: JSON.stringify({ '1': 'https://evm-rpc.example' }),
+  // Read by the sync service only since step 4; set here so an endpoint that still read them would show it.
   WALLET_PRICE_URL: 'https://prices.example/api/v3/simple/price?ids=bitcoin&vs_currencies=chf',
   WALLET_PRICE_HOSTS: 'prices.example',
   WALLET_PRICE_HISTORY_URL:
@@ -308,6 +309,11 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
 
     const dataSource = app.get(DataSource);
     await dataSource.query('INSERT INTO wallet_account (id) VALUES ($1)', [ACCOUNT_ID]);
+    // Prices as the sync service writes them, so the price routes and balance-history get past the price read.
+    await dataSource.query(`INSERT INTO price_quote VALUES ('btc', 'chf', 72000, now(), now())`);
+    await dataSource.query(
+      `INSERT INTO price_point VALUES ('btc', 'chf', '1w', now() - interval '1 day', 72000, now())`,
+    );
     token = app.get(SessionService).issue(ACCOUNT_ID);
     submitBody = await storeSignedPayment(dataSource);
     guard.take();

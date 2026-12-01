@@ -1,13 +1,11 @@
 jest.mock('node:https', () => ({ request: jest.fn() }));
 
-import { ConfigService } from '@nestjs/config';
 import { EventEmitter } from 'node:events';
 import { request as httpsRequest } from 'node:https';
 import packageJson from '../package.json';
 import { FetchHttpTransport, pinnedTlsTarget } from '../src/outbound/fetch-http-transport';
 import { OUTBOUND_USER_AGENT, WALLET_API_VERSION, withDefaultUserAgent } from '../src/outbound/http-transport';
 import { SafeFetchService } from '../src/outbound/safe-fetch.service';
-import { PricesService } from '../src/prices/prices.service';
 
 type FakeReply = { status: number; headers?: Record<string, string>; body?: string };
 type PinnedOptions = { host: string; headers: Record<string, string>; lookup?: unknown };
@@ -160,6 +158,7 @@ describe('outbound User-Agent', () => {
 describe('prices against a source that refuses requests without a User-Agent', () => {
   const PRICE_URL = 'https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=chf,eur,usd';
   const PRICE_BODY = '{"bitcoin":{"chf":80000,"eur":85000,"usd":95000}}';
+  const PRICE_OPTIONS = { allowedContentTypes: ['application/json'], allowedHosts: new Set(['api.coingecko.com']) };
 
   it('succeeds because the transport sends a descriptive User-Agent', async () => {
     const seenUserAgents: (string | undefined)[] = [];
@@ -177,9 +176,8 @@ describe('prices against a source that refuses requests without a User-Agent', (
     });
     const resolver = { resolve: jest.fn(async () => ['8.8.8.8']) };
     const safeFetch = new SafeFetchService(new FetchHttpTransport(), resolver);
-    const config = new ConfigService({ WALLET_PRICE_URL: PRICE_URL, WALLET_PRICE_HOSTS: 'api.coingecko.com' });
 
-    await expect(new PricesService(config, safeFetch).prices()).resolves.toEqual(JSON.parse(PRICE_BODY));
+    await expect(safeFetch.fetchJson(PRICE_URL, PRICE_OPTIONS)).resolves.toEqual(JSON.parse(PRICE_BODY));
     expect(seenUserAgents).toEqual([OUTBOUND_USER_AGENT]);
     const options = requestMock.mock.calls[0][0] as PinnedOptions;
     expect(options.host).toBe('api.coingecko.com');
@@ -190,8 +188,7 @@ describe('prices against a source that refuses requests without a User-Agent', (
     fakeHttps(() => ({ status: 403, headers: { 'content-type': 'text/plain' }, body: 'Forbidden' }));
     const resolver = { resolve: jest.fn(async () => ['8.8.8.8']) };
     const safeFetch = new SafeFetchService(new FetchHttpTransport(), resolver);
-    const config = new ConfigService({ WALLET_PRICE_URL: PRICE_URL, WALLET_PRICE_HOSTS: 'api.coingecko.com' });
 
-    await expect(new PricesService(config, safeFetch).prices()).rejects.toMatchObject({ status: 502 });
+    await expect(safeFetch.fetchJson(PRICE_URL, PRICE_OPTIONS)).rejects.toMatchObject({ status: 502 });
   });
 });

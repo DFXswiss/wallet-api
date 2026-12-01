@@ -8,10 +8,11 @@ import { BitcoinBalanceHistoryRequestDto } from '../src/bitcoin/bitcoin-balance-
 import { MAINNET_PARAMS, TESTNET_PARAMS } from '../src/bitcoin/bitcoin-network';
 import { walletError } from '../src/common/wallet-error';
 import { priceAt } from '../src/prices/price-history';
+import { PriceHistoryService } from '../src/prices/price-history.service';
+import { PriceStore } from '../src/prices/price.store';
 import { TIP, balanceSetup, blockHash, esploraTx, numberedTxid, stats } from './balance-history.fixtures';
 import { p2wpkh, txid, walletCodeAsync } from './bitcoin-fixtures';
 import { CHANGE, DESTINATION, FOREIGN, RECEIVE } from './bitcoin-service.fixtures';
-import { historyService } from './price-history.fixtures';
 
 const NOW = 1_800_000_000;
 const HOUR = 3600;
@@ -166,7 +167,6 @@ describe('BitcoinBalanceHistoryService', () => {
       expect(point).toEqual({ time: point.time, btc: String(sats), fiat: fiat(sats, priceAt(prices, point.time)) });
     }
     expect(new Set(result.points.map((point) => point.btc))).toEqual(new Set(['0', '200000', '149000', '150000']));
-    expect(context.prices.assertConfigured).toHaveBeenCalledWith('chf', '1w');
     expect(context.prices.series).toHaveBeenCalledWith('chf', '1w');
     // The chain tip is read before and again after all addresses, and the stats of every address are read again, to
     // see that the wallet did not change in between.
@@ -380,22 +380,23 @@ describe('BitcoinBalanceHistoryService', () => {
     expect(context.prices.series).not.toHaveBeenCalled();
   });
 
-  it('answers 503 PriceSourceNotConfigured before any Esplora request', async () => {
-    const fetchJson = jest.fn();
-    const priceService = historyService(fetchJson, { WALLET_PRICE_HISTORY_URL: undefined });
+  it('answers 503 PricesNotSynced from the database before any Esplora request', async () => {
+    const store = { series: jest.fn(async () => null) };
+    const priceService = new PriceHistoryService(store as unknown as PriceStore);
     const context = balanceSetup({ priceService });
     await expect(walletCodeAsync(() => run(context))).resolves.toEqual({
       status: 503,
-      code: 'PriceSourceNotConfigured',
+      code: 'PricesNotSynced',
     });
+    expect(store.series).toHaveBeenCalledWith('chf', '1w');
     expect(context.transport.request).not.toHaveBeenCalled();
-    expect(fetchJson).not.toHaveBeenCalled();
   });
 
-  it('answers 502 and no points when the price source fails', async () => {
+  it('answers the error of the price series and no points', async () => {
     const context = balanceSetup({ routes: { [`address/${RECEIVE}`]: stats(0, 0) } });
-    context.prices.series.mockRejectedValueOnce(walletError(502, 'OutboundRequestFailed'));
-    await expect(walletCodeAsync(() => run(context))).resolves.toEqual({ status: 502, code: 'OutboundRequestFailed' });
+    context.prices.series.mockRejectedValueOnce(walletError(503, 'PricesNotSynced'));
+    await expect(walletCodeAsync(() => run(context))).resolves.toEqual({ status: 503, code: 'PricesNotSynced' });
+    expect(context.transport.request).not.toHaveBeenCalled();
   });
 
   it('answers 502 when Esplora fails', async () => {

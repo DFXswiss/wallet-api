@@ -1,27 +1,16 @@
 import { walletError } from '../common/wallet-error';
+import { PRICE_CURRENCIES, PRICE_PERIODS, PriceCurrency, PricePeriod } from './price-periods';
 
 /** Fiat currencies of the chart, lower case as in the query string. */
-export const PRICE_HISTORY_CURRENCIES = ['chf', 'eur', 'usd'] as const;
-export type PriceHistoryCurrency = (typeof PRICE_HISTORY_CURRENCIES)[number];
+export const PRICE_HISTORY_CURRENCIES = PRICE_CURRENCIES;
+export type PriceHistoryCurrency = PriceCurrency;
 
 /** Chart periods. `all` is the whole series the source has. */
-export const PRICE_HISTORY_PERIODS = ['1d', '1w', '1m', '1y', 'all'] as const;
-export type PriceHistoryPeriod = (typeof PRICE_HISTORY_PERIODS)[number];
+export const PRICE_HISTORY_PERIODS = PRICE_PERIODS;
+export type PriceHistoryPeriod = PricePeriod;
 
 /** Most points a history response carries, for prices and balances alike. */
 export const MAX_HISTORY_POINTS = 120;
-
-/** Largest source answer read. CoinGecko `days=max` (prices, market caps, volumes) stays well below this. */
-export const PRICE_HISTORY_MAX_BYTES = 4 * 1024 * 1024;
-
-/** The value that replaces `{days}` in `WALLET_PRICE_HISTORY_URL`. */
-export const PERIOD_DAYS: Readonly<Record<PriceHistoryPeriod, string>> = Object.freeze({
-  '1d': '1',
-  '1w': '7',
-  '1m': '30',
-  '1y': '365',
-  all: 'max',
-});
 
 /** Length of a period in seconds; `all` has no fixed length. */
 export const PERIOD_SECONDS: Readonly<Record<PriceHistoryPeriod, number | null>> = Object.freeze({
@@ -30,18 +19,6 @@ export const PERIOD_SECONDS: Readonly<Record<PriceHistoryPeriod, number | null>>
   '1m': 30 * 24 * 60 * 60,
   '1y': 365 * 24 * 60 * 60,
   all: null,
-});
-
-/**
- * How long one (currency, period) series is cached in this process, and the `max-age` the CDN may keep it. Short
- * periods move visibly within minutes; from one month on, the source's points are hours or days apart.
- */
-export const PERIOD_TTL_MS: Readonly<Record<PriceHistoryPeriod, number>> = Object.freeze({
-  '1d': 5 * 60 * 1000,
-  '1w': 15 * 60 * 1000,
-  '1m': 60 * 60 * 1000,
-  '1y': 60 * 60 * 1000,
-  all: 60 * 60 * 1000,
 });
 
 export type PricePoint = {
@@ -64,56 +41,6 @@ export function parsePeriod(raw: unknown): PriceHistoryPeriod {
     throw walletError(400, 'PeriodInvalid');
   }
   return raw as PriceHistoryPeriod;
-}
-
-/**
- * Fills `{currency}` and `{days}` into the configured template. Both placeholders must be present: a template without
- * them would answer the same series for every currency or period. Throws 503 `PriceSourceNotConfigured`.
- */
-export function fillHistoryTemplate(
-  template: string | undefined,
-  currency: PriceHistoryCurrency,
-  days: string,
-): string {
-  const trimmed = template?.trim();
-  if (!trimmed || !trimmed.includes('{currency}') || !trimmed.includes('{days}')) {
-    throw walletError(503, 'PriceSourceNotConfigured');
-  }
-  return trimmed.split('{currency}').join(currency).split('{days}').join(days);
-}
-
-function malformed(): never {
-  throw walletError(502, 'OutboundRequestFailed');
-}
-
-/**
- * Parses a CoinGecko `market_chart` answer, `{ "prices": [[<unix ms>, <price>], ...] }`, into points in Unix seconds,
- * oldest first, one per second (the later entry wins). Any malformed entry, a price that is not a positive finite
- * number, or an empty series answers 502 `OutboundRequestFailed`: no partial series is returned.
- */
-export function parseMarketChart(body: unknown): PricePoint[] {
-  if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    malformed();
-  }
-  const prices = (body as Record<string, unknown>).prices;
-  if (!Array.isArray(prices) || prices.length === 0) {
-    malformed();
-  }
-  const bySecond = new Map<number, number>();
-  for (const entry of prices) {
-    if (!Array.isArray(entry) || entry.length < 2) {
-      malformed();
-    }
-    const [ms, price] = entry as unknown[];
-    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) {
-      malformed();
-    }
-    if (typeof price !== 'number' || !Number.isFinite(price) || price <= 0) {
-      malformed();
-    }
-    bySecond.set(Math.floor(ms / 1000), price);
-  }
-  return [...bySecond.entries()].sort((a, b) => a[0] - b[0]).map(([time, price]) => ({ time, price }));
 }
 
 /**

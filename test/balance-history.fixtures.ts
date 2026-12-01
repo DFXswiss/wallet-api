@@ -101,8 +101,7 @@ export function balanceSetup(options: BalanceSetup = {}) {
   });
   const proxy = new ProxyService(config, transport as any, allFamiliesOn());
   const prices = {
-    assertConfigured: jest.fn(),
-    series: jest.fn(async () => ({ points: options.prices ?? [{ time: 1, price: 50_000 }], expiresAt: 0 })),
+    series: jest.fn(async () => ({ points: options.prices ?? [{ time: 1, price: 50_000 }], syncedAt: new Date(0) })),
   };
   const priceService = options.priceService ?? (prices as unknown as PriceHistoryService);
   const service = new BitcoinBalanceHistoryService(proxy, priceService);

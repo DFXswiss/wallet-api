@@ -31,8 +31,8 @@ export class BitcoinBalanceHistoryService {
 
   /**
    * Checks in this order: blockchain (404), addresses (400 `AddressInvalid`), currency (400 `CurrencyInvalid`),
-   * period (400 `PeriodInvalid`), price history source (503 `PriceSourceNotConfigured`); only then Esplora and the
-   * price source are asked, in parallel. A failure of either answers 502 and no points.
+   * period (400 `PeriodInvalid`), the stored price series (503 `PricesNotSynced`, a database read); only then Esplora is
+   * asked. A failure of Esplora answers 502 and no points.
    */
   async balanceHistory(
     blockchain: string,
@@ -42,15 +42,12 @@ export class BitcoinBalanceHistoryService {
     const addresses = decodeWalletAddresses(network, dto.addresses).map((decoded) => decoded.address);
     const currency = parseCurrency(dto.currency);
     const period = parsePeriod(dto.period);
-    this.prices.assertConfigured(currency, period);
+    const series = await this.prices.series(currency, period);
 
     const now = Math.floor(Date.now() / 1000);
     const periodSeconds = PERIOD_SECONDS[period];
     const periodStart = periodSeconds === null ? null : now - periodSeconds;
-    const [series, histories] = await Promise.all([
-      this.prices.series(currency, period),
-      this.walletHistory(blockchain, addresses, periodStart, now),
-    ]);
+    const histories = await this.walletHistory(blockchain, addresses, periodStart, now);
     const timeline = buildBalanceTimeline({ now, periodStart, addresses: histories, prices: series.points });
     return {
       blockchain,
