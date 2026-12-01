@@ -1,6 +1,7 @@
 import { DataSource } from 'typeorm';
 import { WALLET_MIGRATIONS } from '../../../src/database/migrations';
 import { SyncDatabase } from '../../../src/sync/database';
+import { MemoryLogger } from './fakes';
 
 /**
  * The Postgres database of the `*.db-spec.ts` tests (`npm run test:sync`). The tests wipe it: name a database of its
@@ -25,5 +26,5 @@ export async function freshSchema(): Promise<DataSource> {
 }
 
 export function syncDatabase(): SyncDatabase {
-  return SyncDatabase.connect(testDatabaseUrl());
+  return SyncDatabase.connect(testDatabaseUrl(), new MemoryLogger());
 }

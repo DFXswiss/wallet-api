@@ -125,7 +125,7 @@ describe('startSync', () => {
     const defaults = defaultDependencies();
     expect(defaults.modules).toHaveLength(2);
     expect(defaults.modules[0]).toBe(coreModule);
-    const connected = defaults.connect('postgres://nobody@127.0.0.1:1/none');
+    const connected = defaults.connect('postgres://nobody@127.0.0.1:1/none', new MemoryLogger());
     await connected.close();
   });
 });

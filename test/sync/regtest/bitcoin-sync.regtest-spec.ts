@@ -62,7 +62,7 @@ describe('Bitcoin sync against regtest (bitcoind + electrs)', () => {
         SYNC_BITCOIN_FEE_INTERVAL_SECONDS: '5',
       },
       {
-        connect: (url) => SyncDatabase.connect(url),
+        connect: (url, logger) => SyncDatabase.connect(url, logger),
         log,
         modules: [
           coreModule,

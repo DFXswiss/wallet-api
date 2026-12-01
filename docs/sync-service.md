@@ -17,17 +17,32 @@ document describes how it is built and run; the migration in steps is [sync-migr
 
 ## Database roles
 
-Two group roles without login, created by the migrations when the migrating user may create roles
-(`src/database/database-roles.ts`); otherwise the infrastructure creates them first. The infrastructure creates the
-login users as members, with their own passwords.
+Two group roles without login (`src/database/database-roles.ts`). **They must exist before the migration
+`SyncJobState` runs.** The migration creates them when the migrating user may create roles (superuser or
+CREATEROLE). Otherwise it fails with `database role wallet_api is missing and <user> may not create it`, records
+nothing, and wallet-api does not start: the infrastructure creates both roles first, then deploys. So the migrations
+never count as done without their grants. The infrastructure also creates the login users as members, with their own
+passwords:
+
+```sql
+CREATE ROLE wallet_api NOLOGIN;
+CREATE ROLE wallet_sync NOLOGIN;
+-- logins, passwords from the secret store:
+CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
+CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
+```
 
 | Role          | Reads               | Writes                                                                                   |
 | ------------- | ------------------- | ---------------------------------------------------------------------------------------- |
 | `wallet_api`  | everything          | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows |
 | `wallet_sync` | the tables it syncs | `sync_job_state` and the synced rows; nothing of the endpoints' own tables               |
 
-The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`). The wallet-api container runs the
-migrations with `MIGRATION_DATABASE_URL` (the schema owner) when it is set, so the API itself can run as `wallet_api`.
+The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`); a migrating user without CREATEROLE is
+tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the migrations with `MIGRATION_DATABASE_URL` (the
+schema owner) when it is set, so the API itself can run as `wallet_api`.
+
+The database pool logs a broken idle connection (`database connection lost`) instead of ending the process; the next
+query opens a new connection, and the `database` job reports the outage on `/health` meanwhile.
 
 ## Configuration
 
@@ -137,11 +152,14 @@ curl -s 127.0.0.1:3001/health
 
 ## Tests
 
-Checks run as npm scripts on agent.dfx.swiss, not in GitHub Actions.
+Checks run as npm scripts on agent.dfx.swiss, not in GitHub Actions. `npm run test:sync` is required before every
+merge (CONTRIBUTING.md).
 
 - `npm test` runs the unit tests of `test/sync/` with the others, without a database.
-- `npm run test:sync` runs them together with the database tests (`*.db-spec.ts`) and requires 100 % coverage of
-  `src/sync/`, `src/database/`, and the sync migrations. It needs a Postgres database that it wipes:
+- `npm run test:sync` runs them together with the database tests (`*.db-spec.ts`, the proof of the grants) and
+  requires 100 % coverage of `src/sync/`, `src/database/`, and the sync migrations. It needs a Postgres server of its
+  own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and drop and recreate the roles `wallet_api` and
+  `wallet_sync` (roles belong to the server). Its user must be a superuser:
 
 ```sh
 docker run -d --name wallet-sync-test -e POSTGRES_USER=wallet -e POSTGRES_PASSWORD=wallet \

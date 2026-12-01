@@ -19,7 +19,7 @@ const DEPTH = 6;
 function syncRoleDatabase(): SyncDatabase {
   const url = new URL(testDatabaseUrl());
   url.searchParams.set('options', '-c role=wallet_sync');
-  return SyncDatabase.connect(url.toString());
+  return SyncDatabase.connect(url.toString(), new MemoryLogger());
 }
 
 async function until(check: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {

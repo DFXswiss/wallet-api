@@ -1,5 +1,5 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
-import { API_ROLE, SYNC_ROLE, forRoleSql } from '../database/database-roles';
+import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles';
 
 /** Tables the sync service fills completely; wallet-api reads them. */
 const SYNCED_TABLES = [
@@ -138,32 +138,25 @@ export class BitcoinSync1797000100000 implements MigrationInterface {
     )`);
     await queryRunner.query(`CREATE INDEX "IDX_btc_utxo_address" ON "btc_utxo" ("blockchain", "address")`);
 
+    // The roles exist since SyncJobState; checked again, so a grant never fails on a missing role unnoticed.
+    await queryRunner.query(requireRoleSql(API_ROLE));
+    await queryRunner.query(requireRoleSql(SYNC_ROLE));
     for (const table of SYNCED_TABLES) {
-      await queryRunner.query(
-        forRoleSql(SYNC_ROLE, `GRANT SELECT, INSERT, UPDATE, DELETE ON "${table}" TO "${SYNC_ROLE}"`),
-      );
-      await queryRunner.query(forRoleSql(API_ROLE, `GRANT SELECT ON "${table}" TO "${API_ROLE}"`));
+      await queryRunner.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON "${table}" TO "${SYNC_ROLE}"`);
+      await queryRunner.query(`GRANT SELECT ON "${table}" TO "${API_ROLE}"`);
     }
     // Descriptors: wallet-api registers them; the sync service advances the derivation and reports errors.
-    await queryRunner.query(forRoleSql(API_ROLE, `GRANT SELECT, INSERT ON "btc_wallet_descriptor" TO "${API_ROLE}"`));
+    await queryRunner.query(`GRANT SELECT, INSERT ON "btc_wallet_descriptor" TO "${API_ROLE}"`);
     await queryRunner.query(
-      forRoleSql(
-        SYNC_ROLE,
-        `GRANT SELECT, UPDATE ("next_receive_index", "next_change_index", "scanned_at", "last_error") ` +
-          `ON "btc_wallet_descriptor" TO "${SYNC_ROLE}"`,
-      ),
+      `GRANT SELECT, UPDATE ("next_receive_index", "next_change_index", "scanned_at", "last_error") ` +
+        `ON "btc_wallet_descriptor" TO "${SYNC_ROLE}"`,
     );
     // Watched addresses: wallet-api adds an address and marks it requested; the sync service derives and syncs.
     await queryRunner.query(
-      forRoleSql(
-        API_ROLE,
-        `GRANT SELECT, INSERT ("blockchain", "address", "wallet_account_id", "first_requested_at", ` +
-          `"last_requested_at"), UPDATE ("last_requested_at") ON "btc_watched_address" TO "${API_ROLE}"`,
-      ),
+      `GRANT SELECT, INSERT ("blockchain", "address", "wallet_account_id", "first_requested_at", ` +
+        `"last_requested_at"), UPDATE ("last_requested_at") ON "btc_watched_address" TO "${API_ROLE}"`,
     );
-    await queryRunner.query(
-      forRoleSql(SYNC_ROLE, `GRANT SELECT, INSERT, UPDATE ON "btc_watched_address" TO "${SYNC_ROLE}"`),
-    );
+    await queryRunner.query(`GRANT SELECT, INSERT, UPDATE ON "btc_watched_address" TO "${SYNC_ROLE}"`);
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
