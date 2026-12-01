@@ -73,12 +73,12 @@ There is exactly one exception, decided by the owner on 2026-12-01 and narrowly 
   addresses, transactions) never comes through the DFX API, only from wallet-api. Code of `@dfx.swiss/wallet` that
   reads wallet data through a DFX API client (`WalletDataApi`, `ChainApi`, `DfxApiClient`) stays a violation.
 
-There is **no exception for Spark** (owner decision of 2026-12-01). The Breez SDK on the device talks to the Spark
-operators and to Breez itself, which breaks rule 1. Spark stays switched off in every environment until its traffic
-can run through wallet-api and the sync service within this rule. No Spark client code is merged while it
-contradicts the rule. DFXswiss/packages#275 (the Breez SDK loader) reached `develop` of DFXswiss/packages on 2026-12-01
-against this decision; the client check there reports its loader as a new violation, and it is not added to the list
-of known violations. Any sentence elsewhere that keeps Spark steps on the device is superseded by this one.
+There is **no exception for Spark** (owner decision of 2026-12-01). Spark is merged (DFXswiss/packages#275, the Breez
+SDK on the device) and **switched off by configuration** in every environment (the `spark` wallet family is `false`).
+A task of its own completes it with low priority and makes it rule-conforming: its traffic runs through wallet-api and
+the sync service, not from the device to the Spark operators or to Breez. Until then the Breez SDK loader is a known
+violation of rule 1 in the client check of DFXswiss/packages (C7), which that task removes. Spark is switched on only
+when it follows this rule. Any sentence elsewhere that keeps Spark steps on the device is superseded by this one.
 
 ## Why
 

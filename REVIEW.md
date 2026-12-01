@@ -29,5 +29,6 @@ Check every pull request for each of these points; each one that is not met is a
    case.
 8. Client changes (`@dfx.swiss/core`, `@dfx.swiss/wallet`, the app) address only wallet-api (`<api>/v1/wallet/`), never
    a provider or another service. The only exception is the one named in the rule (DFX login for buy and sell); wallet
-   data never comes through it. There is no exception for Spark.
+   data never comes through it. There is no exception for Spark: it stays off by configuration until its traffic runs
+   through wallet-api and the sync service; a change that switches it on before that is a defect.
 9. A document that contradicts the rule is corrected in the same pull request.

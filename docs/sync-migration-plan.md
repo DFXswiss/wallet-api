@@ -6,7 +6,7 @@ today, with file and line. Part 2 is the migration in steps, one pull request ea
 Line numbers refer to these revisions:
 
 - DFXswiss/wallet-api `staging` at `dae21c04` (includes #27 and #28; `develop` does not have them yet);
-- DFXswiss/packages `develop` at `3365b052` (#278 open; #275 was merged later the same day, see C7);
+- DFXswiss/packages `develop` at `3365b052` (#278 open; #275, Spark, was merged later the same day, see C7);
 - DFXswiss/app `staging` at `aea8dbe2` (the wallet is not on `develop` yet; #1723 brings it there).
 
 The checks of the rule report the same list on every run, see "How the rule is enforced" in architecture-rule.md.
@@ -61,18 +61,18 @@ plan.
 
 ### 1.3 Client places that break rule 1
 
-| #   | Place                                                  | Lines            | What                                                                                                                                                                                   |
-| --- | ------------------------------------------------------ | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| C1  | packages `packages/wallet/src/providers/esplora.ts`    | 67-153 (83, 150) | `EsploraClient`: calls any Esplora base URL with the global `fetch`; exported (`src/index.ts:119`)                                                                                     |
-| C2  | packages `packages/wallet/src/providers/dfx-data.ts`   | 1, 22-53         | `DfxData`: wallet data through `WalletDataApi` and `ChainApi` of the DFX API, not wallet-api                                                                                           |
-| C3  | packages `packages/wallet/src/providers/price.ts`      | 1, 19-36         | `PricePolicy`: prices through `WalletDataApi` of the DFX API                                                                                                                           |
-| C4  | packages `packages/wallet/src/providers/blocklist.ts`  | 1, 37            | `Blocklists.refresh`: lists through `WalletDataApi` of the DFX API                                                                                                                     |
-| C5  | packages `packages/wallet/src/session/passkey-auth.ts` | 1, 53            | `PasskeyAuth`: the former backend passkey routes of the DFX API through `DfxApiClient` (deprecated there)                                                                              |
-| C6  | packages `packages/core/src/client/WalletDataApi.ts`   | whole file       | `WalletDataApi` and `EsploraApi` (DFX API `walletData/*`, incl. an Esplora forward); deprecated, used by C2 to C4                                                                      |
-| C7  | Spark through the Breez SDK on the device              | packages#275     | The SDK talks to the Spark operators and Breez directly. Breaks rule 1, no exception (decision D1); #275 reached `develop` on 2026-12-01 against D1 and is reported as a new violation |
+| #   | Place                                                  | Lines            | What                                                                                                                                                                                       |
+| --- | ------------------------------------------------------ | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| C1  | packages `packages/wallet/src/providers/esplora.ts`    | 67-153 (83, 150) | `EsploraClient`: calls any Esplora base URL with the global `fetch`; exported (`src/index.ts:119`)                                                                                         |
+| C2  | packages `packages/wallet/src/providers/dfx-data.ts`   | 1, 22-53         | `DfxData`: wallet data through `WalletDataApi` and `ChainApi` of the DFX API, not wallet-api                                                                                               |
+| C3  | packages `packages/wallet/src/providers/price.ts`      | 1, 19-36         | `PricePolicy`: prices through `WalletDataApi` of the DFX API                                                                                                                               |
+| C4  | packages `packages/wallet/src/providers/blocklist.ts`  | 1, 37            | `Blocklists.refresh`: lists through `WalletDataApi` of the DFX API                                                                                                                         |
+| C5  | packages `packages/wallet/src/session/passkey-auth.ts` | 1, 53            | `PasskeyAuth`: the former backend passkey routes of the DFX API through `DfxApiClient` (deprecated there)                                                                                  |
+| C6  | packages `packages/core/src/client/WalletDataApi.ts`   | whole file       | `WalletDataApi` and `EsploraApi` (DFX API `walletData/*`, incl. an Esplora forward); deprecated, used by C2 to C4                                                                          |
+| C7  | Spark through the Breez SDK on the device              | packages#275     | The SDK talks to the Spark operators and Breez directly. Breaks rule 1, no exception (D1); Spark is off by configuration, known violation C7 until the Spark task makes it rule-conforming |
 
-C1 to C5 are listed in the known-violations list of `packages/wallet/src/__tests__/wallet-api-only.test.ts` in
-DFXswiss/packages; step 10 removes them. C2 to C4 stay violations under the DFX login exception of the rule: wallet
+C1 to C5 and C7 are listed in the known-violations list of `packages/wallet/src/__tests__/wallet-api-only.test.ts` in
+DFXswiss/packages; step 10 removes C1 to C5, the Spark task (D1) removes C7. C2 to C4 stay violations under the DFX login exception of the rule: wallet
 data never comes through the DFX API.
 
 The app's wallet (`src/components/home/wallet/passkey-*`, `wallet-client.ts`, `connect-passkey.tsx`) makes no direct
@@ -259,13 +259,11 @@ step 6 needs 2 and 3; step 9 needs 3 to 8. On `prd`, steps 3 and 6 go live only 
 - **D3 Chain source (decided 2026-12-01).** PRD uses DFX's own Esplora (electrs) server, reached only by the sync
   service; no external provider, mempool.space dropped (2.2). Prices stay with CoinGecko, reached only by the sync
   service. The server runs in the zone that may hold customer data; the existing node elsewhere seeds it (2.2).
-- **D1 Spark (decided 2026-12-01).** No exception. The Breez SDK on the device talks to the Spark operators and to
-  Breez itself, which breaks rule 1. Spark stays switched off in every environment until its traffic can run through
-  wallet-api and the sync service within the rule (requests and answers as rows; interactive signing rounds need a
-  transport hook in the SDK). No Spark client code is merged while it contradicts the rule. packages#275 (the loader)
-  reached `develop` of DFXswiss/packages on 2026-12-01 against this decision; the client check reports it as a new
-  violation until it is reverted or the owner decides otherwise. A Spark step is planned only once such a transport
-  exists.
+- **D1 Spark (decided 2026-12-01).** No exception. Spark is merged (packages#275) and switched off by configuration
+  (the `spark` family is `false` in every environment). A task of its own completes it with low priority and makes it
+  rule-conforming: its traffic runs through wallet-api and the sync service (requests and answers as rows; interactive
+  signing rounds need a transport hook in the SDK) instead of from the device to the Spark operators and Breez. Until
+  then the loader is known violation C7 in DFXswiss/packages; that task removes it and only then switches Spark on.
 - **D4 DFX login (decided 2026-12-01).** The DFX login for buy and sell is the one named exception of the rule, drawn
   narrowly: only the login and the app's existing buy and sell flows. Wallet data never comes through the DFX API, so
   C2 to C4 stay violations.
