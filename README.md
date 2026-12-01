@@ -594,7 +594,12 @@ Postgres 16 can be started locally with:
 docker compose up -d
 ```
 
-The compose file contains only this service's Postgres instance, with database `wallet` and user `wallet`.
+`docker compose up -d` starts only this service's Postgres instance, with database `wallet` and user `wallet`, and the
+two database roles of the sync service (`docker/postgres/`). The sync container is in the profile `sync`, see
+[docs/sync-service.md](docs/sync-service.md).
+
+The entrypoint runs the migrations with `MIGRATION_DATABASE_URL` when it is set, else with `DATABASE_URL`; so the API
+itself can run as a member of the `wallet_api` role, which may not change the schema.
 
 ## Branch model
 
@@ -630,7 +635,8 @@ already points at the head. Every run pushes the commit SHA tag; each run points
 branch's current head once that image exists;
 a manual run publishes only from the channel's own branch. The image is built for linux/arm64 only.
 The container runs the application's own configuration check before the migrations, then listens. A
-failed check or migration does not listen.
+failed check or migration does not listen. Started with the command `sync`, the same image runs the sync service
+instead ([docs/sync-service.md](docs/sync-service.md)): no migrations, no API, health and metrics on port 3001.
 
 ## Breez SDK key
 

@@ -9,6 +9,24 @@ services:
       - "5432:5432"
     volumes:
       - wallet-postgres-data:/var/lib/postgresql/data
+      - ./docker/postgres:/docker-entrypoint-initdb.d:ro
+
+  # The sync service (docs/sync-migration-plan.md, step 1): the same image as wallet-api, another start command, its
+  # own container and its own database role. It is the only container that reaches the outside. Start it with
+  # `docker compose --profile sync up -d` after wallet-api ran the migrations once.
+  wallet-sync:
+    profiles: ["sync"]
+    build: .
+    command: ["sync"]
+    restart: unless-stopped
+    depends_on:
+      - postgres
+    environment:
+      ENVIRONMENT: loc
+      SYNC_DATABASE_URL: postgres://wallet_sync_local:wallet_sync_local@postgres:5432/wallet
+      SYNC_HEALTH_PORT: "3001"
+    ports:
+      - "127.0.0.1:3001:3001"
 
 volumes:
   wallet-postgres-data:

@@ -6,6 +6,7 @@ const migrations = [
   'src/migrations/1740000000000-WalletSchema.ts',
   'src/migrations/1795824000000-BitcoinPreparedPayment.ts',
   'src/migrations/1796000000000-PasskeyChallengeClientKey.ts',
+  'src/migrations/1797000000000-SyncJobState.ts',
 ];
 const files = [
   ...migrations,
@@ -46,6 +47,7 @@ describe('wallet schema safety', () => {
       'passkey_address',
       'passkey_diagnostic',
       'bitcoin_prepared_payment',
+      'sync_job_state',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }

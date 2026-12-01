@@ -1,0 +1,192 @@
+import { JobRunner, SyncJob } from '../../src/sync/job-runner';
+import { JobStateStore } from '../../src/sync/job-state.store';
+import { SyncMetrics } from '../../src/sync/metrics';
+import { MemoryLogger, RecordingDb } from './support/fakes';
+import { ManualTimers, settle } from './support/timers';
+
+function setup(jobs: SyncJob[], options: { failState?: boolean; staleAfterMs?: number } = {}) {
+  let now = 1_000_000;
+  const db = new RecordingDb(() => {
+    if (options.failState) {
+      throw new Error('database down');
+    }
+    return [];
+  });
+  const metrics = new SyncMetrics();
+  const log = new MemoryLogger();
+  const timers = new ManualTimers();
+  const runner = new JobRunner(
+    jobs,
+    new JobStateStore(db),
+    metrics,
+    log,
+    options.staleAfterMs ?? 60_000,
+    () => now,
+    timers,
+  );
+  return { runner, db, metrics, log, timers, advance: (ms: number) => (now += ms) };
+}
+
+describe('JobRunner', () => {
+  it('refuses two jobs of the same name', () => {
+    const job: SyncJob = { name: 'a', intervalMs: 1, run: async () => undefined };
+    expect(() => setup([job, job])).toThrow('duplicate sync job a');
+  });
+
+  it('runs every job at once, then after its interval, and records each run', async () => {
+    const run = jest.fn(async () => ({ lagSeconds: 2 }));
+    const { runner, db, metrics, timers } = setup([{ name: 'tip', intervalMs: 5000, run }]);
+    runner.start();
+    expect(timers.delays()).toEqual([0]);
+    await timers.fire();
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(timers.delays()).toEqual([5000]);
+    expect(db.calls.map((call) => call.params)).toEqual([['tip'], ['tip', 2]]);
+    expect(metrics.get('wallet_sync_job_runs_total', { job: 'tip', result: 'ok' })).toBe(1);
+    expect(metrics.get('wallet_sync_job_lag_seconds', { job: 'tip' })).toBe(2);
+    expect(metrics.get('wallet_sync_job_last_success_timestamp_seconds', { job: 'tip' })).toBe(1000);
+    expect(metrics.get('wallet_sync_job_duration_seconds', { job: 'tip' })).toBe(0);
+    await timers.fire();
+    expect(run).toHaveBeenCalledTimes(2);
+    await runner.stop();
+    expect(timers.size).toBe(0);
+  });
+
+  it('records a failure and keeps running', async () => {
+    let calls = 0;
+    const { runner, db, metrics, log, timers } = setup([
+      {
+        name: 'fees',
+        intervalMs: 100,
+        run: async () => {
+          calls++;
+          if (calls === 1) {
+            throw new Error('rpc down');
+          }
+          if (calls === 2) {
+            throw 'plain';
+          }
+        },
+      },
+    ]);
+    runner.start();
+    await timers.fire();
+    expect(db.calls[1].params).toEqual(['fees', 'Error: rpc down']);
+    expect(runner.health()[0].lastError).toBe('rpc down');
+    expect(log.messages('error')).toEqual(['sync job failed']);
+    await timers.fire();
+    expect(runner.health()[0].lastError).toBe('plain');
+    await timers.fire();
+    expect(runner.health()[0].lastError).toBeNull();
+    expect(db.calls[db.calls.length - 1].params).toEqual(['fees', null]);
+    expect(metrics.get('wallet_sync_job_runs_total', { job: 'fees', result: 'error' })).toBe(2);
+    await runner.stop();
+  });
+
+  it('logs when sync_job_state cannot be written and still runs the job', async () => {
+    const run = jest.fn(async () => {
+      if (run.mock.calls.length === 2) {
+        throw new Error('job down');
+      }
+    });
+    const { runner, log, timers } = setup([{ name: 'x', intervalMs: 1, run }], { failState: true });
+    runner.start();
+    await timers.fire();
+    await timers.fire();
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(log.messages('warn')).toEqual(Array(4).fill('job state not recorded'));
+    await runner.stop();
+  });
+
+  it('runs a triggered job at once, or right after the run in progress', async () => {
+    let release: () => void = () => undefined;
+    const run = jest.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const { runner, timers } = setup([{ name: 'addresses', intervalMs: 10_000, run }]);
+    runner.trigger('addresses');
+    expect(timers.size).toBe(0);
+    runner.start();
+    await timers.fire();
+    expect(run).toHaveBeenCalledTimes(1);
+    runner.trigger('addresses');
+    runner.trigger('unknown');
+    release();
+    await settle();
+    expect(timers.delays()).toEqual([0]);
+    await timers.fire();
+    expect(run).toHaveBeenCalledTimes(2);
+    release();
+    await settle();
+    expect(timers.delays()).toEqual([10_000]);
+    runner.trigger('addresses');
+    expect(timers.delays()).toEqual([0]);
+    const stopped = runner.stop();
+    await stopped;
+    runner.trigger('addresses');
+    expect(timers.size).toBe(0);
+  });
+
+  it('waits for a running job when stopping and schedules nothing after', async () => {
+    let release: () => void = () => undefined;
+    const { runner, timers } = setup([
+      {
+        name: 'slow',
+        intervalMs: 1,
+        run: () =>
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+      },
+    ]);
+    runner.start();
+    await timers.fire();
+    let stopped = false;
+    const stopping = runner.stop().then(() => (stopped = true));
+    await settle();
+    expect(stopped).toBe(false);
+    release();
+    await stopping;
+    expect(timers.size).toBe(0);
+  });
+
+  it('reports a job unhealthy after max(staleAfterMs, 3 intervals) without success', async () => {
+    const { runner, timers, advance } = setup(
+      [
+        { name: 'fast', intervalMs: 1000, run: async () => undefined },
+        { name: 'slow', intervalMs: 60_000, run: async () => undefined },
+      ],
+      { staleAfterMs: 10_000 },
+    );
+    expect(runner.health().map((job) => job.healthy)).toEqual([true, true]);
+    advance(11_000);
+    expect(runner.health().map((job) => job.healthy)).toEqual([false, true]);
+    runner.start();
+    await timers.fire();
+    expect(runner.health()).toEqual([
+      { job: 'fast', lastSuccessAt: new Date(1_011_000).toISOString(), lastError: null, healthy: true },
+      { job: 'slow', lastSuccessAt: new Date(1_011_000).toISOString(), lastError: null, healthy: true },
+    ]);
+    advance(181_000);
+    expect(runner.health().map((job) => job.healthy)).toEqual([false, false]);
+    await runner.stop();
+  });
+
+  it('uses real timers by default', async () => {
+    const run = jest.fn(async () => undefined);
+    const runner = new JobRunner(
+      [{ name: 'real', intervalMs: 60_000, run }],
+      new JobStateStore(new RecordingDb()),
+      new SyncMetrics(),
+      new MemoryLogger(),
+      60_000,
+    );
+    runner.start();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(run).toHaveBeenCalledTimes(1);
+    await runner.stop();
+  });
+});
