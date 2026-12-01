@@ -1,13 +1,15 @@
-import { allFamiliesOn } from './wallet-families.fixtures';
-import { LnurlService } from '../src/lnurl/lnurl.service';
 import { SafeFetchService } from '../src/outbound/safe-fetch.service';
 
+// SafeFetchService has no endpoint user since steps 4 and 7 of docs/sync-migration-plan.md; it moves into the sync
+// service with step 9 and keeps its checks until then.
 function safeFetchWith(resolver: { resolve: jest.Mock }, transport?: { request: jest.Mock }): SafeFetchService {
   return new SafeFetchService((transport ?? { request: jest.fn() }) as any, resolver as any);
 }
 
-describe('safe fetch and LNURL configuration', () => {
-  it('refuses a price redirect onto a host outside the allowlist', async () => {
+const JSON_ONLY = { allowedContentTypes: ['application/json'] };
+
+describe('SafeFetchService', () => {
+  it('refuses a redirect onto a host outside the allowlist', async () => {
     const transport = {
       request: jest.fn(async () => ({
         status: 302,
@@ -23,7 +25,7 @@ describe('safe fetch and LNURL configuration', () => {
     expect(transport.request).toHaveBeenCalledTimes(1);
   });
 
-  it('follows a redirect that stays on an allowed price host', async () => {
+  it('follows a redirect that stays on an allowed host', async () => {
     const transport = {
       request: jest
         .fn()
@@ -41,27 +43,21 @@ describe('safe fetch and LNURL configuration', () => {
     const resolver = { resolve: jest.fn(async () => ['8.8.8.8']) };
     const fetch = safeFetchWith(resolver, transport);
     await expect(
-      fetch.fetchJson('https://prices.example.com/v1', {
-        allowedContentTypes: ['application/json'],
-        allowedHosts: new Set(['prices.example.com']),
-      }),
+      fetch.fetchJson('https://prices.example.com/v1', { ...JSON_ONLY, allowedHosts: new Set(['prices.example.com']) }),
     ).resolves.toEqual({ ok: true });
     expect(transport.request).toHaveBeenCalledTimes(2);
   });
 
-  it('refuses an LNURL http URL without opening a socket', async () => {
-    const transport = { request: jest.fn() };
-    const service = new LnurlService(safeFetchWith({ resolve: jest.fn() }, transport), allFamiliesOn());
-    await expect(service.resolve('http://example.com/lnurl')).rejects.toMatchObject({ status: 400 });
-    expect(transport.request).not.toHaveBeenCalled();
-  });
-
-  it('refuses a loopback LNURL URL without opening a socket', async () => {
-    const transport = { request: jest.fn() };
-    const service = new LnurlService(safeFetchWith({ resolve: jest.fn() }, transport), allFamiliesOn());
-    await expect(service.resolve('https://127.0.0.1/lnurl')).rejects.toMatchObject({ status: 400 });
-    expect(transport.request).not.toHaveBeenCalled();
-  });
+  it.each(['http://example.com/lnurl', 'https://127.0.0.1/lnurl'])(
+    'refuses %s without opening a socket',
+    async (url) => {
+      const transport = { request: jest.fn() };
+      await expect(safeFetchWith({ resolve: jest.fn() }, transport).fetchJson(url, JSON_ONLY)).rejects.toMatchObject({
+        status: 400,
+      });
+      expect(transport.request).not.toHaveBeenCalled();
+    },
+  );
 
   it('allows a public IP literal without DNS', async () => {
     const transport = {
@@ -72,16 +68,8 @@ describe('safe fetch and LNURL configuration', () => {
       })),
     };
     const resolver = { resolve: jest.fn() };
-    const service = new LnurlService(safeFetchWith(resolver, transport), allFamiliesOn());
-    await expect(service.resolve('https://8.8.8.8/lnurl')).resolves.toEqual({});
+    await expect(safeFetchWith(resolver, transport).fetchJson('https://8.8.8.8/lnurl', JSON_ONLY)).resolves.toEqual({});
     expect(resolver.resolve).not.toHaveBeenCalled();
     expect(transport.request).toHaveBeenCalledTimes(1);
-  });
-
-  it('refuses a lightning address local part containing a slash', async () => {
-    const transport = { request: jest.fn() };
-    const service = new LnurlService(safeFetchWith({ resolve: jest.fn() }, transport), allFamiliesOn());
-    await expect(service.lightningAddress('a/b@example.com')).rejects.toMatchObject({ status: 400 });
-    expect(transport.request).not.toHaveBeenCalled();
   });
 });

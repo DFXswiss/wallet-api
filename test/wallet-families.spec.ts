@@ -14,6 +14,7 @@ import {
   parseWalletFamilySwitches,
   readWalletFamilies,
 } from '../src/config/wallet-families';
+import { WalletLookups } from '../src/config/wallet-lookups';
 import { EnsService } from '../src/ens/ens.service';
 import { LnurlService } from '../src/lnurl/lnurl.service';
 import { HTTP_TRANSPORT } from '../src/outbound/http-transport';
@@ -29,6 +30,7 @@ const BASE_ENV = {
 };
 
 const LAUNCH = { bitcoin: true, spark: false, evm: false };
+const LOOKUPS_OFF = { lnurl: false, ens: false } as const;
 
 async function refusal(operation: Promise<unknown> | (() => unknown)): Promise<HttpException> {
   try {
@@ -172,22 +174,12 @@ describe('wallet families in the launch configuration', () => {
     expect(transport.request).toHaveBeenCalledTimes(2);
   });
 
-  it('refuses ENS lookups before the RPC check and any upstream request', async () => {
-    const proxy = { ethereumRpc: undefined, ethereumEthCall: jest.fn(), evmRpc: jest.fn() };
-    const service = new EnsService(proxy as never, families);
-    await expectFamilyDisabled(service.address('alice.eth'));
-    await expectFamilyDisabled(service.name('0x1111111111111111111111111111111111111111'));
-    expect(proxy.ethereumEthCall).not.toHaveBeenCalled();
-    expect(proxy.evmRpc).not.toHaveBeenCalled();
+  it('refuses ENS lookups with the family switch', async () => {
+    await expectFamilyDisabled(new EnsService(families, new WalletLookups(LOOKUPS_OFF)).lookup());
   });
 
-  it('refuses LNURL and Lightning-address lookups before any outbound request', async () => {
-    const safeFetch = { fetchJson: jest.fn() };
-    const service = new LnurlService(safeFetch as any, families);
-    await expectFamilyDisabled(service.resolve('https://pay.example.com/lnurlp/alice'));
-    await expectFamilyDisabled(service.resolve(undefined));
-    await expectFamilyDisabled(service.lightningAddress('alice@pay.example.com'));
-    expect(safeFetch.fetchJson).not.toHaveBeenCalled();
+  it('refuses LNURL and Lightning-address lookups with the family switch', async () => {
+    await expectFamilyDisabled(new LnurlService(families, new WalletLookups(LOOKUPS_OFF)).lookup());
   });
 
   it.each(['spark', 'ethereum'] as const)('refuses storing a %s address before any database access', async (chain) => {
@@ -232,19 +224,14 @@ describe('wallet families with every family on', () => {
     expect(transport.request).toHaveBeenCalledTimes(1);
   });
 
-  it('reaches the ENS configuration check', async () => {
-    const service = new EnsService({ ethereumRpc: undefined } as never, families);
-    const error = await refusal(service.address('alice.eth'));
-    expect(error.getResponse()).toMatchObject({ code: 'EnsNotConfigured' });
-  });
-
-  it('forwards a Lightning-address lookup', async () => {
-    const safeFetch = { fetchJson: jest.fn(async () => ({ tag: 'payRequest' })) };
-    const service = new LnurlService(safeFetch as any, families);
-    await expect(service.lightningAddress('alice@pay.example.com')).resolves.toEqual({ tag: 'payRequest' });
-    expect(safeFetch.fetchJson).toHaveBeenCalledWith('https://pay.example.com/.well-known/lnurlp/alice', {
-      allowedContentTypes: ['application/json'],
-    });
+  it('still refuses ENS and LNURL lookups, which have no sync yet', async () => {
+    for (const operation of [
+      new EnsService(families, new WalletLookups(LOOKUPS_OFF)).lookup(),
+      new LnurlService(families, new WalletLookups(LOOKUPS_OFF)).lookup(),
+    ]) {
+      const error = await refusal(operation);
+      expect(error.getResponse()).toEqual({ statusCode: 403, code: 'LookupDisabled', message: 'LookupDisabled' });
+    }
   });
 
   it.each([

@@ -23,10 +23,6 @@ export const KNOWN_ENDPOINT_VIOLATIONS: Readonly<Record<string, string>> = {
   'POST /v1/wallet/bitcoin/:blockchain/prepare (prepare a payment)': 'E7, step 6',
   'POST /v1/wallet/bitcoin/:blockchain/submit (submit a signed payment (send))': 'E8, step 6',
   'POST /v1/wallet/bitcoin/:blockchain/balance-history (balance history)': 'E9, step 5',
-  'GET /v1/wallet/lnurl (LNURL lookup)': 'E12, step 7',
-  'GET /v1/wallet/lightning-address/:address (Lightning address lookup)': 'E13, step 7',
-  'GET /v1/wallet/ens/address (ENS name to address)': 'E14, step 7',
-  'GET /v1/wallet/ens/name (ENS address to name)': 'E15, step 7',
 };
 
 /**
@@ -43,15 +39,11 @@ export const KNOWN_SOURCE_FINDINGS: readonly string[] = [
 /** Modules outside a client package that import one, and controllers that reach one (step 9 removes them). */
 export const KNOWN_CLIENT_PACKAGE_USERS: readonly string[] = [
   'src/app.module.ts imports src/outbound/outbound.module.ts',
-  'src/lnurl/lnurl.module.ts imports src/outbound/outbound.module.ts',
-  'src/lnurl/lnurl.service.ts imports src/outbound/safe-fetch.service.ts',
   'src/proxy/proxy.module.ts imports src/outbound/outbound.module.ts',
   'src/proxy/proxy.service.ts imports src/outbound/http-transport.ts',
   // E9 (step 5): since step 4 the price series comes from the database; the Esplora reads remain.
   'src/bitcoin/bitcoin-balance-history.controller.ts reaches src/outbound/http-transport.ts',
   'src/bitcoin/bitcoin.controller.ts reaches src/outbound/http-transport.ts',
-  'src/ens/ens.controller.ts reaches src/outbound/http-transport.ts',
-  'src/lnurl/lnurl.controller.ts reaches src/outbound/safe-fetch.service.ts',
   'src/proxy/proxy.controller.ts reaches src/outbound/http-transport.ts',
 ];
 

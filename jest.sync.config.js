@@ -10,6 +10,7 @@ module.exports = {
     '<rootDir>/test/sync/**/*.db-spec.ts',
     '<rootDir>/test/price-history.spec.ts',
     '<rootDir>/test/price-history-http.spec.ts',
+    '<rootDir>/test/wallet-lookups.spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
@@ -18,6 +19,10 @@ module.exports = {
     'src/sync/**/*.ts',
     'src/database/**/*.ts',
     'src/prices/**/*.ts',
+    // The lookups that wait for their sync (step 7).
+    'src/config/wallet-lookups.ts',
+    'src/lnurl/lnurl.service.ts',
+    'src/ens/ens.service.ts',
     'src/migrations/1797000000000-SyncJobState.ts',
     'src/migrations/1798000000000-PriceSync.ts',
   ],

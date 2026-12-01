@@ -131,6 +131,15 @@ The routes per family:
 - `evm`: `POST /v1/wallet/evm/:chainId/rpc`, `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`, and
   `PUT /v1/wallet/addresses` with chain `ethereum`.
 
+### Lookups
+
+The LNURL and Lightning-address lookups (`GET /v1/wallet/lnurl`, `GET /v1/wallet/lightning-address/:address`) and the
+ENS lookups (`GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`) reach no other service. They will be answered
+from the database once the sync service resolves them (step 7 of
+[docs/sync-migration-plan.md](docs/sync-migration-plan.md)). Until then each environment file sets
+`walletLookups: { lnurl: false, ens: false }`; any other value stops boot. These routes answer 403
+`WalletFamilyDisabled` while their family is off, and 403 `LookupDisabled` otherwise, before any validation.
+
 `GET /v1/wallet/chains` and `GET /v1/wallet/addresses` leave out the entries of a family that is off. Stored addresses
 stay in the database and are listed again when their family is switched on. `GET /v1/wallet/prices`,
 `GET /v1/wallet/prices/btc/history`, and `GET /v1/wallet/lists/:id` do not belong to a family.
