@@ -20,7 +20,14 @@ describe('Bitcoin sync configuration', () => {
       tipIntervalMs: 5000,
       feeIntervalMs: 60000,
       addressIntervalMs: 5000,
+      broadcastIntervalMs: 5000,
     });
+    expect(readBitcoinSyncConfig({ SYNC_BITCOIN_BROADCAST_INTERVAL_SECONDS: '1' }, 'prd').broadcastIntervalMs).toBe(
+      1000,
+    );
+    expect(() => readBitcoinSyncConfig({ SYNC_BITCOIN_BROADCAST_INTERVAL_SECONDS: '0' }, 'prd')).toThrow(
+      'SYNC_BITCOIN_BROADCAST_INTERVAL_SECONDS must be an integer between 1 and 3600',
+    );
   });
 
   it('reads a blockchain with only its Electrum endpoint', () => {

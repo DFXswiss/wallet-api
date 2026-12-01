@@ -21,6 +21,8 @@ export type BitcoinSyncConfig = {
   tipIntervalMs: number;
   feeIntervalMs: number;
   addressIntervalMs: number;
+  /** The broadcaster polls this often besides the notifications of wallet-api. */
+  broadcastIntervalMs: number;
 };
 
 export const GENESIS_HASHES: Readonly<Record<string, string>> = {
@@ -106,5 +108,6 @@ export function readBitcoinSyncConfig(env: Env, environment: WalletEnvironment):
     tipIntervalMs: integerVariable(env, 'SYNC_BITCOIN_TIP_INTERVAL_SECONDS', 5, 1, 3600) * 1000,
     feeIntervalMs: integerVariable(env, 'SYNC_BITCOIN_FEE_INTERVAL_SECONDS', 60, 5, 3600) * 1000,
     addressIntervalMs: integerVariable(env, 'SYNC_BITCOIN_ADDRESS_INTERVAL_SECONDS', 5, 1, 3600) * 1000,
+    broadcastIntervalMs: integerVariable(env, 'SYNC_BITCOIN_BROADCAST_INTERVAL_SECONDS', 5, 1, 3600) * 1000,
   };
 }
