@@ -377,7 +377,11 @@ are opened together with it and released after it.
 | 10   | packages                     | `@dfx.swiss/wallet` without other data paths: `EsploraClient`, `DfxData`, `PricePolicy`, `Blocklists.refresh` over `WalletDataApi`, and `PasskeyAuth` removed or rebuilt on `WalletApi`; `WalletDataApi`/`EsploraApi` and `PasskeyApi` of `@dfx.swiss/core` removed after their last user. Breaking change, new version.                                                                                                                                                                                                                                                                                                                                                                               | C1 to C6            |
 | 11   | app                          | Pin the release of step 10; no other change expected, since the app's wallet already uses only `WalletApi`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | -                   |
 
-**Step 6 and step 3, shared tables.** Step 6 is built on step 2 next to step 3 (#43). It adds only
+**Pull requests of the steps.** Steps 1, 2, and 6 are merged (#33, #34, #47). Steps 3, 4, 5, and 8 and step 7a, the
+launch part of step 7 (the LNURL, Lightning-address, and ENS routes answer 403 until their sync exists), are one pull
+request, #48, which bundles the work of #42 to #46. The wallet-api part of the Spark task (D1) is #38.
+
+**Step 6 and step 3, shared tables.** Step 6 is built on step 2 next to step 3 (#43, now in #48). It adds only
 `btc_outgoing_transaction` (migration `1797000600000-BitcoinOutgoing`; step 3 adds none, step 4 uses `1798000000000`)
 and reads the tables of step 2 as they are. It writes `btc_watched_address` the way step 3 does
 (`INSERT ... ON CONFLICT DO UPDATE SET last_requested_at`), within the grants of step 2. Sending has its own files
@@ -410,8 +414,8 @@ and the sync service at the tip.
 - **D5 Customer-data rule for the Electrum queries (decided 2026-12-01, final version of the day).** dfxnode is DFX's
   internal, secured infrastructure; addresses (scripthashes) may go there, with no further customer-data rule for that
   path. On `prd`, nodes and indexes run only on dfxnode; the customer-data host runs no node and no index, and on the
-  chain side only the sync service. STG keeps its regtest node and gets a regtest Electrum index next to it (2.2). The index runs on dfxnode next
-  to the node; the sync service reaches it through the existing tunnel (2.2). This replaces the earlier decisions of
+  chain side only the sync service. STG keeps its regtest node and gets a regtest Electrum index next to it (2.2). The
+  index runs on dfxnode next to the node; the sync service reaches it through the existing tunnel (2.2). This replaces the earlier decisions of
   the day (index on the customer-data host; block filters matched there; a check item for the path).
 - **D6 Fees and broadcast (decided 2026-12-01).** The sync service gets fee estimates (`blockchain.estimatefee`) and
   broadcasts (`blockchain.transaction.broadcast`) through electrs; electrs passes the signed customer transaction on to
