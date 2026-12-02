@@ -1,48 +1,8 @@
-function emptyUrlMap(): Record<string, string> {
-  return Object.create(null);
-}
-
-export function parseHttpsOriginMap(raw: string | undefined): Record<string, string> {
-  if (!raw) {
-    return emptyUrlMap();
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return emptyUrlMap();
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return emptyUrlMap();
-  }
-  const result = emptyUrlMap();
-  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-    if (typeof value !== 'string') {
-      continue;
-    }
-    try {
-      const url = new URL(value);
-      if (
-        url.protocol === 'https:' &&
-        url.origin === value.replace(/\/$/, '') &&
-        !url.username &&
-        !url.password &&
-        url.toString() === `${url.origin}/`
-      ) {
-        result[key] = url.origin;
-      }
-    } catch {
-      continue;
-    }
-  }
-  return result;
-}
-
 /**
- * The only paths the unauthenticated `GET /v1/wallet/esplora/:blockchain/*` forwards, compared exactly. The app and
- * @dfx.swiss/wallet read every address, UTXO, transaction, and fee through the session routes
- * `/v1/wallet/bitcoin/:blockchain/*`; the public passthrough (`WalletApi.esplora` of @dfx.swiss/core) is documented
- * with `blocks/tip/height`. These paths say nothing about a wallet and have a small answer of fixed size.
+ * The only paths the unauthenticated `GET /v1/wallet/esplora/:blockchain/*` answers (from the database), compared
+ * exactly. The app and @dfx.swiss/wallet read every address, UTXO, transaction, and fee through the session routes
+ * `/v1/wallet/bitcoin/:blockchain/*`; the public route (`WalletApi.esplora` of @dfx.swiss/core) is documented with
+ * `blocks/tip/height`. These paths say nothing about a wallet and have a small answer of fixed size.
  */
 export const PUBLIC_ESPLORA_PATHS: ReadonlySet<string> = new Set([
   'blocks/tip/height',

@@ -79,6 +79,3 @@ export const PREPARE_REQUESTS_PER_WINDOW = 10;
 export const PREPARE_WINDOW_MS = 60 * 1000;
 /** Accounts tracked by the prepare limiter of one instance; the least recently used one is dropped beyond. */
 export const PREPARE_LIMITER_MAX_ACCOUNTS = 100_000;
-
-/** Parallel Esplora requests per wallet request (the account view until step 3). */
-export const ESPLORA_CONCURRENCY = 4;
