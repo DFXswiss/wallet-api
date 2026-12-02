@@ -235,15 +235,17 @@ export class SparkSyncStore {
 
   /**
    * Settles sends of the account whose outcome is not known from the stored payments, matched by the package's
-   * transfer id or, for Lightning, by the same invoice: a pending or completed payment means the send went out
+   * transfer id or, for Lightning, by the same invoice in a payment made after the package was prepared (an older
+   * payment of the same invoice belongs to an earlier send): a pending or completed payment means the send went out
    * (`published`); otherwise a failed one means it did not (`failed`, `payment-failed`). Without a matching payment the
-   * send stays `unknown`.
+   * send stays `unknown`. The SDK's payment times are whole seconds, hence the comparison with the prepared second.
    */
   async settleSends(accountId: string): Promise<void> {
     const matching = `FROM "spark_payment" AS p
        WHERE s."wallet_account_id" = $1 AND s."status" = 'unknown'
          AND p."wallet_account_id" = s."wallet_account_id" AND p."direction" = 'send'
-         AND (p."id" = s."payment_id" OR p."details" ->> 'invoice' = s."destination")`;
+         AND (p."id" = s."payment_id"
+           OR (p."details" ->> 'invoice' = s."destination" AND p."paid_at" >= date_trunc('second', s."prepared_at")))`;
     await this.db.query(
       `UPDATE "spark_send_request" AS s SET "status" = 'published', "payment_id" = p."id", "error_code" = NULL,
          "published_at" = now(), "updated_at" = now()

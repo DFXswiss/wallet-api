@@ -166,8 +166,8 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
 - **Jobs.** The jobs queue work per wallet and return, so a slow device holds up only its own wallet.
   `spark.sessions` opens and closes instances; `spark.sync` syncs (which claims incoming transfers) and stores balance
   and payments without preimages: the newest page by page until a payment it already stored as final and every
-  payment stored as pending have been read again, then the older history where the last sync stopped (at most 20
-  pages of 50 per sync); `spark.requests`
+  payment stored as pending have been read again, then the older history where the last sync of the open wallet
+  stopped (from the newest page again after each open; at most 20 pages of 50 per sync); `spark.requests`
   expires overdue sign requests, packages and requests without a session, creates invoices and addresses, prepares send
   packages (`buildUnsignedTransferPackage`) and publishes the ones the device signed (`publishSignedTransferPackage`);
   `spark.purge` removes closed sign requests after a day. Errors are stored as short codes, never as SDK text. The
@@ -175,8 +175,9 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
 - **Publishing once.** A signed send is claimed (`publishing`) before its package goes to the operators and is never
   published again. Any error of the publish, and a publish that a stop interrupted, leaves it `unknown`: the SDK's
   error text does not tell reliably whether the package reached the operators. A sync then looks for its payment (the
-  package's transfer id, or for Lightning the same invoice): pending or completed marks it `published`, failed marks
-  it `failed`, none leaves it `unknown`. A signed send that is not claimed within the package lifetime expires.
+  package's transfer id, or for Lightning the same invoice paid after the package was prepared, so a payment of an
+  earlier send to that invoice never counts): pending or completed marks it `published`, failed marks it `failed`,
+  none leaves it `unknown`. A signed send that is not claimed within the package lifetime expires.
 - **Wire format** of SDK values in the tables: a `Uint8Array` is `{"$bytes":"<hex>"}`, a `bigint` is
   `{"$bigint":"<decimal>"}` (`src/sync/spark/spark-codec.ts`; the device uses the same).
 

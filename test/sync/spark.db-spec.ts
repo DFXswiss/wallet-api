@@ -150,8 +150,10 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
     ) =>
       (
         await owner.query(
-          `INSERT INTO spark_send_request (wallet_account_id, destination, status, signature, payment_id, expires_at)
-           VALUES ($1, $2, $3, '{"type":"transfer"}', $4, ${expires ?? 'NULL'}) RETURNING id`,
+          `INSERT INTO spark_send_request
+             (wallet_account_id, destination, status, signature, payment_id, prepared_at, expires_at)
+           VALUES ($1, $2, $3, '{"type":"transfer"}', $4, now() - interval '1 minute', ${expires ?? 'NULL'})
+           RETURNING id`,
           [account, destination, status, paymentId],
         )
       )[0].id as string;
@@ -215,11 +217,13 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
 
     // Settled from the payments: by transfer id, or for Lightning by the invoice; neither a receive nor a payment of
     // another account settles a send. A pending or completed payment means sent, a failed one means not sent.
+    // A payment of the same invoice from before the send was prepared belongs to an earlier send and never counts.
     const stored = (
       id: string,
       direction: 'send' | 'receive',
       status: 'pending' | 'completed' | 'failed',
       invoice?: string,
+      paidAt = new Date(),
     ) => ({
       id,
       direction,
@@ -227,11 +231,16 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
       status,
       amountSats: 1,
       feeSats: 0,
-      paidAt: new Date(),
+      paidAt,
       details: invoice ? { type: 'lightning', invoice } : { type: 'spark' },
     });
+    const anHourAgo = new Date(Date.now() - 3_600_000);
     await store.upsertPayments(OTHER, [stored('transfer-lost', 'send', 'completed')]);
-    await store.upsertPayments(ACCOUNT, [stored('ln-in', 'receive', 'completed', 'lnbc1invoice')]);
+    await store.upsertPayments(ACCOUNT, [
+      stored('ln-in', 'receive', 'completed', 'lnbc1invoice'),
+      stored('ln-old-failed', 'send', 'failed', 'lnbc1invoice', anHourAgo),
+      stored('ln-old-sent', 'send', 'completed', 'lnbc1invoice', anHourAgo),
+    ]);
     await store.settleSends(ACCOUNT);
     byId = await rows();
     expect(byId[lost]).toMatchObject({ status: 'unknown' });
