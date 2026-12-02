@@ -56,8 +56,8 @@ value.
 | `SYNC_HEALTH_HOST`         | no       | listen address of health and metrics, default `0.0.0.0`                   |
 | `SYNC_HEALTH_PORT`         | no       | port of health and metrics, default `3001`                                |
 | `SYNC_STALE_AFTER_SECONDS` | no       | a job without success this long (at least 3 intervals) is unhealthy, 120  |
-| `WALLET_PRICE_URL`         | on `prd` | current BTC price, CoinGecko `simple/price` for `bitcoin` (chf, eur, usd) |
-| `WALLET_PRICE_HISTORY_URL` | on `prd` | BTC series, CoinGecko `market_chart` template with `{currency}`, `{days}` |
+| `WALLET_PRICE_URL`         | no       | current BTC price, CoinGecko `simple/price` for `bitcoin` (chf, eur, usd) |
+| `WALLET_PRICE_HISTORY_URL` | with URL | BTC series, CoinGecko `market_chart` template with `{currency}`, `{days}` |
 | `WALLET_PRICE_HOSTS`       | with URL | comma-separated hosts both price URLs may name                            |
 
 Bitcoin (step 2). `SYNC_BITCOIN_BLOCKCHAINS` lists the blockchains to sync; per blockchain the variables are named
@@ -82,8 +82,9 @@ endpoint) and has no list of public servers.
 ## Prices (step 4)
 
 The sync service is the only process that asks the price source (`src/sync/prices/`). Both price URLs are set
-together, HTTPS without credentials on a host of `WALLET_PRICE_HOSTS`; on `prd` the service does not start without
-them, elsewhere it then keeps no prices and warns. Requests carry only the asset, the currency, and the period, never
+together, HTTPS without credentials on a host of `WALLET_PRICE_HOSTS`. Without both, in every environment including
+`prd`, the service has no price jobs, keeps no prices, and warns; the price routes of wallet-api then answer 503
+`PricesNotSynced`. One URL without the other stops the start. Requests carry only the asset, the currency, and the period, never
 customer data; they follow no redirect and have a time and size limit.
 
 | Job                   | Interval | Writes                                                                  |
