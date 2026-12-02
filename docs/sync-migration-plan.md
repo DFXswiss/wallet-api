@@ -51,9 +51,10 @@ only `src/outbound/` itself is left, for step 9.
 | E14 | `GET /v1/wallet/ens/address`                           | `src/ens/ens.controller.ts:10`                         | `ens.service.ts:43-56` → `rpc` 102-109 → `proxy.ethereumEthCall` (`proxy.service.ts:179-181`) → `evmRpc`                    | Ethereum JSON-RPC        |
 | E15 | `GET /v1/wallet/ens/name`                              | `src/ens/ens.controller.ts:15`                         | `ens.service.ts:58-82` (reverse, then forward check 77) → `rpc` 102-109 → `evmRpc`                                          | Ethereum JSON-RPC        |
 
-The endpoint test reproduced each row: E1 to E15 were the 15 entries of `KNOWN_ENDPOINT_VIOLATIONS` in
-`test/architecture/known-violations.ts`, each with the step that removes it. Steps 2 to 8 removed all of them; the
-list is empty, and the test now proves for every route that it reaches nothing outside the database.
+The table is the inventory at the revisions named above. The endpoint test reproduced each row: E1 to E15 were the 15
+entries of `KNOWN_ENDPOINT_VIOLATIONS` in `test/architecture/known-violations.ts`, each with the step that removes it.
+Steps 2 to 8 removed all of them; the list is empty, and the test now proves for every route that it reaches nothing
+outside the database.
 
 Endpoints that already follow rule 2 (green in the same test): `GET health`, `GET config`, `GET chains`,
 `GET lists/:id`, the passkey ceremonies (`register/*`, `authenticate/*`, `revoke/*`, `GET credentials`),
@@ -107,7 +108,7 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
 | E12, E13 | The LNURL-pay answer of a URL or Lightning address                                                | `external_lookup` (kind `lnurl`, `lightning-address`)                           | resolved ≤ 2 s after the first request; reused for 60 s                                                                                                                                                                       | Reads the row; on a miss writes a lookup request and waits up to 3 s on the database (`LISTEN`); then 200 with the answer, or 202 `pending`. The SSRF checks move to the sync service                                                                                 |
 | E14, E15 | ENS forward and reverse resolution (with the forward check of the reverse name)                   | `external_lookup` (kind `ens-address`, `ens-name`)                              | resolved ≤ 2 s after the first request; reused for 10 min                                                                                                                                                                     | As E12                                                                                                                                                                                                                                                                |
 | C1 to C6 | -                                                                                                 | -                                                                               | -                                                                                                                                                                                                                             | Removed from the client; every caller uses `WalletApi` (prices `wallet/prices`, lists `wallet/lists/:id`, chains `wallet/chains`, chain data `wallet/bitcoin/*`)                                                                                                      |
-| C7       | depends on decision D1                                                                            | -                                                                               | -                                                                                                                                                                                                                             | Spark stays switched off until D1 is decided                                                                                                                                                                                                                          |
+| C7       | no exception (D1, decided)                                                                        | -                                                                               | -                                                                                                                                                                                                                             | Spark stays switched off until its own task runs it through wallet-api and the sync service (D1)                                                                                                                                                                      |
 
 ### 1.5 How sending works through the database
 
@@ -182,17 +183,18 @@ Core. On `prd` it uses one source:
   (`blockchain.headers.subscribe`, `blockchain.block.header(s)`), everything per address (history, UTXOs,
   subscriptions for new payments), raw transactions, fees (`blockchain.estimatefee`), and broadcast
   (`blockchain.transaction.broadcast`). electrs passes fees, verbose transactions, and broadcasts on to its node with
-  its own cookie: no `rpcauth` user for the sync service, no restart of bitcoind, no second tunnel port. The customer
-  data host reaches the index through the existing tunnel. dfxnode is DFX's internal, secured infrastructure;
-  addresses (scripthashes) may go there (D5).
+  its own credentials (below, "How electrs reaches Bitcoin Core"): no `rpcauth` user for the sync service, no second
+  tunnel port. The customer-data host reaches the index through the existing tunnel. dfxnode is DFX's internal,
+  secured infrastructure; addresses (scripthashes) may go there (D5).
 - The lag of the index behind its node is measured over Electrum as well: the coinbase of the index tip
   (`blockchain.transaction.id_from_pos`) read verbose (`blockchain.transaction.get`, electrs answers with the node's
   `getrawtransaction`) has `confirmations` = lag + 1.
+- On `prd`, nodes and indexes run on dfxnode only; the customer-data host runs no node and no index, and on the chain
+  side only the sync service (D5). STG keeps its regtest node and gets its regtest index next to it (below).
 
 Built only as pull requests in the infrastructure repository (step 1b); nothing is changed live by this plan. Host
 names, addresses, and ports are in the infrastructure repository only. The paragraphs on sizing, the build, and the
-measurement below were written for a copy of the index on the customer-data host; the infrastructure task applies them
-to the VM on dfxnode.
+measurement below describe the VM `electrs` on dfxnode.
 
 **Why not Esplora.** DFX ran Esplora itself (mempool/electrs v3.3.0, 2026-05 to 2026-08/09; parked since). Its own
 measurements in the infrastructure repository: a full index of about 2 TB (`history` about 1.2 TB, `txstore` about
@@ -206,29 +208,18 @@ RAM, of which the node VMs take 18 GB.
 
 **Sizing, with sources.**
 
-| Item      | Plan                                                     | Basis                                                                                                                                                                                                                                                                            |
-| --------- | -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Index     | about 59 GB, about 117 GB peak during the build          | romanz/electrs [usage.md](https://github.com/romanz/electrs/blob/master/doc/usage.md) (July 2026): final index about 7 % of `blocks/*.dat`, up to about 14 % before the full compaction. 836 GB blocks give about 59 GB final, about 117 GB peak. Older doc state (2023): 42 GB. |
-| Operation | VM with 4 vCPU, 4 GB RAM, 100 GB data disk               | Room for the final index and about ten years of growth; the peak of the build never reaches this disk.                                                                                                                                                                           |
-| Build     | VM with 4 vCPU, 6 GB RAM on the node host, deleted after | Same source: first index about 2 hours for about 800 GB of blocks on a 6-core CPU with 32 GB RAM and NVMe; about 18 hours on an 8-core ARM board with 2 GB RAM. With 4 vCPU expect a few hours.                                                                                  |
-| RAM       | process limit 3 GB                                       | Same source: the index runs on a 2 GB board. The limit is set from the measurement (below), not guessed; the lesson of the Esplora instance is a limit that is measured, not copied.                                                                                             |
-| Growth    | about 4 to 6 GB a year                                   | about 7 % of the block growth (about 60 to 90 GB a year).                                                                                                                                                                                                                        |
+| Item   | Plan                                            | Basis                                                                                                                                                                                                                                                                            |
+| ------ | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Index  | about 59 GB, about 117 GB peak during the build | romanz/electrs [usage.md](https://github.com/romanz/electrs/blob/master/doc/usage.md) (July 2026): final index about 7 % of `blocks/*.dat`, up to about 14 % before the full compaction. 836 GB blocks give about 59 GB final, about 117 GB peak. Older doc state (2023): 42 GB. |
+| VM     | 4 vCPU, 6 GB RAM on the node host               | One VM for the first build and for operation; the index lives in the node host's data directory next to the node data.                                                                                                                                                           |
+| Build  | in the same VM, once                            | Same source: first index about 2 hours for about 800 GB of blocks on a 6-core CPU with 32 GB RAM and NVMe; about 18 hours on an 8-core ARM board with 2 GB RAM. With 4 vCPU expect a few hours.                                                                                  |
+| RAM    | process limit 3 GB                              | Same source: the index runs on a 2 GB board. The limit is set from the measurement (below), not guessed; the lesson of the Esplora instance is a limit that is measured, not copied.                                                                                             |
+| Growth | about 4 to 6 GB a year                          | about 7 % of the block growth (about 60 to 90 GB a year).                                                                                                                                                                                                                        |
 
-The CPU, memory, and disk of the customer-data host were checked against these figures in the infrastructure
-repository. The first build measures them (index size before and after compaction, duration, peak memory and CPU), and
-the VM is resized before production relies on it if they differ.
-
-**Where the index is built: evaluation.** Built on the node host and copied, or built on the customer-data host over
-the node tunnel:
-
-| Item        | Build on the node host, then copy                                                 | Build on the customer-data host over the tunnel                                       |
-| ----------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| Time        | the indexing itself (a few hours), then about 10 minutes to copy 59 GB in the LAN | the same indexing, plus at least 2 hours to move 836 GB of blocks through one channel |
-| Space       | the 117 GB peak on the node host (826 GB free)                                    | the 117 GB peak on the customer-data host, whose disk is the scarcer one              |
-| Tunnel load | none; the copy uses a separate, read-only connection                              | hours at full load, next to the DFX API's calls to the node                           |
-
-Recommendation and plan: build on the node host, then copy. After the copy, electrs follows the tip through the tunnel
-and fetches only the blocks since the build.
+The CPU, memory, and disk of the node host were checked against these figures in the infrastructure repository: the
+VMs take 24 of 32 GB RAM with the VM `electrs` (18 GB of the node VMs plus its 6 GB), and that check found 770 GB free,
+later than the 826 GB read above. The first build measures them (index size before and after compaction, duration, peak memory
+and CPU), and the VM is resized before production relies on it if they differ.
 
 **How electrs reaches Bitcoin Core.** electrs 0.12 reads the blocks over the REST interface of Bitcoin Core (`rest=1`
 is already set) and needs no `txindex` and no access to the block files. It authenticates with its own `rpcauth` user,
@@ -239,7 +230,8 @@ it calls. A regtest trial of the same version recorded them: `getblockchaininfo`
 `blockhashbyheight`, and `chaininfo`. Since the sync service has no RPC access of its own, electrs also passes on its
 calls: `estimatesmartfee` (for `blockchain.estimatefee`) and `sendrawtransaction` (for
 `blockchain.transaction.broadcast`) belong into its `rpcwhitelist` as well; `getrawtransaction` (verbose transactions,
-the lag measurement) is already in it. The first build on mainnet confirms the list. The REST interface has no
+the lag measurement) is already in it. The measurement before production fixes the list (acceptance below). The REST
+interface has no
 authentication of its own and serves only public chain data. Version: romanz/electrs v0.12.1, as on dfxnode; the
 regtest of wallet-api builds the same tag. electrs 0.12 needs Bitcoin Core 31 or newer (`rest/blockpart`).
 
@@ -247,12 +239,13 @@ regtest of wallet-api builds the same tag. electrs 0.12 needs Bitcoin Core 31 or
 
 - **Fixed bitcoind address.** electrs resolves its daemon address once at start and stays on a stale IP after a
   bitcoind restart with a new address (two episodes, 5 days unnoticed; alarm `electrs-daemon-unreachable`). The VM
-  reaches the node through the tunnel endpoint, a fixed address that changes with no restart of VM, tunnel, or node;
-  if the tunnel fails, electrs fails at the same address and catches up once the tunnel is back. A metric alarm on the
+  `electrs` reaches the node at a fixed address inside dfxnode, set in the infrastructure repository, that stays the
+  same when the VM or the node restarts; if the node is down, electrs fails at the same address and catches up once it
+  is back. A metric alarm on the
   index lag covers a stalled index; the log alarm does not reach these hosts.
-- **No restart during compaction.** A restart during the compaction of the initial index starts it over. The build
-  container does not restart by itself, has a long stop timeout and no automatic deploy, and the build plan forbids
-  restarts of container, VM, and node until the compaction is finished.
+- **No restart during compaction.** A restart during the compaction of the initial index starts it over. The
+  container has a long stop timeout and no automatic deploy, and the rollout plan forbids restarts of container, VM,
+  and node until the compaction is finished.
 - **Measured memory limit.** The Esplora index ran into a 10 GiB limit three times (OOM). The process limit is set from
   the measured peak of the first build plus margin, with an OOM alarm.
 
@@ -264,7 +257,8 @@ alarms, since logs of these hosts do not reach the central log store.
 
 **Reachability.** The sync service reaches the Electrum port of the index through the existing tunnel (one port, no
 second one for the node); no other container, no public host name, no route from the wallet-api container, no access
-from clients. electrs listens on 127.0.0.1 of its host only.
+from clients. electrs listens only on an address inside dfxnode that the tunnel reaches, never on a public interface;
+the address is set in the infrastructure repository.
 
 **No Bitcoin Core RPC for the sync service.** The sync service has no `rpcauth` user and no route to the node's RPC
 port; tip, fees, and broadcast come over Electrum (owner decision of 2026-12-01).
@@ -299,20 +293,26 @@ port; tip, fees, and broadcast come over Electrum (owner decision of 2026-12-01)
 
 **Customer-data rule (D5, decided, final version of 2026-12-01).** dfxnode is DFX's internal, secured infrastructure;
 the scripthashes of customer addresses may go to the index there. The index runs on dfxnode next to the node, and the
-sync service on the customer-data host reaches it through the existing tunnel. One flow stays open as before: the
-broadcast carries a signed customer transaction to the node. The DFX API's own payouts reach the node the same way; the
-sync service broadcasts over this path only after the owner decides for both (D6).
+sync service on the customer-data host reaches it through the existing tunnel; no customer-data rule beyond this one
+applies to that path (its network limits are under "Reachability").
+The broadcast carries a signed customer transaction through electrs to the node, the same node on dfxnode that the DFX
+API's own payouts reach directly; this is decided with D6.
 
-**Space and memory alarms.** Disk of both hosts above 80 % (warning) and 90 % (critical); index size over 120 GB, the
-Electrum tip more than 3 blocks behind the node for 15 minutes, a stalled index, and an OOM of electrs, as metrics. If
+**Alarms for both sides.** dfxnode: disk of the host above 80 % (warning) and 90 % (critical); index size over 120 GB,
+electrs not answering for 5 minutes, the Electrum tip more than 3 blocks behind the node for 15 minutes, a stalled
+index, and an OOM of electrs. Customer-data host: disk above 80 % and 90 %; the sync service container not running for
+5 minutes, restarting, or killed by OOM; later its lag from `sync_job_state`. All as metrics. If
 space runs short on the node host during the build, Bitcoin Core is protected first: the build is stopped and
 repeated; Bitcoin Core is never pruned and `txindex` is never dropped (the DFX API relies on the node).
 
 **Measurement before production.** The build records duration, peak memory and CPU, and the index size before and
 after compaction; 7 days of operation record lag, answer times of `blockchain.scripthash.get_history`, `listunspent`,
-and `blockchain.transaction.get` for an address with a long history, memory, OOM, and restarts. Acceptance: 7 days
+and `blockchain.transaction.get` for an address with a long history, memory, OOM, restarts, and the RPC and REST
+methods electrs calls on its node. Acceptance: 7 days
 without OOM and without restart, tip lag at most 1 block, p95 of each of the three queries under 1 s, the memory limit
-set from the measured peak, and the `rpcwhitelist` of electrs equal to the measured method list.
+set from the measured peak, and the `rpcwhitelist` of electrs equal to the measured method list plus the methods it
+passes on for the sync service (`estimatesmartfee`, `sendrawtransaction`; step 6 does not broadcast on `prd` before
+the acceptance, so `sendrawtransaction` is not in the measured list).
 
 **STG and other environments: recommendation.** STG also gets an Electrum index: a small romanz/electrs for regtest
 next to the existing regtest node (the lean limits of the regtest stack), and the existing regtest Esplora stays for
@@ -326,10 +326,12 @@ customer data).
 **Guard.** On `prd` the sync service refuses to start when its chain endpoints are not DFX's own (it has no list of
 public servers and no fallback).
 
-**Ways not taken.** A full Esplora index (about 2 TB) and light-mode Esplora (about 1.2 TB history) do not fit the node
-host's disk. Matching blocks in the sync service (b2) and a watch-only wallet in the node (b1) were evaluated as well;
-b1 would need wallet RPC at the production node. The older electrs node of older migration documents is not valid any
-more; its index is not used.
+**Ways not taken.** An Electrum index on the customer-data host (no node and no index there), a pruned node on the
+customer-data host for fees and broadcast (same reason), and matching BIP 158 block filters in the sync service (not
+needed once public addresses may leave the customer-data host). A full Esplora index (about 2 TB) and light-mode
+Esplora (about 1.2 TB history) do not fit the node host's disk. Matching blocks in the sync service (b2) and a
+watch-only wallet in the node (b1) were evaluated as well; b1 would need wallet RPC at the production node. The older
+electrs node of older migration documents is not valid any more; its index is not used.
 
 ### 2.3 Tables
 
@@ -366,7 +368,7 @@ are opened together with it and released after it.
 | 0    | wallet-api, packages, app    | This change: the rule, its checks with today's violations as known entries, this document.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | -                   |
 | 1    | wallet-api                   | Sync service skeleton: `src/sync/` with its own entry and job runner, `sync_job_state`, the two database roles, a second container in `docker-compose.yml`, the start command in the image. No endpoint changes.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | -                   |
 | 1a   | DFXServer/server             | The sync container in each environment; the provider settings move to it; the PRD compose takes CoinGecko only through the sync service; the wallet-api container loses its route out (applied after step 9).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | -                   |
-| 1b   | DFXServer/server             | DFX's own Electrum index for PRD (2.2): romanz/electrs v0.12.1 in the VM `electrs` on dfxnode (DFXServer/server#3736), Electrum on 127.0.0.1 of its host, reached from the customer-data host through the existing tunnel; its own `rpcauth` user with an `rpcwhitelist` that includes `estimatesmartfee` and `sendrawtransaction` for the calls it passes on; no RPC user for the sync service; disk alarms and lag, OOM and size alarms, the measurement protocol with the acceptance criteria. On STG a small romanz/electrs for regtest next to the regtest node.                                                                                                                                  | -                   |
+| 1b   | DFXServer/server             | DFX's own Electrum index for PRD (2.2): romanz/electrs v0.12.1 in the VM `electrs` on dfxnode (DFXServer/server#3736), Electrum only on an address inside dfxnode, reached from the customer-data host through the existing tunnel; its own `rpcauth` user with an `rpcwhitelist` that includes `estimatesmartfee` and `sendrawtransaction` for the calls it passes on; no RPC user for the sync service; disk alarms and lag, OOM and size alarms, the measurement protocol with the acceptance criteria. On STG a small romanz/electrs for regtest next to the regtest node.                                                                                                                         | -                   |
 | 2    | wallet-api                   | Bitcoin chain sync over Electrum only (2.2): connection manager with reconnect and resubscribe, tip and headers, the node height through electrs, fees (`blockchain.estimatefee`), scripthash subscriptions, history and UTXO ingestion, header cache, reorg rollback, gap-limit derivation from stored descriptors; tables `btc_wallet_descriptor`, `btc_chain_tip`, `btc_fee_estimate`, `btc_block`, `btc_watched_address`, `btc_transaction`, `btc_address_transaction`, `btc_utxo`; `/health` `degraded` while the index lags; the `prd` guard. Integration tests against a regtest node and romanz/electrs v0.12.1 in compose (subscriptions, reorgs, gap limit, broadcast). Endpoints unchanged. | -                   |
 | 3    | wallet-api (+ packages, app) | Read routes from the database: `account`, `fees`, and the public Esplora paths. New route to register the public account descriptors (once per wallet); `account` answers from the descriptor's addresses. Answers carry `syncedAt` and `complete`. packages: the new fields and the descriptor registration in `@dfx.swiss/core` and `@dfx.swiss/wallet` (export of the public account descriptors from the key ring); app: registers the descriptors once, a "syncing" state on the wallet card.                                                                                                                                                                                                     | E1, E2, E5, E6      |
 | 4    | wallet-api                   | Price sync (`price_quote`, `price_point`), `prices` and `prices/btc/history` from the database.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | E10, E11            |
@@ -378,6 +380,9 @@ are opened together with it and released after it.
 | 9    | wallet-api                   | The API process without a network client: `src/outbound/` moves to `src/sync/`, `OutboundModule` leaves `AppModule`, `ProxyService` keeps no outbound code. The known-violation lists of wallet-api are empty and removed; the architecture checks become part of `npm test`.                                                                                                                                                                                                                                                                                                                                                                                                                          | the static findings |
 | 10   | packages                     | `@dfx.swiss/wallet` without other data paths: `EsploraClient`, `DfxData`, `PricePolicy`, `Blocklists.refresh` over `WalletDataApi`, and `PasskeyAuth` removed or rebuilt on `WalletApi`; `WalletDataApi`/`EsploraApi` and `PasskeyApi` of `@dfx.swiss/core` removed after their last user. Breaking change, new version.                                                                                                                                                                                                                                                                                                                                                                               | C1 to C6            |
 | 11   | app                          | Pin the release of step 10; no other change expected, since the app's wallet already uses only `WalletApi`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | -                   |
+
+**Pull requests of the steps.** Steps 1, 2, and 6 are merged (#33, #34, #47), and so are steps 3, 4, 5, 7a, and 8
+in one pull request, #48 (below). Steps 7b, 9, 10, and 11 are open. The wallet-api part of the Spark task (D1) is #38.
 
 **Step 6 and step 3, shared tables.** Step 6 was built on step 2 next to step 3. It adds only
 `btc_outgoing_transaction` (migration `1797000600000-BitcoinOutgoing`; step 3 adds none, step 4 uses `1798000000000`)
@@ -398,8 +403,8 @@ joined in one pull request against `develop`; together they leave no endpoint vi
 `test/architecture/known-violations.ts`.
 
 Steps 1b, 4, 7, 8, and 10 do not depend on each other or on 2 and 3, and can run in parallel. Step 5 needs 3 and 4;
-step 6 needs 2 and 3; step 9 needs 3 to 8 (of step 7 only 7a). On `prd`, steps 3 and 6 go live only with 1b measured and accepted (2.2)
-and the sync service at the tip; step 6 also needs D6.
+step 6 needs 2 and 3; step 9 needs 3 to 8 (of step 7 only 7a). On `prd`, steps 3 and 6 go live only with 1b measured
+and accepted (2.2) and the sync service at the tip.
 
 ### 2.5 Decisions
 
@@ -414,17 +419,20 @@ and the sync service at the tip; step 6 also needs D6.
   signing rounds need a transport hook in the SDK) instead of from the device to the Spark operators and Breez. Until
   then the loader is known violation C7 in DFXswiss/packages; that task removes it and only then switches Spark on.
 - **D5 Customer-data rule for the Electrum queries (decided 2026-12-01, final version of the day).** dfxnode is DFX's
-  internal, secured infrastructure; addresses (scripthashes) may go there. The index runs on dfxnode next to the node;
-  the sync service reaches it through the existing tunnel (2.2).
+  internal, secured infrastructure; addresses (scripthashes) may go there, with no further customer-data rule for that
+  path. On `prd`, nodes and indexes run only on dfxnode; the customer-data host runs no node and no index, and on the
+  chain side only the sync service. STG keeps its regtest node and gets a regtest Electrum index next to it (2.2). The
+  index runs on dfxnode next to the node; the sync service reaches it through the existing tunnel (2.2). This replaces the earlier decisions of
+  the day (index on the customer-data host; block filters matched there; a check item for the path).
+- **D6 Fees and broadcast (decided 2026-12-01).** The sync service gets fee estimates (`blockchain.estimatefee`) and
+  broadcasts (`blockchain.transaction.broadcast`) through electrs; electrs passes the signed customer transaction on to
+  its node on dfxnode, DFX's internal infrastructure (D5). The sync service has no RPC access to Bitcoin Core, no
+  `rpcauth` user of its own, and no second forwarded port.
 - **D4 DFX login (decided 2026-12-01).** The DFX login for buy and sell is the one named exception of the rule, drawn
   narrowly: only the login and the app's existing buy and sell flows. Wallet data never comes through the DFX API, so
   C2 to C4 stay violations.
 
 Open:
 
-- **D6 Broadcast of signed customer transactions.** `blockchain.transaction.broadcast` of the sync service carries a
-  signed customer transaction through electrs to the node, like the DFX API's own payouts today. The infrastructure repository's customer-data
-  rule covers neither (DFXServer/server#3734). The owner settles this flow for both services; until then step 6 does
-  not go live on `prd`.
 - **D2 EVM.** EVM is off everywhere. When it is switched on, it gets named endpoints (balances, nonce, gas, token
   balances, receipts, sending through an outbox like Bitcoin), not a JSON-RPC passthrough.

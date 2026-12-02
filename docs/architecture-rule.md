@@ -17,7 +17,9 @@ The owner's instruction of 2026-12-01, verbatim:
 The rule, as it applies here (German wording binding, English translation below):
 
 1. Die Passkey-Wallet (App und packages/wallet) spricht ausschliesslich mit wallet-api. Es gibt keinen direkten Aufruf
-   eines anderen Dienstes aus dem Client: kein Esplora, kein mempool.space, kein CoinGecko, kein RPC.
+   eines anderen Dienstes aus dem Client: kein Esplora, kein mempool.space, kein CoinGecko, kein RPC. Einzige Ausnahme
+   (Owner-Entscheid vom 2026-12-01): der DFX-Login (`passkey-dfx-account.ts` der App) und die bestehenden Kauf- und
+   Verkaufsflüsse der App dürfen die DFX API nutzen; Wallet-Daten kommen nie von dort (siehe „Exceptions“).
 2. Jeder Endpunkt von wallet-api liest und schreibt ausschliesslich die interne Datenbank von wallet-api. Kein Endpunkt
    greift während einer Anfrage auf einen externen Dienst oder ein anderes Programm zu: kein HTTP, kein RPC, kein
    Websocket, keine Weiterleitung.
@@ -28,7 +30,9 @@ The rule, as it applies here (German wording binding, English translation below)
 In English:
 
 1. The passkey wallet (the app and packages/wallet) talks to wallet-api only. The client calls no other service
-   directly: no Esplora, no mempool.space, no CoinGecko, no RPC.
+   directly: no Esplora, no mempool.space, no CoinGecko, no RPC. The one exception (owner decision of 2026-12-01): the
+   DFX login (`passkey-dfx-account.ts` of the app) and the app's existing buy and sell flows may use the DFX API; wallet
+   data never comes from there (see "Exceptions").
 2. Every endpoint of wallet-api reads and writes only the internal database of wallet-api. No endpoint reaches an
    external service or another program while it answers a request: no HTTP, no RPC, no websocket, no forwarding.
 3. Only a separate sync service reaches external providers and other programs. It synchronises the internal database
@@ -55,11 +59,11 @@ In English:
 - Only the sync service holds an HTTP, RPC, or socket client, and only its container may reach the outside. The
   wallet-api process needs only its database.
 - The chain data source behind the sync service on `prd` is DFX's own Electrum index (romanz/electrs next to DFX's
-  Bitcoin node), and only that: tip, headers, history, unspent outputs, transactions, fees, and broadcast all go over
-  the Electrum protocol; electrs passes fees and broadcasts on to its node. The sync service has no RPC access to
-  Bitcoin Core. Not an external provider such as mempool.space or blockstream.info: customer addresses never go to a
-  third party (owner decisions of 2026-12-01). Only the sync service talks to the index. Broadcasting a signed customer
-  transaction through the node waits for the owner's decision D6. Which source the sync service uses is its
+  Bitcoin node on the node host), and only that: tip, headers, history, unspent outputs, transactions, fees, and
+  broadcast all go over the Electrum protocol; electrs passes fees and broadcasts on to its node. The sync service has
+  no RPC access to Bitcoin Core. Not an external provider such as mempool.space or blockstream.info: customer addresses
+  never go to a third party (owner decisions of 2026-12-01). Only the sync service talks to the index; the node host is
+  internal DFX infrastructure (D5 and D6 in the migration plan). Which source the sync service uses is its
   configuration alone; endpoints and clients do not change when it changes.
 - In the client, every wallet call goes through `WalletApi` of `@dfx.swiss/core` (or `useWalletApi` of
   `@dfx.swiss/react`), which addresses only `<api>/v1/wallet/`.
@@ -98,16 +102,16 @@ when it follows this rule. Any sentence elsewhere that keeps Spark steps on the 
 
 ## How the rule is enforced
 
-| Check                                            | Where                                                         | What fails it                                                                                                                                 |
-| ------------------------------------------------ | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| Every endpoint with the outbound network blocked | `test/architecture/endpoints-offline.spec.ts`                 | An endpoint that opens a connection or resolves a name other than the database; a route without a test case                                   |
-| No network client outside the sync service       | `test/architecture/no-outbound-clients.spec.ts`               | A network module, network global, or client package imported outside `src/sync/`; an import of the sync service                               |
-| Known violations, shrinking only                 | `test/architecture/known-violations.ts`                       | A violation that is not listed; a listed violation that is gone                                                                               |
-| Required before every merge                      | `npm run check:architecture`, run on agent.dfx.swiss          | Any check above                                                                                                                               |
-| `@dfx.swiss/wallet` calls no other service       | DFXswiss/packages, `packages/wallet/src/__tests__/`           | `fetch`, sockets, network modules, Breez or WalletConnect SDKs, DFX API clients other than `WalletApi`; with its own list of known violations |
-| `WalletApi` addresses only `<api>/v1/wallet/`    | DFXswiss/packages, `packages/core/src/__tests__/`             | A `WalletApi` call or a `WalletApiUrl` entry outside `wallet/`                                                                                |
-| The app's wallet calls no other service          | DFXswiss/app, `src/__tests__/passkey-wallet-api-only.test.ts` | The same as for `@dfx.swiss/wallet`, and a `WalletApi` of the app that leaves `<api>/v1/wallet/`                                              |
-| Review                                           | [REVIEW.md](../REVIEW.md)                                     | Any deviation is a defect                                                                                                                     |
+| Check                                            | Where                                                         | What fails it                                                                                                                                                                                                                                                                                                                              |
+| ------------------------------------------------ | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Every endpoint with the outbound network blocked | `test/architecture/endpoints-offline.spec.ts`                 | An endpoint that connects anywhere but the database's host:port and the test server's own port (other ports on localhost included), resolves a name, sends UDP, or starts a program; a case whose answer is not its expected status and error code; a route (also `@All()`) without a test case, or a case for a route that does not exist |
+| No network client outside the sync service       | `test/architecture/no-outbound-clients.spec.ts`               | A network or process module (`child_process`, `worker_threads`, `cluster`, `@nestjs/microservices`, ...), a package or Node.js module that is not on the allow list, or a network global outside `src/sync/`; a client package used (imported, re-exported, or loaded) outside its directory; an import of the sync service                |
+| Known violations, shrinking only                 | `test/architecture/known-violations.ts`                       | A violation that is not listed; a listed violation that is gone                                                                                                                                                                                                                                                                            |
+| Required before every merge                      | `npm run check:architecture`, run on agent.dfx.swiss          | Any check above                                                                                                                                                                                                                                                                                                                            |
+| `@dfx.swiss/wallet` calls no other service       | DFXswiss/packages, `packages/wallet/src/__tests__/`           | `fetch`, sockets, network modules, Breez or WalletConnect SDKs, DFX API clients other than `WalletApi`; with its own list of known violations                                                                                                                                                                                              |
+| `WalletApi` addresses only `<api>/v1/wallet/`    | DFXswiss/packages, `packages/core/src/__tests__/`             | A `WalletApi` call or a `WalletApiUrl` entry outside `wallet/`                                                                                                                                                                                                                                                                             |
+| The app's wallet calls no other service          | DFXswiss/app, `src/__tests__/passkey-wallet-api-only.test.ts` | The same as for `@dfx.swiss/wallet`, and a `WalletApi` of the app that leaves `<api>/v1/wallet/`                                                                                                                                                                                                                                           |
+| Review                                           | [REVIEW.md](../REVIEW.md)                                     | Any deviation is a defect                                                                                                                                                                                                                                                                                                                  |
 
 Run the checks of this repository with `npm run check:architecture`. Checks run on agent.dfx.swiss, never in GitHub
 Actions (owner decision). The script is a required check before every merge; from step 9 of the migration plan on it

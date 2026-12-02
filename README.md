@@ -8,7 +8,8 @@ exception for Spark.
 
 **Every endpoint of wallet-api reads and writes only the database of wallet-api. No endpoint reaches an external
 service or another program while it answers a request. Only a separate sync service talks to providers and other
-programs, and the passkey wallet talks to wallet-api only.**
+programs, and the passkey wallet talks to wallet-api only (the one exception, the DFX login for buy and sell, is
+named in the rule; wallet data never comes through it).**
 
 The rule, its reasons, and its checks are in [docs/architecture-rule.md](docs/architecture-rule.md). It takes
 precedence over every other section of this README. With steps 1 to 8 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md) no endpoint reaches outside the
