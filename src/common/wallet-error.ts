@@ -44,4 +44,5 @@ export const WalletErrors = {
   sparkTooManyOpenRequests: () => walletError(429, 'SparkTooManyOpenRequests'),
   sparkDestinationUnsupported: () => walletError(400, 'SparkDestinationUnsupported'),
   sparkAmountRequired: () => walletError(400, 'SparkAmountRequired'),
+  sparkInvoiceSendOpen: () => walletError(409, 'SparkInvoiceSendOpen'),
 };

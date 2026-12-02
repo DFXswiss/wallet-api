@@ -453,23 +453,26 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
     });
 
     it('creates send requests up to the open limit and stores the signature of a prepared package once', async () => {
-      const send = (await store.createSend(
-        ACCOUNT,
-        { destination: 'alice@lightning.example', amountSats: 1000 },
-        2,
-      )) as {
+      const send = (await store.createSend(ACCOUNT, { destination: 'spark1x', amountSats: 1000 }, 2, false)) as {
         id: string;
       };
       expect(send).toMatchObject({
-        destination: 'alice@lightning.example',
+        destination: 'spark1x',
         amountSats: 1000,
         status: 'requested',
         package: null,
       });
-      const unprepared = (await store.createSend(ACCOUNT, { destination: 'lnbc1', amountSats: null }, 2)) as {
+      // One unsettled send per invoice: a second one to the same invoice is refused, also below the open limit.
+      const unprepared = (await store.createSend(ACCOUNT, { destination: 'lnbc1', amountSats: null }, 3, true)) as {
         id: string;
       };
-      expect(await store.createSend(ACCOUNT, { destination: 'x', amountSats: null }, 2)).toBeUndefined();
+      expect(await store.createSend(ACCOUNT, { destination: 'lnbc1', amountSats: null }, 3, true)).toBeUndefined();
+      expect(await store.hasUnsettledSendTo(ACCOUNT, 'lnbc1')).toBe(true);
+      expect(await store.hasUnsettledSendTo(OTHER, 'lnbc1')).toBe(false);
+      expect(await store.createSend(OTHER, { destination: 'lnbc1', amountSats: null }, 3, true)).toBeDefined();
+      // A Spark address may have several open sends.
+      expect(await store.createSend(ACCOUNT, { destination: 'spark1x', amountSats: 5 }, 3, false)).toBeDefined();
+      expect(await store.createSend(ACCOUNT, { destination: 'x', amountSats: null }, 3, false)).toBeUndefined();
 
       // Not prepared yet: nothing to sign.
       expect(await store.signSend(ACCOUNT, send.id, { type: 'transfer' })).toBe(false);
@@ -499,14 +502,15 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
       expect(await store.signSend(ACCOUNT, unprepared.id, {})).toBe(false);
       expect(await store.send(OTHER, send.id)).toBeUndefined();
 
-      // Both sends are still open. Only a prepared send can be refused, and only by its account.
-      expect(await store.createSend(ACCOUNT, { destination: 'x', amountSats: null }, 2)).toBeUndefined();
+      // All three sends are still open. Only a prepared send can be refused, and only by its account.
+      expect(await store.createSend(ACCOUNT, { destination: 'x', amountSats: null }, 3, false)).toBeUndefined();
       expect(await store.refuseSend(ACCOUNT, send.id, 'user-declined')).toBe(false);
       expect(await store.refuseSend(OTHER, unprepared.id, 'user-declined')).toBe(false);
       expect(await store.refuseSend(ACCOUNT, unprepared.id, 'user-declined')).toBe(true);
       expect(await store.send(ACCOUNT, unprepared.id)).toMatchObject({ status: 'refused', errorCode: 'user-declined' });
-      // A refused send no longer counts as open.
-      expect(await store.createSend(ACCOUNT, { destination: 'x', amountSats: null }, 2)).toBeDefined();
+      // A refused send no longer counts as open, nor against its invoice.
+      expect(await store.hasUnsettledSendTo(ACCOUNT, 'lnbc1')).toBe(false);
+      expect(await store.createSend(ACCOUNT, { destination: 'lnbc1', amountSats: null }, 3, true)).toBeDefined();
 
       await notified(5);
       const ids = [send.id, unprepared.id];

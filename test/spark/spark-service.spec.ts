@@ -31,6 +31,7 @@ function fakeStore(): FakeStore {
     send: jest.fn(async () => undefined),
     signSend: jest.fn(async () => true),
     refuseSend: jest.fn(async () => true),
+    hasUnsettledSendTo: jest.fn(async () => false),
   };
 }
 
@@ -340,17 +341,31 @@ describe('SparkService payments, receive and send', () => {
       preparedAt: AT.toISOString(),
       signedAt: null,
     });
+    // One unsettled send per invoice; a Spark address may have several.
     expect(store.createSend).toHaveBeenCalledWith(
       ACCOUNT,
       { destination: BOLT11_INVOICE, amountSats: null },
       SPARK_LIMITS.maxOpenRequests,
+      true,
     );
     await service.createSend(ACCOUNT, { destination: VALID_SPARK_ADDRESS, amountSats: 5 });
     expect(store.createSend).toHaveBeenLastCalledWith(
       ACCOUNT,
       { destination: VALID_SPARK_ADDRESS, amountSats: 5 },
       SPARK_LIMITS.maxOpenRequests,
+      false,
     );
+  });
+
+  it('refuses a second unsettled send to the same invoice', async () => {
+    const { service, store } = setup();
+    store.createSend.mockResolvedValue(undefined);
+    store.hasUnsettledSendTo.mockResolvedValue(true);
+    expect(await code(service.createSend(ACCOUNT, { destination: BOLT11_INVOICE }))).toEqual({
+      status: 409,
+      code: 'SparkInvoiceSendOpen',
+    });
+    expect(store.hasUnsettledSendTo).toHaveBeenCalledWith(ACCOUNT, BOLT11_INVOICE);
   });
 
   it.each([
@@ -370,6 +385,11 @@ describe('SparkService payments, receive and send', () => {
       status: 429,
       code: 'SparkTooManyOpenRequests',
     });
+    expect(await code(service.createSend(ACCOUNT, { destination: VALID_SPARK_ADDRESS, amountSats: 1 }))).toEqual({
+      status: 429,
+      code: 'SparkTooManyOpenRequests',
+    });
+    expect(store.hasUnsettledSendTo).toHaveBeenCalledTimes(1);
   });
 
   it('reads a send request of the account', async () => {

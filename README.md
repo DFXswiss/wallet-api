@@ -147,7 +147,7 @@ routes connect the two through the database of wallet-api only: they read and wr
 
 A send goes to a mainnet Spark address (with an amount) or a mainnet BOLT11 invoice only; a Lightning address, an
 LNURL or anything else is refused before a request is stored, because the SDK would have to ask a third-party server
-about it. A send runs `requested` → `prepared` (the sync service built the package) → `signed` (the device signed it)
+about it. An invoice has at most one send that is open or whose outcome is not known yet. A send runs `requested` → `prepared` (the sync service built the package) → `signed` (the device signed it)
 → `publishing` → `published`. It ends `refused` when the device declines the package, `expired` when it is not signed
 and published within its lifetime, `failed` when the SDK refuses it, and `unknown` when a publish ended without a
 certain outcome; the sync service then settles it from the wallet's payments and never publishes it a second time.
@@ -185,6 +185,7 @@ Error codes of these routes, besides `WalletFamilyDisabled`, `SessionRequired`, 
 | `SparkTooManyOpenRequests`    | 429    | the account already has 10 open receive requests, or 10 open sends                      |
 | `SparkDestinationUnsupported` | 400    | the destination is neither a mainnet Spark address nor a mainnet BOLT11 invoice         |
 | `SparkAmountRequired`         | 400    | a send to a Spark address has no amount                                                 |
+| `SparkInvoiceSendOpen`        | 409    | the account has a send to this invoice that is open or not settled yet                  |
 
 ## Esplora proxy
 

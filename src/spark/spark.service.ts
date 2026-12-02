@@ -213,12 +213,19 @@ export class SparkService {
     if (destination.kind === 'sparkAddress' && request.amountSats === undefined) {
       throw WalletErrors.sparkAmountRequired();
     }
+    // One unsettled send per invoice: the outcome of a send to an invoice is also settled by the invoice, which two
+    // sends would share.
+    const perInvoice = destination.kind === 'bolt11';
     const row = await this.store.createSend(
       accountId,
       { destination: destination.destination, amountSats: request.amountSats ?? null },
       SPARK_LIMITS.maxOpenRequests,
+      perInvoice,
     );
     if (!row) {
+      if (perInvoice && (await this.store.hasUnsettledSendTo(accountId, destination.destination))) {
+        throw WalletErrors.sparkInvoiceSendOpen();
+      }
       throw WalletErrors.sparkTooManyOpenRequests();
     }
     return sendView(row);

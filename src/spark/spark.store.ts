@@ -92,6 +92,9 @@ function sats(value: unknown): number | null {
   return value === null || value === undefined ? null : Number(value);
 }
 
+/** Sends that may still go out: a second send to the same invoice would be settled by the wrong payment. */
+const UNSETTLED_SEND_STATUSES = `'requested', 'prepared', 'signed', 'publishing', 'unknown'`;
+
 const SIGN_REQUEST_COLUMNS = `"id", "job", "job_ref", "signer", "method", "request", "created_at", "expires_at"`;
 const RECEIVE_COLUMNS = `"id", "method", "amount_sats", "description", "status", "payment_request", "error_code",
   "created_at", "updated_at"`;
@@ -345,11 +348,15 @@ export class SparkStore {
     return row ? toReceive(row) : undefined;
   }
 
-  /** Inserts a send request unless the account already has `maxOpen` open ones; undefined when refused. */
+  /**
+   * Inserts a send request unless the account already has `maxOpen` open ones or, with `oneOpenPerDestination` (an
+   * invoice), a send to the same destination that is open or whose outcome is not known yet; undefined when refused.
+   */
   async createSend(
     accountId: string,
     request: { destination: string; amountSats: number | null },
     maxOpen: number,
+    oneOpenPerDestination: boolean,
   ): Promise<SendRow | undefined> {
     const [row] = await this.db.query(
       `WITH created AS (
@@ -357,12 +364,25 @@ export class SparkStore {
          SELECT $1::uuid, $2::text, $3::bigint
          WHERE (SELECT count(*) FROM "spark_send_request"
                 WHERE "wallet_account_id" = $1 AND "status" IN ('requested', 'prepared', 'signed', 'publishing')) < $4
+           AND NOT ($6::boolean AND EXISTS (
+             SELECT 1 FROM "spark_send_request"
+             WHERE "wallet_account_id" = $1 AND "destination" = $2 AND "status" IN (${UNSETTLED_SEND_STATUSES})))
          RETURNING ${SEND_COLUMNS}
        )
        SELECT created.*, pg_notify($5, created."id"::text) IS NULL AS "notified" FROM created`,
-      [accountId, request.destination, request.amountSats, maxOpen, SPARK_CHANNELS.send],
+      [accountId, request.destination, request.amountSats, maxOpen, SPARK_CHANNELS.send, oneOpenPerDestination],
     );
     return row ? toSend(row) : undefined;
+  }
+
+  /** True when the account has a send to `destination` that is open or whose outcome is not known yet. */
+  async hasUnsettledSendTo(accountId: string, destination: string): Promise<boolean> {
+    const rows = await this.db.query(
+      `SELECT 1 FROM "spark_send_request"
+       WHERE "wallet_account_id" = $1 AND "destination" = $2 AND "status" IN (${UNSETTLED_SEND_STATUSES}) LIMIT 1`,
+      [accountId, destination],
+    );
+    return rows.length > 0;
   }
 
   async send(accountId: string, id: string): Promise<SendRow | undefined> {
