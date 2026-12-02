@@ -1,12 +1,14 @@
 import { Body, Controller, Get, HttpCode, Param, Post, Req, UseGuards } from '@nestjs/common';
-import { ApiBearerAuth, ApiOkResponse, ApiParam, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiCreatedResponse, ApiOkResponse, ApiParam, ApiTags } from '@nestjs/swagger';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { AccountLimiter } from './account-limiter';
 import { BitcoinAccountRequestDto, BitcoinAccountResponseDto } from './bitcoin-account.dto';
+import { BitcoinDescriptorRequestDto, BitcoinDescriptorResponseDto } from './bitcoin-descriptor.dto';
 import { BitcoinFamilyGuard } from './bitcoin-family.guard';
 import { BitcoinFeesResponseDto } from './bitcoin-fees.dto';
 import { BITCOIN_NETWORKS } from './bitcoin-network';
 import { BitcoinSendService } from './bitcoin-send.service';
-import { BitcoinService } from './bitcoin.service';
+import { ChainService } from './chain/chain.service';
 
 // The `blockchain` path parameter of every route. `@ApiParam` is a method decorator in this @nestjs/swagger version,
 // so each route carries it.
@@ -14,7 +16,7 @@ const BlockchainParam = () =>
   ApiParam({
     name: 'blockchain',
     enum: Object.keys(BITCOIN_NETWORKS),
-    description: 'An Esplora blockchain id that is configured in this environment; others answer 404.',
+    description: 'A Bitcoin blockchain id; BitcoinRegtest only outside production. Others answer 404.',
   });
 
 // Guard order: BitcoinFamilyGuard (403 WalletFamilyDisabled while the bitcoin family is off), then SessionGuard,
@@ -25,11 +27,15 @@ const BlockchainParam = () =>
 @Controller('wallet/bitcoin/:blockchain')
 export class BitcoinController {
   constructor(
-    private readonly bitcoin: BitcoinService,
+    private readonly chain: ChainService,
     private readonly send: BitcoinSendService,
+    private readonly accounts: AccountLimiter,
   ) {}
 
-  /** The account view, with the account's outgoing transactions from the outbox (`outgoing`). */
+  /**
+   * From the database: the given addresses, or without addresses the registered descriptors' addresses, with the
+   * account's outgoing transactions from the outbox (`outgoing`), all read on one snapshot.
+   */
   @Post('account')
   @HttpCode(200)
   @BlockchainParam()
@@ -39,14 +45,33 @@ export class BitcoinController {
     @Param('blockchain') blockchain: string,
     @Body() dto: BitcoinAccountRequestDto,
   ) {
-    const view = await this.bitcoin.account(blockchain, dto);
-    return { ...view, outgoing: await this.send.outgoing(request.walletAccountId, blockchain) };
+    const walletAccountId = request.walletAccountId as string;
+    // After the guards and the ValidationPipe, before any service check: every such request uses the budget.
+    this.accounts.take(walletAccountId);
+    const { alongside, ...view } = await this.chain.account(walletAccountId, blockchain, dto, (db) =>
+      this.send.outgoing(walletAccountId, blockchain, db),
+    );
+    return { ...view, outgoing: alongside };
   }
 
+  /** From the database, with the time of the estimates. */
   @Get('fees')
   @BlockchainParam()
   @ApiOkResponse({ type: BitcoinFeesResponseDto })
   fees(@Param('blockchain') blockchain: string) {
-    return this.bitcoin.fees(blockchain);
+    return this.chain.fees(blockchain);
+  }
+
+  /** Registers the wallet's public BIP-84 account descriptor once; the sync service derives and watches its addresses. */
+  @Post('descriptor')
+  @HttpCode(201)
+  @BlockchainParam()
+  @ApiCreatedResponse({ type: BitcoinDescriptorResponseDto })
+  descriptor(
+    @Req() request: AuthenticatedRequest,
+    @Param('blockchain') blockchain: string,
+    @Body() dto: BitcoinDescriptorRequestDto,
+  ) {
+    return this.chain.registerDescriptor(request.walletAccountId as string, blockchain, dto.descriptor);
   }
 }

@@ -1,32 +1,51 @@
 import { Injectable } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
-import { SafeFetchService } from '../outbound/safe-fetch.service';
-import { resolvePriceSource } from './price-source';
+import { walletError } from '../common/wallet-error';
+import { priceFreshness } from './price-freshness';
+import { QUOTE_FRESH_MS } from './price-periods';
+import { PriceStore } from './price.store';
 
-const PRICE_CACHE_TTL_MS = 60_000;
+export type PricesResponse = {
+  /** Price of 1 BTC per currency (`chf`, `eur`, `usd`), as far as the sync service has it. */
+  bitcoin: Record<string, number>;
+  /** The oldest time the price source gave for these prices, ISO 8601. */
+  sourceTime: string;
+  /** When the sync service wrote the oldest of these prices, ISO 8601. */
+  syncedAt: string;
+  ageSeconds: number;
+  stale: boolean;
+};
 
+/**
+ * `GET /v1/wallet/prices` from `price_quote` only. The sync service keeps the rows; this service reaches nothing
+ * outside the database (docs/architecture-rule.md).
+ */
 @Injectable()
 export class PricesService {
-  private cached: { expiresAt: number; value: unknown } | undefined;
+  constructor(private readonly store: PriceStore) {}
 
-  constructor(
-    private readonly config: ConfigService,
-    private readonly safeFetch: SafeFetchService,
-  ) {}
-
-  async prices(): Promise<unknown> {
-    const source = resolvePriceSource(
-      this.config.get<string>('WALLET_PRICE_URL'),
-      this.config.get<string>('WALLET_PRICE_HOSTS'),
-    );
-    if (this.cached && this.cached.expiresAt > Date.now()) {
-      return this.cached.value;
+  /** Answers 503 `PricesNotSynced` while the sync service has not written a price yet. */
+  async prices(now: number = Date.now()): Promise<PricesResponse> {
+    const quotes = await this.store.quotes();
+    if (quotes.length === 0) {
+      throw walletError(503, 'PricesNotSynced');
     }
-    const value = await this.safeFetch.fetchJson(source.url.toString(), {
-      allowedContentTypes: ['application/json'],
-      allowedHosts: source.hosts,
-    });
-    this.cached = { expiresAt: Date.now() + PRICE_CACHE_TTL_MS, value };
-    return value;
+    const bitcoin: Record<string, number> = {};
+    for (const quote of quotes) {
+      bitcoin[quote.currency] = quote.price;
+    }
+    const oldest = (pick: (quote: (typeof quotes)[number]) => Date) =>
+      new Date(Math.min(...quotes.map((quote) => pick(quote).getTime())));
+    const freshness = priceFreshness(
+      oldest((quote) => quote.syncedAt),
+      QUOTE_FRESH_MS,
+      now,
+    );
+    return {
+      bitcoin,
+      sourceTime: oldest((quote) => quote.sourceTime).toISOString(),
+      syncedAt: freshness.syncedAt,
+      ageSeconds: freshness.ageSeconds,
+      stale: freshness.stale,
+    };
   }
 }

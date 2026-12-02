@@ -1,4 +1,5 @@
 import { INestApplication } from '@nestjs/common';
+import { HDKey } from '@scure/bip32';
 import { Test } from '@nestjs/testing';
 import { DataSource } from 'typeorm';
 import { MAINNET_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
@@ -45,10 +46,18 @@ import { TestAuthenticator } from './test-authenticator';
 
 const ACCOUNT_ID = '00000000-0000-4000-8000-0000000000a1';
 
+/** A regtest account key (tpub) for the descriptor case, from a fixed seed. */
+const DESCRIPTOR_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 1), { private: 0x04358394, public: 0x043587cf }).derive(
+  "m/84'/1'/0'",
+).publicExtendedKey;
+
 const UPSTREAMS = {
   ESPLORA_BASE_URLS: JSON.stringify({ Bitcoin: 'https://esplora.example', BitcoinTestnet4: 'https://esplora.example' }),
   ESPLORA_REGTEST_URL: 'http://regtest-esplora.example:3000',
+  // No endpoint reads these any more (step 4 prices, step 8 EVM); set here so an endpoint that still read them would
+  // show it.
   EVM_RPC_URLS: JSON.stringify({ '1': 'https://evm-rpc.example' }),
+  // Read by the sync service only since step 4; set here so an endpoint that still read them would show it.
   WALLET_PRICE_URL: 'https://prices.example/api/v3/simple/price?ids=bitcoin&vs_currencies=chf',
   WALLET_PRICE_HOSTS: 'prices.example',
   WALLET_PRICE_HISTORY_URL:
@@ -181,43 +190,29 @@ function cases(context: Context): Case[] {
       json: { event: 'architecture-test' },
     },
 
-    // Today's violations (known-violations.ts) answer from their outbound step: 502 OutboundRequestFailed when the
-    // blocked connection fails, 400 OutboundUrlRefused when the blocked name lookup makes the URL check refuse it.
-    // Either answer shows that the request passed validation and guards and reached the endpoint's logic.
-
-    // Esplora forwarding, BitcoinRegtest included.
+    // Public Esplora paths from the database (step 3), BitcoinRegtest included.
     {
       route: 'GET /v1/wallet/esplora/:blockchain/*',
-      label: 'Esplora forwarding, Bitcoin',
-      status: 502,
-      code: 'OutboundRequestFailed',
+      label: 'Esplora paths from the database, Bitcoin',
+      status: 503,
+      code: 'ChainNotSynced',
       method: 'GET',
       path: '/v1/wallet/esplora/Bitcoin/blocks/tip/height',
     },
     {
       route: 'GET /v1/wallet/esplora/:blockchain/*',
-      label: 'Esplora forwarding, BitcoinRegtest',
-      status: 502,
-      code: 'OutboundRequestFailed',
+      label: 'Esplora paths from the database, BitcoinRegtest',
+      status: 503,
+      code: 'ChainNotSynced',
       method: 'GET',
-      path: '/v1/wallet/esplora/BitcoinRegtest/blocks/tip/height',
-    },
-    {
-      route: 'POST /v1/wallet/evm/:chainId/rpc',
-      label: 'EVM JSON-RPC forwarding',
-      status: 502,
-      code: 'OutboundRequestFailed',
-      method: 'POST',
-      path: '/v1/wallet/evm/1/rpc',
-      json: { jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] },
+      path: '/v1/wallet/esplora/BitcoinRegtest/fee-estimates',
     },
 
     // Bitcoin wallet routes.
     {
       route: `POST ${bitcoinRoute}/account`,
       label: 'account view (balance, UTXOs, history)',
-      status: 502,
-      code: 'OutboundRequestFailed',
+      status: 200,
       method: 'POST',
       path: `${bitcoin}/account`,
       session: true,
@@ -226,11 +221,19 @@ function cases(context: Context): Case[] {
     {
       route: `GET ${bitcoinRoute}/fees`,
       label: 'fee rates',
-      status: 502,
-      code: 'OutboundRequestFailed',
+      status: 200,
       method: 'GET',
       path: `${bitcoin}/fees`,
       session: true,
+    },
+    {
+      route: `POST ${bitcoinRoute}/descriptor`,
+      label: 'register a descriptor',
+      status: 201,
+      method: 'POST',
+      path: `${bitcoin}/descriptor`,
+      session: true,
+      json: { descriptor: `wpkh([00000000/84h/1h/0h]${DESCRIPTOR_KEY}/<0;1>/*)` },
     },
     {
       route: `POST ${bitcoinRoute}/prepare`,
@@ -260,8 +263,7 @@ function cases(context: Context): Case[] {
     {
       route: `POST ${bitcoinRoute}/balance-history`,
       label: 'balance history',
-      status: 502,
-      code: 'OutboundRequestFailed',
+      status: 200,
       method: 'POST',
       path: `${bitcoin}/balance-history`,
       session: true,
@@ -272,16 +274,14 @@ function cases(context: Context): Case[] {
     {
       route: 'GET /v1/wallet/prices',
       label: 'prices',
-      status: 400,
-      code: 'OutboundUrlRefused',
+      status: 200,
       method: 'GET',
       path: '/v1/wallet/prices',
     },
     {
       route: 'GET /v1/wallet/prices/btc/history',
       label: 'price history',
-      status: 502,
-      code: 'OutboundRequestFailed',
+      status: 200,
       method: 'GET',
       path: '/v1/wallet/prices/btc/history?currency=chf&period=1w',
     },
@@ -290,16 +290,16 @@ function cases(context: Context): Case[] {
     {
       route: 'GET /v1/wallet/lnurl',
       label: 'LNURL lookup',
-      status: 400,
-      code: 'OutboundUrlRefused',
+      status: 403,
+      code: 'LookupDisabled',
       method: 'GET',
       path: `/v1/wallet/lnurl?url=${encodeURIComponent('https://lnurl.example/lnurlp/alice')}`,
     },
     {
       route: 'GET /v1/wallet/lightning-address/:address',
       label: 'Lightning address lookup',
-      status: 400,
-      code: 'OutboundUrlRefused',
+      status: 403,
+      code: 'LookupDisabled',
       method: 'GET',
       path: '/v1/wallet/lightning-address/alice@lightning.example',
     },
@@ -308,16 +308,16 @@ function cases(context: Context): Case[] {
     {
       route: 'GET /v1/wallet/ens/address',
       label: 'ENS name to address',
-      status: 502,
-      code: 'OutboundRequestFailed',
+      status: 403,
+      code: 'LookupDisabled',
       method: 'GET',
       path: '/v1/wallet/ens/address?name=wallet.eth',
     },
     {
       route: 'GET /v1/wallet/ens/name',
       label: 'ENS address to name',
-      status: 502,
-      code: 'OutboundRequestFailed',
+      status: 403,
+      code: 'LookupDisabled',
       method: 'GET',
       path: `/v1/wallet/ens/name?address=0x${'ab'.repeat(20)}`,
     },
@@ -393,6 +393,11 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
 
     const dataSource = app.get(DataSource);
     await dataSource.query('INSERT INTO wallet_account (id) VALUES ($1)', [ACCOUNT_ID]);
+    // Prices as the sync service writes them, so the price routes and balance-history get past the price read.
+    await dataSource.query(`INSERT INTO price_quote VALUES ('btc', 'chf', 72000, now(), now())`);
+    await dataSource.query(
+      `INSERT INTO price_point VALUES ('btc', 'chf', '1w', now() - interval '1 day', 72000, now())`,
+    );
     token = app.get(SessionService).issue(ACCOUNT_ID);
     await storeSyncedChain(dataSource);
     submitBody = await storeSignedPayment(dataSource);

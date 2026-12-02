@@ -11,12 +11,14 @@ service or another program while it answers a request. Only a separate sync serv
 programs, and the passkey wallet talks to wallet-api only.**
 
 The rule, its reasons, and its checks are in [docs/architecture-rule.md](docs/architecture-rule.md). It takes
-precedence over every other section of this README. Some sections below still describe endpoints that call Esplora,
-a price source, an EVM node, or LNURL servers themselves; they describe today's code, which breaks the rule, and change
-with the migration in [docs/sync-migration-plan.md](docs/sync-migration-plan.md). The Spark sections below are
+precedence over every other section of this README. With steps 1 to 8 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md) no endpoint reaches outside the
+database any more (`test/architecture/known-violations.ts` lists no endpoint); where a section below names Esplora, a
+price source, an EVM node, or LNURL servers, it describes what the sync service reads or what is switched off. Step 9
+removes the network client that the API process still loads but no endpoint uses. The Spark sections below are
 superseded as well: there is no exception for Spark; it is switched off by configuration and is made rule-conforming,
 with its traffic through this service and the sync service, before it is switched on. LNURL and Lightning-address
 lookups go through this service, which answers from its database; only the sync service contacts the LNURL servers.
+Until that sync exists (step 7b of the plan) the lookups are switched off and answer 403 `LookupDisabled`.
 `npm run check:architecture` checks the rule and is required before every merge.
 
 ## Where the logic lives
@@ -35,7 +37,7 @@ never reaches this process. Spark is completed rule-conforming: the device signs
 submitting, balance, history) runs through this service and the sync service, not from the device to the Spark
 operators or to Breez. This service may store the Spark address and return destination checks and prices from its
 database. LNURL and Lightning-address lookups go through this service, which answers from its database; only the sync
-service contacts the LNURL servers. The payment after that lookup follows the Bitcoin rule or the Spark rule above.
+service contacts the LNURL servers (until step 7b of the plan they are switched off, 403 `LookupDisabled`). The payment after that lookup follows the Bitcoin rule or the Spark rule above.
 
 Wallet API is the public, non-custodial wallet HTTP API. It stores passkey credentials, one-time WebAuthn challenges,
 wallet addresses, diagnostics, and prepared Bitcoin payments (unsigned PSBT, inputs with their wallet addresses,
@@ -65,24 +67,13 @@ Optional variables:
 
 - `PORT`: listening port, default `3000`.
 - `PASSKEY_RP_ID` and `PASSKEY_ORIGIN`: the WebAuthn relying party pair. Passkey routes return 503 until it is valid.
-- `ESPLORA_BASE_URLS`: a JSON object mapping a blockchain id to an HTTPS origin. A `BitcoinRegtest` key stops boot in
-  every environment; regtest has its own variable below.
-- `ESPLORA_REGTEST_URL`: the Esplora upstream for the blockchain id `BitcoinRegtest`, and its only source. The value
-  is an `http:` or `https:` origin with no path other than `/`, no credentials, no query, and no fragment, for example
-  `http://regtest-esplora.example:3000`. It is accepted on `stg`, `dev`, and `loc`; an invalid value stops boot. On
-  `prd`, setting it stops boot, and `BitcoinRegtest` always answers 404 `EsploraNotConfigured`. While it is unset,
-  `BitcoinRegtest` answers 404 `EsploraNotConfigured`, and a `BitcoinRegtest` key in `ESPLORA_BASE_URLS` is never
-  used. `BitcoinRegtest` belongs to the `bitcoin` family like every Esplora blockchain id: while `bitcoin` is off it
-  answers 403 `WalletFamilyDisabled` before any of these checks. Path, query, and transaction checks are the same as
-  for `ESPLORA_BASE_URLS`.
-- `EVM_RPC_URLS`: a JSON object mapping a chain id string to an HTTPS JSON-RPC URL.
-- `WALLET_PRICE_URL`: an HTTPS price source URL. Prices return 503 while it is unset.
-- `WALLET_PRICE_HOSTS`: comma-separated hosts permitted for `WALLET_PRICE_URL` and `WALLET_PRICE_HISTORY_URL`.
-- `WALLET_PRICE_HISTORY_URL`: the HTTPS BTC price history source, a URL template with the placeholders `{currency}`
-  (`chf`, `eur`, `usd`) and `{days}` (`1`, `7`, `30`, `365`, `max`), both required. Its host must be in
-  `WALLET_PRICE_HOSTS`, like `WALLET_PRICE_URL`. The answer must have the CoinGecko `market_chart` shape, for example
-  `https://api.coingecko.com/api/v3/coins/bitcoin/market_chart?vs_currency={currency}&days={days}`. Price history and
-  balance history return 503 `PriceSourceNotConfigured` while it is unset, lacks a placeholder, or names another host.
+- `ESPLORA_BASE_URLS` and `ESPLORA_REGTEST_URL` are no longer read: no route forwards to Esplora (steps 3, 5, and 6
+  of docs/sync-migration-plan.md). `BitcoinRegtest` is answered on `stg`, `dev`, and `loc` and answers 404
+  `EsploraNotConfigured` on `prd`; the sync service reads the chain over Electrum (docs/sync-service.md).
+
+wallet-api does not read `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, or `WALLET_PRICE_HISTORY_URL` any more: since step
+4 of the sync migration the sync service reads them and fills `price_quote` and `price_point`
+([docs/sync-service.md](docs/sync-service.md)); the price routes answer from these tables.
 
 The HTTP server listens on `PORT` (default `3000`). Every public route has the path prefix `/v1/wallet`.
 
@@ -123,14 +114,25 @@ The routes per family:
 
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
   `PUT /v1/wallet/addresses` with chain `bitcoin`, and every `/v1/wallet/bitcoin/:blockchain/*` route (`account`,
-  `balance-history`, `fees`, `prepare`, `submit`). The Esplora and Bitcoin routes belong to this family for every blockchain id (`Bitcoin`,
-  `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before the upstream lookup, so an id
-  without an upstream answers 403 rather than 404 while the family is off.
-  `GET /v1/wallet/esplora/:blockchain/*` needs no session and forwards only the paths in "Esplora proxy" below.
+  `balance-history`, `descriptor`, `fees`, `prepare`, `submit`). The Esplora and Bitcoin routes belong to this family for
+  every blockchain id (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
+  the blockchain lookup, so an unknown id answers 403 rather than 404 while the family is off.
+  `GET /v1/wallet/esplora/:blockchain/*` needs no session and answers only the paths in "Esplora proxy" below, from the
+  database.
 - `spark`: `PUT /v1/wallet/addresses` with chain `spark`, `GET /v1/wallet/lnurl`, and
   `GET /v1/wallet/lightning-address/:address`. Lightning is paid only through Spark in this wallet.
-- `evm`: `POST /v1/wallet/evm/:chainId/rpc`, `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`, and
-  `PUT /v1/wallet/addresses` with chain `ethereum`.
+- `evm`: `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`, and `PUT /v1/wallet/addresses` with chain
+  `ethereum`. The EVM JSON-RPC passthrough `POST /v1/wallet/evm/:chainId/rpc` is removed (step 8 of the sync
+  migration); when EVM is switched on, it gets named endpoints over the database, and `EVM_RPC_URLS` is no longer read.
+
+### Lookups
+
+The LNURL and Lightning-address lookups (`GET /v1/wallet/lnurl`, `GET /v1/wallet/lightning-address/:address`) and the
+ENS lookups (`GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`) reach no other service. They are switched off
+(step 7a of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)) and will be answered from the database once
+the sync service resolves them through `external_lookup` (step 7b). Until then each environment file sets
+`walletLookups: { lnurl: false, ens: false }`; any other value stops boot. These routes answer 403
+`WalletFamilyDisabled` while their family is off, and 403 `LookupDisabled` otherwise, before any validation.
 
 `GET /v1/wallet/chains` and `GET /v1/wallet/addresses` leave out the entries of a family that is off. Stored addresses
 stay in the database and are listed again when their family is switched on. `GET /v1/wallet/prices`,
@@ -138,21 +140,23 @@ stay in the database and are listed again when their family is switched on. `GET
 
 ## Esplora proxy
 
-`GET /v1/wallet/esplora/:blockchain/*` needs no session. It forwards exactly these paths, compared exactly and
-without a query string (trailing `/` characters are dropped first):
+`GET /v1/wallet/esplora/:blockchain/*` needs no session and forwards nothing: it answers exactly these paths from the
+database, in Esplora's format, compared exactly and without a query string (trailing `/` characters are dropped
+first):
 
-- `blocks/tip/height`
-- `blocks/tip/hash`
-- `fee-estimates`
+- `blocks/tip/height` (plain text): the tip of the chain index, `btc_chain_tip.height`
+- `blocks/tip/hash` (plain text): its hash
+- `fee-estimates` (JSON, target blocks to sat/vB): `btc_fee_estimate.estimates`
 
-The app and @dfx.swiss/wallet read every address, UTXO, transaction, and fee through the session routes
-`/v1/wallet/bitcoin/:blockchain/*`, which call Esplora themselves and are not limited by this list. The only client
-of the public passthrough is `WalletApi.esplora` of @dfx.swiss/core, documented with `blocks/tip/height`; neither the
-app nor @dfx.swiss/wallet calls it. The checks run in this order: family (403 `WalletFamilyDisabled`), upstream (404
-`EsploraNotConfigured`), path and query shape (400 `EsploraPathInvalid`), allowlist (403 `EsploraPathNotAllowed`); an
-allowlisted path with a query answers 400 `EsploraPathInvalid`. There is no raw broadcast route: a signed transaction
-goes out only through `POST /v1/wallet/bitcoin/:blockchain/submit` and the sync service (step 6 of
-docs/sync-migration-plan.md).
+The sync service writes these rows (docs/sync-service.md). Without them the path answers 503 `ChainNotSynced`. The
+answer carries `Cache-Control: no-cache` and `Last-Modified`, the time the sync service wrote the row: the body keeps
+Esplora's format, so a client reads the age there (the tip row is rewritten every few seconds while the sync service
+runs, the fee row every minute). The only client is `WalletApi.esplora` of @dfx.swiss/core, documented with
+`blocks/tip/height`; neither the app nor @dfx.swiss/wallet calls it. The checks run in this order: family (403
+`WalletFamilyDisabled`), blockchain (404 `EsploraNotConfigured`: unknown, or `BitcoinRegtest` on `prd`), path and query
+shape (400 `EsploraPathInvalid`), allowlist (403 `EsploraPathNotAllowed`); an allowlisted path with a query answers
+400 `EsploraPathInvalid`. There is no raw broadcast route: a signed transaction goes out only through
+`POST /v1/wallet/bitcoin/:blockchain/submit` and the sync service (step 6 of docs/sync-migration-plan.md).
 
 ## BTC price history
 
@@ -163,24 +167,38 @@ parameters are required and are compared exactly, in lower case. Response 200 is
 [{ "time": 1764288000, "price": 72514.31 }]
 ```
 
-`time` is Unix seconds, `price` the price of 1 BTC in `currency`. The source series is read from
-`WALLET_PRICE_HISTORY_URL` (`{days}` is `1`, `7`, `30`, `365`, or `max` for the five periods) and downsampled on this
-server to at most 120 points, evenly spaced by index, always with the first and the last point.
+`time` is Unix seconds, `price` the price of 1 BTC in `currency`. The series is read from `price_point`, which the
+sync service keeps per (currency, period), and downsampled on this server to at most 120 points, evenly spaced by
+index, always with the first and the last point. The route reaches nothing outside the database.
 
-Each (currency, period) series is cached in each running instance: 5 minutes for `1d`, 15 minutes for `1w`, 1 hour
-for `1m`, `1y`, and `all`. Concurrent requests for a series that is not cached share one source request; a failed
-source request is not cached. A 200 answer carries `Cache-Control: public, max-age=<seconds>`, the remaining lifetime
-of the cached series, so the CDN in front of this service may keep it that long. Error answers carry
-`Cache-Control: no-store`.
+How fresh the series is: `Last-Modified` is the time the sync service wrote it. A series counts as fresh for 5 minutes
+(`1d`), 15 minutes (`1w`), or 1 hour (`1m`, `1y`, `all`). A fresh series carries `Cache-Control: public,
+max-age=<seconds>`, what is left of that time, so the CDN may keep it that long; an older one is still answered, with
+`Cache-Control: no-cache`. Error answers carry `Cache-Control: no-store`.
 
 Errors:
 
 - 400 `CurrencyInvalid`: `currency` missing, repeated, or not exactly `chf`, `eur`, or `usd`.
 - 400 `PeriodInvalid`: `period` missing, repeated, or not exactly `1d`, `1w`, `1m`, `1y`, or `all`.
-- 502 `OutboundRequestFailed`: the source failed, redirected to a host outside `WALLET_PRICE_HOSTS`, or answered
-  something that is not a complete series (any malformed entry, a price that is not a positive number, or no points).
-  No partial series is returned.
-- 503 `PriceSourceNotConfigured`: see `WALLET_PRICE_HISTORY_URL`.
+- 503 `PricesNotSynced`: the sync service has not written this series yet.
+
+## Prices
+
+`GET /v1/wallet/prices` needs no session and answers from `price_quote`:
+
+```json
+{
+  "bitcoin": { "chf": 72514.31, "eur": 77810.2, "usd": 90233.5 },
+  "sourceTime": "2026-12-01T10:00:00.000Z",
+  "syncedAt": "2026-12-01T10:00:05.000Z",
+  "ageSeconds": 12,
+  "stale": false
+}
+```
+
+`sourceTime` is the time the price source gave, `syncedAt` the time the sync service wrote the prices (the oldest of
+them), `ageSeconds` the seconds since then. `stale` is `true` once the prices are older than 60 seconds; they are still
+answered. 503 `PricesNotSynced` while no price is stored.
 
 Passkey relying party settings are strict:
 
@@ -241,8 +259,7 @@ address is not limited. Each window tracks at most 100,000 clients or networks p
 recently used one is dropped and starts again with a full budget.
 
 Diagnostics accept a missing session. Rows older than 24 hours are deleted, and a further row is refused with 429
-`DiagnosticRateLimited` once 500 remain. An EVM JSON-RPC batch of more than 16 calls is refused before any upstream
-request.
+`DiagnosticRateLimited` once 500 remain.
 
 ### Client address
 
@@ -305,13 +322,10 @@ Seeds and private keys never reach this service.
 Every route is `/v1/wallet/bitcoin/:blockchain/...` and belongs to the `bitcoin` wallet family: while it is off, after the
 body parser (a JSON or form body that cannot be parsed answers 400, one over 1 MB answers 413 `PayloadTooLarge`;
 a body of another content type is not read by the parser and is not checked for size), every route answers 403 `WalletFamilyDisabled` before the session check, validation, the blockchain lookup, database access,
-and any Esplora request. While it is on, every route requires a wallet session (`Authorization: Bearer <token>`).
-`:blockchain` is `Bitcoin`, `BitcoinTestnet4`, or `BitcoinRegtest`, and only when its Esplora upstream is configured:
-`ESPLORA_BASE_URLS` for the first two, `ESPLORA_REGTEST_URL` for regtest, which is never available on `prd`. Any other
-or unconfigured id answers 404 `EsploraNotConfigured`, like the Esplora proxy. `prepare` and `submit` read and write
-only the database (step 6 of docs/sync-migration-plan.md): there `:blockchain` is any of the three ids, `BitcoinRegtest`
-only on `stg`, `dev`, and `loc`; any other id answers 404 `EsploraNotConfigured` as well, and a known id the sync
-service does not sync answers 503 `ChainSyncStale`. Wallet addresses must be P2WPKH on that
+and any other work. While it is on, every route requires a wallet session (`Authorization: Bearer <token>`).
+`:blockchain` is `Bitcoin`, `BitcoinTestnet4`, or `BitcoinRegtest`, `BitcoinRegtest` only on `stg`, `dev`, and `loc`;
+any other id answers 404 `EsploraNotConfigured`. For `prepare` and `submit` a known id the sync service does not sync
+answers 503 `ChainSyncStale`. Wallet addresses must be P2WPKH on that
 network (`bc1q`, `tb1q`, `bcrt1q`); bech32 addresses are accepted in all lower or all upper case and are returned in
 lower case. All amounts are integer sats.
 
@@ -326,22 +340,54 @@ than 1 MB is refused before both steps with 413 `PayloadTooLarge`; every size li
 A body of another content type, or without a content type, is not read and gets no 413; the route then sees an empty
 body and answers 400 `BadRequest` for the missing required fields.
 
+`account`, `fees`, and `descriptor` (step 3 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)),
+`balance-history` (step 5), and `prepare` and `submit` (step 6) answer from the database of this service; the sync
+service fills it and sends the transactions. They depend on no Esplora upstream.
+
+### `POST descriptor`
+
+Request: `{ "descriptor": string }`, the wallet's public BIP-84 account descriptor for receive and change:
+`wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)` (`tpub` on testnet and regtest), checksum optional and checked
+when given. The origin is required and is the BIP-84 account path of the network (coin type 0 on `Bitcoin`, 1 on
+`BitcoinTestnet4` and `BitcoinRegtest`), and the key is at its depth (3). Never a private key. Response 201:
+`{ descriptorId, descriptor, scannedAt }`; `descriptor` is the stored form (hardened steps written `h`, the fingerprint
+in lower case, with its checksum), and `scannedAt` is null until the sync service has scanned the gap limit. The sync
+service derives the addresses and keeps 20 unused ones after the last used one per chain. A descriptor is identified
+by its account key: registering the same key again, also with another origin, answers its registration.
+
+Errors: 400 `BadRequest` (no string), 400 `DescriptorInvalid`, 404 `EsploraNotConfigured`, 409
+`DescriptorRegisteredElsewhere` (another wallet account registered it), 409 `TooManyDescriptors` (5 per account and
+blockchain).
+
 ### `POST account`
 
-Request: `{ "addresses": string[1..50], "historyLimit"?: 1..100 }` (default 50). Duplicate addresses (also the same
-bech32 address in upper and lower case) are merged. Response 200:
+Request: `{ "addresses"?: string[1..50], "historyLimit"?: 1..100 }` (default 50). Without `addresses` the account
+answers from the addresses of the registered descriptors (`POST descriptor`). Duplicate addresses (also the same
+bech32 address in upper and lower case) are merged. Given addresses the sync service does not watch yet are added
+for it and answered as `syncing` with no balance; their data follows within seconds. A wallet account may have at
+most 1000 such addresses per blockchain requested within the last 30 days (counted from each address's last request;
+addresses of registered descriptors are not counted); new ones beyond answer 409 `TooManyAddresses` and are not
+added. An address the wallet no longer asks for leaves the count after 30 days. Everything of the answer, `outgoing` included, is read in one
+read-only snapshot of the database, so balances, outputs, history, and tip are of one moment. Response 200:
 
 - `balance`: `{ confirmed, unconfirmed, total }`. `unconfirmed` is negative while a spend is in the mempool.
-- `addresses[]`: `{ address, confirmed, unconfirmed, total, txCount, used }`. Gap-limit discovery stays on the device:
-  it derives the next batch until it sees 20 consecutive addresses with `used: false`.
-- `utxos[]`: `{ txid, vout, value, address, confirmed, height, confirmations }`, unconfirmed first. A zero-value UTXO is
+- `addresses[]`: `{ address, confirmed, unconfirmed, total, txCount, used, syncing }`.
+- `syncedAt`: once every address is synced, the time the sync service last confirmed the chain tip (ISO); null while
+  an address is not synced yet. A synced address stays current through its Electrum subscription: the sync service
+  reads it again when a payment changes it, not at every block.
+- `complete`: true when every address is synced, the sync service confirmed the tip within the last 60 seconds, and
+  the chain index is at most 2 blocks behind its node; false while addresses sync, the index catches up, or the sync
+  service is down. The answer is then the last synced state.
+- `utxos[]`: `{ txid, vout, value, address, confirmed, height, confirmations }`, unconfirmed first. An input of a
+  `queued` or `broadcast` transaction of `outgoing` is left out until the chain sync shows its spend; `balance` stays the
+  chain's. A zero-value UTXO is
   listed with `value: 0`; it is valid on chain, anyone can send one to a known address, and prepare never spends it.
 - `history[]`: `{ txid, confirmed, height, time, confirmations, netAmount, fee, direction }`, unconfirmed first, then
   newest first. `netAmount` is what the given addresses received minus what they spent, so an outgoing payment
   includes its fee. `direction` is `incoming`, `outgoing`, or `self`. `fee` is the whole transaction fee.
-- `tipHeight`, `historyLimit`, and `historyComplete`. History is bounded, not paginated: it holds each address's first
-  Esplora page (25 confirmed plus the unconfirmed transactions), merged and cut at `historyLimit`. `historyComplete` is
-  `false` when older transactions exist.
+- `tipHeight` (the tip of the chain index), `historyLimit`, and `historyComplete`. History is bounded, not paginated:
+  the newest `historyLimit` transactions of the addresses are read. `historyComplete` is `false` when older
+  transactions exist.
 - `outgoing[]`: the wallet account's submitted transactions of this blockchain (from the database), those not final
   yet and those that became final in the last 7 days, newest first, at most 50: `{ txid, prepareId, status, amount,
 fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, reason }`. `status` is `queued` (the
@@ -352,17 +398,25 @@ fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, re
 
 Errors:
 
-- 400 `BadRequest`: `addresses` missing or not an array of strings; `historyLimit` not a number (including `null`).
+- 400 `BadRequest`: `addresses` not an array of strings (including `null`); `historyLimit` not a number (including
+  `null`).
 - 400 `AddressInvalid`: no address, more than 50, or one that is not P2WPKH on the network (including a wrong length).
 - 400 `HistoryLimitInvalid`: `historyLimit` not an integer from 1 to 100 (for example `0`, `101`, `1.5`).
-- 404 `EsploraNotConfigured`: unknown or unconfigured `:blockchain`.
-- 502 `OutboundRequestFailed`: Esplora failed or answered something malformed.
+- 404 `DescriptorNotRegistered`: no `addresses` and no registered descriptor.
+- 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
+- 409 `TooManyAddresses`: the new addresses would take the wallet account over 1000 addresses of the blockchain
+  requested within the last 30 days.
+- 429 `AccountRateLimited`: the account sent 60 requests in the last minute to this instance. Every request that
+  passes the session check and the JSON type check uses this budget (a sliding window kept in the memory of each
+  running instance), also one that is then refused.
 
 ### `POST balance-history`
 
-The total balance of the given addresses over time, valued in fiat, for the wallet chart. Request:
-`{ "addresses": string[1..50], "currency": "chf" | "eur" | "usd", "period": "1d" | "1w" | "1m" | "1y" | "all" }`.
-`addresses` follows the rules of `account` (P2WPKH on the network, duplicates merged). Response 200:
+The total balance of the wallet over time, valued in fiat, for the wallet chart. Request:
+`{ "addresses"?: string[1..50], "currency": "chf" | "eur" | "usd", "period": "1d" | "1w" | "1m" | "1y" | "all" }`.
+`addresses` follows the rules of `account` (P2WPKH on the network, duplicates merged); without `addresses` the
+history is of the addresses of the registered descriptors (`POST descriptor`). Given addresses the sync service does
+not watch yet are added for it, as in `account`. Response 200:
 
 ```json
 {
@@ -370,85 +424,74 @@ The total balance of the given addresses over time, valued in fiat, for the wall
   "currency": "chf",
   "period": "1m",
   "testValue": false,
+  "syncedAt": "2026-12-01T12:00:00.000Z",
   "complete": true,
+  "pricesSyncedAt": "2026-12-01T11:40:00.000Z",
+  "pricesStale": false,
   "points": [{ "time": 1764288000, "btc": "150000", "fiat": 108.77 }]
 }
 ```
 
-- `points[]`: at most 120 points, oldest first, evenly spaced in time from the first point to now. The first point is
-  the period start, or later when the history is incomplete (`complete` is `false`, see below). `time` is Unix
-  seconds, `btc` the balance in sats as a decimal string, `fiat` that balance valued at the BTC price at `time` (the
-  last price at or before it from the price history of the same currency and period, see "BTC price history", or
-  the first price of that series when `time` is older than it), rounded to 2 decimals. The first price can lie
-  slightly after the first point for `1d` and `1w` (the source's series starts a little after `now - period`), and
-  for `all` it values every point before the source's series starts. For `all`, the points start at the oldest
-  transaction only when every transaction of every address was read (`complete` is `true`), and at the first price
-  when the addresses have no transaction. When an address has unread transactions (the history is capped or Esplora
-  answered a short page), they do not start at the oldest transaction read but at the time from which the balance is
-  known exactly: the block time of the last transaction read (the oldest by height) plus 3 hours, see below. Then
-  `complete` is `false`.
+- `points[]`: at most 120 points, oldest first, evenly spaced in time from the period start to now (for `all`: from
+  the oldest confirmed transaction, or from the first price when the addresses have none). `time` is Unix seconds,
+  `btc` the balance in sats as a decimal string, `fiat` that balance valued at the BTC price at `time` (the last price
+  at or before it from the price history of the same currency and period, see "BTC price history", or the first price
+  of that series when `time` is older than it), rounded to 2 decimals.
 - The balance is reconstructed backwards from the current one: at a time before now it is the confirmed balance minus
-  the net change of every confirmed transaction with a later block time. The last point (now) is the confirmed plus
-  unconfirmed balance, like `balance.total` of `account`; unconfirmed transactions appear only there. Block times are
-  not strictly ordered by height, so a short negative dip that this can give is shown as 0.
-- History is read per address from Esplora `address/:address/txs/chain` (newest block first), 25 confirmed
-  transactions per page, until every transaction is read, at most 4 pages (100 transactions) per address. Paging never
-  stops at a block time: block times are not ordered by height, so an older page can still hold a transaction inside
-  the period. When an address has unread transactions, they lie in blocks not above the last transaction read (the
-  oldest block read, by height), whose times are assumed to be at most 3 hours later than the block time of that
-  last transaction (a block may be 2 hours ahead of the network time and only needs to be later than the median of
-  the 11 blocks before it). The earliest block time read is not used: it can belong to a newer block. The balance is
-  then exact from the block time of the last transaction read plus 3 hours on (when several addresses have unread
-  transactions, from the latest of these times): when this lies after the period start (always for `all`), the points
-  start there and `complete` is `false`; otherwise `complete` is `true`.
-- The balances (`address/:address`) and the transactions of all addresses must come from one wallet state, or a
-  transaction that touches two wallet addresses (for example a transfer between them) would be counted in no balance
-  or in both: a confirmed one would shift every past point, an unconfirmed one (which leaves the chain tip as it is)
-  the last point. The chain tip (`blocks/tip/hash`) is read before and after all addresses, and after the
-  transactions of all addresses the balances of every address are read again, both the confirmed (`chain_stats`) and
-  the unconfirmed part (`mempool_stats`). The read is used only when the tip and every balance are unchanged: every
-  first balance read then ends before any second one starts, so the wallet held exactly these balances at one moment.
-  Otherwise (a block arrived or replaced the tip, or a transaction entered or left the mempool), every address is read
-  once more. When anything changes again, the answer is 502 `OutboundRequestFailed`.
+  the net change of every confirmed transaction with a later block time. A transaction between two wallet addresses
+  counts once, with its fee as its change. The last point (now) is the confirmed plus unconfirmed balance, like
+  `balance.total` of `account`; unconfirmed transactions appear only there. Block times are not strictly ordered by
+  height, so a short negative dip that this can give is shown as 0.
+- Everything comes from the database, read in one read-only snapshot: the balances (`btc_watched_address`), the
+  transactions (`btc_address_transaction`), and the price series (`price_point`) are of one moment, also while the
+  sync service writes. Nothing is asked outside the database.
+- `syncedAt` and `complete` as in `account`: `complete` is `false` while an address is not synced (a new one is
+  answered with what is known, at first nothing), while the tip is older than 60 seconds or the chain index more than
+  2 blocks behind its node, or while a confirmed transaction has no block time yet (it is then left out).
+- `pricesSyncedAt` is when the sync service last wrote the price series of `currency` and `period`, and `pricesStale`
+  is `true` once that series is older than its limit for the period (the same limits and values as `freshness` of
+  "BTC price history"). A stale series is still used for `fiat`; `complete` is about the chain only.
 - `testValue` is `true` on `BitcoinTestnet4` and `BitcoinRegtest`: their coins have no market value, and `fiat` uses
   the BTC mainnet price. It is `false` on `Bitcoin`.
 - The answer carries `Cache-Control: no-store`.
 
-One request can cost about 600 Esplora requests: two attempts, each reading for 50 addresses the stats, up to 4
-pages, and the stats again, plus the chain tip before and after. Each wallet account may therefore send 10 requests
-per minute (a sliding window); the next one answers 429 `BalanceHistoryRateLimited` without any Esplora or price
-request. The budget is kept in the memory of each running instance, so with several instances an account can get up
-to 10 per minute from each, and it starts empty after a restart. Every request that passes the session check and the
-JSON type check uses the budget, also one that is then refused with 400 or 404.
+Each wallet account may send 10 requests per minute (a sliding window); the next one answers 429
+`BalanceHistoryRateLimited` before any database read. The budget is kept in the memory of each running instance, so
+with several instances an account can get up to 10 per minute from each, and it starts empty after a restart. Every
+request that passes the session check and the JSON type check uses the budget, also one that is then refused with 400
+or 404.
 
-The checks run in this order: the per-account budget, blockchain, `addresses`, `currency`, `period`, price history
-source; only then are Esplora and the price history source asked. A failure of either answers an error and no points.
+The checks run in this order: the per-account budget, blockchain, `addresses`, `currency`, `period`; then the
+database: the registered descriptors when no `addresses` are given, the stored price series. A failure answers an
+error and no points.
 
 Errors:
 
-- 400 `BadRequest`: `addresses` missing or not an array of strings; `currency` or `period` missing or not a string
-  (including `null`).
+- 400 `BadRequest`: `addresses` not an array of strings (including `null`); `currency` or `period` missing or not a
+  string (including `null`).
 - 400 `AddressInvalid`: as for `account`.
 - 400 `CurrencyInvalid`: `currency` is not exactly `chf`, `eur`, or `usd`.
 - 400 `PeriodInvalid`: `period` is not exactly `1d`, `1w`, `1m`, `1y`, or `all`.
-- 404 `EsploraNotConfigured`: unknown or unconfigured `:blockchain`.
+- 404 `DescriptorNotRegistered`: no `addresses` and no registered descriptor.
+- 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
+- 409 `TooManyAddresses`: as for `account`.
 - 429 `BalanceHistoryRateLimited`: the account sent 10 requests in the last minute to this instance.
-- 502 `OutboundRequestFailed`: Esplora or the price history source failed or answered something malformed (also a
-  confirmed transaction without a block time, or an address whose confirmed state changed during both reads).
-- 503 `PriceSourceNotConfigured`: see `WALLET_PRICE_HISTORY_URL`; answered before any Esplora request.
+- 503 `PricesNotSynced`: the price series is not in the database yet.
 
 ### `GET fees`
 
-Response 200: `{ blockchain, source, unit: "sat/vB", rates: { fast, normal, slow } }`. Rates are integers taken from
-Esplora `fee-estimates` for the targets 1, 6, and 144 blocks (the next target above, or the largest present), rounded
-up after subtracting 0.05 sat/vB (`ceil(rate - 0.05)`, no further rounding: 1.05 gives 1, 1.0501 gives 2), at least 1,
-and with `fast >= normal >= slow`.
+Response 200: `{ blockchain, source, unit: "sat/vB", rates: { fast, normal, slow }, syncedAt, stale }`. Rates are
+integers taken from the node's estimates that the sync service stores (`btc_fee_estimate`) for the targets 1, 6, and
+144 blocks (the next target above, or the largest present), rounded up after subtracting 0.05 sat/vB
+(`ceil(rate - 0.05)`, no further rounding: 1.05 gives 1, 1.0501 gives 2), at least 1, and with
+`fast >= normal >= slow`. `source` is `sync`; `syncedAt` is when they were stored, and `stale` is true when that is
+more than 2 minutes ago.
 
-When Esplora answers with no estimate (regtest usually answers `{}`), `BitcoinTestnet4` and `BitcoinRegtest` use the
-fallback `{ fast: 3, normal: 2, slow: 1 }` with `source: "fallback"`, outside `prd` only. `Bitcoin` has no fallback in any
+When there is no estimate (regtest usually has none), `BitcoinTestnet4` and `BitcoinRegtest` use the fallback
+`{ fast: 3, normal: 2, slow: 1 }` with `source: "fallback"`, outside `prd` only. `Bitcoin` has no fallback in any
 environment and nothing has one on `prd`: those answer 503 `FeeEstimatesUnavailable`.
 
-Errors: 404 `EsploraNotConfigured` (unknown or unconfigured `:blockchain`); 502 `OutboundRequestFailed`; 503
+Errors: 404 `EsploraNotConfigured` (unknown `:blockchain`, or `BitcoinRegtest` on `prd`); 503
 `FeeEstimatesUnavailable`.
 
 ### `POST prepare`
@@ -528,6 +571,7 @@ Errors:
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet, or a stored previous transaction
   does not match its output.
+- 409 `TooManyAddresses`: as for `account` (prepare asks the sync service to watch its addresses as well).
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`, `PsbtTooLarge` (the
   UTXOs that can be used within the bound on previous transactions cannot pay the amount).

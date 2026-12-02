@@ -1,13 +1,10 @@
 import { Module } from '@nestjs/common';
-import { WalletConfigModule } from '../config/config.module';
-import { OutboundModule } from '../outbound/outbound.module';
+import { ChainModule } from '../bitcoin/chain/chain.module';
 import { ProxyController } from './proxy.controller';
-import { ProxyService } from './proxy.service';
 
+/** The public Esplora paths, answered from the database (docs/sync-migration-plan.md, step 3); nothing is forwarded. */
 @Module({
-  imports: [OutboundModule, WalletConfigModule],
+  imports: [ChainModule],
   controllers: [ProxyController],
-  providers: [ProxyService],
-  exports: [ProxyService],
 })
 export class ProxyModule {}
