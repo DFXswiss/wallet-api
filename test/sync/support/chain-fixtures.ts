@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { HDKey } from '@scure/bip32';
 import * as btc from '@scure/btc-signer';
 import { REGTEST_PARAMS } from '../../../src/bitcoin/bitcoin-network';
-import { descriptorChecksum } from '../../../src/sync/bitcoin/descriptor';
+import { descriptorChecksum } from '../../../src/bitcoin/chain/wallet-descriptor';
 
 const sha256d = (data: Buffer) => createHash('sha256').update(createHash('sha256').update(data).digest()).digest();
 

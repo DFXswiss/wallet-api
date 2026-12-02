@@ -1,25 +1,23 @@
-import { ConfigService } from '@nestjs/config';
+import { PricePoint } from '../src/prices/price-history';
 import { PriceHistoryService } from '../src/prices/price-history.service';
-import { SafeFetchService } from '../src/outbound/safe-fetch.service';
-import { isolatedConfig } from './bitcoin-fixtures';
+import { PriceQuoteRow, PriceSeriesRows, PriceStore } from '../src/prices/price.store';
 
-export const HISTORY_TEMPLATE = 'https://prices.example.com/market_chart?vs_currency={currency}&days={days}';
-export const PRICE_HOSTS = 'prices.example.com';
-
-/** A CoinGecko `market_chart` body with `count` points `stepSeconds` apart from `startSeconds`, prices 100, 101, …. */
-export function marketChart(count: number, startSeconds = 1_700_000_000, stepSeconds = 300) {
-  const prices = Array.from({ length: count }, (_, index) => {
-    const ms = (startSeconds + index * stepSeconds) * 1000;
-    return [ms, 100 + index];
-  });
-  return { prices, market_caps: [], total_volumes: [] };
+/** `count` points `stepSeconds` apart from `startSeconds`, prices 100, 101, …. */
+export function pricePoints(count: number, startSeconds = 1_700_000_000, stepSeconds = 300): PricePoint[] {
+  return Array.from({ length: count }, (_, index) => ({
+    time: startSeconds + index * stepSeconds,
+    price: 100 + index,
+  }));
 }
 
-export function historyConfig(values: Record<string, string | undefined> = {}): ConfigService {
-  return isolatedConfig({ WALLET_PRICE_HISTORY_URL: HISTORY_TEMPLATE, WALLET_PRICE_HOSTS: PRICE_HOSTS, ...values });
+/** A PriceStore stub: `series` answers the given rows (or null), `quotes` the given quotes. */
+export function priceStore(series: PriceSeriesRows | null = null, quotes: PriceQuoteRow[] = []) {
+  return {
+    series: jest.fn(async () => series),
+    quotes: jest.fn(async () => quotes),
+  };
 }
 
-/** A PriceHistoryService whose SafeFetchService is replaced by `fetchJson`. */
-export function historyService(fetchJson: jest.Mock, values: Record<string, string | undefined> = {}) {
-  return new PriceHistoryService(historyConfig(values), { fetchJson } as unknown as SafeFetchService);
+export function historyService(store: ReturnType<typeof priceStore>): PriceHistoryService {
+  return new PriceHistoryService(store as unknown as PriceStore);
 }

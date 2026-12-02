@@ -9,6 +9,7 @@ const migrations = [
   'src/migrations/1797000000000-SyncJobState.ts',
   'src/migrations/1797000100000-BitcoinSync.ts',
   'src/migrations/1797000700000-SparkWallet.ts',
+  'src/migrations/1798000000000-PriceSync.ts',
 ];
 const files = [
   ...migrations,
@@ -58,6 +59,8 @@ describe('wallet schema safety', () => {
       'btc_transaction',
       'btc_address_transaction',
       'btc_utxo',
+      'price_quote',
+      'price_point',
       'spark_session',
       'spark_wallet_state',
       'spark_sign_request',

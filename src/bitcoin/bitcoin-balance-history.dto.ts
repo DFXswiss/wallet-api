@@ -1,20 +1,25 @@
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsArray, IsString } from 'class-validator';
+import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import { MAX_HISTORY_POINTS, PRICE_HISTORY_CURRENCIES, PRICE_HISTORY_PERIODS } from '../prices/price-history';
 import { MAX_WALLET_ADDRESSES } from './bitcoin-limits';
 
 // The decorators check only JSON type and presence (400 `BadRequest`). Count, format, and allowed values are checked
-// by BitcoinBalanceHistoryService, which answers `AddressInvalid`, `CurrencyInvalid`, and `PeriodInvalid`.
+// by ChainBalanceHistoryService, which answers `AddressInvalid`, `CurrencyInvalid`, and `PeriodInvalid`.
 export class BitcoinBalanceHistoryRequestDto {
-  @ApiProperty({
-    description: 'BIP-84 receive and change addresses derived by the device (P2WPKH on the route network).',
+  @ApiPropertyOptional({
+    description:
+      'BIP-84 receive and change addresses derived by the device (P2WPKH on the route network). Without addresses the ' +
+      'history is of the addresses of the registered descriptors (`POST descriptor`); 404 `DescriptorNotRegistered` ' +
+      'when there is none.',
     type: [String],
     minItems: 1,
     maxItems: MAX_WALLET_ADDRESSES,
   })
+  @IsAbsentOr()
   @IsArray()
   @IsString({ each: true })
-  addresses: string[];
+  addresses?: string[];
 
   @ApiProperty({ enum: PRICE_HISTORY_CURRENCIES })
   @IsString()
@@ -51,8 +56,32 @@ export class BitcoinBalanceHistoryResponseDto {
   })
   testValue: boolean;
 
-  @ApiProperty({ description: 'False when the history was capped and `points` start later than the period.' })
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description:
+      'Once every address is synced, the time the sync service last confirmed the chain tip (ISO); null before.',
+  })
+  syncedAt: string | null;
+
+  @ApiProperty({
+    description:
+      'True when every address is synced at the current tip and the chain index is at most 2 blocks behind its node. ' +
+      'False while addresses sync or the index catches up; the points are then of the last synced state.',
+  })
   complete: boolean;
+
+  @ApiProperty({
+    description: 'When the sync service last wrote the price series of `currency` and `period` (ISO).',
+  })
+  pricesSyncedAt: string;
+
+  @ApiProperty({
+    description:
+      'True once the price series is older than its limit for the period (as `freshness.stale` of ' +
+      '`prices/btc/history`); `fiat` is then valued with the last synced series.',
+  })
+  pricesStale: boolean;
 
   @ApiProperty({ type: [BitcoinBalancePointDto], description: `At most ${MAX_HISTORY_POINTS} points, oldest first.` })
   points: BitcoinBalancePointDto[];

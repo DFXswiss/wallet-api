@@ -11,7 +11,7 @@ import { BitcoinSendStore } from '../../../src/bitcoin/bitcoin-send.store';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { DEFAULT_BROADCAST_SETTINGS } from '../../../src/sync/bitcoin/bitcoin-broadcaster';
 import { bitcoinModule } from '../../../src/sync/bitcoin/bitcoin-module';
-import { descriptorChecksum } from '../../../src/sync/bitcoin/descriptor';
+import { descriptorChecksum } from '../../../src/bitcoin/chain/wallet-descriptor';
 import { ElectrumClient, socketConnector } from '../../../src/sync/bitcoin/electrum-client';
 import { SyncDatabase } from '../../../src/sync/database';
 import { RunningSync, coreModule, startSync } from '../../../src/sync/sync-app';

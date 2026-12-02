@@ -69,6 +69,9 @@ const ALLOWED_PACKAGES = new Set([
   '@nestjs/jwt',
   '@nestjs/swagger',
   '@nestjs/typeorm',
+  // BIP-32 key derivation (pure computation, depends only on @noble/curves, @noble/hashes, @scure/base): the
+  // descriptor check of `POST descriptor` (src/bitcoin/chain/wallet-descriptor.ts, step 3).
+  '@scure/bip32',
   '@scure/btc-signer',
   '@simplewebauthn/server',
   'class-validator',

@@ -2,6 +2,7 @@ import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/commo
 import { DataSource, EntityManager } from 'typeorm';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
 import { PREPARE_RETENTION_MS, PREPARE_SWEEP_INTERVAL_MS } from './bitcoin-limits';
+import { requestWatchedAddresses } from './chain/chain.store';
 
 /** Advisory lock of the prepared payments of one wallet account (the cap of live prepares). */
 export const BITCOIN_PREPARE_ADVISORY_LOCK = 481201003;
@@ -279,22 +280,20 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Asks the sync service to watch the addresses (a new row, or `last_requested_at` of a known one) and answers the
-   * sync status of each.
+   * sync status of each. Answers `undefined` and writes nothing when the new addresses would take the wallet account
+   * over `cap` requested addresses of the blockchain, under the same lock and count as the read routes
+   * (`ChainStore.requestAddresses`). The rows are written in address order, so overlapping requests cannot deadlock.
    */
   async watch(
     blockchain: string,
     walletAccountId: string,
     addresses: readonly string[],
-  ): Promise<Map<string, WatchedStatus>> {
-    const rows: { address: string; status: WatchedStatus }[] = await this.dataSource.query(
-      `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "first_requested_at",
-         "last_requested_at")
-       SELECT $1, address, $2, now(), now() FROM unnest($3::text[]) AS address
-       ON CONFLICT ("blockchain", "address") DO UPDATE SET "last_requested_at" = now()
-       RETURNING "address", "status"`,
-      [blockchain, walletAccountId, addresses],
+    cap: number,
+  ): Promise<Map<string, WatchedStatus> | undefined> {
+    const rows = await this.dataSource.transaction((manager) =>
+      requestWatchedAddresses(manager, blockchain, walletAccountId, addresses, cap),
     );
-    return new Map(rows.map((row) => [row.address, row.status]));
+    return rows && new Map(rows.map((row) => [row.address, row.status]));
   }
 
   /** Unexpired, unsubmitted prepared payments of the account, read without a lock (for an early refusal). */
@@ -345,15 +344,16 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
 
   /**
    * The account's outgoing transactions of the blockchain that are not final yet, and those that became final within
-   * `recentMs`, newest first.
+   * `recentMs`, newest first. Read on `runner` when given (the read snapshot of `account`).
    */
   async outgoingOfAccount(
     walletAccountId: string,
     blockchain: string,
     recentMs: number,
     limit: number,
+    runner: Runner = this.dataSource,
   ): Promise<OutgoingRow[]> {
-    return this.dataSource.query(
+    return runner.query(
       `SELECT ${OUTGOING_COLUMNS} FROM "btc_outgoing_transaction"
        WHERE "wallet_account_id" = $1 AND "blockchain" = $2
          AND ("status" IN ('queued', 'broadcast')

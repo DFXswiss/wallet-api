@@ -22,15 +22,34 @@ export const PREPARE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 export const MAX_LIVE_PREPARES = 20;
 
 /**
- * `balance-history` requests per wallet account and minute, in each running instance. One request can cost about 600
- * Esplora requests: two attempts, each reading for 50 addresses the stats, up to 4 pages, and the stats again (300),
- * plus the chain tip before and after. The chart loads once per period switch, so 10 per minute serves a person and
- * caps one account at roughly 6,000 upstream requests per minute and instance.
+ * `balance-history` requests per wallet account and minute, in each running instance. One request reads the whole
+ * history of up to 50 addresses and a price series from the database in one snapshot. The chart loads once per period
+ * switch, so 10 per minute serves a person and bounds the database work one account can cause.
  */
 export const BALANCE_HISTORY_REQUESTS_PER_WINDOW = 10;
 export const BALANCE_HISTORY_WINDOW_MS = 60 * 1000;
 /** Accounts tracked by the balance-history limiter of one instance; the least recently used one is dropped beyond. */
 export const BALANCE_HISTORY_LIMITER_MAX_ACCOUNTS = 100_000;
+
+/**
+ * `account` requests per wallet account and minute, in each running instance. The app reads the account when the
+ * wallet opens and while a payment is pending; one per second serves that and bounds the database reads and the
+ * address requests one account can cause.
+ */
+export const ACCOUNT_REQUESTS_PER_WINDOW = 60;
+export const ACCOUNT_WINDOW_MS = 60 * 1000;
+/** Accounts tracked by the account limiter of one instance; the least recently used one is dropped beyond. */
+export const ACCOUNT_LIMITER_MAX_ACCOUNTS = 100_000;
+
+/**
+ * Addresses a wallet account may ask the sync service to watch per blockchain through `account`, `balance-history`,
+ * and `prepare` within {@link REQUESTED_ADDRESSES_WINDOW_DAYS} (the addresses of registered descriptors are not
+ * counted). Every watched address is a subscription at DFX's Electrum index, so the table cannot be filled quickly from
+ * outside; a wallet with 50 addresses per request stays far below it. An address counts from its last request, so a
+ * long-lived wallet is never locked out: addresses it stopped asking for leave the count after the window.
+ */
+export const MAX_REQUESTED_ADDRESSES_PER_ACCOUNT = 1_000;
+export const REQUESTED_ADDRESSES_WINDOW_DAYS = 30;
 
 /**
  * Bytes (without witness data) of the previous transactions one prepare puts into the PSBT (`nonWitnessUtxo`),
@@ -62,6 +81,3 @@ export const PREPARE_REQUESTS_PER_WINDOW = 10;
 export const PREPARE_WINDOW_MS = 60 * 1000;
 /** Accounts tracked by the prepare limiter of one instance; the least recently used one is dropped beyond. */
 export const PREPARE_LIMITER_MAX_ACCOUNTS = 100_000;
-
-/** Parallel Esplora requests per wallet request (the account view until step 3). */
-export const ESPLORA_CONCURRENCY = 4;

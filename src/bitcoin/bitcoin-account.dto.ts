@@ -8,15 +8,19 @@ import { BitcoinOutgoingDto } from './bitcoin-submit.dto';
 // The decorators check only JSON type and presence (400 `BadRequest`). Count, format, and range are checked by
 // BitcoinService, which answers the documented codes (`AddressInvalid`, `HistoryLimitInvalid`).
 export class BitcoinAccountRequestDto {
-  @ApiProperty({
-    description: 'BIP-84 receive and change addresses derived by the device (P2WPKH on the route network).',
+  @ApiPropertyOptional({
+    description:
+      'BIP-84 receive and change addresses derived by the device (P2WPKH on the route network). Without addresses the ' +
+      'account answers from the addresses of the registered descriptors (`POST descriptor`); 404 ' +
+      '`DescriptorNotRegistered` when there is none.',
     type: [String],
     minItems: 1,
     maxItems: MAX_WALLET_ADDRESSES,
   })
+  @IsAbsentOr()
   @IsArray()
   @IsString({ each: true })
-  addresses: string[];
+  addresses?: string[];
 
   @ApiPropertyOptional({ minimum: 1, maximum: MAX_HISTORY_LIMIT, default: DEFAULT_HISTORY_LIMIT, type: 'integer' })
   @IsAbsentOr()
@@ -44,6 +48,11 @@ export class BitcoinAddressViewDto extends BitcoinBalanceDto {
 
   @ApiProperty({ description: 'True when the address has history. The device runs gap-limit discovery with it.' })
   used: boolean;
+
+  @ApiProperty({
+    description: 'True while the sync service has not synced the address yet (new, rolled back, failed).',
+  })
+  syncing: boolean;
 }
 
 export class BitcoinUtxoDto {
@@ -119,6 +128,21 @@ export class BitcoinAccountResponseDto {
 
   @ApiProperty({ description: 'False when older transactions exist that are not in `history`.' })
   historyComplete: boolean;
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description:
+      'Once every address is synced, the time the sync service last confirmed the chain tip (ISO); null before.',
+  })
+  syncedAt: string | null;
+
+  @ApiProperty({
+    description:
+      'True when every address is synced at the current tip and the chain index is at most 2 blocks behind its node. ' +
+      'False while addresses sync or the index catches up; the answer is then the last synced state.',
+  })
+  complete: boolean;
 
   @ApiProperty({
     type: [BitcoinOutgoingDto],

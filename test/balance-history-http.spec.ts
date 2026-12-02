@@ -3,15 +3,16 @@ import { Test } from '@nestjs/testing';
 import { json } from 'express';
 import { SessionAccountService } from '../src/auth/session-account.service';
 import { SessionGuard } from '../src/auth/session.guard';
+import { ConfigService } from '@nestjs/config';
 import { BalanceHistoryLimiter } from '../src/bitcoin/balance-history-limiter';
 import { BitcoinBalanceHistoryController } from '../src/bitcoin/bitcoin-balance-history.controller';
 import { BALANCE_HISTORY_REQUESTS_PER_WINDOW } from '../src/bitcoin/bitcoin-limits';
-import { BitcoinBalanceHistoryService } from '../src/bitcoin/bitcoin-balance-history.service';
 import { BitcoinFamilyGuard } from '../src/bitcoin/bitcoin-family.guard';
+import { ChainBalanceHistoryService } from '../src/bitcoin/chain/chain-balance-history.service';
+import { ChainStore } from '../src/bitcoin/chain/chain.store';
 import { walletError } from '../src/common/wallet-error';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../src/config/wallet-families';
-import { balanceSetup, stats } from './balance-history.fixtures';
 import { CHANGE, RECEIVE } from './bitcoin-service.fixtures';
 import { allFamiliesOff, allFamiliesOn } from './wallet-families.fixtures';
 
@@ -19,13 +20,51 @@ const VALID_TOKEN = 'valid-session-token';
 
 const error = (statusCode: number, code: string) => ({ statusCode, code, message: code });
 
+/**
+ * The real ChainBalanceHistoryService on a fake database: a synced tip, CHANGE synced with 2500 sats and RECEIVE
+ * with none, no transactions, and one stored price of 50 000. The service itself is tested on Postgres in
+ * test/chain/chain-balance-history.db-spec.ts.
+ */
+function databaseService() {
+  const answer = async (sql: string, params: unknown[] = []) => {
+    if (sql.includes('"price_point"')) {
+      return [{ time: 1, price: 50_000, synced_at: new Date(0) }];
+    }
+    if (sql.includes('FROM "btc_chain_tip"')) {
+      return [{ height: 100, hash: 'ab'.repeat(32), node_height: 100, synced_at: new Date() }];
+    }
+    if (sql.includes('FROM "btc_watched_address" w WHERE')) {
+      return (params[1] as string[]).map((address) => ({
+        address,
+        status: 'synced',
+        confirmed_balance: address === CHANGE ? '2500' : '0',
+        unconfirmed_balance: '0',
+        tx_count: '0',
+      }));
+    }
+    if (sql.includes('AS "unknown"')) {
+      return [{ requested: '0', unknown: '0' }];
+    }
+    return [];
+  };
+  const runner = { connect: async () => undefined, release: async () => undefined, query: jest.fn(answer) };
+  const db = {
+    query: jest.fn(answer),
+    createQueryRunner: () => runner,
+    transaction: (work: (manager: unknown) => Promise<unknown>) => work(db),
+  };
+  const config = { get: (key: string) => (key === 'ENVIRONMENT' ? 'stg' : undefined) } as unknown as ConfigService;
+  const service = new ChainBalanceHistoryService(config, new ChainStore(db));
+  return { service, queries: () => db.query.mock.calls.length + runner.query.mock.calls.length };
+}
+
 async function launch(families: WalletFamilies, service: unknown, accounts: unknown): Promise<INestApplication> {
   const moduleRef = await Test.createTestingModule({
     controllers: [BitcoinBalanceHistoryController],
     providers: [
       { provide: WalletFamilies, useValue: families },
       { provide: SessionAccountService, useValue: accounts },
-      { provide: BitcoinBalanceHistoryService, useValue: service },
+      { provide: ChainBalanceHistoryService, useValue: service },
       BalanceHistoryLimiter,
       SessionGuard,
       BitcoinFamilyGuard,
@@ -60,8 +99,8 @@ async function post(app: INestApplication, path: string, body: unknown, token: s
   };
 }
 
-// POST /v1/wallet/bitcoin/:blockchain/balance-history over HTTP with the real service (fake Esplora, stubbed price
-// history), the same guards as the other Bitcoin routes, and the global ValidationPipe and filter of src/main.ts.
+// POST /v1/wallet/bitcoin/:blockchain/balance-history over HTTP with the real service (fake database), the same guards
+// as the other Bitcoin routes, and the global ValidationPipe and filter of src/main.ts.
 describe('POST /v1/wallet/bitcoin/:blockchain/balance-history', () => {
   let app: INestApplication;
   let sessions = 0;
@@ -75,9 +114,7 @@ describe('POST /v1/wallet/bitcoin/:blockchain/balance-history', () => {
       return `account-${sessions}`;
     }),
   };
-  const context = balanceSetup({
-    routes: { [`address/${RECEIVE}`]: stats(0, 0), [`address/${CHANGE}`]: stats(2500, 0) },
-  });
+  const context = databaseService();
 
   beforeAll(async () => {
     app = await launch(allFamiliesOn(), context.service, accounts);
@@ -104,6 +141,9 @@ describe('POST /v1/wallet/bitcoin/:blockchain/balance-history', () => {
       period: '1m',
       testValue: true,
       complete: true,
+      // The fake series was written in 1970: answered, and flagged as too old.
+      pricesSyncedAt: '1970-01-01T00:00:00.000Z',
+      pricesStale: true,
     });
     expect(response.body.points).toHaveLength(120);
     expect(response.body.points[119]).toMatchObject({ btc: '2500', fiat: 1.25 });
@@ -144,12 +184,12 @@ describe('POST /v1/wallet/bitcoin/:blockchain/balance-history', () => {
   });
 
   it('answers 401 SessionRequired without a session', async () => {
-    const before = context.transport.request.mock.calls.length;
+    const before = context.queries();
     await expect(post(app, 'BitcoinRegtest/balance-history', body(), null)).resolves.toMatchObject({
       status: 401,
       body: error(401, 'SessionRequired'),
     });
-    expect(context.transport.request.mock.calls.length).toBe(before);
+    expect(context.queries()).toBe(before);
   });
 
   it('answers 401 SessionInvalid for an invalid session', async () => {

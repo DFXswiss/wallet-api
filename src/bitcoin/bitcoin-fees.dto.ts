@@ -16,14 +16,22 @@ export class BitcoinFeesResponseDto {
   blockchain: string;
 
   @ApiProperty({
-    enum: ['esplora', 'fallback'],
-    description: '`fallback` only on BitcoinTestnet4 and BitcoinRegtest outside prd, when Esplora has no estimate.',
+    enum: ['sync', 'fallback'],
+    description:
+      '`sync`: the estimates of the node, stored by the sync service. `fallback` only on BitcoinTestnet4 and ' +
+      'BitcoinRegtest outside prd, when there is no estimate.',
   })
-  source: 'esplora' | 'fallback';
+  source: 'sync' | 'fallback';
 
   @ApiProperty({ enum: ['sat/vB'] })
   unit: 'sat/vB';
 
   @ApiProperty({ type: BitcoinFeeRatesDto })
   rates: BitcoinFeeRatesDto;
+
+  @ApiProperty({ type: String, nullable: true, description: 'When the sync service stored the estimates (ISO).' })
+  syncedAt: string | null;
+
+  @ApiProperty({ description: 'True when the estimates are older than 2 minutes.' })
+  stale: boolean;
 }

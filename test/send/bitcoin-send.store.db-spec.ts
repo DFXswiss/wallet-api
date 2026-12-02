@@ -149,7 +149,10 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       VALUES ($1, $2, 'synced', now() - interval '1 day')`,
       [REGTEST, ADDRESS],
     );
-    const statuses = await store.watch(REGTEST, ACCOUNT, [ADDRESS, CHANGE]);
+    // Only CHANGE is new; a cap of 0 refuses it and writes nothing, a cap of 1 lets it in.
+    expect(await store.watch(REGTEST, ACCOUNT, [ADDRESS, CHANGE], 0)).toBeUndefined();
+    expect(await owner.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address"`)).toEqual([{ n: 1 }]);
+    const statuses = await store.watch(REGTEST, ACCOUNT, [CHANGE, ADDRESS], 1);
     expect(statuses).toEqual(
       new Map([
         [ADDRESS, 'synced'],
@@ -164,6 +167,8 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       { address: ADDRESS, wallet_account_id: null, fresh: true },
       { address: CHANGE, wallet_account_id: ACCOUNT, fresh: true },
     ]);
+    // Known addresses only: answered at any cap.
+    expect(await store.watch(REGTEST, ACCOUNT, [ADDRESS, CHANGE], 0)).toEqual(statuses);
   });
 
   it('leaves out outputs spent in the mempool, reserved by a live prepare, or by a queued or broadcast transaction', async () => {

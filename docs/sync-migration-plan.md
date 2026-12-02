@@ -1,7 +1,8 @@
 # Sync migration: inventory and plan
 
-This document belongs to [architecture-rule.md](architecture-rule.md). Part 1 lists every place that breaks the rule
-today, with file and line. Part 2 is the migration in steps, one pull request each.
+This document belongs to [architecture-rule.md](architecture-rule.md). Part 1 lists every place that broke the rule
+at the revisions below, with file and line. Part 2 is the migration in steps, one pull request each unless named
+otherwise (2.4).
 
 Line numbers refer to these revisions:
 
@@ -13,10 +14,11 @@ The checks of the rule report the same list on every run, see "How the rule is e
 
 ## Part 1: inventory
 
-### 1.1 How wallet-api goes out today
+### 1.1 How wallet-api went out
 
-Every outbound request of wallet-api leaves through two services of `src/outbound/`. Everything in 1.2 reaches one of
-them.
+At the revisions above, every outbound request of wallet-api left through two services of `src/outbound/`. Everything
+in 1.2 reached one of them. Steps 3 to 8 removed `src/proxy/proxy.service.ts` and `src/bitcoin/bitcoin-request.ts`;
+only `src/outbound/` itself is left, for step 9.
 
 | Place                                                                                   | Lines          | What                                                                                         |
 | --------------------------------------------------------------------------------------- | -------------- | -------------------------------------------------------------------------------------------- |
@@ -49,8 +51,9 @@ them.
 | E14 | `GET /v1/wallet/ens/address`                           | `src/ens/ens.controller.ts:10`                         | `ens.service.ts:43-56` → `rpc` 102-109 → `proxy.ethereumEthCall` (`proxy.service.ts:179-181`) → `evmRpc`                    | Ethereum JSON-RPC        |
 | E15 | `GET /v1/wallet/ens/name`                              | `src/ens/ens.controller.ts:15`                         | `ens.service.ts:58-82` (reverse, then forward check 77) → `rpc` 102-109 → `evmRpc`                                          | Ethereum JSON-RPC        |
 
-The endpoint test reproduces each row: E1 to E15 are the 15 entries of `KNOWN_ENDPOINT_VIOLATIONS` in
-`test/architecture/known-violations.ts`, each with the step that removes it.
+The endpoint test reproduced each row: E1 to E15 were the 15 entries of `KNOWN_ENDPOINT_VIOLATIONS` in
+`test/architecture/known-violations.ts`, each with the step that removes it. Steps 2 to 8 removed all of them; the
+list is empty, and the test now proves for every route that it reaches nothing outside the database.
 
 Endpoints that already follow rule 2 (green in the same test): `GET health`, `GET config`, `GET chains`,
 `GET lists/:id`, the passkey ceremonies (`register/*`, `authenticate/*`, `revoke/*`, `GET credentials`),
@@ -343,7 +346,7 @@ more; its index is not used.
 | `btc_utxo`                 | `blockchain`, `txid`, `vout`              | `address`, `value`, `script`, `block_height` (null in the mempool), `spent_by_txid`, `synced_at`                                                                                                                                                                                                              | sync                                   |
 | `btc_outgoing_transaction` | `id`; unique `blockchain`, `txid`         | `prepare_id`, `wallet_account_id`, `raw_hex`, `inputs` (the reserved outpoints), `amount`, `fee`, `destination`, `status` (`queued`, `broadcast`, `rejected`, `failed`, `confirmed`), `attempts`, `next_attempt_at`, `last_error`, `broadcast_at`, `confirmed_at`, `block_height`, `created_at`, `updated_at` | api inserts; sync updates the status   |
 | `price_quote`              | `asset`, `currency`                       | `price`, `source_time`, `synced_at`                                                                                                                                                                                                                                                                           | sync                                   |
-| `price_point`              | `asset`, `currency`, `resolution`, `time` | `price`                                                                                                                                                                                                                                                                                                       | sync                                   |
+| `price_point`              | `asset`, `currency`, `resolution`, `time` | `price`, `synced_at`                                                                                                                                                                                                                                                                                          | sync                                   |
 | `external_lookup`          | `kind`, `key`                             | `status` (`pending`, `resolved`, `not_found`, `failed`), `result` (jsonb), `error_code`, `requested_at`, `resolved_at`, `expires_at`, `request_count`                                                                                                                                                         | api requests; sync resolves            |
 
 Existing tables stay as they are: `wallet_account`, `passkey_credential`, `passkey_challenge`, `passkey_address`,
@@ -369,28 +372,33 @@ are opened together with it and released after it.
 | 4    | wallet-api                   | Price sync (`price_quote`, `price_point`), `prices` and `prices/btc/history` from the database.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | E10, E11            |
 | 5    | wallet-api                   | `balance-history` from the database (needs 3 and 4).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | E9                  |
 | 6    | wallet-api (+ packages, app) | Sending through the database: `prepare` from `btc_utxo` and `btc_transaction` with reservation, `submit` into `btc_outgoing_transaction`, the broadcaster over Electrum `blockchain.transaction.broadcast`, status in `account`; `POST esplora/:blockchain/tx` removed. packages: `BitcoinSend` handles `queued`; app: shows a queued payment.                                                                                                                                                                                                                                                                                                                                                         | E3, E7, E8          |
-| 7    | wallet-api                   | Lookups through `external_lookup`: LNURL, Lightning address, ENS forward and reverse; the SSRF checks of `SafeFetchService` move into the sync service.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | E12 to E15          |
+| 7a   | wallet-api                   | Lookups switched off until their sync exists: LNURL, Lightning address, ENS forward and reverse answer 403 `LookupDisabled` (`walletLookups` per environment). `SafeFetchService` keeps no user in the API process; step 9 moves it with `src/outbound/` into the sync service.                                                                                                                                                                                                                                                                                                                                                                                                                        | E12 to E15          |
+| 7b   | wallet-api                   | Lookups through `external_lookup`: the sync service resolves LNURL, Lightning address, ENS forward and reverse with the SSRF checks of `SafeFetchService`; the routes answer from the table, and `walletLookups` may be switched on.                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | -                   |
 | 8    | wallet-api                   | EVM JSON-RPC passthrough removed (EVM is off everywhere).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | E4                  |
 | 9    | wallet-api                   | The API process without a network client: `src/outbound/` moves to `src/sync/`, `OutboundModule` leaves `AppModule`, `ProxyService` keeps no outbound code. The known-violation lists of wallet-api are empty and removed; the architecture checks become part of `npm test`.                                                                                                                                                                                                                                                                                                                                                                                                                          | the static findings |
 | 10   | packages                     | `@dfx.swiss/wallet` without other data paths: `EsploraClient`, `DfxData`, `PricePolicy`, `Blocklists.refresh` over `WalletDataApi`, and `PasskeyAuth` removed or rebuilt on `WalletApi`; `WalletDataApi`/`EsploraApi` and `PasskeyApi` of `@dfx.swiss/core` removed after their last user. Breaking change, new version.                                                                                                                                                                                                                                                                                                                                                                               | C1 to C6            |
 | 11   | app                          | Pin the release of step 10; no other change expected, since the app's wallet already uses only `WalletApi`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | -                   |
 
-**Step 6 and step 3, shared tables.** Step 6 is built on step 2 next to step 3 (#43). It adds only
+**Step 6 and step 3, shared tables.** Step 6 was built on step 2 next to step 3. It adds only
 `btc_outgoing_transaction` (migration `1797000600000-BitcoinOutgoing`; step 3 adds none, step 4 uses `1798000000000`)
 and reads the tables of step 2 as they are. It writes `btc_watched_address` the way step 3 does
 (`INSERT ... ON CONFLICT DO UPDATE SET last_requested_at`), within the grants of step 2. Sending has its own files
-(`src/bitcoin/bitcoin-send.*`); `prepare` and `submit` left `BitcoinService` and `BitcoinController`, which keep
-`account` and `fees` for step 3. In `BitcoinController` step 6 changes only `account`: it adds `outgoing`, the
-account's transactions of the outbox (`BitcoinSendService.outgoing`). When step 3 (`ChainService.account`) and step 6
-meet, `account` keeps `outgoing`, and the balance leaves the inputs of `queued` and `broadcast` transactions out of the
-spendable amount until the chain sync shows the spend (`btc_utxo.spent_by_txid`). Sending resolves the blockchain by
-the rule of step 3 (`chainNetwork`: a known network, `BitcoinRegtest` only on stg, dev, and loc, else 404
-`EsploraNotConfigured`); a known network the sync service does not sync has no tip row and answers 503
-`ChainSyncStale`. Once both are merged, `sendNetwork` and `decodeSpendingAddresses` give way to `chainNetwork` and
-`decodeWalletAddresses` of step 3.
+(`src/bitcoin/bitcoin-send.*`). With both steps `BitcoinService` is gone: `account`, `fees`, and `descriptor` are in
+`BitcoinController` over `ChainService`, `prepare` and `submit` in `BitcoinSendController`. `account` answers
+`outgoing`, the account's transactions of the outbox (`BitcoinSendService.outgoing`), and its `utxos` leave the inputs
+of `queued` and `broadcast` transactions out until the chain sync shows the spend (`btc_utxo.spent_by_txid`); the
+balance stays the chain's. Sending resolves the blockchain with `chainNetwork` of step 3 (a known network,
+`BitcoinRegtest` only on stg, dev, and loc, else 404 `EsploraNotConfigured`) and decodes the spending addresses with
+`decodeWalletAddresses`; a known network the sync service does not sync has no tip row and answers 503
+`ChainSyncStale`.
+
+**Steps 3, 4, 5, 7a, and 8 in one pull request** (owner decision of 2026-12-02, so that the remaining steps are
+released once and one merge does not put the others in conflict): their pull requests #43, #42, #46, #44, and #45 are
+joined in one pull request against `develop`; together they leave no endpoint violation in
+`test/architecture/known-violations.ts`.
 
 Steps 1b, 4, 7, 8, and 10 do not depend on each other or on 2 and 3, and can run in parallel. Step 5 needs 3 and 4;
-step 6 needs 2 and 3; step 9 needs 3 to 8. On `prd`, steps 3 and 6 go live only with 1b measured and accepted (2.2)
+step 6 needs 2 and 3; step 9 needs 3 to 8 (of step 7 only 7a). On `prd`, steps 3 and 6 go live only with 1b measured and accepted (2.2)
 and the sync service at the tip; step 6 also needs D6.
 
 ### 2.5 Decisions

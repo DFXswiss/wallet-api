@@ -1,6 +1,6 @@
 import { HDKey } from '@scure/bip32';
 import * as btc from '@scure/btc-signer';
-import type { BitcoinNetwork } from '../../bitcoin/bitcoin-network';
+import type { BitcoinNetwork } from '../bitcoin-network';
 
 const INPUT_CHARSET =
   '0123456789()[],\'/*abcdefgh@:$%{}IJKLMNOPQRSTUVWXYZ&+-.;<=>?!^_|~ijklmnopqrstuvwxyzABCDEFGH`#"\\ ';
@@ -63,12 +63,18 @@ export type WalletDescriptor = {
 /** 0: receive addresses (`/0/*`), 1: change addresses (`/1/*`). */
 export type AddressChain = 0 | 1;
 
-const PATTERN = /^wpkh\((\[[0-9a-fA-F]{8}(?:\/[0-9]+['hH]?)*\])?([1-9A-HJ-NP-Za-km-z]{100,120})\/<0;1>\/\*\)$/;
+/** Groups: 1 fingerprint, 2 coin type, 3 account, 4 account key. */
+const PATTERN =
+  /^wpkh\(\[([0-9a-fA-F]{8})\/84['hH]\/([0-9]+)['hH]\/([0-9]+)['hH]\]([1-9A-HJ-NP-Za-km-z]{100,120})\/<0;1>\/\*\)$/;
+
+/** Hardened indexes are below 2^31. */
+const MAX_HARDENED_INDEX = 0x7fffffff;
 
 /**
  * Parses the public BIP-84 account descriptor a wallet registers: `wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)`
  * with an optional `#checksum` (checked when present). One descriptor covers receive (`/0/*`) and change (`/1/*`).
- * Only public keys: a private key is refused.
+ * The origin is required and must be the BIP-84 path of the network: coin type 0 on mainnet, 1 on the test networks;
+ * the key must be at its depth (3). Only public keys: a private key is refused.
  */
 export function parseWalletDescriptor(descriptor: string, network: BitcoinNetwork): WalletDescriptor {
   const [body, checksum, ...rest] = descriptor.trim().split('#');
@@ -77,19 +83,50 @@ export function parseWalletDescriptor(descriptor: string, network: BitcoinNetwor
   }
   const match = PATTERN.exec(body);
   if (!match) {
-    throw new Error('descriptor is not a BIP-84 account descriptor wpkh(KEY/<0;1>/*)');
+    throw new Error(
+      'descriptor is not a BIP-84 account descriptor wpkh([fingerprint/84h/coin h/account h]KEY/<0;1>/*)',
+    );
   }
-  const versions = network.params.bech32 === 'bc' ? VERSIONS.main : VERSIONS.test;
+  const mainnet = network.params.bech32 === 'bc';
+  if (Number(match[2]) !== (mainnet ? 0 : 1) || Number(match[3]) > MAX_HARDENED_INDEX) {
+    throw new Error('descriptor path is not the BIP-84 account path of this network');
+  }
   let key: HDKey;
   try {
-    key = HDKey.fromExtendedKey(match[2], versions);
+    key = HDKey.fromExtendedKey(match[4], mainnet ? VERSIONS.main : VERSIONS.test);
   } catch {
     throw new Error('descriptor key is not an extended public key of this network');
   }
   if (key.privateKey) {
     throw new Error('descriptor holds a private key');
   }
+  if (key.depth !== 3) {
+    throw new Error('descriptor key is not at the depth of a BIP-84 account key');
+  }
   return { key, network };
+}
+
+/**
+ * The stored form of a valid descriptor: hardened steps written `h`, the fingerprint in lower case, with its checksum.
+ * Call it after {@link parseWalletDescriptor}. Two descriptors of one account key may still differ in their origin
+ * (fingerprint, account number); registration therefore identifies a descriptor by its account key
+ * ({@link descriptorAccountKey}).
+ */
+export function normalizedDescriptor(descriptor: string): string {
+  const body = descriptor
+    .trim()
+    .split('#')[0]
+    .replace(/(\/[0-9]+)['H]/g, '$1h')
+    .replace(/^wpkh\(\[([0-9a-fA-F]{8})/, (_match, fingerprint: string) => `wpkh([${fingerprint.toLowerCase()}`);
+  return `${body}#${descriptorChecksum(body)}`;
+}
+
+/**
+ * The account key (`xpub` or `tpub`, base58) of a valid descriptor: what one registration stands for, whatever the
+ * spelling of its origin. Call it after {@link parseWalletDescriptor}.
+ */
+export function descriptorAccountKey(descriptor: string): string {
+  return (PATTERN.exec(descriptor.trim().split('#')[0]) as RegExpExecArray)[4];
 }
 
 export type DerivedAddress = { chain: AddressChain; index: number; address: string; script: Buffer };
