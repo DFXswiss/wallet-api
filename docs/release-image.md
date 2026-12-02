@@ -26,15 +26,18 @@ bash scripts/release-image.sh publish <sha from build> # sign in, confirm, push
 
 1. Checks the commit out into a temporary clean worktree (what the workflow's checkout sees) and builds it as the
    workflow does: the `Dockerfile` of the repository, no build arguments, `linux/arm64`, buildx with the
-   `docker-container` driver, provenance `mode=min`, tag `dfxswiss/wallet-api:<sha>`, into the local image store.
+   `docker-container` driver, provenance `mode=max` (what `docker/build-push-action` records for a public repository),
+   tag `dfxswiss/wallet-api:<sha>`, into the local image store.
    Because the context is a git checkout, buildx records the repository and the commit (`vcs:source`, `vcs:revision`)
    in the provenance of the image.
 2. Checks the image: platform `linux/arm64`; a throwaway Postgres 16 with the roles `wallet_api` and `wallet_sync`
    and one login in each (as `docs/sync-service.md` describes for the infrastructure); wallet-api with
    `ENVIRONMENT=prd`, migrations as the schema owner, the API as the `wallet_api` login: `/v1/wallet/health` 200 and
    every migration of `src/database/migrations.ts` recorded; `/version` (200 must name the commit; 404 is reported,
-   wallet-api has no such endpoint today); the start command `sync` as the `wallet_sync` login: `/health` 200. The
-   containers and the network are removed afterwards.
+   wallet-api has no such endpoint today); the start command `sync` as the `wallet_sync` login with `ENVIRONMENT=loc`
+   (no chain and no price source needed): `/health` 200 and a successful database job. On `prd` the sync service also
+   needs its chain and price variables, which the PRD stack provides. The containers and the network are removed
+   afterwards.
 3. Prints the size and the image ID and writes the commit and the ID to `$OUT` (default `~/wallet-api-release-out`).
 
 `publish`:

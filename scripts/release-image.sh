@@ -7,7 +7,7 @@
 #                                                     # push <commit sha> and promote it to latest
 #
 # build:   checks the commit out into a temporary clean worktree, builds it as the workflow does (same Dockerfile, no
-#          build arguments, linux/arm64, buildx with the docker-container driver, provenance mode=min with the
+#          build arguments, linux/arm64, buildx with the docker-container driver, provenance mode=max with the
 #          repository and the commit) into the local image store as dfxswiss/wallet-api:<sha>, and checks it
 #          before anything is published: platform,
 #          `/version`, wallet-api against an empty Postgres with the roles wallet_api and wallet_sync (all
@@ -82,8 +82,9 @@ check_image() { # check_image <image> <sha>
   docker network create "$NET" >/dev/null
   docker run -d --name "$PG" --network "$NET" -e POSTGRES_DB=wallet -e POSTGRES_USER=wallet_owner \
     -e POSTGRES_PASSWORD="$pw_owner" "$POSTGRES_IMAGE" >/dev/null
-  for _ in $(seq 60); do docker exec "$PG" pg_isready -q -U wallet_owner -d wallet && break; sleep 1; done
-  sleep 2
+  # over TCP: the temporary server of the image's first start listens only on the socket
+  for _ in $(seq 60); do docker exec "$PG" pg_isready -q -h 127.0.0.1 -U wallet_owner -d wallet && break; sleep 1; done
+  docker exec "$PG" pg_isready -q -h 127.0.0.1 -U wallet_owner -d wallet || die "the check database did not start"
   # the roles as the infrastructure creates them before the first deploy (docs/sync-service.md, "Database roles")
   docker exec -i "$PG" psql -q -v ON_ERROR_STOP=1 -U wallet_owner -d wallet <<SQL
 CREATE ROLE wallet_api NOLOGIN;
@@ -102,7 +103,8 @@ SQL
   fi
   log "wallet-api: /v1/wallet/health 200 ${answer% *}"
   migrations=$(docker exec "$PG" psql -At -U wallet_owner -d wallet -c 'SELECT count(*) FROM migrations')
-  expected=$(git show "$sha:src/database/migrations.ts" | grep -cE '^  [A-Za-z]+[0-9]{13},$')
+  expected=$(git show "$sha:src/database/migrations.ts" | grep -cE '^  [A-Za-z]+[0-9]{13},$' || true)
+  [ "${expected:-0}" -gt 0 ] || die "no migration found in src/database/migrations.ts of $sha"
   [ "$migrations" = "$expected" ] || die "$migrations migrations recorded, $expected in src/database/migrations.ts"
   log "wallet-api: $migrations of $expected migrations on the empty database"
   docker exec "$PG" psql -At -U wallet_owner -d wallet -c 'SELECT name FROM migrations ORDER BY id' | sed 's/^/  /'
@@ -142,17 +144,20 @@ case "$cmd" in
     sha=$(resolve_commit "${2:-origin/main}")
     main=$(git rev-parse origin/main)
     [ "$sha" = "$main" ] || log "note: $sha is not the head of origin/main ($main); publish will refuse it"
-    ctx=$(mktemp -d)/src
-    trap 'git worktree remove --force "$ctx" >/dev/null 2>&1 || true' EXIT
+    tmp=$(mktemp -d)
+    ctx=$tmp/src
+    trap 'git worktree remove --force "$ctx" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
     # a clean checkout of exactly the commit, as actions/checkout gives it to the workflow; being a git checkout,
     # buildx records the repository and the commit (vcs:source, vcs:revision) in the provenance of the image
     git worktree add --detach "$ctx" "$sha" >/dev/null
     test -z "$(git -C "$ctx" status --porcelain)" || die "the checkout of $sha is not clean"
     docker buildx inspect "$BUILDER" >/dev/null 2>&1 || docker buildx create --name "$BUILDER" --driver docker-container >/dev/null
     log "building $IMAGE:$sha for $PLATFORM"
-    docker buildx build --builder "$BUILDER" --platform "$PLATFORM" --provenance=mode=min \
+    # mode=max: docker/build-push-action records the full provenance for a public repository such as this one
+    docker buildx build --builder "$BUILDER" --platform "$PLATFORM" --provenance=mode=max \
       --tag "$IMAGE:$sha" --load "$ctx"
     git worktree remove --force "$ctx"
+    rm -rf "$tmp"
     trap - EXIT
     check_image "$IMAGE:$sha" "$sha"
     id=$(docker image inspect "$IMAGE:$sha" --format '{{.Id}}')
@@ -198,7 +203,7 @@ case "$cmd" in
     docker buildx imagetools create --tag "$IMAGE:$TAG" "$IMAGE:$sha"
     digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -er '.digest')
     [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || die "digest of $IMAGE:$TAG is missing or malformed"
-    [ "$digest" = "$pushed" ] || log "note: $IMAGE:$TAG has digest $digest, $IMAGE:$sha has $pushed"
+    [ "$digest" = "$pushed" ] || die "$IMAGE:$TAG has digest $digest, $IMAGE:$sha has $pushed: check the registry before deploying"
     log "published $IMAGE:$sha ($pushed)"
     log "published $IMAGE:$TAG ($digest)"
     echo "For the PRD stack: $IMAGE:$TAG@$digest"
