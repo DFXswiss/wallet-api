@@ -145,7 +145,7 @@ stay in the database and are listed again when their family is switched on. `GET
 
 The Breez SDK runs in the sync service; the device only signs ([docs/spark-spike.md](docs/spark-spike.md)). These
 routes connect the two through the database of wallet-api only: they read and write the Spark tables of migration
-`1797000700000-SparkWallet` and reach nothing else.
+`1798200000000-SparkWallet` and reach nothing else.
 
 A send goes to a mainnet Spark address (with an amount) or a mainnet BOLT11 invoice only; a Lightning address, an
 LNURL or anything else is refused before a request is stored, because the SDK would have to ask a third-party server

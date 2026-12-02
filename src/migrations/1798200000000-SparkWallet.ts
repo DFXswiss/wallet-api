@@ -106,8 +106,8 @@ export const SPARK_GRANTS: readonly Grant[] = [
   },
 ];
 
-export class SparkWallet1797000700000 implements MigrationInterface {
-  name = 'SparkWallet1797000700000';
+export class SparkWallet1798200000000 implements MigrationInterface {
+  name = 'SparkWallet1798200000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     // As in SyncJobState: the roles must exist or be creatable, so the migration never counts as done without grants.

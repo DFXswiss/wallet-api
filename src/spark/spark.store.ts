@@ -1,9 +1,9 @@
 /**
  * The SQL of the Spark endpoints (docs/spark-spike.md, step S1). Every statement reads or writes only the Spark tables
- * of migration 1797000700000-SparkWallet and the account's stored Spark address; nothing here reaches Spark, Breez or
+ * of migration 1798200000000-SparkWallet and the account's stored Spark address; nothing here reaches Spark, Breez or
  * the SSP. Writes name only the columns the `wallet_api` role may write.
  */
-import { SPARK_OPEN_INVOICE_PREDICATE } from '../migrations/1797000700000-SparkWallet';
+import { SPARK_OPEN_INVOICE_PREDICATE } from '../migrations/1798200000000-SparkWallet';
 
 /** Anything that runs SQL: the TypeORM DataSource in the service, a recording fake in the tests. */
 export interface SparkDb {

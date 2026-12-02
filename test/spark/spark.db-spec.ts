@@ -2,7 +2,7 @@ import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
-import { SPARK_TABLES } from '../../src/migrations/1797000700000-SparkWallet';
+import { SPARK_TABLES } from '../../src/migrations/1798200000000-SparkWallet';
 import { SPARK_CHANNELS, SparkStore } from '../../src/spark/spark.store';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';

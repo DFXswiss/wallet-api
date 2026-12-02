@@ -8,8 +8,8 @@ const migrations = [
   'src/migrations/1796000000000-PasskeyChallengeClientKey.ts',
   'src/migrations/1797000000000-SyncJobState.ts',
   'src/migrations/1797000100000-BitcoinSync.ts',
-  'src/migrations/1797000700000-SparkWallet.ts',
   'src/migrations/1798000000000-PriceSync.ts',
+  'src/migrations/1798200000000-SparkWallet.ts',
 ];
 const files = [
   ...migrations,

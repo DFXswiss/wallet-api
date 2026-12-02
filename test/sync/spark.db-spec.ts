@@ -21,7 +21,7 @@ async function connectAs(role: string): Promise<SyncDatabase> {
 
 /**
  * The statements of the Spark part of the sync service, run as `wallet_sync` against the migrated schema: the grants of
- * migration 1797000700000-SparkWallet are enough for them, they are refused what the endpoints own, and the rows they
+ * migration 1798200000000-SparkWallet are enough for them, they are refused what the endpoints own, and the rows they
  * write are the ones the endpoints (`wallet_api`, SparkStore) read and answer.
  */
 describe('Spark sync statements as wallet_sync (step S2)', () => {
