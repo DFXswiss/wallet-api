@@ -83,15 +83,12 @@ export function priceJobs(
 }
 
 /**
- * The prices part of the sync service. Without a price source it has no jobs, except on `prd`, where it refuses to
- * start: the wallet's prices come from nowhere else.
+ * The prices part of the sync service. Without a price source it has no jobs and warns, in every environment
+ * including `prd`: the wallet then keeps no prices and the price routes answer 503 `PricesNotSynced`.
  */
-export const pricesModule: SyncModuleFactory = ({ env, config, db, log }) => {
+export const pricesModule: SyncModuleFactory = ({ env, db, log }) => {
   const prices = readPriceSyncConfig(env);
   if (!prices) {
-    if (config.environment === 'prd') {
-      throw new Error('WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are required on prd');
-    }
     log.warn('price sync not configured: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset');
     return { jobs: [] };
   }
