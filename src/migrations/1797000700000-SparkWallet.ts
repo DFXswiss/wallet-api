@@ -43,6 +43,10 @@ export const SPARK_SEND_STATUSES = [
   'expired',
 ] as const;
 
+/** The sends that may still go out, of which an invoice may have one (`SPARK_OPEN_INVOICE_INDEX`). */
+export const SPARK_OPEN_INVOICE_PREDICATE = `"status" IN ('requested', 'prepared', 'signed', 'publishing', 'unknown') AND "destination" LIKE 'lnbc%'`;
+export const SPARK_OPEN_INVOICE_INDEX = 'UQ_spark_send_request_open_invoice';
+
 type Grant = { role: DatabaseRole; table: (typeof SPARK_TABLES)[number]; privileges: string };
 
 export const SPARK_GRANTS: readonly Grant[] = [
@@ -201,6 +205,12 @@ export class SparkWallet1797000700000 implements MigrationInterface {
     )`);
     await queryRunner.query(
       `CREATE INDEX "IDX_spark_send_request_account" ON "spark_send_request" ("wallet_account_id", "created_at")`,
+    );
+    // One unsettled send per BOLT11 invoice and account: two sends would be settled by the same invoice payment. The
+    // endpoints store invoices in lower case, so the prefix is always `lnbc`.
+    await queryRunner.query(
+      `CREATE UNIQUE INDEX "${SPARK_OPEN_INVOICE_INDEX}" ON "spark_send_request" ("wallet_account_id", "destination")
+       WHERE ${SPARK_OPEN_INVOICE_PREDICATE}`,
     );
 
     for (const grant of SPARK_GRANTS) {

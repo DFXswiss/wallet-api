@@ -341,19 +341,16 @@ describe('SparkService payments, receive and send', () => {
       preparedAt: AT.toISOString(),
       signedAt: null,
     });
-    // One unsettled send per invoice; a Spark address may have several.
     expect(store.createSend).toHaveBeenCalledWith(
       ACCOUNT,
       { destination: BOLT11_INVOICE, amountSats: null },
       SPARK_LIMITS.maxOpenRequests,
-      true,
     );
     await service.createSend(ACCOUNT, { destination: VALID_SPARK_ADDRESS, amountSats: 5 });
     expect(store.createSend).toHaveBeenLastCalledWith(
       ACCOUNT,
       { destination: VALID_SPARK_ADDRESS, amountSats: 5 },
       SPARK_LIMITS.maxOpenRequests,
-      false,
     );
   });
 
