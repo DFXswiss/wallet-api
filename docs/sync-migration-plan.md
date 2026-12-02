@@ -104,7 +104,7 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
 | E12, E13 | The LNURL-pay answer of a URL or Lightning address                                                | `external_lookup` (kind `lnurl`, `lightning-address`)                           | resolved ≤ 2 s after the first request; reused for 60 s                                                                                                                                                                       | Reads the row; on a miss writes a lookup request and waits up to 3 s on the database (`LISTEN`); then 200 with the answer, or 202 `pending`. The SSRF checks move to the sync service                                                                                 |
 | E14, E15 | ENS forward and reverse resolution (with the forward check of the reverse name)                   | `external_lookup` (kind `ens-address`, `ens-name`)                              | resolved ≤ 2 s after the first request; reused for 10 min                                                                                                                                                                     | As E12                                                                                                                                                                                                                                                                |
 | C1 to C6 | -                                                                                                 | -                                                                               | -                                                                                                                                                                                                                             | Removed from the client; every caller uses `WalletApi` (prices `wallet/prices`, lists `wallet/lists/:id`, chains `wallet/chains`, chain data `wallet/bitcoin/*`)                                                                                                      |
-| C7       | depends on decision D1                                                                            | -                                                                               | -                                                                                                                                                                                                                             | Spark stays switched off until D1 is decided                                                                                                                                                                                                                          |
+| C7       | no exception (D1, decided)                                                                        | -                                                                               | -                                                                                                                                                                                                                             | Spark stays switched off until its own task runs it through wallet-api and the sync service (D1)                                                                                                                                                                      |
 
 ### 1.5 How sending works through the database
 
@@ -179,7 +179,8 @@ Core. On `prd` it uses one source:
   (`blockchain.headers.subscribe`, `blockchain.block.header(s)`), everything per address (history, UTXOs,
   subscriptions for new payments), raw transactions, fees (`blockchain.estimatefee`), and broadcast
   (`blockchain.transaction.broadcast`). electrs passes fees, verbose transactions, and broadcasts on to its node with
-  its own cookie: no `rpcauth` user for the sync service, no restart of bitcoind, no second tunnel port. The customer
+  its own credentials (below, "How electrs reaches Bitcoin Core"): no `rpcauth` user for the sync service, no second
+  tunnel port. The customer
   data host reaches the index through the existing tunnel. dfxnode is DFX's internal, secured infrastructure;
   addresses (scripthashes) may go there (D5).
 - The lag of the index behind its node is measured over Electrum as well: the coinbase of the index tip
@@ -189,8 +190,7 @@ Core. On `prd` it uses one source:
 
 Built only as pull requests in the infrastructure repository (step 1b); nothing is changed live by this plan. Host
 names, addresses, and ports are in the infrastructure repository only. The paragraphs on sizing, the build, and the
-measurement below were written for a copy of the index on the customer-data host; the infrastructure task applies them
-to the VM on dfxnode.
+measurement below describe the VM `electrs` on dfxnode.
 
 **Why not Esplora.** DFX ran Esplora itself (mempool/electrs v3.3.0, 2026-05 to 2026-08/09; parked since). Its own
 measurements in the infrastructure repository: a full index of about 2 TB (`history` about 1.2 TB, `txstore` about
@@ -212,8 +212,9 @@ RAM, of which the node VMs take 18 GB.
 | RAM    | process limit 3 GB                              | Same source: the index runs on a 2 GB board. The limit is set from the measurement (below), not guessed; the lesson of the Esplora instance is a limit that is measured, not copied.                                                                                             |
 | Growth | about 4 to 6 GB a year                          | about 7 % of the block growth (about 60 to 90 GB a year).                                                                                                                                                                                                                        |
 
-The CPU, memory, and disk of the node host were checked against these figures in the infrastructure repository (VMs
-24 of 32 GB, 770 GB free). The first build measures them (index size before and after compaction, duration, peak memory
+The CPU, memory, and disk of the node host were checked against these figures in the infrastructure repository: the
+VMs take 24 of 32 GB RAM with the VM `electrs` (18 GB of the node VMs plus its 6 GB), and that check found 770 GB free,
+later than the 826 GB read above. The first build measures them (index size before and after compaction, duration, peak memory
 and CPU), and the VM is resized before production relies on it if they differ.
 
 **How electrs reaches Bitcoin Core.** electrs 0.12 reads the blocks over the REST interface of Bitcoin Core (`rest=1`
@@ -233,8 +234,9 @@ regtest of wallet-api builds the same tag. electrs 0.12 needs Bitcoin Core 31 or
 
 - **Fixed bitcoind address.** electrs resolves its daemon address once at start and stays on a stale IP after a
   bitcoind restart with a new address (two episodes, 5 days unnoticed; alarm `electrs-daemon-unreachable`). The VM
-  reaches the node through the node host's loopback, a fixed address that changes with no restart of VM or node; if
-  the node is down, electrs fails at the same address and catches up once it is back. A metric alarm on the
+  `electrs` reaches the node at a fixed address inside dfxnode, set in the infrastructure repository, that stays the
+  same when the VM or the node restarts; if the node is down, electrs fails at the same address and catches up once it
+  is back. A metric alarm on the
   index lag covers a stalled index; the log alarm does not reach these hosts.
 - **No restart during compaction.** A restart during the compaction of the initial index starts it over. The
   container has a long stop timeout and no automatic deploy, and the rollout plan forbids restarts of container, VM,
@@ -250,7 +252,8 @@ alarms, since logs of these hosts do not reach the central log store.
 
 **Reachability.** The sync service reaches the Electrum port of the index through the existing tunnel (one port, no
 second one for the node); no other container, no public host name, no route from the wallet-api container, no access
-from clients. electrs listens on 127.0.0.1 of its host only.
+from clients. electrs listens only on an address inside dfxnode that the tunnel reaches, never on a public interface;
+the address is set in the infrastructure repository.
 
 **No Bitcoin Core RPC for the sync service.** The sync service has no `rpcauth` user and no route to the node's RPC
 port; tip, fees, and broadcast come over Electrum (owner decision of 2026-12-01).
@@ -286,8 +289,8 @@ port; tip, fees, and broadcast come over Electrum (owner decision of 2026-12-01)
 **Customer-data rule (D5, decided, final version of 2026-12-01).** dfxnode is DFX's internal, secured infrastructure;
 the scripthashes of customer addresses may go to the index there. The index runs on dfxnode next to the node, and the
 sync service on the customer-data host reaches it through the existing tunnel, without special rules for that path.
-The broadcast carries a signed customer transaction through electrs to the node, like the DFX API's own payouts; this is
-decided with D6.
+The broadcast carries a signed customer transaction through electrs to the node, the same node on dfxnode that the DFX
+API's own payouts reach directly; this is decided with D6.
 
 **Alarms for both sides.** dfxnode: disk of the host above 80 % (warning) and 90 % (critical); index size over 120 GB,
 electrs not answering for 5 minutes, the Electrum tip more than 3 blocks behind the node for 15 minutes, a stalled
@@ -300,7 +303,9 @@ repeated; Bitcoin Core is never pruned and `txindex` is never dropped (the DFX A
 after compaction; 7 days of operation record lag, answer times of `blockchain.scripthash.get_history`, `listunspent`,
 and `blockchain.transaction.get` for an address with a long history, memory, OOM, and restarts. Acceptance: 7 days
 without OOM and without restart, tip lag at most 1 block, p95 of each of the three queries under 1 s, the memory limit
-set from the measured peak, and the `rpcwhitelist` of electrs equal to the measured method list.
+set from the measured peak, and the `rpcwhitelist` of electrs equal to the measured method list plus the methods it
+passes on for the sync service (`estimatesmartfee`, `sendrawtransaction`; step 6 does not broadcast on `prd` before
+the acceptance, so `sendrawtransaction` is not in the measured list).
 
 **STG and other environments: recommendation.** STG also gets an Electrum index: a small romanz/electrs for regtest
 next to the existing regtest node (the lean limits of the regtest stack), and the existing regtest Esplora stays for
@@ -356,7 +361,7 @@ are opened together with it and released after it.
 | 0    | wallet-api, packages, app    | This change: the rule, its checks with today's violations as known entries, this document.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | -                   |
 | 1    | wallet-api                   | Sync service skeleton: `src/sync/` with its own entry and job runner, `sync_job_state`, the two database roles, a second container in `docker-compose.yml`, the start command in the image. No endpoint changes.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | -                   |
 | 1a   | DFXServer/server             | The sync container in each environment; the provider settings move to it; the PRD compose takes CoinGecko only through the sync service; the wallet-api container loses its route out (applied after step 9).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | -                   |
-| 1b   | DFXServer/server             | DFX's own Electrum index for PRD (2.2): romanz/electrs v0.12.1 in the VM `electrs` on dfxnode (DFXServer/server#3736), Electrum on 127.0.0.1 of its host, reached from the customer-data host through the existing tunnel; its own `rpcauth` user with an `rpcwhitelist` that includes `estimatesmartfee` and `sendrawtransaction` for the calls it passes on; no RPC user for the sync service; disk alarms and lag, OOM and size alarms, the measurement protocol with the acceptance criteria. On STG a small romanz/electrs for regtest next to the regtest node.                                                                                                                                  | -                   |
+| 1b   | DFXServer/server             | DFX's own Electrum index for PRD (2.2): romanz/electrs v0.12.1 in the VM `electrs` on dfxnode (DFXServer/server#3736), Electrum only on an address inside dfxnode, reached from the customer-data host through the existing tunnel; its own `rpcauth` user with an `rpcwhitelist` that includes `estimatesmartfee` and `sendrawtransaction` for the calls it passes on; no RPC user for the sync service; disk alarms and lag, OOM and size alarms, the measurement protocol with the acceptance criteria. On STG a small romanz/electrs for regtest next to the regtest node.                                                                                                                         | -                   |
 | 2    | wallet-api                   | Bitcoin chain sync over Electrum only (2.2): connection manager with reconnect and resubscribe, tip and headers, the node height through electrs, fees (`blockchain.estimatefee`), scripthash subscriptions, history and UTXO ingestion, header cache, reorg rollback, gap-limit derivation from stored descriptors; tables `btc_wallet_descriptor`, `btc_chain_tip`, `btc_fee_estimate`, `btc_block`, `btc_watched_address`, `btc_transaction`, `btc_address_transaction`, `btc_utxo`; `/health` `degraded` while the index lags; the `prd` guard. Integration tests against a regtest node and romanz/electrs v0.12.1 in compose (subscriptions, reorgs, gap limit, broadcast). Endpoints unchanged. | -                   |
 | 3    | wallet-api (+ packages, app) | Read routes from the database: `account`, `fees`, and the public Esplora paths. New route to register the public account descriptors (once per wallet); `account` answers from the descriptor's addresses. Answers carry `syncedAt` and `complete`. packages: the new fields and the descriptor registration in `@dfx.swiss/core` and `@dfx.swiss/wallet` (export of the public account descriptors from the key ring); app: registers the descriptors once, a "syncing" state on the wallet card.                                                                                                                                                                                                     | E1, E2, E5, E6      |
 | 4    | wallet-api                   | Price sync (`price_quote`, `price_point`), `prices` and `prices/btc/history` from the database.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | E10, E11            |

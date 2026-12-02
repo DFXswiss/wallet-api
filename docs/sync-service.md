@@ -81,7 +81,7 @@ endpoint) and has no list of public servers.
 Per blockchain one Electrum connection (`src/sync/bitcoin/`) and four jobs: `bitcoin.<blockchain>.tip`, `.fees`,
 `.addresses`, and `.broadcast`. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
 to Bitcoin Core, no `rpcauth` user, and no port of the node. electrs answers everything; fees, verbose transactions,
-and broadcasts it passes on to its node with its own cookie. The methods used are listed in `ELECTRUM_METHODS`
+and broadcasts it passes on to its node with its own credentials (docs/sync-migration-plan.md, 2.2). The methods used are listed in `ELECTRUM_METHODS`
 (`src/sync/bitcoin/bitcoin-chain-sync.ts`).
 
 - **Electrum**, one TCP connection: `server.version`, then the genesis header (`blockchain.block.header` at height 0)
