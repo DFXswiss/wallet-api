@@ -4,7 +4,7 @@ import * as btc from '@scure/btc-signer';
 import { DataSource } from 'typeorm';
 import { REGTEST_PARAMS } from '../../../src/bitcoin/bitcoin-network';
 import { bitcoinModule } from '../../../src/sync/bitcoin/bitcoin-module';
-import { descriptorChecksum } from '../../../src/sync/bitcoin/descriptor';
+import { descriptorChecksum } from '../../../src/bitcoin/chain/wallet-descriptor';
 import { ElectrumClient, socketConnector } from '../../../src/sync/bitcoin/electrum-client';
 import { SyncDatabase } from '../../../src/sync/database';
 import { RunningSync, coreModule, startSync } from '../../../src/sync/sync-app';

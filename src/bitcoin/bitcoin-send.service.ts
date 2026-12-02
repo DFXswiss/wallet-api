@@ -2,26 +2,28 @@ import { HttpException, Inject, Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomInt } from 'node:crypto';
 import { walletError } from '../common/wallet-error';
+import { Queryable } from '../database/read-snapshot';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
 import {
   MAX_LIVE_PREPARES,
   MAX_PREVIOUS_TRANSACTIONS_BYTES,
-  MAX_WALLET_ADDRESSES,
+  MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
   PREPARE_TTL_MS,
 } from './bitcoin-limits';
 import {
   BitcoinNetwork,
   DUST_THRESHOLD,
-  DecodedAddress,
-  bitcoinNetwork,
   decodeDestination,
   decodeWalletAddress,
+  decodeWalletAddresses,
 } from './bitcoin-network';
 import { AMOUNT_PATTERN, BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } from './bitcoin-prepare.dto';
 import { BitcoinSendStore, OutgoingRow, PreparedRow, SpendTransaction, WatchedStatus } from './bitcoin-send.store';
 import { BitcoinOutgoingDto, BitcoinSubmitRequestDto, BitcoinSubmitResponseDto } from './bitcoin-submit.dto';
 import { CoinSelection, CoinSelectionRequest, MAX_MONEY_SATS, SelectableUtxo, selectCoins } from './coin-selection';
 import { FEE_RATE_CHOICES, FeeRates, MAX_FEE_RATE_SAT_PER_VB, feeRatesFromEstimates } from './fee-estimates';
+import { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS } from './chain/chain-account';
+import { chainNetwork } from './chain/chain-networks';
 import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from './psbt-builder';
 import {
   MAX_PREVIOUS_TRANSACTION_BYTES,
@@ -33,11 +35,9 @@ import {
   parseTransactionHex,
 } from './raw-transaction';
 
-/** The tip row of the sync service must be at most this old; older means the sync service or Electrum is down. */
-export const MAX_TIP_AGE_MS = 60_000;
-
-/** The Electrum index may be this many blocks behind its node; more, and its outputs may already be spent. */
-export const MAX_INDEX_LAG_BLOCKS = 2;
+// The tip row must be at most MAX_TIP_AGE_MS old and the index at most MAX_INDEX_LAG_BLOCKS behind its node; more,
+// and its outputs may already be spent. The read routes use the same limits for `complete`.
+export { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS };
 
 /** Fee estimates must be at most this old (docs/sync-migration-plan.md, 1.4). */
 export const MAX_FEE_AGE_MS = 2 * 60_000;
@@ -90,35 +90,10 @@ export function parseAmount(raw: unknown): number | 'max' {
   return amount;
 }
 
-/** Regtest is play money: never on `prd`. */
-export const REGTEST_ENVIRONMENTS: readonly string[] = ['stg', 'dev', 'loc'];
-
-/**
- * The network of a sending route, by the same rule as the database read routes of step 3: a known Bitcoin network,
- * `BitcoinRegtest` only on stg, dev, and loc. Otherwise 404 `EsploraNotConfigured`, the code the routes answered
- * before, so clients see no change. A known network the sync service does not sync has no tip row and answers 503
- * `ChainSyncStale`.
- */
-export function sendNetwork(environment: string | undefined, blockchain: string): BitcoinNetwork {
-  const network = bitcoinNetwork(blockchain);
-  if (!network || (blockchain === 'BitcoinRegtest' && !REGTEST_ENVIRONMENTS.includes(environment ?? ''))) {
-    throw walletError(404, 'EsploraNotConfigured');
-  }
-  return network;
-}
-
-/** 1 to 50 P2WPKH addresses on the network; duplicates (also in other case) are merged. Throws 400 `AddressInvalid`. */
-export function decodeSpendingAddresses(network: BitcoinNetwork, raw: unknown): DecodedAddress[] {
-  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_WALLET_ADDRESSES) {
-    throw walletError(400, 'AddressInvalid');
-  }
-  const decoded = new Map<string, DecodedAddress>();
-  for (const address of raw) {
-    const entry = decodeWalletAddress(network, address);
-    decoded.set(entry.address, entry);
-  }
-  return [...decoded.values()];
-}
+// The network of a sending route follows the rule of the database read routes (`chainNetwork` of step 3): a known
+// Bitcoin network, `BitcoinRegtest` only on stg, dev, and loc, otherwise 404 `EsploraNotConfigured`. A known network
+// the sync service does not sync has no tip row and answers 503 `ChainSyncStale`. The spending addresses are decoded
+// like the wallet addresses of `account` (`decodeWalletAddresses`).
 
 /** Stored estimates (target blocks to sat/vB); entries that are no positive target with a positive rate are ignored. */
 export function storedEstimates(estimates: unknown): Map<number, number> {
@@ -183,8 +158,8 @@ export class BitcoinSendService {
     blockchain: string,
     dto: BitcoinPrepareRequestDto,
   ): Promise<BitcoinPrepareResponseDto> {
-    const network = sendNetwork(this.environment, blockchain);
-    const wallet = decodeSpendingAddresses(network, dto.addresses);
+    const network = chainNetwork(this.environment, blockchain);
+    const wallet = decodeWalletAddresses(network, dto.addresses);
     const change = decodeWalletAddress(network, dto.changeAddress);
     const destination = decodeDestination(network, dto.destination);
     const own = new Set([...wallet.map((decoded) => decoded.address), change.address]);
@@ -312,7 +287,7 @@ export class BitcoinSendService {
    * `BroadcastFailed`. A repeated submit of the same payment answers the status of the queued row.
    */
   async submit(walletAccountId: string, blockchain: string, dto: BitcoinSubmitRequestDto): Promise<SubmitResult> {
-    const network = sendNetwork(this.environment, blockchain);
+    const network = chainNetwork(this.environment, blockchain);
     // A prepareId that is not a UUID can never name a prepared payment.
     if (typeof dto.prepareId !== 'string' || !UUID_PATTERN.test(dto.prepareId)) {
       throw walletError(404, 'PrepareNotFound');
@@ -382,13 +357,17 @@ export class BitcoinSendService {
     return this.answer(blockchain, record, !queued);
   }
 
-  /** The account's outgoing transactions that are not final yet or became final recently, newest first. */
-  async outgoing(walletAccountId: string, blockchain: string): Promise<BitcoinOutgoingDto[]> {
+  /**
+   * The account's outgoing transactions that are not final yet or became final recently, newest first. `account`
+   * reads them on its read snapshot (`db`), so they agree with its outputs.
+   */
+  async outgoing(walletAccountId: string, blockchain: string, db?: Queryable): Promise<BitcoinOutgoingDto[]> {
     const rows = await this.store.outgoingOfAccount(
       walletAccountId,
       blockchain,
       OUTGOING_RECENT_MS,
       MAX_OUTGOING_IN_VIEW,
+      db,
     );
     return rows.map(outgoingView);
   }
@@ -446,7 +425,15 @@ export class BitcoinSendService {
     addresses: readonly string[],
     changeAddress: string,
   ): Promise<void> {
-    const statuses = await this.store.watch(blockchain, walletAccountId, [...new Set([...addresses, changeAddress])]);
+    const statuses = await this.store.watch(
+      blockchain,
+      walletAccountId,
+      [...new Set([...addresses, changeAddress])],
+      MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+    );
+    if (!statuses) {
+      throw walletError(409, 'TooManyAddresses');
+    }
     const synced = (address: string) => (statuses.get(address) as WatchedStatus) === 'synced';
     if (!addresses.every(synced)) {
       throw walletError(409, 'AccountSyncPending');

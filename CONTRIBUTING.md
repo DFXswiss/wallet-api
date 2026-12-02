@@ -32,7 +32,8 @@ challenge, and signs the unsigned payment. It returns the signed payment.
 Spark is merged and switched off by configuration; it is completed rule-conforming, with its network traffic through
 this service and the sync service, not from the device (there is no exception for Spark). This service may store the
 Spark address and return destination checks and prices from its database. LNURL and Lightning-address lookups go
-through this service, which answers from its database; only the sync service contacts the LNURL servers. A pull
+through this service, which answers from its database; only the sync service contacts the LNURL servers (until step
+7b of docs/sync-migration-plan.md they are switched off). A pull
 request that moves the seed or the private key into this service is incomplete.
 
 The repository starts with `main` only. The `ensure-branches.yml` workflow creates `develop` when that ref is absent.
@@ -65,8 +66,8 @@ There is no GitHub check for them; without a passing run the pull request is not
 - `npm run check:architecture` passes (needs `ARCHITECTURE_TEST_DATABASE_URL`, see
   [docs/architecture-rule.md](docs/architecture-rule.md)).
 - `npm run test:sync` passes (needs `SYNC_TEST_DATABASE_URL`, see [docs/sync-service.md](docs/sync-service.md)): the
-  database tests of the sync service and of sending through the database, among them the grants of the two database
-  roles, and 100 % coverage of their modules.
+  database tests of the sync service, of sending through the database, and of the price routes, among them the grants
+  of the two database roles, and 100 % coverage of their modules.
 
 The A38 job inventory (`.github/a38.json`) covers only the first four, which need no database; the last two are
 required all the same.

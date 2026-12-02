@@ -1,0 +1,126 @@
+import { Injectable } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { walletError } from '../../common/wallet-error';
+import {
+  PERIOD_SECONDS,
+  PriceHistoryCurrency,
+  PriceHistoryPeriod,
+  parseCurrency,
+  parsePeriod,
+} from '../../prices/price-history';
+import { priceFreshness } from '../../prices/price-freshness';
+import { PERIOD_FRESH_MS } from '../../prices/price-periods';
+import { PriceStore } from '../../prices/price.store';
+import { BalancePoint, buildBalanceTimeline } from '../balance-history';
+import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
+import { decodeWalletAddresses } from '../bitcoin-network';
+import { syncState } from './chain-account';
+import { chainNetwork } from './chain-networks';
+import { ChainStore } from './chain.store';
+
+/** The only network whose coins have a market value; every other one is valued with its price and flagged. */
+const MAINNET_BLOCKCHAIN = 'Bitcoin';
+
+export type ChainBalanceHistory = {
+  blockchain: string;
+  currency: PriceHistoryCurrency;
+  period: PriceHistoryPeriod;
+  testValue: boolean;
+  /** As in `account` (`SyncState`). */
+  syncedAt: string | null;
+  /**
+   * As in `account` (`SyncState`: every address synced, a fresh tip, the index at most 2 blocks behind its node), and
+   * false while a confirmed transaction has no block time yet.
+   */
+  complete: boolean;
+  /** When the sync service last wrote the price series (ISO), as `freshness.syncedAt` of `prices/btc/history`. */
+  pricesSyncedAt: string;
+  /** True once the price series is older than its limit for the period; the points are still valued with it. */
+  pricesStale: boolean;
+  points: BalancePoint[];
+};
+
+/**
+ * `POST balance-history` from the database (docs/sync-migration-plan.md, step 5, E9): the balance series of the
+ * wallet from `btc_watched_address` and `btc_address_transaction`, valued with `price_point`. Everything is read in
+ * one read-only snapshot, so the balances, the transactions, and the prices are of one moment; nothing reaches
+ * anything but the database of wallet-api.
+ */
+@Injectable()
+export class ChainBalanceHistoryService {
+  constructor(
+    private readonly config: ConfigService,
+    private readonly store: ChainStore,
+  ) {}
+
+  /**
+   * Checks in this order: blockchain (404 `EsploraNotConfigured`), addresses when given (400 `AddressInvalid`),
+   * currency (400 `CurrencyInvalid`), period (400 `PeriodInvalid`). Given addresses the sync service does not watch
+   * yet are added for it (as in `account`); without addresses the answer is of the registered descriptors (404
+   * `DescriptorNotRegistered` without one). 503 `PricesNotSynced` while the price series is not stored.
+   */
+  async balanceHistory(
+    walletAccountId: string,
+    blockchain: string,
+    request: { addresses?: unknown; currency: unknown; period: unknown },
+    now: number = Date.now(),
+  ): Promise<ChainBalanceHistory> {
+    const network = chainNetwork(this.config.get<string>('ENVIRONMENT'), blockchain);
+    const given =
+      request.addresses === undefined || request.addresses === null
+        ? null
+        : decodeWalletAddresses(network, request.addresses).map((decoded) => decoded.address);
+    const currency = parseCurrency(request.currency);
+    const period = parsePeriod(request.period);
+    if (
+      given &&
+      !(await this.store.requestAddresses(blockchain, walletAccountId, given, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT))
+    ) {
+      throw walletError(409, 'TooManyAddresses');
+    }
+
+    const nowSeconds = Math.floor(now / 1000);
+    const periodSeconds = PERIOD_SECONDS[period];
+    return this.store.snapshot(async (chain, db) => {
+      let addresses: string[];
+      if (given) {
+        addresses = given;
+      } else if ((await chain.countDescriptors(blockchain, walletAccountId)) === 0) {
+        throw walletError(404, 'DescriptorNotRegistered');
+      } else {
+        addresses = await chain.descriptorAddresses(blockchain, walletAccountId);
+      }
+      const series = await new PriceStore(db).series(currency, period);
+      if (!series) {
+        throw walletError(503, 'PricesNotSynced');
+      }
+      const tip = await chain.tip(blockchain);
+      const rows = await chain.addresses(blockchain, addresses);
+      const nets = await chain.confirmedNets(blockchain, addresses);
+
+      const timed = nets.filter((row) => row.time !== null).map((row) => ({ time: row.time as number, net: row.net }));
+      const confirmed = rows.reduce((sum, row) => sum + row.confirmedBalance, 0);
+      const unconfirmed = rows.reduce((sum, row) => sum + row.unconfirmedBalance, 0);
+      const state = syncState(tip, addresses, rows, now);
+      const prices = priceFreshness(series.syncedAt, PERIOD_FRESH_MS[period], now);
+      return {
+        blockchain,
+        currency,
+        period,
+        testValue: network.blockchain !== MAINNET_BLOCKCHAIN,
+        syncedAt: state.syncedAt,
+        complete: state.complete && timed.length === nets.length,
+        pricesSyncedAt: prices.syncedAt,
+        pricesStale: prices.stale,
+        points: buildBalanceTimeline({
+          now: nowSeconds,
+          periodStart: periodSeconds === null ? null : nowSeconds - periodSeconds,
+          confirmed,
+          total: confirmed + unconfirmed,
+          nets: timed,
+          prices: series.points,
+        }),
+      };
+    });
+  }
+}

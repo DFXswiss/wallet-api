@@ -1,7 +1,6 @@
 import * as btc from '@scure/btc-signer';
 import { walletError } from '../common/wallet-error';
-import { ESPLORA_REGTEST_BLOCKCHAIN } from '../proxy/esplora-regtest';
-import { MAX_ADDRESS_LENGTH, MIN_ADDRESS_LENGTH } from './bitcoin-limits';
+import { MAX_ADDRESS_LENGTH, MAX_WALLET_ADDRESSES, MIN_ADDRESS_LENGTH } from './bitcoin-limits';
 import type { FeeRates } from './fee-estimates';
 
 /** Network parameters in the shape `@scure/btc-signer` expects. */
@@ -17,12 +16,12 @@ export const TESTNET_PARAMS: BitcoinNetworkParams = { bech32: 'tb', pubKeyHash: 
 export const REGTEST_PARAMS: BitcoinNetworkParams = { bech32: 'bcrt', pubKeyHash: 0x6f, scriptHash: 0xc4, wif: 0xef };
 
 export type BitcoinNetwork = {
-  /** The Esplora blockchain id, as used in `ESPLORA_BASE_URLS` and in the route. */
+  /** The blockchain id of the route and of the sync tables. */
   blockchain: string;
   params: BitcoinNetworkParams;
   /**
-   * Fee rates used when Esplora answers `fee-estimates` with no estimate. Never used on `prd`; mainnet has none, so
-   * an empty answer fails with 503 `FeeEstimatesUnavailable` instead of a guessed rate.
+   * Fee rates used when the sync service has stored no estimate. Never used on `prd`; mainnet has none, so a missing
+   * estimate fails with 503 `FeeEstimatesUnavailable` instead of a guessed rate.
    */
   feeFallback?: FeeRates;
 };
@@ -34,8 +33,8 @@ export const BITCOIN_NETWORKS: Readonly<Record<string, BitcoinNetwork>> = Object
     params: TESTNET_PARAMS,
     feeFallback: { fast: 3, normal: 2, slow: 1 },
   },
-  [ESPLORA_REGTEST_BLOCKCHAIN]: {
-    blockchain: ESPLORA_REGTEST_BLOCKCHAIN,
+  BitcoinRegtest: {
+    blockchain: 'BitcoinRegtest',
     params: REGTEST_PARAMS,
     feeFallback: { fast: 3, normal: 2, slow: 1 },
   },
@@ -100,6 +99,19 @@ export function decodeWalletAddress(network: BitcoinNetwork, raw: string): Decod
     throw walletError(400, 'AddressInvalid');
   }
   return decoded;
+}
+
+/** 1 to 50 P2WPKH addresses on the network; duplicates (also in other case) are merged. Throws 400 `AddressInvalid`. */
+export function decodeWalletAddresses(network: BitcoinNetwork, raw: unknown): DecodedAddress[] {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_WALLET_ADDRESSES) {
+    throw walletError(400, 'AddressInvalid');
+  }
+  const decoded = new Map<string, DecodedAddress>();
+  for (const address of raw) {
+    const entry = decodeWalletAddress(network, address);
+    decoded.set(entry.address, entry);
+  }
+  return [...decoded.values()];
 }
 
 /**

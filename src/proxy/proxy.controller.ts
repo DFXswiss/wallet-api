@@ -1,27 +1,29 @@
-import { Body, Controller, Get, HttpCode, Param, Post, Req, Res } from '@nestjs/common';
+import { Controller, Get, Param, Req, Res } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { Request, Response } from 'express';
 import { walletError } from '../common/wallet-error';
-import { JsonRpcRequest, ProxyService } from './proxy.service';
+import { ChainService } from '../bitcoin/chain/chain.service';
 
 @ApiTags('proxy')
 @Controller('wallet')
 export class ProxyController {
-  constructor(private readonly proxy: ProxyService) {}
+  constructor(private readonly chain: ChainService) {}
 
+  /**
+   * The public Esplora paths `blocks/tip/height`, `blocks/tip/hash`, and `fee-estimates`, answered from the database in
+   * Esplora's format (step 3 of docs/sync-migration-plan.md); every other path stays refused. No forwarding. The time
+   * the sync service wrote the row is in `Last-Modified`, so a client sees how old the answer is.
+   */
   @Get('esplora/:blockchain/*')
   async esplora(@Param('blockchain') blockchain: string, @Req() request: Request, @Res() response: Response) {
     const path = this.relativeEsploraPath(request.path);
     const queryIndex = request.originalUrl.indexOf('?');
     const query = queryIndex >= 0 ? request.originalUrl.slice(queryIndex) : '';
-    const result = await this.proxy.esploraPublicGet(blockchain, path, query);
-    return this.writeResponse(response, result);
-  }
-
-  @Post('evm/:chainId/rpc')
-  @HttpCode(200)
-  evm(@Param('chainId') chainId: string, @Body() body: JsonRpcRequest | JsonRpcRequest[]) {
-    return this.proxy.evmRpc(chainId, body);
+    const answer = await this.chain.esplora(blockchain, path, query);
+    response.setHeader('content-type', answer.contentType);
+    response.setHeader('cache-control', 'no-cache');
+    response.setHeader('last-modified', answer.syncedAt.toUTCString());
+    response.status(200).send(answer.body);
   }
 
   private relativeEsploraPath(fullPath: string): string {
@@ -33,22 +35,5 @@ export class ProxyController {
     const remainder = fullPath.slice(index + marker.length);
     const slash = remainder.indexOf('/');
     return (slash < 0 ? '' : remainder.slice(slash + 1)).replace(/\/+$/, '');
-  }
-
-  private writeResponse(
-    response: Response,
-    result: { status: number; headers: Record<string, string>; body: Uint8Array },
-  ) {
-    const contentType = result.headers['content-type'];
-    if (contentType) {
-      response.setHeader('content-type', contentType);
-    }
-    if (result.headers['cache-control']) {
-      response.setHeader('cache-control', result.headers['cache-control']);
-    }
-    if (result.headers['etag']) {
-      response.setHeader('etag', result.headers['etag']);
-    }
-    response.status(result.status).send(Buffer.from(result.body));
   }
 }

@@ -92,11 +92,17 @@ export class MemorySendStore {
     return this.fees;
   }
 
+  /** Set by a test: the next watch finds the account at its cap of requested addresses. */
+  watchRefused = false;
+
   async watch(
     _blockchain: string,
     _account: string,
     addresses: readonly string[],
-  ): Promise<Map<string, WatchedStatus>> {
+  ): Promise<Map<string, WatchedStatus> | undefined> {
+    if (this.watchRefused) {
+      return undefined;
+    }
     for (const address of addresses) {
       if (!this.watched.has(address)) {
         this.watched.set(address, 'pending');

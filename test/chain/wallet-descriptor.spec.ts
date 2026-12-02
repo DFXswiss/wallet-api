@@ -1,7 +1,7 @@
 import { HDKey } from '@scure/bip32';
-import { BITCOIN_NETWORKS } from '../../../src/bitcoin/bitcoin-network';
-import { descriptorChecksum, deriveAddress, parseWalletDescriptor } from '../../../src/sync/bitcoin/descriptor';
-import { TEST_VERSIONS, testAccount } from '../support/chain-fixtures';
+import { BITCOIN_NETWORKS } from '../../src/bitcoin/bitcoin-network';
+import { descriptorChecksum, deriveAddress, parseWalletDescriptor } from '../../src/bitcoin/chain/wallet-descriptor';
+import { TEST_VERSIONS, testAccount } from '../sync/support/chain-fixtures';
 
 const regtest = BITCOIN_NETWORKS.BitcoinRegtest;
 const mainnet = BITCOIN_NETWORKS.Bitcoin;
@@ -43,10 +43,11 @@ describe('wallet descriptor', () => {
     expect(account.address(0, 0).startsWith('bcrt1q')).toBe(true);
   });
 
-  it('accepts an origin with apostrophes and none at all', () => {
-    const key = account.body.match(/\](tpub[^/]+)\//)?.[1] as string;
+  const key = account.body.match(/\](tpub[^/]+)\//)?.[1] as string;
+
+  it('accepts hardened steps written with apostrophes or H, and any account number', () => {
     expect(() => parseWalletDescriptor(`wpkh([deadbeef/84'/1'/0']${key}/<0;1>/*)`, regtest)).not.toThrow();
-    expect(() => parseWalletDescriptor(`wpkh(${key}/<0;1>/*)`, regtest)).not.toThrow();
+    expect(() => parseWalletDescriptor(`wpkh([DEADBEEF/84H/1H/7H]${key}/<0;1>/*)`, regtest)).not.toThrow();
   });
 
   it.each([
@@ -54,12 +55,41 @@ describe('wallet descriptor', () => {
     ['two checksums', () => `${account.descriptor}#x`, 'checksum does not match'],
     ['another script type', () => account.body.replace('wpkh(', 'tr('), 'not a BIP-84 account descriptor'],
     ['only receive addresses', () => account.body.replace('<0;1>', '0'), 'not a BIP-84 account descriptor'],
+    ['no origin', () => `wpkh(${key}/<0;1>/*)`, 'not a BIP-84 account descriptor'],
+    ['another purpose', () => `wpkh([deadbeef/44h/1h/0h]${key}/<0;1>/*)`, 'not a BIP-84 account descriptor'],
+    ['an unhardened step', () => `wpkh([deadbeef/84h/1h/0]${key}/<0;1>/*)`, 'not a BIP-84 account descriptor'],
+    ['a longer path', () => `wpkh([deadbeef/84h/1h/0h/0]${key}/<0;1>/*)`, 'not a BIP-84 account descriptor'],
+    ['the mainnet coin type', () => `wpkh([deadbeef/84h/0h/0h]${key}/<0;1>/*)`, 'not the BIP-84 account path'],
+    [
+      'an account beyond 2^31',
+      () => `wpkh([deadbeef/84h/1h/2147483648h]${key}/<0;1>/*)`,
+      'not the BIP-84 account path',
+    ],
   ])('refuses %s', (_name, text, message) => {
     expect(() => parseWalletDescriptor(text(), regtest)).toThrow(message);
   });
 
+  it('refuses the testnet coin type on mainnet', () => {
+    const master = HDKey.fromMasterSeed(Buffer.alloc(32, 9));
+    const xpub = master.derive("m/84'/0'/0'").publicExtendedKey;
+    expect(() => parseWalletDescriptor(`wpkh([deadbeef/84h/0h/0h]${xpub}/<0;1>/*)`, mainnet)).not.toThrow();
+    expect(() => parseWalletDescriptor(`wpkh([deadbeef/84h/1h/0h]${xpub}/<0;1>/*)`, mainnet)).toThrow(
+      'not the BIP-84 account path',
+    );
+  });
+
+  it('refuses a key that is not at the depth of an account key', () => {
+    const master = HDKey.fromMasterSeed(Buffer.alloc(32, 9), TEST_VERSIONS);
+    for (const path of ["m/84'/1'", "m/84'/1'/0'/0"]) {
+      const tpub = master.derive(path).publicExtendedKey;
+      expect(() => parseWalletDescriptor(`wpkh([deadbeef/84h/1h/0h]${tpub}/<0;1>/*)`, regtest)).toThrow(
+        'not at the depth of a BIP-84 account key',
+      );
+    }
+  });
+
   it('refuses the key of another network', () => {
-    expect(() => parseWalletDescriptor(account.body, mainnet)).toThrow(
+    expect(() => parseWalletDescriptor(`wpkh([deadbeef/84h/0h/0h]${key}/<0;1>/*)`, mainnet)).toThrow(
       'descriptor key is not an extended public key of this network',
     );
   });
@@ -67,6 +97,8 @@ describe('wallet descriptor', () => {
   it('refuses a private key', () => {
     const master = HDKey.fromMasterSeed(Buffer.alloc(32, 9), TEST_VERSIONS);
     const xprv = master.derive("m/84'/1'/0'").privateExtendedKey;
-    expect(() => parseWalletDescriptor(`wpkh(${xprv}/<0;1>/*)`, regtest)).toThrow('descriptor holds a private key');
+    expect(() => parseWalletDescriptor(`wpkh([deadbeef/84h/1h/0h]${xprv}/<0;1>/*)`, regtest)).toThrow(
+      'descriptor holds a private key',
+    );
   });
 });
