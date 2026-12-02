@@ -49,8 +49,9 @@ them.
 | E14 | `GET /v1/wallet/ens/address`                           | `src/ens/ens.controller.ts:10`                         | `ens.service.ts:43-56` → `rpc` 102-109 → `proxy.ethereumEthCall` (`proxy.service.ts:179-181`) → `evmRpc`                    | Ethereum JSON-RPC        |
 | E15 | `GET /v1/wallet/ens/name`                              | `src/ens/ens.controller.ts:15`                         | `ens.service.ts:58-82` (reverse, then forward check 77) → `rpc` 102-109 → `evmRpc`                                          | Ethereum JSON-RPC        |
 
-The endpoint test reproduces each row: E1 to E15 are the 15 entries of `KNOWN_ENDPOINT_VIOLATIONS` in
-`test/architecture/known-violations.ts`, each with the step that removes it.
+The table is the inventory at the revisions named above. The endpoint test reproduced each row; step 6 (#47) removed
+E3, E7 and E8, so `KNOWN_ENDPOINT_VIOLATIONS` in `test/architecture/known-violations.ts` now holds the other 12, each
+with the step that removes it.
 
 Endpoints that already follow rule 2 (green in the same test): `GET health`, `GET config`, `GET chains`,
 `GET lists/:id`, the passkey ceremonies (`register/*`, `authenticate/*`, `revoke/*`, `GET credentials`),
@@ -303,7 +304,8 @@ repeated; Bitcoin Core is never pruned and `txindex` is never dropped (the DFX A
 
 **Measurement before production.** The build records duration, peak memory and CPU, and the index size before and
 after compaction; 7 days of operation record lag, answer times of `blockchain.scripthash.get_history`, `listunspent`,
-and `blockchain.transaction.get` for an address with a long history, memory, OOM, and restarts. Acceptance: 7 days
+and `blockchain.transaction.get` for an address with a long history, memory, OOM, restarts, and the RPC and REST
+methods electrs calls on its node. Acceptance: 7 days
 without OOM and without restart, tip lag at most 1 block, p95 of each of the three queries under 1 s, the memory limit
 set from the measured peak, and the `rpcwhitelist` of electrs equal to the measured method list plus the methods it
 passes on for the sync service (`estimatesmartfee`, `sendrawtransaction`; step 6 does not broadcast on `prd` before
