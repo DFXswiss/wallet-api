@@ -6,7 +6,8 @@ Changes to Wallet API come through a draft pull request against `develop`. Pull 
 ## Architecture rule
 
 Every endpoint reads and writes only the database of this service; only the separate sync service reaches providers
-and other programs; the passkey wallet talks to this service only. The rule is
+and other programs; the passkey wallet talks to this service only, except the DFX login for buy and sell that the
+rule names (wallet data never comes through it). The rule is
 [docs/architecture-rule.md](docs/architecture-rule.md). It is binding and comes before every other section here. A pull
 request that adds an outbound call (HTTP, RPC, websocket, forwarding) to an endpoint, imports a network client outside
 `src/sync/`, or lets endpoint code call the sync service is rejected.

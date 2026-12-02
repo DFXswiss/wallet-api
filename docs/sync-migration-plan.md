@@ -408,7 +408,7 @@ and the sync service at the tip.
 - **D5 Customer-data rule for the Electrum queries (decided 2026-12-01, final version of the day).** dfxnode is DFX's
   internal, secured infrastructure; addresses (scripthashes) may go there, with no further customer-data rule for that
   path. On `prd`, nodes and indexes run only on dfxnode; the customer-data host runs no node and no index, and on the
-  chain side only the sync service. STG keeps its regtest node and index (2.2). The index runs on dfxnode next
+  chain side only the sync service. STG keeps its regtest node and gets a regtest Electrum index next to it (2.2). The index runs on dfxnode next
   to the node; the sync service reaches it through the existing tunnel (2.2). This replaces the earlier decisions of
   the day (index on the customer-data host; block filters matched there; a check item for the path).
 - **D6 Fees and broadcast (decided 2026-12-01).** The sync service gets fee estimates (`blockchain.estimatefee`) and
