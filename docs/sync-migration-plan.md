@@ -180,13 +180,13 @@ Core. On `prd` it uses one source:
   subscriptions for new payments), raw transactions, fees (`blockchain.estimatefee`), and broadcast
   (`blockchain.transaction.broadcast`). electrs passes fees, verbose transactions, and broadcasts on to its node with
   its own credentials (below, "How electrs reaches Bitcoin Core"): no `rpcauth` user for the sync service, no second
-  tunnel port. The customer
-  data host reaches the index through the existing tunnel. dfxnode is DFX's internal, secured infrastructure;
-  addresses (scripthashes) may go there (D5).
+  tunnel port. The customer-data host reaches the index through the existing tunnel. dfxnode is DFX's internal,
+  secured infrastructure; addresses (scripthashes) may go there (D5).
 - The lag of the index behind its node is measured over Electrum as well: the coinbase of the index tip
   (`blockchain.transaction.id_from_pos`) read verbose (`blockchain.transaction.get`, electrs answers with the node's
   `getrawtransaction`) has `confirmations` = lag + 1.
-- Nodes and indexes run on dfxnode only; the customer-data host runs only the sync service (D5).
+- On `prd`, nodes and indexes run on dfxnode only; the customer-data host runs no node and no index, and on the chain
+  side only the sync service (D5). STG keeps its regtest node and gets its regtest index next to it (below).
 
 Built only as pull requests in the infrastructure repository (step 1b); nothing is changed live by this plan. Host
 names, addresses, and ports are in the infrastructure repository only. The paragraphs on sizing, the build, and the
@@ -226,7 +226,8 @@ it calls. A regtest trial of the same version recorded them: `getblockchaininfo`
 `blockhashbyheight`, and `chaininfo`. Since the sync service has no RPC access of its own, electrs also passes on its
 calls: `estimatesmartfee` (for `blockchain.estimatefee`) and `sendrawtransaction` (for
 `blockchain.transaction.broadcast`) belong into its `rpcwhitelist` as well; `getrawtransaction` (verbose transactions,
-the lag measurement) is already in it. The first build on mainnet confirms the list. The REST interface has no
+the lag measurement) is already in it. The measurement before production fixes the list (acceptance below). The REST
+interface has no
 authentication of its own and serves only public chain data. Version: romanz/electrs v0.12.1, as on dfxnode; the
 regtest of wallet-api builds the same tag. electrs 0.12 needs Bitcoin Core 31 or newer (`rest/blockpart`).
 
@@ -288,7 +289,8 @@ port; tip, fees, and broadcast come over Electrum (owner decision of 2026-12-01)
 
 **Customer-data rule (D5, decided, final version of 2026-12-01).** dfxnode is DFX's internal, secured infrastructure;
 the scripthashes of customer addresses may go to the index there. The index runs on dfxnode next to the node, and the
-sync service on the customer-data host reaches it through the existing tunnel, without special rules for that path.
+sync service on the customer-data host reaches it through the existing tunnel; no customer-data rule beyond this one
+applies to that path (its network limits are under "Reachability").
 The broadcast carries a signed customer transaction through electrs to the node, the same node on dfxnode that the DFX
 API's own payouts reach directly; this is decided with D6.
 
@@ -404,8 +406,9 @@ and the sync service at the tip.
   signing rounds need a transport hook in the SDK) instead of from the device to the Spark operators and Breez. Until
   then the loader is known violation C7 in DFXswiss/packages; that task removes it and only then switches Spark on.
 - **D5 Customer-data rule for the Electrum queries (decided 2026-12-01, final version of the day).** dfxnode is DFX's
-  internal, secured infrastructure; addresses (scripthashes) may go there, without special rules for that path. Nodes
-  and indexes run only on dfxnode; the customer-data host runs only the sync service. The index runs on dfxnode next
+  internal, secured infrastructure; addresses (scripthashes) may go there, with no further customer-data rule for that
+  path. On `prd`, nodes and indexes run only on dfxnode; the customer-data host runs no node and no index, and on the
+  chain side only the sync service. STG keeps its regtest node and index (2.2). The index runs on dfxnode next
   to the node; the sync service reaches it through the existing tunnel (2.2). This replaces the earlier decisions of
   the day (index on the customer-data host; block filters matched there; a check item for the path).
 - **D6 Fees and broadcast (decided 2026-12-01).** The sync service gets fee estimates (`blockchain.estimatefee`) and
