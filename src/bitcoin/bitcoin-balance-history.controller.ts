@@ -1,10 +1,11 @@
-import { Body, Controller, Header, HttpCode, Param, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Header, HttpCode, Param, Post, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOkResponse, ApiParam, ApiTags } from '@nestjs/swagger';
-import { SessionGuard } from '../auth/session.guard';
+import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { BalanceHistoryLimiter } from './balance-history-limiter';
 import { BitcoinBalanceHistoryRequestDto, BitcoinBalanceHistoryResponseDto } from './bitcoin-balance-history.dto';
-import { BitcoinBalanceHistoryService } from './bitcoin-balance-history.service';
 import { BitcoinFamilyGuard } from './bitcoin-family.guard';
 import { BITCOIN_NETWORKS } from './bitcoin-network';
+import { ChainBalanceHistoryService } from './chain/chain-balance-history.service';
 
 // Same path prefix and guard order as BitcoinController: BitcoinFamilyGuard (403 WalletFamilyDisabled while the
 // bitcoin family is off), then SessionGuard, then the ValidationPipe, then the service. The answer describes one
@@ -14,7 +15,10 @@ import { BITCOIN_NETWORKS } from './bitcoin-network';
 @UseGuards(BitcoinFamilyGuard, SessionGuard)
 @Controller('wallet/bitcoin/:blockchain')
 export class BitcoinBalanceHistoryController {
-  constructor(private readonly history: BitcoinBalanceHistoryService) {}
+  constructor(
+    private readonly history: ChainBalanceHistoryService,
+    private readonly limiter: BalanceHistoryLimiter,
+  ) {}
 
   @Post('balance-history')
   @HttpCode(200)
@@ -22,10 +26,17 @@ export class BitcoinBalanceHistoryController {
   @ApiParam({
     name: 'blockchain',
     enum: Object.keys(BITCOIN_NETWORKS),
-    description: 'An Esplora blockchain id that is configured in this environment; others answer 404.',
+    description: 'A Bitcoin blockchain id; BitcoinRegtest only outside production. Others answer 404.',
   })
   @ApiOkResponse({ type: BitcoinBalanceHistoryResponseDto })
-  balanceHistory(@Param('blockchain') blockchain: string, @Body() dto: BitcoinBalanceHistoryRequestDto) {
-    return this.history.balanceHistory(blockchain, dto);
+  balanceHistory(
+    @Req() request: AuthenticatedRequest,
+    @Param('blockchain') blockchain: string,
+    @Body() dto: BitcoinBalanceHistoryRequestDto,
+  ) {
+    const walletAccountId = request.walletAccountId as string;
+    // After the guards and the ValidationPipe, before any service check: every such request uses the budget.
+    this.limiter.take(walletAccountId);
+    return this.history.balanceHistory(walletAccountId, blockchain, dto);
   }
 }

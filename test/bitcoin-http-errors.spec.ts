@@ -4,34 +4,47 @@ import { json } from 'express';
 import { randomUUID } from 'node:crypto';
 import { SessionAccountService } from '../src/auth/session-account.service';
 import { SessionGuard } from '../src/auth/session.guard';
+import { AccountLimiter } from '../src/bitcoin/account-limiter';
 import { BitcoinFamilyGuard } from '../src/bitcoin/bitcoin-family.guard';
+import { BitcoinSendController } from '../src/bitcoin/bitcoin-send.controller';
+import { BitcoinSendService } from '../src/bitcoin/bitcoin-send.service';
 import { BitcoinController } from '../src/bitcoin/bitcoin.controller';
-import { BitcoinService } from '../src/bitcoin/bitcoin.service';
+import { ChainService } from '../src/bitcoin/chain/chain.service';
+import { PrepareLimiter } from '../src/bitcoin/prepare-limiter';
 import { MAX_PSBT_BASE64_LENGTH } from '../src/bitcoin/raw-transaction';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../src/config/wallet-families';
-import { ACCOUNT, CHANGE, DESTINATION, RECEIVE, fundedRoutes, setup, signedHex } from './bitcoin-service.fixtures';
+import { emptyChainService } from './bitcoin-fixtures';
+import { ACCOUNT, CHANGE, DESTINATION, FOREIGN, RECEIVE, signedHex } from './bitcoin-service.fixtures';
+import { sendSetup } from './send/send.fixtures';
 import { allFamiliesOn } from './wallet-families.fixtures';
 
 const VALID_TOKEN = 'valid-session-token';
 
 const error = (statusCode: number, code: string) => ({ statusCode, code, message: code });
 
-// The /v1/wallet/bitcoin routes over HTTP with the real BitcoinService (fake Esplora, in-memory store) and the same
-// global ValidationPipe, filter, and 1 MB JSON body limit as src/main.ts. The DTOs check only JSON type and presence, so the service's own
-// checks produce the documented error codes.
+// The /v1/wallet/bitcoin routes over HTTP with the real ChainService (empty database) and BitcoinSendService
+// (memory store), and the same global ValidationPipe, filter, and 1 MB JSON body limit as src/main.ts. The DTOs check only
+// JSON type and presence, so the services' own checks produce the documented error codes.
 describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
   let app: INestApplication;
   let baseUrl: string;
-  const context = setup({ routes: fundedRoutes() });
+  const send = sendSetup();
+  send.store.fund(100_000, 'a');
+  send.store.synced(CHANGE);
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
-      controllers: [BitcoinController],
+      controllers: [BitcoinController, BitcoinSendController],
       providers: [
         { provide: WalletFamilies, useValue: allFamiliesOn() },
         { provide: SessionAccountService, useValue: { requireAccountId: async () => ACCOUNT } },
-        { provide: BitcoinService, useValue: context.service },
+        { provide: ChainService, useValue: emptyChainService() },
+        // The per-account account budget has its own spec (account-limit-http); here it never answers.
+        { provide: AccountLimiter, useValue: { take: () => undefined } },
+        { provide: BitcoinSendService, useValue: send.service },
+        // The per-account prepare budget has its own spec (prepare-limit-http); here it never answers.
+        { provide: PrepareLimiter, useValue: { take: () => undefined } },
         SessionGuard,
         BitcoinFamilyGuard,
       ],
@@ -93,8 +106,15 @@ describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
       });
     });
 
+    // Without addresses the account answers from the registered descriptors (step 3); here there is none.
+    it('answers 404 DescriptorNotRegistered without addresses and without a descriptor', async () => {
+      await expect(call('POST', 'BitcoinRegtest/account', {})).resolves.toEqual({
+        status: 404,
+        body: error(404, 'DescriptorNotRegistered'),
+      });
+    });
+
     it.each<[string, unknown]>([
-      ['a missing addresses field', {}],
       ['addresses that are no array', { addresses: RECEIVE }],
       ['a non-string address', { addresses: [42] }],
       ['a string historyLimit', { addresses: [RECEIVE], historyLimit: '5' }],
@@ -224,27 +244,57 @@ describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
       });
     });
 
-    it('prepares and submits end to end, and refuses a 2xx broadcast reply without the txid with 502', async () => {
+    it('prepares and queues end to end: 202 while queued, then 200 with the broadcast, and in the account view', async () => {
       const prepared = await call('POST', 'BitcoinRegtest/prepare', prepareBody());
       expect(prepared.status).toBe(201);
       const payment = prepared.body as { prepareId: string; txid: string; psbt: string; inputs: { address: string }[] };
       const transactionHex = signedHex(payment);
 
-      context.transport.request.mockImplementationOnce(async () => ({
-        status: 200,
-        headers: { 'content-type': 'text/html' },
-        body: Buffer.from('<html>OK</html>'),
-      }));
+      send.store.onQueue = () => undefined;
       await expect(
         call('POST', 'BitcoinRegtest/submit', { prepareId: payment.prepareId, transactionHex }),
-      ).resolves.toEqual({ status: 502, body: error(502, 'OutboundRequestFailed') });
+      ).resolves.toEqual({
+        status: 202,
+        body: { txid: payment.txid, prepareId: payment.prepareId, status: 'queued', alreadySubmitted: false },
+      });
 
+      const row = send.store.outbox.get(`BitcoinRegtest:${payment.txid}`);
+      Object.assign(row as object, { status: 'broadcast', attempts: 1 });
       await expect(
         call('POST', 'BitcoinRegtest/submit', { prepareId: payment.prepareId, transactionHex }),
       ).resolves.toEqual({
         status: 200,
-        body: { txid: payment.txid, prepareId: payment.prepareId, alreadySubmitted: false },
+        body: { txid: payment.txid, prepareId: payment.prepareId, status: 'broadcast', alreadySubmitted: true },
       });
+
+      // The account view reads the database (here empty); `outgoing` comes from the outbox.
+      const account = await call('POST', 'BitcoinRegtest/account', { addresses: [RECEIVE] });
+      expect(account.status).toBe(200);
+      expect((account.body as { outgoing: unknown[] }).outgoing).toEqual([
+        expect.objectContaining({ txid: payment.txid, status: 'broadcast', amount: 40_000, destination: DESTINATION }),
+      ]);
+    });
+
+    it('answers 409 AccountSyncPending with Retry-After while an address is not synced', async () => {
+      const response = await fetch(`${baseUrl}/v1/wallet/bitcoin/BitcoinRegtest/prepare`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${VALID_TOKEN}`, 'content-type': 'application/json' },
+        body: JSON.stringify(prepareBody({ addresses: [RECEIVE, CHANGE, DESTINATION], destination: FOREIGN })),
+      });
+      expect(response.status).toBe(409);
+      expect(response.headers.get('retry-after')).toBe('5');
+      expect(await response.json()).toEqual(error(409, 'AccountSyncPending'));
+    });
+
+    it('answers other errors of prepare without Retry-After', async () => {
+      const response = await fetch(`${baseUrl}/v1/wallet/bitcoin/Litecoin/prepare`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${VALID_TOKEN}`, 'content-type': 'application/json' },
+        body: JSON.stringify(prepareBody()),
+      });
+      expect(response.status).toBe(404);
+      expect(response.headers.get('retry-after')).toBeNull();
+      expect(await response.json()).toEqual(error(404, 'EsploraNotConfigured'));
     });
   });
 });

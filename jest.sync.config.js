@@ -1,0 +1,48 @@
+// The tests of the sync service, of the routes that read its tables, and of sending through the database, with 100 %
+// coverage of these modules: `npm run test:sync`. The `*.db-spec.ts` tests need a Postgres database that they wipe,
+// named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the `*.spec.ts` tests as well, without the
+// database.
+module.exports = {
+  preset: 'ts-jest',
+  testEnvironment: 'node',
+  roots: ['<rootDir>/test'],
+  testMatch: [
+    '<rootDir>/test/sync/**/*.spec.ts',
+    '<rootDir>/test/sync/**/*.db-spec.ts',
+    '<rootDir>/test/chain/**/*.spec.ts',
+    '<rootDir>/test/chain/**/*.db-spec.ts',
+    '<rootDir>/test/send/**/*.spec.ts',
+    '<rootDir>/test/send/**/*.db-spec.ts',
+    '<rootDir>/test/price-history.spec.ts',
+    '<rootDir>/test/price-history-http.spec.ts',
+    '<rootDir>/test/wallet-lookups.spec.ts',
+  ],
+  moduleFileExtensions: ['ts', 'js', 'json'],
+  clearMocks: true,
+  collectCoverage: true,
+  collectCoverageFrom: [
+    'src/sync/**/*.ts',
+    'src/database/**/*.ts',
+    // Steps 3 and 5: the Bitcoin read routes from the database.
+    'src/bitcoin/chain/**/*.ts',
+    'src/migrations/1797000000000-SyncJobState.ts',
+    'src/migrations/1797000100000-BitcoinSync.ts',
+    'src/migrations/1797000600000-BitcoinOutgoing.ts',
+    'src/migrations/1798000000000-PriceSync.ts',
+    'src/migrations/1798100000000-DescriptorRequestColumns.ts',
+    // Step 6: sending through the database (endpoint side).
+    'src/bitcoin/bitcoin-send.controller.ts',
+    'src/bitcoin/bitcoin-send.service.ts',
+    'src/bitcoin/bitcoin-send.store.ts',
+    // Step 4: the price routes (endpoint side).
+    'src/prices/**/*.ts',
+    // Step 7: the lookups that wait for their sync.
+    'src/config/wallet-lookups.ts',
+    'src/lnurl/lnurl.service.ts',
+    'src/ens/ens.service.ts',
+  ],
+  // The regtest integration tests run on their own: `npm run test:sync:regtest`.
+  testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],
+  coverageReporters: ['text', 'text-summary'],
+  coverageThreshold: { global: { branches: 100, functions: 100, lines: 100, statements: 100 } },
+};

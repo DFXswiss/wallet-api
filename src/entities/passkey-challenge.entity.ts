@@ -1,9 +1,11 @@
-import { Column, Entity, JoinColumn, ManyToOne, PrimaryGeneratedColumn } from 'typeorm';
+import { Column, Entity, Index, JoinColumn, ManyToOne, PrimaryGeneratedColumn } from 'typeorm';
 import { WalletAccount } from './wallet-account.entity';
 
 export type PasskeyChallengePurpose = 'register' | 'authenticate' | 'revoke';
 
 @Entity('passkey_challenge')
+@Index('IDX_passkey_challenge_client_key', ['clientKey', 'expiresAt'])
+@Index('IDX_passkey_challenge_client_network_key', ['clientNetworkKey', 'expiresAt'])
 export class PasskeyChallenge {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -26,4 +28,12 @@ export class PasskeyChallenge {
 
   @Column({ name: 'used_at', type: 'timestamptz', nullable: true })
   usedAt: Date | null;
+
+  /** HMAC of the client bucket that began a register or authenticate ceremony; null for revocations. */
+  @Column({ name: 'client_key', type: 'text', nullable: true })
+  clientKey: string | null;
+
+  /** HMAC of the /48 network of an IPv6 client of a register or authenticate ceremony; else null. */
+  @Column({ name: 'client_network_key', type: 'text', nullable: true })
+  clientNetworkKey: string | null;
 }

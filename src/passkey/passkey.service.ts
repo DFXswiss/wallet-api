@@ -10,8 +10,9 @@ import {
   type PublicKeyCredentialRequestOptionsJSON,
   type RegistrationResponseJSON,
 } from '@simplewebauthn/server';
-import { RelyingPartyService } from '../config/relying-party.service';
+import { ClientKeys } from '../common/client-key.service';
 import { walletError } from '../common/wallet-error';
+import { RelyingPartyService } from '../config/relying-party.service';
 import { PasskeyChallenge } from '../entities/passkey-challenge.entity';
 import { PasskeyCredential } from '../entities/passkey-credential.entity';
 import { WalletAccount } from '../entities/wallet-account.entity';
@@ -24,9 +25,30 @@ import {
   type PasskeyResponseLike,
 } from './webauthn.verifier';
 
-const CHALLENGE_TTL_SECONDS = 600;
-export const MAX_LIVE_CHALLENGES = 1000;
+export const CHALLENGE_TTL_SECONDS = 600;
+/**
+ * Last guard for the table size: live register and authenticate challenges of all clients together. Far above the
+ * per-client limits, so that filling it needs many clients (500 IPv4 addresses or 20 IPv6 /48 networks); a row is a
+ * few hundred bytes, so 10,000 rows stay small.
+ */
+export const MAX_LIVE_CHALLENGES = 10_000;
+/** Last guard for the table size: live revoke challenges of all accounts together. */
 export const MAX_LIVE_REVOKE_CHALLENGES = 1000;
+/**
+ * Live register and authenticate challenges per client bucket (an IPv4 address or an IPv6 /64), checked before the
+ * global cap. One login or registration needs one begin, a retry a second; 20 within the 10-minute lifetime leaves room
+ * for several people behind one NAT.
+ */
+export const MAX_LIVE_CHALLENGES_PER_CLIENT = 20;
+/**
+ * Live register and authenticate challenges per IPv6 /48 network, checked after the client limit. A fixed-line
+ * subscriber or a site often holds a whole /56 or /48 (256 or 65,536 /64 buckets); this keeps such a holder at 500
+ * (25 /64 clients at their limit). A mobile carrier may hand single /64s of one /48 to many unrelated devices; they
+ * then share these 500, so one of them needs 500 begins within 10 minutes to block the others of that /48.
+ */
+export const MAX_LIVE_CHALLENGES_PER_NETWORK = 500;
+/** Live revoke challenges per wallet account; one revocation needs one. */
+export const MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT = 5;
 const CHALLENGE_ADVISORY_LOCK = '481201001';
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -75,7 +97,8 @@ export class PasskeyService {
     private readonly verifier: WebAuthnVerifier,
   ) {}
 
-  async beginRegistration(): Promise<RegisterBeginResult> {
+  /** `client` holds the per-client keys of the caller (`ClientKeyService`); null counts against the global cap only. */
+  async beginRegistration(client: ClientKeys | null): Promise<RegisterBeginResult> {
     const rp = this.relyingParty.assertConfigured();
     const challengeId = randomUUID();
     const userHandle = Buffer.from(challengeId, 'utf8').toString('base64url');
@@ -95,7 +118,7 @@ export class PasskeyService {
       },
       extensions: undefined,
     });
-    const stored = await this.storeChallenge(options.challenge, 'register', null, challengeId);
+    const stored = await this.storeChallenge(options.challenge, 'register', null, client, challengeId);
     return { options, challengeId: stored.id, userHandle, rpId: rp.rpId, rpName: 'DFX' };
   }
 
@@ -151,7 +174,8 @@ export class PasskeyService {
     }
   }
 
-  async beginAuthentication(credentialIdInput: unknown): Promise<AuthenticateBeginResult> {
+  /** `client` holds the per-client keys of the caller (`ClientKeyService`); null counts against the global cap only. */
+  async beginAuthentication(credentialIdInput: unknown, client: ClientKeys | null): Promise<AuthenticateBeginResult> {
     const rp = this.relyingParty.assertConfigured();
     let allowCredentials: { id: string; type: 'public-key'; transports?: any[] }[] | undefined;
     if (credentialIdInput !== undefined) {
@@ -175,7 +199,7 @@ export class PasskeyService {
       userVerification: 'required',
       allowCredentials,
     });
-    const stored = await this.storeChallenge(options.challenge, 'authenticate', null);
+    const stored = await this.storeChallenge(options.challenge, 'authenticate', null, client);
     return { options, challengeId: stored.id };
   }
 
@@ -248,7 +272,7 @@ export class PasskeyService {
         transports: this.parseTransports(credential),
       })),
     });
-    const stored = await this.storeChallenge(options.challenge, 'revoke', walletAccountId);
+    const stored = await this.storeChallenge(options.challenge, 'revoke', walletAccountId, null);
     return { options, challengeId: stored.id };
   }
 
@@ -334,12 +358,31 @@ export class PasskeyService {
     }));
   }
 
+  /**
+   * Stores a challenge under one global advisory lock after deleting expired rows. A revoke challenge is refused with
+   * 429 `ChallengeRateLimited` once its account has {@link MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT} live ones, a
+   * register or authenticate challenge once its client has {@link MAX_LIVE_CHALLENGES_PER_CLIENT}, or its IPv6 /48
+   * network {@link MAX_LIVE_CHALLENGES_PER_NETWORK}. A register or authenticate challenge without client keys (no
+   * public client address is known) skips these two limits. Only then are the global caps checked, as the last guard
+   * for the table size.
+   */
   private async storeChallenge(
     challenge: string,
     purpose: 'register' | 'authenticate' | 'revoke',
     walletAccountId: string | null,
+    client: ClientKeys | null,
     id = randomUUID(),
   ): Promise<PasskeyChallenge> {
+    const revoke = purpose === 'revoke';
+    // A revocation is owned by its account; an unowned one would escape the per-account limit.
+    if (revoke && !walletAccountId) {
+      throw new Error('A revoke challenge needs its wallet account');
+    }
+    if (!revoke && client !== null && !client.key) {
+      throw new Error(`A ${purpose} challenge needs a non-empty client key`);
+    }
+    const clientKey = revoke ? null : (client?.key ?? null);
+    const clientNetworkKey = revoke ? null : (client?.networkKey ?? null);
     return this.dataSource.transaction(async (manager) => {
       await manager.query('SELECT pg_advisory_xact_lock($1::bigint)', [CHALLENGE_ADVISORY_LOCK]);
       const now = new Date();
@@ -350,14 +393,29 @@ export class PasskeyService {
         .from(PasskeyChallenge)
         .where('expires_at <= :now', { now })
         .execute();
-      const purposeClause = purpose === 'revoke' ? 'challenge.purpose = :purpose' : 'challenge.purpose <> :purpose';
-      const live = await challenges
-        .createQueryBuilder('challenge')
-        .where('challenge.expires_at > :now', { now })
-        .andWhere(purposeClause, { purpose: 'revoke' })
-        .getCount();
-      const cap = purpose === 'revoke' ? MAX_LIVE_REVOKE_CHALLENGES : MAX_LIVE_CHALLENGES;
-      if (live >= cap) {
+      const purposeClause = revoke ? 'challenge.purpose = :purpose' : 'challenge.purpose <> :purpose';
+      const live = () =>
+        challenges
+          .createQueryBuilder('challenge')
+          .where('challenge.expires_at > :now', { now })
+          .andWhere(purposeClause, { purpose: 'revoke' });
+      if (revoke || clientKey) {
+        const own = revoke
+          ? live().andWhere('challenge.wallet_account_id = :walletAccountId', { walletAccountId })
+          : live().andWhere('challenge.client_key = :clientKey', { clientKey });
+        const ownCap = revoke ? MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT : MAX_LIVE_CHALLENGES_PER_CLIENT;
+        if ((await own.getCount()) >= ownCap) {
+          throw walletError(429, 'ChallengeRateLimited');
+        }
+      }
+      if (clientNetworkKey) {
+        const network = live().andWhere('challenge.client_network_key = :clientNetworkKey', { clientNetworkKey });
+        if ((await network.getCount()) >= MAX_LIVE_CHALLENGES_PER_NETWORK) {
+          throw walletError(429, 'ChallengeRateLimited');
+        }
+      }
+      const cap = revoke ? MAX_LIVE_REVOKE_CHALLENGES : MAX_LIVE_CHALLENGES;
+      if ((await live().getCount()) >= cap) {
         throw walletError(429, 'ChallengeRateLimited');
       }
       const record = challenges.create({
@@ -365,6 +423,8 @@ export class PasskeyService {
         challenge,
         purpose,
         walletAccountId,
+        clientKey,
+        clientNetworkKey,
         expiresAt: new Date(now.getTime() + CHALLENGE_TTL_SECONDS * 1000),
         usedAt: null,
       });

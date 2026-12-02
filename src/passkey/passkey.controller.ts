@@ -1,19 +1,50 @@
-import { Body, Controller, Get, HttpCode, Post, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Logger, Post, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { Request } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { ClientKeyService, ClientKeys } from '../common/client-key.service';
 import { PasskeyConfiguredGuard } from './passkey-configured.guard';
 import { PasskeyService } from './passkey.service';
+import { RegistrationLimiter } from './registration-limiter';
+
+/** At most one warning per this interval about requests without a public client address. */
+export const NO_CLIENT_WARNING_INTERVAL_MS = 60_000;
 
 @ApiTags('passkeys')
 @Controller('wallet')
 export class PasskeyController {
-  constructor(private readonly passkeys: PasskeyService) {}
+  private readonly logger = new Logger(PasskeyController.name);
+  private readonly lastNoClientWarning = new Map<string, number>();
+
+  constructor(
+    private readonly passkeys: PasskeyService,
+    private readonly clients: ClientKeyService,
+    private readonly registrations: RegistrationLimiter,
+  ) {}
+
+  /**
+   * The per-client keys of the request. Without a public client address (for example when `CF-Connecting-IP` does not
+   * arrive) the per-client limits of `route` are skipped (`consequence` says what still applies), and a warning is
+   * logged at most once a minute per route.
+   */
+  private clientOf(request: Request, route: string, consequence: string): ClientKeys | null {
+    const client = this.clients.keysOf(request);
+    const now = Date.now();
+    const last = this.lastNoClientWarning.get(route) ?? Number.NEGATIVE_INFINITY;
+    if (client === null && now - last >= NO_CLIENT_WARNING_INTERVAL_MS) {
+      this.lastNoClientWarning.set(route, now);
+      this.logger.warn(`${route} without a public client address; per-client limits skipped, ${consequence}`);
+    }
+    return client;
+  }
 
   @Post('register/begin')
   @HttpCode(200)
   @UseGuards(PasskeyConfiguredGuard)
-  async beginRegistration() {
-    const result = await this.passkeys.beginRegistration();
+  async beginRegistration(@Req() request: Request) {
+    const result = await this.passkeys.beginRegistration(
+      this.clientOf(request, 'register/begin', 'only the global challenge cap applies'),
+    );
     return {
       ...result.options,
       rpId: result.rpId,
@@ -26,15 +57,23 @@ export class PasskeyController {
   @Post('register/finish')
   @HttpCode(200)
   @UseGuards(PasskeyConfiguredGuard)
-  finishRegistration(@Body() body: unknown) {
+  finishRegistration(@Req() request: Request, @Body() body: unknown) {
+    // Before the service: every finish of a known client uses its budget, also one that then fails.
+    const client = this.clientOf(request, 'register/finish', 'no registration limit applies');
+    if (client) {
+      this.registrations.take(client);
+    }
     return this.passkeys.finishRegistration(body);
   }
 
   @Post('authenticate/begin')
   @HttpCode(200)
   @UseGuards(PasskeyConfiguredGuard)
-  async beginAuthentication(@Body() body: { credentialId?: unknown } | undefined) {
-    const result = await this.passkeys.beginAuthentication(body?.credentialId);
+  async beginAuthentication(@Req() request: Request, @Body() body: { credentialId?: unknown } | undefined) {
+    const result = await this.passkeys.beginAuthentication(
+      body?.credentialId,
+      this.clientOf(request, 'authenticate/begin', 'only the global challenge cap applies'),
+    );
     return { ...result.options, challengeId: result.challengeId };
   }
 

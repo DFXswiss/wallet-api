@@ -21,5 +21,63 @@ export const PREPARE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 /** Unexpired, unsubmitted prepared payments per wallet account. The next prepare answers 429. */
 export const MAX_LIVE_PREPARES = 20;
 
-/** Parallel Esplora requests per wallet request. */
-export const ESPLORA_CONCURRENCY = 4;
+/**
+ * `balance-history` requests per wallet account and minute, in each running instance. One request reads the whole
+ * history of up to 50 addresses and a price series from the database in one snapshot. The chart loads once per period
+ * switch, so 10 per minute serves a person and bounds the database work one account can cause.
+ */
+export const BALANCE_HISTORY_REQUESTS_PER_WINDOW = 10;
+export const BALANCE_HISTORY_WINDOW_MS = 60 * 1000;
+/** Accounts tracked by the balance-history limiter of one instance; the least recently used one is dropped beyond. */
+export const BALANCE_HISTORY_LIMITER_MAX_ACCOUNTS = 100_000;
+
+/**
+ * `account` requests per wallet account and minute, in each running instance. The app reads the account when the
+ * wallet opens and while a payment is pending; one per second serves that and bounds the database reads and the
+ * address requests one account can cause.
+ */
+export const ACCOUNT_REQUESTS_PER_WINDOW = 60;
+export const ACCOUNT_WINDOW_MS = 60 * 1000;
+/** Accounts tracked by the account limiter of one instance; the least recently used one is dropped beyond. */
+export const ACCOUNT_LIMITER_MAX_ACCOUNTS = 100_000;
+
+/**
+ * Addresses a wallet account may ask the sync service to watch per blockchain through `account`, `balance-history`,
+ * and `prepare` within {@link REQUESTED_ADDRESSES_WINDOW_DAYS} (the addresses of registered descriptors are not
+ * counted). Every watched address is a subscription at DFX's Electrum index, so the table cannot be filled quickly from
+ * outside; a wallet with 50 addresses per request stays far below it. An address counts from its last request, so a
+ * long-lived wallet is never locked out: addresses it stopped asking for leave the count after the window.
+ */
+export const MAX_REQUESTED_ADDRESSES_PER_ACCOUNT = 1_000;
+export const REQUESTED_ADDRESSES_WINDOW_DAYS = 30;
+
+/**
+ * Bytes (without witness data) of the previous transactions one prepare puts into the PSBT (`nonWitnessUtxo`),
+ * counted once per input, since every input carries its own copy; beyond this the heaviest inputs are left out of the
+ * selection (`oversizedUtxos`). Anyone can pay a wallet from a large transaction, and a prepare spends up to 200
+ * inputs. The bound keeps the signed
+ * PSBT within the `psbt` limit of submit (`MAX_PSBT_BASE64_LENGTH`, 750,000 decoded bytes): with at most
+ * {@link PSBT_BYTES_PER_INPUT} per input and {@link PSBT_FIXED_BYTES} besides, a signed PSBT of 200 inputs stays below
+ * it (checked by a test).
+ */
+export const MAX_PREVIOUS_TRANSACTIONS_BYTES = 600_000;
+
+/**
+ * Upper bound of the bytes a signed PSBT spends on one P2WPKH input apart from its previous transaction: the outpoint
+ * and sequence in the unsigned transaction (41), `witnessUtxo` (about 40), and the final witness or a partial
+ * signature with its key (about 115), each with its PSBT key and length bytes.
+ */
+export const PSBT_BYTES_PER_INPUT = 300;
+
+/** Upper bound of the rest of a signed PSBT: header, version, lock time, counts, and two outputs. */
+export const PSBT_FIXED_BYTES = 1_000;
+
+/**
+ * `prepare` requests per wallet account and minute, in each running instance. Each one reads the outputs of up to 50
+ * addresses and their previous transactions from the database, under the spend lock of its blockchain; a person sends
+ * a few per payment.
+ */
+export const PREPARE_REQUESTS_PER_WINDOW = 10;
+export const PREPARE_WINDOW_MS = 60 * 1000;
+/** Accounts tracked by the prepare limiter of one instance; the least recently used one is dropped beyond. */
+export const PREPARE_LIMITER_MAX_ACCOUNTS = 100_000;

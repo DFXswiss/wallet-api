@@ -1,0 +1,95 @@
+import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import { json } from 'express';
+import { SessionAccountService } from '../src/auth/session-account.service';
+import { SessionGuard } from '../src/auth/session.guard';
+import { BitcoinFamilyGuard } from '../src/bitcoin/bitcoin-family.guard';
+import { PREPARE_REQUESTS_PER_WINDOW } from '../src/bitcoin/bitcoin-limits';
+import { BitcoinSendController } from '../src/bitcoin/bitcoin-send.controller';
+import { BitcoinSendService } from '../src/bitcoin/bitcoin-send.service';
+import { PrepareLimiter } from '../src/bitcoin/prepare-limiter';
+import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/common/wallet-exception.filter';
+import { WalletFamilies } from '../src/config/wallet-families';
+import { walletCode } from './bitcoin-fixtures';
+import { CHANGE, DESTINATION, RECEIVE } from './bitcoin-service.fixtures';
+import { allFamiliesOn } from './wallet-families.fixtures';
+
+// POST /v1/wallet/bitcoin/:blockchain/prepare: the per-account budget applies after the guards and the
+// ValidationPipe and before the service, so a refused request reads nothing from the database.
+describe('POST /v1/wallet/bitcoin/:blockchain/prepare per-account limit', () => {
+  let app: INestApplication;
+  const service = { prepare: jest.fn(async () => ({ prepareId: 'p' })) };
+
+  beforeAll(async () => {
+    const moduleRef = await Test.createTestingModule({
+      controllers: [BitcoinSendController],
+      providers: [
+        { provide: WalletFamilies, useValue: allFamiliesOn() },
+        { provide: SessionAccountService, useValue: { requireAccountId: async (token: string) => token } },
+        { provide: BitcoinSendService, useValue: service },
+        PrepareLimiter,
+        SessionGuard,
+        BitcoinFamilyGuard,
+      ],
+    }).compile();
+    app = moduleRef.createNestApplication({ bodyParser: false });
+    const filter = new WalletExceptionFilter();
+    app.use(json({ limit: '1mb' }));
+    app.use(walletParserErrorMiddleware(filter));
+    app.setGlobalPrefix('v1');
+    app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true, forbidNonWhitelisted: false }));
+    app.useGlobalFilters(filter);
+    await app.listen(0, '127.0.0.1');
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  async function prepare(account: string, body: Record<string, unknown> = {}) {
+    const baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
+    const response = await fetch(`${baseUrl}/v1/wallet/bitcoin/BitcoinRegtest/prepare`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${account}` },
+      body: JSON.stringify({
+        addresses: [RECEIVE, CHANGE],
+        changeAddress: CHANGE,
+        destination: DESTINATION,
+        amount: '40000',
+        feeRateSatPerVb: 2,
+        ...body,
+      }),
+    });
+    return { status: response.status, body: await response.json() };
+  }
+
+  it('answers 429 PrepareRateLimited to an account over its budget before the service runs', async () => {
+    for (let index = 0; index < PREPARE_REQUESTS_PER_WINDOW; index += 1) {
+      await expect(prepare('account-a')).resolves.toMatchObject({ status: 201 });
+    }
+    await expect(prepare('account-a')).resolves.toEqual({
+      status: 429,
+      body: { statusCode: 429, code: 'PrepareRateLimited', message: 'PrepareRateLimited' },
+    });
+    expect(service.prepare).toHaveBeenCalledTimes(PREPARE_REQUESTS_PER_WINDOW);
+    await expect(prepare('account-b')).resolves.toMatchObject({ status: 201 });
+  });
+
+  it('does not use the budget for a body that fails the type check', async () => {
+    for (let index = 0; index < PREPARE_REQUESTS_PER_WINDOW + 1; index += 1) {
+      await expect(prepare('account-c', { amount: 40000 })).resolves.toMatchObject({ status: 400 });
+    }
+    await expect(prepare('account-c')).resolves.toMatchObject({ status: 201 });
+  });
+});
+
+describe('PrepareLimiter', () => {
+  it('answers 429 PrepareRateLimited beyond the budget of the account', () => {
+    const limiter = new PrepareLimiter();
+    for (let index = 0; index < PREPARE_REQUESTS_PER_WINDOW; index += 1) {
+      limiter.take('a');
+    }
+    expect(walletCode(() => limiter.take('a'))).toEqual({ status: 429, code: 'PrepareRateLimited' });
+    expect(() => limiter.take('b')).not.toThrow();
+  });
+});

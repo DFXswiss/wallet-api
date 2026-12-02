@@ -7,6 +7,7 @@ import {
   RBF_SEQUENCE,
   buildUnsignedPayment,
   serializeWithoutWitness,
+  txidFromSerialization,
   unsignedTxid,
 } from '../src/bitcoin/psbt-builder';
 import {
@@ -16,7 +17,8 @@ import {
   parseRawTransaction,
   parseTransactionHex,
 } from '../src/bitcoin/raw-transaction';
-import { p2wpkh, privateKey, publicKey, txid, walletCode } from './bitcoin-fixtures';
+import { p2wpkh, privateKey, publicKey, walletCode } from './bitcoin-fixtures';
+import { previousTransaction } from './bitcoin-service.fixtures';
 
 const regtest = BITCOIN_NETWORKS.BitcoinRegtest;
 
@@ -24,10 +26,13 @@ function script(seed: number): Uint8Array {
   return decodeWalletAddress(regtest, p2wpkh(seed, REGTEST_PARAMS)).script;
 }
 
-const inputs: PsbtInput[] = [
-  { txid: txid('a'), vout: 1, value: 60_000, script: script(1) },
-  { txid: txid('b'), vout: 0, value: 40_000, script: script(2) },
-];
+/** An input spending output `vout` of a real previous transaction that pays `value` to the key `seed`. */
+function spending(value: number, byte: string, seed: number, vout: number): PsbtInput {
+  const previous = previousTransaction(value, byte, p2wpkh(seed, REGTEST_PARAMS), vout);
+  return { txid: txidFromSerialization(previous), vout, value, script: script(seed), previousTransaction: previous };
+}
+
+const inputs: PsbtInput[] = [spending(60_000, 'a', 1, 1), spending(40_000, 'b', 2, 0)];
 
 const outputs: PsbtOutput[] = [
   { value: 70_000, script: script(3) },
@@ -69,7 +74,7 @@ describe('unsigned PSBT', () => {
     expect(tx.inputsLength).toBe(2);
     expect(tx.outputsLength).toBe(2);
     const first = tx.getInput(0);
-    expect(Buffer.from(first.txid as Uint8Array).toString('hex')).toBe(txid('a'));
+    expect(Buffer.from(first.txid as Uint8Array).toString('hex')).toBe(inputs[0].txid);
     expect(first.index).toBe(1);
     expect(first.sequence).toBe(RBF_SEQUENCE);
     expect(first.witnessUtxo?.amount).toBe(60_000n);
@@ -77,6 +82,19 @@ describe('unsigned PSBT', () => {
     expect(first.bip32Derivation ?? []).toHaveLength(0);
     expect(tx.getOutput(0).amount).toBe(70_000n);
     expect(tx.getOutput(1).amount).toBe(29_791n);
+  });
+
+  it('carries the full previous transaction of every input as nonWitnessUtxo', () => {
+    const { psbt } = buildUnsignedPayment(inputs, outputs, RBF_SEQUENCE);
+    const tx = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(psbt, 'base64')));
+    inputs.forEach((input, index) => {
+      const previous = tx.getInput(index).nonWitnessUtxo;
+      expect(previous).toBeDefined();
+      const raw = Buffer.from(btc.RawTx.encode(previous as NonNullable<typeof previous>));
+      expect(raw.equals(Buffer.from(input.previousTransaction))).toBe(true);
+      expect(txidFromSerialization(raw)).toBe(input.txid);
+      expect(previous?.outputs[input.vout].amount).toBe(BigInt(input.value));
+    });
   });
 
   it('has the txid of the signed transaction', () => {
@@ -103,10 +121,9 @@ describe('raw transaction parser', () => {
     const parsed = parseRawTransaction(raw);
     expect(parsed).toMatchObject({ version: 2, locktime: 0, segwit: false });
     expect(parsed.txid).toBe(unsignedTxid(inputs, outputs, RBF_SEQUENCE));
-    expect(parsed.inputs.map((input) => [input.txid, input.vout])).toEqual([
-      [txid('a'), 1],
-      [txid('b'), 0],
-    ]);
+    expect(parsed.inputs.map((input) => [input.txid, input.vout])).toEqual(
+      inputs.map((input) => [input.txid, input.vout]),
+    );
     expect(parsed.outputs.map((output) => output.value)).toEqual([70_000n, 29_791n]);
     expect(isSignedP2wpkh(parsed, prevoutScripts)).toBe(false);
   });

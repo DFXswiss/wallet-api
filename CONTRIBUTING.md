@@ -3,6 +3,22 @@
 Changes to Wallet API come through a draft pull request against `develop`. Pull requests must not target `main` or
 `staging` directly.
 
+## Architecture rule
+
+Every endpoint reads and writes only the database of this service; only the separate sync service reaches providers
+and other programs; the passkey wallet talks to this service only, except the DFX login for buy and sell that the
+rule names (wallet data never comes through it). The rule is
+[docs/architecture-rule.md](docs/architecture-rule.md). It is binding and comes before every other section here. A pull
+request that adds an outbound call (HTTP, RPC, websocket, forwarding) to an endpoint, imports a network client outside
+`src/sync/`, or lets endpoint code call the sync service is rejected.
+
+`npm run check:architecture` checks the rule. It is one of the **npm scripts required before every merge** (list below)
+and must pass; it needs a Postgres database, see the rule. Checks run on agent.dfx.swiss, never in GitHub Actions.
+Today's violations are listed
+in `test/architecture/known-violations.ts`: the check passes with them, fails on every violation that is not listed,
+and fails on every listed one that is gone, so each step of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)
+removes its entries. Nothing may be added to that list. From step 9 of the plan on, the check is part of `npm test`.
+
 ## Where the logic lives
 
 Wallet logic, data preparation, and calculations belong in this repository. DFXswiss/app stays a thin client. A pull
@@ -13,8 +29,11 @@ For Bitcoin and EVM, balances, prices, fees, input selection, destination checks
 submission belong in this service. The device holds the seed, derives an address from that seed, signs the WebAuthn
 challenge, and signs the unsigned payment. It returns the signed payment.
 
-Any Spark step that needs `WALLET_BREEZ_API_KEY` or the seed stays on the device. This service may store the Spark
-address and return destination checks and prices. Lightning-address and LNURL lookup belong in this service. A pull
+Spark is merged and switched off by configuration; it is completed rule-conforming, with its network traffic through
+this service and the sync service, not from the device (there is no exception for Spark). This service may store the
+Spark address and return destination checks and prices from its database. LNURL and Lightning-address lookups go
+through this service, which answers from its database; only the sync service contacts the LNURL servers (until step
+7b of docs/sync-migration-plan.md they are switched off). A pull
 request that moves the seed or the private key into this service is incomplete.
 
 The repository starts with `main` only. The `ensure-branches.yml` workflow creates `develop` when that ref is absent.
@@ -36,12 +55,26 @@ The standard is pinned at
 The guard guide is pinned at
 <https://github.com/DFXswiss/agent/blob/3528240c62d72e8f50f8ec5ddda0c4d213f0f04a/docs/a38-guard.md>.
 
-Before a pull request is marked ready for review:
+Required before a pull request is marked ready for review and before every merge: these npm scripts pass on the head of
+the pull request. They run on agent.dfx.swiss (or locally), never as GitHub Actions; the pull request names the run.
+There is no GitHub check for them; without a passing run the pull request is not merged.
 
 - `npm run format:check` passes.
 - `npm run lint` passes.
 - `npm test` passes.
 - `npm run build` passes.
+- `npm run check:architecture` passes (needs `ARCHITECTURE_TEST_DATABASE_URL`, see
+  [docs/architecture-rule.md](docs/architecture-rule.md)).
+- `npm run test:sync` passes (needs `SYNC_TEST_DATABASE_URL`, see [docs/sync-service.md](docs/sync-service.md)): the
+  database tests of the sync service, of sending through the database, and of the price routes, among them the grants
+  of the two database roles, and 100 % coverage of their modules.
+- `npm run test:spark` passes (needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and grants,
+  and 100 % coverage of `src/spark/` and the Spark migration.
+
+The A38 job inventory (`.github/a38.json`) covers only the first four, which need no database; the last three are
+required all the same.
+
+Reviews follow [REVIEW.md](REVIEW.md).
 
 Commits must be signed.
 

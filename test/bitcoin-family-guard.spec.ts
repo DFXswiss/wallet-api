@@ -2,9 +2,13 @@ import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { SessionAccountService } from '../src/auth/session-account.service';
 import { SessionGuard } from '../src/auth/session.guard';
+import { AccountLimiter } from '../src/bitcoin/account-limiter';
 import { BitcoinFamilyGuard } from '../src/bitcoin/bitcoin-family.guard';
+import { BitcoinSendController } from '../src/bitcoin/bitcoin-send.controller';
+import { BitcoinSendService } from '../src/bitcoin/bitcoin-send.service';
 import { BitcoinController } from '../src/bitcoin/bitcoin.controller';
-import { BitcoinService } from '../src/bitcoin/bitcoin.service';
+import { ChainService } from '../src/bitcoin/chain/chain.service';
+import { PrepareLimiter } from '../src/bitcoin/prepare-limiter';
 import { walletError } from '../src/common/wallet-error';
 import { WalletExceptionFilter } from '../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../src/config/wallet-families';
@@ -57,19 +61,27 @@ describe.each([
     }),
   };
   const service = {
+    prepare: jest.fn(async () => ({})),
+    submit: jest.fn(async () => ({ httpStatus: 200, body: {} })),
+    outgoing: jest.fn(async () => []),
+  };
+  // account, fees, and descriptor answer from the database (ChainService, step 3).
+  const chain = {
     account: jest.fn(async () => ({})),
     fees: jest.fn(async (blockchain: string) => ({ blockchain })),
-    prepare: jest.fn(async () => ({})),
-    submit: jest.fn(async () => ({})),
+    registerDescriptor: jest.fn(async () => ({})),
   };
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
-      controllers: [BitcoinController],
+      controllers: [BitcoinController, BitcoinSendController],
       providers: [
         { provide: WalletFamilies, useValue: families },
         { provide: SessionAccountService, useValue: accounts },
-        { provide: BitcoinService, useValue: service },
+        { provide: ChainService, useValue: chain },
+        AccountLimiter,
+        { provide: BitcoinSendService, useValue: service },
+        PrepareLimiter,
         SessionGuard,
         BitcoinFamilyGuard,
       ],
@@ -108,10 +120,12 @@ describe.each([
 
   function expectNothingReached() {
     expect(accounts.requireAccountId).not.toHaveBeenCalled();
-    expect(service.account).not.toHaveBeenCalled();
-    expect(service.fees).not.toHaveBeenCalled();
+    expect(chain.account).not.toHaveBeenCalled();
+    expect(chain.fees).not.toHaveBeenCalled();
+    expect(chain.registerDescriptor).not.toHaveBeenCalled();
     expect(service.prepare).not.toHaveBeenCalled();
     expect(service.submit).not.toHaveBeenCalled();
+    expect(service.outgoing).not.toHaveBeenCalled();
   }
 
   if (enabled) {
@@ -120,7 +134,7 @@ describe.each([
       expect(response.status).toBe(200);
       await expect(response.json()).resolves.toEqual({ blockchain });
       expect(accounts.requireAccountId).toHaveBeenCalledWith(VALID_TOKEN);
-      expect(service.fees).toHaveBeenCalledWith(blockchain);
+      expect(chain.fees).toHaveBeenCalledWith(blockchain);
     });
 
     it('answers 401 SessionRequired without a session', async () => {
@@ -138,13 +152,14 @@ describe.each([
       const response = await call('POST', 'BitcoinRegtest/account', { addresses: [] }, 'not-a-session');
       expect(response.status).toBe(401);
       await expect(response.json()).resolves.toMatchObject({ code: 'SessionInvalid' });
-      expect(service.account).not.toHaveBeenCalled();
+      expect(chain.account).not.toHaveBeenCalled();
     });
   } else {
     it.each([
       ...BLOCKCHAINS.flatMap((blockchain): Array<[string, string, unknown]> => [
         ['POST', `${blockchain}/account`, { addresses: ['bcrt1qexample'] }],
         ['GET', `${blockchain}/fees`, undefined],
+        ['POST', `${blockchain}/descriptor`, { descriptor: 'wpkh(x)' }],
         ['POST', `${blockchain}/prepare`, { amount: 'max' }],
         ['POST', `${blockchain}/submit`, { prepareId: 'x' }],
       ]),

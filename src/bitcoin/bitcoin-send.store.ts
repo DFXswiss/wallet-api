@@ -1,0 +1,365 @@
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { DataSource, EntityManager } from 'typeorm';
+import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
+import { PREPARE_RETENTION_MS, PREPARE_SWEEP_INTERVAL_MS } from './bitcoin-limits';
+import { requestWatchedAddresses } from './chain/chain.store';
+
+/** Advisory lock of the prepared payments of one wallet account (the cap of live prepares). */
+export const BITCOIN_PREPARE_ADVISORY_LOCK = 481201003;
+
+/** Advisory lock of the spendable outputs of one blockchain: prepare reserves and submit queues under it. */
+export const BITCOIN_SPEND_ADVISORY_LOCK = 481201006;
+
+/** The channel the broadcaster of the sync service listens on; the payload is the blockchain. */
+export const OUTGOING_CHANNEL = 'btc_outgoing';
+
+export type OutgoingStatus = 'queued' | 'broadcast' | 'rejected' | 'failed' | 'confirmed';
+
+/** The chain tip the sync service keeps, with its age by the database clock. */
+export type ChainTip = { height: number; nodeHeight: number | null; ageMs: number };
+
+/** The fee estimates of the sync service (target blocks to sat/vB), with their age by the database clock. */
+export type StoredFeeEstimates = { estimates: Record<string, number>; ageMs: number };
+
+export type WatchedStatus = 'pending' | 'synced' | 'error';
+
+/** An output of a watched address that no live prepare and no queued or broadcast transaction spends. */
+export type SpendableOutput = {
+  txid: string;
+  vout: number;
+  value: number;
+  address: string;
+  blockHeight: number | null;
+};
+
+export type PreparedRow = {
+  id: string;
+  walletAccountId: string;
+  blockchain: string;
+  txid: string;
+  inputs: BitcoinPreparedInput[];
+  outputs: BitcoinPreparedOutput[];
+  amount: string;
+  fee: string;
+  submittedAt: Date | null;
+  expiresAt: Date;
+  /** False once `expires_at` passed by the database clock. */
+  live: boolean;
+};
+
+export type NewPrepared = {
+  walletAccountId: string;
+  blockchain: string;
+  txid: string;
+  psbt: string;
+  inputs: BitcoinPreparedInput[];
+  outputs: BitcoinPreparedOutput[];
+  amount: number;
+  fee: number;
+  feeRate: number;
+  ttlMs: number;
+};
+
+export type PreparedRecord = { id: string; expiresAt: Date };
+
+export type NewOutgoing = {
+  blockchain: string;
+  txid: string;
+  prepareId: string;
+  walletAccountId: string;
+  rawHex: string;
+  inputs: BitcoinPreparedInput[];
+  amount: number;
+  fee: number;
+  destination: string;
+};
+
+export type OutgoingRow = {
+  txid: string;
+  prepareId: string | null;
+  status: OutgoingStatus;
+  attempts: number;
+  lastError: string | null;
+  amount: string;
+  fee: string;
+  destination: string;
+  createdAt: Date;
+  broadcastAt: Date | null;
+  confirmedAt: Date | null;
+  blockHeight: number | null;
+};
+
+const OUTGOING_COLUMNS = `"txid", "prepare_id" AS "prepareId", "status", "attempts", "last_error" AS "lastError",
+  "amount", "fee", "destination", "created_at" AS "createdAt", "broadcast_at" AS "broadcastAt",
+  "confirmed_at" AS "confirmedAt", "block_height" AS "blockHeight"`;
+
+const PREPARED_COLUMNS = `"id", "wallet_account_id" AS "walletAccountId", "blockchain", "txid", "inputs", "outputs",
+  "amount", "fee", "submitted_at" AS "submittedAt", "expires_at" AS "expiresAt", "expires_at" > now() AS "live"`;
+
+/** Anything that runs SQL: the data source or the manager of one transaction. */
+type Runner = Pick<EntityManager, 'query'>;
+
+/** Deletes every prepared payment (of any account) that expired more than {@link PREPARE_RETENTION_MS} ago. */
+async function deleteExpiredPrepares(runner: Runner): Promise<void> {
+  await runner.query(
+    `DELETE FROM "bitcoin_prepared_payment"
+     WHERE "expires_at" <= now() - make_interval(secs => $1::double precision / 1000)`,
+    [PREPARE_RETENTION_MS],
+  );
+}
+
+async function countLivePrepares(runner: Runner, walletAccountId: string): Promise<number> {
+  const [row] = await runner.query(
+    `SELECT count(*) AS "count" FROM "bitcoin_prepared_payment"
+     WHERE "wallet_account_id" = $1 AND "submitted_at" IS NULL AND "expires_at" > now()`,
+    [walletAccountId],
+  );
+  return Number(row.count);
+}
+
+/** The work done under the spend lock of a blockchain, in one database transaction. */
+export class SpendTransaction {
+  constructor(
+    private readonly runner: Runner,
+    readonly blockchain: string,
+  ) {}
+
+  /**
+   * Unspent outputs of the addresses: outputs a mempool transaction spends (`spent_by_txid`), and inputs of a live
+   * prepare or of a queued or broadcast outgoing transaction are left out.
+   */
+  async spendableOutputs(addresses: readonly string[]): Promise<SpendableOutput[]> {
+    const rows = await this.runner.query(
+      `WITH "reserved" AS (
+         SELECT i->>'txid' AS "txid", (i->>'vout')::int AS "vout"
+         FROM "bitcoin_prepared_payment" p, jsonb_array_elements(p."inputs") i
+         WHERE p."blockchain" = $1 AND p."submitted_at" IS NULL AND p."expires_at" > now()
+         UNION
+         SELECT i->>'txid', (i->>'vout')::int
+         FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") i
+         WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast')
+       )
+       SELECT u."txid", u."vout", u."value", u."address", u."block_height" AS "blockHeight"
+       FROM "btc_utxo" u
+       WHERE u."blockchain" = $1 AND u."address" = ANY($2::text[]) AND u."spent_by_txid" IS NULL
+         AND NOT EXISTS (SELECT 1 FROM "reserved" r WHERE r."txid" = u."txid" AND r."vout" = u."vout")
+       ORDER BY u."txid", u."vout"`,
+      [this.blockchain, addresses],
+    );
+    return rows.map((row: SpendableOutput & { value: string }) => ({ ...row, value: Number(row.value) }));
+  }
+
+  /** The stored previous transactions (hex, without witness) by txid; missing ones are absent. */
+  async previousTransactions(txids: readonly string[]): Promise<Map<string, string>> {
+    const rows: { txid: string; rawHex: string }[] = await this.runner.query(
+      `SELECT "txid", "raw_hex" AS "rawHex" FROM "btc_transaction" WHERE "blockchain" = $1 AND "txid" = ANY($2::text[])`,
+      [this.blockchain, txids],
+    );
+    return new Map(rows.map((row) => [row.txid, row.rawHex]));
+  }
+
+  /** Unexpired, unsubmitted prepared payments of the account, of every blockchain. */
+  countLive(walletAccountId: string): Promise<number> {
+    return countLivePrepares(this.runner, walletAccountId);
+  }
+
+  sweepExpired(): Promise<void> {
+    return deleteExpiredPrepares(this.runner);
+  }
+
+  async insertPrepared(payment: NewPrepared): Promise<PreparedRecord> {
+    const [row] = await this.runner.query(
+      `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+         "amount", "fee", "fee_rate", "expires_at")
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(secs => $10::double precision / 1000))
+       RETURNING "id", "expires_at" AS "expiresAt"`,
+      [
+        payment.walletAccountId,
+        payment.blockchain,
+        payment.txid,
+        payment.psbt,
+        JSON.stringify(payment.inputs),
+        JSON.stringify(payment.outputs),
+        payment.amount,
+        payment.fee,
+        payment.feeRate,
+        payment.ttlMs,
+      ],
+    );
+    return row;
+  }
+
+  /** The account's prepared payment, locked for the submit. */
+  async lockPrepared(id: string, walletAccountId: string): Promise<PreparedRow | undefined> {
+    const [row] = await this.runner.query(
+      `SELECT ${PREPARED_COLUMNS} FROM "bitcoin_prepared_payment"
+       WHERE "id" = $1 AND "wallet_account_id" = $2 AND "blockchain" = $3 FOR UPDATE`,
+      [id, walletAccountId, this.blockchain],
+    );
+    return row;
+  }
+
+  /**
+   * Queues the signed transaction and marks the prepared payment submitted, and wakes the broadcaster: the
+   * notification is delivered when this transaction commits. Answers false when the txid is queued already.
+   */
+  async queue(outgoing: NewOutgoing): Promise<boolean> {
+    const inserted = await this.runner.query(
+      `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "prepare_id", "wallet_account_id", "raw_hex",
+         "inputs", "amount", "fee", "destination")
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       ON CONFLICT ("blockchain", "txid") DO NOTHING RETURNING "id"`,
+      [
+        outgoing.blockchain,
+        outgoing.txid,
+        outgoing.prepareId,
+        outgoing.walletAccountId,
+        outgoing.rawHex,
+        JSON.stringify(outgoing.inputs),
+        outgoing.amount,
+        outgoing.fee,
+        outgoing.destination,
+      ],
+    );
+    await this.runner.query(
+      `UPDATE "bitcoin_prepared_payment" SET "submitted_at" = now() WHERE "id" = $1 AND "submitted_at" IS NULL`,
+      [outgoing.prepareId],
+    );
+    await this.runner.query('SELECT pg_notify($1, $2)', [OUTGOING_CHANNEL, outgoing.blockchain]);
+    return inserted.length > 0;
+  }
+}
+
+/**
+ * The database side of sending (docs/sync-migration-plan.md, 1.5): what the sync service synced (tip, fees, watched
+ * addresses, outputs, previous transactions), the prepared payments, and the outbox `btc_outgoing_transaction`.
+ * Nothing here reaches anything but the database.
+ */
+@Injectable()
+export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(BitcoinSendStore.name);
+  private sweepTimer?: NodeJS.Timeout;
+
+  constructor(private readonly dataSource: DataSource) {}
+
+  /** Deletes prepared payments past their retention every {@link PREPARE_SWEEP_INTERVAL_MS} in each instance. */
+  onModuleInit(): void {
+    this.sweepTimer = setInterval(() => {
+      this.sweepExpired().catch(() => this.logger.warn('Sweeping expired prepared payments failed'));
+    }, PREPARE_SWEEP_INTERVAL_MS);
+    this.sweepTimer.unref();
+  }
+
+  onModuleDestroy(): void {
+    clearInterval(this.sweepTimer);
+    this.sweepTimer = undefined;
+  }
+
+  sweepExpired(): Promise<void> {
+    return deleteExpiredPrepares(this.dataSource);
+  }
+
+  async chainTip(blockchain: string): Promise<ChainTip | undefined> {
+    const [row] = await this.dataSource.query(
+      `SELECT "height", "node_height" AS "nodeHeight",
+         (extract(epoch FROM now() - "synced_at") * 1000)::double precision AS "ageMs"
+       FROM "btc_chain_tip" WHERE "blockchain" = $1`,
+      [blockchain],
+    );
+    return row;
+  }
+
+  async feeEstimates(blockchain: string): Promise<StoredFeeEstimates | undefined> {
+    const [row] = await this.dataSource.query(
+      `SELECT "estimates", (extract(epoch FROM now() - "synced_at") * 1000)::double precision AS "ageMs"
+       FROM "btc_fee_estimate" WHERE "blockchain" = $1`,
+      [blockchain],
+    );
+    return row;
+  }
+
+  /**
+   * Asks the sync service to watch the addresses (a new row, or `last_requested_at` of a known one) and answers the
+   * sync status of each. Answers `undefined` and writes nothing when the new addresses would take the wallet account
+   * over `cap` requested addresses of the blockchain, under the same lock and count as the read routes
+   * (`ChainStore.requestAddresses`). The rows are written in address order, so overlapping requests cannot deadlock.
+   */
+  async watch(
+    blockchain: string,
+    walletAccountId: string,
+    addresses: readonly string[],
+    cap: number,
+  ): Promise<Map<string, WatchedStatus> | undefined> {
+    const rows = await this.dataSource.transaction((manager) =>
+      requestWatchedAddresses(manager, blockchain, walletAccountId, addresses, cap),
+    );
+    return rows && new Map(rows.map((row) => [row.address, row.status]));
+  }
+
+  /** Unexpired, unsubmitted prepared payments of the account, read without a lock (for an early refusal). */
+  countLive(walletAccountId: string): Promise<number> {
+    return countLivePrepares(this.dataSource, walletAccountId);
+  }
+
+  async findPrepared(id: string, walletAccountId: string, blockchain: string): Promise<PreparedRow | undefined> {
+    const [row] = await this.dataSource.query(
+      `SELECT ${PREPARED_COLUMNS} FROM "bitcoin_prepared_payment"
+       WHERE "id" = $1 AND "wallet_account_id" = $2 AND "blockchain" = $3`,
+      [id, walletAccountId, blockchain],
+    );
+    return row;
+  }
+
+  /**
+   * Runs `work` in one database transaction under the spend lock of the blockchain, and first under the lock of the
+   * account when one is named. Prepares and submits of a blockchain see each other's reservations this way.
+   */
+  async underSpendLock<T>(
+    blockchain: string,
+    walletAccountId: string | null,
+    work: (tx: SpendTransaction) => Promise<T>,
+  ): Promise<T> {
+    return this.dataSource.transaction(async (manager) => {
+      if (walletAccountId !== null) {
+        await manager.query('SELECT pg_advisory_xact_lock($1::integer, hashtext($2))', [
+          BITCOIN_PREPARE_ADVISORY_LOCK,
+          walletAccountId,
+        ]);
+      }
+      await manager.query('SELECT pg_advisory_xact_lock($1::integer, hashtext($2))', [
+        BITCOIN_SPEND_ADVISORY_LOCK,
+        blockchain,
+      ]);
+      return work(new SpendTransaction(manager, blockchain));
+    });
+  }
+
+  async outgoing(blockchain: string, txid: string): Promise<OutgoingRow | undefined> {
+    const [row] = await this.dataSource.query(
+      `SELECT ${OUTGOING_COLUMNS} FROM "btc_outgoing_transaction" WHERE "blockchain" = $1 AND "txid" = $2`,
+      [blockchain, txid],
+    );
+    return row;
+  }
+
+  /**
+   * The account's outgoing transactions of the blockchain that are not final yet, and those that became final within
+   * `recentMs`, newest first. Read on `runner` when given (the read snapshot of `account`).
+   */
+  async outgoingOfAccount(
+    walletAccountId: string,
+    blockchain: string,
+    recentMs: number,
+    limit: number,
+    runner: Runner = this.dataSource,
+  ): Promise<OutgoingRow[]> {
+    return runner.query(
+      `SELECT ${OUTGOING_COLUMNS} FROM "btc_outgoing_transaction"
+       WHERE "wallet_account_id" = $1 AND "blockchain" = $2
+         AND ("status" IN ('queued', 'broadcast')
+              OR "updated_at" > now() - make_interval(secs => $3::double precision / 1000))
+       ORDER BY "created_at" DESC, "txid" LIMIT $4`,
+      [walletAccountId, blockchain, recentMs, limit],
+    );
+  }
+}

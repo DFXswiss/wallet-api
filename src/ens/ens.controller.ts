@@ -1,19 +1,21 @@
-import { Controller, Get, Query } from '@nestjs/common';
-import { ApiTags } from '@nestjs/swagger';
+import { Controller, Get } from '@nestjs/common';
+import { ApiForbiddenResponse, ApiTags } from '@nestjs/swagger';
 import { EnsService } from './ens.service';
 
+// Switched off until the sync service resolves these lookups (docs/sync-migration-plan.md, step 7b).
 @ApiTags('ens')
+@ApiForbiddenResponse({ description: 'WalletFamilyDisabled while evm is off, else LookupDisabled.' })
 @Controller('wallet/ens')
 export class EnsController {
   constructor(private readonly ens: EnsService) {}
 
   @Get('address')
-  address(@Query('name') name: string | undefined) {
-    return this.ens.address(name);
+  address() {
+    return this.ens.lookup();
   }
 
   @Get('name')
-  name(@Query('address') address: string | undefined) {
-    return this.ens.name(address);
+  name() {
+    return this.ens.lookup();
   }
 }

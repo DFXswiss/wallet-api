@@ -5,6 +5,11 @@ const root = join(__dirname, '..');
 const migrations = [
   'src/migrations/1740000000000-WalletSchema.ts',
   'src/migrations/1795824000000-BitcoinPreparedPayment.ts',
+  'src/migrations/1796000000000-PasskeyChallengeClientKey.ts',
+  'src/migrations/1797000000000-SyncJobState.ts',
+  'src/migrations/1797000100000-BitcoinSync.ts',
+  'src/migrations/1798000000000-PriceSync.ts',
+  'src/migrations/1798200000000-SparkWallet.ts',
 ];
 const files = [
   ...migrations,
@@ -45,6 +50,23 @@ describe('wallet schema safety', () => {
       'passkey_address',
       'passkey_diagnostic',
       'bitcoin_prepared_payment',
+      'sync_job_state',
+      'btc_chain_tip',
+      'btc_fee_estimate',
+      'btc_block',
+      'btc_wallet_descriptor',
+      'btc_watched_address',
+      'btc_transaction',
+      'btc_address_transaction',
+      'btc_utxo',
+      'price_quote',
+      'price_point',
+      'spark_session',
+      'spark_wallet_state',
+      'spark_sign_request',
+      'spark_payment',
+      'spark_receive_request',
+      'spark_send_request',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }

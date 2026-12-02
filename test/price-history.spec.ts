@@ -1,68 +1,15 @@
-import { SafeFetchService } from '../src/outbound/safe-fetch.service';
-import {
-  MAX_HISTORY_POINTS,
-  PRICE_HISTORY_MAX_BYTES,
-  downsample,
-  fillHistoryTemplate,
-  parseMarketChart,
-  priceAt,
-} from '../src/prices/price-history';
-import { PriceHistoryService } from '../src/prices/price-history.service';
-import { walletCode, walletCodeAsync } from './bitcoin-fixtures';
-import { historyConfig, historyService, marketChart } from './price-history.fixtures';
+import { DataSource } from 'typeorm';
+import { priceFreshness } from '../src/prices/price-freshness';
+import { MAX_HISTORY_POINTS, downsample, priceAt } from '../src/prices/price-history';
+import { PERIOD_FRESH_MS, QUOTE_FRESH_MS, isPriceCurrency } from '../src/prices/price-periods';
+import { PriceStore } from '../src/prices/price.store';
+import { PricesService } from '../src/prices/prices.service';
+import { walletCodeAsync } from './bitcoin-fixtures';
+import { historyService, pricePoints, priceStore } from './price-history.fixtures';
 
 const NOW_MS = 1_800_000_000_000;
 
 describe('price history helpers', () => {
-  it('fills both placeholders, in the query and in the path', () => {
-    expect(fillHistoryTemplate('https://p.example/c?vs={currency}&days={days}', 'eur', '365')).toBe(
-      'https://p.example/c?vs=eur&days=365',
-    );
-    expect(fillHistoryTemplate('https://p.example/{currency}/{days}/{currency}', 'chf', 'max')).toBe(
-      'https://p.example/chf/max/chf',
-    );
-  });
-
-  it.each<[string, string | undefined]>([
-    ['an unset template', undefined],
-    ['an empty template', '  '],
-    ['a template without {currency}', 'https://p.example/c?days={days}'],
-    ['a template without {days}', 'https://p.example/c?vs={currency}'],
-  ])('answers 503 PriceSourceNotConfigured for %s', (_case, template) => {
-    expect(walletCode(() => fillHistoryTemplate(template, 'usd', '1'))).toEqual({
-      status: 503,
-      code: 'PriceSourceNotConfigured',
-    });
-  });
-
-  it('parses a market chart into seconds, oldest first, one point per second', () => {
-    const body = {
-      prices: [
-        [1_700_000_600_000, 3],
-        [1_700_000_000_000, 1],
-        [1_700_000_000_999, 2],
-      ],
-    };
-    expect(parseMarketChart(body)).toEqual([
-      { time: 1_700_000_000, price: 2 },
-      { time: 1_700_000_600, price: 3 },
-    ]);
-  });
-
-  it.each<[string, unknown]>([
-    ['no object', []],
-    ['no prices', {}],
-    ['an empty series', { prices: [] }],
-    ['an entry that is no pair', { prices: [[1_700_000_000_000]] }],
-    ['a string price', { prices: [[1_700_000_000_000, '1']] }],
-    ['a zero price', { prices: [[1_700_000_000_000, 0]] }],
-    ['a negative price', { prices: [[1_700_000_000_000, -1]] }],
-    ['a non-finite time', { prices: [[null, 1]] }],
-    ['one bad entry among good ones', { prices: [[1_700_000_000_000, 1], 'x'] }],
-  ])('answers 502 OutboundRequestFailed for %s', (_case, body) => {
-    expect(walletCode(() => parseMarketChart(body))).toEqual({ status: 502, code: 'OutboundRequestFailed' });
-  });
-
   it('downsamples evenly to at most 120 points and keeps the first and the last', () => {
     const items = Array.from({ length: 1000 }, (_, index) => index);
     const result = downsample(items);
@@ -77,6 +24,9 @@ describe('price history helpers', () => {
     expect(downsample([1, 2, 3])).toEqual([1, 2, 3]);
     expect(downsample([])).toEqual([]);
     expect(downsample(Array.from({ length: 121 }, (_, index) => index))).toHaveLength(120);
+    expect(downsample([1, 2, 3], 1)).toEqual([3]);
+    expect(downsample([], 0)).toEqual([]);
+    expect(downsample([], -1)).toEqual([]);
   });
 
   it('takes the price at or before a time, and the first price before the series', () => {
@@ -91,58 +41,66 @@ describe('price history helpers', () => {
     expect(priceAt(points, 200)).toBe(2);
     expect(priceAt(points, 1000)).toBe(3);
   });
+
+  it('knows the currencies of the price sync', () => {
+    expect(isPriceCurrency('chf')).toBe(true);
+    expect(isPriceCurrency('CHF')).toBe(false);
+    expect(isPriceCurrency(1)).toBe(false);
+  });
+
+  it('names the age of a price and whether it is past its limit', () => {
+    const synced = new Date(NOW_MS - 61_000);
+    expect(priceFreshness(synced, QUOTE_FRESH_MS, NOW_MS)).toEqual({
+      syncedAt: synced.toISOString(),
+      ageSeconds: 61,
+      stale: true,
+      maxAgeSeconds: 0,
+    });
+    expect(priceFreshness(new Date(NOW_MS - 100_500), PERIOD_FRESH_MS['1d'], NOW_MS)).toMatchObject({
+      ageSeconds: 100,
+      stale: false,
+      maxAgeSeconds: 199,
+    });
+    // A clock behind the database counts as age 0, never negative.
+    expect(priceFreshness(new Date(NOW_MS + 5000), QUOTE_FRESH_MS, NOW_MS)).toMatchObject({
+      ageSeconds: 0,
+      stale: false,
+      maxAgeSeconds: 60,
+    });
+    expect(priceFreshness(new Date(NOW_MS - 5000), QUOTE_FRESH_MS)).toMatchObject({ stale: false });
+  });
 });
 
-describe('PriceHistoryService', () => {
-  let now: number;
+describe('PriceHistoryService (database only)', () => {
+  const syncedAt = new Date(NOW_MS - 60_000);
 
-  beforeEach(() => {
-    now = NOW_MS;
-    jest.spyOn(Date, 'now').mockImplementation(() => now);
-  });
-
-  afterEach(() => {
-    jest.restoreAllMocks();
-  });
-
-  it('asks the configured source with the allow-list, the content type, and a larger size limit', async () => {
-    const fetchJson = jest.fn(async () => marketChart(3));
-    const service = historyService(fetchJson);
-    await expect(service.history('eur', '1y')).resolves.toEqual({
-      points: [
-        { time: 1_700_000_000, price: 100 },
-        { time: 1_700_000_300, price: 101 },
-        { time: 1_700_000_600, price: 102 },
-      ],
-      maxAgeSeconds: 3600,
+  it('answers the downsampled stored series with its freshness', async () => {
+    const store = priceStore({ points: pricePoints(288), syncedAt });
+    const result = await historyService(store).history('chf', '1d', NOW_MS);
+    expect(store.series).toHaveBeenCalledWith('chf', '1d');
+    expect(result.points).toHaveLength(120);
+    expect(result.points[0]).toEqual({ time: 1_700_000_000, price: 100 });
+    expect(result.points[119]).toEqual({ time: 1_700_000_000 + 287 * 300, price: 387 });
+    expect(result.freshness).toEqual({
+      syncedAt: syncedAt.toISOString(),
+      ageSeconds: 60,
+      stale: false,
+      maxAgeSeconds: 240,
     });
-    expect(fetchJson).toHaveBeenCalledTimes(1);
-    const [url, options] = fetchJson.mock.calls[0] as unknown as [string, Record<string, unknown>];
-    expect(url).toBe('https://prices.example.com/market_chart?vs_currency=eur&days=365');
-    expect(options.allowedContentTypes).toEqual(['application/json']);
-    expect((options.allowedHosts as ReadonlySet<string>).has('prices.example.com')).toBe(true);
-    expect(options.maxBytes).toBe(PRICE_HISTORY_MAX_BYTES);
   });
 
   it.each([
-    ['1d', '1'],
-    ['1w', '7'],
-    ['1m', '30'],
-    ['1y', '365'],
-    ['all', 'max'],
-  ])('asks period %s as days=%s', async (period, days) => {
-    const fetchJson = jest.fn(async () => marketChart(2));
-    await historyService(fetchJson).history('usd', period);
-    const [url] = fetchJson.mock.calls[0] as unknown as [string];
-    expect(url).toBe(`https://prices.example.com/market_chart?vs_currency=usd&days=${days}`);
-  });
-
-  it('downsamples a long series to 120 points', async () => {
-    const fetchJson = jest.fn(async () => marketChart(288));
-    const { points } = await historyService(fetchJson).history('chf', '1d');
-    expect(points).toHaveLength(120);
-    expect(points[0]).toEqual({ time: 1_700_000_000, price: 100 });
-    expect(points[119]).toEqual({ time: 1_700_000_000 + 287 * 300, price: 387 });
+    ['1d', 5 * 60],
+    ['1w', 15 * 60],
+    ['1m', 60 * 60],
+    ['1y', 60 * 60],
+    ['all', 60 * 60],
+  ])('keeps period %s fresh for %i seconds', async (period, seconds) => {
+    const store = priceStore({ points: pricePoints(2), syncedAt: new Date(NOW_MS) });
+    const result = await historyService(store).history('usd', period, NOW_MS);
+    expect(result.freshness.maxAgeSeconds).toBe(seconds);
+    const late = await historyService(store).history('usd', period, NOW_MS + seconds * 1000 + 1);
+    expect(late.freshness).toMatchObject({ stale: true, maxAgeSeconds: 0 });
   });
 
   it.each<[string, unknown, unknown, string]>([
@@ -152,147 +110,100 @@ describe('PriceHistoryService', () => {
     ['a repeated currency', ['chf', 'eur'], '1d', 'CurrencyInvalid'],
     ['an unknown period', 'chf', '2d', 'PeriodInvalid'],
     ['a missing period', 'chf', undefined, 'PeriodInvalid'],
-  ])('answers 400 for %s before any request', async (_case, currency, period, code) => {
-    const fetchJson = jest.fn();
-    await expect(walletCodeAsync(() => historyService(fetchJson).history(currency, period))).resolves.toEqual({
+  ])('answers 400 for %s before any database read', async (_case, currency, period, code) => {
+    const store = priceStore({ points: pricePoints(2), syncedAt });
+    await expect(walletCodeAsync(() => historyService(store).history(currency, period))).resolves.toEqual({
       status: 400,
       code,
     });
-    expect(fetchJson).not.toHaveBeenCalled();
+    expect(store.series).not.toHaveBeenCalled();
   });
 
-  it.each<[string, Record<string, string | undefined>]>([
-    ['WALLET_PRICE_HISTORY_URL unset', { WALLET_PRICE_HISTORY_URL: undefined }],
-    ['a host outside WALLET_PRICE_HOSTS', { WALLET_PRICE_HOSTS: 'other.example.com' }],
-    ['no WALLET_PRICE_HOSTS', { WALLET_PRICE_HOSTS: undefined }],
-    ['an http URL', { WALLET_PRICE_HISTORY_URL: 'http://prices.example.com/c?vs={currency}&d={days}' }],
-    ['credentials in the URL', { WALLET_PRICE_HISTORY_URL: 'https://u:p@prices.example.com/{currency}/{days}' }],
-    ['a template without placeholders', { WALLET_PRICE_HISTORY_URL: 'https://prices.example.com/c' }],
-  ])('answers 503 PriceSourceNotConfigured for %s without a request', async (_case, values) => {
-    const fetchJson = jest.fn();
-    const service = historyService(fetchJson, values);
-    await expect(walletCodeAsync(() => service.history('chf', '1d'))).resolves.toEqual({
+  it('answers 503 PricesNotSynced while the sync service has not written the series', async () => {
+    const store = priceStore(null);
+    await expect(walletCodeAsync(() => historyService(store).history('eur', '1w'))).resolves.toEqual({
       status: 503,
-      code: 'PriceSourceNotConfigured',
+      code: 'PricesNotSynced',
     });
-    expect(() => service.assertConfigured('chf', '1d')).toThrow();
-    expect(fetchJson).not.toHaveBeenCalled();
+  });
+});
+
+describe('PricesService (database only)', () => {
+  const quote = (currency: string, price: number, ageMs: number, sourceAgeMs = ageMs + 10_000) => ({
+    currency,
+    price,
+    sourceTime: new Date(NOW_MS - sourceAgeMs),
+    syncedAt: new Date(NOW_MS - ageMs),
   });
 
-  it('caches each (currency, period) separately for its TTL', async () => {
-    const fetchJson = jest.fn(async () => marketChart(2));
-    const service = historyService(fetchJson);
-    await service.history('chf', '1d');
-    await service.history('chf', '1d');
-    expect(fetchJson).toHaveBeenCalledTimes(1);
-
-    await service.history('eur', '1d');
-    await service.history('chf', '1w');
-    expect(fetchJson).toHaveBeenCalledTimes(3);
-
-    now += 100_000;
-    await expect(service.history('chf', '1d')).resolves.toMatchObject({ maxAgeSeconds: 200 });
-    expect(fetchJson).toHaveBeenCalledTimes(3);
-
-    now = NOW_MS + 5 * 60 * 1000;
-    await expect(service.history('chf', '1d')).resolves.toMatchObject({ maxAgeSeconds: 300 });
-    expect(fetchJson).toHaveBeenCalledTimes(4);
-  });
-
-  it('keeps a period of one month or longer for an hour', async () => {
-    const fetchJson = jest.fn(async () => marketChart(2));
-    const service = historyService(fetchJson);
-    await service.history('usd', '1m');
-    now += 59 * 60 * 1000;
-    await service.history('usd', '1m');
-    expect(fetchJson).toHaveBeenCalledTimes(1);
-    now += 60 * 1000;
-    await service.history('usd', '1m');
-    expect(fetchJson).toHaveBeenCalledTimes(2);
-  });
-
-  it('shares one source request between concurrent requests', async () => {
-    let release: (value: unknown) => void = () => undefined;
-    const fetchJson = jest.fn(() => new Promise((resolve) => (release = resolve)));
-    const service = historyService(fetchJson);
-    const requests = [service.history('chf', '1d'), service.history('chf', '1d'), service.series('chf', '1d')];
-    await Promise.resolve();
-    expect(fetchJson).toHaveBeenCalledTimes(1);
-    release(marketChart(2));
-    const [first, second, series] = await Promise.all(requests);
-    expect(first).toEqual(second);
-    expect((series as { points: unknown[] }).points).toEqual((first as { points: unknown[] }).points);
-    expect(fetchJson).toHaveBeenCalledTimes(1);
-  });
-
-  it('shares a failure between concurrent requests and does not cache it', async () => {
-    let fail: (error: unknown) => void = () => undefined;
-    const fetchJson = jest
-      .fn()
-      .mockImplementationOnce(() => new Promise((_resolve, reject) => (fail = reject)))
-      .mockResolvedValueOnce(marketChart(2));
-    const service = historyService(fetchJson);
-    const requests = [service.history('chf', '1d'), service.history('chf', '1d')].map((request) =>
-      walletCodeAsync(() => request),
-    );
-    await Promise.resolve();
-    fail(new Error('socket hang up'));
-    await expect(Promise.all(requests)).resolves.toEqual([
-      { status: 502, code: 'OutboundRequestFailed' },
-      { status: 502, code: 'OutboundRequestFailed' },
+  it('answers the stored prices with the age of the oldest', async () => {
+    const store = priceStore(null, [
+      quote('chf', 72_000, 5_000),
+      quote('eur', 77_000, 20_000),
+      quote('usd', 90_000, 1),
     ]);
-    await expect(service.history('chf', '1d')).resolves.toMatchObject({ points: expect.any(Array) });
-    expect(fetchJson).toHaveBeenCalledTimes(2);
-  });
-
-  it('answers 502 for a malformed source answer and returns no partial series', async () => {
-    const fetchJson = jest.fn(async () => ({
-      prices: [
-        [1_700_000_000_000, 1],
-        [1_700_000_300_000, 'x'],
-      ],
-    }));
-    await expect(walletCodeAsync(() => historyService(fetchJson).history('chf', '1d'))).resolves.toEqual({
-      status: 502,
-      code: 'OutboundRequestFailed',
+    const service = new PricesService(store as unknown as PriceStore);
+    await expect(service.prices(NOW_MS)).resolves.toEqual({
+      bitcoin: { chf: 72_000, eur: 77_000, usd: 90_000 },
+      sourceTime: new Date(NOW_MS - 30_000).toISOString(),
+      syncedAt: new Date(NOW_MS - 20_000).toISOString(),
+      ageSeconds: 20,
+      stale: false,
     });
   });
 
-  describe('over the real SafeFetchService', () => {
-    function realService(request: jest.Mock): PriceHistoryService {
-      const resolver = { resolve: jest.fn(async () => ['8.8.8.8']) };
-      const safeFetch = new SafeFetchService({ request } as any, resolver as any);
-      return new PriceHistoryService(historyConfig(), safeFetch);
-    }
-
-    it('reads a JSON answer', async () => {
-      const request = jest.fn(async (_request: unknown) => ({
-        status: 200,
-        headers: { 'content-type': 'application/json; charset=utf-8' },
-        body: Buffer.from(JSON.stringify(marketChart(2))),
-      }));
-      await expect(realService(request).history('chf', '1d')).resolves.toMatchObject({
-        points: [
-          { time: 1_700_000_000, price: 100 },
-          { time: 1_700_000_300, price: 101 },
-        ],
-      });
-      expect(request.mock.calls[0][0]).toMatchObject({ maxBytes: PRICE_HISTORY_MAX_BYTES });
+  it('marks prices older than a minute as stale and still answers them', async () => {
+    const store = priceStore(null, [quote('chf', 72_000, 61_000)]);
+    await expect(new PricesService(store as unknown as PriceStore).prices(NOW_MS)).resolves.toMatchObject({
+      bitcoin: { chf: 72_000 },
+      ageSeconds: 61,
+      stale: true,
     });
+  });
 
-    it.each<[string, Record<string, unknown>]>([
-      ['a 500 answer', { status: 500, headers: {}, body: Buffer.from('oops') }],
-      ['an HTML answer', { status: 200, headers: { 'content-type': 'text/html' }, body: Buffer.from('<html>') }],
-      [
-        'a redirect onto a host outside the allow-list',
-        { status: 302, headers: { location: 'https://other.example/chart' }, body: Buffer.alloc(0) },
+  it('answers 503 PricesNotSynced without rows', async () => {
+    const service = new PricesService(priceStore(null, []) as unknown as PriceStore);
+    await expect(walletCodeAsync(() => service.prices())).resolves.toEqual({ status: 503, code: 'PricesNotSynced' });
+  });
+});
+
+describe('PriceStore', () => {
+  function store(rows: unknown[]) {
+    const query = jest.fn(async () => rows);
+    return { query, store: new PriceStore({ query } as unknown as DataSource) };
+  }
+
+  it('reads the quotes of BTC', async () => {
+    const { query, store: prices } = store([
+      { currency: 'chf', price: 72_000.5, source_time: '2026-12-01T10:00:00Z', synced_at: new Date(NOW_MS) },
+    ]);
+    await expect(prices.quotes()).resolves.toEqual([
+      {
+        currency: 'chf',
+        price: 72_000.5,
+        sourceTime: new Date('2026-12-01T10:00:00Z'),
+        syncedAt: new Date(NOW_MS),
+      },
+    ]);
+    expect(query).toHaveBeenCalledWith(expect.stringContaining('FROM "price_quote"'), ['btc']);
+  });
+
+  it('reads one series, oldest first, with the time its oldest row was synced', async () => {
+    const { query, store: prices } = store([
+      { time: '1700000000', price: 1, synced_at: new Date(NOW_MS) },
+      { time: 1_700_000_300, price: 2, synced_at: new Date(NOW_MS - 1000) },
+    ]);
+    await expect(prices.series('eur', '1m')).resolves.toEqual({
+      points: [
+        { time: 1_700_000_000, price: 1 },
+        { time: 1_700_000_300, price: 2 },
       ],
-    ])('answers 502 OutboundRequestFailed for %s', async (_case, answer) => {
-      const request = jest.fn(async () => answer);
-      await expect(walletCodeAsync(() => realService(request).history('chf', '1d'))).resolves.toEqual({
-        status: 502,
-        code: 'OutboundRequestFailed',
-      });
+      syncedAt: new Date(NOW_MS - 1000),
     });
+    expect(query).toHaveBeenCalledWith(expect.stringContaining('FROM "price_point"'), ['btc', 'eur', '1m']);
+  });
+
+  it('answers null for a series without rows', async () => {
+    await expect(store([]).store.series('chf', '1d')).resolves.toBeNull();
   });
 });

@@ -1,26 +1,27 @@
 import { Module } from '@nestjs/common';
-import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuthModule } from '../auth/auth.module';
 import { WalletConfigModule } from '../config/config.module';
-import { BitcoinPreparedPayment } from '../entities/bitcoin-prepared-payment.entity';
-import { PricesModule } from '../prices/prices.module';
-import { ProxyModule } from '../proxy/proxy.module';
+import { AccountLimiter } from './account-limiter';
+import { BalanceHistoryLimiter } from './balance-history-limiter';
 import { BitcoinBalanceHistoryController } from './bitcoin-balance-history.controller';
-import { BitcoinBalanceHistoryService } from './bitcoin-balance-history.service';
 import { BitcoinFamilyGuard } from './bitcoin-family.guard';
-import { BitcoinPaymentStore } from './bitcoin-payment.store';
+import { BitcoinSendController } from './bitcoin-send.controller';
+import { BitcoinSendService } from './bitcoin-send.service';
+import { BitcoinSendStore } from './bitcoin-send.store';
 import { BitcoinController } from './bitcoin.controller';
-import { BitcoinService } from './bitcoin.service';
+import { ChainModule } from './chain/chain.module';
+import { PrepareLimiter } from './prepare-limiter';
 
 @Module({
-  imports: [
-    TypeOrmModule.forFeature([BitcoinPreparedPayment]),
-    AuthModule,
-    ProxyModule,
-    WalletConfigModule,
-    PricesModule,
+  imports: [AuthModule, WalletConfigModule, ChainModule],
+  controllers: [BitcoinController, BitcoinSendController, BitcoinBalanceHistoryController],
+  providers: [
+    BitcoinSendService,
+    BitcoinSendStore,
+    AccountLimiter,
+    BalanceHistoryLimiter,
+    PrepareLimiter,
+    BitcoinFamilyGuard,
   ],
-  controllers: [BitcoinController, BitcoinBalanceHistoryController],
-  providers: [BitcoinService, BitcoinBalanceHistoryService, BitcoinPaymentStore, BitcoinFamilyGuard],
 })
 export class BitcoinModule {}
