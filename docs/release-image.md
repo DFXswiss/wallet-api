@@ -1,0 +1,59 @@
+# Release of the image by hand
+
+`.github/workflows/wallet-api-prd.yml` builds `dfxswiss/wallet-api` on a push to `main` and promotes it to `latest`.
+GitHub Actions do not run in this repository (owner decision of 2026-11-30: nothing runs through GitHub Actions), so a
+person with write access to `dfxswiss/wallet-api` on Docker Hub publishes the image by hand with
+`scripts/release-image.sh`. The script does what the workflow does and checks the image before anything is published.
+
+## What you need
+
+- A clone of this repository, Docker with buildx, `jq` and `openssl`. A Mac with Apple silicon or an arm64 Linux host
+  builds natively; elsewhere buildx emulates `linux/arm64` (QEMU), which is slower.
+- The containerd image store (Docker Desktop: Settings > General > "Use containerd for pulling and storing images";
+  Docker Engine: `"features": {"containerd-snapshotter": true}` in `daemon.json`). With it the ID of the checked image
+  is the digest that the push publishes, and the script refuses to promote anything else.
+- Write access to `dfxswiss/wallet-api` on Docker Hub. No password and no token: you sign in in the browser.
+
+## Steps
+
+```bash
+git checkout develop && git pull                       # any branch that contains scripts/release-image.sh
+bash scripts/release-image.sh build                    # head of origin/main; publishes nothing
+bash scripts/release-image.sh publish <sha from build> # sign in, confirm, push
+```
+
+`build` (about a minute on arm64):
+
+1. Exports the commit with `git archive` (the files the workflow's checkout sees) and builds it as the workflow does:
+   the `Dockerfile` of the repository, no build arguments, `linux/arm64`, buildx with the `docker-container` driver,
+   provenance `mode=min`, tag `dfxswiss/wallet-api:<sha>`, into the local image store.
+2. Checks the image: platform `linux/arm64`; a throwaway Postgres 16 with the roles `wallet_api` and `wallet_sync`
+   and one login in each (as `docs/sync-service.md` describes for the infrastructure); wallet-api with
+   `ENVIRONMENT=prd`, migrations as the schema owner, the API as the `wallet_api` login: `/v1/wallet/health` 200 and
+   every migration of `src/database/migrations.ts` recorded; `/version` (200 must name the commit; 404 is reported,
+   wallet-api has no such endpoint today); the start command `sync` as the `wallet_sync` login: `/health` 200. The
+   containers and the network are removed afterwards.
+3. Prints the size and the image ID and writes the commit and the ID to `$OUT` (default `~/wallet-api-release-out`).
+
+`publish`:
+
+1. Refuses a commit other than the head of `origin/main` (`latest` comes only from `main`, as in the workflow) and an
+   image other than the one `build` checked.
+2. `docker login`: Docker prints a one-time code and the address `https://login.docker.com/activate`. Open it, check
+   that the code is the same, confirm with the Docker Hub account that may write `dfxswiss/wallet-api`. This is the
+   only click. The code is valid for a few minutes; if it expires, run `publish` again.
+3. Asks you to type the first 12 characters of the commit. Anything else publishes nothing.
+4. `docker push dfxswiss/wallet-api:<sha>`, checks that the pushed digest is the checked image ID, then
+   `docker buildx imagetools create --tag dfxswiss/wallet-api:latest dfxswiss/wallet-api:<sha>` (the promote step of
+   the workflow), prints both digests and the line for the PRD stack, `dfxswiss/wallet-api:latest@sha256:<digest>`,
+   and logs out.
+
+## After publishing
+
+The workflow also told the infrastructure about the new digest (`image-published`). By hand, put the printed
+`dfxswiss/wallet-api:latest@sha256:<digest>` into the PRD stack (DFXServer/dfxcore,
+`infrastructure/dfxcoreprd/wallet-api/`) for both `wallet-api` and `wallet-sync`. The roles `wallet_api` and
+`wallet_sync` and their logins must exist on the PRD database before the first start of an image that contains the
+migration `SyncJobState` (`docs/sync-service.md`, "Database roles").
+
+Once GitHub Actions run again, the workflow publishes as before and this is not needed.
