@@ -1,5 +1,6 @@
 import { assertEsploraRegtestConfig } from '../proxy/esplora-regtest';
 import { WalletFamilySwitches, readWalletFamilies } from './wallet-families';
+import { readWalletLookups } from './wallet-lookups';
 
 export const WALLET_ENVIRONMENTS = ['prd', 'stg', 'dev', 'loc'] as const;
 
@@ -35,6 +36,7 @@ export function readWalletRuntimeConfig(env: NodeJS.ProcessEnv = process.env): W
     throw new Error('PORT must be an integer between 1 and 65535');
   }
   const walletFamilies = readWalletFamilies(environment);
+  readWalletLookups(environment);
   assertEsploraRegtestConfig(environment, env);
   return { environment, databaseUrl, sessionSecret, port: parsedPort, walletFamilies };
 }
@@ -46,6 +48,7 @@ export function isKnownEnvironment(value: unknown): value is WalletEnvironment {
 export function validateEnvironment(config: Record<string, unknown>): Record<string, unknown> {
   const environment = parseEnvironment(config.ENVIRONMENT);
   readWalletFamilies(environment);
+  readWalletLookups(environment);
   if (typeof config.DATABASE_URL !== 'string' || config.DATABASE_URL.length === 0) {
     throw new Error('DATABASE_URL is required');
   }

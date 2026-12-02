@@ -1,19 +1,21 @@
-import { Controller, Get, Param, Query } from '@nestjs/common';
-import { ApiTags } from '@nestjs/swagger';
+import { Controller, Get } from '@nestjs/common';
+import { ApiForbiddenResponse, ApiTags } from '@nestjs/swagger';
 import { LnurlService } from './lnurl.service';
 
+// Switched off until the sync service resolves these lookups (docs/sync-migration-plan.md, step 7).
 @ApiTags('lnurl')
+@ApiForbiddenResponse({ description: 'WalletFamilyDisabled while spark is off, else LookupDisabled.' })
 @Controller('wallet')
 export class LnurlController {
   constructor(private readonly lnurl: LnurlService) {}
 
   @Get('lnurl')
-  resolve(@Query('url') url: string | undefined) {
-    return this.lnurl.resolve(url);
+  resolve() {
+    return this.lnurl.lookup();
   }
 
   @Get('lightning-address/:address')
-  lightning(@Param('address') address: string) {
-    return this.lnurl.lightningAddress(address);
+  lightning() {
+    return this.lnurl.lookup();
   }
 }

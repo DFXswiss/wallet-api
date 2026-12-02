@@ -32,14 +32,14 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads               | Writes                                                                                   |
-| ------------- | ------------------- | ---------------------------------------------------------------------------------------- |
-| `wallet_api`  | everything          | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows |
-| `wallet_sync` | the tables it syncs | `sync_job_state` and the synced rows (`price_*`, `btc_*`); nothing else                  |
+| Role          | Reads               | Writes                                                                                              |
+| ------------- | ------------------- | --------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | everything          | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows            |
+| `wallet_sync` | the tables it syncs | `sync_job_state` and the synced rows (Bitcoin, `price_quote`, `price_point`); nothing of the others |
 
-The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`); a migrating user without CREATEROLE is
-tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the migrations with `MIGRATION_DATABASE_URL` (the
-schema owner) when it is set, so the API itself can run as `wallet_api`.
+The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
+migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the
+migrations with `MIGRATION_DATABASE_URL` (the schema owner) when it is set, so the API itself can run as `wallet_api`.
 
 The database pool logs a broken idle connection (`database connection lost`) instead of ending the process; the next
 query opens a new connection, and the `database` job reports the outage on `/health` meanwhile.
@@ -159,6 +159,25 @@ and broadcasts it passes on to its node with its own cookie. The methods used ar
 - Tip and address work of a blockchain never run at the same time, so a rollback never interleaves with an address
   write.
 
+## Prices (step 4)
+
+The sync service is the only process that asks the price source (`src/sync/prices/`). Both price URLs are set
+together, HTTPS without credentials on a host of `WALLET_PRICE_HOSTS`; on `prd` the service does not start without
+them, elsewhere it then keeps no prices and warns. Requests carry only the asset, the currency, and the period, never
+customer data; they follow no redirect and have a time and size limit.
+
+| Job                   | Interval | Writes                                                                  |
+| --------------------- | -------- | ----------------------------------------------------------------------- |
+| `price-quotes`        | 30 s     | `price_quote`: the price per currency, the source time, `synced_at`     |
+| `price-history-1d`    | 2 min    | `price_point` of resolution `1d` for chf, eur, usd, replaced atomically |
+| `price-history-1w`    | 5 min    | the same for `1w`                                                       |
+| `price-history-1m/1y` | 20 min   | the same for `1m` and `1y`                                              |
+| `price-history-all`   | 20 min   | the same for `all`                                                      |
+
+Each table is read at least twice within its freshness limit (60 s for the price, 5 min, 15 min, and 1 h for the
+series). A malformed answer stores nothing; a failing currency does not keep the others stale. wallet-api answers the
+stored rows with their age (`syncedAt`, `ageSeconds`, `stale`, or `Last-Modified`), see README.md.
+
 ## Health and metrics
 
 - `GET /health`, body `{"status":...,"jobs":[...],"checks":[...]}`:
@@ -205,10 +224,11 @@ merge (CONTRIBUTING.md).
 
 - `npm test` runs the unit tests of `test/sync/` with the others, without a database.
 - `npm run test:sync` runs them together with the database tests (`*.db-spec.ts`, the proof of the grants) and
-  requires 100 % coverage of `src/sync/`, `src/database/`, the sync migrations, and the endpoint side of sending
-  (`src/bitcoin/bitcoin-send.*`, tests in `test/send/`, as the role `wallet_api`). It needs a Postgres server of its
-  own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and drop and recreate the roles `wallet_api` and
-  `wallet_sync` (roles belong to the server). Its user must be a superuser:
+  requires 100 % coverage of `src/sync/`, `src/database/`, the sync migrations, the endpoint side of sending
+  (`src/bitcoin/bitcoin-send.*`, tests in `test/send/`, as the role `wallet_api`), the database read routes
+  (`src/bitcoin/chain/`, tests in `test/chain/`), and the price routes (`src/prices/`). It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
+  drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
+  superuser:
 
 ```sh
 docker run -d --name wallet-sync-test -e POSTGRES_USER=wallet -e POSTGRES_PASSWORD=wallet \

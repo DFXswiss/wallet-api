@@ -1,17 +1,13 @@
-import { Body, Controller, Get, HttpCode, Param, Post, Req, Res } from '@nestjs/common';
+import { Controller, Get, Param, Req, Res } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { Request, Response } from 'express';
 import { walletError } from '../common/wallet-error';
 import { ChainService } from '../bitcoin/chain/chain.service';
-import { JsonRpcRequest, ProxyService } from './proxy.service';
 
 @ApiTags('proxy')
 @Controller('wallet')
 export class ProxyController {
-  constructor(
-    private readonly proxy: ProxyService,
-    private readonly chain: ChainService,
-  ) {}
+  constructor(private readonly chain: ChainService) {}
 
   /**
    * The public Esplora paths `blocks/tip/height`, `blocks/tip/hash`, and `fee-estimates`, answered from the database in
@@ -28,12 +24,6 @@ export class ProxyController {
     response.status(200).send(answer.body);
   }
 
-  @Post('evm/:chainId/rpc')
-  @HttpCode(200)
-  evm(@Param('chainId') chainId: string, @Body() body: JsonRpcRequest | JsonRpcRequest[]) {
-    return this.proxy.evmRpc(chainId, body);
-  }
-
   private relativeEsploraPath(fullPath: string): string {
     const marker = '/esplora/';
     const index = fullPath.indexOf(marker);
@@ -43,22 +33,5 @@ export class ProxyController {
     const remainder = fullPath.slice(index + marker.length);
     const slash = remainder.indexOf('/');
     return (slash < 0 ? '' : remainder.slice(slash + 1)).replace(/\/+$/, '');
-  }
-
-  private writeResponse(
-    response: Response,
-    result: { status: number; headers: Record<string, string>; body: Uint8Array },
-  ) {
-    const contentType = result.headers['content-type'];
-    if (contentType) {
-      response.setHeader('content-type', contentType);
-    }
-    if (result.headers['cache-control']) {
-      response.setHeader('cache-control', result.headers['cache-control']);
-    }
-    if (result.headers['etag']) {
-      response.setHeader('etag', result.headers['etag']);
-    }
-    response.status(result.status).send(Buffer.from(result.body));
   }
 }

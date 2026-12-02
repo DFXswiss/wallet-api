@@ -1,40 +1,23 @@
 import { Injectable } from '@nestjs/common';
-import { walletError } from '../common/wallet-error';
 import { WalletFamilies } from '../config/wallet-families';
-import { SafeFetchService } from '../outbound/safe-fetch.service';
+import { WalletLookups } from '../config/wallet-lookups';
 
-const LIGHTNING_ADDRESS_PATTERN = /^[a-z0-9._+-]{1,128}$/i;
-const DOMAIN_PATTERN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
-
+/**
+ * LNURL and Lightning-address lookups. No endpoint reaches another service (docs/architecture-rule.md): these lookups
+ * will be answered from `external_lookup`, which the sync service fills (docs/sync-migration-plan.md, step 7). Until
+ * then they are switched off in every environment (`walletLookups.lnurl`) and answer 403 without any request.
+ */
 @Injectable()
 export class LnurlService {
-  // Lightning is paid only through Spark in this wallet, so both lookups follow the spark switch.
+  // Lightning is paid only through Spark in this wallet, so the spark switch is checked first.
   constructor(
-    private readonly safeFetch: SafeFetchService,
     private readonly families: WalletFamilies,
+    private readonly lookups: WalletLookups,
   ) {}
 
-  async resolve(url: string | undefined): Promise<unknown> {
+  /** 403 `WalletFamilyDisabled` while spark is off, else 403 `LookupDisabled`; nothing is validated or requested. */
+  async lookup(): Promise<never> {
     this.families.assertEnabled('spark');
-    if (!url) {
-      throw walletError(400, 'OutboundUrlRefused');
-    }
-    return this.safeFetch.fetchJson(url, { allowedContentTypes: ['application/json'] });
-  }
-
-  async lightningAddress(address: string): Promise<unknown> {
-    this.families.assertEnabled('spark');
-    const separator = address.indexOf('@');
-    if (separator <= 0 || separator !== address.lastIndexOf('@')) {
-      throw walletError(400, 'OutboundUrlRefused');
-    }
-    const localPart = address.slice(0, separator);
-    const domain = address.slice(separator + 1);
-    if (!LIGHTNING_ADDRESS_PATTERN.test(localPart) || localPart.includes('/') || !DOMAIN_PATTERN.test(domain)) {
-      throw walletError(400, 'OutboundUrlRefused');
-    }
-    return this.safeFetch.fetchJson(`https://${domain}/.well-known/lnurlp/${localPart}`, {
-      allowedContentTypes: ['application/json'],
-    });
+    throw this.lookups.disabled();
   }
 }

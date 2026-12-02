@@ -13,13 +13,7 @@
  * Endpoint cases of endpoints-offline.spec.ts (`<route> (<label>)`) that still reach outside the database, with the
  * inventory number of docs/sync-migration-plan.md and the plan step that removes them.
  */
-export const KNOWN_ENDPOINT_VIOLATIONS: Readonly<Record<string, string>> = {
-  'POST /v1/wallet/evm/:chainId/rpc (EVM JSON-RPC forwarding)': 'E4, step 8',
-  'GET /v1/wallet/lnurl (LNURL lookup)': 'E12, step 7',
-  'GET /v1/wallet/lightning-address/:address (Lightning address lookup)': 'E13, step 7',
-  'GET /v1/wallet/ens/address (ENS name to address)': 'E14, step 7',
-  'GET /v1/wallet/ens/name (ENS address to name)': 'E15, step 7',
-};
+export const KNOWN_ENDPOINT_VIOLATIONS: Readonly<Record<string, string>> = {};
 
 /**
  * Findings of no-outbound-clients.spec.ts, without line numbers (`<file> <finding>`), so that edits elsewhere in a
@@ -35,13 +29,8 @@ export const KNOWN_SOURCE_FINDINGS: readonly string[] = [
 /** Modules outside a client package that import one, and controllers that reach one (step 9 removes them). */
 export const KNOWN_CLIENT_PACKAGE_USERS: readonly string[] = [
   'src/app.module.ts imports src/outbound/outbound.module.ts',
-  'src/lnurl/lnurl.module.ts imports src/outbound/outbound.module.ts',
-  'src/lnurl/lnurl.service.ts imports src/outbound/safe-fetch.service.ts',
   'src/proxy/proxy.module.ts imports src/outbound/outbound.module.ts',
   'src/proxy/proxy.service.ts imports src/outbound/http-transport.ts',
-  'src/ens/ens.controller.ts reaches src/outbound/http-transport.ts',
-  'src/lnurl/lnurl.controller.ts reaches src/outbound/safe-fetch.service.ts',
-  'src/proxy/proxy.controller.ts reaches src/outbound/http-transport.ts',
 ];
 
 /**

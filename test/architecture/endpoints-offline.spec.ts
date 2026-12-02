@@ -54,6 +54,8 @@ const DESCRIPTOR_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 1), { private: 0x04
 const UPSTREAMS = {
   ESPLORA_BASE_URLS: JSON.stringify({ Bitcoin: 'https://esplora.example', BitcoinTestnet4: 'https://esplora.example' }),
   ESPLORA_REGTEST_URL: 'http://regtest-esplora.example:3000',
+  // No endpoint reads these any more (step 4 prices, step 8 EVM); set here so an endpoint that still read them would
+  // show it.
   EVM_RPC_URLS: JSON.stringify({ '1': 'https://evm-rpc.example' }),
   // Read by the sync service only since step 4; set here so an endpoint that still read them would show it.
   WALLET_PRICE_URL: 'https://prices.example/api/v3/simple/price?ids=bitcoin&vs_currencies=chf',
@@ -205,15 +207,6 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: '/v1/wallet/esplora/BitcoinRegtest/fee-estimates',
     },
-    {
-      route: 'POST /v1/wallet/evm/:chainId/rpc',
-      label: 'EVM JSON-RPC forwarding',
-      status: 502,
-      code: 'OutboundRequestFailed',
-      method: 'POST',
-      path: '/v1/wallet/evm/1/rpc',
-      json: { jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] },
-    },
 
     // Bitcoin wallet routes.
     {
@@ -297,16 +290,16 @@ function cases(context: Context): Case[] {
     {
       route: 'GET /v1/wallet/lnurl',
       label: 'LNURL lookup',
-      status: 400,
-      code: 'OutboundUrlRefused',
+      status: 403,
+      code: 'LookupDisabled',
       method: 'GET',
       path: `/v1/wallet/lnurl?url=${encodeURIComponent('https://lnurl.example/lnurlp/alice')}`,
     },
     {
       route: 'GET /v1/wallet/lightning-address/:address',
       label: 'Lightning address lookup',
-      status: 400,
-      code: 'OutboundUrlRefused',
+      status: 403,
+      code: 'LookupDisabled',
       method: 'GET',
       path: '/v1/wallet/lightning-address/alice@lightning.example',
     },
@@ -315,16 +308,16 @@ function cases(context: Context): Case[] {
     {
       route: 'GET /v1/wallet/ens/address',
       label: 'ENS name to address',
-      status: 502,
-      code: 'OutboundRequestFailed',
+      status: 403,
+      code: 'LookupDisabled',
       method: 'GET',
       path: '/v1/wallet/ens/address?name=wallet.eth',
     },
     {
       route: 'GET /v1/wallet/ens/name',
       label: 'ENS address to name',
-      status: 502,
-      code: 'OutboundRequestFailed',
+      status: 403,
+      code: 'LookupDisabled',
       method: 'GET',
       path: `/v1/wallet/ens/name?address=0x${'ab'.repeat(20)}`,
     },

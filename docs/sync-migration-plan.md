@@ -388,6 +388,11 @@ balance stays the chain's. Sending resolves the blockchain with `chainNetwork` o
 `decodeWalletAddresses`; a known network the sync service does not sync has no tip row and answers 503
 `ChainSyncStale`.
 
+**Steps 3, 4, 5, 7, and 8 in one pull request** (owner decision of 2026-12-02, so that the remaining steps are
+released once and one merge does not put the others in conflict): their pull requests #43, #42, #46, #44, and #45 are
+joined in one pull request against `develop`; together they leave no endpoint violation in
+`test/architecture/known-violations.ts`.
+
 Steps 1b, 4, 7, 8, and 10 do not depend on each other or on 2 and 3, and can run in parallel. Step 5 needs 3 and 4;
 step 6 needs 2 and 3; step 9 needs 3 to 8. On `prd`, steps 3 and 6 go live only with 1b measured and accepted (2.2)
 and the sync service at the tip; step 6 also needs D6.

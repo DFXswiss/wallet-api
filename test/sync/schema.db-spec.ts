@@ -130,6 +130,7 @@ describe('sync schema and database roles', () => {
     }
     expect(await source.query(`SELECT to_regclass('sync_job_state') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT to_regclass('btc_utxo') AS t`)).toEqual([{ t: null }]);
+    expect(await source.query(`SELECT to_regclass('price_point') AS t`)).toEqual([{ t: null }]);
     expect(await asRole(source, API_ROLE, 'SELECT * FROM "wallet_account"')).toContain('permission denied');
     await source.runMigrations();
     expect(await asRole(source, API_ROLE, 'SELECT * FROM "wallet_account"')).toBe('ok');

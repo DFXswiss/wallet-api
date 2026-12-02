@@ -11,9 +11,10 @@ service or another program while it answers a request. Only a separate sync serv
 programs, and the passkey wallet talks to wallet-api only.**
 
 The rule, its reasons, and its checks are in [docs/architecture-rule.md](docs/architecture-rule.md). It takes
-precedence over every other section of this README. Some sections below still describe endpoints that call Esplora,
-a price source, an EVM node, or LNURL servers themselves; they describe today's code, which breaks the rule, and change
-with the migration in [docs/sync-migration-plan.md](docs/sync-migration-plan.md). The Spark sections below are
+precedence over every other section of this README. With steps 1 to 8 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md) no endpoint reaches outside the
+database any more (`test/architecture/known-violations.ts` lists no endpoint); where a section below names Esplora, a
+price source, an EVM node, or LNURL servers, it describes what the sync service reads or what is switched off. Step 9
+removes the network client that the API process still loads but no endpoint uses. The Spark sections below are
 superseded as well: there is no exception for Spark; it is switched off by configuration and is made rule-conforming,
 with its traffic through this service and the sync service, before it is switched on. LNURL and Lightning-address
 lookups go through this service, which answers from its database; only the sync service contacts the LNURL servers.
@@ -75,7 +76,6 @@ Optional variables:
   used. `BitcoinRegtest` belongs to the `bitcoin` family like every Esplora blockchain id: while `bitcoin` is off it
   answers 403 `WalletFamilyDisabled` before any of these checks. Path, query, and transaction checks are the same as
   for `ESPLORA_BASE_URLS`.
-- `EVM_RPC_URLS`: a JSON object mapping a chain id string to an HTTPS JSON-RPC URL.
 
 wallet-api does not read `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, or `WALLET_PRICE_HISTORY_URL` any more: since step
 4 of the sync migration the sync service reads them and fills `price_quote` and `price_point`
@@ -126,8 +126,18 @@ The routes per family:
   `GET /v1/wallet/esplora/:blockchain/*` needs no session and forwards only the paths in "Esplora proxy" below.
 - `spark`: `PUT /v1/wallet/addresses` with chain `spark`, `GET /v1/wallet/lnurl`, and
   `GET /v1/wallet/lightning-address/:address`. Lightning is paid only through Spark in this wallet.
-- `evm`: `POST /v1/wallet/evm/:chainId/rpc`, `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`, and
-  `PUT /v1/wallet/addresses` with chain `ethereum`.
+- `evm`: `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`, and `PUT /v1/wallet/addresses` with chain
+  `ethereum`. The EVM JSON-RPC passthrough `POST /v1/wallet/evm/:chainId/rpc` is removed (step 8 of the sync
+  migration); when EVM is switched on, it gets named endpoints over the database, and `EVM_RPC_URLS` is no longer read.
+
+### Lookups
+
+The LNURL and Lightning-address lookups (`GET /v1/wallet/lnurl`, `GET /v1/wallet/lightning-address/:address`) and the
+ENS lookups (`GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`) reach no other service. They will be answered
+from the database once the sync service resolves them (step 7 of
+[docs/sync-migration-plan.md](docs/sync-migration-plan.md)). Until then each environment file sets
+`walletLookups: { lnurl: false, ens: false }`; any other value stops boot. These routes answer 403
+`WalletFamilyDisabled` while their family is off, and 403 `LookupDisabled` otherwise, before any validation.
 
 `GET /v1/wallet/chains` and `GET /v1/wallet/addresses` leave out the entries of a family that is off. Stored addresses
 stay in the database and are listed again when their family is switched on. `GET /v1/wallet/prices`,
@@ -252,8 +262,7 @@ address is not limited. Each window tracks at most 100,000 clients or networks p
 recently used one is dropped and starts again with a full budget.
 
 Diagnostics accept a missing session. Rows older than 24 hours are deleted, and a further row is refused with 429
-`DiagnosticRateLimited` once 500 remain. An EVM JSON-RPC batch of more than 16 calls is refused before any upstream
-request.
+`DiagnosticRateLimited` once 500 remain.
 
 ### Client address
 
@@ -316,7 +325,7 @@ Seeds and private keys never reach this service.
 Every route is `/v1/wallet/bitcoin/:blockchain/...` and belongs to the `bitcoin` wallet family: while it is off, after the
 body parser (a JSON or form body that cannot be parsed answers 400, one over 1 MB answers 413 `PayloadTooLarge`;
 a body of another content type is not read by the parser and is not checked for size), every route answers 403 `WalletFamilyDisabled` before the session check, validation, the blockchain lookup, database access,
-and any Esplora request. While it is on, every route requires a wallet session (`Authorization: Bearer <token>`).
+and any other work. While it is on, every route requires a wallet session (`Authorization: Bearer <token>`).
 `:blockchain` is `Bitcoin`, `BitcoinTestnet4`, or `BitcoinRegtest`, `BitcoinRegtest` only on `stg`, `dev`, and `loc`;
 any other id answers 404 `EsploraNotConfigured`. For `prepare` and `submit` a known id the sync service does not sync
 answers 503 `ChainSyncStale`. Wallet addresses must be P2WPKH on that

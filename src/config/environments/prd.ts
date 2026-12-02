@@ -6,6 +6,11 @@ export const PrdEnvironment: EnvironmentConfig = {
   walletFamilies: {
     bitcoin: true, // Bitcoin on-chain: Esplora proxy, bitcoin addresses, /v1/wallet/bitcoin/* routes
     spark: false, // Spark and Lightning: spark addresses, LNURL and Lightning-address lookup (403 while off)
-    evm: false, // EVM: JSON-RPC proxy, ENS lookup, ethereum addresses (403 while off)
+    evm: false, // EVM: ENS lookup, ethereum addresses (403 while off)
+  },
+  // Off until the sync service resolves them (sync migration plan, step 7): 403 LookupDisabled.
+  walletLookups: {
+    lnurl: false, // LNURL and Lightning-address lookup
+    ens: false, // ENS name and reverse lookup
   },
 };

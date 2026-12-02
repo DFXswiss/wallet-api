@@ -15,6 +15,7 @@ module.exports = {
     '<rootDir>/test/send/**/*.db-spec.ts',
     '<rootDir>/test/price-history.spec.ts',
     '<rootDir>/test/price-history-http.spec.ts',
+    '<rootDir>/test/wallet-lookups.spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
@@ -32,6 +33,12 @@ module.exports = {
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
     'src/bitcoin/bitcoin-send.store.ts',
+    // Step 4: the price routes (endpoint side).
+    'src/prices/**/*.ts',
+    // Step 7: the lookups that wait for their sync.
+    'src/config/wallet-lookups.ts',
+    'src/lnurl/lnurl.service.ts',
+    'src/ens/ens.service.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],
