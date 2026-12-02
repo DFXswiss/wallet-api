@@ -356,6 +356,15 @@ describe('prepare from the database', () => {
     });
   });
 
+  it('answers 409 TooManyAddresses when the account has requested its cap of addresses', async () => {
+    const { service, store } = funded();
+    store.watchRefused = true;
+    expect(await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto()))).toEqual({
+      status: 409,
+      code: 'TooManyAddresses',
+    });
+  });
+
   it('answers 409 AccountSyncPending when a stored previous transaction is missing or does not fit its output', async () => {
     const cases: Array<(store: ReturnType<typeof funded>['store'], txid: string) => void> = [
       (store, txid) => store.transactions.delete(txid),

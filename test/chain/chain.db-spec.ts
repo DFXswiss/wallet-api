@@ -9,6 +9,7 @@ import {
   MAX_DESCRIPTOR_LENGTH,
 } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
+import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../../src/bitcoin/bitcoin-limits';
 import { freshSchema } from '../sync/support/database';
 import { fundingTx, testAccount } from '../sync/support/chain-fixtures';
 import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
@@ -262,17 +263,21 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
         `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "synced_at") VALUES ('BitcoinRegtest', $1, now())`,
         [JSON.stringify({ '1': 3.5 })],
       );
+      // `syncedAt` (the time the sync service wrote the row) becomes `Last-Modified`.
       expect(await service.esplora('BitcoinRegtest', 'blocks/tip/height')).toEqual({
         contentType: 'text/plain',
         body: '123',
+        syncedAt: expect.any(Date),
       });
       expect(await service.esplora('BitcoinRegtest', 'blocks/tip/hash')).toEqual({
         contentType: 'text/plain',
         body: 'ab'.repeat(32),
+        syncedAt: expect.any(Date),
       });
       expect(await service.esplora('BitcoinRegtest', 'fee-estimates')).toEqual({
         contentType: 'application/json',
         body: '{"1":3.5}',
+        syncedAt: expect.any(Date),
       });
     });
 
@@ -340,8 +345,87 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       // Another account's descriptor does not count as its own.
       await service.registerDescriptor(OTHER_ACCOUNT, 'BitcoinRegtest', account.descriptor);
       expect(await failure(service.registerDescriptor(ACCOUNT, 'BitcoinRegtest', account.descriptor))).toBe(
-        '409 TooManyDescriptors',
+        '409 DescriptorRegisteredElsewhere',
       );
+    });
+
+    it('does not let parallel registrations pass the limit together', async () => {
+      const descriptors = Array.from(
+        { length: MAX_DESCRIPTORS_PER_ACCOUNT + 3 },
+        (_, index) => testAccount(Buffer.alloc(32, 40 + index)).descriptor,
+      );
+      const results = await Promise.allSettled(
+        descriptors.map((descriptor) => service.registerDescriptor(ACCOUNT, 'BitcoinRegtest', descriptor)),
+      );
+      expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(MAX_DESCRIPTORS_PER_ACCOUNT);
+      expect(
+        await source.query(
+          `SELECT count(*)::int AS "count" FROM "btc_wallet_descriptor" WHERE "wallet_account_id" = $1`,
+          [ACCOUNT],
+        ),
+      ).toEqual([{ count: MAX_DESCRIPTORS_PER_ACCOUNT }]);
+    });
+  });
+
+  describe('requested addresses', () => {
+    /** Fills the account up to `count` requested addresses of BitcoinRegtest (placeholders, never synced). */
+    const fill = (count: number) =>
+      source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id")
+         SELECT 'BitcoinRegtest', 'placeholder-' || n, $1 FROM generate_series(1, $2::int) AS n`,
+        [ACCOUNT, count],
+      );
+
+    it(`caps the addresses an account may request at ${MAX_REQUESTED_ADDRESSES_PER_ACCOUNT}`, async () => {
+      await tip(100, 100);
+      await fill(MAX_REQUESTED_ADDRESSES_PER_ACCOUNT - 1);
+      // Two new addresses would pass the cap: nothing is written.
+      expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A, B] }))).toBe(
+        '409 TooManyAddresses',
+      );
+      expect(await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address"`)).toEqual([
+        { n: MAX_REQUESTED_ADDRESSES_PER_ACCOUNT - 1 },
+      ]);
+      // One more fits, and a known address is always answered.
+      await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A] });
+      await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A] });
+      // Another account is not limited by it; an address another account requested counts for that one only.
+      await service.account(OTHER_ACCOUNT, 'BitcoinRegtest', { addresses: [A, B] });
+      expect(await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address"`)).toEqual([
+        { n: MAX_REQUESTED_ADDRESSES_PER_ACCOUNT + 1 },
+      ]);
+    });
+
+    it('reads only the newest transactions up to the history limit', async () => {
+      await tip(110, 110);
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status", "scripthash")
+         VALUES ('BitcoinRegtest', $1, $2, 'synced', 'x')`,
+        [A, ACCOUNT],
+      );
+      const txids = ['a1', 'b2', 'c3'].map((byte) => byte.repeat(32));
+      for (const [index, txid] of txids.entries()) {
+        await source.query(
+          `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "fee", "vsize", "status",
+             "synced_at")
+           VALUES ('BitcoinRegtest', $1, $2, $3, 1, 100, 'confirmed', now())`,
+          [txid, fundingTx([[A, 1_000n]]).hex, 100 + index],
+        );
+        await source.query(
+          `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+           VALUES ('BitcoinRegtest', $1, $2, 1000, 0, $3)`,
+          [A, txid, 100 + index],
+        );
+      }
+      const store = new ChainStore(source);
+      expect((await store.history('BitcoinRegtest', [A], 2)).map((row) => row.txid)).toEqual([txids[2], txids[1]]);
+      // `alongside` reads on the same snapshot (the outbox of step 6 in the route).
+      const view = await service.account(ACCOUNT, 'BitcoinRegtest', { historyLimit: 2, addresses: [A] }, (db) =>
+        db.query(`SELECT count(*)::int AS "n" FROM "btc_transaction"`),
+      );
+      expect(view.history.map((entry) => entry.txid)).toEqual([txids[2], txids[1]]);
+      expect(view.historyComplete).toBe(false);
+      expect(view.alongside).toEqual([{ n: 3 }]);
     });
   });
 });

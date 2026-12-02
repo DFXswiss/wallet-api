@@ -159,25 +159,6 @@ and broadcasts it passes on to its node with its own cookie. The methods used ar
 - Tip and address work of a blockchain never run at the same time, so a rollback never interleaves with an address
   write.
 
-## Prices (step 4)
-
-The sync service is the only process that asks the price source (`src/sync/prices/`). Both price URLs are set
-together, HTTPS without credentials on a host of `WALLET_PRICE_HOSTS`; on `prd` the service does not start without
-them, elsewhere it then keeps no prices and warns. Requests carry only the asset, the currency, and the period, never
-customer data; they follow no redirect and have a time and size limit.
-
-| Job                   | Interval | Writes                                                                  |
-| --------------------- | -------- | ----------------------------------------------------------------------- |
-| `price-quotes`        | 30 s     | `price_quote`: the price per currency, the source time, `synced_at`     |
-| `price-history-1d`    | 2 min    | `price_point` of resolution `1d` for chf, eur, usd, replaced atomically |
-| `price-history-1w`    | 5 min    | the same for `1w`                                                       |
-| `price-history-1m/1y` | 20 min   | the same for `1m` and `1y`                                              |
-| `price-history-all`   | 20 min   | the same for `all`                                                      |
-
-Each table is read at least twice within its freshness limit (60 s for the price, 5 min, 15 min, and 1 h for the
-series). A malformed answer stores nothing; a failing currency does not keep the others stale. wallet-api answers the
-stored rows with their age (`syncedAt`, `ageSeconds`, `stale`, or `Last-Modified`), see README.md.
-
 ## Health and metrics
 
 - `GET /health`, body `{"status":...,"jobs":[...],"checks":[...]}`:

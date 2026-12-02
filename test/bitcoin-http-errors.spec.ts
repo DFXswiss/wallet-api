@@ -4,6 +4,7 @@ import { json } from 'express';
 import { randomUUID } from 'node:crypto';
 import { SessionAccountService } from '../src/auth/session-account.service';
 import { SessionGuard } from '../src/auth/session.guard';
+import { AccountLimiter } from '../src/bitcoin/account-limiter';
 import { BitcoinFamilyGuard } from '../src/bitcoin/bitcoin-family.guard';
 import { BitcoinSendController } from '../src/bitcoin/bitcoin-send.controller';
 import { BitcoinSendService } from '../src/bitcoin/bitcoin-send.service';
@@ -39,6 +40,8 @@ describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
         { provide: WalletFamilies, useValue: allFamiliesOn() },
         { provide: SessionAccountService, useValue: { requireAccountId: async () => ACCOUNT } },
         { provide: ChainService, useValue: emptyChainService() },
+        // The per-account account budget has its own spec (account-limit-http); here it never answers.
+        { provide: AccountLimiter, useValue: { take: () => undefined } },
         { provide: BitcoinSendService, useValue: send.service },
         // The per-account prepare budget has its own spec (prepare-limit-http); here it never answers.
         { provide: PrepareLimiter, useValue: { take: () => undefined } },

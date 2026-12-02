@@ -1,6 +1,10 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
-import { Queryable } from '../../database/read-snapshot';
+import { Queryable, readSnapshot } from '../../database/read-snapshot';
+
+/** First keys of the advisory locks of the read routes' writes (the second key is a hash of blockchain and account). */
+export const CHAIN_REQUEST_ADVISORY_LOCK = 481201007;
+export const CHAIN_DESCRIPTOR_ADVISORY_LOCK = 481201008;
 
 /** `btc_chain_tip`: the tip of the Electrum index and the height of its node. */
 export type TipRow = { height: number; hash: string; nodeHeight: number | null; syncedAt: Date };
@@ -10,8 +14,6 @@ export type FeeRow = { estimates: Record<string, number>; syncedAt: Date };
 export type AddressRow = {
   address: string;
   status: 'pending' | 'synced' | 'error';
-  syncedAt: Date | null;
-  syncedTipHeight: number | null;
   confirmedBalance: number;
   unconfirmedBalance: number;
   txCount: number;
@@ -36,6 +38,49 @@ export type DescriptorRegistration = { id: string; walletAccountId: string | nul
 const number = (value: unknown): number => Number(value);
 const nullableNumber = (value: unknown): number | null => (value === null ? null : Number(value));
 
+/**
+ * Asks the sync service to watch the addresses, inside the caller's transaction: a new address is added as `pending`
+ * for the wallet account, a known one is marked requested again; answers the status of each. Answers `undefined` and
+ * writes nothing when the new addresses would take the account over `cap` requested addresses of the blockchain
+ * (addresses of registered descriptors are not counted). The count runs under a lock of the account, and the rows are
+ * written in address order, so overlapping requests cannot deadlock. `account`, `balance-history`, and `prepare` share
+ * it.
+ */
+export async function requestWatchedAddresses(
+  runner: Queryable,
+  blockchain: string,
+  walletAccountId: string,
+  addresses: readonly string[],
+  cap: number,
+): Promise<{ address: string; status: AddressRow['status'] }[] | undefined> {
+  const sorted = [...addresses].sort();
+  await runner.query(`SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text || ':' || $3::text))`, [
+    CHAIN_REQUEST_ADVISORY_LOCK,
+    blockchain,
+    walletAccountId,
+  ]);
+  const [counts] = await runner.query(
+    `SELECT
+       (SELECT count(*) FROM "btc_watched_address"
+        WHERE "blockchain" = $1 AND "wallet_account_id" = $2 AND "descriptor_id" IS NULL) AS "requested",
+       (SELECT count(*) FROM unnest($3::text[]) AS a(address)
+        WHERE NOT EXISTS (SELECT 1 FROM "btc_watched_address" w
+                          WHERE w."blockchain" = $1 AND w."address" = a.address)) AS "unknown"`,
+    [blockchain, walletAccountId, sorted],
+  );
+  if (number(counts.unknown) > 0 && number(counts.requested) + number(counts.unknown) > cap) {
+    return undefined;
+  }
+  return runner.query(
+    `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "first_requested_at",
+       "last_requested_at")
+     SELECT $1, address, $2, now(), now() FROM unnest($3::text[]) AS address ORDER BY address
+     ON CONFLICT ("blockchain", "address") DO UPDATE SET "last_requested_at" = now()
+     RETURNING "address", "status"`,
+    [blockchain, walletAccountId, sorted],
+  );
+}
+
 /** The wallet's net change through one confirmed transaction; `time` is its block time, null while it is unknown. */
 export type ConfirmedNetRow = { txid: string; time: number | null; net: number };
 
@@ -47,6 +92,11 @@ export type ConfirmedNetRow = { txid: string; time: number | null; net: number }
 @Injectable()
 export class ChainStore {
   constructor(@Inject(DataSource) private readonly db: Queryable) {}
+
+  /** The DataSource for writes in a transaction and for snapshots; a store on a snapshot has none. */
+  private dataSource(): DataSource {
+    return this.db as DataSource;
+  }
 
   async tip(blockchain: string): Promise<TipRow | undefined> {
     const [row] = await this.db.query(
@@ -66,17 +116,27 @@ export class ChainStore {
     return row ? { estimates: row.estimates, syncedAt: row.synced_at } : undefined;
   }
 
+  /** Runs `read` on one read-only snapshot of the database, with a store on that snapshot. */
+  snapshot<T>(read: (store: ChainStore, db: Queryable) => Promise<T>): Promise<T> {
+    return readSnapshot(this.dataSource(), (db) => read(new ChainStore(db), db));
+  }
+
   /**
    * Asks the sync service to watch the addresses: a new one is added as `pending` for the wallet account; a known one is
-   * marked requested again. The only write of the account route.
+   * marked requested again. Answers false and writes nothing when the new addresses would take the wallet account
+   * over `cap` requested addresses of the blockchain. The only write of the account and balance-history routes. The
+   * rows are written in address order, so two requests with the same addresses never wait on each other in a circle.
    */
-  async requestAddresses(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<void> {
-    await this.db.query(
-      `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "last_requested_at")
-       SELECT $1, address, $2, now() FROM unnest($3::text[]) AS address
-       ON CONFLICT ("blockchain", "address") DO UPDATE SET "last_requested_at" = now()`,
-      [blockchain, walletAccountId, addresses],
+  async requestAddresses(
+    blockchain: string,
+    walletAccountId: string,
+    addresses: readonly string[],
+    cap: number,
+  ): Promise<boolean> {
+    const rows = await this.dataSource().transaction((manager) =>
+      requestWatchedAddresses(manager, blockchain, walletAccountId, addresses, cap),
     );
+    return rows !== undefined;
   }
 
   /** The addresses of the wallet account's registered descriptors, in derivation order. */
@@ -101,8 +161,7 @@ export class ChainStore {
 
   async addresses(blockchain: string, addresses: readonly string[]): Promise<AddressRow[]> {
     const rows = await this.db.query(
-      `SELECT w."address", w."status", w."synced_at", w."synced_tip_height", w."confirmed_balance",
-         w."unconfirmed_balance",
+      `SELECT w."address", w."status", w."confirmed_balance", w."unconfirmed_balance",
          (SELECT count(*) FROM "btc_address_transaction" a
           WHERE a."blockchain" = w."blockchain" AND a."address" = w."address") AS "tx_count"
        FROM "btc_watched_address" w WHERE w."blockchain" = $1 AND w."address" = ANY($2::text[])`,
@@ -111,8 +170,6 @@ export class ChainStore {
     return rows.map((row: Record<string, unknown>) => ({
       address: row.address as string,
       status: row.status as AddressRow['status'],
-      syncedAt: row.synced_at as Date | null,
-      syncedTipHeight: row.synced_tip_height as number | null,
       confirmedBalance: number(row.confirmed_balance),
       unconfirmedBalance: number(row.unconfirmed_balance),
       txCount: number(row.tx_count),
@@ -142,13 +199,26 @@ export class ChainStore {
     }));
   }
 
-  async history(blockchain: string, addresses: readonly string[]): Promise<HistoryRow[]> {
+  /**
+   * The rows of the newest `limit` transactions of the addresses, in the order of the account view (unconfirmed
+   * first, then by height, newest first, then by txid); older transactions are not read.
+   */
+  async history(blockchain: string, addresses: readonly string[], limit: number): Promise<HistoryRow[]> {
     const rows = await this.db.query(
-      `SELECT a."txid", a."address", a."received", a."sent", t."block_height", t."block_time", t."fee", t."raw_hex"
+      `WITH "newest" AS (
+         SELECT a."txid" FROM "btc_address_transaction" a
+         JOIN "btc_transaction" t ON t."blockchain" = a."blockchain" AND t."txid" = a."txid"
+         WHERE a."blockchain" = $1 AND a."address" = ANY($2::text[])
+         GROUP BY a."txid"
+         ORDER BY (max(t."block_height") IS NOT NULL), max(t."block_height") DESC, a."txid"
+         LIMIT $3
+       )
+       SELECT a."txid", a."address", a."received", a."sent", t."block_height", t."block_time", t."fee", t."raw_hex"
        FROM "btc_address_transaction" a
        JOIN "btc_transaction" t ON t."blockchain" = a."blockchain" AND t."txid" = a."txid"
-       WHERE a."blockchain" = $1 AND a."address" = ANY($2::text[])`,
-      [blockchain, addresses],
+       WHERE a."blockchain" = $1 AND a."address" = ANY($2::text[]) AND a."txid" IN (SELECT "txid" FROM "newest")
+       ORDER BY (t."block_height" IS NOT NULL), t."block_height" DESC, a."txid", a."address"`,
+      [blockchain, addresses, limit],
     );
     return rows.map((row: Record<string, unknown>) => ({
       txid: row.txid as string,
@@ -183,19 +253,37 @@ export class ChainStore {
 
   /**
    * Registers a descriptor for the wallet account; the sync service derives its addresses. A descriptor that is
-   * registered already answers its row (`walletAccountId` tells whose it is).
+   * registered already answers its row (`walletAccountId` tells whose it is). A new one is inserted only while the
+   * account has fewer than `max` descriptors of the blockchain, else the answer is `undefined`; the count and the insert
+   * run under a lock of the account, so parallel registrations cannot pass the limit together.
    */
   async registerDescriptor(
     blockchain: string,
     walletAccountId: string,
     descriptor: string,
-  ): Promise<DescriptorRegistration> {
-    await this.db.query(
-      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor") VALUES ($1, $2, $3)
-       ON CONFLICT ("blockchain", "descriptor") DO NOTHING`,
-      [blockchain, walletAccountId, descriptor],
-    );
-    return (await this.findDescriptor(blockchain, descriptor)) as DescriptorRegistration;
+    max: number,
+  ): Promise<DescriptorRegistration | undefined> {
+    return this.dataSource().transaction(async (manager) => {
+      await manager.query(`SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text || ':' || $3::text))`, [
+        CHAIN_DESCRIPTOR_ADVISORY_LOCK,
+        blockchain,
+        walletAccountId,
+      ]);
+      const store = new ChainStore(manager);
+      const existing = await store.findDescriptor(blockchain, descriptor);
+      if (existing) {
+        return existing;
+      }
+      if ((await store.countDescriptors(blockchain, walletAccountId)) >= max) {
+        return undefined;
+      }
+      await manager.query(
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor") VALUES ($1, $2, $3)
+         ON CONFLICT ("blockchain", "descriptor") DO NOTHING`,
+        [blockchain, walletAccountId, descriptor],
+      );
+      return (await store.findDescriptor(blockchain, descriptor)) as DescriptorRegistration;
+    });
   }
 
   async findDescriptor(blockchain: string, descriptor: string): Promise<DescriptorRegistration | undefined> {

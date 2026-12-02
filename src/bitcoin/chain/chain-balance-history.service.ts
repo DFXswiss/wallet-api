@@ -1,8 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { DataSource } from 'typeorm';
 import { walletError } from '../../common/wallet-error';
-import { readSnapshot } from '../../database/read-snapshot';
 import {
   PERIOD_SECONDS,
   PriceHistoryCurrency,
@@ -12,6 +10,7 @@ import {
 } from '../../prices/price-history';
 import { PriceStore } from '../../prices/price.store';
 import { BalancePoint, buildBalanceTimeline } from '../balance-history';
+import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
 import { decodeWalletAddresses } from '../bitcoin-network';
 import { syncState } from './chain-account';
 import { chainNetwork } from './chain-networks';
@@ -25,11 +24,11 @@ export type ChainBalanceHistory = {
   currency: PriceHistoryCurrency;
   period: PriceHistoryPeriod;
   testValue: boolean;
-  /** The oldest sync time of the addresses, ISO; null while an address was never synced. */
+  /** As in `account` (`SyncState`). */
   syncedAt: string | null;
   /**
-   * False while an address is not synced at the current tip (also a new one, answered with what is known), while the
-   * index is more than 2 blocks behind its node, or while a confirmed transaction has no block time yet.
+   * As in `account` (`SyncState`: every address synced, a fresh tip, the index at most 2 blocks behind its node), and
+   * false while a confirmed transaction has no block time yet.
    */
   complete: boolean;
   points: BalancePoint[];
@@ -46,7 +45,6 @@ export class ChainBalanceHistoryService {
   constructor(
     private readonly config: ConfigService,
     private readonly store: ChainStore,
-    private readonly source: DataSource,
   ) {}
 
   /**
@@ -68,14 +66,16 @@ export class ChainBalanceHistoryService {
         : decodeWalletAddresses(network, request.addresses).map((decoded) => decoded.address);
     const currency = parseCurrency(request.currency);
     const period = parsePeriod(request.period);
-    if (given) {
-      await this.store.requestAddresses(blockchain, walletAccountId, given);
+    if (
+      given &&
+      !(await this.store.requestAddresses(blockchain, walletAccountId, given, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT))
+    ) {
+      throw walletError(409, 'TooManyAddresses');
     }
 
     const nowSeconds = Math.floor(now / 1000);
     const periodSeconds = PERIOD_SECONDS[period];
-    return readSnapshot(this.source, async (db) => {
-      const chain = new ChainStore(db);
+    return this.store.snapshot(async (chain, db) => {
       let addresses: string[];
       if (given) {
         addresses = given;
@@ -95,7 +95,7 @@ export class ChainBalanceHistoryService {
       const timed = nets.filter((row) => row.time !== null).map((row) => ({ time: row.time as number, net: row.net }));
       const confirmed = rows.reduce((sum, row) => sum + row.confirmedBalance, 0);
       const unconfirmed = rows.reduce((sum, row) => sum + row.unconfirmedBalance, 0);
-      const state = syncState(tip, addresses, rows);
+      const state = syncState(tip, addresses, rows, now);
       return {
         blockchain,
         currency,

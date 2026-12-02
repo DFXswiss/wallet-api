@@ -1,6 +1,7 @@
 import { Body, Controller, Get, HttpCode, Param, Post, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiCreatedResponse, ApiOkResponse, ApiParam, ApiTags } from '@nestjs/swagger';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { AccountLimiter } from './account-limiter';
 import { BitcoinAccountRequestDto, BitcoinAccountResponseDto } from './bitcoin-account.dto';
 import { BitcoinDescriptorRequestDto, BitcoinDescriptorResponseDto } from './bitcoin-descriptor.dto';
 import { BitcoinFamilyGuard } from './bitcoin-family.guard';
@@ -28,11 +29,12 @@ export class BitcoinController {
   constructor(
     private readonly chain: ChainService,
     private readonly send: BitcoinSendService,
+    private readonly accounts: AccountLimiter,
   ) {}
 
   /**
    * From the database: the given addresses, or without addresses the registered descriptors' addresses, with the
-   * account's outgoing transactions from the outbox (`outgoing`).
+   * account's outgoing transactions from the outbox (`outgoing`), all read on one snapshot.
    */
   @Post('account')
   @HttpCode(200)
@@ -44,8 +46,12 @@ export class BitcoinController {
     @Body() dto: BitcoinAccountRequestDto,
   ) {
     const walletAccountId = request.walletAccountId as string;
-    const view = await this.chain.account(walletAccountId, blockchain, dto);
-    return { ...view, outgoing: await this.send.outgoing(walletAccountId, blockchain) };
+    // After the guards and the ValidationPipe, before any service check: every such request uses the budget.
+    this.accounts.take(walletAccountId);
+    const { alongside, ...view } = await this.chain.account(walletAccountId, blockchain, dto, (db) =>
+      this.send.outgoing(walletAccountId, blockchain, db),
+    );
+    return { ...view, outgoing: alongside };
   }
 
   /** From the database, with the time of the estimates. */

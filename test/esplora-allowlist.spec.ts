@@ -6,16 +6,18 @@ import { WalletExceptionFilter } from '../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../src/config/wallet-families';
 import { PUBLIC_ESPLORA_PATHS, isPublicEsploraPath } from '../src/proxy/proxy-config';
 import { ProxyController } from '../src/proxy/proxy.controller';
-import { ProxyService } from '../src/proxy/proxy.service';
 import { isolatedConfig, walletCodeAsync } from './bitcoin-fixtures';
 import { allFamiliesOff, allFamiliesOn } from './wallet-families.fixtures';
+
+const TIP_SYNCED_AT = new Date('2026-12-02T10:00:05Z');
+const FEES_SYNCED_AT = new Date('2026-12-02T09:59:30Z');
 
 // The public Esplora paths are answered from the database (step 3 of docs/sync-migration-plan.md); this store stands
 // in for it. Nothing is forwarded any more.
 function chain(families: WalletFamilies = allFamiliesOn()) {
   const store = {
-    tip: jest.fn(async () => ({ height: 105, hash: 'ab'.repeat(32), nodeHeight: 105, syncedAt: new Date() })),
-    fees: jest.fn(async () => ({ estimates: { '1': 4.5, '6': 2 }, syncedAt: new Date() })),
+    tip: jest.fn(async () => ({ height: 105, hash: 'ab'.repeat(32), nodeHeight: 105, syncedAt: TIP_SYNCED_AT })),
+    fees: jest.fn(async () => ({ estimates: { '1': 4.5, '6': 2 }, syncedAt: FEES_SYNCED_AT })),
   };
   const config = isolatedConfig({ ENVIRONMENT: 'stg' });
   return { service: new ChainService(config, store as unknown as ChainStore, families), store };
@@ -31,14 +33,17 @@ describe('public Esplora allowlist', () => {
     await expect(service.esplora('Bitcoin', 'blocks/tip/height')).resolves.toEqual({
       contentType: 'text/plain',
       body: '105',
+      syncedAt: TIP_SYNCED_AT,
     });
     await expect(service.esplora('Bitcoin', 'blocks/tip/hash')).resolves.toEqual({
       contentType: 'text/plain',
       body: 'ab'.repeat(32),
+      syncedAt: TIP_SYNCED_AT,
     });
     await expect(service.esplora('Bitcoin', 'fee-estimates')).resolves.toEqual({
       contentType: 'application/json',
       body: '{"1":4.5,"6":2}',
+      syncedAt: FEES_SYNCED_AT,
     });
   });
 
@@ -102,10 +107,7 @@ describe('GET /v1/wallet/esplora/:blockchain/*', () => {
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
       controllers: [ProxyController],
-      providers: [
-        { provide: ProxyService, useValue: {} },
-        { provide: ChainService, useValue: context.service },
-      ],
+      providers: [{ provide: ChainService, useValue: context.service }],
     }).compile();
     app = moduleRef.createNestApplication();
     app.setGlobalPrefix('v1');
@@ -124,18 +126,20 @@ describe('GET /v1/wallet/esplora/:blockchain/*', () => {
       status: response.status,
       type: response.headers.get('content-type'),
       cache: response.headers.get('cache-control'),
+      modified: response.headers.get('last-modified'),
       text: await response.text(),
     };
   }
 
-  it('answers an allowlisted path without a session, in Esplora format', async () => {
+  it('answers an allowlisted path without a session, in Esplora format, with the age of the row', async () => {
     await expect(get('Bitcoin/blocks/tip/height')).resolves.toMatchObject({
       status: 200,
       text: '105',
       cache: 'no-cache',
+      modified: 'Wed, 02 Dec 2026 10:00:05 GMT',
     });
     const fees = await get('Bitcoin/fee-estimates/');
-    expect(fees).toMatchObject({ status: 200, text: '{"1":4.5,"6":2}' });
+    expect(fees).toMatchObject({ status: 200, text: '{"1":4.5,"6":2}', modified: 'Wed, 02 Dec 2026 09:59:30 GMT' });
     expect(fees.type).toContain('application/json');
   });
 

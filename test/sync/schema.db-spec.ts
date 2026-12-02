@@ -91,6 +91,17 @@ describe('sync schema and database roles', () => {
     const insertDescriptor = `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor") VALUES ('Bitcoin', 'd')`;
     expect(await asRole(source, API_ROLE, insertDescriptor)).toBe('ok');
     expect(await asRole(source, SYNC_ROLE, insertDescriptor)).toContain('permission denied');
+    // wallet-api inserts only the request columns; the gap limit and the scan state are the sync service's.
+    for (const column of ['gap_limit', 'next_receive_index', 'next_change_index', 'scanned_at', 'last_error']) {
+      const value = column === 'scanned_at' ? 'now()' : column === 'last_error' ? `'x'` : '1000';
+      expect(
+        await asRole(
+          source,
+          API_ROLE,
+          `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor", "${column}") VALUES ('Bitcoin', 'e', ${value})`,
+        ),
+      ).toContain('permission denied');
+    }
     expect(await asRole(source, SYNC_ROLE, `UPDATE "btc_wallet_descriptor" SET "next_receive_index" = 5`)).toBe('ok');
     expect(await asRole(source, SYNC_ROLE, `UPDATE "btc_wallet_descriptor" SET "descriptor" = 'x'`)).toContain(
       'permission denied',

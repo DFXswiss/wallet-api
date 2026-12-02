@@ -11,7 +11,8 @@ export class ProxyController {
 
   /**
    * The public Esplora paths `blocks/tip/height`, `blocks/tip/hash`, and `fee-estimates`, answered from the database in
-   * Esplora's format (step 3 of docs/sync-migration-plan.md); every other path stays refused. No forwarding.
+   * Esplora's format (step 3 of docs/sync-migration-plan.md); every other path stays refused. No forwarding. The time
+   * the sync service wrote the row is in `Last-Modified`, so a client sees how old the answer is.
    */
   @Get('esplora/:blockchain/*')
   async esplora(@Param('blockchain') blockchain: string, @Req() request: Request, @Res() response: Response) {
@@ -21,6 +22,7 @@ export class ProxyController {
     const answer = await this.chain.esplora(blockchain, path, query);
     response.setHeader('content-type', answer.contentType);
     response.setHeader('cache-control', 'no-cache');
+    response.setHeader('last-modified', answer.syncedAt.toUTCString());
     response.status(200).send(answer.body);
   }
 

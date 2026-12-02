@@ -1,6 +1,5 @@
 import * as btc from '@scure/btc-signer';
 import { walletError } from '../common/wallet-error';
-import { ESPLORA_REGTEST_BLOCKCHAIN } from '../proxy/esplora-regtest';
 import { MAX_ADDRESS_LENGTH, MAX_WALLET_ADDRESSES, MIN_ADDRESS_LENGTH } from './bitcoin-limits';
 import type { FeeRates } from './fee-estimates';
 
@@ -17,12 +16,12 @@ export const TESTNET_PARAMS: BitcoinNetworkParams = { bech32: 'tb', pubKeyHash: 
 export const REGTEST_PARAMS: BitcoinNetworkParams = { bech32: 'bcrt', pubKeyHash: 0x6f, scriptHash: 0xc4, wif: 0xef };
 
 export type BitcoinNetwork = {
-  /** The Esplora blockchain id, as used in `ESPLORA_BASE_URLS` and in the route. */
+  /** The blockchain id of the route and of the sync tables. */
   blockchain: string;
   params: BitcoinNetworkParams;
   /**
-   * Fee rates used when Esplora answers `fee-estimates` with no estimate. Never used on `prd`; mainnet has none, so
-   * an empty answer fails with 503 `FeeEstimatesUnavailable` instead of a guessed rate.
+   * Fee rates used when the sync service has stored no estimate. Never used on `prd`; mainnet has none, so a missing
+   * estimate fails with 503 `FeeEstimatesUnavailable` instead of a guessed rate.
    */
   feeFallback?: FeeRates;
 };
@@ -34,8 +33,8 @@ export const BITCOIN_NETWORKS: Readonly<Record<string, BitcoinNetwork>> = Object
     params: TESTNET_PARAMS,
     feeFallback: { fast: 3, normal: 2, slow: 1 },
   },
-  [ESPLORA_REGTEST_BLOCKCHAIN]: {
-    blockchain: ESPLORA_REGTEST_BLOCKCHAIN,
+  BitcoinRegtest: {
+    blockchain: 'BitcoinRegtest',
     params: REGTEST_PARAMS,
     feeFallback: { fast: 3, normal: 2, slow: 1 },
   },

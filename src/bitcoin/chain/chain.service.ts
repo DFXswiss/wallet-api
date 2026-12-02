@@ -3,7 +3,9 @@ import { ConfigService } from '@nestjs/config';
 import { walletError } from '../../common/wallet-error';
 import { WalletFamilies } from '../../config/wallet-families';
 import { isPublicEsploraPath, isValidEsploraPath, isValidEsploraQuery } from '../../proxy/proxy-config';
+import { Queryable } from '../../database/read-snapshot';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from '../account-view';
+import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
 import { decodeWalletAddresses } from '../bitcoin-network';
 import { FeeRates, feeRatesFromEstimates } from '../fee-estimates';
 import { ChainAccountView, buildChainAccountView } from './chain-account';
@@ -31,7 +33,8 @@ export type ChainFees = {
   stale: boolean;
 };
 
-export type EsploraAnswer = { contentType: 'text/plain' | 'application/json'; body: string };
+/** An Esplora answer from the database; `syncedAt` is when the sync service wrote the row (`Last-Modified`). */
+export type EsploraAnswer = { contentType: 'text/plain' | 'application/json'; body: string; syncedAt: Date };
 
 export type DescriptorRegistered = { descriptorId: string; descriptor: string; scannedAt: string | null };
 
@@ -54,35 +57,53 @@ export class ChainService {
 
   /**
    * The account of the given addresses, or, without addresses, of the wallet account's registered descriptors. Given
-   * addresses the sync service does not watch yet are added for it and answered as `syncing`.
+   * addresses the sync service does not watch yet are added for it and answered as `syncing` (409
+   * `TooManyAddresses` beyond the cap of the account). Everything is read in one read-only snapshot, so balances,
+   * outputs, history, and tip are of one moment; `alongside` reads more on the same snapshot (the outbox of step 6).
    */
-  async account(
+  async account<T = undefined>(
     walletAccountId: string,
     blockchain: string,
     request: { addresses?: unknown; historyLimit?: number },
-  ): Promise<ChainAccountView> {
+    alongside?: (db: Queryable) => Promise<T>,
+    now: number = Date.now(),
+  ): Promise<ChainAccountView & { alongside: T | undefined }> {
     const network = chainNetwork(this.environment, blockchain);
     const historyLimit = request.historyLimit ?? DEFAULT_HISTORY_LIMIT;
     if (!Number.isInteger(historyLimit) || historyLimit < 1 || historyLimit > MAX_HISTORY_LIMIT) {
       throw walletError(400, 'HistoryLimitInvalid');
     }
-    let addresses: string[];
-    if (request.addresses === undefined || request.addresses === null) {
-      if ((await this.store.countDescriptors(blockchain, walletAccountId)) === 0) {
-        throw walletError(404, 'DescriptorNotRegistered');
-      }
-      addresses = await this.store.descriptorAddresses(blockchain, walletAccountId);
-    } else {
-      addresses = decodeWalletAddresses(network, request.addresses).map((decoded) => decoded.address);
-      await this.store.requestAddresses(blockchain, walletAccountId, addresses);
+    let given: string[] | null = null;
+    if (request.addresses !== undefined && request.addresses !== null) {
+      given = decodeWalletAddresses(network, request.addresses).map((decoded) => decoded.address);
+      await this.requestAddresses(blockchain, walletAccountId, given);
     }
-    const [tip, rows, utxos, history] = await Promise.all([
-      this.store.tip(blockchain),
-      this.store.addresses(blockchain, addresses),
-      this.store.utxos(blockchain, addresses),
-      this.store.history(blockchain, addresses),
-    ]);
-    return buildChainAccountView({ blockchain, addresses, tip, rows, utxos, history, historyLimit });
+    return this.store.snapshot(async (chain, db) => {
+      let addresses: string[];
+      if (given) {
+        addresses = given;
+      } else if ((await chain.countDescriptors(blockchain, walletAccountId)) === 0) {
+        throw walletError(404, 'DescriptorNotRegistered');
+      } else {
+        addresses = await chain.descriptorAddresses(blockchain, walletAccountId);
+      }
+      const tip = await chain.tip(blockchain);
+      const rows = await chain.addresses(blockchain, addresses);
+      const utxos = await chain.utxos(blockchain, addresses);
+      const history = await chain.history(blockchain, addresses, historyLimit + 1);
+      const extra = alongside ? await alongside(db) : undefined;
+      const view = buildChainAccountView({ blockchain, addresses, tip, rows, utxos, history, historyLimit, now });
+      return { ...view, alongside: extra };
+    });
+  }
+
+  /** Asks the sync service to watch the addresses; 409 `TooManyAddresses` beyond the cap of the wallet account. */
+  async requestAddresses(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<void> {
+    if (
+      !(await this.store.requestAddresses(blockchain, walletAccountId, addresses, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT))
+    ) {
+      throw walletError(409, 'TooManyAddresses');
+    }
   }
 
   /**
@@ -118,7 +139,7 @@ export class ChainService {
    * `fee-estimates` (JSON, target blocks to sat/vB), in Esplora's format. Checks in the order of the former proxy: family
    * (403 `WalletFamilyDisabled`), blockchain (404 `EsploraNotConfigured`), path and query shape (400
    * `EsploraPathInvalid`), allowlist (403 `EsploraPathNotAllowed`), no query (400). Without synced rows 503
-   * `ChainNotSynced`.
+   * `ChainNotSynced`. The body keeps Esplora's format, so the age of the row goes into `Last-Modified`.
    */
   async esplora(blockchain: string, path: string, query = ''): Promise<EsploraAnswer> {
     this.families.assertEnabled('bitcoin');
@@ -137,13 +158,14 @@ export class ChainService {
       if (!fees) {
         throw walletError(503, 'ChainNotSynced');
       }
-      return { contentType: 'application/json', body: JSON.stringify(fees.estimates) };
+      return { contentType: 'application/json', body: JSON.stringify(fees.estimates), syncedAt: fees.syncedAt };
     }
     const tip = await this.store.tip(blockchain);
     if (!tip) {
       throw walletError(503, 'ChainNotSynced');
     }
-    return { contentType: 'text/plain', body: path === 'blocks/tip/height' ? String(tip.height) : tip.hash };
+    const body = path === 'blocks/tip/height' ? String(tip.height) : tip.hash;
+    return { contentType: 'text/plain', body, syncedAt: tip.syncedAt };
   }
 
   /**
@@ -163,13 +185,15 @@ export class ChainService {
       throw walletError(400, 'DescriptorInvalid');
     }
     const descriptor = normalizedDescriptor(raw);
-    if ((await this.store.countDescriptors(blockchain, walletAccountId)) >= MAX_DESCRIPTORS_PER_ACCOUNT) {
-      const existing = await this.store.findDescriptor(blockchain, descriptor);
-      if (!existing || existing.walletAccountId !== walletAccountId) {
-        throw walletError(409, 'TooManyDescriptors');
-      }
+    const row = await this.store.registerDescriptor(
+      blockchain,
+      walletAccountId,
+      descriptor,
+      MAX_DESCRIPTORS_PER_ACCOUNT,
+    );
+    if (!row) {
+      throw walletError(409, 'TooManyDescriptors');
     }
-    const row = await this.store.registerDescriptor(blockchain, walletAccountId, descriptor);
     if (row.walletAccountId !== walletAccountId) {
       throw walletError(409, 'DescriptorRegisteredElsewhere');
     }

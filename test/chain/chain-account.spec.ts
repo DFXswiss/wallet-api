@@ -8,13 +8,13 @@ const B = account.address(1, 0);
 const OTHER = testAccount(Buffer.alloc(32, 6)).address(0, 0);
 
 const tip: TipRow = { height: 110, hash: 'aa'.repeat(32), nodeHeight: 111, syncedAt: new Date('2026-12-01T10:00:00Z') };
+/** 10 seconds after the tip row was written. */
+const NOW = tip.syncedAt.getTime() + 10_000;
 
 function row(address: string, extra: Partial<AddressRow> = {}): AddressRow {
   return {
     address,
     status: 'synced',
-    syncedAt: new Date('2026-12-01T10:00:00Z'),
-    syncedTipHeight: 110,
     confirmedBalance: 0,
     unconfirmedBalance: 0,
     txCount: 0,
@@ -95,12 +95,7 @@ describe('account view from the database', () => {
       tip,
       rows: [
         row(A, { confirmedBalance: 0, unconfirmedBalance: 2_500, txCount: 3 }),
-        row(B, {
-          confirmedBalance: 3_000,
-          unconfirmedBalance: -3_000,
-          txCount: 2,
-          syncedAt: new Date('2026-12-01T09:59:00Z'),
-        }),
+        row(B, { confirmedBalance: 3_000, unconfirmedBalance: -3_000, txCount: 2 }),
       ],
       utxos: [
         { txid: transfer.txid, vout: 0, address: A, value: 2_500, blockHeight: null },
@@ -111,6 +106,7 @@ describe('account view from the database', () => {
       ],
       history: history(),
       historyLimit: 50,
+      now: NOW,
     });
     expect(view.balance).toEqual({ confirmed: 3_000, unconfirmed: -500, total: 2_500 });
     expect(view.addresses).toEqual([
@@ -162,7 +158,8 @@ describe('account view from the database', () => {
       historyLimit: 50,
       historyComplete: true,
       complete: true,
-      syncedAt: '2026-12-01T09:59:00.000Z',
+      // The time the sync service last confirmed the tip: synced addresses stay current through their subscription.
+      syncedAt: '2026-12-01T10:00:00.000Z',
     });
   });
 
@@ -177,21 +174,34 @@ describe('account view from the database', () => {
       utxos: [],
       history: same,
       historyLimit: 1,
+      now: NOW,
     });
     expect(view.history).toHaveLength(1);
     expect(view.history[0].txid).toBe([funding.txid, spend.txid].sort()[0]);
     expect(view.historyComplete).toBe(false);
   });
 
-  it('is not complete while an address syncs, lags the tip, or is unknown, or while the index lags', () => {
-    const base = { blockchain: 'Bitcoin', addresses: [A], tip, utxos: [], history: [], historyLimit: 50 };
-    expect(buildChainAccountView({ ...base, rows: [row(A, { status: 'pending', syncedAt: null })] })).toMatchObject({
+  it('stays complete for a synced address without new payments across new blocks', () => {
+    // The sync service reads an address again only when its Electrum status changes; a new tip alone does not.
+    const base = { blockchain: 'Bitcoin', addresses: [A], utxos: [], history: [], historyLimit: 50, now: NOW };
+    const later = { ...tip, height: 140, nodeHeight: 140 };
+    expect(buildChainAccountView({ ...base, tip: later, rows: [row(A)] })).toMatchObject({ complete: true });
+  });
+
+  it('is not complete while an address syncs or is unknown, the tip row is stale, or the index lags', () => {
+    const base = { blockchain: 'Bitcoin', addresses: [A], tip, utxos: [], history: [], historyLimit: 50, now: NOW };
+    expect(buildChainAccountView({ ...base, rows: [row(A, { status: 'pending' })] })).toMatchObject({
       complete: false,
       syncedAt: null,
       addresses: [expect.objectContaining({ syncing: true })],
     });
-    expect(buildChainAccountView({ ...base, rows: [row(A, { syncedTipHeight: 109 })] }).complete).toBe(false);
-    expect(buildChainAccountView({ ...base, rows: [row(A, { syncedTipHeight: null })] }).complete).toBe(false);
+    expect(buildChainAccountView({ ...base, rows: [row(A, { status: 'error' })] }).complete).toBe(false);
+    // The sync service did not confirm the tip for more than a minute: it or its index is down.
+    const stale = buildChainAccountView({ ...base, now: tip.syncedAt.getTime() + 60_001, rows: [row(A)] });
+    expect(stale).toMatchObject({ complete: false, syncedAt: '2026-12-01T10:00:00.000Z' });
+    expect(buildChainAccountView({ ...base, now: tip.syncedAt.getTime() + 60_000, rows: [row(A)] }).complete).toBe(
+      true,
+    );
     expect(buildChainAccountView({ ...base, rows: [] })).toMatchObject({
       complete: false,
       syncedAt: null,

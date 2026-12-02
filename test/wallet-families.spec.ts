@@ -21,8 +21,8 @@ import { HTTP_TRANSPORT } from '../src/outbound/http-transport';
 import { ProxyModule } from '../src/proxy/proxy.module';
 import { ChainBalanceHistoryService } from '../src/bitcoin/chain/chain-balance-history.service';
 import { ChainStore } from '../src/bitcoin/chain/chain.store';
-import { ProxyService } from '../src/proxy/proxy.service';
 import { WalletDataService } from '../src/wallet/wallet-data.service';
+import { emptyChainService } from './bitcoin-fixtures';
 import { VALID_SPARK_ADDRESS } from './spark-address.fixtures';
 import { allFamiliesOff, allFamiliesOn, launchFamilies } from './wallet-families.fixtures';
 
@@ -54,20 +54,6 @@ async function expectFamilyDisabled(operation: Promise<unknown> | (() => unknown
     code: 'WalletFamilyDisabled',
     message: 'WalletFamilyDisabled',
   });
-}
-
-function proxyWith(families: WalletFamilies) {
-  const transport = {
-    request: jest.fn(async () => ({
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-      body: Buffer.from('{"result":"0x1"}'),
-    })),
-  };
-  const config = new ConfigService({
-    ESPLORA_BASE_URLS: JSON.stringify({ bitcoin: 'https://esplora.example.com' }),
-  });
-  return { service: new ProxyService(config, transport as any, families), transport };
 }
 
 function addressesWith(families: WalletFamilies) {
@@ -161,10 +147,10 @@ describe('wallet families in the launch configuration', () => {
     expect(families.toResponse()).toEqual({ families: { bitcoin: true, spark: false, evm: false } });
   });
 
-  it('serves the Bitcoin Esplora proxy', async () => {
-    const { service, transport } = proxyWith(families);
-    await expect(service.esploraGet('bitcoin', 'blocks/tip/height')).resolves.toMatchObject({ status: 200 });
-    expect(transport.request).toHaveBeenCalledTimes(1);
+  it('serves the public Esplora paths from the database', async () => {
+    const error = await refusal(emptyChainService('loc', families).esplora('Bitcoin', 'blocks/tip/height'));
+    // Past the family switch: the empty test database has no tip row yet.
+    expect(error.getResponse()).toMatchObject({ statusCode: 503, code: 'ChainNotSynced' });
   });
 
   it('refuses ENS lookups with the family switch', async () => {
@@ -241,10 +227,8 @@ describe('wallet families with every family on', () => {
 describe('wallet families with Bitcoin off', () => {
   const families = allFamiliesOff();
 
-  it('refuses the Esplora proxy before any upstream request', async () => {
-    const { service, transport } = proxyWith(families);
-    await expectFamilyDisabled(service.esploraGet('bitcoin', 'blocks/tip/height'));
-    expect(transport.request).not.toHaveBeenCalled();
+  it('refuses the public Esplora paths with the family switch', async () => {
+    await expectFamilyDisabled(emptyChainService('loc', families).esplora('Bitcoin', 'blocks/tip/height'));
   });
 
   it('refuses storing a Bitcoin address', async () => {

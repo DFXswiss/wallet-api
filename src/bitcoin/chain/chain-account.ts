@@ -5,11 +5,14 @@ import type { AddressRow, HistoryRow, TipRow, UtxoRow } from './chain.store';
 /** The index may lag its node by this many blocks and the answer still counts as complete (as `/health` of the sync). */
 export const MAX_INDEX_LAG_BLOCKS = 2;
 
+/** The tip row of the sync service must be at most this old; older means the sync service or Electrum is down. */
+export const MAX_TIP_AGE_MS = 60_000;
+
 /** The account view of the database, with the sync state of the data. */
 export type ChainAccountView = Omit<AccountView, 'addresses'> & {
-  /** The oldest sync time of the addresses, ISO; null while an address was never synced or no tip is known. */
+  /** See {@link SyncState}. */
   syncedAt: string | null;
-  /** True when every address is synced at the current tip and the index is no more than 2 blocks behind its node. */
+  /** See {@link SyncState}. */
   complete: boolean;
   addresses: (AccountView['addresses'][number] & { syncing: boolean })[];
 };
@@ -56,34 +59,37 @@ function historyEntries(rows: readonly HistoryRow[], tipHeight: number): History
 }
 
 export type SyncState = {
-  /** The oldest sync time of the addresses, ISO; null while an address was never synced or no tip is known. */
+  /** When the sync service last confirmed the chain tip, ISO, once every address is synced; null before. */
   syncedAt: string | null;
-  /** True when every address is synced at the current tip and the index is no more than 2 blocks behind its node. */
+  /**
+   * True when every address is synced, the sync service confirmed the tip within the last minute, and the index is no
+   * more than 2 blocks behind its node.
+   */
   complete: boolean;
 };
 
-/** How far the rows of the sync service cover the addresses; `account` and `balance-history` answer it. */
+/**
+ * How far the rows of the sync service cover the addresses; `account` and `balance-history` answer it. The rule is
+ * the one of sending (`prepare`): the sync service keeps a synced address current through its Electrum subscription
+ * (an address without new payments is not read again at a new block), so an address counts as current while its
+ * status is `synced` and the tip row is fresh; a stale tip row means the sync service or its index is down.
+ */
 export function syncState(
   tip: TipRow | undefined,
   addresses: readonly string[],
   rows: readonly AddressRow[],
+  now: number,
 ): SyncState {
   const byAddress = new Map(rows.map((row) => [row.address, row]));
-  const synced = addresses.map((address) => byAddress.get(address));
-  const tipHeight = tip?.height ?? 0;
+  // No address yet (a descriptor whose addresses the sync has not derived) is not synced either.
+  const allSynced = addresses.length > 0 && addresses.every((address) => byAddress.get(address)?.status === 'synced');
+  const fresh = tip !== undefined && now - tip.syncedAt.getTime() <= MAX_TIP_AGE_MS;
   const indexCurrent =
     tip !== undefined && tip.nodeHeight !== null && tip.nodeHeight - tip.height <= MAX_INDEX_LAG_BLOCKS;
-  // No address yet (a descriptor whose addresses the sync has not derived) is not complete either.
-  const complete =
-    indexCurrent &&
-    synced.length > 0 &&
-    synced.every((row) => row !== undefined && row.status === 'synced' && (row.syncedTipHeight ?? -1) >= tipHeight);
-  const times = synced.map((row) => row?.syncedAt ?? null);
-  const syncedAt =
-    tip === undefined || times.length === 0 || times.some((time) => time === null)
-      ? null
-      : new Date(Math.min(...times.map((time) => (time as Date).getTime()))).toISOString();
-  return { syncedAt, complete };
+  return {
+    syncedAt: allSynced && tip !== undefined ? tip.syncedAt.toISOString() : null,
+    complete: allSynced && fresh && indexCurrent,
+  };
 }
 
 export type ChainAccountInput = {
@@ -95,6 +101,8 @@ export type ChainAccountInput = {
   utxos: readonly UtxoRow[];
   history: readonly HistoryRow[];
   historyLimit: number;
+  /** Unix milliseconds of the answer. */
+  now: number;
 };
 
 /**
@@ -138,7 +146,7 @@ export function buildChainAccountView(input: ChainAccountInput): ChainAccountVie
 
   const history = historyEntries(input.history, tipHeight).sort(compareHistory);
 
-  const { syncedAt, complete } = syncState(tip, input.addresses, input.rows);
+  const { syncedAt, complete } = syncState(tip, input.addresses, input.rows, input.now);
 
   return {
     blockchain: input.blockchain,

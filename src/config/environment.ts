@@ -1,4 +1,3 @@
-import { assertEsploraRegtestConfig } from '../proxy/esplora-regtest';
 import { WalletFamilySwitches, readWalletFamilies } from './wallet-families';
 import { readWalletLookups } from './wallet-lookups';
 
@@ -37,7 +36,6 @@ export function readWalletRuntimeConfig(env: NodeJS.ProcessEnv = process.env): W
   }
   const walletFamilies = readWalletFamilies(environment);
   readWalletLookups(environment);
-  assertEsploraRegtestConfig(environment, env);
   return { environment, databaseUrl, sessionSecret, port: parsedPort, walletFamilies };
 }
 
@@ -55,6 +53,5 @@ export function validateEnvironment(config: Record<string, unknown>): Record<str
   if (typeof config.WALLET_SESSION_SECRET !== 'string' || config.WALLET_SESSION_SECRET.length < 32) {
     throw new Error('WALLET_SESSION_SECRET must contain at least 32 characters');
   }
-  assertEsploraRegtestConfig(environment, config);
   return config;
 }

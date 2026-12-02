@@ -102,7 +102,9 @@ describe('price tables (step 4)', () => {
   });
 
   it('migrates down and up again', async () => {
-    await source.undoLastMigration();
+    while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'PriceSync%'`)).length > 0) {
+      await source.undoLastMigration();
+    }
     expect(await source.query(`SELECT to_regclass('price_quote') AS q, to_regclass('price_point') AS p`)).toEqual([
       { q: null, p: null },
     ]);

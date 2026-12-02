@@ -23,12 +23,13 @@ module.exports = {
   collectCoverageFrom: [
     'src/sync/**/*.ts',
     'src/database/**/*.ts',
+    // Steps 3 and 5: the Bitcoin read routes from the database.
     'src/bitcoin/chain/**/*.ts',
-    'src/prices/**/*.ts',
     'src/migrations/1797000000000-SyncJobState.ts',
     'src/migrations/1797000100000-BitcoinSync.ts',
     'src/migrations/1797000600000-BitcoinOutgoing.ts',
     'src/migrations/1798000000000-PriceSync.ts',
+    'src/migrations/1798100000000-DescriptorRequestColumns.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',

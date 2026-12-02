@@ -32,6 +32,24 @@ export const BALANCE_HISTORY_WINDOW_MS = 60 * 1000;
 export const BALANCE_HISTORY_LIMITER_MAX_ACCOUNTS = 100_000;
 
 /**
+ * `account` requests per wallet account and minute, in each running instance. The app reads the account when the
+ * wallet opens and while a payment is pending; one per second serves that and bounds the database reads and the
+ * address requests one account can cause.
+ */
+export const ACCOUNT_REQUESTS_PER_WINDOW = 60;
+export const ACCOUNT_WINDOW_MS = 60 * 1000;
+/** Accounts tracked by the account limiter of one instance; the least recently used one is dropped beyond. */
+export const ACCOUNT_LIMITER_MAX_ACCOUNTS = 100_000;
+
+/**
+ * Addresses a wallet account may ask the sync service to watch per blockchain through `account`, `balance-history`,
+ * and `prepare` (the addresses of registered descriptors are not counted). Every watched address is a subscription at
+ * DFX's Electrum index, so the table cannot be filled from outside; a wallet with 50 addresses per request stays far
+ * below it.
+ */
+export const MAX_REQUESTED_ADDRESSES_PER_ACCOUNT = 1_000;
+
+/**
  * Bytes (without witness data) of the previous transactions one prepare puts into the PSBT (`nonWitnessUtxo`),
  * counted once per input, since every input carries its own copy; beyond this the heaviest inputs are left out of the
  * selection (`oversizedUtxos`). Anyone can pay a wallet from a large transaction, and a prepare spends up to 200

@@ -22,10 +22,11 @@ export function isolatedConfig(values: Record<string, string | undefined>): Conf
  * addresses, no descriptor. For the HTTP tests of the controllers; the database side has its own tests (test/chain/).
  */
 export function emptyChainService(environment = 'loc', families: WalletFamilies = allFamiliesOn()): ChainService {
-  const store = {
+  const store: Record<string, unknown> = {
     tip: async () => undefined,
     fees: async () => undefined,
-    requestAddresses: async () => undefined,
+    requestAddresses: async () => true,
+    snapshot: (read: (store: unknown, db: unknown) => Promise<unknown>) => read(store, { query: async () => [] }),
     descriptorAddresses: async () => [],
     countDescriptors: async () => 0,
     addresses: async () => [],

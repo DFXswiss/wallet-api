@@ -2,6 +2,7 @@ import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { SessionAccountService } from '../src/auth/session-account.service';
 import { SessionGuard } from '../src/auth/session.guard';
+import { AccountLimiter } from '../src/bitcoin/account-limiter';
 import { BitcoinFamilyGuard } from '../src/bitcoin/bitcoin-family.guard';
 import { BitcoinSendController } from '../src/bitcoin/bitcoin-send.controller';
 import { BitcoinSendService } from '../src/bitcoin/bitcoin-send.service';
@@ -78,6 +79,7 @@ describe.each([
         { provide: WalletFamilies, useValue: families },
         { provide: SessionAccountService, useValue: accounts },
         { provide: ChainService, useValue: chain },
+        AccountLimiter,
         { provide: BitcoinSendService, useValue: service },
         PrepareLimiter,
         SessionGuard,

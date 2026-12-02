@@ -4,7 +4,6 @@ import { json } from 'express';
 import { SessionAccountService } from '../src/auth/session-account.service';
 import { SessionGuard } from '../src/auth/session.guard';
 import { ConfigService } from '@nestjs/config';
-import { DataSource } from 'typeorm';
 import { BalanceHistoryLimiter } from '../src/bitcoin/balance-history-limiter';
 import { BitcoinBalanceHistoryController } from '../src/bitcoin/bitcoin-balance-history.controller';
 import { BALANCE_HISTORY_REQUESTS_PER_WINDOW } from '../src/bitcoin/bitcoin-limits';
@@ -38,19 +37,24 @@ function databaseService() {
       return (params[1] as string[]).map((address) => ({
         address,
         status: 'synced',
-        synced_at: new Date(),
-        synced_tip_height: 100,
         confirmed_balance: address === CHANGE ? '2500' : '0',
         unconfirmed_balance: '0',
         tx_count: '0',
       }));
     }
+    if (sql.includes('AS "unknown"')) {
+      return [{ requested: '0', unknown: '0' }];
+    }
     return [];
   };
   const runner = { connect: async () => undefined, release: async () => undefined, query: jest.fn(answer) };
-  const db = { query: jest.fn(answer), createQueryRunner: () => runner };
+  const db = {
+    query: jest.fn(answer),
+    createQueryRunner: () => runner,
+    transaction: (work: (manager: unknown) => Promise<unknown>) => work(db),
+  };
   const config = { get: (key: string) => (key === 'ENVIRONMENT' ? 'stg' : undefined) } as unknown as ConfigService;
-  const service = new ChainBalanceHistoryService(config, new ChainStore(db), db as unknown as DataSource);
+  const service = new ChainBalanceHistoryService(config, new ChainStore(db));
   return { service, queries: () => db.query.mock.calls.length + runner.query.mock.calls.length };
 }
 

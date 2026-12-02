@@ -29,8 +29,6 @@ export const KNOWN_SOURCE_FINDINGS: readonly string[] = [
 /** Modules outside a client package that import one, and controllers that reach one (step 9 removes them). */
 export const KNOWN_CLIENT_PACKAGE_USERS: readonly string[] = [
   'src/app.module.ts imports src/outbound/outbound.module.ts',
-  'src/proxy/proxy.module.ts imports src/outbound/outbound.module.ts',
-  'src/proxy/proxy.service.ts imports src/outbound/http-transport.ts',
 ];
 
 /**

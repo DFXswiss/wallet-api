@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { DataSource } from 'typeorm';
 import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balance-history.service';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
+import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../../src/bitcoin/bitcoin-limits';
 import { readSnapshot } from '../../src/database/read-snapshot';
 import { freshSchema } from '../sync/support/database';
 import { testAccount } from '../sync/support/chain-fixtures';
@@ -51,7 +52,6 @@ describe('POST balance-history from the database (step 5)', () => {
     service = new ChainBalanceHistoryService(
       { get: (key: string) => (key === 'ENVIRONMENT' ? environment : undefined) } as unknown as ConfigService,
       new ChainStore(source),
-      source,
     );
   });
 
@@ -69,8 +69,9 @@ describe('POST balance-history from the database (step 5)', () => {
   const tip = (height: number, nodeHeight: number | null, blockchain = 'BitcoinRegtest') =>
     source.query(
       `INSERT INTO "btc_chain_tip" ("blockchain", "height", "hash", "node_height", "synced_at")
-       VALUES ($1, $2, $3, $4, now())`,
-      [blockchain, height, 'ab'.repeat(32), nodeHeight],
+       VALUES ($1, $2, $3, $4, to_timestamp($5))`,
+      // Written 5 seconds before the answer's time.
+      [blockchain, height, 'ab'.repeat(32), nodeHeight, NOW - 5],
     );
 
   const watched = (address: string, confirmed: number, unconfirmed = 0, blockchain = 'BitcoinRegtest') =>
@@ -195,6 +196,16 @@ describe('POST balance-history from the database (step 5)', () => {
     expect(await failure(history({ addresses: [A], currency: 'btc' }))).toBe('400 CurrencyInvalid');
     expect(await failure(history({ addresses: [A], period: '6m' }))).toBe('400 PeriodInvalid');
     expect(await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address"`)).toEqual([{ n: 0 }]);
+  });
+
+  it('answers 409 TooManyAddresses when the account has requested its cap of addresses', async () => {
+    await prices([[NOW - DAY, 50_000]]);
+    await source.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id")
+       SELECT 'BitcoinRegtest', 'placeholder-' || n, $1 FROM generate_series(1, $2::int) AS n`,
+      [ACCOUNT, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT],
+    );
+    expect(await failure(history({ addresses: [A] }))).toBe('409 TooManyAddresses');
   });
 
   it('answers 503 PricesNotSynced without the price series', async () => {

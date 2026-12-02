@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { WalletConfigModule } from '../config/config.module';
+import { AccountLimiter } from './account-limiter';
 import { BalanceHistoryLimiter } from './balance-history-limiter';
 import { BitcoinBalanceHistoryController } from './bitcoin-balance-history.controller';
 import { BitcoinFamilyGuard } from './bitcoin-family.guard';
@@ -14,6 +15,13 @@ import { PrepareLimiter } from './prepare-limiter';
 @Module({
   imports: [AuthModule, WalletConfigModule, ChainModule],
   controllers: [BitcoinController, BitcoinSendController, BitcoinBalanceHistoryController],
-  providers: [BitcoinSendService, BitcoinSendStore, BalanceHistoryLimiter, PrepareLimiter, BitcoinFamilyGuard],
+  providers: [
+    BitcoinSendService,
+    BitcoinSendStore,
+    AccountLimiter,
+    BalanceHistoryLimiter,
+    PrepareLimiter,
+    BitcoinFamilyGuard,
+  ],
 })
 export class BitcoinModule {}
