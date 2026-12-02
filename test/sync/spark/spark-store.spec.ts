@@ -114,6 +114,7 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
       ['s1', 'unknown'],
       [ACCOUNT],
       [ACCOUNT],
+      [ACCOUNT],
       [],
       [600],
       [600],
@@ -133,9 +134,12 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
     expect(db.calls[0].sql).toContain(`"status" = 'signed' AND "expires_at" > now()`);
   });
 
-  it('answers the ids already stored with a final status', async () => {
+  it('answers the ids already stored with a final status, and those stored as pending', async () => {
     const db = new RecordingDb(() => [{ id: 'p1' }]);
-    await expect(new SparkSyncStore(db).finalPaymentIds(ACCOUNT, ['p1', 'p2'])).resolves.toEqual(new Set(['p1']));
+    const store = new SparkSyncStore(db);
+    await expect(store.finalPaymentIds(ACCOUNT, ['p1', 'p2'])).resolves.toEqual(new Set(['p1']));
     expect(db.calls[0].params).toEqual([ACCOUNT, ['p1', 'p2']]);
+    await expect(store.pendingPaymentIds(ACCOUNT)).resolves.toEqual(new Set(['p1']));
+    expect(db.calls[1]).toEqual({ sql: expect.stringContaining(`"status" = 'pending'`), params: [ACCOUNT] });
   });
 });

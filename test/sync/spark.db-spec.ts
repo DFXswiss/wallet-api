@@ -200,41 +200,53 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
     expect(byId[stale]).toMatchObject({ status: 'expired' });
     expect(byId[failing]).toMatchObject({ status: 'failed', error_code: 'invalid-destination' });
 
-    // A publish without an answer, one interrupted by a stop, and one the operators refused for certain.
+    // Publishes without an answer and one interrupted by a stop; a claimed send is never failed directly.
     const lost = await insert('publishing', soon, ACCOUNT, 'x', 'transfer-lost');
     const interrupted = await insert('publishing', soon, ACCOUNT, 'lnbc1invoice', 'transfer-ln');
-    const refused = await insert('publishing', soon, ACCOUNT, 'x', 'transfer-refused');
+    const notSent = await insert('publishing', soon, ACCOUNT, 'x', 'transfer-not-sent');
+    await store.failSend(notSent, 'insufficient-funds');
     await store.unknownSend(lost, 'unknown');
-    await store.failSend(refused, 'insufficient-funds');
+    await store.unknownSend(notSent, 'insufficient-funds');
     await store.interruptedPublishes(ACCOUNT);
     byId = await rows();
     expect(byId[lost]).toMatchObject({ status: 'unknown', error_code: 'unknown' });
     expect(byId[interrupted]).toMatchObject({ status: 'unknown', error_code: 'publish-interrupted' });
-    expect(byId[refused]).toMatchObject({ status: 'failed', error_code: 'insufficient-funds' });
+    expect(byId[notSent]).toMatchObject({ status: 'unknown', error_code: 'insufficient-funds' });
 
     // Settled from the payments: by transfer id, or for Lightning by the invoice; neither a receive nor a payment of
-    // another account settles a send.
-    const stored = (id: string, direction: 'send' | 'receive', invoice?: string) => ({
+    // another account settles a send. A pending or completed payment means sent, a failed one means not sent.
+    const stored = (
+      id: string,
+      direction: 'send' | 'receive',
+      status: 'pending' | 'completed' | 'failed',
+      invoice?: string,
+    ) => ({
       id,
       direction,
       method: 'spark',
-      status: 'completed' as const,
+      status,
       amountSats: 1,
       feeSats: 0,
       paidAt: new Date(),
       details: invoice ? { type: 'lightning', invoice } : { type: 'spark' },
     });
-    await store.upsertPayments(OTHER, [stored('transfer-lost', 'send')]);
-    await store.upsertPayments(ACCOUNT, [stored('ln-in', 'receive', 'lnbc1invoice')]);
+    await store.upsertPayments(OTHER, [stored('transfer-lost', 'send', 'completed')]);
+    await store.upsertPayments(ACCOUNT, [stored('ln-in', 'receive', 'completed', 'lnbc1invoice')]);
     await store.settleSends(ACCOUNT);
     byId = await rows();
     expect(byId[lost]).toMatchObject({ status: 'unknown' });
     expect(byId[interrupted]).toMatchObject({ status: 'unknown' });
-    await store.upsertPayments(ACCOUNT, [stored('transfer-lost', 'send'), stored('ln-1', 'send', 'lnbc1invoice')]);
+    await store.upsertPayments(ACCOUNT, [
+      stored('transfer-lost', 'send', 'completed'),
+      stored('ln-1', 'send', 'pending', 'lnbc1invoice'),
+      stored('transfer-not-sent', 'send', 'failed'),
+    ]);
     await store.settleSends(ACCOUNT);
     byId = await rows();
     expect(byId[lost]).toMatchObject({ status: 'published', payment_id: 'transfer-lost', error_code: null });
     expect(byId[interrupted]).toMatchObject({ status: 'published', payment_id: 'ln-1' });
+    expect(byId[notSent]).toMatchObject({ status: 'failed', error_code: 'payment-failed' });
+    expect(await store.pendingPaymentIds(ACCOUNT)).toEqual(new Set(['ln-1']));
   });
 
   it('carries a signer call through the database: request, the endpoint answer as wallet_api, expiry and purge', async () => {

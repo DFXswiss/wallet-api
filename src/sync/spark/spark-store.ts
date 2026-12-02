@@ -37,16 +37,6 @@ export type SendRequest = {
   signature: unknown;
 };
 
-/**
- * Error codes of a publish that the SDK refuses before anything goes to the operators: nothing was sent, the send
- * failed. Every other error leaves the outcome open (`unknown`).
- */
-export const SPARK_DEFINITE_PUBLISH_ERRORS: readonly string[] = [
-  'insufficient-funds',
-  'below-minimum',
-  'invalid-destination',
-];
-
 const sats = (value: unknown): number | null => (value === null || value === undefined ? null : Number(value));
 
 export class SparkSyncStore {
@@ -213,11 +203,11 @@ export class SparkSyncStore {
     );
   }
 
-  /** Fails a send before its publish, or a publish the operators refused for certain. */
+  /** Fails a send before its publish (never one that was claimed for its publish: that one is settled instead). */
   async failSend(id: string, errorCode: string): Promise<void> {
     await this.db.query(
       `UPDATE "spark_send_request" SET "status" = 'failed', "error_code" = $2, "updated_at" = now()
-       WHERE "id" = $1 AND "status" IN ('requested', 'prepared', 'signed', 'publishing')`,
+       WHERE "id" = $1 AND "status" IN ('requested', 'prepared', 'signed')`,
       [id, errorCode],
     );
   }
@@ -244,19 +234,37 @@ export class SparkSyncStore {
   }
 
   /**
-   * Settles sends of the account whose outcome is not known from the stored payments: a sent payment with the
-   * package's transfer id (or, for Lightning, the same invoice) means the send went out.
+   * Settles sends of the account whose outcome is not known from the stored payments, matched by the package's
+   * transfer id or, for Lightning, by the same invoice: a pending or completed payment means the send went out
+   * (`published`); otherwise a failed one means it did not (`failed`, `payment-failed`). Without a matching payment the
+   * send stays `unknown`.
    */
   async settleSends(accountId: string): Promise<void> {
+    const matching = `FROM "spark_payment" AS p
+       WHERE s."wallet_account_id" = $1 AND s."status" = 'unknown'
+         AND p."wallet_account_id" = s."wallet_account_id" AND p."direction" = 'send'
+         AND (p."id" = s."payment_id" OR p."details" ->> 'invoice' = s."destination")`;
     await this.db.query(
       `UPDATE "spark_send_request" AS s SET "status" = 'published', "payment_id" = p."id", "error_code" = NULL,
          "published_at" = now(), "updated_at" = now()
-       FROM "spark_payment" AS p
-       WHERE s."wallet_account_id" = $1 AND s."status" = 'unknown'
-         AND p."wallet_account_id" = s."wallet_account_id" AND p."direction" = 'send'
-         AND (p."id" = s."payment_id" OR p."details" ->> 'invoice' = s."destination")`,
+       ${matching} AND p."status" IN ('pending', 'completed')`,
       [accountId],
     );
+    await this.db.query(
+      `UPDATE "spark_send_request" AS s SET "status" = 'failed', "payment_id" = p."id", "error_code" = 'payment-failed',
+         "updated_at" = now()
+       ${matching} AND p."status" = 'failed'`,
+      [accountId],
+    );
+  }
+
+  /** The ids of the account's payments stored as pending: a sync reads them again until their status is final. */
+  async pendingPaymentIds(accountId: string): Promise<Set<string>> {
+    const rows = await this.db.query<{ id: string }>(
+      `SELECT "id" FROM "spark_payment" WHERE "wallet_account_id" = $1 AND "status" = 'pending'`,
+      [accountId],
+    );
+    return new Set(rows.map((row) => row.id));
   }
 
   /**

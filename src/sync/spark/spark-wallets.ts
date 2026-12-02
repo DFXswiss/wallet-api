@@ -20,14 +20,7 @@ import {
 import { sparkFiatService, sparkLnurlClient } from './spark-chain-service';
 import { decodeSparkValue, encodeSparkValue } from './spark-codec';
 import type { SparkSyncConfig } from './spark-config';
-import {
-  LiveSession,
-  ReceiveRequest,
-  SPARK_DEFINITE_PUBLISH_ERRORS,
-  SendRequest,
-  SparkSyncStore,
-  StoredPayment,
-} from './spark-store';
+import { LiveSession, ReceiveRequest, SendRequest, SparkSyncStore, StoredPayment } from './spark-store';
 
 type EnabledConfig = Extract<SparkSyncConfig, { enabled: true }>;
 
@@ -143,6 +136,8 @@ type Wallet = {
   tail: Promise<void>;
   /** Keys of the work queued or running, so a job does not queue the same work twice. */
   queued: Set<string>;
+  /** Where the next sync goes on reading the older payment history; null once all of it is stored. */
+  backfillOffset: number | null;
 };
 
 export type SparkWalletsDependencies = {
@@ -215,6 +210,7 @@ export class SparkWallets {
       job: SESSION_JOB,
       tail: Promise.resolve(),
       queued: new Set(),
+      backfillOffset: 0,
     };
     this.wallets.set(wallet.accountId, wallet);
     wallet.tail = this.opens.run(() => this.openWallet(wallet));
@@ -344,36 +340,72 @@ export class SparkWallets {
   /** Queues a sync (which claims incoming transfers) of every open wallet. */
   async syncAll(): Promise<void> {
     for (const wallet of this.openWallets()) {
-      this.enqueue(wallet, 'sync', { job: 'claim', jobRef: null }, (sdk) => this.sync(wallet.accountId, sdk));
+      this.enqueue(wallet, 'sync', { job: 'claim', jobRef: null }, (sdk) => this.sync(wallet, sdk));
     }
   }
 
   /** Syncs the wallet and stores its balance, its new payments and the outcome of sends that was not known. */
-  private async sync(accountId: string, sdk: SdkInstance): Promise<void> {
+  private async sync(wallet: Wallet, sdk: SdkInstance): Promise<void> {
     await sdk.syncWallet({});
     const info = await sdk.getInfo({ ensureSynced: false });
-    await this.storePayments(accountId, sdk);
-    await this.deps.store.settleSends(accountId);
-    await this.deps.store.setWalletState(accountId, { status: 'ready', balanceSats: toNumber(info.balanceSats) });
+    await this.storePayments(wallet, sdk);
+    await this.deps.store.settleSends(wallet.accountId);
+    await this.deps.store.setWalletState(wallet.accountId, {
+      status: 'ready',
+      balanceSats: toNumber(info.balanceSats),
+    });
   }
 
-  /** Reads the payments newest first, page by page, until a page holds one already stored as final. */
-  private async storePayments(accountId: string, sdk: SdkInstance): Promise<void> {
-    for (let page = 0; page < SPARK_MAX_PAYMENT_PAGES; page++) {
-      const { payments } = await sdk.listPayments({
-        offset: page * SPARK_PAYMENTS_PER_PAGE,
-        limit: SPARK_PAYMENTS_PER_PAGE,
-        sortAscending: false,
-      });
-      const known = await this.deps.store.finalPaymentIds(
-        accountId,
-        payments.map((payment) => payment.id),
-      );
-      await this.deps.store.upsertPayments(accountId, payments.map(toStoredPayment));
-      if (payments.length < SPARK_PAYMENTS_PER_PAGE || payments.some((payment) => known.has(payment.id))) {
+  /**
+   * Stores the payments, at most SPARK_MAX_PAYMENT_PAGES pages per sync. First the newest, page by page, until a page
+   * holds a payment already stored as final and every payment stored as pending has been read again (so its new status
+   * is stored). Then, with the pages left, the older history from where the last sync stopped, until all of it is
+   * stored. New payments only push older ones further back, so going on from the old offset reads some twice but none
+   * is skipped.
+   */
+  private async storePayments(wallet: Wallet, sdk: SdkInstance): Promise<void> {
+    const pending = await this.deps.store.pendingPaymentIds(wallet.accountId);
+    let pages = 0;
+    let read = 0;
+    while (pages < SPARK_MAX_PAYMENT_PAGES) {
+      pages++;
+      const page = await this.storePage(wallet.accountId, sdk, read);
+      read += SPARK_PAYMENTS_PER_PAGE;
+      page.ids.forEach((id) => pending.delete(id));
+      if (page.last) {
+        wallet.backfillOffset = null;
         return;
       }
+      if (page.known && pending.size === 0) {
+        break;
+      }
     }
+    // The pages just read need not be read again by the backfill.
+    if (wallet.backfillOffset !== null) {
+      wallet.backfillOffset = Math.max(wallet.backfillOffset, read);
+    }
+    while (wallet.backfillOffset !== null && pages < SPARK_MAX_PAYMENT_PAGES) {
+      pages++;
+      const page = await this.storePage(wallet.accountId, sdk, wallet.backfillOffset);
+      wallet.backfillOffset = page.last ? null : wallet.backfillOffset + SPARK_PAYMENTS_PER_PAGE;
+    }
+  }
+
+  /** Reads and stores one page of payments, newest first. */
+  private async storePage(
+    accountId: string,
+    sdk: SdkInstance,
+    offset: number,
+  ): Promise<{ ids: string[]; last: boolean; known: boolean }> {
+    const { payments } = await sdk.listPayments({ offset, limit: SPARK_PAYMENTS_PER_PAGE, sortAscending: false });
+    const ids = payments.map((payment) => payment.id);
+    const known = await this.deps.store.finalPaymentIds(accountId, ids);
+    await this.deps.store.upsertPayments(accountId, payments.map(toStoredPayment));
+    return {
+      ids,
+      last: payments.length < SPARK_PAYMENTS_PER_PAGE,
+      known: ids.some((id) => known.has(id)),
+    };
   }
 
   /** Queues the open receive and send requests of the open wallets. */
@@ -439,9 +471,10 @@ export class SparkWallets {
   }
 
   /**
-   * Publishes a signed package exactly once: the send is claimed (`publishing`) first. A publish the operators refused
-   * for certain fails the send; any other error leaves its outcome `unknown`, settled by the next syncs from the
-   * payments. A claimed send is never published again.
+   * Publishes a signed package exactly once: the send is claimed (`publishing`) first. A package that cannot even be
+   * decoded fails before the claim. Once claimed, any error leaves the outcome `unknown`: the SDK's error text does not
+   * tell reliably whether the package reached the operators, so the next syncs settle it from the wallet's payments. A
+   * claimed send is never published again.
    */
   private async publish(request: SendRequest, sdk: SdkInstance): Promise<void> {
     let signedPackage: { unsigned: SdkUnsignedPackage; signature: unknown };
@@ -461,10 +494,7 @@ export class SparkWallets {
     try {
       result = await sdk.publishSignedTransferPackage({ signedPackage });
     } catch (error) {
-      const code = sparkErrorCode(error);
-      await (SPARK_DEFINITE_PUBLISH_ERRORS.includes(code)
-        ? this.deps.store.failSend(request.id, code)
-        : this.deps.store.unknownSend(request.id, code));
+      await this.deps.store.unknownSend(request.id, sparkErrorCode(error));
       return;
     }
     const payment = result.payment ?? result.payments?.[0];

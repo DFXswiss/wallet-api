@@ -157,6 +157,7 @@ function setup(
     setWalletState: jest.fn(async () => undefined),
     upsertPayments: jest.fn(async () => undefined),
     finalPaymentIds: jest.fn(async () => new Set<string>()),
+    pendingPaymentIds: jest.fn(async () => new Set<string>()),
     openReceives: jest.fn(async () => []),
     finishReceive: jest.fn(async () => undefined),
     openSends: jest.fn(async () => []),
@@ -464,32 +465,63 @@ describe('SparkWallets jobs', () => {
     expect(store.setWalletState).toHaveBeenCalledWith(A, { status: 'ready', balanceSats: 2500 });
   });
 
-  it('reads further pages of payments until one holds a payment already stored as final', async () => {
-    const { wallets, store, sdk } = await opened();
-    const page = (prefix: string) =>
-      Array.from({ length: SPARK_PAYMENTS_PER_PAGE }, (_, index) => payment({ id: `${prefix}${index}` }));
-    sdk.listPayments
-      .mockResolvedValueOnce({ payments: page('a') })
-      .mockResolvedValueOnce({ payments: page('b') })
-      .mockResolvedValueOnce({ payments: page('c') });
-    store.finalPaymentIds
-      .mockResolvedValueOnce(new Set())
-      .mockResolvedValueOnce(new Set(['b7']))
-      .mockResolvedValue(new Set());
-    await wallets.syncAll();
-    await wallets.idle();
-    expect(sdk.listPayments.mock.calls.map((call) => call[0].offset)).toEqual([0, SPARK_PAYMENTS_PER_PAGE]);
-    expect(store.upsertPayments).toHaveBeenCalledTimes(2);
+  /** A payment history of the SDK (newest first) and a store that remembers what was stored, final or pending. */
+  function history(context: Awaited<ReturnType<typeof opened>>, count: number) {
+    const { sdk, store } = context;
+    const all = Array.from({ length: count }, (_, index) => payment({ id: `h${index}` }));
+    sdk.listPayments.mockImplementation(async ({ offset, limit }: { offset: number; limit: number }) => ({
+      payments: all.slice(offset, offset + limit),
+    }));
+    const final = new Set<string>();
+    const pending = new Set<string>();
+    store.upsertPayments.mockImplementation(async (_account: string, rows: { id: string; status: string }[]) => {
+      for (const row of rows) {
+        (row.status === 'pending' ? pending : final).add(row.id);
+        (row.status === 'pending' ? final : pending).delete(row.id);
+      }
+    });
+    store.finalPaymentIds.mockImplementation(
+      async (_account: string, ids: string[]) => new Set(ids.filter((id) => final.has(id))),
+    );
+    store.pendingPaymentIds.mockImplementation(async () => new Set(pending));
+    const offsets = () => {
+      const read = sdk.listPayments.mock.calls.map((call) => call[0].offset);
+      sdk.listPayments.mockClear();
+      return read;
+    };
+    return { all, final, pending, offsets };
+  }
+
+  const PAGE = SPARK_PAYMENTS_PER_PAGE;
+
+  it('stores a long history over several syncs, then reads only the new payments', async () => {
+    const context = await opened();
+    const { offsets } = history(context, PAGE * (SPARK_MAX_PAYMENT_PAGES + 5));
+    const sync = async () => {
+      await context.wallets.syncAll();
+      await context.wallets.idle();
+    };
+    await sync();
+    expect(offsets()).toEqual(Array.from({ length: SPARK_MAX_PAYMENT_PAGES }, (_, page) => page * PAGE));
+    // The newest page is known now; the older history goes on where the first sync stopped, up to its end.
+    await sync();
+    expect(offsets()).toEqual([0, 20, 21, 22, 23, 24, 25].map((page) => page * PAGE));
+    await sync();
+    expect(offsets()).toEqual([0]);
   });
 
-  it('reads at most the page limit in one sync', async () => {
-    const { wallets, sdk } = await opened();
-    sdk.listPayments.mockImplementation(async () => ({
-      payments: Array.from({ length: SPARK_PAYMENTS_PER_PAGE }, (_, index) => payment({ id: `x${index}` })),
-    }));
-    await wallets.syncAll();
-    await wallets.idle();
-    expect(sdk.listPayments).toHaveBeenCalledTimes(SPARK_MAX_PAYMENT_PAGES);
+  it('reads a payment stored as pending again until its status is stored, also beyond the first known page', async () => {
+    const context = await opened();
+    const { all, final, pending, offsets } = history(context, PAGE * 3);
+    all.forEach((entry) => final.add(entry.id));
+    final.delete('h120');
+    pending.add('h120');
+    await context.wallets.syncAll();
+    await context.wallets.idle();
+    // Pages 0 and 1 are known, but the pending payment is on page 2; then the history is complete (empty page 3).
+    expect(offsets()).toEqual([0, PAGE, 2 * PAGE, 3 * PAGE]);
+    expect(final.has('h120')).toBe(true);
+    expect(pending.size).toBe(0);
   });
 
   it('logs failed work with a code only and goes on with the next', async () => {
@@ -714,19 +746,22 @@ describe('SparkWallets jobs', () => {
     expect(store.claimPublish).toHaveBeenCalledTimes(1);
   });
 
-  it('fails a publish the SDK refused before sending, and leaves any other outcome unknown', async () => {
+  it('leaves the outcome of every failed publish unknown, whatever the error says, and never fails it', async () => {
     const { wallets, store, sdk } = await opened();
-    store.openSends.mockResolvedValue([signed('s1'), signed('s2'), signed('s3')]);
+    store.openSends.mockResolvedValue([signed('s1'), signed('s2'), signed('s3'), signed('s4')]);
     sdk.publishSignedTransferPackage.mockRejectedValueOnce(new Error('Insufficient funds'));
+    sdk.publishSignedTransferPackage.mockRejectedValueOnce(new Error('failed to parse response'));
     sdk.publishSignedTransferPackage.mockRejectedValueOnce(new Error('transfer expired'));
     sdk.publishSignedTransferPackage.mockRejectedValueOnce(new Error('connection reset'));
     await wallets.requests();
     await wallets.idle();
-    expect(store.failSend.mock.calls).toEqual([['s1', 'insufficient-funds']]);
     expect(store.unknownSend.mock.calls).toEqual([
-      ['s2', 'expired'],
-      ['s3', 'unknown'],
+      ['s1', 'insufficient-funds'],
+      ['s2', 'invalid-destination'],
+      ['s3', 'expired'],
+      ['s4', 'unknown'],
     ]);
+    expect(store.failSend).not.toHaveBeenCalled();
     expect(store.publishedSend).not.toHaveBeenCalled();
   });
 });
