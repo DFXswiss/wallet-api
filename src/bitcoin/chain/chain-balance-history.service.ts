@@ -8,6 +8,8 @@ import {
   parseCurrency,
   parsePeriod,
 } from '../../prices/price-history';
+import { priceFreshness } from '../../prices/price-freshness';
+import { PERIOD_FRESH_MS } from '../../prices/price-periods';
 import { PriceStore } from '../../prices/price.store';
 import { BalancePoint, buildBalanceTimeline } from '../balance-history';
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
@@ -31,6 +33,10 @@ export type ChainBalanceHistory = {
    * false while a confirmed transaction has no block time yet.
    */
   complete: boolean;
+  /** When the sync service last wrote the price series (ISO), as `freshness.syncedAt` of `prices/btc/history`. */
+  pricesSyncedAt: string;
+  /** True once the price series is older than its limit for the period; the points are still valued with it. */
+  pricesStale: boolean;
   points: BalancePoint[];
 };
 
@@ -96,6 +102,7 @@ export class ChainBalanceHistoryService {
       const confirmed = rows.reduce((sum, row) => sum + row.confirmedBalance, 0);
       const unconfirmed = rows.reduce((sum, row) => sum + row.unconfirmedBalance, 0);
       const state = syncState(tip, addresses, rows, now);
+      const prices = priceFreshness(series.syncedAt, PERIOD_FRESH_MS[period], now);
       return {
         blockchain,
         currency,
@@ -103,6 +110,8 @@ export class ChainBalanceHistoryService {
         testValue: network.blockchain !== MAINNET_BLOCKCHAIN,
         syncedAt: state.syncedAt,
         complete: state.complete && timed.length === nets.length,
+        pricesSyncedAt: prices.syncedAt,
+        pricesStale: prices.stale,
         points: buildBalanceTimeline({
           now: nowSeconds,
           periodStart: periodSeconds === null ? null : nowSeconds - periodSeconds,

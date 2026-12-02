@@ -43,11 +43,13 @@ export const ACCOUNT_LIMITER_MAX_ACCOUNTS = 100_000;
 
 /**
  * Addresses a wallet account may ask the sync service to watch per blockchain through `account`, `balance-history`,
- * and `prepare` (the addresses of registered descriptors are not counted). Every watched address is a subscription at
- * DFX's Electrum index, so the table cannot be filled from outside; a wallet with 50 addresses per request stays far
- * below it.
+ * and `prepare` within {@link REQUESTED_ADDRESSES_WINDOW_DAYS} (the addresses of registered descriptors are not
+ * counted). Every watched address is a subscription at DFX's Electrum index, so the table cannot be filled quickly from
+ * outside; a wallet with 50 addresses per request stays far below it. An address counts from its last request, so a
+ * long-lived wallet is never locked out: addresses it stopped asking for leave the count after the window.
  */
 export const MAX_REQUESTED_ADDRESSES_PER_ACCOUNT = 1_000;
+export const REQUESTED_ADDRESSES_WINDOW_DAYS = 30;
 
 /**
  * Bytes (without witness data) of the previous transactions one prepare puts into the PSBT (`nonWitnessUtxo`),

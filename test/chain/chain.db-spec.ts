@@ -9,7 +9,7 @@ import {
   MAX_DESCRIPTOR_LENGTH,
 } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
-import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../../src/bitcoin/bitcoin-limits';
+import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../src/bitcoin/bitcoin-limits';
 import { freshSchema } from '../sync/support/database';
 import { fundingTx, testAccount } from '../sync/support/chain-fixtures';
 import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
@@ -320,10 +320,10 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
 
     it('identifies a descriptor by its account key, whatever the spelling of its origin', async () => {
       const first = await service.registerDescriptor(ACCOUNT, 'BitcoinRegtest', account.descriptor);
-      // The fingerprint in upper case, and the descriptor without its origin: the same account key.
+      // The fingerprint in upper case, and another fingerprint before the same key: the same account key.
       const upper = account.body.replace(/^wpkh\(\[([0-9a-f]{8})/, (_m, fp: string) => `wpkh([${fp.toUpperCase()}`);
-      const bare = account.body.replace(/\[[^\]]*\]/, '');
-      for (const spelling of [upper, bare]) {
+      const otherOrigin = account.body.replace(/^wpkh\(\[[0-9a-f]{8}/, 'wpkh([deadbeef');
+      for (const spelling of [upper, otherOrigin]) {
         expect(await service.registerDescriptor(ACCOUNT, 'BitcoinRegtest', spelling)).toEqual(first);
         expect(await failure(service.registerDescriptor(OTHER_ACCOUNT, 'BitcoinRegtest', spelling))).toBe(
           '409 DescriptorRegisteredElsewhere',
@@ -343,7 +343,17 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
     });
 
     it('refuses what is no public BIP-84 descriptor of the network', async () => {
-      for (const raw of [42, '', 'x'.repeat(MAX_DESCRIPTOR_LENGTH + 1), 'wpkh(x)', `${account.body}#aaaaaaaa`]) {
+      const bare = account.body.replace(/\[[^\]]*\]/, '');
+      const legacyPath = account.body.replace('/84h/', '/44h/');
+      for (const raw of [
+        42,
+        '',
+        'x'.repeat(MAX_DESCRIPTOR_LENGTH + 1),
+        'wpkh(x)',
+        `${account.body}#aaaaaaaa`,
+        bare,
+        legacyPath,
+      ]) {
         expect(await failure(service.registerDescriptor(ACCOUNT, 'BitcoinRegtest', raw))).toBe('400 DescriptorInvalid');
       }
       expect(await failure(service.registerDescriptor(ACCOUNT, 'Bitcoin', account.descriptor))).toBe(
@@ -418,6 +428,36 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       expect(await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address"`)).toEqual([
         { n: MAX_REQUESTED_ADDRESSES_PER_ACCOUNT + 1 },
       ]);
+    });
+
+    it(`counts an address for ${REQUESTED_ADDRESSES_WINDOW_DAYS} days from its last request`, async () => {
+      await tip(100, 100);
+      await fill(MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+      expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A] }))).toBe(
+        '409 TooManyAddresses',
+      );
+      // One address the wallet stopped asking for leaves the count after the window (its last request decides, also
+      // when it was first requested recently): the account is not locked out.
+      await source.query(
+        `UPDATE "btc_watched_address" SET "last_requested_at" = now() - make_interval(days => $1::int + 1)
+         WHERE "address" = 'placeholder-1'`,
+        [REQUESTED_ADDRESSES_WINDOW_DAYS],
+      );
+      await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A] });
+      expect(
+        await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address" WHERE "address" = $1`, [A]),
+      ).toEqual([{ n: 1 }]);
+      // A took the free place: the next new address is refused again.
+      expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [B] }))).toBe(
+        '409 TooManyAddresses',
+      );
+      // Without a last request, the first request counts.
+      await source.query(
+        `UPDATE "btc_watched_address" SET "first_requested_at" = now() - make_interval(days => $1::int + 1)
+         WHERE "address" = 'placeholder-2'`,
+        [REQUESTED_ADDRESSES_WINDOW_DAYS],
+      );
+      await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [B] });
     });
 
     it('reads only the newest transactions up to the history limit', async () => {

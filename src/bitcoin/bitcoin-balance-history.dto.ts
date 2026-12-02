@@ -71,6 +71,18 @@ export class BitcoinBalanceHistoryResponseDto {
   })
   complete: boolean;
 
+  @ApiProperty({
+    description: 'When the sync service last wrote the price series of `currency` and `period` (ISO).',
+  })
+  pricesSyncedAt: string;
+
+  @ApiProperty({
+    description:
+      'True once the price series is older than its limit for the period (as `freshness.stale` of ' +
+      '`prices/btc/history`); `fiat` is then valued with the last synced series.',
+  })
+  pricesStale: boolean;
+
   @ApiProperty({ type: [BitcoinBalancePointDto], description: `At most ${MAX_HISTORY_POINTS} points, oldest first.` })
   points: BitcoinBalancePointDto[];
 }

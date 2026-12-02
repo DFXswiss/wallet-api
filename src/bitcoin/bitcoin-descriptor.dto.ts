@@ -7,7 +7,8 @@ export class BitcoinDescriptorRequestDto {
   @ApiProperty({
     description:
       'The public BIP-84 account descriptor of the wallet, receive and change: `wpkh([fingerprint/84h/coin h/account ' +
-      'h]xpub/<0;1>/*)` (tpub on testnet and regtest), checksum optional. Never a private key.',
+      'h]xpub/<0;1>/*)` (tpub on testnet and regtest), checksum optional. The origin is required: coin type 0 on ' +
+      'mainnet, 1 on the test networks, the key at depth 3. Never a private key.',
   })
   @IsString()
   descriptor: string;
@@ -17,7 +18,9 @@ export class BitcoinDescriptorResponseDto {
   @ApiProperty()
   descriptorId: string;
 
-  @ApiProperty({ description: 'The stored form: hardened steps written `h`, with its checksum.' })
+  @ApiProperty({
+    description: 'The stored form: hardened steps written `h`, the fingerprint in lower case, with its checksum.',
+  })
   descriptor: string;
 
   @ApiProperty({

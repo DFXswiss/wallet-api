@@ -233,7 +233,7 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: `${bitcoin}/descriptor`,
       session: true,
-      json: { descriptor: `wpkh(${DESCRIPTOR_KEY}/<0;1>/*)` },
+      json: { descriptor: `wpkh([00000000/84h/1h/0h]${DESCRIPTOR_KEY}/<0;1>/*)` },
     },
     {
       route: `POST ${bitcoinRoute}/prepare`,

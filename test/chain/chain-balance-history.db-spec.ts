@@ -145,6 +145,28 @@ describe('POST balance-history from the database (step 5)', () => {
     ]);
   });
 
+  it('says when the price series was synced and whether it is too old for the period', async () => {
+    await prices([[NOW - DAY, 50_000]]);
+    await tip(100, 100);
+    await watched(A, 5_000);
+    // 1 minute old: fresh for `1w` (15 minutes).
+    await source.query(`UPDATE "price_point" SET "synced_at" = to_timestamp($1)`, [NOW - 60]);
+    expect(await history({ addresses: [A] })).toMatchObject({
+      complete: true,
+      pricesSyncedAt: new Date((NOW - 60) * 1000).toISOString(),
+      pricesStale: false,
+    });
+    // 1 hour old: still answered, valued with the last series, and flagged; the chain state is unaffected.
+    await source.query(`UPDATE "price_point" SET "synced_at" = to_timestamp($1)`, [NOW - HOUR]);
+    const result = await history({ addresses: [A] });
+    expect(result).toMatchObject({
+      complete: true,
+      pricesSyncedAt: new Date((NOW - HOUR) * 1000).toISOString(),
+      pricesStale: true,
+    });
+    expect(result.points[119]).toMatchObject({ btc: '5000', fiat: 2.5 });
+  });
+
   it('is not complete while a confirmed transaction has no block time or the index lags its node', async () => {
     await prices([[NOW - DAY, 50_000]]);
     await tip(100, 100);

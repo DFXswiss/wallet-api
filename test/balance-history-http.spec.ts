@@ -141,6 +141,9 @@ describe('POST /v1/wallet/bitcoin/:blockchain/balance-history', () => {
       period: '1m',
       testValue: true,
       complete: true,
+      // The fake series was written in 1970: answered, and flagged as too old.
+      pricesSyncedAt: '1970-01-01T00:00:00.000Z',
+      pricesStale: true,
     });
     expect(response.body.points).toHaveLength(120);
     expect(response.body.points[119]).toMatchObject({ btc: '2500', fiat: 1.25 });

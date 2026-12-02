@@ -348,10 +348,12 @@ service fills it and sends the transactions. They depend on no Esplora upstream.
 
 Request: `{ "descriptor": string }`, the wallet's public BIP-84 account descriptor for receive and change:
 `wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)` (`tpub` on testnet and regtest), checksum optional and checked
-when given. Never a private key. Response 201: `{ descriptorId, descriptor, scannedAt }`; `descriptor` is the stored
-form (hardened steps written `h`, with its checksum), and `scannedAt` is null until the sync service has scanned the
-gap limit. The sync service derives the addresses and keeps 20 unused ones after the last used one per chain.
-Registering the same descriptor again answers its registration.
+when given. The origin is required and is the BIP-84 account path of the network (coin type 0 on `Bitcoin`, 1 on
+`BitcoinTestnet4` and `BitcoinRegtest`), and the key is at its depth (3). Never a private key. Response 201:
+`{ descriptorId, descriptor, scannedAt }`; `descriptor` is the stored form (hardened steps written `h`, the fingerprint
+in lower case, with its checksum), and `scannedAt` is null until the sync service has scanned the gap limit. The sync
+service derives the addresses and keeps 20 unused ones after the last used one per chain. A descriptor is identified
+by its account key: registering the same key again, also with another origin, answers its registration.
 
 Errors: 400 `BadRequest` (no string), 400 `DescriptorInvalid`, 404 `EsploraNotConfigured`, 409
 `DescriptorRegisteredElsewhere` (another wallet account registered it), 409 `TooManyDescriptors` (5 per account and
@@ -363,8 +365,9 @@ Request: `{ "addresses"?: string[1..50], "historyLimit"?: 1..100 }` (default 50)
 answers from the addresses of the registered descriptors (`POST descriptor`). Duplicate addresses (also the same
 bech32 address in upper and lower case) are merged. Given addresses the sync service does not watch yet are added
 for it and answered as `syncing` with no balance; their data follows within seconds. A wallet account may have at
-most 1000 such requested addresses per blockchain (addresses of registered descriptors are not counted); new ones
-beyond answer 409 `TooManyAddresses` and are not added. Everything of the answer, `outgoing` included, is read in one
+most 1000 such addresses per blockchain requested within the last 30 days (counted from each address's last request;
+addresses of registered descriptors are not counted); new ones beyond answer 409 `TooManyAddresses` and are not
+added. An address the wallet no longer asks for leaves the count after 30 days. Everything of the answer, `outgoing` included, is read in one
 read-only snapshot of the database, so balances, outputs, history, and tip are of one moment. Response 200:
 
 - `balance`: `{ confirmed, unconfirmed, total }`. `unconfirmed` is negative while a spend is in the mempool.
@@ -401,8 +404,8 @@ Errors:
 - 400 `HistoryLimitInvalid`: `historyLimit` not an integer from 1 to 100 (for example `0`, `101`, `1.5`).
 - 404 `DescriptorNotRegistered`: no `addresses` and no registered descriptor.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
-- 409 `TooManyAddresses`: the new addresses would take the wallet account over 1000 requested addresses of the
-  blockchain.
+- 409 `TooManyAddresses`: the new addresses would take the wallet account over 1000 addresses of the blockchain
+  requested within the last 30 days.
 - 429 `AccountRateLimited`: the account sent 60 requests in the last minute to this instance. Every request that
   passes the session check and the JSON type check uses this budget (a sliding window kept in the memory of each
   running instance), also one that is then refused.
@@ -423,6 +426,8 @@ not watch yet are added for it, as in `account`. Response 200:
   "testValue": false,
   "syncedAt": "2026-12-01T12:00:00.000Z",
   "complete": true,
+  "pricesSyncedAt": "2026-12-01T11:40:00.000Z",
+  "pricesStale": false,
   "points": [{ "time": 1764288000, "btc": "150000", "fiat": 108.77 }]
 }
 ```
@@ -443,6 +448,9 @@ not watch yet are added for it, as in `account`. Response 200:
 - `syncedAt` and `complete` as in `account`: `complete` is `false` while an address is not synced (a new one is
   answered with what is known, at first nothing), while the tip is older than 60 seconds or the chain index more than
   2 blocks behind its node, or while a confirmed transaction has no block time yet (it is then left out).
+- `pricesSyncedAt` is when the sync service last wrote the price series of `currency` and `period`, and `pricesStale`
+  is `true` once that series is older than its limit for the period (the same limits and values as `freshness` of
+  "BTC price history"). A stale series is still used for `fiat`; `complete` is about the chain only.
 - `testValue` is `true` on `BitcoinTestnet4` and `BitcoinRegtest`: their coins have no market value, and `fiat` uses
   the BTC mainnet price. It is `false` on `Bitcoin`.
 - The answer carries `Cache-Control: no-store`.

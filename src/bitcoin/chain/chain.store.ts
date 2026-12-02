@@ -1,6 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Queryable, readSnapshot } from '../../database/read-snapshot';
+import { REQUESTED_ADDRESSES_WINDOW_DAYS } from '../bitcoin-limits';
 
 /** First keys of the advisory locks of the read routes' writes (the second key is a hash of blockchain and account). */
 export const CHAIN_REQUEST_ADVISORY_LOCK = 481201007;
@@ -49,8 +50,9 @@ const nullableNumber = (value: unknown): number | null => (value === null ? null
 /**
  * Asks the sync service to watch the addresses, inside the caller's transaction: a new address is added as `pending`
  * for the wallet account, a known one is marked requested again; answers the status of each. Answers `undefined` and
- * writes nothing when the new addresses would take the account over `cap` requested addresses of the blockchain
- * (addresses of registered descriptors are not counted). The count runs under a lock of the account, and the rows are
+ * writes nothing when the new addresses would take the account over `cap` addresses of the blockchain requested within
+ * the last `REQUESTED_ADDRESSES_WINDOW_DAYS` (counted from the last request; addresses of registered descriptors are not counted). The count
+ * runs under a lock of the account, and the rows are
  * written in address order, so overlapping requests cannot deadlock. `account`, `balance-history`, and `prepare` share
  * it.
  */
@@ -70,11 +72,12 @@ export async function requestWatchedAddresses(
   const [counts] = await runner.query(
     `SELECT
        (SELECT count(*) FROM "btc_watched_address"
-        WHERE "blockchain" = $1 AND "wallet_account_id" = $2 AND "descriptor_id" IS NULL) AS "requested",
+        WHERE "blockchain" = $1 AND "wallet_account_id" = $2 AND "descriptor_id" IS NULL
+          AND COALESCE("last_requested_at", "first_requested_at") > now() - make_interval(days => $4::int)) AS "requested",
        (SELECT count(*) FROM unnest($3::text[]) AS a(address)
         WHERE NOT EXISTS (SELECT 1 FROM "btc_watched_address" w
                           WHERE w."blockchain" = $1 AND w."address" = a.address)) AS "unknown"`,
-    [blockchain, walletAccountId, sorted],
+    [blockchain, walletAccountId, sorted, REQUESTED_ADDRESSES_WINDOW_DAYS],
   );
   if (number(counts.unknown) > 0 && number(counts.requested) + number(counts.unknown) > cap) {
     return undefined;

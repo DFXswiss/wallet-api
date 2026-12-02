@@ -1,7 +1,8 @@
 # Sync migration: inventory and plan
 
-This document belongs to [architecture-rule.md](architecture-rule.md). Part 1 lists every place that breaks the rule
-today, with file and line. Part 2 is the migration in steps, one pull request each.
+This document belongs to [architecture-rule.md](architecture-rule.md). Part 1 lists every place that broke the rule
+at the revisions below, with file and line. Part 2 is the migration in steps, one pull request each unless named
+otherwise (2.4).
 
 Line numbers refer to these revisions:
 
@@ -13,10 +14,11 @@ The checks of the rule report the same list on every run, see "How the rule is e
 
 ## Part 1: inventory
 
-### 1.1 How wallet-api goes out today
+### 1.1 How wallet-api went out
 
-Every outbound request of wallet-api leaves through two services of `src/outbound/`. Everything in 1.2 reaches one of
-them.
+At the revisions above, every outbound request of wallet-api left through two services of `src/outbound/`. Everything
+in 1.2 reached one of them. Steps 3 to 8 removed `src/proxy/proxy.service.ts` and `src/bitcoin/bitcoin-request.ts`;
+only `src/outbound/` itself is left, for step 9.
 
 | Place                                                                                   | Lines          | What                                                                                         |
 | --------------------------------------------------------------------------------------- | -------------- | -------------------------------------------------------------------------------------------- |
