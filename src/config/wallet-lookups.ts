@@ -3,7 +3,7 @@ import { walletError } from '../common/wallet-error';
 import type { WalletEnvironment } from './environment';
 import { ENVIRONMENT_CONFIGS } from './environments';
 
-// The lookups of other services that the wallet offers next to its families (docs/sync-migration-plan.md, step 7):
+// The lookups of other services that the wallet offers next to its families (docs/sync-migration-plan.md, step 7b):
 // - `lnurl`: `GET /v1/wallet/lnurl` and `GET /v1/wallet/lightning-address/:address` (spark family);
 // - `ens`: `GET /v1/wallet/ens/address` and `GET /v1/wallet/ens/name` (evm family).
 //
@@ -30,7 +30,7 @@ export function parseWalletLookupSwitches(value: unknown, source: string): Walle
     const flag = Object.hasOwn(record, lookup) ? record[lookup] : undefined;
     if (flag !== false) {
       throw new Error(
-        `${source}: walletLookups.${lookup} must be false until its sync exists (docs/sync-migration-plan.md, step 7)`,
+        `${source}: walletLookups.${lookup} must be false until its sync exists (docs/sync-migration-plan.md, step 7b)`,
       );
     }
   }

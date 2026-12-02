@@ -4,7 +4,7 @@ import { WalletLookups } from '../config/wallet-lookups';
 
 /**
  * ENS forward and reverse lookups. No endpoint reaches another service (docs/architecture-rule.md): these lookups
- * will be answered from `external_lookup`, which the sync service fills (docs/sync-migration-plan.md, step 7). Until
+ * will be answered from `external_lookup`, which the sync service fills (docs/sync-migration-plan.md, step 7b). Until
  * then they are switched off in every environment (`walletLookups.ens`) and answer 403 without any request. The ENS
  * encoding (`ens-codec.ts`, `ens-name.ts`, `keccak.ts`) stays for that step.
  */

@@ -33,9 +33,10 @@ export function emptyChainService(environment = 'loc', families: WalletFamilies 
     utxos: async () => [],
     history: async () => [],
     findDescriptor: async () => undefined,
-    registerDescriptor: async (_blockchain: string, walletAccountId: string) => ({
+    registerDescriptor: async (_blockchain: string, walletAccountId: string, descriptor: string) => ({
       id: '00000000-0000-4000-8000-0000000000d1',
       walletAccountId,
+      descriptor,
       scannedAt: null,
     }),
   };

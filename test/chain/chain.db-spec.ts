@@ -318,6 +318,30 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       );
     });
 
+    it('identifies a descriptor by its account key, whatever the spelling of its origin', async () => {
+      const first = await service.registerDescriptor(ACCOUNT, 'BitcoinRegtest', account.descriptor);
+      // The fingerprint in upper case, and the descriptor without its origin: the same account key.
+      const upper = account.body.replace(/^wpkh\(\[([0-9a-f]{8})/, (_m, fp: string) => `wpkh([${fp.toUpperCase()}`);
+      const bare = account.body.replace(/\[[^\]]*\]/, '');
+      for (const spelling of [upper, bare]) {
+        expect(await service.registerDescriptor(ACCOUNT, 'BitcoinRegtest', spelling)).toEqual(first);
+        expect(await failure(service.registerDescriptor(OTHER_ACCOUNT, 'BitcoinRegtest', spelling))).toBe(
+          '409 DescriptorRegisteredElsewhere',
+        );
+      }
+      expect(await source.query(`SELECT count(*)::int AS "count" FROM "btc_wallet_descriptor"`)).toEqual([
+        { count: 1 },
+      ]);
+      // A new upper-case fingerprint is stored in lower case.
+      const other = testAccount(Buffer.alloc(32, 77));
+      const stored = await service.registerDescriptor(
+        OTHER_ACCOUNT,
+        'BitcoinRegtest',
+        other.body.replace(/^wpkh\(\[([0-9a-f]{8})/, (_m, fp: string) => `wpkh([${fp.toUpperCase()}`),
+      );
+      expect(stored.descriptor).toBe(other.descriptor);
+    });
+
     it('refuses what is no public BIP-84 descriptor of the network', async () => {
       for (const raw of [42, '', 'x'.repeat(MAX_DESCRIPTOR_LENGTH + 1), 'wpkh(x)', `${account.body}#aaaaaaaa`]) {
         expect(await failure(service.registerDescriptor(ACCOUNT, 'BitcoinRegtest', raw))).toBe('400 DescriptorInvalid');

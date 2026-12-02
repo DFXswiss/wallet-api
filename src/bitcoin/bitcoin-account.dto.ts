@@ -132,7 +132,8 @@ export class BitcoinAccountResponseDto {
   @ApiProperty({
     type: String,
     nullable: true,
-    description: 'The oldest sync time of the addresses (ISO); null while an address was never synced.',
+    description:
+      'Once every address is synced, the time the sync service last confirmed the chain tip (ISO); null before.',
   })
   syncedAt: string | null;
 

@@ -93,16 +93,25 @@ export function parseWalletDescriptor(descriptor: string, network: BitcoinNetwor
 }
 
 /**
- * The one stored form of a valid descriptor: hardened steps written `h`, with its checksum. Two spellings of the same
- * descriptor give the same text, so the unique key of `btc_wallet_descriptor` holds. Call it after
- * {@link parseWalletDescriptor}.
+ * The stored form of a valid descriptor: hardened steps written `h`, the fingerprint in lower case, with its checksum.
+ * Call it after {@link parseWalletDescriptor}. A descriptor with and without its `[fingerprint/path]` origin still
+ * gives two texts; registration therefore identifies a descriptor by its account key ({@link descriptorAccountKey}).
  */
 export function normalizedDescriptor(descriptor: string): string {
   const body = descriptor
     .trim()
     .split('#')[0]
-    .replace(/(\/[0-9]+)['H]/g, '$1h');
+    .replace(/(\/[0-9]+)['H]/g, '$1h')
+    .replace(/^wpkh\(\[([0-9a-fA-F]{8})/, (_match, fingerprint: string) => `wpkh([${fingerprint.toLowerCase()}`);
   return `${body}#${descriptorChecksum(body)}`;
+}
+
+/**
+ * The account key (`xpub` or `tpub`, base58) of a valid descriptor: what one registration stands for, whatever the
+ * spelling of its origin. Call it after {@link parseWalletDescriptor}.
+ */
+export function descriptorAccountKey(descriptor: string): string {
+  return (PATTERN.exec(descriptor.trim().split('#')[0]) as RegExpExecArray)[2];
 }
 
 export type DerivedAddress = { chain: AddressChain; index: number; address: string; script: Buffer };

@@ -9,7 +9,7 @@ import type { WalletLookup } from '../wallet-lookups';
 // Changing a value needs a reviewed pull request and a deploy; no environment variable can switch a family on.
 //
 // `walletLookups`: the LNURL, Lightning-address, and ENS lookups (src/config/wallet-lookups.ts). They are `false` until
-// the sync service resolves them (docs/sync-migration-plan.md, step 7); the type allows nothing else.
+// the sync service resolves them (docs/sync-migration-plan.md, step 7b); the type allows nothing else.
 export interface EnvironmentConfig {
   walletFamilies: Record<WalletFamily, boolean>;
   walletLookups: Record<WalletLookup, false>;
