@@ -13,10 +13,10 @@ programs, and the passkey wallet talks to wallet-api only.**
 The rule, its reasons, and its checks are in [docs/architecture-rule.md](docs/architecture-rule.md). It takes
 precedence over every other section of this README. Some sections below still describe endpoints that call Esplora,
 a price source, an EVM node, or LNURL servers themselves; they describe today's code, which breaks the rule, and change
-with the migration in [docs/sync-migration-plan.md](docs/sync-migration-plan.md). The Spark sections below are
-superseded as well: there is no exception for Spark; it is switched off by configuration and is made rule-conforming,
-with its traffic through this service and the sync service, before it is switched on. LNURL and Lightning-address
-lookups go through this service, which answers from its database; only the sync service contacts the LNURL servers.
+with the migration in [docs/sync-migration-plan.md](docs/sync-migration-plan.md). There is no exception for Spark: its
+routes (section "Spark") answer from this database only, the Breez SDK runs in the sync service, and Spark stays
+switched off by configuration until it is accepted. LNURL and Lightning-address lookups go through this service, which
+answers from its database; only the sync service contacts the LNURL servers.
 `npm run check:architecture` checks the rule and is required before every merge.
 
 ## Where the logic lives
@@ -128,10 +128,10 @@ The routes per family:
   without an upstream answers 403 rather than 404 while the family is off.
   `GET /v1/wallet/esplora/:blockchain/*` needs no session and forwards only the paths in "Esplora proxy" below.
 - `spark`: `PUT /v1/wallet/addresses` with chain `spark`, `GET /v1/wallet/lnurl`,
-  `GET /v1/wallet/lightning-address/:address`, and the twelve `/v1/wallet/spark/*` routes of "Spark" below
+  `GET /v1/wallet/lightning-address/:address`, and the thirteen `/v1/wallet/spark/*` routes of "Spark" below
   (`PUT` and `DELETE session`, `GET state`, `GET sign-requests`, `POST sign-requests/:id/answer`,
   `POST sign-requests/:id/refusal`, `GET payments`, `POST receive`, `GET receive/:id`, `POST send`, `GET send/:id`,
-  `POST send/:id/signature`). Lightning is paid only through Spark in this wallet.
+  `POST send/:id/signature`, `POST send/:id/refusal`). Lightning is paid only through Spark in this wallet.
 - `evm`: `POST /v1/wallet/evm/:chainId/rpc`, `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`, and
   `PUT /v1/wallet/addresses` with chain `ethereum`.
 
@@ -143,7 +143,14 @@ stay in the database and are listed again when their family is switched on. `GET
 
 The Breez SDK runs in the sync service; the device only signs ([docs/spark-spike.md](docs/spark-spike.md)). These
 routes connect the two through the database of wallet-api only: they read and write the Spark tables of migration
-`1797000200000-SparkWallet` and reach nothing else.
+`1797000700000-SparkWallet` and reach nothing else.
+
+A send goes to a mainnet Spark address (with an amount) or a mainnet BOLT11 invoice only; a Lightning address, an
+LNURL or anything else is refused before a request is stored, because the SDK would have to ask a third-party server
+about it. A send runs `requested` → `prepared` (the sync service built the package) → `signed` (the device signed it)
+→ `publishing` → `published`. It ends `refused` when the device declines the package, `expired` when it is not signed
+and published within its lifetime, `failed` when the SDK refuses it, and `unknown` when a publish ended without a
+certain outcome; the sync service then settles it from the wallet's payments and never publishes it a second time.
 
 **Guard order:** the spark family first (403 `WalletFamilyDisabled` while it is off, before the token check and any
 lookup), then the session (401 without a valid session), then body and parameter validation (400), then the route.
@@ -159,22 +166,25 @@ lookup), then the session (401 without a valid session), then body and parameter
 | `GET /v1/wallet/spark/payments`                   | the payment history, `offset` 0–10000, `limit` 1–100                                                   |
 | `POST /v1/wallet/spark/receive`                   | a receive request (`bolt11` or `sparkAddress`)                                                         |
 | `GET /v1/wallet/spark/receive/:id`                | its status and, once ready, the invoice or address                                                     |
-| `POST /v1/wallet/spark/send`                      | a send request (destination, optional amount)                                                          |
+| `POST /v1/wallet/spark/send`                      | a send request (Spark address with amount, or BOLT11 invoice)                                          |
 | `GET /v1/wallet/spark/send/:id`                   | its status and, once prepared, the package the device checks and signs                                 |
 | `POST /v1/wallet/spark/send/:id/signature`        | stores the device's signature of a prepared, unexpired package                                         |
+| `POST /v1/wallet/spark/send/:id/refusal`          | closes a prepared send the device will not sign, a short code only                                     |
 
 Error codes of these routes, besides `WalletFamilyDisabled`, `SessionRequired`, and validation errors:
 
-| Code                       | Status | When                                                                                    |
-| -------------------------- | ------ | --------------------------------------------------------------------------------------- |
-| `SparkAddressMissing`      | 409    | the account has no stored Spark address, so no session can be started                   |
-| `SparkIdentityMismatch`    | 409    | the session's identity is not that of the stored Spark address                          |
-| `SparkSessionRequired`     | 409    | sign requests are polled without a live device session                                  |
-| `SparkRequestNotFound`     | 404    | no sign, receive, or send request of this id for the account                            |
-| `SparkRequestClosed`       | 409    | the request was already answered, refused, signed, or is not in the state for this step |
-| `SparkRequestExpired`      | 410    | the sign request or the prepared package has expired                                    |
-| `SparkAnswerTooLarge`      | 413    | an answer or signature is larger than 64 KB, or not JSON                                |
-| `SparkTooManyOpenRequests` | 429    | the account already has 10 open receive requests, or 10 open sends                      |
+| Code                          | Status | When                                                                                    |
+| ----------------------------- | ------ | --------------------------------------------------------------------------------------- |
+| `SparkAddressMissing`         | 409    | the account has no stored Spark address, so no session can be started                   |
+| `SparkIdentityMismatch`       | 409    | the session's identity is not that of the stored Spark address                          |
+| `SparkSessionRequired`        | 409    | sign requests are polled without a live device session                                  |
+| `SparkRequestNotFound`        | 404    | no sign, receive, or send request of this id for the account                            |
+| `SparkRequestClosed`          | 409    | the request was already answered, refused, signed, or is not in the state for this step |
+| `SparkRequestExpired`         | 410    | the sign request or the prepared package has expired                                    |
+| `SparkAnswerTooLarge`         | 413    | an answer or signature is larger than 64 KB, or not JSON                                |
+| `SparkTooManyOpenRequests`    | 429    | the account already has 10 open receive requests, or 10 open sends                      |
+| `SparkDestinationUnsupported` | 400    | the destination is neither a mainnet Spark address nor a mainnet BOLT11 invoice         |
+| `SparkAmountRequired`         | 400    | a send to a Spark address has no amount                                                 |
 
 ## Esplora proxy
 

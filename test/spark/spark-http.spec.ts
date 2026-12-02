@@ -29,6 +29,7 @@ function fakeService(): FakeService {
     createSend: jest.fn(async () => ({ id: ID })),
     send: jest.fn(async () => ({ id: ID })),
     signSend: jest.fn(async () => ({ id: ID })),
+    refuseSend: jest.fn(async () => ({ id: ID })),
   };
 }
 
@@ -69,6 +70,7 @@ const ROUTES: [string, string, unknown][] = [
   ['POST', '/v1/wallet/spark/send', { destination: 'x' }],
   ['GET', `/v1/wallet/spark/send/${ID}`, undefined],
   ['POST', `/v1/wallet/spark/send/${ID}/signature`, { signature: {} }],
+  ['POST', `/v1/wallet/spark/send/${ID}/refusal`, { code: 'policy' }],
 ];
 
 function request(baseUrl: string, method: string, path: string, body?: unknown, session = true, signal?: AbortSignal) {
@@ -277,11 +279,17 @@ describe('Spark routes while the spark family is on', () => {
     });
     expect(response.status).toBe(201);
     expect(service.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer', signed: {} });
+    response = await request(baseUrl, 'POST', `/v1/wallet/spark/send/${ID}/refusal`, { code: 'user-declined' });
+    expect(response.status).toBe(201);
+    expect(service.refuseSend).toHaveBeenCalledWith(ACCOUNT, ID, 'user-declined');
   });
 
   it.each([
     ['no destination', '/v1/wallet/spark/send', {}],
     ['an empty destination', '/v1/wallet/spark/send', { destination: '' }],
+    ['a blank destination', '/v1/wallet/spark/send', { destination: ' \n ' }],
+    ['a refusal without a code', `/v1/wallet/spark/send/${ID}/refusal`, {}],
+    ['a refusal with free text', `/v1/wallet/spark/send/${ID}/refusal`, { code: 'I do not want this' }],
     ['a destination too long', '/v1/wallet/spark/send', { destination: 'x'.repeat(2049) }],
     ['a zero amount', '/v1/wallet/spark/send', { destination: 'x', amountSats: 0 }],
     ['no signature', `/v1/wallet/spark/send/${ID}/signature`, {}],
@@ -291,5 +299,6 @@ describe('Spark routes while the spark family is on', () => {
     expect(response.status).toBe(400);
     expect(service.createSend).not.toHaveBeenCalled();
     expect(service.signSend).not.toHaveBeenCalled();
+    expect(service.refuseSend).not.toHaveBeenCalled();
   });
 });

@@ -53,6 +53,7 @@ const SPARK_ANSWERED_REQUEST = '00000000-0000-4000-8000-0000000005a1';
 const SPARK_REFUSED_REQUEST = '00000000-0000-4000-8000-0000000005a2';
 const SPARK_RECEIVE = '00000000-0000-4000-8000-0000000005b1';
 const SPARK_SEND = '00000000-0000-4000-8000-0000000005c1';
+const SPARK_REFUSED_SEND = '00000000-0000-4000-8000-0000000005c2';
 
 const UPSTREAMS = {
   ESPLORA_BASE_URLS: JSON.stringify({ Bitcoin: 'https://esplora.example', BitcoinTestnet4: 'https://esplora.example' }),
@@ -390,7 +391,7 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: '/v1/wallet/spark/send',
       session: true,
-      json: { destination: 'alice@lightning.example', amountSats: 1000 },
+      json: { destination: VALID_SPARK_ADDRESS, amountSats: 1000 },
     },
     {
       route: 'GET /v1/wallet/spark/send/:id',
@@ -408,6 +409,15 @@ function cases(context: Context): Case[] {
       path: `/v1/wallet/spark/send/${SPARK_SEND}/signature`,
       session: true,
       json: { signature: { type: 'transfer', signed: {} } },
+    },
+    {
+      route: 'POST /v1/wallet/spark/send/:id/refusal',
+      label: 'Spark send refusal',
+      status: 201,
+      method: 'POST',
+      path: `/v1/wallet/spark/send/${SPARK_REFUSED_SEND}/refusal`,
+      session: true,
+      json: { code: 'user-declined' },
     },
     {
       route: 'DELETE /v1/wallet/spark/session',
@@ -668,11 +678,13 @@ async function storeSparkRows(dataSource: DataSource): Promise<void> {
     `INSERT INTO spark_receive_request (id, wallet_account_id, method, amount_sats) VALUES ($1, $2, 'bolt11', 1000)`,
     [SPARK_RECEIVE, ACCOUNT_ID],
   );
-  await dataSource.query(
-    `INSERT INTO spark_send_request (id, wallet_account_id, destination, status, package, prepared_at, expires_at)
-     VALUES ($1, $2, 'alice@lightning.example', 'prepared', '{}', now(), now() + interval '1 hour')`,
-    [SPARK_SEND, ACCOUNT_ID],
-  );
+  for (const id of [SPARK_SEND, SPARK_REFUSED_SEND]) {
+    await dataSource.query(
+      `INSERT INTO spark_send_request (id, wallet_account_id, destination, amount_sats, status, package, prepared_at, expires_at)
+       VALUES ($1, $2, $3, 1000, 'prepared', '{}', now(), now() + interval '1 hour')`,
+      [id, ACCOUNT_ID, VALID_SPARK_ADDRESS],
+    );
+  }
 }
 
 /**

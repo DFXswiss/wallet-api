@@ -53,6 +53,24 @@ function hrpExpand(hrp: string): number[] {
   return [...codes.map((code) => code >> 5), 0, ...codes.map((code) => code & 31)];
 }
 
+/** The bech32 checksum residue of `hrp` and its data words: 1 for bech32 (BIP-173), BECH32M_CONST for bech32m. */
+export function bech32Residue(hrp: string, words: readonly number[]): number {
+  return polymod([...hrpExpand(hrp), ...words]);
+}
+
+/** The five-bit words of a lower-case bech32 data part, or undefined when a character is not in the charset. */
+export function bech32Words(data: string): number[] | undefined {
+  const words: number[] = [];
+  for (const char of data) {
+    const word = CHARSET.indexOf(char);
+    if (word < 0) {
+      return undefined;
+    }
+    words.push(word);
+  }
+  return words;
+}
+
 /** Exactly DATA_WORDS words into PAYLOAD_LENGTH bytes; the bit counts match, so nothing is left over. */
 function wordsToPayload(words: readonly number[]): Uint8Array {
   const bytes = new Uint8Array(PAYLOAD_LENGTH);
@@ -101,17 +119,10 @@ export function decodeSparkAddress(raw: unknown): SparkAddress | undefined {
   if (typeof raw !== 'string' || raw.length !== SPARK_ADDRESS_LENGTH || !raw.startsWith(`${SPARK_MAINNET_HRP}1`)) {
     return undefined;
   }
-  const words: number[] = [];
   // The charset is lower case only and has no `1`, so upper or mixed case and a second separator fail here.
-  for (const char of raw.slice(SPARK_MAINNET_HRP.length + 1)) {
-    const word = CHARSET.indexOf(char);
-    if (word < 0) {
-      return undefined;
-    }
-    words.push(word);
-  }
+  const words = bech32Words(raw.slice(SPARK_MAINNET_HRP.length + 1));
   // bech32m only; a bech32 (BIP-173) checksum gives 1 here and is refused.
-  if (polymod([...hrpExpand(SPARK_MAINNET_HRP), ...words]) !== BECH32M_CONST) {
+  if (!words || bech32Residue(SPARK_MAINNET_HRP, words) !== BECH32M_CONST) {
     return undefined;
   }
   const payload = wordsToPayload(words.slice(0, DATA_WORDS));

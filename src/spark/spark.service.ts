@@ -1,9 +1,11 @@
 import { decodeSparkAddress } from '../addresses/spark-address';
 import { WalletErrors } from '../common/wallet-error';
+import { classifySparkDestination } from './spark-destination';
+import { SPARK_SESSION_LIVE_SECONDS } from './spark-session';
 import { PaymentRow, ReceiveRow, SendRow, SignRequestRow, SparkStore } from './spark.store';
 
 export const SPARK_LIMITS = {
-  /** Open receive requests, and open sends (requested, prepared or signed), per account. */
+  /** Open receive requests, and open sends (requested, prepared, signed or publishing), per account. */
   maxOpenRequests: 10,
   /** Longest long poll for sign requests. */
   maxWaitSeconds: 25,
@@ -14,7 +16,7 @@ export const SPARK_LIMITS = {
   /** Largest serialized answer or package signature. */
   maxAnswerBytes: 64 * 1024,
   /** A session not seen for this long is not live; the sync service closes its SDK instance. */
-  sessionLiveSeconds: 60,
+  sessionLiveSeconds: SPARK_SESSION_LIVE_SECONDS,
   defaultPaymentsLimit: 20,
 } as const;
 
@@ -199,10 +201,21 @@ export class SparkService {
     return receiveView(row);
   }
 
+  /**
+   * Stores a send to a Spark address or a BOLT11 invoice (see `classifySparkDestination`); everything else, also a
+   * blank destination, is refused before a request exists. A Spark address carries no amount, so it needs one.
+   */
   async createSend(accountId: string, request: { destination: string; amountSats?: number }) {
+    const destination = classifySparkDestination(request.destination);
+    if (!destination) {
+      throw WalletErrors.sparkDestinationUnsupported();
+    }
+    if (destination.kind === 'sparkAddress' && request.amountSats === undefined) {
+      throw WalletErrors.sparkAmountRequired();
+    }
     const row = await this.store.createSend(
       accountId,
-      { destination: request.destination.trim(), amountSats: request.amountSats ?? null },
+      { destination: destination.destination, amountSats: request.amountSats ?? null },
       SPARK_LIMITS.maxOpenRequests,
     );
     if (!row) {
@@ -228,15 +241,28 @@ export class SparkService {
       throw WalletErrors.sparkAnswerTooLarge();
     }
     if (!(await this.store.signSend(accountId, id, signature))) {
-      const row = await this.store.send(accountId, id);
-      if (!row) {
-        throw WalletErrors.sparkRequestNotFound();
-      }
-      if (row.status === 'prepared') {
-        throw WalletErrors.sparkRequestExpired();
-      }
-      throw WalletErrors.sparkRequestClosed();
+      await this.failedSendClose(accountId, id);
     }
     return this.send(accountId, id);
+  }
+
+  /** Closes a prepared send the device will not sign; `code` is the device's reason, never free text. */
+  async refuseSend(accountId: string, id: string, code: string) {
+    if (!(await this.store.refuseSend(accountId, id, code))) {
+      await this.failedSendClose(accountId, id);
+    }
+    return this.send(accountId, id);
+  }
+
+  /** Throws the error of a signature or refusal that changed nothing: unknown, expired, or no longer prepared. */
+  private async failedSendClose(accountId: string, id: string): Promise<never> {
+    const row = await this.store.send(accountId, id);
+    if (!row) {
+      throw WalletErrors.sparkRequestNotFound();
+    }
+    if (row.status === 'prepared') {
+      throw WalletErrors.sparkRequestExpired();
+    }
+    throw WalletErrors.sparkRequestClosed();
   }
 }

@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { decodeSparkValue, encodeSparkValue } from '../../../src/sync/spark/spark-codec';
-import { readSparkSyncConfig } from '../../../src/sync/spark/spark-config';
+import { SPARK_SESSION_LIVE_SECONDS } from '../../../src/spark/spark-session';
+import { postgresDatabaseKey, readSparkSyncConfig } from '../../../src/sync/spark/spark-config';
 import { SparkSdkLoader, importSparkSdk } from '../../../src/sync/spark/sdk-port';
 
 describe('Spark codec (wire format shared with the device)', () => {
@@ -67,10 +68,11 @@ describe('Spark sync configuration', () => {
       loginSignTimeoutMs: 30000,
       packageLifetimeMs: 300000,
       requestTimeoutMs: 600000,
+      maxParallelOpens: 4,
     });
   });
 
-  it('takes a directory as storage and every limit from the environment', () => {
+  it('takes a directory as storage and every limit from the environment; the session liveness is the shared one', () => {
     const config = readSparkSyncConfig(
       {
         ...required,
@@ -78,6 +80,7 @@ describe('Spark sync configuration', () => {
         SPARK_LOGIN_SIGN_TIMEOUT_SECONDS: '50',
         SPARK_SIGN_TIMEOUT_SECONDS: '90',
         SPARK_SESSION_LIVE_SECONDS: '30',
+        SPARK_MAX_PARALLEL_OPENS: '8',
       },
       'dev',
       on,
@@ -86,7 +89,8 @@ describe('Spark sync configuration', () => {
       storage: { kind: 'directory', path: '/var/lib/spark' },
       loginSignTimeoutMs: 50000,
       signTimeoutMs: 90000,
-      sessionLiveSeconds: 30,
+      sessionLiveSeconds: SPARK_SESSION_LIVE_SECONDS,
+      maxParallelOpens: 8,
     });
   });
 
@@ -94,8 +98,36 @@ describe('Spark sync configuration', () => {
     [{ SPARK_STORAGE: 'x' }, 'SPARK_BREEZ_API_KEY is required'],
     [{ SPARK_BREEZ_API_KEY: 'k' }, 'SPARK_STORAGE is required'],
     [{ ...required, SPARK_LOGIN_SIGN_TIMEOUT_SECONDS: '60' }, 'SPARK_LOGIN_SIGN_TIMEOUT_SECONDS must be an integer'],
-  ])('refuses an incomplete configuration %#', (env, message) => {
+    [
+      { ...required, SYNC_DATABASE_URL: 'postgresql://wallet_sync:pw@DB:5432/spark?sslmode=require' },
+      'SPARK_STORAGE must be a database of its own, not the one of SYNC_DATABASE_URL',
+    ],
+    [
+      { ...required, SYNC_DATABASE_URL: 'postgres://other/wallet', DATABASE_URL: 'postgres://api@db/spark' },
+      'SPARK_STORAGE must be a database of its own, not the one of DATABASE_URL',
+    ],
+  ])('refuses an incomplete or shared configuration %#', (env, message) => {
     expect(() => readSparkSyncConfig(env, 'prd', on)).toThrow(message);
+  });
+
+  it('accepts a storage database of its own next to the other databases', () => {
+    expect(
+      readSparkSyncConfig(
+        { ...required, SYNC_DATABASE_URL: 'postgres://db/wallet', DATABASE_URL: 'postgres://db:5433/spark' },
+        'prd',
+        on,
+      ),
+    ).toMatchObject({ enabled: true });
+    expect(
+      readSparkSyncConfig({ ...required, SYNC_DATABASE_URL: 'not a url', DATABASE_URL: 'mysql://db/spark' }, 'prd', on),
+    ).toMatchObject({ enabled: true });
+  });
+
+  it('compares Postgres databases by host, port and name', () => {
+    expect(postgresDatabaseKey('postgres://u:p@Host/db')).toBe('host:5432/db');
+    expect(postgresDatabaseKey('postgresql://h:6543/d%20b')).toBe('h:6543/d b');
+    expect(postgresDatabaseKey('http://h/db')).toBeUndefined();
+    expect(postgresDatabaseKey('::')).toBeUndefined();
   });
 });
 

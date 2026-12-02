@@ -1,7 +1,7 @@
 import type { Queryable } from '../database';
 
 /**
- * The Spark tables as the sync service writes them (migration 1797000200000-SparkWallet): the wallet state and payments
+ * The Spark tables as the sync service writes them (migration 1797000700000-SparkWallet): the wallet state and payments
  * from the SDK, and the result columns of receive and send requests. Writes name only the columns `wallet_sync` may
  * write.
  */
@@ -36,6 +36,16 @@ export type SendRequest = {
   package: unknown;
   signature: unknown;
 };
+
+/**
+ * Error codes of a publish that the SDK refuses before anything goes to the operators: nothing was sent, the send
+ * failed. Every other error leaves the outcome open (`unknown`).
+ */
+export const SPARK_DEFINITE_PUBLISH_ERRORS: readonly string[] = [
+  'insufficient-funds',
+  'below-minimum',
+  'invalid-destination',
+];
 
 const sats = (value: unknown): number | null => (value === null || value === undefined ? null : Number(value));
 
@@ -94,10 +104,22 @@ export class SparkSyncStore {
     }
   }
 
-  async openReceives(): Promise<ReceiveRequest[]> {
+  /** The ids among `ids` that are stored with a final status (completed or failed): payments already known. */
+  async finalPaymentIds(accountId: string, ids: string[]): Promise<Set<string>> {
+    const rows = await this.db.query<{ id: string }>(
+      `SELECT "id" FROM "spark_payment"
+       WHERE "wallet_account_id" = $1 AND "id" = ANY($2::text[]) AND "status" IN ('completed', 'failed')`,
+      [accountId, ids],
+    );
+    return new Set(rows.map((row) => row.id));
+  }
+
+  /** Open receive requests of the given (open) wallets, oldest first. */
+  async openReceives(accountIds: string[]): Promise<ReceiveRequest[]> {
     const rows = await this.db.query<any>(
       `SELECT "id", "wallet_account_id", "method", "amount_sats", "description" FROM "spark_receive_request"
-       WHERE "status" = 'requested' ORDER BY "created_at", "id" LIMIT 100`,
+       WHERE "status" = 'requested' AND "wallet_account_id" = ANY($1::uuid[]) ORDER BY "created_at", "id" LIMIT 100`,
+      [accountIds],
     );
     return rows.map((row) => ({
       id: row.id,
@@ -117,11 +139,15 @@ export class SparkSyncStore {
     );
   }
 
-  /** Sends to prepare (`requested`) and to publish (`signed`). */
-  async openSends(): Promise<SendRequest[]> {
+  /** Sends of the given (open) wallets to prepare (`requested`) and to publish (`signed`, unexpired), oldest first. */
+  async openSends(accountIds: string[]): Promise<SendRequest[]> {
     const rows = await this.db.query<any>(
       `SELECT "id", "wallet_account_id", "destination", "amount_sats", "status", "package", "signature"
-       FROM "spark_send_request" WHERE "status" IN ('requested', 'signed') ORDER BY "created_at", "id" LIMIT 100`,
+       FROM "spark_send_request"
+       WHERE "wallet_account_id" = ANY($1::uuid[])
+         AND ("status" = 'requested' OR ("status" = 'signed' AND "expires_at" > now()))
+       ORDER BY "created_at", "id" LIMIT 100`,
+      [accountIds],
     );
     return rows.map((row) => ({
       id: row.id,
@@ -134,13 +160,24 @@ export class SparkSyncStore {
     }));
   }
 
+  /**
+   * Stores the unsigned package. `paymentId` is the package's transfer id, under which the SDK lists the payment once
+   * it is sent; it settles a publish whose outcome is not known (`settleSends`).
+   */
   async prepareSend(
     id: string,
-    prepared: { package: unknown; amountSat: number | null; feeSat: number | null; target: unknown; expiresAt: Date },
+    prepared: {
+      package: unknown;
+      amountSat: number | null;
+      feeSat: number | null;
+      target: unknown;
+      paymentId: string | null;
+      expiresAt: Date;
+    },
   ): Promise<void> {
     await this.db.query(
       `UPDATE "spark_send_request" SET "status" = 'prepared', "package" = $2, "amount_sat" = $3, "fee_sat" = $4,
-         "target" = $5, "prepared_at" = now(), "expires_at" = $6, "updated_at" = now()
+         "target" = $5, "payment_id" = $6, "prepared_at" = now(), "expires_at" = $7, "updated_at" = now()
        WHERE "id" = $1 AND "status" = 'requested'`,
       [
         id,
@@ -148,35 +185,89 @@ export class SparkSyncStore {
         prepared.amountSat,
         prepared.feeSat,
         JSON.stringify(prepared.target ?? null),
+        prepared.paymentId,
         prepared.expiresAt,
       ],
     );
   }
 
+  /**
+   * Claims a signed, unexpired send for its one publish (`publishing`); false when it is no longer signed or has
+   * expired. A claimed send is never published again, whatever happens next.
+   */
+  async claimPublish(id: string): Promise<boolean> {
+    const rows = await this.db.query(
+      `UPDATE "spark_send_request" SET "status" = 'publishing', "updated_at" = now()
+       WHERE "id" = $1 AND "status" = 'signed' AND "expires_at" > now() RETURNING "id"`,
+      [id],
+    );
+    return rows.length > 0;
+  }
+
   async publishedSend(id: string, paymentId: string | null): Promise<void> {
     await this.db.query(
-      `UPDATE "spark_send_request" SET "status" = 'published', "payment_id" = $2, "published_at" = now(), "updated_at" = now()
-       WHERE "id" = $1 AND "status" = 'signed'`,
+      `UPDATE "spark_send_request" SET "status" = 'published', "payment_id" = coalesce($2, "payment_id"),
+         "error_code" = NULL, "published_at" = now(), "updated_at" = now()
+       WHERE "id" = $1 AND "status" IN ('publishing', 'unknown')`,
       [id, paymentId],
     );
   }
 
+  /** Fails a send before its publish, or a publish the operators refused for certain. */
   async failSend(id: string, errorCode: string): Promise<void> {
     await this.db.query(
       `UPDATE "spark_send_request" SET "status" = 'failed', "error_code" = $2, "updated_at" = now()
-       WHERE "id" = $1 AND "status" IN ('requested', 'prepared', 'signed')`,
+       WHERE "id" = $1 AND "status" IN ('requested', 'prepared', 'signed', 'publishing')`,
+      [id, errorCode],
+    );
+  }
+
+  /** A publish that ended without a certain outcome: it may have been sent. `settleSends` looks for it later. */
+  async unknownSend(id: string, errorCode: string): Promise<void> {
+    await this.db.query(
+      `UPDATE "spark_send_request" SET "status" = 'unknown', "error_code" = $2, "updated_at" = now()
+       WHERE "id" = $1 AND "status" = 'publishing'`,
       [id, errorCode],
     );
   }
 
   /**
-   * Closes what can no longer go on: prepared packages past their lifetime (`expired`), and receive and send requests
-   * that found no live session within `requestTimeoutMs` (`failed`, `no-session`).
+   * A publish of the account that was claimed but never ended (the sync service stopped during it): its outcome is
+   * not known. Runs when the wallet opens, before any new publish of the account.
+   */
+  async interruptedPublishes(accountId: string): Promise<void> {
+    await this.db.query(
+      `UPDATE "spark_send_request" SET "status" = 'unknown', "error_code" = 'publish-interrupted', "updated_at" = now()
+       WHERE "wallet_account_id" = $1 AND "status" = 'publishing'`,
+      [accountId],
+    );
+  }
+
+  /**
+   * Settles sends of the account whose outcome is not known from the stored payments: a sent payment with the
+   * package's transfer id (or, for Lightning, the same invoice) means the send went out.
+   */
+  async settleSends(accountId: string): Promise<void> {
+    await this.db.query(
+      `UPDATE "spark_send_request" AS s SET "status" = 'published', "payment_id" = p."id", "error_code" = NULL,
+         "published_at" = now(), "updated_at" = now()
+       FROM "spark_payment" AS p
+       WHERE s."wallet_account_id" = $1 AND s."status" = 'unknown'
+         AND p."wallet_account_id" = s."wallet_account_id" AND p."direction" = 'send'
+         AND (p."id" = s."payment_id" OR p."details" ->> 'invoice' = s."destination")`,
+      [accountId],
+    );
+  }
+
+  /**
+   * Closes what can no longer go on: prepared or signed packages past their lifetime (`expired`; a signed one was not
+   * claimed for its publish in time), and receive and send requests that found no live session within
+   * `requestTimeoutMs` (`failed`, `no-session`).
    */
   async expireRequests(requestTimeoutMs: number): Promise<void> {
     await this.db.query(
       `UPDATE "spark_send_request" SET "status" = 'expired', "updated_at" = now()
-       WHERE "status" = 'prepared' AND "expires_at" <= now()`,
+       WHERE "status" IN ('prepared', 'signed') AND "expires_at" <= now()`,
     );
     await this.db.query(
       `UPDATE "spark_send_request" SET "status" = 'failed', "error_code" = 'no-session', "updated_at" = now()

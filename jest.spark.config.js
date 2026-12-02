@@ -9,7 +9,7 @@ module.exports = {
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
   collectCoverage: true,
-  collectCoverageFrom: ['src/spark/**/*.ts', 'src/migrations/1797000200000-SparkWallet.ts'],
+  collectCoverageFrom: ['src/spark/**/*.ts', 'src/migrations/1797000700000-SparkWallet.ts'],
   coverageReporters: ['text', 'text-summary'],
   coverageThreshold: { global: { branches: 100, functions: 100, lines: 100, statements: 100 } },
 };

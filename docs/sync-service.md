@@ -143,17 +143,37 @@ The Spark part (`src/sync/spark/`, [spark-spike.md](spark-spike.md), step S2) ru
 environment is on (`src/config/environments/<env>.ts`; off everywhere today). Then:
 
 - **SDK.** Breez SDK Spark `0.27.2` (Node build) in server mode (`defaultServerConfig`, no background work), mainnet in
-  every environment. One instance per wallet whose device holds a live session (`spark_session`, seen within
-  `SPARK_SESSION_LIVE_SECONDS`); it is closed as soon as the session ends. Private mode is turned on at every open.
+  every environment. One instance per wallet whose device holds a live session (`spark_session`, seen within the 60 s
+  that the endpoints use as well, `src/spark/spark-session.ts`); it is closed when the session ends, once its current
+  work is done. At most `SPARK_MAX_PARALLEL_OPENS` wallets open at the same time. Private mode is turned on at every
+  open.
+- **What the SDK reaches.** The Spark operators, the SSP and Breez (with the API key), nothing else. Its chain service
+  is the sync service's own (`src/sync/spark/spark-chain-service.ts`): tip and fee rates from `btc_chain_tip` and
+  `btc_fee_estimate` of `Bitcoin`, every other chain lookup refused, so Spark's on-chain deposits and withdrawals stay
+  off. The fiat service and the LNURL client refuse every call, and the SDK's external input parsers are off: wallet-api
+  accepts only Spark addresses and BOLT11 invoices as send destinations. Before Spark is switched on, fiat rates for
+  Spark (from the sync service's own price rows) are still open.
+- **Storage.** `SPARK_STORAGE` holds the SDK's state, among it the preimages of Lightning payments and its session
+  tokens. It must be a database of its own: the sync service refuses to start when it names the database of
+  `SYNC_DATABASE_URL` or `DATABASE_URL`. Neither `wallet_api` nor `wallet_sync` needs access to it.
 - **Signers.** The SDK gets proxy signers. Every call becomes a row of `spark_sign_request` with the job that caused it
-  (`session`, `claim`, `receive`, `send`); the device answers through wallet-api. The identity public key comes from
-  the session, leaf public keys are cached; nothing else is signed here. The operator login waits at most
+  (`session`, `claim`, `receive`, `send`); the device answers through wallet-api. Each wallet runs one piece of work at
+  a time, and the label is the job that runs; the operator login is always `session`. The identity public key comes
+  from the session, leaf public keys are cached; nothing else is signed here. The operator login waits at most
   `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` (operators refuse after one minute), every other call `SPARK_SIGN_TIMEOUT_SECONDS`.
-- **Jobs.** `spark.sessions` opens and closes instances; `spark.sync` syncs (which claims incoming transfers) and stores
-  balance and the newest payments without preimages; `spark.requests` expires overdue sign requests, packages and
-  requests without a session, creates invoices and addresses, prepares send packages (`buildUnsignedTransferPackage`)
-  and publishes the ones the device signed (`publishSignedTransferPackage`); `spark.purge` removes closed sign requests
-  after a day. Errors are stored as short codes, never as SDK text.
+  A waiting call learns of the answer from the notification `spark_sign_answer` (and polls once a second as a
+  fallback).
+- **Jobs.** The jobs queue work per wallet and return, so a slow device holds up only its own wallet.
+  `spark.sessions` opens and closes instances; `spark.sync` syncs (which claims incoming transfers) and stores balance
+  and the new payments without preimages, page by page until a payment it already stored as final; `spark.requests`
+  expires overdue sign requests, packages and requests without a session, creates invoices and addresses, prepares send
+  packages (`buildUnsignedTransferPackage`) and publishes the ones the device signed (`publishSignedTransferPackage`);
+  `spark.purge` removes closed sign requests after a day. Errors are stored as short codes, never as SDK text. The
+  database listener runs `spark.sessions` on `spark_session` and `spark.requests` on `spark_receive` and `spark_send`.
+- **Publishing once.** A signed send is claimed (`publishing`) before its package goes to the operators and is never
+  published again. A publish the SDK refuses before sending fails the send; any other error, and a publish that a stop
+  interrupted, leaves it `unknown` until a sync finds its payment (the package's transfer id, or for Lightning the same
+  invoice) and marks it `published`. A signed send that is not claimed within the package lifetime expires.
 - **Wire format** of SDK values in the tables: a `Uint8Array` is `{"$bytes":"<hex>"}`, a `bigint` is
   `{"$bigint":"<decimal>"}` (`src/sync/spark/spark-codec.ts`; the device uses the same).
 
@@ -161,13 +181,13 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
 | ---------------------------------- | ---------------- | ---------------------------------------------------------------------- |
 | `SPARK_BREEZ_API_KEY`              | when spark is on | Breez API key; only the sync service reads it                          |
 | `SPARK_STORAGE`                    | when spark is on | `postgres://` URL of the SDK's own database, or a directory            |
-| `SPARK_SESSION_LIVE_SECONDS`       | no               | a session not seen this long is not live, 60                           |
+| `SPARK_MAX_PARALLEL_OPENS`         | no               | wallets that may open at the same time, 4 (1 to 32)                    |
 | `SPARK_SESSION_INTERVAL_SECONDS`   | no               | interval of `spark.sessions`, 5                                        |
 | `SPARK_SYNC_INTERVAL_SECONDS`      | no               | interval of `spark.sync`, 30                                           |
 | `SPARK_REQUEST_INTERVAL_SECONDS`   | no               | interval of `spark.requests`, 2                                        |
 | `SPARK_SIGN_TIMEOUT_SECONDS`       | no               | wait for the device's answer to a sign request, 60                     |
 | `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` | no               | the same for the operator login, 30 (at most 50)                       |
-| `SPARK_PACKAGE_LIFETIME_SECONDS`   | no               | how long a prepared send package may be signed, 300                    |
+| `SPARK_PACKAGE_LIFETIME_SECONDS`   | no               | how long a prepared send package may be signed and published, 300      |
 | `SPARK_REQUEST_TIMEOUT_SECONDS`    | no               | a receive or send request without a live session fails after this, 600 |
 
 ## Health and metrics

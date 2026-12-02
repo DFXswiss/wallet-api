@@ -128,4 +128,13 @@ export class SparkController {
   ) {
     return this.spark.signSend(request.walletAccountId as string, id, dto.signature);
   }
+
+  @Post('send/:id/refusal')
+  refuseSend(
+    @Req() request: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: RefuseSignRequestDto,
+  ) {
+    return this.spark.refuseSend(request.walletAccountId as string, id, dto.code);
+  }
 }

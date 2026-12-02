@@ -11,11 +11,16 @@ import { API_ROLE, DatabaseRole, SYNC_ROLE, requireRoleSql } from '../database/d
  * - `spark_session`: the device's live session (endpoints). The sync service runs an SDK instance only while it is live.
  * - `spark_wallet_state`: the SDK state, balance and sync time of a wallet (sync service).
  * - `spark_sign_request`: a signer call of the SDK (sync service); the device's answer or refusal (endpoints, only the
- *   answer columns).
+ *   answer columns). The sync service may change only the status of a request (to expire it), never its answer.
  * - `spark_payment`: the payment history as the SDK reports it, without preimages (sync service).
  * - `spark_receive_request`: a receive the user started (endpoints); its invoice or address (sync service).
  * - `spark_send_request`: a send the user started (endpoints); the unsigned package and the outcome (sync service); the
- *   device's signature of the package (endpoints).
+ *   device's signature of the package or its refusal (endpoints).
+ *
+ * A send runs requested → prepared → signed → publishing → published. `publishing` is claimed before the package goes
+ * to the operators and is never sent twice: the outcome of a publish that ended without an answer is settled from the
+ * wallet's payments, and stays `unknown` when they do not show it. Other ends: failed, refused (by the device),
+ * expired (not signed, or not published, in time).
  */
 export const SPARK_TABLES = [
   'spark_session',
@@ -26,16 +31,40 @@ export const SPARK_TABLES = [
   'spark_send_request',
 ] as const;
 
+export const SPARK_SEND_STATUSES = [
+  'requested',
+  'prepared',
+  'signed',
+  'publishing',
+  'published',
+  'unknown',
+  'failed',
+  'refused',
+  'expired',
+] as const;
+
 type Grant = { role: DatabaseRole; table: (typeof SPARK_TABLES)[number]; privileges: string };
 
 export const SPARK_GRANTS: readonly Grant[] = [
-  { role: API_ROLE, table: 'spark_session', privileges: 'SELECT, INSERT, UPDATE, DELETE' },
+  {
+    role: API_ROLE,
+    table: 'spark_session',
+    privileges:
+      'SELECT, INSERT ("wallet_account_id", "identity_public_key"), ' +
+      'UPDATE ("identity_public_key", "started_at", "last_seen_at", "ended_at")',
+  },
   { role: SYNC_ROLE, table: 'spark_session', privileges: 'SELECT' },
 
   { role: SYNC_ROLE, table: 'spark_wallet_state', privileges: 'SELECT, INSERT, UPDATE, DELETE' },
   { role: API_ROLE, table: 'spark_wallet_state', privileges: 'SELECT' },
 
-  { role: SYNC_ROLE, table: 'spark_sign_request', privileges: 'SELECT, INSERT, UPDATE, DELETE' },
+  {
+    role: SYNC_ROLE,
+    table: 'spark_sign_request',
+    privileges:
+      'SELECT, INSERT ("wallet_account_id", "job", "job_ref", "signer", "method", "request", "expires_at"), ' +
+      'UPDATE ("status"), DELETE',
+  },
   {
     role: API_ROLE,
     table: 'spark_sign_request',
@@ -62,7 +91,7 @@ export const SPARK_GRANTS: readonly Grant[] = [
     table: 'spark_send_request',
     privileges:
       'SELECT, INSERT ("wallet_account_id", "destination", "amount_sats"), ' +
-      'UPDATE ("status", "signature", "signed_at", "updated_at")',
+      'UPDATE ("status", "signature", "signed_at", "error_code", "updated_at")',
   },
   {
     role: SYNC_ROLE,
@@ -73,8 +102,8 @@ export const SPARK_GRANTS: readonly Grant[] = [
   },
 ];
 
-export class SparkWallet1797000200000 implements MigrationInterface {
-  name = 'SparkWallet1797000200000';
+export class SparkWallet1797000700000 implements MigrationInterface {
+  name = 'SparkWallet1797000700000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     // As in SyncJobState: the roles must exist or be creatable, so the migration never counts as done without grants.
@@ -149,13 +178,13 @@ export class SparkWallet1797000200000 implements MigrationInterface {
       `CREATE INDEX "IDX_spark_receive_request_account" ON "spark_receive_request" ("wallet_account_id", "created_at")`,
     );
 
+    const sendStatuses = SPARK_SEND_STATUSES.map((status) => `'${status}'`).join(', ');
     await queryRunner.query(`CREATE TABLE "spark_send_request" (
       "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
       "wallet_account_id" uuid NOT NULL REFERENCES "wallet_account" ("id") ON DELETE CASCADE,
       "destination" text NOT NULL,
       "amount_sats" bigint NULL CHECK ("amount_sats" > 0),
-      "status" text NOT NULL DEFAULT 'requested'
-        CHECK ("status" IN ('requested', 'prepared', 'signed', 'published', 'failed', 'refused', 'expired')),
+      "status" text NOT NULL DEFAULT 'requested' CHECK ("status" IN (${sendStatuses})),
       "package" jsonb NULL,
       "amount_sat" bigint NULL,
       "fee_sat" bigint NULL,

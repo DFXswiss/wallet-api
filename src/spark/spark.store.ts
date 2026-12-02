@@ -1,6 +1,6 @@
 /**
  * The SQL of the Spark endpoints (docs/spark-spike.md, step S1). Every statement reads or writes only the Spark tables
- * of migration 1797000200000-SparkWallet and the account's stored Spark address; nothing here reaches Spark, Breez or
+ * of migration 1797000700000-SparkWallet and the account's stored Spark address; nothing here reaches Spark, Breez or
  * the SSP. Writes name only the columns the `wallet_api` role may write.
  */
 
@@ -356,7 +356,7 @@ export class SparkStore {
          INSERT INTO "spark_send_request" ("wallet_account_id", "destination", "amount_sats")
          SELECT $1::uuid, $2::text, $3::bigint
          WHERE (SELECT count(*) FROM "spark_send_request"
-                WHERE "wallet_account_id" = $1 AND "status" IN ('requested', 'prepared', 'signed')) < $4
+                WHERE "wallet_account_id" = $1 AND "status" IN ('requested', 'prepared', 'signed', 'publishing')) < $4
          RETURNING ${SEND_COLUMNS}
        )
        SELECT created.*, pg_notify($5, created."id"::text) IS NULL AS "notified" FROM created`,
@@ -388,6 +388,23 @@ export class SparkStore {
        )
        SELECT pg_notify($4, "id"::text) FROM signed`,
       [id, accountId, JSON.stringify(signature), SPARK_CHANNELS.send],
+    );
+    return rows.length > 0;
+  }
+
+  /**
+   * Closes a prepared send the device will not sign (the user declined, or the package did not match what the user
+   * confirmed) with the device's code, and notifies the sync service. Returns false when the send is not prepared.
+   */
+  async refuseSend(accountId: string, id: string, code: string): Promise<boolean> {
+    const rows = await this.db.query(
+      `WITH refused AS (
+         UPDATE "spark_send_request" SET "status" = 'refused', "error_code" = $3, "updated_at" = now()
+         WHERE "id" = $1 AND "wallet_account_id" = $2 AND "status" = 'prepared'
+         RETURNING "id"
+       )
+       SELECT pg_notify($4, "id"::text) FROM refused`,
+      [id, accountId, code, SPARK_CHANNELS.send],
     );
     return rows.length > 0;
   }

@@ -2,7 +2,7 @@ import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
-import { SPARK_TABLES } from '../../src/migrations/1797000200000-SparkWallet';
+import { SPARK_TABLES } from '../../src/migrations/1797000700000-SparkWallet';
 import { SPARK_CHANNELS, SparkStore } from '../../src/spark/spark.store';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
@@ -155,6 +155,41 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
           'the device signs the package',
         ],
         [SYNC_ROLE, `SELECT * FROM passkey_address`, 'denied', 'the sync service reads the identity from the session'],
+
+        // The endpoints keep the session, but never delete it or move it to another account.
+        [API_ROLE, `DELETE FROM spark_session`, 'denied', 'a session is ended, never deleted'],
+        [API_ROLE, `UPDATE spark_session SET wallet_account_id = '${OTHER}'`, 'denied', 'a session keeps its account'],
+        [
+          API_ROLE,
+          `UPDATE spark_session SET identity_public_key = '${IDENTITY}', last_seen_at = now(), ended_at = now(), started_at = now()`,
+          'ok',
+          'the device renews and ends its session',
+        ],
+        [
+          API_ROLE,
+          `INSERT INTO spark_session (wallet_account_id, identity_public_key, ended_at) VALUES ('${ACCOUNT}', '${IDENTITY}', now())`,
+          'denied',
+          'a session starts open',
+        ],
+
+        // The sync service only expires a sign request; the answer is the device's.
+        [SYNC_ROLE, `UPDATE spark_sign_request SET status = 'expired'`, 'ok', 'the sync service expires a request'],
+        [SYNC_ROLE, `UPDATE spark_sign_request SET answer = '{}'`, 'denied', 'only the device answers'],
+        [SYNC_ROLE, `UPDATE spark_sign_request SET refusal_code = 'x'`, 'denied', 'only the device refuses'],
+        [SYNC_ROLE, `UPDATE spark_sign_request SET answered_at = now()`, 'denied', 'only the device answers'],
+        [
+          SYNC_ROLE,
+          `INSERT INTO spark_sign_request (wallet_account_id, job, signer, method, request, expires_at, status, answer)
+           VALUES ('${ACCOUNT}', 'claim', 'spark', 'm', '{}', now(), 'answered', '{}')`,
+          'denied',
+          'a sign request starts without an answer',
+        ],
+        [
+          API_ROLE,
+          `UPDATE spark_send_request SET status = 'refused', error_code = 'user-declined'`,
+          'ok',
+          'the device refuses a package',
+        ],
 
         // The endpoints insert the request only, never a value the SDK writes.
         [
@@ -464,13 +499,22 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
       expect(await store.signSend(ACCOUNT, unprepared.id, {})).toBe(false);
       expect(await store.send(OTHER, send.id)).toBeUndefined();
 
-      await notified(3);
+      // Both sends are still open. Only a prepared send can be refused, and only by its account.
+      expect(await store.createSend(ACCOUNT, { destination: 'x', amountSats: null }, 2)).toBeUndefined();
+      expect(await store.refuseSend(ACCOUNT, send.id, 'user-declined')).toBe(false);
+      expect(await store.refuseSend(OTHER, unprepared.id, 'user-declined')).toBe(false);
+      expect(await store.refuseSend(ACCOUNT, unprepared.id, 'user-declined')).toBe(true);
+      expect(await store.send(ACCOUNT, unprepared.id)).toMatchObject({ status: 'refused', errorCode: 'user-declined' });
+      // A refused send no longer counts as open.
+      expect(await store.createSend(ACCOUNT, { destination: 'x', amountSats: null }, 2)).toBeDefined();
+
+      await notified(5);
       const ids = [send.id, unprepared.id];
       expect(
         notifications
           .filter((entry) => entry.channel === SPARK_CHANNELS.send && ids.includes(entry.payload as string))
           .map((entry) => entry.payload),
-      ).toEqual([send.id, unprepared.id, send.id]);
+      ).toEqual([send.id, unprepared.id, send.id, unprepared.id]);
     });
   });
 

@@ -1,29 +1,22 @@
 import {
   BREEZ_SIGNER_METHODS,
+  LOGIN_METHOD,
+  SESSION_JOB,
   SPARK_SIGNER_METHODS,
   SignBridge,
+  SignJob,
   SignRefusedError,
   SignRequestStore,
+  SignStoppedError,
   SignTimeoutError,
-  currentJob,
   proxySigners,
-  runInJob,
 } from '../../../src/sync/spark/sign-bridge';
 import { RecordingDb } from '../support/fakes';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000a1';
 const IDENTITY = `02${'ab'.repeat(32)}`;
 const NOW = 1_800_000_000_000;
-
-describe('sign job context', () => {
-  it('is the session job outside a job and the given job inside', async () => {
-    expect(currentJob()).toEqual({ job: 'session', jobRef: null });
-    await runInJob({ job: 'send', jobRef: 'r1' }, async () => {
-      await Promise.resolve();
-      expect(currentJob()).toEqual({ job: 'send', jobRef: 'r1' });
-    });
-  });
-});
+const SEND: SignJob = { job: 'send', jobRef: 'r1' };
 
 describe('SignRequestStore', () => {
   it('inserts, reads, expires and purges sign requests', async () => {
@@ -39,6 +32,7 @@ describe('SignRequestStore', () => {
     expect(await store.read('id-1')).toBeUndefined();
     expect(db.calls[1].params).toEqual(['id-1']);
     expect(await store.expireOverdue()).toBe(2);
+    expect(db.calls[2].sql).toContain(`SET "status" = 'expired'`);
     await store.purge();
     expect(db.calls[3].sql).toContain('DELETE FROM "spark_sign_request"');
   });
@@ -71,9 +65,10 @@ describe('SignBridge', () => {
       { status: 'pending' },
       { status: 'answered', answer: { bytes: [1], challenge: { $bytes: 'ff' } } },
     ]);
-    const answer = await runInJob({ job: 'receive', jobRef: 'r1' }, () =>
-      bridge.call(ACCOUNT, 'spark', 'prepareLightningReceive', [new Uint8Array([7]), 3n]),
-    );
+    const answer = await bridge.call(ACCOUNT, { job: 'receive', jobRef: 'r1' }, 'spark', 'prepareLightningReceive', [
+      new Uint8Array([7]),
+      3n,
+    ]);
     expect(answer).toEqual({ bytes: [1], challenge: new Uint8Array([255]) });
     expect(store.insert).toHaveBeenCalledWith(
       ACCOUNT,
@@ -88,16 +83,16 @@ describe('SignBridge', () => {
 
   it('gives the operator login the shorter time', async () => {
     const { bridge, store } = bridgeWith([{ status: 'answered', answer: null }]);
-    await bridge.call(ACCOUNT, 'spark', 'signAuthenticationChallenge', []);
+    await bridge.call(ACCOUNT, SESSION_JOB, 'spark', LOGIN_METHOD, []);
     expect((store.insert.mock.calls[0] as unknown[])[5]).toEqual(new Date(NOW + 300));
   });
 
   it('throws the refusal code of the device, or a generic one', async () => {
     await expect(
-      bridgeWith([{ status: 'refused', refusal_code: 'policy' }]).bridge.call(ACCOUNT, 'spark', 'x', []),
+      bridgeWith([{ status: 'refused', refusal_code: 'policy' }]).bridge.call(ACCOUNT, SEND, 'spark', 'x', []),
     ).rejects.toEqual(new SignRefusedError('policy'));
     const error = (await bridgeWith([{ status: 'refused', refusal_code: null }])
-      .bridge.call(ACCOUNT, 'breez', 'x', [])
+      .bridge.call(ACCOUNT, SEND, 'breez', 'x', [])
       .catch((caught: unknown) => caught)) as SignRefusedError;
     expect(error).toBeInstanceOf(SignRefusedError);
     expect(error.code).toBe('refused');
@@ -109,8 +104,41 @@ describe('SignBridge', () => {
     ['the device does not answer in time', [{ status: 'pending' }]],
   ])('times out when %s', async (_label, rows) => {
     const { bridge, sleeps } = bridgeWith(rows as Row[]);
-    await expect(bridge.call(ACCOUNT, 'spark', 'signFrost', [])).rejects.toBeInstanceOf(SignTimeoutError);
+    await expect(bridge.call(ACCOUNT, SEND, 'spark', 'signFrost', [])).rejects.toBeInstanceOf(SignTimeoutError);
     expect(sleeps.reduce((sum, ms) => sum + ms, 0)).toBeLessThanOrEqual(1000);
+  });
+
+  it('reads the request again at once when woken by an answer notification', async () => {
+    const store = { insert: jest.fn(async () => 'id-1'), read: jest.fn() };
+    store.read.mockResolvedValueOnce({ status: 'pending' }).mockResolvedValue({ status: 'answered', answer: 2 });
+    // The pause never ends by itself: only the wake lets the call go on.
+    const bridge = new SignBridge(
+      store as unknown as SignRequestStore,
+      { signTimeoutMs: 5000, loginSignTimeoutMs: 1000 },
+      Date.now,
+      () => new Promise(() => undefined),
+    );
+    const call = bridge.call(ACCOUNT, SEND, 'spark', 'signFrost', []);
+    await new Promise((resolve) => setImmediate(resolve));
+    bridge.wake();
+    await expect(call).resolves.toBe(2);
+    expect(store.read).toHaveBeenCalledTimes(2);
+  });
+
+  it('ends waiting calls and refuses new ones once stopped', async () => {
+    const store = { insert: jest.fn(async () => 'id-1'), read: jest.fn(async () => ({ status: 'pending' })) };
+    const bridge = new SignBridge(
+      store as unknown as SignRequestStore,
+      { signTimeoutMs: 5000, loginSignTimeoutMs: 1000 },
+      Date.now,
+      () => new Promise(() => undefined),
+    );
+    const call = bridge.call(ACCOUNT, SEND, 'spark', 'signFrost', []);
+    await new Promise((resolve) => setImmediate(resolve));
+    bridge.stop();
+    await expect(call).rejects.toBeInstanceOf(SignStoppedError);
+    await expect(bridge.call(ACCOUNT, SEND, 'spark', 'signFrost', [])).rejects.toBeInstanceOf(SignStoppedError);
+    expect(store.insert).toHaveBeenCalledTimes(1);
   });
 
   it('uses the real clock, pause and poll interval when none is given', async () => {
@@ -119,16 +147,23 @@ describe('SignBridge', () => {
     const bridge = new SignBridge(store as unknown as SignRequestStore, {
       signTimeoutMs: 5000,
       loginSignTimeoutMs: 1000,
+      pollMs: 5,
     });
-    await expect(bridge.call(ACCOUNT, 'spark', 'signFrost', [])).resolves.toBe(1);
+    await expect(bridge.call(ACCOUNT, SEND, 'spark', 'signFrost', [])).resolves.toBe(1);
+    const fallback = new SignBridge(store as unknown as SignRequestStore, {
+      signTimeoutMs: 5000,
+      loginSignTimeoutMs: 1000,
+    });
+    await expect(fallback.call(ACCOUNT, SEND, 'spark', 'signFrost', [])).resolves.toBe(1);
   });
 });
 
 describe('proxy signers', () => {
   function setup() {
     const bridge = { call: jest.fn(async (..._args: unknown[]) => ({ bytes: [9] })) };
-    const signers = proxySigners(bridge as unknown as SignBridge, ACCOUNT, IDENTITY);
-    return { bridge, signers };
+    const current = { job: { job: 'receive', jobRef: 'r7' } as SignJob };
+    const signers = proxySigners(bridge as unknown as SignBridge, ACCOUNT, IDENTITY, () => current.job);
+    return { bridge, signers, current };
   }
 
   it('answers the identity from the session without asking the device, and says it is remote', async () => {
@@ -140,16 +175,25 @@ describe('proxy signers', () => {
     expect(bridge.call).not.toHaveBeenCalled();
   });
 
-  it('forwards every other Spark and Breez method to the device', async () => {
-    const { bridge, signers } = setup();
-    for (const method of SPARK_SIGNER_METHODS.filter((name) => name !== 'getPublicKeyForLeaf')) {
+  it('forwards every other Spark and Breez method to the device, labelled with the current job', async () => {
+    const { bridge, signers, current } = setup();
+    for (const method of SPARK_SIGNER_METHODS.filter(
+      (name) => name !== 'getPublicKeyForLeaf' && name !== LOGIN_METHOD,
+    )) {
       await (signers.spark[method] as (...args: unknown[]) => Promise<unknown>)('a', 1);
-      expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, 'spark', method, ['a', 1]);
+      expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, current.job, 'spark', method, ['a', 1]);
     }
+    current.job = { job: 'claim', jobRef: null };
     for (const method of BREEZ_SIGNER_METHODS) {
       await (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)('m');
-      expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, 'breez', method, ['m']);
+      expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'claim', jobRef: null }, 'breez', method, ['m']);
     }
+  });
+
+  it('labels the operator login as the session, whatever job runs', async () => {
+    const { bridge, signers } = setup();
+    await (signers.spark[LOGIN_METHOD] as (...args: unknown[]) => Promise<unknown>)('challenge');
+    expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, SESSION_JOB, 'spark', LOGIN_METHOD, ['challenge']);
   });
 
   it('asks the device for a leaf key once and keeps it', async () => {
@@ -158,6 +202,13 @@ describe('proxy signers', () => {
     await expect(leafKey({ id: 'leaf-1' })).resolves.toEqual({ bytes: [9] });
     await expect(leafKey({ id: 'leaf-1' })).resolves.toEqual({ bytes: [9] });
     await leafKey({ id: 'leaf-2' });
-    expect(bridge.call.mock.calls.filter((call) => call[2] === 'getPublicKeyForLeaf')).toHaveLength(2);
+    expect(bridge.call.mock.calls.filter((call) => call[3] === 'getPublicKeyForLeaf')).toHaveLength(2);
+    expect(bridge.call).toHaveBeenLastCalledWith(
+      ACCOUNT,
+      { job: 'receive', jobRef: 'r7' },
+      'spark',
+      'getPublicKeyForLeaf',
+      [{ id: 'leaf-2' }],
+    );
   });
 });

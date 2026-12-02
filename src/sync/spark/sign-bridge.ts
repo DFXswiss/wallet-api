@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Queryable } from '../database';
 import { decodeSparkValue, encodeSparkValue } from './spark-codec';
 import type { SdkSignerObject } from './sdk-port';
@@ -7,24 +6,17 @@ import type { SdkSignerObject } from './sdk-port';
  * The signers the SDK gets in the sync service (docs/spark-spike.md, sections 1 and 4). Every call becomes a row of
  * `spark_sign_request`; the device reads it through wallet-api, checks it, signs and writes the answer, which the call
  * then returns. The mnemonic and every private key stay on the device.
+ *
+ * Every request carries the job that caused it, so the device can bind its decision to what the user started (spike,
+ * 6.2). The job is the one the wallet's work queue runs right now (see SparkWallets): an account runs one piece of
+ * work at a time, so the label cannot be taken from another job of the account. The operator login is always `session`,
+ * whatever job made the SDK log in again.
  */
 
 export type SparkJob = 'session' | 'claim' | 'receive' | 'send';
 export type SignJob = { job: SparkJob; jobRef: string | null };
 
-const jobContext = new AsyncLocalStorage<SignJob>();
-
-/**
- * Runs `work` as `job`: every sign request it causes carries the job, so the device can bind its decision to what the
- * user started (spike, 6.2). Outside a job, a request belongs to the job `session` (connect, operator login).
- */
-export function runInJob<T>(job: SignJob, work: () => Promise<T>): Promise<T> {
-  return jobContext.run(job, work);
-}
-
-export function currentJob(): SignJob {
-  return jobContext.getStore() ?? { job: 'session', jobRef: null };
-}
+export const SESSION_JOB: SignJob = { job: 'session', jobRef: null };
 
 /** The device refused the request; `code` is its refusal code, never free text. */
 export class SignRefusedError extends Error {
@@ -37,6 +29,13 @@ export class SignRefusedError extends Error {
 export class SignTimeoutError extends Error {
   constructor() {
     super('signer request timed out');
+  }
+}
+
+/** The sync service is stopping; the call no longer waits for the device. */
+export class SignStoppedError extends Error {
+  constructor() {
+    super('signer bridge stopped');
   }
 }
 
@@ -71,7 +70,7 @@ export const BREEZ_SIGNER_METHODS = [
 ] as const;
 
 /** The operator login must be answered within the operators' one-minute challenge timeout (spike, section 4). */
-const LOGIN_METHOD = 'signAuthenticationChallenge';
+export const LOGIN_METHOD = 'signAuthenticationChallenge';
 
 type SignRow = { status: string; answer: unknown; refusal_code: string | null };
 
@@ -121,8 +120,14 @@ export class SignRequestStore {
 
 export type SignBridgeOptions = { signTimeoutMs: number; loginSignTimeoutMs: number; pollMs?: number };
 
+/** The fallback poll of a waiting call; the notification of an answer (`wake`) is the usual way it learns of one. */
+export const SIGN_POLL_MS = 1_000;
+
 export class SignBridge {
   private readonly pollMs: number;
+  private stopped = false;
+  private wakeAll!: () => void;
+  private woken: Promise<void>;
 
   constructor(
     private readonly store: SignRequestStore,
@@ -130,16 +135,45 @@ export class SignBridge {
     private readonly now: () => number = Date.now,
     private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   ) {
-    this.pollMs = options.pollMs ?? 150;
+    this.pollMs = options.pollMs ?? SIGN_POLL_MS;
+    this.woken = this.nextWake();
   }
 
-  /** Puts one signer call into the database and waits for the device's answer. */
-  async call(accountId: string, signer: 'spark' | 'breez', method: string, args: unknown[]): Promise<unknown> {
+  private nextWake(): Promise<void> {
+    return new Promise((resolve) => {
+      this.wakeAll = resolve;
+    });
+  }
+
+  /** Makes every waiting call read its request now: wallet-api notified an answer (`spark_sign_answer`). */
+  wake(): void {
+    const wakeAll = this.wakeAll;
+    this.woken = this.nextWake();
+    wakeAll();
+  }
+
+  /** Ends every waiting call with SignStoppedError and refuses new ones (the sync service is stopping). */
+  stop(): void {
+    this.stopped = true;
+    this.wake();
+  }
+
+  /** Puts one signer call into the database as `job` and waits for the device's answer. */
+  async call(
+    accountId: string,
+    job: SignJob,
+    signer: 'spark' | 'breez',
+    method: string,
+    args: unknown[],
+  ): Promise<unknown> {
+    if (this.stopped) {
+      throw new SignStoppedError();
+    }
     const timeout = method === LOGIN_METHOD ? this.options.loginSignTimeoutMs : this.options.signTimeoutMs;
     const deadline = this.now() + timeout;
     const id = await this.store.insert(
       accountId,
-      currentJob(),
+      job,
       signer,
       method,
       { args: encodeSparkValue(args) },
@@ -156,7 +190,10 @@ export class SignBridge {
       if (!row || row.status === 'expired' || this.now() >= deadline) {
         throw new SignTimeoutError();
       }
-      await this.sleep(this.pollMs);
+      if (this.stopped) {
+        throw new SignStoppedError();
+      }
+      await Promise.race([this.sleep(this.pollMs), this.woken]);
     }
   }
 }
@@ -167,33 +204,36 @@ function hexToBytes(hex: string): number[] {
 
 /**
  * The two signer objects for one wallet. The identity public key is answered from the device's session (public data,
- * no round trip); leaf public keys are cached once the device has answered them; everything else goes to the device.
+ * no round trip); leaf public keys are cached once the device has answered them; everything else goes to the device,
+ * labelled with `job()`, the wallet's current job, except the operator login, which is always `session`.
  */
 export function proxySigners(
   bridge: SignBridge,
   accountId: string,
   identityPublicKey: string,
+  job: () => SignJob,
 ): { breez: SdkSignerObject; spark: SdkSignerObject } {
   const leafKeys = new Map<string, unknown>();
+  const jobOf = (method: string) => (method === LOGIN_METHOD ? SESSION_JOB : job());
   const spark: SdkSignerObject = {
     isRemote: () => true,
     getIdentityPublicKey: async () => ({ bytes: hexToBytes(identityPublicKey) }),
   };
   for (const method of SPARK_SIGNER_METHODS) {
-    spark[method] = (...args: unknown[]) => bridge.call(accountId, 'spark', method, args);
+    spark[method] = (...args: unknown[]) => bridge.call(accountId, jobOf(method), 'spark', method, args);
   }
   spark.getPublicKeyForLeaf = async (leaf: { id: string }) => {
     const cached = leafKeys.get(leaf.id);
     if (cached !== undefined) {
       return cached;
     }
-    const key = await bridge.call(accountId, 'spark', 'getPublicKeyForLeaf', [leaf]);
+    const key = await bridge.call(accountId, job(), 'spark', 'getPublicKeyForLeaf', [leaf]);
     leafKeys.set(leaf.id, key);
     return key;
   };
   const breez: SdkSignerObject = {};
   for (const method of BREEZ_SIGNER_METHODS) {
-    breez[method] = (...args: unknown[]) => bridge.call(accountId, 'breez', method, args);
+    breez[method] = (...args: unknown[]) => bridge.call(accountId, job(), 'breez', method, args);
   }
   return { breez, spark };
 }

@@ -3,6 +3,7 @@ import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { SPARK_LIMITS, SparkService } from '../../src/spark/spark.service';
 import type { SparkStore } from '../../src/spark/spark.store';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
+import { BOLT11_INVOICE } from './bolt11.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-000000000001';
 const ID = '00000000-0000-4000-8000-000000000002';
@@ -29,6 +30,7 @@ function fakeStore(): FakeStore {
     createSend: jest.fn(),
     send: jest.fn(async () => undefined),
     signSend: jest.fn(async () => true),
+    refuseSend: jest.fn(async () => true),
   };
 }
 
@@ -328,31 +330,43 @@ describe('SparkService payments, receive and send', () => {
     await expect(service.receive(ACCOUNT, ID)).resolves.toMatchObject({ id: ID, status: 'requested' });
   });
 
-  it('creates a send request with the trimmed destination', async () => {
+  it('creates a send request to an invoice or a Spark address, normalized', async () => {
     const { service, store } = setup();
     store.createSend.mockResolvedValue(sendRow);
-    await expect(service.createSend(ACCOUNT, { destination: '  alice@lightning.example ' })).resolves.toMatchObject({
+    await expect(
+      service.createSend(ACCOUNT, { destination: `  lightning:${BOLT11_INVOICE.toUpperCase()} ` }),
+    ).resolves.toMatchObject({
       id: ID,
       preparedAt: AT.toISOString(),
       signedAt: null,
     });
     expect(store.createSend).toHaveBeenCalledWith(
       ACCOUNT,
-      { destination: 'alice@lightning.example', amountSats: null },
+      { destination: BOLT11_INVOICE, amountSats: null },
       SPARK_LIMITS.maxOpenRequests,
     );
-    await service.createSend(ACCOUNT, { destination: 'x', amountSats: 5 });
+    await service.createSend(ACCOUNT, { destination: VALID_SPARK_ADDRESS, amountSats: 5 });
     expect(store.createSend).toHaveBeenLastCalledWith(
       ACCOUNT,
-      { destination: 'x', amountSats: 5 },
+      { destination: VALID_SPARK_ADDRESS, amountSats: 5 },
       SPARK_LIMITS.maxOpenRequests,
     );
+  });
+
+  it.each([
+    ['a Lightning address', { destination: 'alice@lightning.example', amountSats: 5 }, 'SparkDestinationUnsupported'],
+    ['a blank destination', { destination: '  ' }, 'SparkDestinationUnsupported'],
+    ['a Spark address without an amount', { destination: VALID_SPARK_ADDRESS }, 'SparkAmountRequired'],
+  ])('refuses %s before a request is stored', async (_label, request, expected) => {
+    const { service, store } = setup();
+    expect(await code(service.createSend(ACCOUNT, request))).toEqual({ status: 400, code: expected });
+    expect(store.createSend).not.toHaveBeenCalled();
   });
 
   it('refuses a send request beyond the open limit', async () => {
     const { service, store } = setup();
     store.createSend.mockResolvedValue(undefined);
-    expect(await code(service.createSend(ACCOUNT, { destination: 'x' }))).toEqual({
+    expect(await code(service.createSend(ACCOUNT, { destination: BOLT11_INVOICE }))).toEqual({
       status: 429,
       code: 'SparkTooManyOpenRequests',
     });
@@ -394,6 +408,27 @@ describe('SparkService payments, receive and send', () => {
     store.signSend.mockResolvedValue(false);
     store.send.mockResolvedValue(row);
     expect(await code(service.signSend(ACCOUNT, ID, {}))).toEqual(expected);
+  });
+
+  it('closes a prepared send the device will not sign with its code', async () => {
+    const { service, store } = setup();
+    store.send.mockResolvedValue({ ...sendRow, status: 'refused', errorCode: 'user-declined' });
+    await expect(service.refuseSend(ACCOUNT, ID, 'user-declined')).resolves.toMatchObject({
+      status: 'refused',
+      errorCode: 'user-declined',
+    });
+    expect(store.refuseSend).toHaveBeenCalledWith(ACCOUNT, ID, 'user-declined');
+  });
+
+  it.each([
+    ['unknown', undefined, { status: 404, code: 'SparkRequestNotFound' }],
+    ['prepared but expired', sendRow, { status: 410, code: 'SparkRequestExpired' }],
+    ['already signed', { ...sendRow, status: 'signed' }, { status: 409, code: 'SparkRequestClosed' }],
+  ])('names why a refusal was not stored: %s', async (_label, row, expected) => {
+    const { service, store } = setup();
+    store.refuseSend.mockResolvedValue(false);
+    store.send.mockResolvedValue(row);
+    expect(await code(service.refuseSend(ACCOUNT, ID, 'policy'))).toEqual(expected);
   });
 });
 

@@ -51,7 +51,7 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
         : [],
     );
     const store = new SparkSyncStore(db);
-    await expect(store.openReceives()).resolves.toEqual([
+    await expect(store.openReceives([ACCOUNT])).resolves.toEqual([
       { id: 'r1', accountId: ACCOUNT, method: 'bolt11', amountSats: 1000, description: 'tea' },
       { id: 'r2', accountId: ACCOUNT, method: 'sparkAddress', amountSats: null, description: null },
     ]);
@@ -80,7 +80,7 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
         : [],
     );
     const store = new SparkSyncStore(db);
-    await expect(store.openSends()).resolves.toEqual([
+    await expect(store.openSends([ACCOUNT])).resolves.toEqual([
       {
         id: 's1',
         accountId: ACCOUNT,
@@ -91,18 +91,51 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
         signature: { type: 'transfer' },
       },
     ]);
+    expect(db.calls[0].params).toEqual([[ACCOUNT]]);
     const expiresAt = new Date(0);
-    await store.prepareSend('s1', { package: { a: 1 }, amountSat: 10, feeSat: 1, target: undefined, expiresAt });
+    await store.prepareSend('s1', {
+      package: { a: 1 },
+      amountSat: 10,
+      feeSat: 1,
+      target: undefined,
+      paymentId: 't1',
+      expiresAt,
+    });
     await store.publishedSend('s1', 'p1');
     await store.failSend('s1', 'expired');
+    await store.unknownSend('s1', 'unknown');
+    await store.interruptedPublishes(ACCOUNT);
+    await store.settleSends(ACCOUNT);
     await store.expireRequests(600_000);
     expect(db.calls.slice(1).map((call) => call.params)).toEqual([
-      ['s1', '{"a":1}', 10, 1, 'null', expiresAt],
+      ['s1', '{"a":1}', 10, 1, 'null', 't1', expiresAt],
       ['s1', 'p1'],
       ['s1', 'expired'],
+      ['s1', 'unknown'],
+      [ACCOUNT],
+      [ACCOUNT],
       [],
       [600],
       [600],
     ]);
+  });
+
+  it('claims a signed send for its publish only once', async () => {
+    let claimed = false;
+    const db = new RecordingDb(() => {
+      const rows = claimed ? [] : [{ id: 's1' }];
+      claimed = true;
+      return rows;
+    });
+    const store = new SparkSyncStore(db);
+    await expect(store.claimPublish('s1')).resolves.toBe(true);
+    await expect(store.claimPublish('s1')).resolves.toBe(false);
+    expect(db.calls[0].sql).toContain(`"status" = 'signed' AND "expires_at" > now()`);
+  });
+
+  it('answers the ids already stored with a final status', async () => {
+    const db = new RecordingDb(() => [{ id: 'p1' }]);
+    await expect(new SparkSyncStore(db).finalPaymentIds(ACCOUNT, ['p1', 'p2'])).resolves.toEqual(new Set(['p1']));
+    expect(db.calls[0].params).toEqual([ACCOUNT, ['p1', 'p2']]);
   });
 });

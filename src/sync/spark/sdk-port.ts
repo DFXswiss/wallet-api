@@ -6,7 +6,43 @@
 
 export type SdkSignerObject = Record<string, unknown>;
 
-export type SdkConfig = { apiKey?: string; network: string; [key: string]: unknown };
+export type SdkConfig = {
+  apiKey?: string;
+  network: string;
+  useDefaultExternalInputParsers?: boolean;
+  externalInputParsers?: unknown[];
+  [key: string]: unknown;
+};
+
+export type SdkRecommendedFees = {
+  fastestFee: number;
+  halfHourFee: number;
+  hourFee: number;
+  economyFee: number;
+  minimumFee: number;
+};
+
+/** The SDK's `BitcoinChainService`: the chain data the SDK reads for deposits, withdrawals and fee estimates. */
+export type SdkChainService = {
+  getAddressUtxos(address: string): Promise<unknown[]>;
+  getAddressTxos(address: string): Promise<unknown[]>;
+  getTransactionStatus(txid: string): Promise<unknown>;
+  tipHeight(): Promise<number>;
+  getTransactionHex(txid: string): Promise<string>;
+  getOutspend(txid: string, vout: number): Promise<unknown>;
+  broadcastTransaction(tx: string): Promise<void>;
+  recommendedFees(): Promise<SdkRecommendedFees>;
+};
+
+/** The SDK's `FiatService` (fiat currencies and rates). */
+export type SdkFiatService = { fetchFiatCurrencies(): Promise<unknown[]>; fetchFiatRates(): Promise<unknown[]> };
+
+/** The SDK's `RestClient`, used for LNURL and Lightning addresses. */
+export type SdkRestClient = {
+  getRequest(url: string, headers?: Record<string, string>): Promise<unknown>;
+  postRequest(url: string, headers?: Record<string, string>, body?: string): Promise<unknown>;
+  deleteRequest(url: string, headers?: Record<string, string>, body?: string): Promise<unknown>;
+};
 
 export type SdkPayment = {
   id: string;
@@ -48,6 +84,9 @@ export interface SdkInstance {
 
 export interface SdkBuilderLike {
   withStorageBackend(storage: unknown): SdkBuilderLike;
+  withChainService(chainService: SdkChainService): SdkBuilderLike;
+  withFiatService(fiatService: SdkFiatService): SdkBuilderLike;
+  withLnurlClient(client: SdkRestClient): SdkBuilderLike;
   withDefaultStorage(path: string): Promise<SdkBuilderLike>;
   build(): Promise<SdkInstance>;
 }

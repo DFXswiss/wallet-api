@@ -1,15 +1,40 @@
 import { join } from 'node:path';
 import type { SyncLogger } from '../logger';
-import { SPARK_NETWORK, SdkInstance, SdkPayment, SdkUnsignedPackage, SparkSdkLoader } from './sdk-port';
-import { SignBridge, SignRefusedError, SignTimeoutError, proxySigners, runInJob } from './sign-bridge';
+import {
+  SPARK_NETWORK,
+  SdkChainService,
+  SdkInstance,
+  SdkPayment,
+  SdkUnsignedPackage,
+  SparkSdkLoader,
+} from './sdk-port';
+import {
+  SESSION_JOB,
+  SignBridge,
+  SignJob,
+  SignRefusedError,
+  SignStoppedError,
+  SignTimeoutError,
+  proxySigners,
+} from './sign-bridge';
+import { sparkFiatService, sparkLnurlClient } from './spark-chain-service';
 import { decodeSparkValue, encodeSparkValue } from './spark-codec';
 import type { SparkSyncConfig } from './spark-config';
-import { LiveSession, ReceiveRequest, SendRequest, SparkSyncStore, StoredPayment } from './spark-store';
+import {
+  LiveSession,
+  ReceiveRequest,
+  SPARK_DEFINITE_PUBLISH_ERRORS,
+  SendRequest,
+  SparkSyncStore,
+  StoredPayment,
+} from './spark-store';
 
 type EnabledConfig = Extract<SparkSyncConfig, { enabled: true }>;
 
-/** Payments read per sync; older ones are already stored. */
-export const SPARK_PAYMENTS_PER_SYNC = 50;
+/** Payments read per page of a sync. */
+export const SPARK_PAYMENTS_PER_PAGE = 50;
+/** A sync reads at most this many pages (the first sync of a wallet with a long history continues in the next ones). */
+export const SPARK_MAX_PAYMENT_PAGES = 20;
 /** A wallet that failed to open is tried again after this long. */
 export const SPARK_REOPEN_AFTER_MS = 60_000;
 
@@ -23,6 +48,9 @@ export function sparkErrorCode(error: unknown): string {
   }
   if (error instanceof SignTimeoutError) {
     return 'signer-timeout';
+  }
+  if (error instanceof SignStoppedError) {
+    return 'stopped';
   }
   const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
   if (message.includes('insufficient')) {
@@ -69,139 +97,311 @@ export function toStoredPayment(payment: SdkPayment): StoredPayment {
   };
 }
 
-type OpenWallet = { sdk: SdkInstance; identityPublicKey: string };
+/** The transfer id of a package: the id under which the SDK lists the payment once it is sent. */
+function transferId(unsigned: SdkUnsignedPackage): string | null {
+  const id = (unsigned.prepareTransfer as { transferId?: unknown } | undefined)?.transferId;
+  return typeof id === 'string' ? id : null;
+}
+
+/** Runs at most `max` pieces of work at the same time; the others wait in order. */
+export class Limiter {
+  private active = 0;
+  private readonly waiting: (() => void)[] = [];
+
+  constructor(private readonly max: number) {}
+
+  async run<T>(work: () => Promise<T>): Promise<T> {
+    if (this.active >= this.max) {
+      await new Promise<void>((resolve) => this.waiting.push(resolve));
+    } else {
+      this.active++;
+    }
+    try {
+      return await work();
+    } finally {
+      const next = this.waiting.shift();
+      if (next) {
+        next();
+      } else {
+        this.active--;
+      }
+    }
+  }
+}
+
+/**
+ * One wallet: its SDK instance and its work queue. Everything the jobs do with a wallet runs through the queue, one
+ * piece at a time, so a sign request always carries the job that runs (`job`), the SDK never runs two operations of
+ * one wallet at once, and the wallet is closed only between two pieces of work.
+ */
+type Wallet = {
+  accountId: string;
+  identityPublicKey: string;
+  state: 'opening' | 'open' | 'closing';
+  sdk?: SdkInstance;
+  job: SignJob;
+  tail: Promise<void>;
+  /** Keys of the work queued or running, so a job does not queue the same work twice. */
+  queued: Set<string>;
+};
 
 export type SparkWalletsDependencies = {
   config: EnabledConfig;
   loader: SparkSdkLoader;
   bridge: SignBridge;
   store: SparkSyncStore;
+  chain: SdkChainService;
   log: SyncLogger;
   now?: () => number;
 };
 
 /**
  * One SDK instance per wallet whose device holds a live session (server mode: no background work; the jobs below start
- * sync, claims, receives and sends). An instance is closed as soon as its session ends, so the SDK never waits for a
- * signer that is not there.
+ * sync, claims, receives and sends). The jobs only queue work per wallet and return: a slow wallet (a device that takes
+ * its time to sign) holds up only its own queue. A wallet is closed when its session ends, once its current work is
+ * done; nothing is written for it after that.
  */
 export class SparkWallets {
-  private readonly open = new Map<string, OpenWallet>();
+  private readonly wallets = new Map<string, Wallet>();
   private readonly failedAt = new Map<string, number>();
+  private readonly opens: Limiter;
   private readonly now: () => number;
 
   constructor(private readonly deps: SparkWalletsDependencies) {
     this.now = deps.now ?? Date.now;
+    this.opens = new Limiter(deps.config.maxParallelOpens);
   }
 
+  /** Accounts whose wallet is open (not opening, not closing). */
   get openAccounts(): string[] {
-    return [...this.open.keys()];
+    return [...this.wallets.values()].filter((wallet) => wallet.state === 'open').map((wallet) => wallet.accountId);
+  }
+
+  /** Resolves once every queued piece of work has run (tests, stop). */
+  async idle(): Promise<void> {
+    let tails: Promise<void>[];
+    do {
+      tails = [...this.wallets.values()].map((wallet) => wallet.tail);
+      await Promise.all(tails);
+    } while ([...this.wallets.values()].some((wallet) => !tails.includes(wallet.tail)));
   }
 
   /** Opens the wallets of new live sessions and closes those whose session has ended or changed identity. */
   async reconcile(): Promise<void> {
     const sessions = await this.deps.store.liveSessions(this.deps.config.sessionLiveSeconds);
     const live = new Map(sessions.map((session) => [session.accountId, session]));
-    for (const [accountId, wallet] of [...this.open]) {
-      if (live.get(accountId)?.identityPublicKey !== wallet.identityPublicKey) {
-        await this.close(accountId);
+    for (const wallet of this.wallets.values()) {
+      if (live.get(wallet.accountId)?.identityPublicKey !== wallet.identityPublicKey) {
+        this.close(wallet);
       }
     }
     for (const session of sessions) {
       const failedAt = this.failedAt.get(session.accountId);
       if (
-        this.open.has(session.accountId) ||
+        this.wallets.has(session.accountId) ||
         (failedAt !== undefined && this.now() - failedAt < SPARK_REOPEN_AFTER_MS)
       ) {
         continue;
       }
-      await this.openWallet(session);
+      this.open(session);
     }
   }
 
-  private async openWallet(session: LiveSession): Promise<void> {
-    const { accountId, identityPublicKey } = session;
-    await this.deps.store.setWalletState(accountId, { status: 'connecting' });
+  private open(session: LiveSession): void {
+    const wallet: Wallet = {
+      accountId: session.accountId,
+      identityPublicKey: session.identityPublicKey,
+      state: 'opening',
+      job: SESSION_JOB,
+      tail: Promise.resolve(),
+      queued: new Set(),
+    };
+    this.wallets.set(wallet.accountId, wallet);
+    wallet.tail = this.opens.run(() => this.openWallet(wallet));
+  }
+
+  private async openWallet(wallet: Wallet): Promise<void> {
+    if (wallet.state === 'closing') {
+      return;
+    }
+    const { accountId, identityPublicKey } = wallet;
     let sdk: SdkInstance | undefined;
     try {
+      await this.deps.store.setWalletState(accountId, { status: 'connecting' });
       const module = await this.deps.loader.load();
       const config = module.defaultServerConfig(SPARK_NETWORK);
       config.apiKey = this.deps.config.apiKey;
-      const signers = proxySigners(this.deps.bridge, accountId, identityPublicKey);
-      let builder = module.SdkBuilder.newWithSigner(config, signers.breez, signers.spark);
+      // Only Spark addresses and BOLT11 invoices reach the SDK (wallet-api refuses the rest); no parser of the SDK may
+      // ask a third-party server about an input.
+      config.useDefaultExternalInputParsers = false;
+      config.externalInputParsers = [];
+      const signers = proxySigners(this.deps.bridge, accountId, identityPublicKey, () => wallet.job);
+      let builder = module.SdkBuilder.newWithSigner(config, signers.breez, signers.spark)
+        .withChainService(this.deps.chain)
+        .withFiatService(sparkFiatService)
+        .withLnurlClient(sparkLnurlClient);
       const storage = this.deps.config.storage;
       builder =
         storage.kind === 'postgres'
           ? builder.withStorageBackend(module.postgresStorage(module.defaultPostgresStorageConfig(storage.url)))
           : await builder.withDefaultStorage(join(storage.path, identityPublicKey));
-      const built = builder;
-      sdk = await runInJob({ job: 'session', jobRef: null }, () => built.build());
+      sdk = await builder.build();
       const info = await sdk.getInfo({ ensureSynced: false });
       if (info.identityPubkey.toLowerCase() !== identityPublicKey) {
         throw new Error('identity mismatch');
       }
       // Server mode applies no setup by itself (SDK `default_server_config`); private mode is turned on here, never off.
       await sdk.updateUserSettings({ sparkPrivateModeEnabled: true });
-      this.open.set(accountId, { sdk, identityPublicKey });
+      // A publish the sync service did not finish before it stopped is settled from the payments, never repeated.
+      await this.deps.store.interruptedPublishes(accountId);
+      wallet.sdk = sdk;
       this.failedAt.delete(accountId);
-      await this.deps.store.setWalletState(accountId, { status: 'ready' });
+      if (wallet.state === 'opening') {
+        wallet.state = 'open';
+        await this.deps.store.setWalletState(accountId, { status: 'ready' });
+      }
     } catch (error) {
       await sdk?.disconnect().catch(() => undefined);
       this.failedAt.set(accountId, this.now());
+      this.forget(wallet);
       const code =
         error instanceof Error && error.message === 'identity mismatch' ? 'identity-mismatch' : sparkErrorCode(error);
       this.deps.log.warn('spark wallet did not open', { account: accountId, code });
-      await this.deps.store.setWalletState(accountId, { status: 'failed', errorCode: code });
+      if (wallet.state === 'opening') {
+        wallet.state = 'closing';
+        await this.deps.store
+          .setWalletState(accountId, { status: 'failed', errorCode: code })
+          .catch((stateError) => this.deps.log.warn('spark wallet state not stored', { error: stateError }));
+      }
     }
   }
 
-  private async close(accountId: string): Promise<void> {
-    const wallet = this.open.get(accountId) as OpenWallet;
-    this.open.delete(accountId);
-    await wallet.sdk.disconnect().catch((error) => this.deps.log.warn('spark wallet did not close cleanly', { error }));
-    await this.deps.store.setWalletState(accountId, { status: 'closed' });
+  private forget(wallet: Wallet): void {
+    if (this.wallets.get(wallet.accountId) === wallet) {
+      this.wallets.delete(wallet.accountId);
+    }
   }
 
+  /** Closes the wallet once its queued work is done; nothing new is queued for it. */
+  private close(wallet: Wallet): void {
+    if (wallet.state === 'closing') {
+      return;
+    }
+    wallet.state = 'closing';
+    wallet.tail = wallet.tail.then(async () => {
+      this.forget(wallet);
+      if (!wallet.sdk) {
+        return;
+      }
+      await wallet.sdk
+        .disconnect()
+        .catch((error) => this.deps.log.warn('spark wallet did not close cleanly', { error }));
+      await this.deps.store
+        .setWalletState(wallet.accountId, { status: 'closed' })
+        .catch((error) => this.deps.log.warn('spark wallet state not stored', { error }));
+    });
+  }
+
+  /** Closes every wallet once its current work is done (the bridge is stopped first, so no work waits for a device). */
   async closeAll(): Promise<void> {
-    for (const accountId of [...this.open.keys()]) {
-      await this.close(accountId);
+    const wallets = [...this.wallets.values()];
+    wallets.forEach((wallet) => this.close(wallet));
+    await Promise.all(wallets.map((wallet) => wallet.tail));
+  }
+
+  /**
+   * Queues `work` on an open wallet as `job`, unless the same work (`key`) is queued or running already. The work runs
+   * only while the wallet is still open (not once it is closing); its errors are logged, never thrown into the job.
+   */
+  private enqueue(wallet: Wallet, key: string, job: SignJob, work: (sdk: SdkInstance) => Promise<void>): void {
+    if (wallet.queued.has(key)) {
+      return;
+    }
+    wallet.queued.add(key);
+    wallet.tail = wallet.tail.then(async () => {
+      try {
+        if (wallet.state === 'open') {
+          wallet.job = job;
+          await work(wallet.sdk as SdkInstance);
+        }
+      } catch (error) {
+        this.deps.log.warn('spark work failed', {
+          account: wallet.accountId,
+          work: job.job,
+          code: sparkErrorCode(error),
+        });
+      } finally {
+        wallet.job = SESSION_JOB;
+        wallet.queued.delete(key);
+      }
+    });
+  }
+
+  private openWallets(): Wallet[] {
+    return [...this.wallets.values()].filter((wallet) => wallet.state === 'open');
+  }
+
+  /** Queues a sync (which claims incoming transfers) of every open wallet. */
+  async syncAll(): Promise<void> {
+    for (const wallet of this.openWallets()) {
+      this.enqueue(wallet, 'sync', { job: 'claim', jobRef: null }, (sdk) => this.sync(wallet.accountId, sdk));
     }
   }
 
-  /** Syncs every open wallet (which claims incoming transfers) and stores balance and newest payments. */
-  async syncAll(): Promise<void> {
-    await Promise.all(
-      [...this.open].map(async ([accountId, { sdk }]) => {
-        try {
-          await runInJob({ job: 'claim', jobRef: null }, async () => {
-            await sdk.syncWallet({});
-            const info = await sdk.getInfo({ ensureSynced: false });
-            const { payments } = await sdk.listPayments({
-              offset: 0,
-              limit: SPARK_PAYMENTS_PER_SYNC,
-              sortAscending: false,
-            });
-            await this.deps.store.upsertPayments(accountId, payments.map(toStoredPayment));
-            await this.deps.store.setWalletState(accountId, {
-              status: 'ready',
-              balanceSats: toNumber(info.balanceSats),
-            });
-          });
-        } catch (error) {
-          this.deps.log.warn('spark wallet did not sync', { account: accountId, code: sparkErrorCode(error) });
-        }
-      }),
-    );
+  /** Syncs the wallet and stores its balance, its new payments and the outcome of sends that was not known. */
+  private async sync(accountId: string, sdk: SdkInstance): Promise<void> {
+    await sdk.syncWallet({});
+    const info = await sdk.getInfo({ ensureSynced: false });
+    await this.storePayments(accountId, sdk);
+    await this.deps.store.settleSends(accountId);
+    await this.deps.store.setWalletState(accountId, { status: 'ready', balanceSats: toNumber(info.balanceSats) });
   }
 
-  /** Creates the invoices and addresses of open receive requests of open wallets. */
-  async receives(): Promise<void> {
-    const requests = (await this.deps.store.openReceives()).filter((request) => this.open.has(request.accountId));
-    await this.perAccount(requests, (request) => this.receive(request));
+  /** Reads the payments newest first, page by page, until a page holds one already stored as final. */
+  private async storePayments(accountId: string, sdk: SdkInstance): Promise<void> {
+    for (let page = 0; page < SPARK_MAX_PAYMENT_PAGES; page++) {
+      const { payments } = await sdk.listPayments({
+        offset: page * SPARK_PAYMENTS_PER_PAGE,
+        limit: SPARK_PAYMENTS_PER_PAGE,
+        sortAscending: false,
+      });
+      const known = await this.deps.store.finalPaymentIds(
+        accountId,
+        payments.map((payment) => payment.id),
+      );
+      await this.deps.store.upsertPayments(accountId, payments.map(toStoredPayment));
+      if (payments.length < SPARK_PAYMENTS_PER_PAGE || payments.some((payment) => known.has(payment.id))) {
+        return;
+      }
+    }
   }
 
-  private async receive(request: ReceiveRequest): Promise<void> {
-    const { sdk } = this.open.get(request.accountId) as OpenWallet;
+  /** Queues the open receive and send requests of the open wallets. */
+  async requests(): Promise<void> {
+    const wallets = new Map(this.openWallets().map((wallet) => [wallet.accountId, wallet]));
+    const accounts = [...wallets.keys()];
+    if (accounts.length === 0) {
+      return;
+    }
+    for (const request of await this.deps.store.openReceives(accounts)) {
+      this.enqueue(
+        wallets.get(request.accountId) as Wallet,
+        `receive:${request.id}`,
+        { job: 'receive', jobRef: request.id },
+        (sdk) => this.receive(request, sdk),
+      );
+    }
+    for (const request of await this.deps.store.openSends(accounts)) {
+      this.enqueue(
+        wallets.get(request.accountId) as Wallet,
+        `send:${request.id}:${request.status}`,
+        { job: 'send', jobRef: request.id },
+        (sdk) => (request.status === 'requested' ? this.prepare(request, sdk) : this.publish(request, sdk)),
+      );
+    }
+  }
+
+  private async receive(request: ReceiveRequest, sdk: SdkInstance): Promise<void> {
     try {
       const paymentMethod =
         request.method === 'bolt11'
@@ -211,38 +411,26 @@ export class SparkWallets {
               ...(request.amountSats !== null ? { amountSats: request.amountSats } : {}),
             }
           : { type: 'sparkAddress' };
-      const { paymentRequest } = await runInJob({ job: 'receive', jobRef: request.id }, () =>
-        sdk.receivePayment({ paymentMethod }),
-      );
+      const { paymentRequest } = await sdk.receivePayment({ paymentMethod });
       await this.deps.store.finishReceive(request.id, { paymentRequest });
     } catch (error) {
       await this.deps.store.finishReceive(request.id, { errorCode: sparkErrorCode(error) });
     }
   }
 
-  /** Prepares the packages of requested sends and publishes the signed ones, for open wallets. */
-  async sends(): Promise<void> {
-    const requests = (await this.deps.store.openSends()).filter((request) => this.open.has(request.accountId));
-    await this.perAccount(requests, (request) =>
-      request.status === 'requested' ? this.prepare(request) : this.publish(request),
-    );
-  }
-
-  private async prepare(request: SendRequest): Promise<void> {
-    const { sdk } = this.open.get(request.accountId) as OpenWallet;
+  private async prepare(request: SendRequest, sdk: SdkInstance): Promise<void> {
     try {
-      const unsigned = await runInJob({ job: 'send', jobRef: request.id }, async () => {
-        const prepareResponse = await sdk.prepareSendPayment({
-          paymentRequest: { type: 'input', input: request.destination },
-          ...(request.amountSats !== null ? { amount: BigInt(request.amountSats) } : {}),
-        });
-        return sdk.buildUnsignedTransferPackage({ prepareResponse });
+      const prepareResponse = await sdk.prepareSendPayment({
+        paymentRequest: { type: 'input', input: request.destination },
+        ...(request.amountSats !== null ? { amount: BigInt(request.amountSats) } : {}),
       });
+      const unsigned = await sdk.buildUnsignedTransferPackage({ prepareResponse });
       await this.deps.store.prepareSend(request.id, {
         package: encodeSparkValue(unsigned),
         amountSat: unsigned.amountSat ?? null,
         feeSat: unsigned.feeSat ?? null,
         target: encodeSparkValue(unsigned.target),
+        paymentId: transferId(unsigned),
         expiresAt: new Date(this.now() + this.deps.config.packageLifetimeMs),
       });
     } catch (error) {
@@ -250,39 +438,39 @@ export class SparkWallets {
     }
   }
 
-  private async publish(request: SendRequest): Promise<void> {
-    const { sdk } = this.open.get(request.accountId) as OpenWallet;
+  /**
+   * Publishes a signed package exactly once: the send is claimed (`publishing`) first. A publish the operators refused
+   * for certain fails the send; any other error leaves its outcome `unknown`, settled by the next syncs from the
+   * payments. A claimed send is never published again.
+   */
+  private async publish(request: SendRequest, sdk: SdkInstance): Promise<void> {
+    let signedPackage: { unsigned: SdkUnsignedPackage; signature: unknown };
     try {
-      const unsigned = decodeSparkValue(request.package) as SdkUnsignedPackage;
-      const signature = decodeSparkValue(request.signature);
-      const result = await runInJob({ job: 'send', jobRef: request.id }, () =>
-        sdk.publishSignedTransferPackage({ signedPackage: { unsigned, signature } }),
-      );
-      const payment = result.payment ?? result.payments?.[0];
-      if (payment) {
-        await this.deps.store.upsertPayments(request.accountId, [toStoredPayment(payment)]);
-      }
-      await this.deps.store.publishedSend(request.id, payment?.id ?? null);
+      signedPackage = {
+        unsigned: decodeSparkValue(request.package) as SdkUnsignedPackage,
+        signature: decodeSparkValue(request.signature),
+      };
+    } catch {
+      await this.deps.store.failSend(request.id, 'invalid-package');
+      return;
+    }
+    if (!(await this.deps.store.claimPublish(request.id))) {
+      return;
+    }
+    let result: Awaited<ReturnType<SdkInstance['publishSignedTransferPackage']>>;
+    try {
+      result = await sdk.publishSignedTransferPackage({ signedPackage });
     } catch (error) {
-      await this.deps.store.failSend(request.id, sparkErrorCode(error));
+      const code = sparkErrorCode(error);
+      await (SPARK_DEFINITE_PUBLISH_ERRORS.includes(code)
+        ? this.deps.store.failSend(request.id, code)
+        : this.deps.store.unknownSend(request.id, code));
+      return;
     }
-  }
-
-  /** Runs the requests of one account one after the other, and the accounts side by side. */
-  private async perAccount<T extends { accountId: string }>(
-    requests: T[],
-    work: (request: T) => Promise<void>,
-  ): Promise<void> {
-    const byAccount = new Map<string, T[]>();
-    for (const request of requests) {
-      byAccount.set(request.accountId, [...(byAccount.get(request.accountId) ?? []), request]);
+    const payment = result.payment ?? result.payments?.[0];
+    if (payment) {
+      await this.deps.store.upsertPayments(request.accountId, [toStoredPayment(payment)]);
     }
-    await Promise.all(
-      [...byAccount.values()].map(async (list) => {
-        for (const request of list) {
-          await work(request);
-        }
-      }),
-    );
+    await this.deps.store.publishedSend(request.id, payment?.id ?? null);
   }
 }

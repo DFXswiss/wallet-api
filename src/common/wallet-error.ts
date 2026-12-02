@@ -42,4 +42,6 @@ export const WalletErrors = {
   sparkRequestExpired: () => walletError(410, 'SparkRequestExpired'),
   sparkAnswerTooLarge: () => walletError(413, 'SparkAnswerTooLarge'),
   sparkTooManyOpenRequests: () => walletError(429, 'SparkTooManyOpenRequests'),
+  sparkDestinationUnsupported: () => walletError(400, 'SparkDestinationUnsupported'),
+  sparkAmountRequired: () => walletError(400, 'SparkAmountRequired'),
 };

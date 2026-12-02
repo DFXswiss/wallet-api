@@ -1,7 +1,16 @@
 import type { WalletEnvironment } from '../../config/environment';
+import { SPARK_CHANNELS } from '../../spark/spark.store';
+import {
+  DEFAULT_LISTEN_OPTIONS,
+  DatabaseListener,
+  ListenClientFactory,
+  ListenOptions,
+  pgListenClient,
+} from '../database-listener';
 import type { SyncModuleFactory } from '../sync-app';
 import { SparkSdkLoader } from './sdk-port';
 import { SignBridge, SignRequestStore } from './sign-bridge';
+import { SparkChainService } from './spark-chain-service';
 import { readSparkSyncConfig } from './spark-config';
 import { SparkSyncStore } from './spark-store';
 import { SparkWallets } from './spark-wallets';
@@ -9,19 +18,32 @@ import { SparkWallets } from './spark-wallets';
 /** Closed sign requests are purged once an hour. */
 export const SPARK_PURGE_INTERVAL_MS = 3_600_000;
 
+export const SPARK_JOBS = {
+  sessions: 'spark.sessions',
+  sync: 'spark.sync',
+  requests: 'spark.requests',
+  purge: 'spark.purge',
+} as const;
+
 export type SparkModuleDependencies = {
   loader: SparkSdkLoader;
   /** The spark family switch of the environment; tests pass their own, production reads the environment config. */
   sparkEnabled?: (environment: WalletEnvironment) => boolean;
+  /** The `LISTEN` connection that wakes the jobs and the signer bridge; `pg` by default. */
+  listenClient?: ListenClientFactory;
+  listenOptions?: ListenOptions;
 };
 
 /**
  * The Spark part of the sync service (docs/spark-spike.md, step S2): the Breez SDK in server mode, one instance per live
  * device session, with signers that forward every call to the device through `spark_sign_request`. Off (no jobs, the
  * SDK never loaded) while the spark family of the environment is off, as in every environment today.
+ *
+ * The jobs poll; a database listener wakes them when wallet-api writes: a session started or ended (`spark.sessions`),
+ * a receive or send request or a signature (`spark.requests`), and a sign answer (the waiting signer call).
  */
 export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkSdkLoader() }): SyncModuleFactory {
-  return ({ env, config, db, log }) => {
+  return ({ env, config, db, metrics, log, trigger }) => {
     const spark = readSparkSyncConfig(env, config.environment, deps.sparkEnabled);
     if (!spark.enabled) {
       return { jobs: [] };
@@ -32,24 +54,48 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       signTimeoutMs: spark.signTimeoutMs,
       loginSignTimeoutMs: spark.loginSignTimeoutMs,
     });
-    const wallets = new SparkWallets({ config: spark, loader: deps.loader, bridge, store, log });
+    const wallets = new SparkWallets({
+      config: spark,
+      loader: deps.loader,
+      bridge,
+      store,
+      chain: new SparkChainService(db),
+      log,
+    });
+    const listener = new DatabaseListener(
+      config.databaseUrl,
+      log,
+      metrics,
+      deps.listenOptions ?? DEFAULT_LISTEN_OPTIONS,
+      deps.listenClient ?? pgListenClient,
+    );
+    listener.on(SPARK_CHANNELS.session, () => trigger(SPARK_JOBS.sessions));
+    listener.on(SPARK_CHANNELS.receive, () => trigger(SPARK_JOBS.requests));
+    listener.on(SPARK_CHANNELS.send, () => trigger(SPARK_JOBS.requests));
+    listener.on(SPARK_CHANNELS.signAnswer, () => bridge.wake());
     return {
       jobs: [
-        { name: 'spark.sessions', intervalMs: spark.sessionIntervalMs, run: () => wallets.reconcile() },
-        { name: 'spark.sync', intervalMs: spark.syncIntervalMs, run: () => wallets.syncAll() },
+        { name: SPARK_JOBS.sessions, intervalMs: spark.sessionIntervalMs, run: () => wallets.reconcile() },
+        { name: SPARK_JOBS.sync, intervalMs: spark.syncIntervalMs, run: () => wallets.syncAll() },
         {
-          name: 'spark.requests',
+          name: SPARK_JOBS.requests,
           intervalMs: spark.requestIntervalMs,
           run: async () => {
             await signRequests.expireOverdue();
             await store.expireRequests(spark.requestTimeoutMs);
-            await wallets.receives();
-            await wallets.sends();
+            await wallets.requests();
           },
         },
-        { name: 'spark.purge', intervalMs: SPARK_PURGE_INTERVAL_MS, run: () => signRequests.purge() },
+        { name: SPARK_JOBS.purge, intervalMs: SPARK_PURGE_INTERVAL_MS, run: () => signRequests.purge() },
       ],
-      stop: () => wallets.closeAll(),
+      start: async () => {
+        listener.start();
+      },
+      stop: async () => {
+        await listener.stop();
+        bridge.stop();
+        await wallets.closeAll();
+      },
     };
   };
 }

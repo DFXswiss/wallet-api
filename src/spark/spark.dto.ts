@@ -69,9 +69,13 @@ export class CreateSparkReceiveDto {
 }
 
 export class CreateSparkSendDto {
-  /** What the user pasted or scanned: a Spark address, a BOLT11 invoice, a Lightning address, an LNURL. */
+  /**
+   * What the user pasted or scanned: a mainnet Spark address or a mainnet BOLT11 invoice (an optional `lightning:`
+   * prefix is dropped). A Lightning address, an LNURL or anything else is refused with 400 `SparkDestinationUnsupported`.
+   */
   @IsString()
   @Length(1, 2048)
+  @Matches(/\S/)
   destination: string;
 
   @IsOptional()

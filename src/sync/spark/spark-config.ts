@@ -1,5 +1,6 @@
 import { WalletEnvironment } from '../../config/environment';
 import { readWalletFamilies } from '../../config/wallet-families';
+import { SPARK_SESSION_LIVE_SECONDS } from '../../spark/spark-session';
 import { Env, integerVariable, requireVariable } from '../config';
 
 /**
@@ -13,9 +14,12 @@ export type SparkSyncConfig =
       enabled: true;
       /** Breez API key; read only by the sync service, never by wallet-api or a client. */
       apiKey: string;
-      /** Where the SDK keeps its state: a `postgres://` URL (SDK's Postgres storage) or a directory. */
+      /**
+       * Where the SDK keeps its state: a `postgres://` URL (SDK's Postgres storage) or a directory. The SDK stores the
+       * preimages of Lightning payments there, so it must be a database of its own (see `readSparkSyncConfig`).
+       */
       storage: { kind: 'postgres'; url: string } | { kind: 'directory'; path: string };
-      /** A device session not seen for this long is not live; its SDK instance is closed. */
+      /** A device session not seen for this long is not live; its SDK instance is closed (shared with the endpoints). */
       sessionLiveSeconds: number;
       sessionIntervalMs: number;
       syncIntervalMs: number;
@@ -23,11 +27,40 @@ export type SparkSyncConfig =
       /** Wait for the device's answer to a sign request; the operator login gets its own, shorter one. */
       signTimeoutMs: number;
       loginSignTimeoutMs: number;
-      /** How long a prepared send package may be signed. */
+      /** How long a prepared send package may be signed and published. */
       packageLifetimeMs: number;
       /** A receive or send request that finds no live session for this long fails with `no-session`. */
       requestTimeoutMs: number;
+      /** How many wallets may open at the same time. */
+      maxParallelOpens: number;
     };
+
+/** Host, port and database name of a Postgres URL: two URLs with the same key name the same database. */
+export function postgresDatabaseKey(url: string): string | undefined {
+  try {
+    const parsed = new URL(url);
+    if (!/^postgres(ql)?:$/.test(parsed.protocol)) {
+      return undefined;
+    }
+    return `${parsed.hostname.toLowerCase()}:${parsed.port || '5432'}${decodeURIComponent(parsed.pathname)}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * SPARK_STORAGE must not be the database of wallet-api or of the sync service: the SDK keeps Lightning preimages and
+ * its session tokens there, which neither role may read.
+ */
+function assertOwnStorage(env: Env, storage: string): void {
+  const key = postgresDatabaseKey(storage);
+  for (const name of ['SYNC_DATABASE_URL', 'DATABASE_URL']) {
+    const other = env[name];
+    if (key !== undefined && other !== undefined && postgresDatabaseKey(other) === key) {
+      throw new Error(`SPARK_STORAGE must be a database of its own, not the one of ${name}`);
+    }
+  }
+}
 
 export function readSparkSyncConfig(
   env: Env,
@@ -39,6 +72,7 @@ export function readSparkSyncConfig(
   }
   const apiKey = requireVariable(env, 'SPARK_BREEZ_API_KEY');
   const storage = requireVariable(env, 'SPARK_STORAGE');
+  assertOwnStorage(env, storage);
   // Operators refuse a login answer after one minute (docs/spark-spike.md, section 4): the device gets at most 50 s.
   const loginSignTimeoutMs = integerVariable(env, 'SPARK_LOGIN_SIGN_TIMEOUT_SECONDS', 30, 5, 50) * 1000;
   return {
@@ -47,7 +81,7 @@ export function readSparkSyncConfig(
     storage: /^postgres(ql)?:\/\//.test(storage)
       ? { kind: 'postgres', url: storage }
       : { kind: 'directory', path: storage },
-    sessionLiveSeconds: integerVariable(env, 'SPARK_SESSION_LIVE_SECONDS', 60, 15, 600),
+    sessionLiveSeconds: SPARK_SESSION_LIVE_SECONDS,
     sessionIntervalMs: integerVariable(env, 'SPARK_SESSION_INTERVAL_SECONDS', 5, 1, 300) * 1000,
     syncIntervalMs: integerVariable(env, 'SPARK_SYNC_INTERVAL_SECONDS', 30, 5, 3600) * 1000,
     requestIntervalMs: integerVariable(env, 'SPARK_REQUEST_INTERVAL_SECONDS', 2, 1, 60) * 1000,
@@ -55,5 +89,6 @@ export function readSparkSyncConfig(
     loginSignTimeoutMs,
     packageLifetimeMs: integerVariable(env, 'SPARK_PACKAGE_LIFETIME_SECONDS', 300, 30, 3600) * 1000,
     requestTimeoutMs: integerVariable(env, 'SPARK_REQUEST_TIMEOUT_SECONDS', 600, 60, 86400) * 1000,
+    maxParallelOpens: integerVariable(env, 'SPARK_MAX_PARALLEL_OPENS', 4, 1, 32),
   };
 }
