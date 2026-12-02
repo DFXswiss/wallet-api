@@ -6,15 +6,17 @@
 #   bash scripts/release-image.sh publish <commit>   # Docker Hub login in the browser, typed confirmation, then
 #                                                     # push <commit sha> and promote it to latest
 #
-# build:   exports the commit with git archive, builds it as the workflow does (same Dockerfile, no build
-#          arguments, linux/arm64, buildx with the docker-container driver, provenance mode=min) into the local
-#          image store as dfxswiss/wallet-api:<sha>, and checks it before anything is published: platform,
+# build:   checks the commit out into a temporary clean worktree, builds it as the workflow does (same Dockerfile, no
+#          build arguments, linux/arm64, buildx with the docker-container driver, provenance mode=min with the
+#          repository and the commit) into the local image store as dfxswiss/wallet-api:<sha>, and checks it
+#          before anything is published: platform,
 #          `/version`, wallet-api against an empty Postgres with the roles wallet_api and wallet_sync (all
 #          migrations, the API as a login of wallet_api, health 200), and the start command `sync` (health 200
 #          as a login of wallet_sync). Prints the image ID, which is the digest the push of <sha> will have.
 # publish: only the commit that is the head of origin/main (as the workflow: latest only from main), only an
 #          image that `build` checked; `docker login` without a password (device code, confirmed in the browser),
-#          then a typed confirmation, `docker push` of <sha>, `docker buildx imagetools create` of latest from
+#          then a typed confirmation, `docker push` of <sha> (its digest must be the checked image ID and its
+#          provenance must name <sha>), `docker buildx imagetools create` of latest from
 #          <sha> (the promote step of the workflow), the digests, and `docker logout`.
 set -euo pipefail
 
@@ -121,7 +123,14 @@ SQL
     docker logs "$SYNC" 2>&1 | tail -30 >&2
     die "the start command sync did not answer /health with 200 (got ${answer##* })"
   fi
-  log "sync: /health 200 ${answer% *}"
+  # the database job must have reached the database as wallet_sync at least once
+  for _ in $(seq 30); do
+    echo "$answer" | grep -q '"job":"database","lastSuccessAt":"' && break
+    sleep 1
+    answer=$(http "http://$SYNC:3001/health")
+  done
+  echo "$answer" | grep -q '"job":"database","lastSuccessAt":"' || die "sync: the database job did not succeed: ${answer% *}"
+  log "sync: /health ${answer##* } ${answer% *}"
   cleanup_check
   trap - EXIT
 }
@@ -133,15 +142,17 @@ case "$cmd" in
     sha=$(resolve_commit "${2:-origin/main}")
     main=$(git rev-parse origin/main)
     [ "$sha" = "$main" ] || log "note: $sha is not the head of origin/main ($main); publish will refuse it"
-    ctx=$(mktemp -d)
-    trap 'rm -rf "$ctx"' EXIT
-    # exactly the files of the commit, as actions/checkout gives them to the workflow
-    git archive "$sha" | tar -x -C "$ctx"
+    ctx=$(mktemp -d)/src
+    trap 'git worktree remove --force "$ctx" >/dev/null 2>&1 || true' EXIT
+    # a clean checkout of exactly the commit, as actions/checkout gives it to the workflow; being a git checkout,
+    # buildx records the repository and the commit (vcs:source, vcs:revision) in the provenance of the image
+    git worktree add --detach "$ctx" "$sha" >/dev/null
+    test -z "$(git -C "$ctx" status --porcelain)" || die "the checkout of $sha is not clean"
     docker buildx inspect "$BUILDER" >/dev/null 2>&1 || docker buildx create --name "$BUILDER" --driver docker-container >/dev/null
     log "building $IMAGE:$sha for $PLATFORM"
     docker buildx build --builder "$BUILDER" --platform "$PLATFORM" --provenance=mode=min \
       --tag "$IMAGE:$sha" --load "$ctx"
-    rm -rf "$ctx"
+    git worktree remove --force "$ctx"
     trap - EXIT
     check_image "$IMAGE:$sha" "$sha"
     id=$(docker image inspect "$IMAGE:$sha" --format '{{.Id}}')
@@ -179,16 +190,21 @@ case "$cmd" in
     docker push "$IMAGE:$sha"
     pushed=$(docker buildx imagetools inspect "$IMAGE:$sha" --format '{{json .Manifest}}' | jq -er '.digest')
     [ "$pushed" = "$id" ] || die "pushed digest $pushed differs from the checked image $id; latest not promoted"
+    revision=$(docker buildx imagetools inspect "$IMAGE:$sha" --format '{{json .Provenance}}' |
+      jq -r '[.. | objects | .["vcs:revision"]? // empty] | first // empty')
+    [ "$revision" = "$sha" ] || die "the provenance of $IMAGE:$sha names commit '${revision}', not $sha; latest not promoted"
+    log "provenance of $IMAGE:$sha names commit $revision"
     log "promoting $IMAGE:$TAG to $IMAGE:$sha"
     docker buildx imagetools create --tag "$IMAGE:$TAG" "$IMAGE:$sha"
     digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -er '.digest')
     [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || die "digest of $IMAGE:$TAG is missing or malformed"
+    [ "$digest" = "$pushed" ] || log "note: $IMAGE:$TAG has digest $digest, $IMAGE:$sha has $pushed"
     log "published $IMAGE:$sha ($pushed)"
     log "published $IMAGE:$TAG ($digest)"
     echo "For the PRD stack: $IMAGE:$TAG@$digest"
     ;;
   *)
-    sed -n '2,17p' "$0"
+    sed -n '2,20p' "$0"
     exit 1
     ;;
 esac

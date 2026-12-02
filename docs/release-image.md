@@ -24,9 +24,11 @@ bash scripts/release-image.sh publish <sha from build> # sign in, confirm, push
 
 `build` (about a minute on arm64):
 
-1. Exports the commit with `git archive` (the files the workflow's checkout sees) and builds it as the workflow does:
-   the `Dockerfile` of the repository, no build arguments, `linux/arm64`, buildx with the `docker-container` driver,
-   provenance `mode=min`, tag `dfxswiss/wallet-api:<sha>`, into the local image store.
+1. Checks the commit out into a temporary clean worktree (what the workflow's checkout sees) and builds it as the
+   workflow does: the `Dockerfile` of the repository, no build arguments, `linux/arm64`, buildx with the
+   `docker-container` driver, provenance `mode=min`, tag `dfxswiss/wallet-api:<sha>`, into the local image store.
+   Because the context is a git checkout, buildx records the repository and the commit (`vcs:source`, `vcs:revision`)
+   in the provenance of the image.
 2. Checks the image: platform `linux/arm64`; a throwaway Postgres 16 with the roles `wallet_api` and `wallet_sync`
    and one login in each (as `docs/sync-service.md` describes for the infrastructure); wallet-api with
    `ENVIRONMENT=prd`, migrations as the schema owner, the API as the `wallet_api` login: `/v1/wallet/health` 200 and
@@ -43,7 +45,8 @@ bash scripts/release-image.sh publish <sha from build> # sign in, confirm, push
    that the code is the same, confirm with the Docker Hub account that may write `dfxswiss/wallet-api`. This is the
    only click. The code is valid for a few minutes; if it expires, run `publish` again.
 3. Asks you to type the first 12 characters of the commit. Anything else publishes nothing.
-4. `docker push dfxswiss/wallet-api:<sha>`, checks that the pushed digest is the checked image ID, then
+4. `docker push dfxswiss/wallet-api:<sha>`, checks that the pushed digest is the checked image ID and that its
+   provenance names `<sha>`, then
    `docker buildx imagetools create --tag dfxswiss/wallet-api:latest dfxswiss/wallet-api:<sha>` (the promote step of
    the workflow), prints both digests and the line for the PRD stack, `dfxswiss/wallet-api:latest@sha256:<digest>`,
    and logs out.
@@ -55,5 +58,18 @@ The workflow also told the infrastructure about the new digest (`image-published
 `infrastructure/dfxcoreprd/wallet-api/`) for both `wallet-api` and `wallet-sync`. The roles `wallet_api` and
 `wallet_sync` and their logins must exist on the PRD database before the first start of an image that contains the
 migration `SyncJobState` (`docs/sync-service.md`, "Database roles").
+
+## Which commit runs
+
+wallet-api has no `/version` endpoint. The commit of a running container is read from its image digest:
+
+```bash
+docker inspect wallet-api --format '{{.Config.Image}}'   # on the host: dfxswiss/wallet-api:latest@sha256:<digest>
+docker buildx imagetools inspect dfxswiss/wallet-api@sha256:<digest> --format '{{json .Provenance}}' \
+  | jq -r '[.. | objects | .["vcs:revision"]? // empty] | first'   # the commit
+```
+
+The tag `dfxswiss/wallet-api:<sha>` of that commit has the same digest
+(`docker buildx imagetools inspect dfxswiss/wallet-api:<sha>`).
 
 Once GitHub Actions run again, the workflow publishes as before and this is not needed.
