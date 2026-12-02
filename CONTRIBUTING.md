@@ -67,8 +67,10 @@ There is no GitHub check for them; without a passing run the pull request is not
 - `npm run test:sync` passes (needs `SYNC_TEST_DATABASE_URL`, see [docs/sync-service.md](docs/sync-service.md)): the
   database tests of the sync service, of sending through the database, and of the price routes, among them the grants
   of the two database roles, and 100 % coverage of their modules.
+- `npm run test:spark` passes (needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and grants,
+  and 100 % coverage of `src/spark/` and the Spark migration.
 
-The A38 job inventory (`.github/a38.json`) covers only the first four, which need no database; the last two are
+The A38 job inventory (`.github/a38.json`) covers only the first four, which need no database; the last three are
 required all the same.
 
 Reviews follow [REVIEW.md](REVIEW.md).

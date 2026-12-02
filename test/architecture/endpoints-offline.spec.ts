@@ -14,6 +14,8 @@ import {
   signedHex,
   spendableUtxo,
 } from '../bitcoin-service.fixtures';
+import { decodeSparkAddress } from '../../src/addresses/spark-address';
+import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { KNOWN_ENDPOINT_VIOLATIONS } from './known-violations';
 import { NetworkGuard } from './network-guard';
@@ -46,6 +48,14 @@ import { TestAuthenticator } from './test-authenticator';
 
 const ACCOUNT_ID = '00000000-0000-4000-8000-0000000000a1';
 
+// Spark rows the cases below act on, stored directly in the database before the cases run.
+const SPARK_IDENTITY = (decodeSparkAddress(VALID_SPARK_ADDRESS) as { identityPublicKey: string }).identityPublicKey;
+const SPARK_ANSWERED_REQUEST = '00000000-0000-4000-8000-0000000005a1';
+const SPARK_REFUSED_REQUEST = '00000000-0000-4000-8000-0000000005a2';
+const SPARK_RECEIVE = '00000000-0000-4000-8000-0000000005b1';
+const SPARK_SEND = '00000000-0000-4000-8000-0000000005c1';
+const SPARK_REFUSED_SEND = '00000000-0000-4000-8000-0000000005c2';
+
 /** A regtest account key (tpub) for the descriptor case, from a fixed seed. */
 const DESCRIPTOR_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 1), { private: 0x04358394, public: 0x043587cf }).derive(
   "m/84'/1'/0'",
@@ -69,7 +79,7 @@ type Case = {
   route: string;
   /** What this case calls, for the failure message. */
   label: string;
-  method: 'GET' | 'POST' | 'PUT';
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE';
   path: string;
   /** Session of the test account (`true`) or of the account whose passkey the revoke cases revoke. */
   session?: boolean | 'revoker';
@@ -304,6 +314,120 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/lightning-address/alice@lightning.example',
     },
 
+    // Spark (spark family): the device's session, its sign requests, and the requests the sync service carries out.
+    // The cases run in this order; the session ends last, so the sign requests are polled on a live session.
+    {
+      route: 'PUT /v1/wallet/spark/session',
+      label: 'Spark session start',
+      status: 200,
+      method: 'PUT',
+      path: '/v1/wallet/spark/session',
+      session: true,
+      json: { identityPublicKey: SPARK_IDENTITY },
+    },
+    {
+      route: 'GET /v1/wallet/spark/state',
+      label: 'Spark state',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/spark/state',
+      session: true,
+    },
+    {
+      route: 'GET /v1/wallet/spark/sign-requests',
+      label: 'Spark sign requests',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/spark/sign-requests',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/spark/sign-requests/:id/answer',
+      label: 'Spark sign request answer',
+      status: 204,
+      method: 'POST',
+      path: `/v1/wallet/spark/sign-requests/${SPARK_ANSWERED_REQUEST}/answer`,
+      session: true,
+      json: { answer: { signature: '00' } },
+    },
+    {
+      route: 'POST /v1/wallet/spark/sign-requests/:id/refusal',
+      label: 'Spark sign request refusal',
+      status: 204,
+      method: 'POST',
+      path: `/v1/wallet/spark/sign-requests/${SPARK_REFUSED_REQUEST}/refusal`,
+      session: true,
+      json: { code: 'policy' },
+    },
+    {
+      route: 'GET /v1/wallet/spark/payments',
+      label: 'Spark payments',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/spark/payments',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/spark/receive',
+      label: 'Spark receive request',
+      status: 201,
+      method: 'POST',
+      path: '/v1/wallet/spark/receive',
+      session: true,
+      json: { method: 'bolt11', amountSats: 1000 },
+    },
+    {
+      route: 'GET /v1/wallet/spark/receive/:id',
+      label: 'Spark receive status',
+      status: 200,
+      method: 'GET',
+      path: `/v1/wallet/spark/receive/${SPARK_RECEIVE}`,
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/spark/send',
+      label: 'Spark send request',
+      status: 201,
+      method: 'POST',
+      path: '/v1/wallet/spark/send',
+      session: true,
+      json: { destination: VALID_SPARK_ADDRESS, amountSats: 1000 },
+    },
+    {
+      route: 'GET /v1/wallet/spark/send/:id',
+      label: 'Spark send status',
+      status: 200,
+      method: 'GET',
+      path: `/v1/wallet/spark/send/${SPARK_SEND}`,
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/spark/send/:id/signature',
+      label: 'Spark send signature',
+      status: 201,
+      method: 'POST',
+      path: `/v1/wallet/spark/send/${SPARK_SEND}/signature`,
+      session: true,
+      json: { signature: { type: 'transfer', signed: {} } },
+    },
+    {
+      route: 'POST /v1/wallet/spark/send/:id/refusal',
+      label: 'Spark send refusal',
+      status: 201,
+      method: 'POST',
+      path: `/v1/wallet/spark/send/${SPARK_REFUSED_SEND}/refusal`,
+      session: true,
+      json: { code: 'user-declined' },
+    },
+    {
+      route: 'DELETE /v1/wallet/spark/session',
+      label: 'Spark session end',
+      status: 204,
+      method: 'DELETE',
+      path: '/v1/wallet/spark/session',
+      session: true,
+    },
+
     // ENS (evm family).
     {
       route: 'GET /v1/wallet/ens/address',
@@ -401,6 +525,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     token = app.get(SessionService).issue(ACCOUNT_ID);
     await storeSyncedChain(dataSource);
     submitBody = await storeSignedPayment(dataSource);
+    await storeSparkRows(dataSource);
     await registerPasskey(signer);
     revokerToken = await registerPasskey(revoked);
     guard.take();
@@ -532,6 +657,39 @@ export function registeredRoutes(app: INestApplication): string[] {
     }
   }
   return [...routes].sort();
+}
+
+/**
+ * Stores what the Spark cases act on: the account's Spark address, a live session, two pending sign requests, a
+ * receive request, and a send whose package the sync service has prepared.
+ */
+async function storeSparkRows(dataSource: DataSource): Promise<void> {
+  await dataSource.query(`INSERT INTO passkey_address (wallet_account_id, chain, address) VALUES ($1, 'spark', $2)`, [
+    ACCOUNT_ID,
+    VALID_SPARK_ADDRESS,
+  ]);
+  await dataSource.query(`INSERT INTO spark_session (wallet_account_id, identity_public_key) VALUES ($1, $2)`, [
+    ACCOUNT_ID,
+    SPARK_IDENTITY,
+  ]);
+  for (const id of [SPARK_ANSWERED_REQUEST, SPARK_REFUSED_REQUEST]) {
+    await dataSource.query(
+      `INSERT INTO spark_sign_request (id, wallet_account_id, job, signer, method, request, expires_at)
+       VALUES ($1, $2, 'claim', 'spark', 'prepareClaim', '{}', now() + interval '1 hour')`,
+      [id, ACCOUNT_ID],
+    );
+  }
+  await dataSource.query(
+    `INSERT INTO spark_receive_request (id, wallet_account_id, method, amount_sats) VALUES ($1, $2, 'bolt11', 1000)`,
+    [SPARK_RECEIVE, ACCOUNT_ID],
+  );
+  for (const id of [SPARK_SEND, SPARK_REFUSED_SEND]) {
+    await dataSource.query(
+      `INSERT INTO spark_send_request (id, wallet_account_id, destination, amount_sats, status, package, prepared_at, expires_at)
+       VALUES ($1, $2, $3, 1000, 'prepared', '{}', now(), now() + interval '1 hour')`,
+      [id, ACCOUNT_ID, VALID_SPARK_ADDRESS],
+    );
+  }
 }
 
 /**

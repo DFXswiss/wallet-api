@@ -15,7 +15,9 @@ Owner decision of 2026-12-01:
 - **The Breez SDK runs in the sync service**, not on the device: one SDK instance per wallet, built with
   `SdkBuilder.newWithSigner(config, breezSigner, sparkSigner)` in the SDK's server mode (`defaultServerConfig`), its
   state in Postgres. Only the sync service talks to the Spark operators, the Spark service provider (SSP), Breez, and
-  DFX's own Esplora server.
+  DFX's own chain data. As built in S2, the SDK's chain service answers tip and fee rates from the rows the Bitcoin
+  part of the sync service keeps (DFX's Electrum) and refuses every other lookup, so on-chain deposits and withdrawals
+  stay off; see the S2 row of section 7.
 - **The device signs.** The two signers the SDK gets are proxies: every signer call becomes a row, the device reads it
   through wallet-api, checks it, signs locally and writes the answer through wallet-api. The device signs with
   `defaultExternalSigners(mnemonic, null, 'mainnet', 1)` of the SDK's WebAssembly, which only computes; step S3
@@ -202,17 +204,31 @@ The device also never signs a DFX login text with a Spark key (`isDfxLoginText`,
 These steps follow step 1 of the migration plan (the sync service skeleton) and run after the Bitcoin steps. Each is
 one pull request; Spark stays off until the owner switches it on.
 
-| Step | Repository        | Content                                                                                                                                                                                                                                                             |
-| ---- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| S1   | wallet-api        | Tables `spark_session`, `spark_sign_request`, `spark_payment`, `spark_receive_request`, `spark_send_request`; routes for the device (sign requests by long-poll, answers, balance, history, receive, send), database only, behind `families.spark`                  |
-| S2   | wallet-api (sync) | Spark job in the sync service: the SDK in server mode with Postgres storage, the signer proxies, sync and claim while a device session is live, client-signed sends, own Esplora as chain service, prices from `price_quote`, the LNURL client with the SSRF checks |
-| S3   | packages          | The device signer of `@dfx.swiss/wallet`: `defaultExternalSigners`, the checks of section 6, the wallet-api client; the on-device `SparkWallet` of #275 is replaced. A test proves that the device opens no connection other than wallet-api                        |
-| S4   | packages, app     | `useSparkWallet` and the Spark screens of the app                                                                                                                                                                                                                   |
-| S5   | DFXServer/server  | Breez API key and Spark settings for the sync container only                                                                                                                                                                                                        |
-| S6   | wallet-api        | Live STG test, then switching on, both only after the owner's decision                                                                                                                                                                                              |
+| Step | Repository        | Content                                                                                                                                                                                                                                                                |
+| ---- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| S1   | wallet-api        | Tables `spark_session`, `spark_sign_request`, `spark_payment`, `spark_receive_request`, `spark_send_request`; routes for the device (sign requests by long-poll, answers, balance, history, receive, send), database only, behind `families.spark`                     |
+| S2   | wallet-api (sync) | Spark job in the sync service: the SDK in server mode with Postgres storage, the signer proxies, sync and claim while a device session is live, client-signed sends, own chain data as chain service, prices from `price_quote`, the LNURL client with the SSRF checks |
+| S3   | packages          | The device signer of `@dfx.swiss/wallet`: `defaultExternalSigners`, the checks of section 6, the wallet-api client; the on-device `SparkWallet` of #275 is replaced. A test proves that the device opens no connection other than wallet-api                           |
+| S4   | packages, app     | `useSparkWallet` and the Spark screens of the app                                                                                                                                                                                                                      |
+| S5   | DFXServer/server  | Breez API key and Spark settings for the sync container only                                                                                                                                                                                                           |
+| S6   | wallet-api        | Live STG test, then switching on, both only after the owner's decision                                                                                                                                                                                                 |
 
 The measurement of section 4 that is still open is part of S2's acceptance: a transfer and its claim over the database
 path with the device delay of the target.
+
+**What S2 delivers (wallet-api#38) and what stays open before Spark is switched on.** S2 is stricter than the row
+above in three points, on purpose:
+
+- **Chain service:** tip and fee rates from `btc_chain_tip` and `btc_fee_estimate` (DFX's Electrum through the Bitcoin
+  part of the sync service), not from an Esplora server; address and transaction lookups and broadcasts are refused,
+  so Spark's on-chain deposits and withdrawals stay off. Switching them on needs those lookups served from the sync
+  service's own Electrum first.
+- **LNURL and Lightning addresses:** refused as send destinations (wallet-api accepts a Spark address or a BOLT11
+  invoice only), and the SDK's LNURL client refuses every call. A resolver with the SSRF checks in the sync service is
+  open; until then a Lightning address can be paid only with a BOLT11 invoice obtained for it first.
+- **Prices:** the SDK's fiat service refuses every call; fiat rates for Spark from `price_quote` are open.
+
+These open items, and the measurement above, block switching Spark on; they do not block merging S2 while Spark is off.
 
 ## 8. Reproducing the measurements
 

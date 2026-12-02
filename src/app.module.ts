@@ -20,6 +20,7 @@ import { OutboundModule } from './outbound/outbound.module';
 import { PasskeyModule } from './passkey/passkey.module';
 import { PricesModule } from './prices/prices.module';
 import { ProxyModule } from './proxy/proxy.module';
+import { SparkModule } from './spark/spark.module';
 import { WalletModule } from './wallet/wallet.module';
 
 @Module({
@@ -59,6 +60,7 @@ import { WalletModule } from './wallet/wallet.module';
     PricesModule,
     LnurlModule,
     EnsModule,
+    SparkModule,
   ],
 })
 export class AppModule {}

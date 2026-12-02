@@ -1,0 +1,787 @@
+import type { SdkInstance, SdkPayment, SparkSdkLoader } from '../../../src/sync/spark/sdk-port';
+import {
+  LOGIN_METHOD,
+  SignBridge,
+  SignJob,
+  SignRefusedError,
+  SignStoppedError,
+  SignTimeoutError,
+} from '../../../src/sync/spark/sign-bridge';
+import { SparkChainService, sparkFiatService, sparkLnurlClient } from '../../../src/sync/spark/spark-chain-service';
+import type { SparkSyncConfig } from '../../../src/sync/spark/spark-config';
+import type { SendRequest, SparkSyncStore } from '../../../src/sync/spark/spark-store';
+import {
+  Limiter,
+  SPARK_MAX_PAYMENT_PAGES,
+  SPARK_PAYMENTS_PER_PAGE,
+  SPARK_REOPEN_AFTER_MS,
+  SparkWallets,
+  sparkErrorCode,
+  toStoredPayment,
+} from '../../../src/sync/spark/spark-wallets';
+import { MemoryLogger } from '../support/fakes';
+
+const A = '00000000-0000-4000-8000-0000000000a1';
+const B = '00000000-0000-4000-8000-0000000000b2';
+const ID_A = `02${'aa'.repeat(32)}`;
+const ID_B = `03${'bb'.repeat(32)}`;
+const NOW = 1_800_000_000_000;
+
+const CONFIG: Extract<SparkSyncConfig, { enabled: true }> = {
+  enabled: true,
+  apiKey: 'breez-key',
+  storage: { kind: 'postgres', url: 'postgres://spark@db/spark' },
+  sessionLiveSeconds: 60,
+  sessionIntervalMs: 5000,
+  syncIntervalMs: 30000,
+  requestIntervalMs: 2000,
+  signTimeoutMs: 60000,
+  loginSignTimeoutMs: 30000,
+  packageLifetimeMs: 300000,
+  requestTimeoutMs: 600000,
+  maxParallelOpens: 4,
+};
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+type Signers = { spark: Record<string, (...args: unknown[]) => Promise<unknown>> };
+type FakeSdk = { [K in keyof SdkInstance]: jest.Mock } & { signers?: Signers };
+
+/** An SDK whose operations ask the device to sign once, like the real one, so the label of each request shows. */
+function fakeSdk(identity: string): FakeSdk {
+  const sdk = {} as FakeSdk;
+  const signing = <T>(value: T) =>
+    jest.fn(async () => {
+      await sdk.signers?.spark.signFrost('x');
+      return value;
+    });
+  Object.assign(sdk, {
+    getInfo: jest.fn(async () => ({ identityPubkey: identity.toUpperCase(), balanceSats: 2500n })),
+    syncWallet: signing({}),
+    listPayments: jest.fn(async () => ({ payments: [payment()] })),
+    receivePayment: signing({ paymentRequest: 'lnbc1' }),
+    prepareSendPayment: signing({ prepared: true }),
+    buildUnsignedTransferPackage: jest.fn(async () => ({
+      type: 'transfer',
+      prepareTransfer: { transferId: 't1', receiverPublicKey: [2] },
+      amountSat: 1000,
+      feeSat: 3,
+      target: { type: 'spark', address: 'spark1x' },
+    })),
+    publishSignedTransferPackage: jest.fn(async () => ({ type: 'paymentSent', payment: payment({ id: 'sent' }) })),
+    updateUserSettings: jest.fn(async () => undefined),
+    disconnect: jest.fn(async () => undefined),
+  });
+  return sdk;
+}
+
+function payment(overrides: Partial<SdkPayment> = {}): SdkPayment {
+  return {
+    id: 'p1',
+    paymentType: 'receive',
+    status: 'completed',
+    amount: 1000n,
+    fees: 0n,
+    timestamp: 1_700_000_000,
+    method: 'lightning',
+    details: {
+      type: 'lightning',
+      description: 'tea',
+      invoice: 'lnbc1',
+      destinationPubkey: 'dd',
+      htlcDetails: { paymentHash: 'hh', preimage: 'SECRET' },
+    },
+    ...overrides,
+  };
+}
+
+type FakeStore = { [K in keyof SparkSyncStore]: jest.Mock };
+
+function setup(
+  options: {
+    sessions?: { accountId: string; identityPublicKey: string }[];
+    storage?: typeof CONFIG.storage;
+    maxParallelOpens?: number;
+  } = {},
+) {
+  const sdks = new Map<string, FakeSdk>([
+    [ID_A, fakeSdk(ID_A)],
+    [ID_B, fakeSdk(ID_B)],
+  ]);
+  const builder = {
+    signers: [] as Signers[],
+    withChainService: jest.fn(),
+    withFiatService: jest.fn(),
+    withLnurlClient: jest.fn(),
+    withStorageBackend: jest.fn(),
+    withDefaultStorage: jest.fn(),
+    build: jest.fn(),
+  };
+  const identities: string[] = [];
+  for (const method of ['withChainService', 'withFiatService', 'withLnurlClient', 'withStorageBackend'] as const) {
+    builder[method].mockImplementation(() => builder);
+  }
+  builder.withDefaultStorage.mockImplementation(async () => builder);
+  builder.build.mockImplementation(async () => {
+    const sdk = sdks.get(identities.shift() ?? ID_A) as FakeSdk;
+    sdk.signers = builder.signers.at(-1);
+    return sdk;
+  });
+  const configs: Record<string, unknown>[] = [];
+  const module = {
+    defaultServerConfig: jest.fn((network: string) => {
+      const config: Record<string, unknown> = { network, useDefaultExternalInputParsers: true };
+      configs.push(config);
+      return config;
+    }),
+    defaultPostgresStorageConfig: jest.fn((url: string) => ({ connectionString: url })),
+    postgresStorage: jest.fn((config: unknown) => ({ postgres: config })),
+    SdkBuilder: {
+      newWithSigner: jest.fn((_config: unknown, _breez: unknown, spark: Signers['spark']) => {
+        builder.signers.push({ spark });
+        return builder;
+      }),
+    },
+  };
+  const loader = { load: jest.fn(async () => module) };
+  const store: FakeStore = {
+    liveSessions: jest.fn(async () => options.sessions ?? [{ accountId: A, identityPublicKey: ID_A }]),
+    setWalletState: jest.fn(async () => undefined),
+    upsertPayments: jest.fn(async () => undefined),
+    finalPaymentIds: jest.fn(async () => new Set<string>()),
+    pendingPaymentIds: jest.fn(async () => new Set<string>()),
+    openReceives: jest.fn(async () => []),
+    finishReceive: jest.fn(async () => undefined),
+    openSends: jest.fn(async () => []),
+    prepareSend: jest.fn(async () => undefined),
+    claimPublish: jest.fn(async () => true),
+    publishedSend: jest.fn(async () => undefined),
+    failSend: jest.fn(async () => undefined),
+    unknownSend: jest.fn(async () => undefined),
+    interruptedPublishes: jest.fn(async () => undefined),
+    settleSends: jest.fn(async () => undefined),
+    expireRequests: jest.fn(async () => undefined),
+  };
+  const labels: { account: string; job: SignJob; method: string }[] = [];
+  const bridge = {
+    call: jest.fn(async (account: string, job: SignJob, _signer: string, method: string) => {
+      labels.push({ account, job, method });
+      return {};
+    }),
+  };
+  const chain = {} as SparkChainService;
+  const clock = { now: NOW };
+  const log = new MemoryLogger();
+  const wallets = new SparkWallets({
+    config: {
+      ...CONFIG,
+      storage: options.storage ?? CONFIG.storage,
+      maxParallelOpens: options.maxParallelOpens ?? CONFIG.maxParallelOpens,
+    },
+    loader: loader as unknown as SparkSdkLoader,
+    bridge: bridge as unknown as SignBridge,
+    store: store as unknown as SparkSyncStore,
+    chain,
+    log,
+    now: () => clock.now,
+  });
+  return {
+    wallets,
+    store,
+    module,
+    configs,
+    builder,
+    loader,
+    sdks,
+    clock,
+    log,
+    labels,
+    chain,
+    /** The identities the next builds answer, in order (ID_A once the list is empty). */
+    identities,
+  };
+}
+
+describe('sparkErrorCode and toStoredPayment', () => {
+  it.each([
+    [new SignRefusedError('policy'), 'signer-refused'],
+    [new SignTimeoutError(), 'signer-timeout'],
+    [new SignStoppedError(), 'stopped'],
+    [new Error('Insufficient funds'), 'insufficient-funds'],
+    [new Error('Amount is below the minimum of 330 sats'), 'below-minimum'],
+    [new Error('quote expired'), 'expired'],
+    [new Error('Invalid input'), 'invalid-destination'],
+    ['unsupported thing', 'invalid-destination'],
+    [new Error('boom at spark1qqq'), 'unknown'],
+  ])('classifies %p as %s without keeping its text', (error, code) => {
+    expect(sparkErrorCode(error)).toBe(code);
+  });
+
+  it('keeps what the wallet shows and never the preimage', () => {
+    const stored = toStoredPayment(payment());
+    expect(stored).toEqual({
+      id: 'p1',
+      direction: 'receive',
+      method: 'lightning',
+      status: 'completed',
+      amountSats: 1000,
+      feeSats: 0,
+      paidAt: new Date(1_700_000_000_000),
+      details: { type: 'lightning', description: 'tea', invoice: 'lnbc1', destinationPubkey: 'dd', paymentHash: 'hh' },
+    });
+    expect(JSON.stringify(stored)).not.toContain('SECRET');
+  });
+
+  it('copes with payments without details or fees', () => {
+    expect(
+      toStoredPayment({ ...payment(), details: undefined, fees: undefined as unknown as bigint, amount: 5 }),
+    ).toMatchObject({
+      amountSats: 5,
+      feeSats: 0,
+      details: { type: 'unknown' },
+    });
+    expect(
+      toStoredPayment({ ...payment(), details: { type: 'withdraw', txId: 't', htlcDetails: { paymentHash: 1 } } })
+        .details,
+    ).toEqual({ type: 'withdraw', txId: 't' });
+  });
+});
+
+describe('Limiter', () => {
+  it('runs at most the given number of tasks at once, the others in order', async () => {
+    const limiter = new Limiter(1);
+    const first = deferred();
+    const order: string[] = [];
+    const a = limiter.run(async () => {
+      order.push('a');
+      await first.promise;
+    });
+    const b = limiter.run(async () => {
+      order.push('b');
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(order).toEqual(['a']);
+    first.resolve();
+    await Promise.all([a, b]);
+    expect(order).toEqual(['a', 'b']);
+    await expect(limiter.run(async () => 'c')).resolves.toBe('c');
+  });
+});
+
+describe('SparkWallets sessions', () => {
+  it('opens the wallet in server mode with proxy signers, own chain service, no outside lookups, Postgres storage and private mode', async () => {
+    const { wallets, store, module, configs, builder, sdks, chain } = setup();
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(module.defaultServerConfig).toHaveBeenCalledWith('mainnet');
+    expect(configs[0]).toEqual({
+      network: 'mainnet',
+      apiKey: 'breez-key',
+      useDefaultExternalInputParsers: false,
+      externalInputParsers: [],
+    });
+    expect(builder.withChainService).toHaveBeenCalledWith(chain);
+    expect(builder.withFiatService).toHaveBeenCalledWith(sparkFiatService);
+    expect(builder.withLnurlClient).toHaveBeenCalledWith(sparkLnurlClient);
+    expect(module.postgresStorage).toHaveBeenCalledWith({ connectionString: 'postgres://spark@db/spark' });
+    expect(builder.withDefaultStorage).not.toHaveBeenCalled();
+    expect(sdks.get(ID_A)?.updateUserSettings).toHaveBeenCalledWith({ sparkPrivateModeEnabled: true });
+    expect(store.interruptedPublishes).toHaveBeenCalledWith(A);
+    expect(store.setWalletState.mock.calls).toEqual([
+      [A, { status: 'connecting' }],
+      [A, { status: 'ready' }],
+    ]);
+    expect(wallets.openAccounts).toEqual([A]);
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(module.SdkBuilder.newWithSigner).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the SDK state of each identity in its own directory when storage is a directory', async () => {
+    const { wallets, builder } = setup({ storage: { kind: 'directory', path: '/var/lib/spark' } });
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(builder.withDefaultStorage).toHaveBeenCalledWith(`/var/lib/spark/${ID_A}`);
+  });
+
+  it('labels the operator login during an open as the session', async () => {
+    const { wallets, builder, labels } = setup();
+    builder.build.mockImplementationOnce(async () => {
+      await builder.signers[0].spark[LOGIN_METHOD]('challenge');
+      await builder.signers[0].spark.signFrost('x');
+      const sdk = fakeSdk(ID_A);
+      sdk.signers = builder.signers[0];
+      return sdk;
+    });
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(labels.map((label) => label.job)).toEqual([
+      { job: 'session', jobRef: null },
+      { job: 'session', jobRef: null },
+    ]);
+  });
+
+  it('refuses an SDK whose identity is not the session identity, and tries again only after a while', async () => {
+    const { wallets, store, sdks, clock, identities, log } = setup();
+    identities.push(ID_B);
+    sdks.get(ID_B)?.disconnect.mockRejectedValueOnce(new Error('already closed'));
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(sdks.get(ID_B)?.disconnect).toHaveBeenCalled();
+    expect(store.setWalletState).toHaveBeenLastCalledWith(A, { status: 'failed', errorCode: 'identity-mismatch' });
+    expect(log.messages('warn')).toEqual(['spark wallet did not open']);
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([]);
+    clock.now += SPARK_REOPEN_AFTER_MS;
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([A]);
+  });
+
+  it('reports a wallet that did not open with a code, even if the SDK never started or the state cannot be stored', async () => {
+    const { wallets, store, loader, log } = setup();
+    loader.load.mockRejectedValueOnce(new SignTimeoutError());
+    store.setWalletState.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('db down'));
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(store.setWalletState).toHaveBeenLastCalledWith(A, { status: 'failed', errorCode: 'signer-timeout' });
+    expect(log.messages('warn')).toEqual(['spark wallet did not open', 'spark wallet state not stored']);
+  });
+
+  it('closes a wallet whose session ended or changed identity, once, and also when closing fails', async () => {
+    const sessions = [
+      { accountId: A, identityPublicKey: ID_A },
+      { accountId: B, identityPublicKey: ID_B },
+    ];
+    const { wallets, store, sdks, identities, log } = setup({ sessions });
+    store.liveSessions.mockResolvedValueOnce([sessions[0]]);
+    await wallets.reconcile();
+    await wallets.idle();
+    identities.push(ID_B);
+    store.liveSessions.mockResolvedValueOnce([sessions[1]]).mockResolvedValueOnce([sessions[1]]);
+    await wallets.reconcile();
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([B]);
+    expect(sdks.get(ID_A)?.disconnect).toHaveBeenCalledTimes(1);
+    expect(store.setWalletState.mock.calls.filter((call) => call[1].status === 'closed')).toEqual([
+      [A, { status: 'closed' }],
+    ]);
+    sdks.get(ID_B)?.disconnect.mockRejectedValueOnce(new Error('gone'));
+    store.setWalletState.mockRejectedValueOnce(new Error('db down'));
+    await wallets.closeAll();
+    expect(wallets.openAccounts).toEqual([]);
+    expect(log.messages('warn')).toEqual(['spark wallet did not close cleanly', 'spark wallet state not stored']);
+  });
+
+  it('opens several wallets side by side, at most as many as allowed, and skips one whose session ended while it waited', async () => {
+    const sessions = [
+      { accountId: A, identityPublicKey: ID_A },
+      { accountId: B, identityPublicKey: ID_B },
+    ];
+    const { wallets, store, builder, loader, module } = setup({ sessions, maxParallelOpens: 1 });
+    const firstLoad = deferred();
+    loader.load.mockImplementationOnce(async () => {
+      await firstLoad.promise;
+      return module;
+    });
+    await wallets.reconcile();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(loader.load).toHaveBeenCalledTimes(1);
+    store.liveSessions.mockResolvedValueOnce([sessions[0]]);
+    await wallets.reconcile();
+    firstLoad.resolve();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([A]);
+    expect(builder.build).toHaveBeenCalledTimes(1);
+    expect(store.setWalletState.mock.calls.filter((call) => call[0] === B)).toEqual([]);
+  });
+
+  it('closes a wallet whose session ended while it opened, after the open, without marking it ready', async () => {
+    const { wallets, store, builder, sdks } = setup();
+    const build = deferred();
+    builder.build.mockImplementationOnce(async () => {
+      await build.promise;
+      return sdks.get(ID_A);
+    });
+    await wallets.reconcile();
+    await new Promise((resolve) => setImmediate(resolve));
+    store.liveSessions.mockResolvedValueOnce([]);
+    await wallets.reconcile();
+    build.resolve();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([]);
+    expect(sdks.get(ID_A)?.disconnect).toHaveBeenCalled();
+    expect(store.setWalletState.mock.calls).toEqual([
+      [A, { status: 'connecting' }],
+      [A, { status: 'closed' }],
+    ]);
+  });
+
+  it('writes nothing for a wallet whose session ended while its open failed', async () => {
+    const { wallets, store, loader } = setup();
+    const load = deferred();
+    loader.load.mockImplementationOnce(async () => {
+      await load.promise;
+      throw new Error('down');
+    });
+    await wallets.reconcile();
+    await new Promise((resolve) => setImmediate(resolve));
+    store.liveSessions.mockResolvedValueOnce([]);
+    await wallets.reconcile();
+    load.resolve();
+    await wallets.idle();
+    expect(store.setWalletState.mock.calls).toEqual([[A, { status: 'connecting' }]]);
+  });
+});
+
+describe('SparkWallets jobs', () => {
+  async function opened(options: Parameters<typeof setup>[0] = {}) {
+    const context = setup(options);
+    await context.wallets.reconcile();
+    await context.wallets.idle();
+    context.store.setWalletState.mockClear();
+    context.labels.length = 0;
+    return { ...context, sdk: context.sdks.get(ID_A) as FakeSdk };
+  }
+
+  it('syncs as a claim job and stores balance, payments and the outcome of unsettled sends', async () => {
+    const { wallets, store, sdk, labels } = await opened();
+    await wallets.syncAll();
+    await wallets.idle();
+    expect(labels).toEqual([{ account: A, job: { job: 'claim', jobRef: null }, method: 'signFrost' }]);
+    expect(sdk.listPayments).toHaveBeenCalledWith({ offset: 0, limit: SPARK_PAYMENTS_PER_PAGE, sortAscending: false });
+    expect(store.upsertPayments).toHaveBeenCalledWith(A, [toStoredPayment(payment())]);
+    expect(store.settleSends).toHaveBeenCalledWith(A);
+    expect(store.setWalletState).toHaveBeenCalledWith(A, { status: 'ready', balanceSats: 2500 });
+  });
+
+  /** A payment history of the SDK (newest first) and a store that remembers what was stored, final or pending. */
+  function history(context: Awaited<ReturnType<typeof opened>>, count: number) {
+    const { sdk, store } = context;
+    const all = Array.from({ length: count }, (_, index) => payment({ id: `h${index}` }));
+    sdk.listPayments.mockImplementation(async ({ offset, limit }: { offset: number; limit: number }) => ({
+      payments: all.slice(offset, offset + limit),
+    }));
+    const final = new Set<string>();
+    const pending = new Set<string>();
+    store.upsertPayments.mockImplementation(async (_account: string, rows: { id: string; status: string }[]) => {
+      for (const row of rows) {
+        (row.status === 'pending' ? pending : final).add(row.id);
+        (row.status === 'pending' ? final : pending).delete(row.id);
+      }
+    });
+    store.finalPaymentIds.mockImplementation(
+      async (_account: string, ids: string[]) => new Set(ids.filter((id) => final.has(id))),
+    );
+    store.pendingPaymentIds.mockImplementation(async () => new Set(pending));
+    const offsets = () => {
+      const read = sdk.listPayments.mock.calls.map((call) => call[0].offset);
+      sdk.listPayments.mockClear();
+      return read;
+    };
+    return { all, final, pending, offsets };
+  }
+
+  const PAGE = SPARK_PAYMENTS_PER_PAGE;
+
+  it('stores a long history over several syncs, then reads only the new payments', async () => {
+    const context = await opened();
+    const { offsets } = history(context, PAGE * (SPARK_MAX_PAYMENT_PAGES + 5));
+    const sync = async () => {
+      await context.wallets.syncAll();
+      await context.wallets.idle();
+    };
+    await sync();
+    expect(offsets()).toEqual(Array.from({ length: SPARK_MAX_PAYMENT_PAGES }, (_, page) => page * PAGE));
+    // The newest page is known now; the older history goes on where the first sync stopped, up to its end.
+    await sync();
+    expect(offsets()).toEqual([0, 20, 21, 22, 23, 24, 25].map((page) => page * PAGE));
+    await sync();
+    expect(offsets()).toEqual([0]);
+  });
+
+  it('reads a payment stored as pending again until its status is stored, also beyond the first known page', async () => {
+    const context = await opened();
+    const { all, final, pending, offsets } = history(context, PAGE * 3);
+    all.forEach((entry) => final.add(entry.id));
+    final.delete('h120');
+    pending.add('h120');
+    await context.wallets.syncAll();
+    await context.wallets.idle();
+    // Pages 0 and 1 are known, but the pending payment is on page 2; then the history is complete (empty page 3).
+    expect(offsets()).toEqual([0, PAGE, 2 * PAGE, 3 * PAGE]);
+    expect(final.has('h120')).toBe(true);
+    expect(pending.size).toBe(0);
+  });
+
+  it('logs failed work with a code only and goes on with the next', async () => {
+    const { wallets, sdk, log, store } = await opened();
+    sdk.syncWallet.mockRejectedValueOnce(new Error('connection reset at host'));
+    await wallets.syncAll();
+    await wallets.idle();
+    expect(log.entries.at(-1)).toMatchObject({
+      message: 'spark work failed',
+      fields: { account: A, work: 'claim', code: 'unknown' },
+    });
+    await wallets.syncAll();
+    await wallets.idle();
+    expect(store.setWalletState).toHaveBeenCalledWith(A, { status: 'ready', balanceSats: 2500 });
+  });
+
+  it('queues the same work of a wallet only once, and runs nothing more after the wallet closed', async () => {
+    const { wallets, sdk, store } = await opened();
+    const sync = deferred<unknown>();
+    sdk.syncWallet.mockImplementationOnce(() => sync.promise);
+    await wallets.syncAll();
+    await new Promise((resolve) => setImmediate(resolve));
+    await wallets.syncAll();
+    await wallets.syncAll();
+    store.openReceives.mockResolvedValueOnce([
+      { id: 'r5', accountId: A, method: 'sparkAddress', amountSats: null, description: null },
+    ]);
+    await wallets.requests();
+    store.liveSessions.mockResolvedValue([]);
+    await wallets.reconcile();
+    await wallets.reconcile();
+    await wallets.syncAll();
+    sync.resolve({});
+    await wallets.idle();
+    expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+    expect(sdk.receivePayment).not.toHaveBeenCalled();
+    expect(sdk.disconnect).toHaveBeenCalledTimes(1);
+    expect(store.setWalletState.mock.calls.at(-1)).toEqual([A, { status: 'closed' }]);
+  });
+
+  it('does not let a slow wallet hold up another one, and waits in idle for work queued meanwhile', async () => {
+    const sessions = [
+      { accountId: A, identityPublicKey: ID_A },
+      { accountId: B, identityPublicKey: ID_B },
+    ];
+    const { wallets, sdks, store, identities } = setup({ sessions });
+    identities.push(ID_A, ID_B);
+    await wallets.reconcile();
+    await wallets.idle();
+    const slow = deferred<unknown>();
+    sdks.get(ID_A)?.syncWallet.mockImplementationOnce(() => slow.promise);
+    await wallets.syncAll();
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(store.setWalletState).toHaveBeenCalledWith(B, { status: 'ready', balanceSats: 2500 });
+    expect(store.setWalletState).not.toHaveBeenCalledWith(A, { status: 'ready', balanceSats: 2500 });
+    const idle = wallets.idle();
+    store.openReceives.mockResolvedValueOnce([
+      { id: 'r9', accountId: B, method: 'sparkAddress', amountSats: null, description: null },
+    ]);
+    await wallets.requests();
+    slow.resolve({});
+    await idle;
+    expect(store.finishReceive).toHaveBeenCalledWith('r9', { paymentRequest: 'lnbc1' });
+  });
+
+  it('reads no requests while no wallet is open', async () => {
+    const { wallets, store } = setup();
+    await wallets.requests();
+    expect(store.openReceives).not.toHaveBeenCalled();
+    expect(store.openSends).not.toHaveBeenCalled();
+  });
+
+  it('creates invoices and addresses as receive jobs of the open wallets only, and fails what the SDK refuses', async () => {
+    const { wallets, store, sdk, labels } = await opened();
+    store.openReceives.mockResolvedValue([
+      { id: 'r1', accountId: A, method: 'bolt11', amountSats: 1000, description: 'tea' },
+      { id: 'r2', accountId: A, method: 'bolt11', amountSats: null, description: null },
+      { id: 'r3', accountId: A, method: 'sparkAddress', amountSats: null, description: null },
+    ]);
+    sdk.receivePayment.mockImplementationOnce(async () => {
+      await sdk.signers?.spark.signFrost('x');
+      return { paymentRequest: 'lnbc1000' };
+    });
+    sdk.receivePayment.mockResolvedValueOnce({ paymentRequest: 'lnbc' });
+    sdk.receivePayment.mockRejectedValueOnce(new SignRefusedError('policy'));
+    await wallets.requests();
+    await wallets.idle();
+    expect(store.openReceives).toHaveBeenCalledWith([A]);
+    expect(store.openSends).toHaveBeenCalledWith([A]);
+    expect(labels.map((label) => label.job)).toEqual([{ job: 'receive', jobRef: 'r1' }]);
+    expect(sdk.receivePayment.mock.calls).toEqual([
+      [{ paymentMethod: { type: 'bolt11Invoice', description: 'tea', amountSats: 1000 } }],
+      [{ paymentMethod: { type: 'bolt11Invoice', description: '' } }],
+      [{ paymentMethod: { type: 'sparkAddress' } }],
+    ]);
+    expect(store.finishReceive.mock.calls).toEqual([
+      ['r1', { paymentRequest: 'lnbc1000' }],
+      ['r2', { paymentRequest: 'lnbc' }],
+      ['r3', { errorCode: 'signer-refused' }],
+    ]);
+  });
+
+  const requested = (id: string, destination: string, amountSats: number | null): SendRequest => ({
+    id,
+    accountId: A,
+    destination,
+    amountSats,
+    status: 'requested',
+    package: null,
+    signature: null,
+  });
+
+  it('prepares a package as a send job and stores it encoded with its transfer id, with or without an amount', async () => {
+    const { wallets, store, sdk, labels } = await opened();
+    store.openSends.mockResolvedValue([requested('s1', 'spark1x', 1000), requested('s2', 'lnbc1', null)]);
+    sdk.buildUnsignedTransferPackage.mockResolvedValueOnce({
+      type: 'transfer',
+      prepareTransfer: { transferId: 't1', challenge: new Uint8Array([1]) },
+      amountSat: 1000,
+      feeSat: 3,
+      target: { type: 'lightning', amount: 5n },
+    });
+    sdk.buildUnsignedTransferPackage.mockResolvedValueOnce({ type: 'swap' });
+    await wallets.requests();
+    await wallets.idle();
+    expect(sdk.prepareSendPayment.mock.calls).toEqual([
+      [{ paymentRequest: { type: 'input', input: 'spark1x' }, amount: 1000n }],
+      [{ paymentRequest: { type: 'input', input: 'lnbc1' } }],
+    ]);
+    expect(labels.map((label) => label.job)).toEqual([
+      { job: 'send', jobRef: 's1' },
+      { job: 'send', jobRef: 's2' },
+    ]);
+    expect(store.prepareSend.mock.calls).toEqual([
+      [
+        's1',
+        {
+          package: {
+            type: 'transfer',
+            prepareTransfer: { transferId: 't1', challenge: { $bytes: '01' } },
+            amountSat: 1000,
+            feeSat: 3,
+            target: { type: 'lightning', amount: { $bigint: '5' } },
+          },
+          amountSat: 1000,
+          feeSat: 3,
+          target: { type: 'lightning', amount: { $bigint: '5' } },
+          paymentId: 't1',
+          expiresAt: new Date(NOW + CONFIG.packageLifetimeMs),
+        },
+      ],
+      [
+        's2',
+        {
+          package: { type: 'swap' },
+          amountSat: null,
+          feeSat: null,
+          target: undefined,
+          paymentId: null,
+          expiresAt: new Date(NOW + CONFIG.packageLifetimeMs),
+        },
+      ],
+    ]);
+  });
+
+  it('fails a send the SDK cannot prepare', async () => {
+    const { wallets, store, sdk } = await opened();
+    store.openSends.mockResolvedValue([requested('s1', 'nonsense', null)]);
+    sdk.prepareSendPayment.mockRejectedValueOnce(new Error('Invalid input'));
+    await wallets.requests();
+    await wallets.idle();
+    expect(store.failSend).toHaveBeenCalledWith('s1', 'invalid-destination');
+  });
+
+  const signed = (id: string, signature: unknown = { type: 'transfer', signed: { amount: { $bigint: '7' } } }) => ({
+    id,
+    accountId: A,
+    destination: 'x',
+    amountSats: null,
+    status: 'signed' as const,
+    package: { type: 'transfer', prepareTransfer: { challenge: { $bytes: '01' } } },
+    signature,
+  });
+
+  it('claims a signed package, publishes it decoded once and stores its payment', async () => {
+    const { wallets, store, sdk } = await opened();
+    store.openSends.mockResolvedValue([signed('s1'), signed('s2'), signed('s3')]);
+    sdk.publishSignedTransferPackage.mockResolvedValueOnce({ type: 'paymentSent', payment: payment({ id: 'sent' }) });
+    sdk.publishSignedTransferPackage.mockResolvedValueOnce({
+      type: 'paymentsSent',
+      payments: [payment({ id: 'batch' })],
+    });
+    sdk.publishSignedTransferPackage.mockResolvedValueOnce({ type: 'swapCompleted' });
+    await wallets.requests();
+    await wallets.idle();
+    expect(store.claimPublish.mock.calls).toEqual([['s1'], ['s2'], ['s3']]);
+    expect(sdk.publishSignedTransferPackage.mock.calls[0]).toEqual([
+      {
+        signedPackage: {
+          unsigned: { type: 'transfer', prepareTransfer: { challenge: new Uint8Array([1]) } },
+          signature: { type: 'transfer', signed: { amount: 7n } },
+        },
+      },
+    ]);
+    expect(store.publishedSend.mock.calls).toEqual([
+      ['s1', 'sent'],
+      ['s2', 'batch'],
+      ['s3', null],
+    ]);
+    expect(store.upsertPayments).toHaveBeenCalledTimes(2);
+  });
+
+  it('never publishes a package it could not claim, and fails one that cannot be decoded', async () => {
+    const { wallets, store, sdk } = await opened();
+    store.openSends.mockResolvedValue([signed('s1'), signed('s2', { $bytes: 'zz' })]);
+    store.claimPublish.mockResolvedValueOnce(false);
+    await wallets.requests();
+    await wallets.idle();
+    expect(sdk.publishSignedTransferPackage).not.toHaveBeenCalled();
+    expect(store.failSend).toHaveBeenCalledWith('s2', 'invalid-package');
+    expect(store.claimPublish).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves the outcome of every failed publish unknown, whatever the error says, and never fails it', async () => {
+    const { wallets, store, sdk } = await opened();
+    store.openSends.mockResolvedValue([signed('s1'), signed('s2'), signed('s3'), signed('s4')]);
+    sdk.publishSignedTransferPackage.mockRejectedValueOnce(new Error('Insufficient funds'));
+    sdk.publishSignedTransferPackage.mockRejectedValueOnce(new Error('failed to parse response'));
+    sdk.publishSignedTransferPackage.mockRejectedValueOnce(new Error('transfer expired'));
+    sdk.publishSignedTransferPackage.mockRejectedValueOnce(new Error('connection reset'));
+    await wallets.requests();
+    await wallets.idle();
+    expect(store.unknownSend.mock.calls).toEqual([
+      ['s1', 'insufficient-funds'],
+      ['s2', 'invalid-destination'],
+      ['s3', 'expired'],
+      ['s4', 'unknown'],
+    ]);
+    expect(store.failSend).not.toHaveBeenCalled();
+    expect(store.publishedSend).not.toHaveBeenCalled();
+  });
+});
+
+describe('SparkWallets defaults', () => {
+  it('uses the real clock when none is given', async () => {
+    const context = setup();
+    const wallets = new SparkWallets({
+      config: CONFIG,
+      loader: context.loader as unknown as SparkSdkLoader,
+      bridge: {} as SignBridge,
+      store: context.store as unknown as SparkSyncStore,
+      chain: context.chain,
+      log: context.log,
+    });
+    context.loader.load.mockRejectedValueOnce(new Error('down'));
+    await wallets.reconcile();
+    await wallets.idle();
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(context.loader.load).toHaveBeenCalledTimes(1);
+  });
+});
