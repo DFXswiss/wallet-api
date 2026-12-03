@@ -384,15 +384,18 @@ describe('pricesModule', () => {
     ]);
   });
 
-  it('has no jobs and warns without a source outside prd', async () => {
-    const { value, log } = context({});
+  it.each(['loc', 'dev', 'stg', 'prd'])('has no jobs and warns without a source on %s', async (environment) => {
+    const { value, log } = context({}, environment);
     await expect(pricesModule(value)).toEqual({ jobs: [] });
     expect(log.messages('warn')).toEqual([
       'price sync not configured: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset',
     ]);
   });
 
-  it('refuses to start on prd without a source', () => {
-    expect(() => pricesModule(context({}, 'prd').value)).toThrow('required on prd');
+  it('still refuses one price URL without the other on prd', () => {
+    const quoteOnly = { ...ENV, WALLET_PRICE_HISTORY_URL: undefined };
+    expect(() => pricesModule(context(quoteOnly, 'prd').value)).toThrow(
+      'WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL must be set together',
+    );
   });
 });

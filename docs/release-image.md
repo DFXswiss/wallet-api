@@ -36,7 +36,7 @@ bash scripts/release-image.sh publish <sha from build> # sign in, confirm, push
    every migration of `src/database/migrations.ts` recorded; `/version` (200 must name the commit; 404 is reported,
    wallet-api has no such endpoint today); the start command `sync` as the `wallet_sync` login with `ENVIRONMENT=loc`
    (no chain and no price source needed): `/health` 200 and a successful database job. On `prd` the sync service also
-   needs its chain and price variables, which the PRD stack provides. The containers and the network are removed
+   needs its chain variables, which the PRD stack provides; without price variables it starts without price jobs. The containers and the network are removed
    afterwards.
 3. Prints the size and the image ID and writes the commit and the ID to `$OUT` (default `~/wallet-api-release-out`).
 
