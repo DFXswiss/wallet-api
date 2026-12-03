@@ -15,6 +15,7 @@ jobs:
   bot-author:
     name: Release PR from the bot
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Reject any author other than github-actions[bot]
         env:

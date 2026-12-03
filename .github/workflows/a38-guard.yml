@@ -33,7 +33,7 @@ concurrency:
 jobs:
   guard:
     name: dfx pr guard
-    runs-on: [self-hosted, dfxci-bot]
+    runs-on: ubuntu-latest
     timeout-minutes: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')) && 45 || 10 }}
     steps:
       - name: dfx pr guard

@@ -258,8 +258,9 @@ curl -s 127.0.0.1:3001/health
 
 ## Tests
 
-Checks run as npm scripts on agent.dfx.swiss, not in GitHub Actions. `npm run test:sync` is required before every
-merge (CONTRIBUTING.md).
+Checks run as npm scripts in GitHub Actions on GitHub-hosted runners (`.github/workflows/wallet-api-ci.yml`).
+`npm run test:sync` is the check "Sync tests" and `npm run test:spark` the check "Spark tests"; both are required before
+every merge (CONTRIBUTING.md).
 
 - `npm test` runs the unit tests of `test/sync/` with the others, without a database.
 - `npm run test:sync` runs them together with the database tests (`*.db-spec.ts`, the proof of the grants) and
