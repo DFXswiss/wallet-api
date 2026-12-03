@@ -50,7 +50,7 @@ export function priceJobs(
     name: QUOTE_JOB,
     intervalMs: QUOTE_INTERVAL_MS,
     run: async () => {
-      const parsed = parseSimplePrice(await client.getJson(config.quoteUrl, config.hosts, QUOTE_MAX_BYTES));
+      const parsed = parseSimplePrice(await client.getJson(config.quoteUrl, config.access, QUOTE_MAX_BYTES));
       const sourceTime = parsed.sourceTime ?? new Date(now());
       await writer.saveQuotes(parsed.quotes, sourceTime);
       return { lagSeconds: lag(now(), sourceTime.getTime() / 1000) };
@@ -66,7 +66,7 @@ export function priceJobs(
       for (const currency of PRICE_CURRENCIES) {
         try {
           const url = new URL(historyUrl(config.historyTemplate, currency, HISTORY_DAYS[period]));
-          const points = parseMarketChart(await client.getJson(url, config.hosts, HISTORY_MAX_BYTES));
+          const points = parseMarketChart(await client.getJson(url, config.access, HISTORY_MAX_BYTES));
           await writer.replaceSeries(currency, period, points);
           newest = Math.max(newest, points[points.length - 1].time);
         } catch (error) {

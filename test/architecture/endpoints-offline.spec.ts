@@ -70,6 +70,7 @@ const UPSTREAMS = {
   // Read by the sync service only since step 4; set here so an endpoint that still read them would show it.
   WALLET_PRICE_URL: 'https://prices.example/api/v3/simple/price?ids=bitcoin&vs_currencies=chf',
   WALLET_PRICE_HOSTS: 'prices.example',
+  WALLET_PRICE_PROXY_ORIGIN: 'http://10.206.0.30:8080',
   WALLET_PRICE_HISTORY_URL:
     'https://prices.example/api/v3/coins/bitcoin/market_chart?vs_currency={currency}&days={days}',
 };

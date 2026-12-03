@@ -49,16 +49,17 @@ query opens a new connection, and the `database` job reports the outage on `/hea
 Environment variables only; nothing has a default that points at a server. Error messages name the variable, never its
 value.
 
-| Variable                   | Required | Meaning                                                                   |
-| -------------------------- | -------- | ------------------------------------------------------------------------- |
-| `ENVIRONMENT`              | yes      | `prd`, `stg`, `dev`, or `loc`                                             |
-| `SYNC_DATABASE_URL`        | yes      | `postgres://` URL of a login in the role `wallet_sync`                    |
-| `SYNC_HEALTH_HOST`         | no       | listen address of health and metrics, default `0.0.0.0`                   |
-| `SYNC_HEALTH_PORT`         | no       | port of health and metrics, default `3001`                                |
-| `SYNC_STALE_AFTER_SECONDS` | no       | a job without success this long (at least 3 intervals) is unhealthy, 120  |
-| `WALLET_PRICE_URL`         | no       | current BTC price, CoinGecko `simple/price` for `bitcoin` (chf, eur, usd) |
-| `WALLET_PRICE_HISTORY_URL` | with URL | BTC series, CoinGecko `market_chart` template with `{currency}`, `{days}` |
-| `WALLET_PRICE_HOSTS`       | with URL | comma-separated hosts both price URLs may name                            |
+| Variable                    | Required | Meaning                                                                   |
+| --------------------------- | -------- | ------------------------------------------------------------------------- |
+| `ENVIRONMENT`               | yes      | `prd`, `stg`, `dev`, or `loc`                                             |
+| `SYNC_DATABASE_URL`         | yes      | `postgres://` URL of a login in the role `wallet_sync`                    |
+| `SYNC_HEALTH_HOST`          | no       | listen address of health and metrics, default `0.0.0.0`                   |
+| `SYNC_HEALTH_PORT`          | no       | port of health and metrics, default `3001`                                |
+| `SYNC_STALE_AFTER_SECONDS`  | no       | a job without success this long (at least 3 intervals) is unhealthy, 120  |
+| `WALLET_PRICE_URL`          | no       | current BTC price, CoinGecko `simple/price` for `bitcoin` (chf, eur, usd) |
+| `WALLET_PRICE_HISTORY_URL`  | with URL | BTC series, CoinGecko `market_chart` template with `{currency}`, `{days}` |
+| `WALLET_PRICE_HOSTS`        | with URL | comma-separated HTTPS hosts both price URLs may name; optional with proxy |
+| `WALLET_PRICE_PROXY_ORIGIN` | no       | `http://host:port` of the price proxy (DFXswiss/pricing-proxy)            |
 
 Bitcoin (step 2). `SYNC_BITCOIN_BLOCKCHAINS` lists the blockchains to sync; per blockchain the variables are named
 `SYNC_<BLOCKCHAIN>_...` in upper case, for example `SYNC_BITCOINREGTEST_ELECTRUM_URL`.
@@ -82,7 +83,21 @@ endpoint) and has no list of public servers.
 ## Prices (step 4)
 
 The sync service is the only process that asks the price source (`src/sync/prices/`). Both price URLs are set
-together, HTTPS without credentials on a host of `WALLET_PRICE_HOSTS`. Without both, in every environment including
+together, without credentials, each either HTTPS on a host of `WALLET_PRICE_HOSTS` or on `WALLET_PRICE_PROXY_ORIGIN`.
+
+The price proxy ([DFXswiss/pricing-proxy](https://github.com/DFXswiss/pricing-proxy)) is a cache in front of CoinGecko
+Pro and the only holder of the CoinGecko key; the sync service never sees the key. `WALLET_PRICE_PROXY_ORIGIN` names
+exactly one origin, `http:` without a path, on a private IPv4 address (10/8, 172.16/12, 192.168/16) or a host name
+without a dot (a Docker service name); only that origin may be asked over plain HTTP. No price URL may carry a CoinGecko
+key parameter (`x_cg_pro_api_key`, `x_cg_demo_api_key`, any `x_cg_…`); the start stops on one. Example behind the proxy:
+
+```sh
+WALLET_PRICE_PROXY_ORIGIN=http://10.206.0.30:8080
+WALLET_PRICE_URL='http://10.206.0.30:8080/coingecko/api/v3/simple/price?ids=bitcoin&vs_currencies=chf,eur,usd&include_last_updated_at=true'
+WALLET_PRICE_HISTORY_URL='http://10.206.0.30:8080/coingecko/api/v3/coins/bitcoin/market_chart?vs_currency={currency}&days={days}'
+```
+
+Without both URLs, in every environment including
 `prd`, the service has no price jobs, keeps no prices, and warns; the price routes of wallet-api then answer 503
 `PricesNotSynced`. One URL without the other stops the start. Requests carry only the asset, the currency, and the period, never
 customer data; they follow no redirect and have a time and size limit.

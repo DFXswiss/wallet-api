@@ -72,9 +72,10 @@ Optional variables:
   of docs/sync-migration-plan.md). `BitcoinRegtest` is answered on `stg`, `dev`, and `loc` and answers 404
   `EsploraNotConfigured` on `prd`; the sync service reads the chain over Electrum (docs/sync-service.md).
 
-wallet-api does not read `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, or `WALLET_PRICE_HISTORY_URL` any more: since step
-4 of the sync migration the sync service reads them and fills `price_quote` and `price_point`
-([docs/sync-service.md](docs/sync-service.md)); the price routes answer from these tables.
+wallet-api does not read `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, `WALLET_PRICE_PROXY_ORIGIN`, or
+`WALLET_PRICE_HISTORY_URL`: since step 4 of the sync migration the sync service reads them and fills `price_quote` and
+`price_point` ([docs/sync-service.md](docs/sync-service.md)); the price routes answer from these tables. On `prd` the
+sync service asks CoinGecko through the price proxy (DFXswiss/pricing-proxy), which alone holds the CoinGecko key.
 
 The HTTP server listens on `PORT` (default `3000`). Every public route has the path prefix `/v1/wallet`.
 

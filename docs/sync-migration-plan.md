@@ -159,7 +159,8 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
   Core. Nothing in wallet-api or in the clients depends on which servers answer.
 - **Price source.** `PriceSource` behind `WALLET_PRICE_URL` and `WALLET_PRICE_HISTORY_URL` (CoinGecko today). Price
   requests name only the asset, the fiat currency, and the period; they carry no customer data. On `prd` the price
-  source is reached by the sync service only, never by wallet-api.
+  source is reached by the sync service only, never by wallet-api, through the price proxy
+  (`WALLET_PRICE_PROXY_ORIGIN`, DFXswiss/pricing-proxy), which alone holds the CoinGecko key.
 - **Configuration.** Per blockchain the sync service gets one Electrum endpoint, set in the infrastructure repository;
   on `prd` only DFX's own index (2.2). No credentials: it has no RPC user.
   `ESPLORA_BASE_URLS` and `ESPLORA_REGTEST_URL` are dropped with the forwarding routes; `EVM_RPC_URLS`,
