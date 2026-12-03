@@ -34,7 +34,7 @@ jobs:
   guard:
     name: dfx pr guard
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')) && 45 || 9 }}
+    timeout-minutes: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')) && 45 || 4 }}
     steps:
       - name: dfx pr guard
         uses: DFXswiss/agent/.github/actions/a38-guard@3528240c62d72e8f50f8ec5ddda0c4d213f0f04a

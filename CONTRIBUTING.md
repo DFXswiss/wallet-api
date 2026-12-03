@@ -61,15 +61,28 @@ the pull request. They run in GitHub Actions on GitHub-hosted runners, one job e
 Without a green run of every check on the head the pull request is not merged. Each run stays under ten minutes: make a
 slow job faster instead of raising its `timeout-minutes`.
 
+The time limits keep every run of a pull request or a push, waiting included, under ten minutes:
+
+- `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. A new commit of a pull request cancels the run of
+  the older one; every push has a concurrency group of its own, so it neither waits nor is cancelled.
+- `a38-guard.yml`: 4 minutes for a pull request, a comment or a finished CI run, so an event that waits for the run of
+  the same head still ends within 8 minutes. The scheduled sweep of all open pull requests may take 45 minutes; it is
+  no pull request or push run.
+- `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml`: build 5 minutes, then promote 2 minutes. Promote
+  queues behind the promote of the same tag, so build, wait and promote end within 9 minutes.
+- `staging-from-main.yml` and `auto-release-pr.yaml` queue behind their own previous run: 4 minutes each, so wait and
+  run end within 8 minutes. The other workflows have one job of 5 minutes and no queue.
+
 - `npm run format:check` passes (Format).
 - `npm run lint` passes (Lint).
 - `npm test` passes (Test).
 - `npm run build` passes (Build).
 - `npm run check:architecture` passes (Architecture; needs `ARCHITECTURE_TEST_DATABASE_URL`, see
   [docs/architecture-rule.md](docs/architecture-rule.md)).
-- `npm run test:sync` passes (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see [docs/sync-service.md](docs/sync-service.md)):
-  the database tests of the sync service, of sending through the database, and of the price routes, among them the
-  grants of the two database roles, and 100 % coverage of their modules.
+- `npm run test:sync` passes (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
+  [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
+  database, and of the price routes, among them the grants of the two database roles, and 100 % coverage of their
+  modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
 

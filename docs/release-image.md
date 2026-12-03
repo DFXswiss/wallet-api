@@ -2,8 +2,9 @@
 
 `.github/workflows/wallet-api-prd.yml` builds `dfxswiss/wallet-api` on a push to `main` and promotes it to `latest`.
 This is the fallback for as long as GitHub Actions are switched off in this repository (they were switched off on
-2026-11-18 and run again on GitHub-hosted runners once an admin switches them on): a person with write access to `dfxswiss/wallet-api` on Docker Hub publishes the image by hand with
-`scripts/release-image.sh`. The script does what the workflow does and checks the image before anything is published.
+2026-11-18 and run again on GitHub-hosted runners once an admin switches them on): a person with write access to
+`dfxswiss/wallet-api` on Docker Hub publishes the image by hand with `scripts/release-image.sh`. The script does what
+the workflow does and checks the image before anything is published.
 
 ## What you need
 

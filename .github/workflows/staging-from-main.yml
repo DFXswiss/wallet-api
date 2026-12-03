@@ -15,7 +15,7 @@ jobs:
   fast-forward:
     name: Fast-forward staging to main
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 4
     permissions:
       contents: write
       actions: write
