@@ -61,18 +61,6 @@ the pull request. They run in GitHub Actions on GitHub-hosted runners, one job e
 Without a green run of every check on the head the pull request is not merged. Each run stays under ten minutes: make a
 slow job faster instead of raising its `timeout-minutes`.
 
-The time limits keep every run of a pull request or a push, waiting included, under ten minutes:
-
-- `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. A new commit of a pull request cancels the run of
-  the older one; every push has a concurrency group of its own, so it neither waits nor is cancelled.
-- `a38-guard.yml`: 4 minutes for a pull request, a comment or a finished CI run, so an event that waits for the run of
-  the same head still ends within 8 minutes. The scheduled sweep of all open pull requests may take 45 minutes; it is
-  no pull request or push run.
-- `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml`: build 5 minutes, then promote 2 minutes. Promote
-  queues behind the promote of the same tag, so build, wait and promote end within 9 minutes.
-- `staging-from-main.yml` and `auto-release-pr.yaml` queue behind their own previous run: 4 minutes each, so wait and
-  run end within 8 minutes. The other workflows have one job of 5 minutes and no queue.
-
 - `npm run format:check` passes (Format).
 - `npm run lint` passes (Lint).
 - `npm test` passes (Test).
@@ -88,6 +76,18 @@ The time limits keep every run of a pull request or a push, waiting included, un
 
 The A38 job inventory (`.github/a38.json`) covers only the first four, which need no database; the last three are
 required all the same and run only in GitHub Actions.
+
+The time limits keep every run of a pull request or a push, waiting included, under ten minutes:
+
+- `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. A new commit of a pull request cancels the run of
+  the older one; every push has a concurrency group of its own, so it neither waits nor is cancelled.
+- `a38-guard.yml`: 4 minutes for a pull request, a comment or a finished CI run, so an event that waits for the run of
+  the same head still ends within 8 minutes. The scheduled sweep of all open pull requests may take 45 minutes; it is
+  no pull request or push run.
+- `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml`: build 5 minutes, then promote 2 minutes. Promote
+  queues behind the promote of the same tag, so build, wait and promote end within 9 minutes.
+- `staging-from-main.yml` and `auto-release-pr.yaml` queue behind their own previous run: 4 minutes each, so wait and
+  run end within 8 minutes. The other workflows have one job of 5 minutes and no queue.
 
 The workflows use GitHub-hosted runners only, never self-hosted ones. Pull requests from forks get no secret: the checks
 of a pull request read none, its token is read-only, and nothing is built for deployment or published from a pull
