@@ -58,7 +58,7 @@ The guard guide is pinned at
 Required before a pull request is marked ready for review and before every merge: these npm scripts pass on the head of
 the pull request. They run in GitHub Actions on GitHub-hosted runners, one job each of
 `.github/workflows/wallet-api-ci.yml` (the check name in brackets); the database jobs start their own Postgres server.
-Without a green run of every check on the head the pull request is not merged. Each job stays under ten minutes: make a
+Without a green run of every check on the head the pull request is not merged. Each run stays under ten minutes: make a
 slow job faster instead of raising its `timeout-minutes`.
 
 - `npm run format:check` passes (Format).

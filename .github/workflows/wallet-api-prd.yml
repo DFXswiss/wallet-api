@@ -16,7 +16,7 @@ jobs:
   build-and-push:
     name: Build and push Docker image (PRD)
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
+    timeout-minutes: 6
     steps:
       - name: Check publish branch
         env:
@@ -59,7 +59,7 @@ jobs:
       contents: read
       id-token: write
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 5
+    timeout-minutes: 3
     concurrency:
       group: wallet-api-image-latest
       cancel-in-progress: false
