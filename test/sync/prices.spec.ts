@@ -1,6 +1,15 @@
 import { SyncDatabase } from '../../src/sync/database';
 import { HttpJsonClient, SYNC_USER_AGENT, discard } from '../../src/sync/prices/http-json';
-import { checkPriceUrl, historyUrl, parsePriceHosts, readPriceSyncConfig } from '../../src/sync/prices/price-config';
+import {
+  PriceAccess,
+  checkPriceUrl,
+  historyUrl,
+  isAllowedPriceUrl,
+  isPrivateIpv4,
+  parsePriceHosts,
+  parsePriceProxyOrigin,
+  readPriceSyncConfig,
+} from '../../src/sync/prices/price-config';
 import { parseMarketChart, parseSimplePrice } from '../../src/sync/prices/price-parsers';
 import { PriceWriter } from '../../src/sync/prices/price-writer';
 import {
@@ -22,6 +31,14 @@ const ENV = {
   WALLET_PRICE_HISTORY_URL: HISTORY_TEMPLATE,
   WALLET_PRICE_HOSTS: 'prices.example',
 };
+const PROXY = 'http://10.206.0.30:8080';
+const PROXY_QUOTE_URL = `${PROXY}/coingecko/api/v3/simple/price?ids=bitcoin&vs_currencies=chf,eur,usd`;
+const PROXY_HISTORY_TEMPLATE = `${PROXY}/coingecko/api/v3/coins/bitcoin/market_chart?vs_currency={currency}&days={days}`;
+const PROXY_ENV = {
+  WALLET_PRICE_PROXY_ORIGIN: PROXY,
+  WALLET_PRICE_URL: PROXY_QUOTE_URL,
+  WALLET_PRICE_HISTORY_URL: PROXY_HISTORY_TEMPLATE,
+};
 const NOW = 1_800_000_000_000;
 
 describe('price sync configuration', () => {
@@ -29,10 +46,90 @@ describe('price sync configuration', () => {
     expect(readPriceSyncConfig(ENV)).toEqual({
       quoteUrl: new URL(QUOTE_URL),
       historyTemplate: HISTORY_TEMPLATE,
-      hosts: new Set(['prices.example']),
+      access: { hosts: new Set(['prices.example']), proxyOrigin: null },
     });
-    expect(readPriceSyncConfig({ ...ENV, WALLET_PRICE_HOSTS: ' Prices.Example , other.example ' })?.hosts).toEqual(
-      new Set(['prices.example', 'other.example']),
+    expect(
+      readPriceSyncConfig({ ...ENV, WALLET_PRICE_HOSTS: ' Prices.Example , other.example ' })?.access.hosts,
+    ).toEqual(new Set(['prices.example', 'other.example']));
+  });
+
+  it('reads a source behind the price proxy without WALLET_PRICE_HOSTS', () => {
+    expect(readPriceSyncConfig(PROXY_ENV)).toEqual({
+      quoteUrl: new URL(PROXY_QUOTE_URL),
+      historyTemplate: PROXY_HISTORY_TEMPLATE,
+      access: { hosts: new Set(), proxyOrigin: PROXY },
+    });
+    expect(readPriceSyncConfig({ ...PROXY_ENV, WALLET_PRICE_HOSTS: ' ' })?.access.hosts).toEqual(new Set());
+    expect(readPriceSyncConfig({ ...PROXY_ENV, WALLET_PRICE_PROXY_ORIGIN: ` ${PROXY}/ ` })?.access.proxyOrigin).toBe(
+      PROXY,
+    );
+  });
+
+  it('allows the proxy and listed HTTPS hosts side by side', () => {
+    const config = readPriceSyncConfig({
+      ...PROXY_ENV,
+      WALLET_PRICE_HISTORY_URL: HISTORY_TEMPLATE,
+      WALLET_PRICE_HOSTS: 'prices.example',
+    });
+    expect(config?.access).toEqual({ hosts: new Set(['prices.example']), proxyOrigin: PROXY });
+    expect(config?.quoteUrl.origin).toBe(PROXY);
+  });
+
+  it.each([
+    ['a private address of 10/8', 'http://10.206.0.30:8080', 'http://10.206.0.30:8080'],
+    ['a private address of 172.16/12', 'http://172.31.0.2', 'http://172.31.0.2'],
+    ['a private address of 192.168/16', 'http://192.168.110.5:8080/', 'http://192.168.110.5:8080'],
+    ['a Docker service name', 'http://Pricing-Proxy:8080', 'http://pricing-proxy:8080'],
+  ])('takes a proxy origin on %s', (_case, raw, origin) => {
+    expect(parsePriceProxyOrigin(raw)).toBe(origin);
+  });
+
+  it('has no proxy while the origin is unset or blank', () => {
+    expect(parsePriceProxyOrigin(undefined)).toBeNull();
+    expect(parsePriceProxyOrigin('  ')).toBeNull();
+  });
+
+  it.each([
+    ['https', 'https://10.206.0.30:8080'],
+    ['a public address', 'http://8.8.8.8:8080'],
+    ['an address just outside 172.16/12', 'http://172.32.0.1'],
+    ['an address just below 172.16/12', 'http://172.15.0.1'],
+    ['an address outside 192.168/16', 'http://192.169.0.1'],
+    ['loopback', 'http://127.0.0.1:8080'],
+    ['a host name with a dot', 'http://pro-api.coingecko.com'],
+    ['a path', 'http://10.206.0.30:8080/coingecko'],
+    ['a query', 'http://10.206.0.30:8080/?x=1'],
+    ['credentials', 'http://u:secret@10.206.0.30:8080'],
+    ['a password only', 'http://:secret@10.206.0.30:8080'],
+    ['no URL at all', 'pricing-proxy'],
+  ])('refuses a proxy origin with %s without echoing the value', (_case, raw) => {
+    expect(() => parsePriceProxyOrigin(raw)).toThrow('WALLET_PRICE_PROXY_ORIGIN must be an http origin');
+    expect(() => parsePriceProxyOrigin(raw)).toThrow(
+      expect.objectContaining({ message: expect.not.stringContaining('secret') }),
+    );
+  });
+
+  it('knows the private IPv4 ranges', () => {
+    expect(['10.0.0.0', '10.255.255.255', '172.16.0.1', '172.31.255.255', '192.168.0.1'].every(isPrivateIpv4)).toBe(
+      true,
+    );
+    expect(
+      ['9.255.255.255', '11.0.0.1', '172.15.0.1', '172.32.0.1', '192.167.0.1', '10.0.0.256', 'proxy'].some(
+        isPrivateIpv4,
+      ),
+    ).toBe(false);
+  });
+
+  it('allows only the proxy origin and listed HTTPS hosts, never with credentials', () => {
+    const access: PriceAccess = { hosts: new Set(['prices.example']), proxyOrigin: PROXY };
+    expect(isAllowedPriceUrl(new URL(`${PROXY}/coingecko/x`), access)).toBe(true);
+    expect(isAllowedPriceUrl(new URL('https://prices.example/x'), access)).toBe(true);
+    expect(isAllowedPriceUrl(new URL('http://10.206.0.30:8081/x'), access)).toBe(false);
+    expect(isAllowedPriceUrl(new URL('https://10.206.0.30:8080/x'), access)).toBe(false);
+    expect(isAllowedPriceUrl(new URL('http://prices.example/x'), access)).toBe(false);
+    expect(isAllowedPriceUrl(new URL('http://u:p@10.206.0.30:8080/x'), access)).toBe(false);
+    expect(isAllowedPriceUrl(new URL(`${PROXY}/x`), { hosts: new Set(['10.206.0.30']), proxyOrigin: null })).toBe(
+      false,
     );
   });
 
@@ -67,6 +164,41 @@ describe('price sync configuration', () => {
       { ...ENV, WALLET_PRICE_HISTORY_URL: 'https://other.example/{currency}/{days}' },
       'WALLET_PRICE_HISTORY_URL must be an HTTPS URL',
     ],
+    [
+      'an http URL without a proxy',
+      { ...PROXY_ENV, WALLET_PRICE_PROXY_ORIGIN: undefined },
+      'WALLET_PRICE_HOSTS must be',
+    ],
+    [
+      'an http URL on another port than the proxy',
+      { ...PROXY_ENV, WALLET_PRICE_URL: 'http://10.206.0.30:8081/coingecko/p' },
+      'WALLET_PRICE_URL must be an HTTPS URL on a host of WALLET_PRICE_HOSTS or a URL on WALLET_PRICE_PROXY_ORIGIN',
+    ],
+    [
+      'a template on another address than the proxy',
+      { ...PROXY_ENV, WALLET_PRICE_HISTORY_URL: 'http://10.206.0.31:8080/{currency}/{days}' },
+      'WALLET_PRICE_HISTORY_URL must be an HTTPS URL',
+    ],
+    [
+      'a public proxy origin',
+      { ...PROXY_ENV, WALLET_PRICE_PROXY_ORIGIN: 'http://8.8.8.8' },
+      'WALLET_PRICE_PROXY_ORIGIN',
+    ],
+    [
+      'a CoinGecko Pro key in the quote URL',
+      { ...ENV, WALLET_PRICE_URL: `${QUOTE_URL}&x_cg_pro_api_key=secret` },
+      'WALLET_PRICE_URL must not carry a CoinGecko key',
+    ],
+    [
+      'a CoinGecko Demo key in the template',
+      { ...PROXY_ENV, WALLET_PRICE_HISTORY_URL: `${PROXY_HISTORY_TEMPLATE}&X_CG_DEMO_API_KEY=secret` },
+      'WALLET_PRICE_HISTORY_URL must not carry a CoinGecko key',
+    ],
+    [
+      'a key parameter with a dash',
+      { ...PROXY_ENV, WALLET_PRICE_URL: `${PROXY_QUOTE_URL}&x-cg-pro-api-key=secret` },
+      'WALLET_PRICE_URL must not carry a CoinGecko key',
+    ],
   ])('refuses %s without echoing the value', (_case, env, message) => {
     expect(() => readPriceSyncConfig(env)).toThrow(message);
     expect(() => readPriceSyncConfig(env)).toThrow(
@@ -76,7 +208,9 @@ describe('price sync configuration', () => {
 
   it('has helpers for hosts, URLs, and the template', () => {
     expect(parsePriceHosts('a.example')).toEqual(new Set(['a.example']));
-    expect(checkPriceUrl('https://A.example/x', 'X', new Set(['a.example'])).hostname).toBe('a.example');
+    expect(
+      checkPriceUrl('https://A.example/x', 'X', { hosts: new Set(['a.example']), proxyOrigin: null }).hostname,
+    ).toBe('a.example');
     expect(historyUrl('https://p/{currency}/{days}/{currency}', 'eur', 'max')).toBe('https://p/eur/max/eur');
   });
 });
@@ -150,7 +284,7 @@ describe('price parsers', () => {
 });
 
 describe('HttpJsonClient', () => {
-  const hosts = new Set(['prices.example']);
+  const hosts: PriceAccess = { hosts: new Set(['prices.example']), proxyOrigin: PROXY };
   const url = new URL(QUOTE_URL);
   const json = (body: string, status = 200, contentType = 'application/json; charset=utf-8') =>
     new Response(body, { status, headers: { 'content-type': contentType } });
@@ -171,9 +305,20 @@ describe('HttpJsonClient', () => {
     expect(SYNC_USER_AGENT).toMatch(/^DFX-wallet-sync\/\d+\.\d+\.\d+ \(\+https:\/\/dfx\.swiss\)$/);
   });
 
+  it('asks the price proxy over plain HTTP', async () => {
+    const fetchImpl = jest.fn(async () => json('{"bitcoin":{"chf":1}}'));
+    await expect(new HttpJsonClient(fetchImpl).getJson(new URL(PROXY_QUOTE_URL), hosts, 100)).resolves.toEqual({
+      bitcoin: { chf: 1 },
+    });
+    const [called] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    expect(called).toBe(PROXY_QUOTE_URL);
+  });
+
   it.each([
     ['an http URL', 'http://prices.example/x'],
     ['a host that is not listed', 'https://other.example/x'],
+    ['another port of the proxy', 'http://10.206.0.30:8081/x'],
+    ['the proxy with credentials', 'http://u:p@10.206.0.30:8080/x'],
   ])('refuses %s without a request', async (_case, target) => {
     const fetchImpl = jest.fn();
     await expect(new HttpJsonClient(fetchImpl).getJson(new URL(target), hosts, 100)).rejects.toThrow('refused request');
@@ -266,7 +411,7 @@ describe('price jobs', () => {
 
   function setup(answer: (url: URL) => unknown) {
     const client = {
-      getJson: jest.fn(async (url: URL, _hosts: ReadonlySet<string>, _maxBytes: number) => answer(url)),
+      getJson: jest.fn(async (url: URL, _access: PriceAccess, _maxBytes: number) => answer(url)),
     };
     const writer = { saveQuotes: jest.fn(async () => undefined), replaceSeries: jest.fn(async () => undefined) };
     const jobs = priceJobs(config, client, writer, () => NOW);
@@ -293,7 +438,7 @@ describe('price jobs', () => {
   it('stores the current price with the time of the source and reports its lag', async () => {
     const { client, writer, job } = setup(() => ({ bitcoin: { chf: 72_000, last_updated_at: NOW / 1000 - 30 } }));
     await expect(job(QUOTE_JOB).run()).resolves.toEqual({ lagSeconds: 30 });
-    expect(client.getJson).toHaveBeenCalledWith(config.quoteUrl, config.hosts, QUOTE_MAX_BYTES);
+    expect(client.getJson).toHaveBeenCalledWith(config.quoteUrl, config.access, QUOTE_MAX_BYTES);
     expect(writer.saveQuotes).toHaveBeenCalledWith([{ currency: 'chf', price: 72_000 }], new Date(NOW - 30_000));
   });
 
@@ -317,7 +462,7 @@ describe('price jobs', () => {
       'https://prices.example/api/v3/coins/bitcoin/market_chart?vs_currency=eur&days=max',
       'https://prices.example/api/v3/coins/bitcoin/market_chart?vs_currency=usd&days=max',
     ]);
-    expect(client.getJson.mock.calls[0][1]).toBe(config.hosts);
+    expect(client.getJson.mock.calls[0][1]).toBe(config.access);
     expect(client.getJson.mock.calls[0][2]).toBe(HISTORY_MAX_BYTES);
     expect(writer.replaceSeries).toHaveBeenCalledWith('usd', 'all', [
       { time: NOW / 1000 - 180, price: 1 },
@@ -371,8 +516,11 @@ describe('pricesModule', () => {
     };
   }
 
-  it('runs the price jobs when the source is configured', async () => {
-    const { value } = context(ENV, 'prd');
+  it.each([
+    ['a listed HTTPS host', ENV],
+    ['the price proxy', PROXY_ENV],
+  ])('runs the price jobs when the source is configured on %s', async (_case, env) => {
+    const { value } = context(env, 'prd');
     const module = await pricesModule(value);
     expect(module.jobs.map((job) => job.name)).toEqual([
       'price-quotes',

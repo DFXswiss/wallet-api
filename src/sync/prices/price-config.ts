@@ -7,17 +7,33 @@ import type { Env } from '../config';
  * - `WALLET_PRICE_URL`: the current price, a CoinGecko `simple/price` URL for `bitcoin`, for example
  *   `https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=chf,eur,usd&include_last_updated_at=true`.
  * - `WALLET_PRICE_HISTORY_URL`: the series, a CoinGecko `market_chart` URL template with `{currency}` and `{days}`.
- * - `WALLET_PRICE_HOSTS`: the hosts both may name, comma-separated.
+ * - `WALLET_PRICE_HOSTS`: the HTTPS hosts both may name, comma-separated.
+ * - `WALLET_PRICE_PROXY_ORIGIN`: the origin of the internal price proxy (DFXswiss/pricing-proxy), for example
+ *   `http://10.206.0.30:8080`. The proxy holds the CoinGecko key; the URLs may name this one origin over plain HTTP.
+ *   Its host is a private IPv4 address or a host name without a dot (a Docker service name).
  *
- * Both URLs are HTTPS, without credentials, on a listed host. Error messages name the variable, never its value.
+ * Each URL is either HTTPS on a host of `WALLET_PRICE_HOSTS` or on `WALLET_PRICE_PROXY_ORIGIN`, without credentials
+ * and without a CoinGecko key parameter (`x_cg_…`): the key belongs to the proxy. `WALLET_PRICE_HOSTS` may be left
+ * out when the proxy origin is set. Error messages name the variable, never its value.
  */
+export type PriceAccess = {
+  hosts: ReadonlySet<string>;
+  proxyOrigin: string | null;
+};
+
 export type PriceSyncConfig = {
   quoteUrl: URL;
   historyTemplate: string;
-  hosts: ReadonlySet<string>;
+  access: PriceAccess;
 };
 
 const HOST_PATTERN = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+const SINGLE_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+const KEY_PARAMETER = /^x[-_]cg[-_]/i;
+
+const PROXY_ORIGIN_RULE =
+  'WALLET_PRICE_PROXY_ORIGIN must be an http origin on a private IPv4 address or a host name without a dot';
 
 export function parsePriceHosts(raw: string | undefined): ReadonlySet<string> {
   const hosts = (raw ?? '')
@@ -30,16 +46,72 @@ export function parsePriceHosts(raw: string | undefined): ReadonlySet<string> {
   return new Set(hosts);
 }
 
-/** The URL, when it is HTTPS without credentials on a listed host; else an error that names `name`. */
-export function checkPriceUrl(value: string, name: string, hosts: ReadonlySet<string>): URL {
+/** True for an address of 10.0.0.0/8, 172.16.0.0/12, or 192.168.0.0/16. */
+export function isPrivateIpv4(host: string): boolean {
+  const match = IPV4.exec(host);
+  if (!match) {
+    return false;
+  }
+  const [a, b, c, d] = match.slice(1).map(Number);
+  if ([a, b, c, d].some((octet) => octet > 255)) {
+    return false;
+  }
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+/** The origin of the price proxy, or null when the variable is unset; else an error that names the variable. */
+export function parsePriceProxyOrigin(raw: string | undefined): string | null {
+  const value = raw?.trim();
+  if (!value) {
+    return null;
+  }
   let url: URL;
   try {
     url = new URL(value);
   } catch {
-    throw new Error(`${name} must be an HTTPS URL on a host of WALLET_PRICE_HOSTS`);
+    throw new Error(PROXY_ORIGIN_RULE);
   }
-  if (url.protocol !== 'https:' || url.username || url.password || !hosts.has(url.hostname.toLowerCase())) {
-    throw new Error(`${name} must be an HTTPS URL on a host of WALLET_PRICE_HOSTS`);
+  const host = url.hostname.toLowerCase();
+  if (
+    url.protocol !== 'http:' ||
+    url.username ||
+    url.password ||
+    value.replace(/\/$/, '').toLowerCase() !== url.origin ||
+    !(isPrivateIpv4(host) || SINGLE_LABEL.test(host))
+  ) {
+    throw new Error(PROXY_ORIGIN_RULE);
+  }
+  return url.origin;
+}
+
+/** True when a request to `url` is allowed: HTTPS on a listed host, or the proxy origin; never with credentials. */
+export function isAllowedPriceUrl(url: URL, access: PriceAccess): boolean {
+  if (url.username || url.password) {
+    return false;
+  }
+  if (access.proxyOrigin !== null && url.origin === access.proxyOrigin) {
+    return true;
+  }
+  return url.protocol === 'https:' && access.hosts.has(url.hostname.toLowerCase());
+}
+
+/** The URL, when `isAllowedPriceUrl` allows it and it carries no CoinGecko key; else an error that names `name`. */
+export function checkPriceUrl(value: string, name: string, access: PriceAccess): URL {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(
+      `${name} must be an HTTPS URL on a host of WALLET_PRICE_HOSTS or a URL on WALLET_PRICE_PROXY_ORIGIN`,
+    );
+  }
+  if (!isAllowedPriceUrl(url, access)) {
+    throw new Error(
+      `${name} must be an HTTPS URL on a host of WALLET_PRICE_HOSTS or a URL on WALLET_PRICE_PROXY_ORIGIN`,
+    );
+  }
+  if ([...url.searchParams.keys()].some((key) => KEY_PARAMETER.test(key))) {
+    throw new Error(`${name} must not carry a CoinGecko key; the price proxy holds it`);
   }
   return url;
 }
@@ -62,11 +134,16 @@ export function readPriceSyncConfig(env: Env): PriceSyncConfig | null {
   if (!quote || !template) {
     throw new Error('WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL must be set together');
   }
-  const hosts = parsePriceHosts(env.WALLET_PRICE_HOSTS);
-  const quoteUrl = checkPriceUrl(quote, 'WALLET_PRICE_URL', hosts);
+  const proxyOrigin = parsePriceProxyOrigin(env.WALLET_PRICE_PROXY_ORIGIN);
+  const hosts =
+    proxyOrigin !== null && !env.WALLET_PRICE_HOSTS?.trim()
+      ? new Set<string>()
+      : parsePriceHosts(env.WALLET_PRICE_HOSTS);
+  const access: PriceAccess = { hosts, proxyOrigin };
+  const quoteUrl = checkPriceUrl(quote, 'WALLET_PRICE_URL', access);
   if (!template.includes('{currency}') || !template.includes('{days}')) {
     throw new Error('WALLET_PRICE_HISTORY_URL must contain {currency} and {days}');
   }
-  checkPriceUrl(historyUrl(template, 'chf', '1'), 'WALLET_PRICE_HISTORY_URL', hosts);
-  return { quoteUrl, historyTemplate: template, hosts };
+  checkPriceUrl(historyUrl(template, 'chf', '1'), 'WALLET_PRICE_HISTORY_URL', access);
+  return { quoteUrl, historyTemplate: template, access };
 }
