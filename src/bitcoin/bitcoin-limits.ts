@@ -51,10 +51,19 @@ export const ACCOUNT_LIMITER_MAX_ACCOUNTS = 100_000;
  * The count is the account's own: every address it asked for and does not own through a registered descriptor counts,
  * whether or not another account or a descriptor already has the address watched (`btc_address_request`), so the
  * answer never tells whether someone else watches an address. The sync service stops watching an address without
- * descriptor nobody asked for within the window that never had any activity, and deletes its expired requests.
+ * descriptor that nobody asked for within the window ({@link REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS} for an address
+ * with activity), and deletes its expired requests.
  */
 export const MAX_REQUESTED_ADDRESSES_PER_ACCOUNT = 1_000;
 export const REQUESTED_ADDRESSES_WINDOW_DAYS = 30;
+
+/**
+ * Days an address without descriptor that had activity (transactions or outputs) stays watched after its last request.
+ * Longer than {@link REQUESTED_ADDRESSES_WINDOW_DAYS}, so a wallet that comes back after a month still finds its
+ * balance at once; still bounded, so requested addresses with history cannot fill the watch set for good. A wallet
+ * that comes back later sees the address as syncing for one pass of the sync service.
+ */
+export const REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS = 180;
 
 /**
  * Bytes (without witness data) of the previous transactions one prepare puts into the PSBT (`nonWitnessUtxo`),

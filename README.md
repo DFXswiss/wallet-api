@@ -423,8 +423,9 @@ pass, normally within seconds); a client shows `syncing` and asks again. A walle
 addresses per blockchain requested within the last 30 days (counted from each address's last request by this account,
 whoever else watches it; the addresses of its own registered descriptors are not counted); new ones beyond answer 409
 `TooManyAddresses` and are not added. An address the wallet no longer asks for leaves the count after 30 days; the sync
-service stops watching an address without descriptor that no account asked for within 30 days and that never had any
-transaction (one with activity stays watched and answers at once when its wallet comes back). An address without
+service stops watching an address without descriptor that no account asked for within 30 days if it never had any
+transaction, and within 180 days if it had (so a wallet that comes back within half a year finds its balance at once;
+one that comes back later sees its addresses as `syncing` for one pass). An address without
 descriptor with more than 5000
 transactions is not followed (it stays `syncing`); the addresses of registered descriptors always are. Everything of
 the answer, `outgoing` included, is read in one

@@ -271,28 +271,30 @@ export class BitcoinStore {
   }
 
   /**
-   * Stops watching the addresses without descriptor that nobody asked for within `windowDays` (counted from the last
-   * request) and that never had any activity: no transaction, no output, an empty Electrum history (or refused for its
-   * long history, which is not followed anyway). An address with activity stays, so a wallet that comes back after
-   * the window finds its balance and its used addresses at once. Deletes the rows and the expired requests of the
-   * deleted addresses, in one transaction, and answers the scripthashes of the deleted addresses, to unsubscribe them.
-   * A request of wallet-api that comes in meanwhile either renews the row first (then it stays) or adds it again
-   * (then it is new). A live prepare renews its addresses (change included) when it is made, so none of them is due.
+   * Stops watching the addresses without descriptor that nobody asked for recently (counted from the last request of
+   * any account): within `windowDays` for an address that never had any activity (no transaction, no output, an empty
+   * Electrum history, or refused for its long history, which is not followed anyway), within `activeWindowDays` for one
+   * with activity, so a wallet that comes back after a month still finds its balance at once, and requested addresses
+   * with history cannot fill the watch set for good. Deletes the rows and the expired requests of the deleted
+   * addresses, in one transaction, and answers the scripthashes of the deleted addresses, to unsubscribe them. A
+   * request of wallet-api that comes in meanwhile either renews the row first (then it stays) or adds it again (then
+   * it is new). A live prepare renews its addresses (change included) when it is made, so none of them is due.
    */
-  async expireRequested(windowDays: number): Promise<string[]> {
+  async expireRequested(windowDays: number, activeWindowDays: number): Promise<string[]> {
     return this.db.transaction(async (tx) => {
       const deleted = await tx.query<{ scripthash: string | null }>(
         `DELETE FROM "btc_watched_address" w
          WHERE w."blockchain" = $1 AND w."descriptor_id" IS NULL
-           AND COALESCE(w."last_requested_at", w."first_requested_at") < now() - make_interval(days => $2::int)
-           AND (${refused('w')} OR (
-             w."electrum_status" IS NULL
-             AND NOT EXISTS (SELECT 1 FROM "btc_address_transaction" a
-                             WHERE a."blockchain" = w."blockchain" AND a."address" = w."address")
-             AND NOT EXISTS (SELECT 1 FROM "btc_utxo" u
-                             WHERE u."blockchain" = w."blockchain" AND u."address" = w."address")))
+           AND (COALESCE(w."last_requested_at", w."first_requested_at") < now() - make_interval(days => $3::int)
+             OR (COALESCE(w."last_requested_at", w."first_requested_at") < now() - make_interval(days => $2::int)
+               AND (${refused('w')} OR (
+                 w."electrum_status" IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM "btc_address_transaction" a
+                                 WHERE a."blockchain" = w."blockchain" AND a."address" = w."address")
+                 AND NOT EXISTS (SELECT 1 FROM "btc_utxo" u
+                                 WHERE u."blockchain" = w."blockchain" AND u."address" = w."address")))))
          RETURNING w."scripthash"`,
-        [this.blockchain, windowDays],
+        [this.blockchain, windowDays, activeWindowDays],
       );
       await tx.query(
         `DELETE FROM "btc_address_request" r

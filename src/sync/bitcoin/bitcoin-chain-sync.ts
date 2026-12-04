@@ -19,7 +19,7 @@ import {
   deriveAddress,
   parseWalletDescriptor,
 } from '../../bitcoin/chain/wallet-descriptor';
-import { REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
+import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
 import type { HealthCheck } from '../health-server';
 
 /** The part of the Electrum connection the sync uses. */
@@ -364,14 +364,18 @@ export class BitcoinChainSync {
 
   /**
    * At most every {@link EXPIRE_INTERVAL_MS}: stops watching the addresses without descriptor that nobody asked for
-   * within `REQUESTED_ADDRESSES_WINDOW_DAYS` (rows and expired requests deleted, scripthashes unsubscribed).
+   * within `REQUESTED_ADDRESSES_WINDOW_DAYS` (without activity) or `REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS` (with
+   * activity): rows and expired requests deleted, scripthashes unsubscribed.
    */
   private async expireRequested(): Promise<void> {
     const now = Date.now();
     if (now < this.nextExpiry) {
       return;
     }
-    const scripthashes = await this.store.expireRequested(REQUESTED_ADDRESSES_WINDOW_DAYS);
+    const scripthashes = await this.store.expireRequested(
+      REQUESTED_ADDRESSES_WINDOW_DAYS,
+      REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
+    );
     this.nextExpiry = now + EXPIRE_INTERVAL_MS;
     if (scripthashes.length > 0) {
       await this.electrum.unsubscribe(scripthashes);

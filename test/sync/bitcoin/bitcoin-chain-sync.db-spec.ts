@@ -1,6 +1,9 @@
 import { DataSource } from 'typeorm';
 import { BITCOIN_NETWORKS } from '../../../src/bitcoin/bitcoin-network';
-import { REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../../src/bitcoin/bitcoin-limits';
+import {
+  REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
+  REQUESTED_ADDRESSES_WINDOW_DAYS,
+} from '../../../src/bitcoin/bitcoin-limits';
 import {
   BitcoinChainSync,
   EXPIRE_INTERVAL_MS,
@@ -722,13 +725,14 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect(method('blockchain.scripthash.get_history')).toHaveLength(2);
     });
 
-    it('stops watching unused requested addresses nobody asked for within the window, at most once per interval', async () => {
+    it('stops watching requested addresses nobody asked for within their window, at most once per interval', async () => {
       const ACCOUNT = '00000000-0000-4000-8000-0000000000a1';
       await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1) ON CONFLICT DO NOTHING`, [ACCOUNT]);
       await addDescriptor();
-      // `used` has a payment, `empty` an empty history, `never` was never synced, `current` is asked for.
-      const [used, current, never, empty] = [10, 11, 12, 13].map((index) => account.address(0, index));
-      for (const address of [used, current, never, empty]) {
+      // `used` and `abandoned` have a payment, `empty` an empty history, `never` was never synced, `current` is asked
+      // for.
+      const [used, current, never, empty, abandoned] = [10, 11, 12, 13, 14].map((index) => account.address(0, index));
+      for (const address of [used, current, never, empty, abandoned]) {
         await source.query(
           `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "last_requested_at")
            VALUES ('BitcoinRegtest', $1, $2, now())`,
@@ -739,26 +743,35 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
           [ACCOUNT, address],
         );
       }
-      const funding = fundingTx([[used, 3_000n]]);
+      const funding = fundingTx([
+        [used, 3_000n],
+        [abandoned, 4_000n],
+      ]);
       addTx(funding);
       histories.set(hashOf(0, 10), [{ tx_hash: funding.txid, height: 0 }]);
       unspent.set(hashOf(0, 10), [{ tx_hash: funding.txid, tx_pos: 0, height: 0, value: 3_000 }]);
+      histories.set(hashOf(0, 14), [{ tx_hash: funding.txid, height: 0 }]);
+      unspent.set(hashOf(0, 14), [{ tx_hash: funding.txid, tx_pos: 1, height: 0, value: 4_000 }]);
       await connect();
       await sync.syncAddresses();
       expect(connection.isSubscribed(hashOf(0, 13))).toBe(true);
 
-      // A month later nobody asked for `used`, `never`, and `empty` again; `never` has no scripthash.
-      const old = `now() - make_interval(days => ${REQUESTED_ADDRESSES_WINDOW_DAYS} + 1)`;
+      // A month later nobody asked for `used`, `never`, and `empty` again; `never` has no scripthash. Nobody asked for
+      // `abandoned` for longer than the window of addresses with activity.
+      const ago = (days: number) => `now() - make_interval(days => ${days} + 1)`;
+      const old = ago(REQUESTED_ADDRESSES_WINDOW_DAYS);
       const stale = [used, never, empty];
-      await source.query(
-        `UPDATE "btc_watched_address" SET "last_requested_at" = ${old} WHERE "address" = ANY($1::text[])`,
-        [stale],
-      );
+      for (const table of ['btc_watched_address', 'btc_address_request']) {
+        await source.query(`UPDATE "${table}" SET "last_requested_at" = ${old} WHERE "address" = ANY($1::text[])`, [
+          stale,
+        ]);
+        await source.query(
+          `UPDATE "${table}" SET "last_requested_at" = ${ago(REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS)}
+           WHERE "address" = $1`,
+          [abandoned],
+        );
+      }
       await source.query(`UPDATE "btc_watched_address" SET "scripthash" = NULL WHERE "address" = $1`, [never]);
-      await source.query(
-        `UPDATE "btc_address_request" SET "last_requested_at" = ${old} WHERE "address" = ANY($1::text[])`,
-        [stale],
-      );
       // Within the interval nothing expires.
       await sync.syncAddresses();
       expect(await watched(empty)).toBeDefined();
@@ -773,24 +786,39 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect(await watched(empty)).toBeUndefined();
       expect(await watched(never)).toBeUndefined();
       expect(await watched(current)).toMatchObject({ status: 'synced' });
-      // An address with activity stays, with its balance and outputs: a returning wallet finds them at once.
+      // An address with activity stays within its longer window, with its balance and outputs: a wallet that comes
+      // back after a month finds them at once.
       expect(await watched(used)).toMatchObject({ status: 'synced', unconfirmed_balance: '3000' });
       expect(await source.query(`SELECT "value" FROM "btc_utxo" WHERE "address" = $1`, [used])).toEqual([
         { value: '3000' },
       ]);
       expect(connection.isSubscribed(hashOf(0, 10))).toBe(true);
+      // Past that window it goes as well, with its transactions and outputs (the transaction itself stays).
+      expect(await watched(abandoned)).toBeUndefined();
+      expect(await source.query(`SELECT * FROM "btc_utxo" WHERE "address" = $1`, [abandoned])).toEqual([]);
+      expect(await source.query(`SELECT * FROM "btc_address_transaction" WHERE "address" = $1`, [abandoned])).toEqual(
+        [],
+      );
+      expect(await one(`SELECT count(*)::int AS "n" FROM "btc_transaction" WHERE "txid" = $1`, [funding.txid])).toEqual(
+        {
+          n: 1,
+        },
+      );
       // The descriptor's own addresses stay, whenever they were requested.
       expect(await watched(account.address(0, 0))).toMatchObject({ status: 'synced' });
       expect(connection.isSubscribed(hashOf(0, 13))).toBe(false);
-      expect(method('blockchain.scripthash.unsubscribe')).toEqual([
-        { method: 'blockchain.scripthash.unsubscribe', params: [hashOf(0, 13)] },
-      ]);
+      expect(connection.isSubscribed(hashOf(0, 14))).toBe(false);
+      expect(
+        method('blockchain.scripthash.unsubscribe')
+          .map((call) => call.params[0])
+          .sort(),
+      ).toEqual([hashOf(0, 13), hashOf(0, 14)].sort());
       // The expired requests of the deleted addresses go; the one of `used` stays with its first request time.
       expect(await source.query(`SELECT "address" FROM "btc_address_request" ORDER BY "address"`)).toEqual(
         [current, used].sort().map((address) => ({ address })),
       );
       expect(log.entries.find((entry) => entry.message === 'requested addresses expired')?.fields).toMatchObject({
-        addresses: 1,
+        addresses: 2,
       });
     });
   });

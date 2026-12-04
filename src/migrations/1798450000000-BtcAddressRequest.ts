@@ -17,8 +17,8 @@ export const ADDRESS_REQUEST_API_COLUMNS = [
  * existing requests (the addresses without descriptor, by the account that added them, and the addresses of the
  * prepared payments of each account) are carried over.
  *
- * The sync service stops watching an address without descriptor that nobody asked for within the window and that never
- * had any activity: it deletes the row of `btc_watched_address` and the expired requests of it.
+ * The sync service stops watching an address without descriptor that nobody asked for within the window (a longer one
+ * for an address with activity): it deletes the row of `btc_watched_address` and the expired requests of it.
  */
 export class BtcAddressRequest1798450000000 implements MigrationInterface {
   name = 'BtcAddressRequest1798450000000';
