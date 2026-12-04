@@ -67,9 +67,34 @@ function stringsOf(value: unknown, path: string): [string, string][] {
 // as a stored secret too (stricter than needed).
 const storedSecret = /\bsecrets\b(?!\s*\.\s*GITHUB_TOKEN\b)/i;
 
+// The `${{ ... }}` expressions of a string, as GitHub reads them: an expression ends at the first `}}` outside a
+// single-quoted string literal (`''` is an escaped quote inside one), so `${{ format('}}', secrets.X) }}` is one
+// expression. An expression without its end runs to the end of the string.
+function expressionsOf(text: string): string[] {
+  const expressions: string[] = [];
+  let start = text.indexOf('${{');
+  while (start >= 0) {
+    let index = start + 3;
+    let quoted = false;
+    while (index < text.length && (quoted || !text.startsWith('}}', index))) {
+      if (text[index] === "'") {
+        if (quoted && text[index + 1] === "'") {
+          index += 1;
+        } else {
+          quoted = !quoted;
+        }
+      }
+      index += 1;
+    }
+    expressions.push(text.slice(start + 3, index));
+    start = text.indexOf('${{', index + 2);
+  }
+  return expressions;
+}
+
 // GitHub evaluates `${{ }}` in every string, and an `if:` value as an expression also without `${{ }}`.
 function readsStoredSecret(path: string, text: string): boolean {
-  const expressions = [...text.matchAll(/\$\{\{([\s\S]*?)\}\}/g)].map((match) => match[1]);
+  const expressions = expressionsOf(text);
   if (/\.if$/.test(path)) expressions.push(text);
   return expressions.some((expression) => storedSecret.test(expression));
 }
@@ -254,6 +279,18 @@ const probeWorkflow = [
   '      OTHER: x',
   '    steps:',
   '      - run: echo hi',
+  '  braces-in-format:',
+  '    runs-on: ubuntu-latest',
+  '    steps:',
+  "      - run: echo \"${{ format('}}', secrets.DOCKER_PASSWORD) }}\"",
+  '  braces-in-comparison:',
+  '    runs-on: ubuntu-latest',
+  '    steps:',
+  "      - run: echo \"${{ '}}' != secrets.DOCKER_PASSWORD }}\"",
+  '  escaped-quote:',
+  '    runs-on: ubuntu-latest',
+  '    steps:',
+  "      - run: echo \"${{ format('it''s }}', secrets.DOCKER_PASSWORD) }}\"",
   '  expression-environment:',
   '    runs-on: ubuntu-latest',
   '    environment: ${{ inputs.target }}',
@@ -325,6 +362,9 @@ describe('release workflows', () => {
       'probe.yml:alias-permissions',
       'probe.yml:alias-env',
       'probe.yml:merged-env',
+      'probe.yml:braces-in-format',
+      'probe.yml:braces-in-comparison',
+      'probe.yml:escaped-quote',
       'probe.yml:expression-environment',
     ]);
     expect(unprotectedJobs('flow.yml', flowWorkflow)).toEqual(['flow.yml:flow']);
@@ -360,6 +400,16 @@ describe('release workflows', () => {
       'run-name: ${{ toJSON(secrets) }}',
     ].join('\n');
     expect(workflowLevelUse(after)).toEqual(['workflow.env.B', 'workflow.run-name', 'workflow.permissions']);
+  });
+
+  it('reads an expression up to the first }} outside a single-quoted string', () => {
+    expect(expressionsOf("a ${{ format('}}', secrets.X) }} b ${{ github.ref }}")).toEqual([
+      " format('}}', secrets.X) ",
+      ' github.ref ',
+    ]);
+    expect(expressionsOf("${{ 'it''s }}' == x }}")).toEqual([" 'it''s }}' == x "]);
+    expect(expressionsOf('${{ secrets.X')).toEqual([' secrets.X']);
+    expect(expressionsOf('no expression')).toEqual([]);
   });
 
   it('refuses a workflow it cannot read as a mapping of jobs', () => {

@@ -832,8 +832,11 @@ branch's current head once that image exists;
 a manual run publishes only from the channel's own branch. The publishing jobs run in the GitHub environments
 `development`, `staging` and `production`. These protect the release secrets only once an admin has applied the
 settings in [docs/release-image.md](docs/release-image.md), "GitHub settings of the release workflows" (the
-environments with their branch policy and secrets, the repository secrets deleted, separate Docker Hub credentials per
-environment, branch protection); until then the `environment:` lines alone protect nothing. The image is built for
+environments with their branch policy and secrets, the repository secrets deleted, separate credentials per
+environment, branch protection, and the required claim check of the image publish endpoint); until then the
+`environment:` lines alone protect nothing. Separate credentials keep the `staging` and `development` jobs from
+writing `latest` only once `stg` and `beta` are published to repositories of their own; until then that residual
+stays. The image is built for
 linux/arm64 only.
 The container runs the application's own configuration check before the migrations, then listens. A
 failed check or migration does not listen. Started with the command `sync`, the same image runs the sync service
