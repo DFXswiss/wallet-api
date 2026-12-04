@@ -1,3 +1,7 @@
+# Every job that reads a secret or requests an identity token runs in the environment `staging`. Its deployment
+# branch policy (staging only) and its secrets are GitHub settings; the claims the image publish endpoint requires are
+# settings of that endpoint. Neither is in this file: docs/release-image.md, "GitHub settings of the release
+# workflows". The branch check below stays as a second guard.
 name: wallet-api STG
 
 on:
@@ -15,6 +19,7 @@ permissions:
 jobs:
   build-and-push:
     name: Build and push Docker image (STG)
+    environment: staging
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
@@ -55,6 +60,7 @@ jobs:
   promote:
     name: Promote channel tag (STG)
     needs: build-and-push
+    environment: staging
     permissions:
       contents: read
       id-token: write

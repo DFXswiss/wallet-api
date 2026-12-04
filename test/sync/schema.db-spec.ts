@@ -86,7 +86,9 @@ describe('sync schema and database roles', () => {
     );
     expect(await asRole(source, SYNC_ROLE, insertAddress)).toBe('ok');
     expect(await asRole(source, SYNC_ROLE, `UPDATE "btc_watched_address" SET "status" = 'synced'`)).toBe('ok');
-    expect(await asRole(source, SYNC_ROLE, `DELETE FROM "btc_watched_address"`)).toContain('permission denied');
+    // The sync service stops watching expired requested addresses; wallet-api never deletes one.
+    expect(await asRole(source, SYNC_ROLE, `DELETE FROM "btc_watched_address"`)).toBe('ok');
+    expect(await asRole(source, API_ROLE, `DELETE FROM "btc_watched_address"`)).toContain('permission denied');
     // The quarantine of an address is the sync service's; wallet-api only reads it.
     const quarantine = `UPDATE "btc_watched_address" SET "failed_attempts" = 1, "next_retry_at" = now()`;
     expect(await asRole(source, SYNC_ROLE, quarantine)).toBe('ok');
@@ -101,6 +103,37 @@ describe('sync schema and database roles', () => {
         `INSERT INTO "btc_watched_address" ("blockchain", "address", "next_retry_at") VALUES ('BitcoinRegtest', 'y', now())`,
       ),
     ).toContain('permission denied');
+
+    // The requests of the accounts: wallet-api adds and renews them, the sync service deletes the expired ones.
+    await source.query(`INSERT INTO "wallet_account" ("id") VALUES ('00000000-0000-4000-8000-0000000000e1')`);
+    const insertRequest = `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address")
+      VALUES ('BitcoinRegtest', '00000000-0000-4000-8000-0000000000e1', 'bcrt1qexample')`;
+    expect(await asRole(source, API_ROLE, insertRequest)).toBe('ok');
+    expect(await asRole(source, API_ROLE, `UPDATE "btc_address_request" SET "last_requested_at" = now()`)).toBe('ok');
+    expect(await asRole(source, API_ROLE, `UPDATE "btc_address_request" SET "first_requested_at" = now()`)).toBe('ok');
+    expect(await asRole(source, API_ROLE, `UPDATE "btc_address_request" SET "address" = 'x'`)).toContain(
+      'permission denied',
+    );
+    expect(await asRole(source, API_ROLE, `DELETE FROM "btc_address_request"`)).toContain('permission denied');
+    expect(await asRole(source, SYNC_ROLE, insertRequest)).toContain('permission denied');
+    expect(await asRole(source, SYNC_ROLE, `UPDATE "btc_address_request" SET "last_requested_at" = now()`)).toContain(
+      'permission denied',
+    );
+    expect(await asRole(source, SYNC_ROLE, `DELETE FROM "btc_address_request"`)).toBe('ok');
+
+    // The owner of an address: wallet-api records the first requester once, nobody changes or deletes it.
+    const insertOwner = `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id")
+      VALUES ('BitcoinRegtest', 'bcrt1qowned', '00000000-0000-4000-8000-0000000000e1')`;
+    expect(await asRole(source, API_ROLE, insertOwner)).toBe('ok');
+    expect(await asRole(source, API_ROLE, 'SELECT * FROM "btc_address_owner"')).toBe('ok');
+    for (const role of [API_ROLE, SYNC_ROLE]) {
+      expect(await asRole(source, role, `UPDATE "btc_address_owner" SET "wallet_account_id" = NULL`)).toContain(
+        'permission denied',
+      );
+      expect(await asRole(source, role, `DELETE FROM "btc_address_owner"`)).toContain('permission denied');
+    }
+    expect(await asRole(source, SYNC_ROLE, insertOwner)).toContain('permission denied');
+    expect(await asRole(source, SYNC_ROLE, 'SELECT * FROM "btc_address_owner"')).toBe('ok');
 
     const insertDescriptor = `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor", "account_key")
       VALUES ('Bitcoin', 'd', repeat('a', 130))`;
@@ -178,6 +211,85 @@ describe('sync schema and database roles', () => {
     }
   });
 
+  it('carries the requests of the addresses watched before over to btc_address_request', async () => {
+    await source.undoLastMigration();
+    expect(await source.query(`SELECT to_regclass('btc_address_request') AS t`)).toEqual([{ t: null }]);
+    const account = '00000000-0000-4000-8000-0000000000e2';
+    await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [account]);
+    await source.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "first_requested_at",
+         "last_requested_at")
+       VALUES ('BitcoinRegtest', 'requested', $1, '2026-11-01T00:00:00Z', '2026-11-20T00:00:00Z'),
+              ('BitcoinRegtest', 'first-only', $1, '2026-11-02T00:00:00Z', NULL),
+              ('BitcoinRegtest', 'no-account', NULL, '2026-11-03T00:00:00Z', NULL)`,
+      [account],
+    );
+    // Another account prepared a payment from `requested` with change to `first-only` (and a destination nobody
+    // watches).
+    const other = '00000000-0000-4000-8000-0000000000e3';
+    await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [other]);
+    await source.query(
+      `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+         "amount", "fee", "fee_rate", "expires_at", "created_at")
+       VALUES ($1, 'BitcoinRegtest', $2, 'x', $3, $4, 1, 1, 1, now(), '2026-11-25T00:00:00Z')`,
+      [
+        other,
+        'ab'.repeat(32),
+        JSON.stringify([{ txid: 'cd'.repeat(32), vout: 0, value: 2, address: 'requested' }]),
+        JSON.stringify([
+          { address: 'destination', value: 1, kind: 'destination' },
+          { address: 'first-only', value: 1, kind: 'change' },
+        ]),
+      ],
+    );
+    await source.runMigrations();
+    expect(
+      await source.query(
+        `SELECT "address", "wallet_account_id", "first_requested_at", "last_requested_at" FROM "btc_address_request"
+         WHERE "wallet_account_id" = $1 ORDER BY "address"`,
+        [other],
+      ),
+    ).toEqual(
+      ['first-only', 'requested'].map((address) => ({
+        address,
+        wallet_account_id: other,
+        first_requested_at: new Date('2026-11-25T00:00:00Z'),
+        last_requested_at: new Date('2026-11-25T00:00:00Z'),
+      })),
+    );
+    expect(
+      await source.query(
+        `SELECT "address", "wallet_account_id", "first_requested_at", "last_requested_at" FROM "btc_address_request"
+         WHERE "wallet_account_id" = $1 ORDER BY "address"`,
+        [account],
+      ),
+    ).toEqual([
+      {
+        address: 'first-only',
+        wallet_account_id: account,
+        first_requested_at: new Date('2026-11-02T00:00:00Z'),
+        last_requested_at: new Date('2026-11-02T00:00:00Z'),
+      },
+      {
+        address: 'requested',
+        wallet_account_id: account,
+        first_requested_at: new Date('2026-11-01T00:00:00Z'),
+        last_requested_at: new Date('2026-11-20T00:00:00Z'),
+      },
+    ]);
+    // The owners are the accounts the watch rows name; an address no account asked for has none.
+    expect(
+      await source.query(
+        `SELECT "address", "wallet_account_id", "created_at" FROM "btc_address_owner" ORDER BY "address"`,
+      ),
+    ).toEqual([
+      { address: 'first-only', wallet_account_id: account, created_at: new Date('2026-11-02T00:00:00Z') },
+      { address: 'requested', wallet_account_id: account, created_at: new Date('2026-11-01T00:00:00Z') },
+    ]);
+    await source.query(`DELETE FROM "btc_watched_address"`);
+    await source.query(`DELETE FROM "wallet_account" WHERE "id" = ANY($1::uuid[])`, [[account, other]]);
+  });
+
   it('migrates down and up again', async () => {
     while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'SyncJobState%'`)).length > 0) {
       await source.undoLastMigration();
@@ -185,6 +297,8 @@ describe('sync schema and database roles', () => {
     expect(await source.query(`SELECT to_regclass('sync_job_state') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT to_regclass('btc_utxo') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT to_regclass('price_point') AS t`)).toEqual([{ t: null }]);
+    expect(await source.query(`SELECT to_regclass('btc_address_request') AS t`)).toEqual([{ t: null }]);
+    expect(await source.query(`SELECT to_regclass('btc_address_owner') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'WatchedAddressQuarantine%'`)).toEqual([]);
     expect(await asRole(source, API_ROLE, 'SELECT * FROM "wallet_account"')).toContain('permission denied');
     await source.runMigrations();

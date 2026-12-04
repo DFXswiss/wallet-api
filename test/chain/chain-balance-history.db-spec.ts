@@ -46,7 +46,7 @@ describe('POST balance-history from the database (step 5)', () => {
   beforeEach(async () => {
     await source.query(
       'TRUNCATE "btc_utxo", "btc_address_transaction", "btc_transaction", "btc_watched_address", ' +
-        '"btc_wallet_descriptor", "btc_chain_tip", "price_point"',
+        '"btc_wallet_descriptor", "btc_chain_tip", "price_point", "btc_address_request"',
     );
     environment = 'loc';
     service = new ChainBalanceHistoryService(
@@ -74,13 +74,28 @@ describe('POST balance-history from the database (step 5)', () => {
       [blockchain, height, 'ab'.repeat(32), nodeHeight, NOW - 5],
     );
 
-  const watched = (address: string, confirmed: number, unconfirmed = 0, blockchain = 'BitcoinRegtest') =>
-    source.query(
+  /** A synced address; `requested` when the account asked for it before (else its first request answers it pending). */
+  const watched = async (
+    address: string,
+    confirmed: number,
+    unconfirmed = 0,
+    blockchain = 'BitcoinRegtest',
+    requested = true,
+  ) => {
+    await source.query(
       `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status", "synced_at",
          "synced_tip_height", "confirmed_balance", "unconfirmed_balance", "scripthash")
        VALUES ($1, $2, $3, 'synced', now(), 100, $4, $5, 'x')`,
       [blockchain, address, ACCOUNT, confirmed, unconfirmed],
     );
+    if (requested) {
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at")
+         VALUES ($1, $2, $3, now() - interval '1 hour')`,
+        [blockchain, ACCOUNT, address],
+      );
+    }
+  };
 
   /** A row of `btc_address_transaction`; `time` null leaves the block time unknown, `height` null is unconfirmed. */
   const moved = (
@@ -143,6 +158,23 @@ describe('POST balance-history from the database (step 5)', () => {
     expect(await source.query(`SELECT "address", "status" FROM "btc_watched_address"`)).toEqual([
       { address: A, status: 'pending' },
     ]);
+  });
+
+  it('answers an address the account asks for the first time as not synced, whoever watches it', async () => {
+    await prices([[NOW - DAY, 50_000]]);
+    await tip(100, 100);
+    // Synced already (for another account or a descriptor), but never asked for by this account.
+    await watched(A, 5_000, 0, 'BitcoinRegtest', false);
+    await moved(A, txid(1), 5_000, 0, NOW - DAY);
+    const first = await history({ addresses: [A] });
+    expect(first).toMatchObject({ complete: false, syncedAt: null });
+    expect(first.points.every((point) => point.btc === '0')).toBe(true);
+    // An immediate second request answers the same; after a pass of the sync service the rows answer.
+    expect(await history({ addresses: [A] })).toEqual(first);
+    await source.query(`UPDATE "btc_watched_address" SET "synced_at" = now()`);
+    const second = await history({ addresses: [A] });
+    expect(second).toMatchObject({ complete: true });
+    expect(second.points[119]).toMatchObject({ btc: '5000' });
   });
 
   it('says when the price series was synced and whether it is too old for the period', async () => {
@@ -223,7 +255,7 @@ describe('POST balance-history from the database (step 5)', () => {
   it('answers 409 TooManyAddresses when the account has requested its cap of addresses', async () => {
     await prices([[NOW - DAY, 50_000]]);
     await source.query(
-      `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id")
+      `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id")
        SELECT 'BitcoinRegtest', 'placeholder-' || n, $1 FROM generate_series(1, $2::int) AS n`,
       [ACCOUNT, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT],
     );

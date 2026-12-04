@@ -1,5 +1,11 @@
 import type { Queryable, SyncDatabase } from '../database';
 import { errorText } from '../job-state.store';
+import {
+  HISTORY_TOO_LONG,
+  LOCK_ACCOUNT_REQUESTS,
+  refusedForHistory as refused,
+  requestExpired,
+} from '../../bitcoin/chain/address-request';
 import { ElectrumTimeoutError } from './electrum-client';
 
 export type StoredBlock = { height: number; hash: string; time: Date };
@@ -26,7 +32,11 @@ export const QUARANTINE_MAX_SECONDS = 86_400;
  * A confirmed address: synced at least once, its subscription taken by the server since its last failure, and not sent
  * back to probation. Only these are subscribed.
  */
-const CONFIRMED = `"synced_at" IS NOT NULL AND "failed_attempts" = 0 AND "status" <> 'error'`;
+const CONFIRMED_ROW = (row = ''): string => {
+  const prefix = row ? `"${row}".` : '';
+  return `${prefix}"synced_at" IS NOT NULL AND ${prefix}"failed_attempts" = 0 AND ${prefix}"status" <> 'error'`;
+};
+const CONFIRMED = CONFIRMED_ROW();
 
 export type DescriptorRow = {
   id: string;
@@ -218,7 +228,7 @@ export class BitcoinStore {
 
   /**
    * Adds derived addresses and moves the descriptor's indexes, in one transaction. An address that wallet-api added
-   * before (without descriptor) is linked to the descriptor.
+   * before (without descriptor) is linked to the descriptor; one refused for its long history is synced again.
    */
   async addDerived(descriptorId: string, rows: readonly NewWatchedAddress[], next: [number, number]): Promise<void> {
     await this.db.transaction(async (tx) => {
@@ -229,7 +239,11 @@ export class BitcoinStore {
            VALUES ($1, $2, $3, $4, $5, $6, $7)
            ON CONFLICT ("blockchain", "address") DO UPDATE SET "descriptor_id" = $4, "chain" = $5,
              "derivation_index" = $6, "scripthash" = $7,
-             "wallet_account_id" = COALESCE("btc_watched_address"."wallet_account_id", $3)
+             "wallet_account_id" = COALESCE("btc_watched_address"."wallet_account_id", $3),
+             "status" = CASE WHEN ${refused('btc_watched_address')} THEN 'pending'
+               ELSE "btc_watched_address"."status" END,
+             "last_error" = CASE WHEN ${refused('btc_watched_address')} THEN NULL
+               ELSE "btc_watched_address"."last_error" END
            WHERE "btc_watched_address"."descriptor_id" IS NULL`,
           [this.blockchain, row.address, row.walletAccountId, row.descriptorId, row.chain, row.index, row.scripthash],
         );
@@ -257,13 +271,110 @@ export class BitcoinStore {
     ]);
   }
 
+  /** Watched addresses; one refused for its long history is left out (not subscribed, not synced, not probed). */
   private async addresses(where: string, order: string, params: readonly unknown[]): Promise<WatchedAddress[]> {
     return this.db.query<WatchedAddress>(
       `SELECT "address", "scripthash", "status", "electrum_status" AS "electrumStatus", "descriptor_id" AS "descriptorId",
          "synced_at" AS "syncedAt"
-       FROM "btc_watched_address" WHERE "blockchain" = $1 AND (${where}) ORDER BY ${order}`,
+       FROM "btc_watched_address" WHERE "blockchain" = $1 AND (${where}) AND NOT ${refused()} ORDER BY ${order}`,
       [this.blockchain, ...params],
     );
+  }
+
+  /**
+   * Marks a requested address whose history is too long (`HISTORY_TOO_LONG`) and deletes the transaction and output
+   * rows it had from before, in one transaction: it shows no stale balance, and it counts as an address without
+   * activity for the expiry of the address and of its requests alike. The transactions themselves stay.
+   */
+  async markHistoryTooLong(address: string): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const params = [this.blockchain, address];
+      await tx.query(`DELETE FROM "btc_address_transaction" WHERE "blockchain" = $1 AND "address" = $2`, params);
+      await tx.query(`DELETE FROM "btc_utxo" WHERE "blockchain" = $1 AND "address" = $2`, params);
+      await tx.query(
+        `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $3, "confirmed_balance" = 0,
+           "unconfirmed_balance" = 0, "electrum_status" = NULL
+         WHERE "blockchain" = $1 AND "address" = $2`,
+        [...params, HISTORY_TOO_LONG],
+      );
+    });
+  }
+
+  /**
+   * Stops watching the addresses without descriptor that nobody asked for recently (counted from the last request of
+   * any account): within `windowDays` for an address that never had any activity (no transaction, no output, an empty
+   * Electrum history, or refused for its long history, which is not followed anyway), within `activeWindowDays` for one
+   * with activity, so a wallet that comes back after a month still finds its balance at once, and requested addresses
+   * with history cannot fill the watch set for good. Then deletes the expired requests ({@link requestExpired}: by each
+   * request's own last request, whether or not the address stays watched for someone else). Answers the scripthashes
+   * of the deleted addresses, to unsubscribe them. A request of wallet-api that comes in meanwhile either renews a row
+   * first (then it stays) or adds it again (then it is new). A live prepare renews its addresses (change included)
+   * when it is made, so none of them is due.
+   *
+   * No deadlock with wallet-api's requests (`requestWatchedAddresses`, which writes `btc_watched_address`, then
+   * `btc_address_owner`, then `btc_address_request`, each in address order, under the advisory lock of the account):
+   * the addresses are deleted in a transaction of their own that locks them in address order and touches nothing else,
+   * and the requests of each account in one more under that account's advisory lock. The expiry never touches
+   * `btc_address_owner`: the owner of an address stays when its watch row goes.
+   */
+  async expireRequested(windowDays: number, activeWindowDays: number): Promise<string[]> {
+    const deleted = await this.db.transaction(async (tx) =>
+      tx.query<{ scripthash: string | null }>(
+        `DELETE FROM "btc_watched_address" d
+         USING (SELECT w."address" FROM "btc_watched_address" w
+                WHERE w."blockchain" = $1 AND w."descriptor_id" IS NULL
+                  AND (COALESCE(w."last_requested_at", w."first_requested_at") < now() - make_interval(days => $3::int)
+                    OR (COALESCE(w."last_requested_at", w."first_requested_at") < now() - make_interval(days => $2::int)
+                      AND (${refused('w')} OR (
+                        w."electrum_status" IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM "btc_address_transaction" a
+                                        WHERE a."blockchain" = w."blockchain" AND a."address" = w."address")
+                        AND NOT EXISTS (SELECT 1 FROM "btc_utxo" u
+                                        WHERE u."blockchain" = w."blockchain" AND u."address" = w."address")))))
+                ORDER BY w."address" FOR UPDATE) due
+         WHERE d."blockchain" = $1 AND d."address" = due."address"
+         RETURNING d."scripthash"`,
+        [this.blockchain, windowDays, activeWindowDays],
+      ),
+    );
+    const accounts = await this.db.query<{ walletAccountId: string }>(
+      `SELECT DISTINCT r."wallet_account_id" AS "walletAccountId" FROM "btc_address_request" r
+       WHERE r."blockchain" = $1 AND ${requestExpired('r', '$2', '$3')}`,
+      [this.blockchain, windowDays, activeWindowDays],
+    );
+    for (const { walletAccountId } of accounts) {
+      await this.db.transaction(async (tx) => {
+        await tx.query(LOCK_ACCOUNT_REQUESTS, [this.blockchain, walletAccountId]);
+        await tx.query(
+          `DELETE FROM "btc_address_request" r
+           WHERE r."blockchain" = $1 AND r."wallet_account_id" = $4 AND ${requestExpired('r', '$2', '$3')}`,
+          [this.blockchain, windowDays, activeWindowDays, walletAccountId],
+        );
+      });
+    }
+    return deleted.flatMap((row) => (row.scripthash === null ? [] : [row.scripthash]));
+  }
+
+  /**
+   * Addresses an account asked for after their last sync (`first_requested_at` of a request newer than `synced_at`),
+   * among the requests made after `since` (all when null), and the database time to continue from. wallet-api answers
+   * such an address as not synced to that account until the next sync, so the sync reads it again even when Electrum
+   * reports no change. Only confirmed addresses (subscribed, read on the address connection) are answered: the others
+   * are on probation and read by the probe anyway, or refused.
+   */
+  async requestedSinceSync(since: Date | null): Promise<{ rows: WatchedAddress[]; now: Date }> {
+    const rows = await this.db.query<WatchedAddress>(
+      `SELECT DISTINCT w."address", w."scripthash", w."status", w."electrum_status" AS "electrumStatus",
+         w."descriptor_id" AS "descriptorId", w."synced_at" AS "syncedAt"
+       FROM "btc_address_request" r
+       JOIN "btc_watched_address" w ON w."blockchain" = r."blockchain" AND w."address" = r."address"
+       WHERE r."blockchain" = $1 AND ($2::timestamptz IS NULL OR r."first_requested_at" > $2::timestamptz)
+         AND w."synced_at" < r."first_requested_at" AND ${CONFIRMED_ROW('w')}
+       ORDER BY w."address"`,
+      [this.blockchain, since],
+    );
+    const [{ now }] = await this.db.query<{ now: Date }>(`SELECT now() AS "now"`);
+    return { rows, now };
   }
 
   /** Every confirmed address, the longest unsynced first. */
@@ -306,12 +417,13 @@ export class BitcoinStore {
 
   /**
    * Addresses whose last sync or subscription failed (`error` with a scripthash): in quarantine until `next_retry_at`,
-   * or back on probation until a probe reads them. A row that is no address of the network (no scripthash) is not one.
+   * or back on probation until a probe reads them. A row that is no address of the network (no scripthash) is not one,
+   * and neither is a requested address refused for its long history (it is not tried again).
    */
   async countFailing(): Promise<number> {
     const [row] = await this.db.query<{ count: string }>(
       `SELECT count(*) AS "count" FROM "btc_watched_address"
-       WHERE "blockchain" = $1 AND "status" = 'error' AND "scripthash" IS NOT NULL`,
+       WHERE "blockchain" = $1 AND "status" = 'error' AND "scripthash" IS NOT NULL AND NOT ${refused()}`,
       [this.blockchain],
     );
     return Number(row.count);

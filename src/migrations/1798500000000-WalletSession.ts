@@ -6,8 +6,8 @@ import { API_ROLE, requireRoleSql } from '../database/database-roles';
  * and a passkey revocation set `revoked_at`, and the session guard accepts a token only while its row is live. All
  * times are the database's. Only the endpoints use the table; the sync service gets no grant.
  */
-export class WalletSession1798400000000 implements MigrationInterface {
-  name = 'WalletSession1798400000000';
+export class WalletSession1798500000000 implements MigrationInterface {
+  name = 'WalletSession1798500000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));

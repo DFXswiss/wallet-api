@@ -24,7 +24,9 @@ function context(env: Record<string, string>) {
     release: jest.fn(),
   };
   const db = new SyncDatabase({
-    query: jest.fn(async (sql: string) => ({ rows: sql.includes('count(*)') ? [{ count: '0' }] : [] })),
+    query: jest.fn(async (sql: string) => ({
+      rows: sql.includes('count(*)') ? [{ count: '0' }] : sql.includes('SELECT now()') ? [{ now: new Date() }] : [],
+    })),
     connect: jest.fn(async () => client),
     end: jest.fn(async () => undefined),
   });

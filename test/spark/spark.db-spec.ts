@@ -659,7 +659,7 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
   });
 
   it('ends all but the most recently seen open session of an identity before it adds the unique index', async () => {
-    // Back to before SparkIdentityProof; it need not be the last migration, the later ones return below as well.
+    // SparkIdentityProof is not the last migration: revert every later one with it.
     while ((await owner.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'SparkIdentityProof%'`)).length > 0) {
       await owner.undoLastMigration();
     }
