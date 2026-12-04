@@ -625,6 +625,37 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
         await second.destroy();
       }
     });
+
+    it('keeps the open cap when many requests of one account arrive at the same time', async () => {
+      const racer = '00000000-0000-4000-8000-0000000000a3';
+      await owner.query('INSERT INTO wallet_account (id) VALUES ($1)', [racer]);
+      // Each request on a connection of its own (as concurrent HTTP requests are), all at once.
+      const sources = await Promise.all(Array.from({ length: 20 }, () => asRoleSource(API_ROLE)));
+      try {
+        const stores = sources.map((source) => new SparkStore(source));
+        const all = <T>(create: (store: SparkStore, index: number) => Promise<T | undefined>) =>
+          Promise.allSettled(Array.from({ length: 40 }, (_, index) => create(stores[index % stores.length], index)));
+        const [sends, receives] = await Promise.all([
+          all((one, index) => one.createSend(racer, { destination: `spark1race${index}`, amountSats: 1 }, 10)),
+          all((one) => one.createReceive(racer, { method: 'sparkAddress', amountSats: null, description: null }, 10)),
+        ]);
+        for (const results of [sends, receives]) {
+          expect(results.filter((result) => result.status === 'rejected')).toEqual([]);
+          expect(results.filter((result) => result.status === 'fulfilled' && result.value !== undefined)).toHaveLength(
+            10,
+          );
+        }
+        expect(
+          await owner.query(
+            `SELECT (SELECT count(*)::int FROM spark_send_request WHERE wallet_account_id = $1) AS sends,
+                    (SELECT count(*)::int FROM spark_receive_request WHERE wallet_account_id = $1) AS receives`,
+            [racer],
+          ),
+        ).toEqual([{ sends: 10, receives: 10 }]);
+      } finally {
+        await Promise.all(sources.map((source) => source.destroy()));
+      }
+    });
   });
 
   it('ends all but the most recently seen open session of an identity before it adds the unique index', async () => {

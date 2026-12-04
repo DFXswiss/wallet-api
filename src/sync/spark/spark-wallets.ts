@@ -27,8 +27,17 @@ type EnabledConfig = Extract<SparkSyncConfig, { enabled: true }>;
 export const SPARK_PAYMENTS_PER_PAGE = 50;
 /** A sync reads at most this many pages (the first sync of a wallet with a long history continues in the next ones). */
 export const SPARK_MAX_PAYMENT_PAGES = 20;
-/** A wallet that failed to open is tried again after this long. */
+/** A wallet that failed to open is tried again after this long, twice as long after each further failure in a row. */
 export const SPARK_REOPEN_AFTER_MS = 60_000;
+/** The longest wait before a wallet that keeps failing to open is tried again. */
+export const SPARK_REOPEN_MAX_MS = 30 * 60_000;
+/** A failure is forgotten (the next one waits SPARK_REOPEN_AFTER_MS again) once the account has not failed this long. */
+export const SPARK_FAILURE_MEMORY_MS = 2 * SPARK_REOPEN_MAX_MS;
+
+/** How long a wallet waits before it is opened again after `failures` failed opens in a row. */
+export function sparkReopenDelayMs(failures: number): number {
+  return Math.min(SPARK_REOPEN_AFTER_MS * 2 ** (failures - 1), SPARK_REOPEN_MAX_MS);
+}
 
 /**
  * A short, stable code for an error of the SDK or the signer bridge. The SDK's message text is matched, never stored:
@@ -154,10 +163,18 @@ export type SparkWalletsDependencies = {
  * sync, claims, receives and sends). The jobs only queue work per wallet and return: a slow wallet (a device that takes
  * its time to sign) holds up only its own queue. A wallet is closed when its session ends, once its current work is
  * done; nothing is written for it after that.
+ *
+ * Opening is fair across accounts: only building the instance, which asks the device nothing, takes one of the
+ * `maxParallelOpens` slots; the steps that wait for the device (the operator login) run on the wallet's own queue. A
+ * wallet that fails to open waits longer after each failure in a row (`sparkReopenDelayMs`), at most `maxOpenWallets`
+ * instances exist at once, and accounts without failures are opened first, then the ones that have waited longest.
  */
 export class SparkWallets {
   private readonly wallets = new Map<string, Wallet>();
-  private readonly failedAt = new Map<string, number>();
+  /** Failed opens in a row per account, and when the last one failed. */
+  private readonly failures = new Map<string, { count: number; at: number }>();
+  /** Since when each account that is due to open has been waiting for a free instance (`maxOpenWallets`). */
+  private readonly waitingSince = new Map<string, number>();
   /** Accounts whose live session was refused because another account's wallet holds its identity. */
   private readonly identityRefused = new Set<string>();
   private readonly opens: Limiter;
@@ -187,7 +204,9 @@ export class SparkWallets {
    * has at most one SDK instance (one tenant of the SDK storage, one operator session): a session on an identity that
    * the wallet of another account holds (opening, open or still closing), or that an earlier session of this run took,
    * is refused (wallet state `failed`, `identity-in-use`) until that wallet is gone. wallet-api allows one open session
-   * per identity (`UQ_spark_session_open_identity`); this is the second line.
+   * per identity (`UQ_spark_session_open_identity`); this is the second line. A refused session books no failed open
+   * (no backoff) and takes no instance; the other sessions are opened by the rules of the class comment (backoff,
+   * `maxOpenWallets`, fewer failures and longer waits first).
    */
   async reconcile(): Promise<void> {
     const sessions = await this.deps.store.liveSessions(this.deps.config.sessionLiveSeconds);
@@ -202,7 +221,12 @@ export class SparkWallets {
         this.identityRefused.delete(accountId);
       }
     }
+    // One instance per identity, before any open is planned. A refused session is no failed open: it books no failure
+    // (no backoff) and takes no instance (`maxOpenWallets`); it is tried again on every run until the holder is gone.
+    // The first session of a run on an identity takes it, also when it is not opened in this run (in backoff, or no
+    // free instance), so two accounts never race for one identity.
     const holders = new Map([...this.wallets.values()].map((wallet) => [wallet.identityPublicKey, wallet.accountId]));
+    const candidates: LiveSession[] = [];
     for (const session of sessions) {
       const holder = holders.get(session.identityPublicKey);
       if (holder !== undefined && holder !== session.accountId) {
@@ -211,13 +235,46 @@ export class SparkWallets {
       }
       holders.set(session.identityPublicKey, session.accountId);
       this.identityRefused.delete(session.accountId);
-      const failedAt = this.failedAt.get(session.accountId);
-      if (
-        this.wallets.has(session.accountId) ||
-        (failedAt !== undefined && this.now() - failedAt < SPARK_REOPEN_AFTER_MS)
-      ) {
-        continue;
+      candidates.push(session);
+    }
+    const now = this.now();
+    for (const [accountId, failure] of this.failures) {
+      if (now - failure.at >= SPARK_FAILURE_MEMORY_MS) {
+        this.failures.delete(accountId);
       }
+    }
+    const failuresOf = (accountId: string) => this.failures.get(accountId)?.count ?? 0;
+    const due = candidates.filter((session) => {
+      const failure = this.failures.get(session.accountId);
+      return (
+        !this.wallets.has(session.accountId) &&
+        (failure === undefined || now - failure.at >= sparkReopenDelayMs(failure.count))
+      );
+    });
+    // An account waits from the first run that found it due; one that is no longer due stops waiting.
+    const dueAccounts = new Set(due.map((session) => session.accountId));
+    for (const accountId of this.waitingSince.keys()) {
+      if (!dueAccounts.has(accountId)) {
+        this.waitingSince.delete(accountId);
+      }
+    }
+    for (const accountId of dueAccounts) {
+      if (!this.waitingSince.has(accountId)) {
+        this.waitingSince.set(accountId, now);
+      }
+    }
+    const waitedSince = (accountId: string) => this.waitingSince.get(accountId) as number;
+    // Stable: fewer failures first, then the longest wait, otherwise in the order of the sessions.
+    due.sort(
+      (a, b) =>
+        failuresOf(a.accountId) - failuresOf(b.accountId) || waitedSince(a.accountId) - waitedSince(b.accountId),
+    );
+    for (const [index, session] of due.entries()) {
+      if (this.wallets.size >= this.deps.config.maxOpenWallets) {
+        this.deps.log.warn('spark wallet limit reached', { waiting: due.length - index });
+        return;
+      }
+      this.waitingSince.delete(session.accountId);
       this.open(session);
     }
   }
@@ -245,12 +302,19 @@ export class SparkWallets {
       backfillOffset: 0,
     };
     this.wallets.set(wallet.accountId, wallet);
-    wallet.tail = this.opens.run(() => this.openWallet(wallet));
+    wallet.tail = this.opens
+      .run(() => this.buildWallet(wallet))
+      .then((sdk) => (sdk ? this.finishOpen(wallet, sdk) : undefined));
   }
 
-  private async openWallet(wallet: Wallet): Promise<void> {
+  /**
+   * Builds the wallet's SDK instance and checks its identity: the part of an open that takes a slot of the shared
+   * limiter. Neither step calls a signer method, so no device can hold the slot. Undefined when the open failed or the
+   * wallet is closing.
+   */
+  private async buildWallet(wallet: Wallet): Promise<SdkInstance | undefined> {
     if (wallet.state === 'closing') {
-      return;
+      return undefined;
     }
     const { accountId, identityPublicKey } = wallet;
     let sdk: SdkInstance | undefined;
@@ -272,29 +336,53 @@ export class SparkWallets {
       if (info.identityPubkey.toLowerCase() !== identityPublicKey) {
         throw new Error('identity mismatch');
       }
+      return sdk;
+    } catch (error) {
+      await this.openFailed(wallet, error, sdk);
+      return undefined;
+    }
+  }
+
+  /**
+   * The steps of an open that may wait for the device, on the wallet's own queue and outside the shared limiter, so a
+   * silent device delays only its own wallet. A wallet whose session ended meanwhile keeps its instance only to close it.
+   */
+  private async finishOpen(wallet: Wallet, sdk: SdkInstance): Promise<void> {
+    if (wallet.state === 'closing') {
+      wallet.sdk = sdk;
+      return;
+    }
+    const { accountId } = wallet;
+    try {
       // Server mode applies no setup by itself (SDK `default_server_config`); private mode is turned on here, never off.
+      // It reaches the operators, so without a cached operator session it asks the device for the login.
       await sdk.updateUserSettings({ sparkPrivateModeEnabled: true });
       // A publish the sync service did not finish before it stopped is settled from the payments, never repeated.
       await this.deps.store.interruptedPublishes(accountId);
       wallet.sdk = sdk;
-      this.failedAt.delete(accountId);
+      this.failures.delete(accountId);
       if (wallet.state === 'opening') {
         wallet.state = 'open';
         await this.deps.store.setWalletState(accountId, { status: 'ready' });
       }
     } catch (error) {
-      await sdk?.disconnect().catch(() => undefined);
-      this.failedAt.set(accountId, this.now());
-      this.forget(wallet);
-      const code =
-        error instanceof Error && error.message === 'identity mismatch' ? 'identity-mismatch' : sparkErrorCode(error);
-      this.deps.log.warn('spark wallet did not open', { account: accountId, code });
-      if (wallet.state === 'opening') {
-        wallet.state = 'closing';
-        await this.deps.store
-          .setWalletState(accountId, { status: 'failed', errorCode: code })
-          .catch((stateError) => this.deps.log.warn('spark wallet state not stored', { error: stateError }));
-      }
+      await this.openFailed(wallet, error, sdk);
+    }
+  }
+
+  private async openFailed(wallet: Wallet, error: unknown, sdk: SdkInstance | undefined): Promise<void> {
+    const { accountId } = wallet;
+    await sdk?.disconnect().catch(() => undefined);
+    this.failures.set(accountId, { count: (this.failures.get(accountId)?.count ?? 0) + 1, at: this.now() });
+    this.forget(wallet);
+    const code =
+      error instanceof Error && error.message === 'identity mismatch' ? 'identity-mismatch' : sparkErrorCode(error);
+    this.deps.log.warn('spark wallet did not open', { account: accountId, code });
+    if (wallet.state === 'opening') {
+      wallet.state = 'closing';
+      await this.deps.store
+        .setWalletState(accountId, { status: 'failed', errorCode: code })
+        .catch((stateError) => this.deps.log.warn('spark wallet state not stored', { error: stateError }));
     }
   }
 

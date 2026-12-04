@@ -16,7 +16,15 @@ export function isOpenIdentityConflict(error: unknown): boolean {
 /** Anything that runs SQL: the TypeORM DataSource in the service, a recording fake in the tests. */
 export interface SparkDb {
   query(sql: string, params?: unknown[]): Promise<any[]>;
+  /** Runs `work` in one transaction (TypeORM's `DataSource.transaction`). */
+  transaction<T>(work: (tx: Pick<SparkDb, 'query'>) => Promise<T>): Promise<T>;
 }
+
+/**
+ * Class key of the advisory lock that serializes the open-request cap of one account (`createReceive`, `createSend`);
+ * the second key is the account. One key for both kinds: they are rare, and a send never waits long for a receive.
+ */
+export const SPARK_REQUEST_ADVISORY_LOCK = 481201020;
 
 /** Postgres notification channels the sync service listens on (it also polls, so a lost notification only delays). */
 export const SPARK_CHANNELS = {
@@ -396,22 +404,39 @@ export class SparkStore {
     }));
   }
 
+  /**
+   * Runs `insert` in one transaction under the account's request lock. The insert counts the open requests itself; the
+   * lock makes that count see every request committed before, so requests that arrive at the same time cannot pass the
+   * cap together (a single statement counts from its own snapshot, taken before it waits).
+   */
+  private underRequestLock<T>(accountId: string, insert: (tx: Pick<SparkDb, 'query'>) => Promise<T>): Promise<T> {
+    return this.db.transaction(async (tx) => {
+      await tx.query('SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text))', [
+        SPARK_REQUEST_ADVISORY_LOCK,
+        accountId,
+      ]);
+      return insert(tx);
+    });
+  }
+
   /** Inserts a receive request unless the account already has `maxOpen` open ones; undefined when refused. */
   async createReceive(
     accountId: string,
     request: { method: string; amountSats: number | null; description: string | null },
     maxOpen: number,
   ): Promise<ReceiveRow | undefined> {
-    const [row] = await this.db.query(
-      `WITH created AS (
-         INSERT INTO "spark_receive_request" ("wallet_account_id", "method", "amount_sats", "description")
-         SELECT $1::uuid, $2::text, $3::bigint, $4::text
-         WHERE (SELECT count(*) FROM "spark_receive_request"
-                WHERE "wallet_account_id" = $1 AND "status" = 'requested') < $5
-         RETURNING ${RECEIVE_COLUMNS}
-       )
-       SELECT created.*, pg_notify($6, created."id"::text) IS NULL AS "notified" FROM created`,
-      [accountId, request.method, request.amountSats, request.description, maxOpen, SPARK_CHANNELS.receive],
+    const [row] = await this.underRequestLock(accountId, (tx) =>
+      tx.query(
+        `WITH created AS (
+           INSERT INTO "spark_receive_request" ("wallet_account_id", "method", "amount_sats", "description")
+           SELECT $1::uuid, $2::text, $3::bigint, $4::text
+           WHERE (SELECT count(*) FROM "spark_receive_request"
+                  WHERE "wallet_account_id" = $1 AND "status" = 'requested') < $5
+           RETURNING ${RECEIVE_COLUMNS}
+         )
+         SELECT created.*, pg_notify($6, created."id"::text) IS NULL AS "notified" FROM created`,
+        [accountId, request.method, request.amountSats, request.description, maxOpen, SPARK_CHANNELS.receive],
+      ),
     );
     return row ? toReceive(row) : undefined;
   }
@@ -434,17 +459,19 @@ export class SparkStore {
     request: { destination: string; amountSats: number | null },
     maxOpen: number,
   ): Promise<SendRow | undefined> {
-    const [row] = await this.db.query(
-      `WITH created AS (
-         INSERT INTO "spark_send_request" ("wallet_account_id", "destination", "amount_sats")
-         SELECT $1::uuid, $2::text, $3::bigint
-         WHERE (SELECT count(*) FROM "spark_send_request"
-                WHERE "wallet_account_id" = $1 AND "status" IN ('requested', 'prepared', 'signed', 'publishing')) < $4
-         ON CONFLICT ("wallet_account_id", "destination") WHERE ${SPARK_OPEN_INVOICE_PREDICATE} DO NOTHING
-         RETURNING ${SEND_COLUMNS}
-       )
-       SELECT created.*, pg_notify($5, created."id"::text) IS NULL AS "notified" FROM created`,
-      [accountId, request.destination, request.amountSats, maxOpen, SPARK_CHANNELS.send],
+    const [row] = await this.underRequestLock(accountId, (tx) =>
+      tx.query(
+        `WITH created AS (
+           INSERT INTO "spark_send_request" ("wallet_account_id", "destination", "amount_sats")
+           SELECT $1::uuid, $2::text, $3::bigint
+           WHERE (SELECT count(*) FROM "spark_send_request"
+                  WHERE "wallet_account_id" = $1 AND "status" IN ('requested', 'prepared', 'signed', 'publishing')) < $4
+           ON CONFLICT ("wallet_account_id", "destination") WHERE ${SPARK_OPEN_INVOICE_PREDICATE} DO NOTHING
+           RETURNING ${SEND_COLUMNS}
+         )
+         SELECT created.*, pg_notify($5, created."id"::text) IS NULL AS "notified" FROM created`,
+        [accountId, request.destination, request.amountSats, maxOpen, SPARK_CHANNELS.send],
+      ),
     );
     return row ? toSend(row) : undefined;
   }
