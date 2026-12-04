@@ -10,14 +10,29 @@ import {
   txidFromSerialization,
   unsignedTxid,
 } from '../src/bitcoin/psbt-builder';
+import { createPublicKey } from 'node:crypto';
 import {
+  PreparedPrevout,
+  SIGHASH_ALL,
   extractFromPsbt,
+  hasValidP2wpkhSignatures,
   isSignedP2wpkh,
   outpointKey,
+  p2wpkhSighashPreimage,
   parseRawTransaction,
   parseTransactionHex,
+  strictLowSSignature,
 } from '../src/bitcoin/raw-transaction';
-import { p2wpkh, privateKey, publicKey, walletCode } from './bitcoin-fixtures';
+import {
+  SECP256K1_N,
+  SECP256K1_SPKI_PREFIX,
+  derSignature as der,
+  ecdsaSign,
+  p2wpkh,
+  privateKey,
+  publicKey,
+  walletCode,
+} from './bitcoin-fixtures';
 import { previousTransaction } from './bitcoin-service.fixtures';
 
 const regtest = BITCOIN_NETWORKS.BitcoinRegtest;
@@ -202,6 +217,179 @@ describe('P2WPKH signature shape', () => {
     const partial = new Map([...prevoutScripts].slice(0, 1));
     expect(check(raw, partial)).toBe(false);
     expect(check(raw, new Map())).toBe(false);
+  });
+});
+
+describe('P2WPKH signature verification', () => {
+  const prevouts = new Map<string, PreparedPrevout>(
+    inputs.map((input) => [outpointKey(input.txid, input.vout), { script: input.script, value: input.value }]),
+  );
+  const signedRaw = (sighash?: number) => {
+    const tx = btc.Transaction.fromPSBT(
+      new Uint8Array(Buffer.from(buildUnsignedPayment(inputs, outputs, RBF_SEQUENCE).psbt, 'base64')),
+    );
+    if (sighash === undefined) {
+      tx.signIdx(privateKey(1), 0);
+    } else {
+      tx.updateInput(0, { sighashType: sighash });
+      tx.signIdx(privateKey(1), 0, [sighash]);
+    }
+    tx.signIdx(privateKey(2), 1);
+    tx.finalize();
+    return Buffer.from(tx.extract());
+  };
+  const signed = () => {
+    const raw = signedRaw();
+    return { raw, witnesses: parseRawTransaction(raw).inputs.map((input) => input.witness) };
+  };
+  const verified = (raw: Buffer, map: ReadonlyMap<string, PreparedPrevout> = prevouts) =>
+    hasValidP2wpkhSignatures(parseRawTransaction(raw), map);
+  /** A low-s signature of key `seed` over the BIP-143 digest of input `index`, in DER with `sighash` appended. */
+  const signInput = (raw: Buffer, index: number, seed: number, sighash = SIGHASH_ALL, highS = false) => {
+    const parsed = parseRawTransaction(raw);
+    const preimage = p2wpkhSighashPreimage(parsed, index, inputs[index].script, BigInt(inputs[index].value));
+    const { r, s } = ecdsaSign(seed, preimage);
+    return Buffer.concat([der(r, highS ? SECP256K1_N - s : s), Buffer.from([sighash])]);
+  };
+
+  it('accepts the device-signed transaction', () => {
+    expect(verified(signed().raw)).toBe(true);
+  });
+
+  it('computes the preimage btc-signer signs', () => {
+    const { raw, witnesses } = signed();
+    // Our own signature over our preimage verifies, and so does the device's: both sign the same digest.
+    const own = signInput(raw, 0, 1);
+    expect(verified(withWitnesses(raw, [[own, witnesses[0][1]], witnesses[1]]))).toBe(true);
+  });
+
+  it('refuses a DER-shaped junk signature with the right public key', () => {
+    const { raw, witnesses } = signed();
+    const junk = [
+      Buffer.concat([der(BigInt(1), BigInt(1)), Buffer.from([SIGHASH_ALL])]),
+      Buffer.alloc(73, 0x30),
+      Buffer.from([SIGHASH_ALL]),
+    ];
+    for (const signature of junk) {
+      expect(verified(withWitnesses(raw, [[signature, witnesses[0][1]], witnesses[1]]))).toBe(false);
+    }
+  });
+
+  it('refuses a signature by another key', () => {
+    const { raw, witnesses } = signed();
+    const foreign = signInput(raw, 0, 3);
+    expect(verified(withWitnesses(raw, [[foreign, witnesses[0][1]], witnesses[1]]))).toBe(false);
+    // The valid signature of the other input, under this input's key.
+    expect(verified(withWitnesses(raw, [[witnesses[1][0], witnesses[0][1]], witnesses[1]]))).toBe(false);
+  });
+
+  it('refuses every sighash type but SIGHASH_ALL', () => {
+    const { raw, witnesses } = signed();
+    // Valid signatures over the digest of another sighash type.
+    for (const sighash of [
+      btc.SigHash.NONE,
+      btc.SigHash.SINGLE,
+      btc.SigHash.ALL_ANYONECANPAY,
+      btc.SigHash.NONE_ANYONECANPAY,
+      btc.SigHash.SINGLE_ANYONECANPAY,
+    ]) {
+      const other = signedRaw(sighash);
+      const signature = parseRawTransaction(other).inputs[0].witness[0];
+      expect(signature[signature.length - 1]).toBe(sighash);
+      expect(isSignedP2wpkh(parseRawTransaction(other), prevoutScripts)).toBe(true);
+      expect(verified(other)).toBe(false);
+    }
+    // The SIGHASH_ALL signature with another type byte.
+    for (const sighash of [0x00, 0x02, 0x03, 0x41, 0x81]) {
+      const retyped = Buffer.from(witnesses[0][0]);
+      retyped[retyped.length - 1] = sighash;
+      expect(verified(withWitnesses(raw, [[retyped, witnesses[0][1]], witnesses[1]]))).toBe(false);
+    }
+  });
+
+  it('refuses a high s and a DER encoding that is not strict', () => {
+    const { raw, witnesses } = signed();
+    const high = signInput(raw, 0, 1, SIGHASH_ALL, true);
+    expect(verified(withWitnesses(raw, [[high, witnesses[0][1]], witnesses[1]]))).toBe(false);
+    const signature = witnesses[0][0];
+    const lengthR = signature[3];
+    // r with an extra leading zero byte: the same number, not the minimal encoding.
+    const padded = Buffer.concat([
+      Buffer.from([0x30, signature[1] + 1, 0x02, lengthR + 1, 0x00]),
+      signature.subarray(4),
+    ]);
+    expect(verified(withWitnesses(raw, [[padded, witnesses[0][1]], witnesses[1]]))).toBe(false);
+  });
+
+  it('refuses a signature over another amount or a missing previous output', () => {
+    const { raw } = signed();
+    const [first, second] = [...prevouts];
+    expect(verified(raw, new Map([first, [second[0], { ...second[1], value: second[1].value + 1 }]]))).toBe(false);
+    expect(verified(raw, new Map([first]))).toBe(false);
+  });
+
+  it('refuses a public key that is no point of the curve and a witness that is not two items', () => {
+    const { raw, witnesses } = signed();
+    const offCurve = Array.from({ length: 20 }, (_, x) => Buffer.concat([Buffer.from([0x02]), Buffer.alloc(31), Buffer.from([x])]))
+      .filter((key) => {
+        try {
+          createPublicKey({ key: Buffer.concat([SECP256K1_SPKI_PREFIX, key]), format: 'der', type: 'spki' });
+          return false;
+        } catch {
+          return true;
+        }
+      });
+    expect(offCurve.length).toBeGreaterThan(0);
+    expect(verified(withWitnesses(raw, [[witnesses[0][0], offCurve[0]], witnesses[1]]))).toBe(false);
+    expect(verified(withWitnesses(raw, [[witnesses[0][0]], witnesses[1]]))).toBe(false);
+  });
+
+  it('reads only the strict low-s DER encoding', () => {
+    const r = Buffer.from([0x01]);
+    const s = Buffer.from([0x02]);
+    const encode = (rBytes: Buffer, sBytes: Buffer) =>
+      Buffer.concat([
+        Buffer.from([0x30, rBytes.length + sBytes.length + 4, 0x02, rBytes.length]),
+        rBytes,
+        Buffer.from([0x02, sBytes.length]),
+        sBytes,
+      ]);
+    const valid = encode(r, s);
+    expect(strictLowSSignature(valid)?.toString('hex')).toBe(`${'0'.repeat(63)}1${'0'.repeat(63)}2`);
+    const changed = (index: number, value: number) => {
+      const copy = Buffer.from(valid);
+      copy[index] = value;
+      return copy;
+    };
+    const order = Buffer.from(SECP256K1_N.toString(16), 'hex');
+    const halfPlusOne = Buffer.from((SECP256K1_N / BigInt(2) + BigInt(1)).toString(16), 'hex');
+    const refused = [
+      Buffer.alloc(7, 0x30),
+      Buffer.concat([valid, Buffer.alloc(65)]),
+      changed(0, 0x31),
+      changed(1, 0x07),
+      changed(2, 0x03),
+      encode(Buffer.alloc(0), Buffer.alloc(4, 1)),
+      changed(3, 0x04),
+      changed(5, 0x03),
+      encode(Buffer.alloc(4, 1), Buffer.alloc(0)),
+      changed(6, 0x02),
+      encode(Buffer.from([0x81]), s),
+      encode(r, Buffer.from([0x81])),
+      encode(Buffer.from([0x00, 0x01]), s),
+      encode(r, Buffer.from([0x00, 0x02])),
+      encode(Buffer.from([0x00]), s),
+      encode(r, Buffer.from([0x00])),
+      encode(Buffer.concat([Buffer.from([0x00]), order]), s),
+      encode(r, Buffer.concat([Buffer.from([0x00]), halfPlusOne])),
+    ];
+    for (const der of refused) {
+      expect(strictLowSSignature(der)).toBeUndefined();
+    }
+    // The largest r and s that are allowed; s at half the order is low.
+    const half = Buffer.from((SECP256K1_N / BigInt(2)).toString(16), 'hex');
+    const largestR = Buffer.from((SECP256K1_N - BigInt(1)).toString(16), 'hex');
+    expect(strictLowSSignature(encode(Buffer.concat([Buffer.from([0x00]), largestR]), half))).toBeDefined();
   });
 });
 

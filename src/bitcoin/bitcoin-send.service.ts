@@ -28,7 +28,9 @@ import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from './psbt-build
 import {
   MAX_PREVIOUS_TRANSACTION_BYTES,
   ParsedTransaction,
+  PreparedPrevout,
   extractFromPsbt,
+  hasValidP2wpkhSignatures,
   isSignedP2wpkh,
   outpointKey,
   parseRawTransaction,
@@ -309,14 +311,20 @@ export class BitcoinSendService {
     // The txid commits to no witness data, so an unsigned or badly signed body has the prepared txid too. The
     // signature shape is checked before the idempotent answer: only a fully signed spend of the prepared inputs is
     // ever queued or confirmed as submitted.
-    const prevoutScripts = new Map(
+    const prevouts = new Map<string, PreparedPrevout>(
       record.inputs.map((input) => [
         outpointKey(input.txid, input.vout),
-        decodeWalletAddress(network, input.address).script,
+        { script: decodeWalletAddress(network, input.address).script, value: input.value },
       ]),
     );
+    const prevoutScripts = new Map([...prevouts].map(([key, prevout]) => [key, prevout.script]));
     if (!isSignedP2wpkh(tx, prevoutScripts)) {
       throw walletError(400, 'TransactionNotSigned');
+    }
+    // A signature the node would refuse must not be queued: the row would keep the inputs reserved while the
+    // broadcaster tries it again for a day.
+    if (!hasValidP2wpkhSignatures(tx, prevouts)) {
+      throw walletError(422, 'SignatureInvalid');
     }
     const known = await this.store.outgoing(blockchain, record.txid);
     if (known) {

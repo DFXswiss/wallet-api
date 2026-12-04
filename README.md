@@ -665,7 +665,8 @@ electrs to its node. The request then waits up to 5 seconds on the database for 
 
 A repeated submit of the same payment queues nothing again: it answers the status of the queued transaction with
 `alreadySubmitted: true`, also after the prepared payment expired. A repeat with the unsigned transaction or an
-incomplete witness answers 400 `TransactionNotSigned`, never `alreadySubmitted: true`.
+incomplete witness answers 400 `TransactionNotSigned`, and one with an invalid signature 422 `SignatureInvalid`, never
+`alreadySubmitted: true`.
 
 Prepared payments are deleted once they expired more than 24 hours ago. The delete runs in every prepare and once an
 hour in each running instance, so a payment is gone at the latest about 25 hours after it expired even without further
@@ -686,6 +687,10 @@ Errors:
 - 410 `PrepareExpired`: the prepared payment expired before it was submitted.
 - 413 `PayloadTooLarge`: JSON or form request body larger than 1 MB.
 - 422 `TransactionMismatch`: the transaction's txid differs from the prepared one.
+- 422 `SignatureInvalid`: a signature is not a valid BIP-143 signature of the input's public key over the prepared
+  payment with `SIGHASH_ALL`, in strict DER with a low `s` (for example signed by another key, over other amounts, or
+  with another sighash type), also on a repeat after a successful submit. Nothing is queued and the inputs stay
+  reserved only by the prepared payment.
 - 422 `BroadcastRejected`, 502 `BroadcastFailed`: see above.
 
 ## Spark addresses
