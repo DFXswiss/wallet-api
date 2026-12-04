@@ -160,7 +160,7 @@ describe('full passkey challenge pools on Postgres', () => {
     expect(counts['thin-05000']).toBe(3);
   }, 120_000);
 
-  it('replaces the requester own old challenge as the last choice, and refuses only when nothing is old', async () => {
+  it("replaces the requester's own old challenge as the last choice, and refuses only when nothing is old", async () => {
     // The requester's network holds the only old challenges; every other network's are young.
     await insert('authenticate', 400, old, `'own'`);
     await insert('authenticate', MAX_LIVE_AUTHENTICATE_CHALLENGES - 400, 10, `'young-' || lpad((g / 2)::text, 4, '0')`);

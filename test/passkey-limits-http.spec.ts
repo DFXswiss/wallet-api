@@ -348,7 +348,9 @@ describe('full challenge pools of POST register/begin and authenticate/begin', (
   /**
    * Fills the pool of `purpose` as 20 IPv4 /24 networks do with 25 clients each at their own limits: every client and
    * every network is exactly at its limit, and the pool is full. The rows carry the keys `ClientKeyService` gives
-   * these addresses, as if they had come through `POST <purpose>/begin` over the 20 seconds up to `begunSecondsAgo`.
+   * these addresses, as if they had come through `POST <purpose>/begin`. The rows begin one millisecond apart in the
+   * order they are added: the first `begunSecondsAgo + 20` seconds ago, the last (the 10,000th) just under
+   * `begunSecondsAgo + 10` seconds ago, so all of them are at least `begunSecondsAgo + 10` seconds old.
    */
   function fillPool(purpose: 'register' | 'authenticate', begunSecondsAgo: number) {
     const expiresAt = Date.now() + CHALLENGE_TTL_SECONDS * 1000;
@@ -362,7 +364,7 @@ describe('full challenge pools of POST register/begin and authenticate/begin', (
             walletAccountId: null,
             clientKey: key,
             clientNetworkKey: networkKey,
-            // Begun `begunSecondsAgo` seconds ago and before, a millisecond apart.
+            // Begun `begunSecondsAgo + 20` seconds ago plus one millisecond per row added before it.
             expiresAt: new Date(expiresAt - begunSecondsAgo * 1000 - 20_000 + store.rows.length),
           });
         }
@@ -392,7 +394,8 @@ describe('full challenge pools of POST register/begin and authenticate/begin', (
       const challengeId = answer.body.challengeId as string;
       expect(store.evicted).toHaveLength(1);
       expect(store.rows).toHaveLength(cap);
-      // The flood goes on from every flooding client; each begin that gets through displaces a flooding network.
+      // The flood goes on from every flooding client; each begin that gets through displaces one old challenge of a
+      // flooding network.
       let served = 0;
       for (let round = 0; round < 3; round += 1) {
         for (let network = 0; network < networks; network += 1) {
@@ -654,7 +657,7 @@ describe('per-session limit of POST revoke/begin', () => {
     }
   });
 
-  it('never lets a thief with many sessions evict or block the owner', async () => {
+  it("never lets one stolen session on the owner's client and eight elsewhere evict or block the owner", async () => {
     const owner = '81.5.0.1';
     // One stolen session on the owner's own client, eight more stolen sessions on clients of other networks.
     const thieves = [{ token: 'account-a.stolen-local', ip: owner }];

@@ -445,13 +445,15 @@ export class PasskeyService {
   /**
    * Stores a challenge under one global advisory lock after deleting expired rows. A revoke challenge whose session
    * holds {@link MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION} live ones replaces the oldest of them; when it comes from the
-   * client and network of the replaced rows it is never refused. Any other revoke challenge adds a row to its client and
-   * network buckets and is refused with 429 `ChallengeRateLimited` once its own account holds
+   * client and network of the replaced rows it is never refused. Any other revoke challenge adds a row to its client
+   * and network buckets and is refused with 429 `ChallengeRateLimited` once its own account holds
    * {@link MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT} live revoke challenges from its client (begins without a public
    * client address share one bucket) or {@link MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK} from its network. A register or
    * authenticate challenge is refused once its client has {@link MAX_LIVE_CHALLENGES_PER_CLIENT} live ones or its
    * network {@link MAX_LIVE_CHALLENGES_PER_NETWORK} (without a public client address it skips both). When the pool of
-   * its purpose is full, it replaces an old challenge, preferably of the heaviest bucket (`makeRoomInPool`);
+   * its purpose is full, it replaces the oldest challenge that is at least
+   * {@link MIN_EVICTABLE_CHALLENGE_AGE_SECONDS} old, of the heaviest other bucket that has one, else of its own bucket
+   * (`makeRoomInPool`), and is refused with 429 `ChallengeRateLimited` when no challenge of the pool is that old;
    * register and authenticate each have their own pool, so filling one never touches the other.
    */
   private async storeChallenge(
@@ -490,7 +492,8 @@ export class PasskeyService {
           sessionKey as string,
         );
         // A replacement in the buckets of the rows it replaces adds nothing to any of them. One from another client or
-        // network adds a row there, so it is checked like any begin that adds a row (the replaced rows no longer count).
+        // network adds a row there, so it is checked like any begin that adds a row (the replaced rows no longer
+        // count).
         const sameBuckets =
           replaced.length > 0 &&
           replaced.every((row) => row.clientKey === clientKey && row.clientNetworkKey === clientNetworkKey);
