@@ -269,9 +269,14 @@ port; tip, fees, and broadcast come over Electrum (owner decision of 2026-12-01)
 [methods](https://electrum-protocol.readthedocs.io/en/latest/protocol-methods.html)).
 
 - **Scripthashes.** Every watched address becomes the Electrum scripthash (SHA-256 of the output script, byte-reversed,
-  hex). The sync service keeps one TCP connection (`server.version`, then `server.ping` as keep-alive) and reconnects
-  with backoff; after a reconnect it subscribes again and compares the status hashes.
-- **New payments.** `blockchain.scripthash.subscribe` for every watched scripthash. A notification (new status hash)
+  hex). The sync service keeps three TCP connections per blockchain (each `server.version`, then `server.ping` as
+  keep-alive), and reconnects each with backoff: `chain` for the tip, the fees, the broadcasts, and the control
+  request; `addresses` for the confirmed addresses; `probe` for the reads of addresses on probation. After a reconnect
+  `addresses` subscribes its scripthashes again and compares the status hashes.
+- **New payments.** `blockchain.scripthash.subscribe` on `addresses` for every confirmed address (synced, and its
+  subscription taken since its last failure). An address on probation (never synced, or sent back) or in quarantine is
+  not subscribed: it is read on `probe` and subscribed once it is confirmed (sync-service.md, "Confirmed and on
+  probation", "Quarantine"). A notification (new status hash)
   triggers `blockchain.scripthash.get_history` (confirmed with height, mempool with height 0 or -1) and
   `blockchain.scripthash.listunspent`; the rows of `btc_address_transaction`, `btc_utxo`, and `btc_transaction` are
   updated in one database transaction.
@@ -285,8 +290,9 @@ port; tip, fees, and broadcast come over Electrum (owner decision of 2026-12-01)
   service's `/health` `degraded` and the endpoints answer `complete: false`.
 - **Gap-limit scan in the sync service.** The device registers the public account descriptors of its wallet once
   (BIP-84 receive `/0/*` and change `/1/*`; no private key), stored on the customer-data host. The sync service derives
-  the addresses, subscribes them, and keeps the gap limit (20 unused addresses after the last used one per chain,
-  configurable): when an address within the last 20 gets a history, it derives and subscribes the next ones. The
+  the addresses, reads them (first on probation, subscribed once confirmed), and keeps the gap limit (20 unused
+  addresses after the last used one per chain, configurable): when an address within the last 20 gets a history, it
+  derives the next ones, which are read and subscribed the same way. The
   device no longer sends address lists; its own discovery becomes a check against wallet-api's answer.
 - **Fees and broadcast.** `blockchain.estimatefee` for the targets of today's fee choices (BTC/kvB, -1 for none),
   converted to sat/vB; `blockchain.transaction.broadcast` from `btc_outgoing_transaction`, with "already in the

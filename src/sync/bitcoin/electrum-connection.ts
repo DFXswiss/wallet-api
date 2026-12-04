@@ -53,9 +53,11 @@ export const PROTOCOL_VERSION = '1.4';
  * the configured network (a server of another chain is never used), then `server.ping` as keep-alive. On a lost
  * connection it reconnects with exponential backoff, subscribes every wanted scripthash again, and hands each status
  * hash to `onStatus`, so the caller can compare it with the stored one. A scripthash counts as subscribed only once the
- * server answered its subscription on the current connection. A subscription the server refuses or does not answer in
- * time fails only its scripthash (`onSubscribeFailed`, no longer wanted): the connection stays, and the backoff starts
- * again from its minimum once a connect has resubscribed without losing the connection.
+ * server answered its subscription on the current connection. A subscription the server refuses fails only its
+ * scripthash (`onSubscribeFailed`, no longer wanted), and the connection stays. One it does not answer in time fails its
+ * scripthash the same way, but the timeout closes the connection: the subscriptions still open on it count as lost
+ * (`subscribe` throws), and the next connect subscribes every wanted scripthash again, without that one. The backoff
+ * starts again from its minimum once a connect has resubscribed without losing the connection.
  */
 export class ElectrumConnection {
   private client: ElectrumClient | undefined;
@@ -222,7 +224,7 @@ export class ElectrumConnection {
         () => void opened.request('server.ping').catch(() => undefined),
         this.options.pingIntervalMs,
       ).unref();
-      // A failed subscription fails only its scripthash; the connection stays.
+      // A failed subscription fails its scripthash; a refusal keeps the connection, a timeout closes it (see below).
       const { statuses } = await this.subscribeOn(opened, [...this.wanted]);
       statuses.forEach((status, scripthash) => this.handlers.onStatus(scripthash, status));
       if (this.client === opened) {

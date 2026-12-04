@@ -132,9 +132,10 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   opened again with exponential backoff; every wanted scripthash is subscribed again, and each status hash is compared
   with the stored one (`btc_watched_address.electrum_status`). Only addresses whose status changed are read again. A
   scripthash counts as subscribed only once the server confirmed it on the current connection. A subscription that the
-  server refuses or does not answer within the request timeout fails only its scripthash, at a connect as in an address
-  run: it is not subscribed again, and the connection stays (a timeout closes it once, and the next connect leaves that
-  scripthash out). electrs answers a connection in order, so the timer of a request starts at its turn, once every
+  server refuses or does not answer within the request timeout fails its scripthash, at a connect as in an address run:
+  it is not subscribed again. A refusal keeps the connection. A timeout closes it: the other subscriptions still open on
+  it are lost (in an address run that fails the run), and the next connect subscribes every wanted scripthash again,
+  without the one that timed out. electrs answers a connection in order, so the timer of a request starts at its turn, once every
   request before it is answered: a request is never blamed for the time of a batch. A subscription that failed among
   others is not booked on its address: once the control request passes, the next address run sends the address back
   to probation without counting a failure, and the probe reads it alone and decides; when the control request fails,
@@ -186,7 +187,8 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   server does not answer it in time, `addresses` closes like after any timeout and subscribes the confirmed addresses
   again when it reconnects. A run that fails after an address synced on probation but before its subscription leaves
   it confirmed in the database; the next run loads every confirmed address and subscribes the ones that are not.
-- **Quarantine.** When the read or write of an address fails, or its subscription alone after a read on probation, the
+- **Quarantine.** When the read of an address fails (an error answer or a timeout of the server; a lost connection and
+  a failing database end the run instead, see below), or its subscription alone after a read on probation, the
   control request on `chain` decides whose failure it
   is: the server's tip, the coinbase of its tip block from the node (`blockchain.transaction.get`), and the subscription
   of a script nobody pays to. When it fails too, the server fails: the run fails and nothing is booked on the address, so
@@ -194,10 +196,13 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   `failed_attempts`, and waits until `next_retry_at`: 1 h after a timeout and 1 min after any other failure, doubling with
   every further failure up to 24 h. Meanwhile it is neither subscribed nor read (also not on a notification); a
   successful read ends the pause, and the failures count until the server takes its subscription. A failing address is no failure of the job `.addresses`: the run fails, and books nothing on the address it was at, only when
-  `addresses` is not connected at its start, a connection is lost during a read, the server fails the control request,
-  or the database fails (also while an address is read or written: that is no failure of the address). A timeout
-  closes its connection and is the failure of the address that caused it; the other addresses of that connection wait
-  for the next run, and the run does not fail. So one address never keeps `/health` unhealthy. A rollback keeps an
+  `addresses` is not connected at its start, a connection is lost during a read or a subscription (the batch of the
+  confirmed addresses, or the subscription that confirms an address after its read on probation), the server fails the
+  control request, or the database fails (also while an address is read or written: that is no failure of the
+  address). A timeout closes its connection and is the failure of the address that caused it. After a timed-out read
+  the other addresses of that connection wait for the next run, and the run does not fail; a timed-out subscription
+  fails its scripthash, and the other subscriptions still open on that connection are lost, which fails the run. So one
+  address never keeps `/health` unhealthy for longer than a run. A rollback keeps an
   address in quarantine or back on probation in that state.
   `wallet_sync_bitcoin_failing_addresses` counts the addresses whose last sync or subscription failed: in quarantine,
   or back on probation until a probe reads them (`error` with a scripthash). A row that is no address of the

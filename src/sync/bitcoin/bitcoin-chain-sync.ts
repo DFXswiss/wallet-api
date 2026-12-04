@@ -391,9 +391,12 @@ export class BitcoinChainSync {
    * connection, then at most `PROBE_BATCH` addresses on probation per round on the probe connection. An address that
    * fails while the server answers the control request is quarantined and counted, not a failure of the run. The run
    * fails, and books nothing on the address it was at, when the address connection is not connected at its start, when
-   * a connection is lost during a read, when the server fails the control request, or when the database fails. A timeout
-   * closes its connection: it is the failure of the address that caused it, and the remaining addresses of that
-   * connection wait for the next run, which the run does not fail for. After a failed run every confirmed address is
+   * a connection is lost during a read or a subscription (the batch of the confirmed addresses, or the subscription that
+   * confirms an address after its read on probation), when the server fails the control request, or when the database
+   * fails. A timeout closes its connection and is the failure of the address that caused it. After a timed-out read the
+   * remaining addresses of that connection wait for the next run, and the run does not fail; a timed-out subscription
+   * fails its scripthash, and the other subscriptions still open on that connection are lost, which fails the run. After
+   * a failed run every confirmed address is
    * loaded again, so none stays synced but unsubscribed. The chain lock is taken per gap extension and per address
    * write, never for the whole run, so the tip runs in between.
    */
