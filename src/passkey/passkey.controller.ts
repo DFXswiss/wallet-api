@@ -89,7 +89,7 @@ export class PasskeyController {
   @ApiBearerAuth()
   @UseGuards(PasskeyConfiguredGuard, SessionGuard)
   async beginRevocation(@Req() request: AuthenticatedRequest) {
-    const result = await this.passkeys.beginRevocation(request.walletAccountId);
+    const result = await this.passkeys.beginRevocation(request.walletAccountId, request.walletSessionKey);
     return { ...result.options, challengeId: result.challengeId };
   }
 

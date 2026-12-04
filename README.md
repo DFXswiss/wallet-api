@@ -273,21 +273,21 @@ hosts `stg.app.dfx.swiss` and `dev.app.dfx.swiss` are under `app.dfx.swiss` and 
 Session tokens are HMAC-signed JWTs with issuer `wallet-api`, audience `wallet`, and a 12-hour lifetime. Revoking a
 credential locks that row before the clock is read. The same timestamp invalidates tokens issued in that second or
 earlier. A successful finish deletes the challenge. Storing a challenge deletes expired rows. A challenge lives 2
-minutes (the browser gives up on a ceremony after 60 seconds). Each limit on live challenges refuses the insert with
-429 `ChallengeRateLimited` (`{ statusCode, code, message }` like every wallet error):
+minutes (the browser gives up on a ceremony after 60 seconds). Each limit on live register and authenticate challenges
+refuses the insert with 429 `ChallengeRateLimited` (`{ statusCode, code, message }` like every wallet error); the
+limit on revoke challenges replaces the oldest one instead:
 
 | Limit                                          | Routes                                           | Live challenges |
 | ---------------------------------------------- | ------------------------------------------------ | --------------- |
 | Per client (see "Client address" below)        | `POST register/begin`, `POST authenticate/begin` | 20              |
 | Per network of the client (IPv4 /24, IPv6 /48) | `POST register/begin`, `POST authenticate/begin` | 500             |
-| Per wallet account                             | `POST revoke/begin`                              | 5               |
 | Global, last guard for the table size          | `POST register/begin`                            | 10,000          |
 | Global, last guard for the table size          | `POST authenticate/begin`                        | 10,000          |
-| Global, last guard for the table size          | `POST revoke/begin`                              | 1000            |
+| Per session, the oldest one is replaced        | `POST revoke/begin`                              | 5               |
 
 A register or authenticate begin is checked against its client, then its network, then the global cap of its own
-route; a revoke begin against its account, then the global revoke cap of 1000. Without a public client address (see
-below) a register or authenticate begin is checked against the global cap only.
+route. Without a public client address (see below) a register or authenticate begin is checked against the global cap
+only.
 
 One login or registration needs one begin and a retry a second; 20 per client in 2 minutes leaves room for several
 people behind one NAT. The trade-off: everyone behind one IPv4 address (a carrier-grade NAT, a company NAT, a VPN or
@@ -302,9 +302,12 @@ flood of registrations never blocks the login of an existing wallet. An attacker
 example a botnet) can still fill the authenticate cap while the flood lasts and 2 minutes after; the global caps stay
 as the last guard for the table size.
 
-One revocation needs one challenge, so 5 per account allow retries, and one account can no longer fill the global
-revocation cap: that needs 200 accounts, each with its own passkey. Anonymous ceremonies cannot fill the revocation
-cap.
+Revoking a credential is the only way to end a session, so a revoke begin is never refused. One revocation needs one
+challenge, and 5 per session allow retries. A revoke challenge belongs to its account and to the session that began
+it (`passkey_challenge.session_key`, the SHA-256 of the session token); a sixth begin of the same session replaces
+that session's oldest challenge. Whoever holds a session, also a stolen one, can therefore never use up the
+revocations of the owner's other session, and there is no shared revocation cap that other accounts could fill. The
+table holds at most 5 revoke challenges per live session.
 
 `POST register/finish` can create a wallet account, and the per-account budgets of `prepare` and `balance-history`
 multiply with the accounts one client holds. Each client (as above) may therefore send 10 finishes per hour to each

@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DataSource, EntityMetadata } from 'typeorm';
+import { WALLET_MIGRATIONS } from '../src/database/migrations';
+import { PasskeyChallengeSessionKey1798300000000 } from '../src/migrations/1798300000000-PasskeyChallengeSessionKey';
 import { BitcoinPreparedPayment } from '../src/entities/bitcoin-prepared-payment.entity';
 import { PasskeyAddress } from '../src/entities/passkey-address.entity';
 import { PasskeyChallenge } from '../src/entities/passkey-challenge.entity';
@@ -43,6 +45,7 @@ describe('passkey_challenge columns used by the queries', () => {
       'client_network_key',
       'expires_at',
       'purpose',
+      'session_key',
       'wallet_account_id',
     ]);
     for (const column of used) {
@@ -74,5 +77,13 @@ describe('passkey_challenge columns used by the queries', () => {
       );
       expect(migration).toContain(`DROP INDEX IF EXISTS "${expected.name}"`);
     }
+  });
+
+  it('adds the session of a revocation in its own migration, listed after the earlier ones', () => {
+    const migration = readFileSync(join(root, 'src/migrations/1798300000000-PasskeyChallengeSessionKey.ts'), 'utf8');
+    expect(migration).toContain('ALTER TABLE "passkey_challenge" ADD COLUMN "session_key" text NULL');
+    expect(migration).toContain('ALTER TABLE "passkey_challenge" DROP COLUMN IF EXISTS "session_key"');
+    expect(challenge.findColumnWithDatabaseName('session_key')?.isNullable).toBe(true);
+    expect(WALLET_MIGRATIONS[WALLET_MIGRATIONS.length - 1]).toBe(PasskeyChallengeSessionKey1798300000000);
   });
 });

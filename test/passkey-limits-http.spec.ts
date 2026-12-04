@@ -21,7 +21,7 @@ import {
   MAX_LIVE_CHALLENGES_PER_CLIENT,
   MAX_LIVE_CHALLENGES_PER_NETWORK,
   MAX_LIVE_REGISTER_CHALLENGES,
-  MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT,
+  MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION,
   PasskeyService,
 } from '../src/passkey/passkey.service';
 import { isolatedConfig } from './bitcoin-fixtures';
@@ -32,6 +32,7 @@ type Row = {
   walletAccountId: string | null;
   clientKey: string | null;
   clientNetworkKey: string | null;
+  sessionKey?: string | null;
   expiresAt: Date;
 };
 
@@ -75,17 +76,28 @@ function memoryChallenges() {
           Object.assign(params, values);
           return counter;
         },
-        getCount: async () =>
-          rows.filter(
-            (row) =>
-              row.expiresAt > params.now &&
-              (clause.includes('purpose = :purpose') ? row.purpose === params.purpose : row.purpose !== 'revoke') &&
-              (!clause.includes('client_key') || row.clientKey === params.clientKey) &&
-              (!clause.includes('client_network_key') || row.clientNetworkKey === params.clientNetworkKey) &&
-              (!clause.includes('wallet_account_id') || row.walletAccountId === params.walletAccountId),
-          ).length,
+        orderBy: () => counter,
+        addOrderBy: () => counter,
+        getMany: async () => matching().sort((left, right) => left.expiresAt.getTime() - right.expiresAt.getTime()),
+        getCount: async () => matching().length,
       };
+      const matching = () =>
+        rows.filter(
+          (row) =>
+            row.expiresAt > params.now &&
+            (clause.includes('purpose = :purpose') ? row.purpose === params.purpose : row.purpose !== 'revoke') &&
+            (!clause.includes('client_key') || row.clientKey === params.clientKey) &&
+            (!clause.includes('client_network_key') || row.clientNetworkKey === params.clientNetworkKey) &&
+            (!clause.includes('wallet_account_id') || row.walletAccountId === params.walletAccountId) &&
+            (!clause.includes('session_key') || row.sessionKey === params.sessionKey),
+        );
       return counter;
+    },
+    delete: async (ids: string[]) => {
+      const keep = rows.filter((row) => !ids.includes(row.id));
+      const affected = rows.length - keep.length;
+      rows.splice(0, rows.length, ...keep);
+      return { affected };
     },
     create: (data: Row) => data,
     save: async (row: Row) => {
@@ -113,8 +125,9 @@ async function launch(store: ReturnType<typeof memoryChallenges>): Promise<INest
         provide: SessionAccountService,
         useValue: {
           requireAccountId: async (token: string) => {
+            // `account-<id>` or `account-<id>.<session>`: several sessions of one account.
             if (!token.startsWith('account-')) throw walletError(401, 'SessionInvalid');
-            return token;
+            return token.split('.')[0];
           },
         },
       },
@@ -383,7 +396,7 @@ describe('per-client limit of POST register/finish', () => {
   });
 });
 
-describe('per-account limit of POST revoke/begin', () => {
+describe('per-session limit of POST revoke/begin', () => {
   let app: INestApplication;
   const store = memoryChallenges();
 
@@ -395,15 +408,47 @@ describe('per-account limit of POST revoke/begin', () => {
     await app?.close();
   });
 
-  it('answers 429 to an account at its limit and still serves another account', async () => {
-    const accountA = { authorization: 'Bearer account-a', 'cf-connecting-ip': '81.2.69.9' };
-    for (let index = 0; index < MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT; index += 1) {
-      await expect(post(app, 'revoke/begin', accountA)).resolves.toMatchObject({ status: 200 });
+  beforeEach(() => {
+    store.rows.splice(0, store.rows.length);
+  });
+
+  const session = (token: string) => ({ authorization: `Bearer ${token}`, 'cf-connecting-ip': '81.2.69.9' });
+
+  it('lets the owner revoke while a stolen session of the same account keeps beginning revocations', async () => {
+    const thief = session('account-a.stolen');
+    const challengeIds: string[] = [];
+    for (let index = 0; index < MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION + 3; index += 1) {
+      const answer = await post(app, 'revoke/begin', thief);
+      expect(answer).toMatchObject({ status: 200 });
+      challengeIds.push(answer.body.challengeId);
     }
-    await expect(post(app, 'revoke/begin', accountA)).resolves.toEqual({ status: 429, body: limited });
-    await expect(
-      post(app, 'revoke/begin', { authorization: 'Bearer account-b', 'cf-connecting-ip': '81.2.69.9' }),
-    ).resolves.toMatchObject({ status: 200 });
+    // The stolen session holds its newest challenges only; the oldest ones were replaced.
+    const own = store.rows.filter((row) => row.walletAccountId === 'account-a');
+    expect(own.map((row) => row.id)).toEqual(challengeIds.slice(-MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION));
+    await expect(post(app, 'revoke/begin', session('account-a.owner'))).resolves.toMatchObject({ status: 200 });
+    expect(store.rows.filter((row) => row.walletAccountId === 'account-a')).toHaveLength(
+      MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION + 1,
+    );
+    const keys = new Set(store.rows.map((row) => row.sessionKey));
+    expect(keys.size).toBe(2);
+    for (const key of keys) {
+      expect(key).toMatch(/^[0-9a-f]{64}$/);
+    }
     expect(store.rows.every((row) => row.purpose === 'revoke' && row.clientKey === null)).toBe(true);
+  });
+
+  it('lets an account revoke while many other accounts hold their open revocations', async () => {
+    // 200 accounts with 5 open revocations each filled the former shared cap of 1000.
+    for (let account = 0; account < 200; account += 1) {
+      for (let index = 0; index < MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION; index += 1) {
+        await expect(post(app, 'revoke/begin', session(`account-flood${account}`))).resolves.toMatchObject({
+          status: 200,
+        });
+      }
+    }
+    await expect(post(app, 'revoke/begin', session('account-victim'))).resolves.toMatchObject({
+      status: 200,
+      body: { challengeId: expect.any(String) },
+    });
   });
 });

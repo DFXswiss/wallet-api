@@ -5,8 +5,7 @@ import {
   MAX_LIVE_CHALLENGES_PER_CLIENT,
   MAX_LIVE_CHALLENGES_PER_NETWORK,
   MAX_LIVE_REGISTER_CHALLENGES,
-  MAX_LIVE_REVOKE_CHALLENGES,
-  MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT,
+  MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION,
   PasskeyService,
 } from '../src/passkey/passkey.service';
 import { ClientKeys } from '../src/common/client-key.service';
@@ -17,6 +16,8 @@ const KEY_B = 'b'.repeat(64);
 const NETWORK = 'c'.repeat(64);
 const CLIENT_A: ClientKeys = { key: KEY_A, networkKey: null };
 const CLIENT_B: ClientKeys = { key: KEY_B, networkKey: null };
+const SESSION_A = 'e'.repeat(64);
+const SESSION_B = 'f'.repeat(64);
 
 async function captureError(operation: Promise<unknown>): Promise<HttpException> {
   try {
@@ -240,85 +241,83 @@ describe('single-use passkey challenges', () => {
       }),
     );
     await expect(
-      (service as any).storeChallenge('abc', 'revoke', 'account-1', null, 'preset-id'),
-    ).resolves.toMatchObject({ id: 'preset-id', purpose: 'revoke', walletAccountId: 'account-1', clientKey: null });
-    expect(events).toEqual(['lock', 'sweep', 'count:account', 'count:global', 'save']);
+      (service as any).storeChallenge('abc', 'revoke', 'account-1', null, 'preset-id', SESSION_A),
+    ).resolves.toMatchObject({
+      id: 'preset-id',
+      purpose: 'revoke',
+      walletAccountId: 'account-1',
+      clientKey: null,
+      sessionKey: SESSION_A,
+    });
+    // A revocation reads only its own session's challenges: no global count, no refusal.
+    expect(events).toEqual(['lock', 'sweep', 'list:session', 'save']);
     expect(saved).toHaveLength(1);
     expect(saved[0].id).toBe('preset-id');
   });
 
-  it('refuses a revocation at the global revoke cap, still storing a registration below the other cap', async () => {
+  it('replaces the oldest revocation of a session at its limit and never touches another session', async () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
+    // A stolen session of account A holds its limit of open revocations.
     const service = storeService(
       challengeRepository(events, saved, {
-        register: MAX_LIVE_REGISTER_CHALLENGES - 1,
-        revoke: MAX_LIVE_REVOKE_CHALLENGES,
+        perSession: { [`account-a/${SESSION_A}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION },
       }),
     );
-    const error = await captureError((service as any).storeChallenge('abc', 'revoke', 'account-1', null, 'revoke-id'));
-    expect(error.getStatus()).toBe(429);
-    expect(error.getResponse()).toMatchObject({ code: 'ChallengeRateLimited' });
     await expect(
-      (service as any).storeChallenge('abc', 'register', null, CLIENT_A, 'register-id'),
-    ).resolves.toMatchObject({ id: 'register-id', purpose: 'register' });
-    expect(events).toEqual([
-      'lock',
-      'sweep',
-      'count:account',
-      'count:global',
-      'lock',
-      'sweep',
-      'count:client',
-      'count:global',
-      'save',
-    ]);
-    expect(saved).toHaveLength(1);
-    expect(saved[0].id).toBe('register-id');
+      (service as any).storeChallenge('abc', 'revoke', 'account-a', null, 'thief-id', SESSION_A),
+    ).resolves.toMatchObject({ id: 'thief-id', sessionKey: SESSION_A });
+    expect(events).toEqual(['lock', 'sweep', 'list:session', 'evict:old-0', 'save']);
+    // The owner's other session of the same account begins its revocation without evicting anything.
+    await expect(
+      (service as any).storeChallenge('abc', 'revoke', 'account-a', null, 'owner-id', SESSION_B),
+    ).resolves.toMatchObject({ id: 'owner-id', walletAccountId: 'account-a', sessionKey: SESSION_B });
+    expect(events.slice(5)).toEqual(['lock', 'sweep', 'list:session', 'save']);
+    expect(saved.map((record) => record.id)).toEqual(['thief-id', 'owner-id']);
   });
 
-  it('refuses an account at its own revocation limit without blocking another account', async () => {
+  it('evicts every surplus revocation of a session, oldest first', async () => {
     const events: string[] = [];
-    const saved: SavedChallenge[] = [];
-    // Account A holds its limit of open revocations; they are all the live revocations there are.
     const service = storeService(
-      challengeRepository(events, saved, {
-        revoke: MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT,
-        perAccount: { 'account-a': MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT },
+      challengeRepository(events, [], {
+        perSession: { [`account-a/${SESSION_A}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION + 1 },
       }),
     );
-    const error = await captureError((service as any).storeChallenge('abc', 'revoke', 'account-a', null));
-    expect(error.getStatus()).toBe(429);
-    expect(error.getResponse()).toMatchObject({ code: 'ChallengeRateLimited' });
-    expect(events).toEqual(['lock', 'sweep', 'count:account']);
-    await expect((service as any).storeChallenge('abc', 'revoke', 'account-b', null, 'b-id')).resolves.toMatchObject({
-      id: 'b-id',
-      walletAccountId: 'account-b',
-    });
-    expect(saved.map((record) => record.id)).toEqual(['b-id']);
+    await (service as any).storeChallenge('abc', 'revoke', 'account-a', null, 'id', SESSION_A);
+    expect(events).toContain('evict:old-0,old-1');
   });
 
-  it('stores a revocation one below the account limit', async () => {
-    const saved: SavedChallenge[] = [];
-    const service = storeService(
-      challengeRepository([], saved, { perAccount: { 'account-a': MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT - 1 } }),
-    );
-    await expect((service as any).storeChallenge('abc', 'revoke', 'account-a', null, 'id')).resolves.toMatchObject({
-      id: 'id',
-    });
-  });
-
-  it.each<[string, string | null, ClientKeys | null]>([
-    ['register', null, { key: '', networkKey: null }],
-    ['authenticate', null, { key: '', networkKey: null }],
-    ['revoke', null, CLIENT_A],
-    ['revoke', '', null],
-  ])('refuses a %s challenge without its owner before any database access', async (purpose, account, client) => {
+  it('stores a revocation one below the session limit without evicting', async () => {
     const events: string[] = [];
-    const service = storeService(challengeRepository(events, [], {}));
-    await expect((service as any).storeChallenge('abc', purpose, account, client)).rejects.toThrow(/needs/);
-    expect(events).toEqual([]);
+    const service = storeService(
+      challengeRepository(events, [], {
+        perSession: { [`account-a/${SESSION_A}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION - 1 },
+      }),
+    );
+    await expect(
+      (service as any).storeChallenge('abc', 'revoke', 'account-a', null, 'id', SESSION_A),
+    ).resolves.toMatchObject({ id: 'id' });
+    expect(events).toEqual(['lock', 'sweep', 'list:session', 'save']);
   });
+
+  it.each<[string, string | null, ClientKeys | null, string | null]>([
+    ['register', null, { key: '', networkKey: null }, null],
+    ['authenticate', null, { key: '', networkKey: null }, null],
+    ['revoke', null, CLIENT_A, SESSION_A],
+    ['revoke', '', null, SESSION_A],
+    ['revoke', 'account-a', null, null],
+    ['revoke', 'account-a', null, ''],
+  ])(
+    'refuses a %s challenge without its owner before any database access',
+    async (purpose, account, client, session) => {
+      const events: string[] = [];
+      const service = storeService(challengeRepository(events, [], {}));
+      await expect((service as any).storeChallenge('abc', purpose, account, client, 'id', session)).rejects.toThrow(
+        /needs/,
+      );
+      expect(events).toEqual([]);
+    },
+  );
 
   it('counts a ceremony without a known client against the global cap only', async () => {
     const events: string[] = [];
@@ -654,10 +653,10 @@ type SavedChallenge = {
 type LiveCounts = {
   register?: number;
   authenticate?: number;
-  revoke?: number;
   perClient?: Record<string, number>;
-  perAccount?: Record<string, number>;
   perNetwork?: Record<string, number>;
+  /** Live revocations per `<account>/<session key>`. */
+  perSession?: Record<string, number>;
 };
 
 function storeService(challenges: ReturnType<typeof challengeRepository>): PasskeyService {
@@ -673,9 +672,10 @@ function storeService(challenges: ReturnType<typeof challengeRepository>): Passk
 
 /**
  * A challenge repository whose live counts come from `counts`. Each count must select unexpired rows. A count filtered
- * by `client_key`, `client_network_key` or `wallet_account_id` must select either the revocations or the other
- * ceremonies and answers the entry of that key in `perClient`, `perNetwork` or `perAccount` (0 when absent); an
- * unfiltered one must select one purpose and answers its global count.
+ * by `client_key` or `client_network_key` must select the register and authenticate ceremonies and answers the entry of
+ * that key in `perClient` or `perNetwork` (0 when absent); an unfiltered one must select one ceremony and answers its
+ * global count. The list of one session's revocations has as many rows as `perSession` names; `delete` records the
+ * evicted ids.
  */
 function challengeRepository(events: string[], saved: SavedChallenge[], counts: LiveCounts) {
   const repository = {
@@ -683,6 +683,7 @@ function challengeRepository(events: string[], saved: SavedChallenge[], counts: 
       if (alias) {
         let clause = '';
         const params: Record<string, unknown> = {};
+        const order: string[] = [];
         const counter = {
           where: (sql: string, values: Record<string, unknown> = {}) => {
             clause = sql;
@@ -694,36 +695,47 @@ function challengeRepository(events: string[], saved: SavedChallenge[], counts: 
             Object.assign(params, values);
             return counter;
           },
+          orderBy: (column: string, direction: string) => {
+            order.push(`${column} ${direction}`);
+            return counter;
+          },
+          addOrderBy: (column: string, direction: string) => {
+            order.push(`${column} ${direction}`);
+            return counter;
+          },
+          getMany: async () => {
+            // Only the revocations of one session of one account are listed, oldest first.
+            expect(clause).toBe(
+              'challenge.expires_at > :now challenge.purpose = :purpose ' +
+                'challenge.wallet_account_id = :walletAccountId challenge.session_key = :sessionKey',
+            );
+            expect(params.purpose).toBe('revoke');
+            expect(order).toEqual(['challenge.expires_at ASC', 'challenge.id ASC']);
+            events.push('list:session');
+            const live = counts.perSession?.[`${params.walletAccountId}/${params.sessionKey}`] ?? 0;
+            return Array.from({ length: live }, (_, index) => ({ id: `old-${index}` }));
+          },
           getCount: async () => {
             expect(clause).toContain('challenge.expires_at > :now');
-            const filtered = ['client_key', 'wallet_account_id', 'client_network_key'].some((column) =>
+            const filtered = ['client_key', 'client_network_key'].some((column) =>
               clause.includes(`challenge.${column} = `),
             );
             if (!filtered) {
-              // The global cap counts the live challenges of one purpose only.
+              // The global cap counts the live challenges of one ceremony only; revocations have none.
               expect(clause).toContain('challenge.purpose = :purpose');
               expect(clause).not.toContain('<>');
+              expect(['register', 'authenticate']).toContain(params.purpose);
               events.push('count:global');
-              return counts[params.purpose as 'register' | 'authenticate' | 'revoke'] ?? 0;
+              return counts[params.purpose as 'register' | 'authenticate'] ?? 0;
             }
+            // Client and network limits count register and authenticate ceremonies together.
             expect(params.purpose).toBe('revoke');
-            const revocations = clause.includes('challenge.purpose = :purpose');
-            const ceremonies = clause.includes('challenge.purpose <> :purpose');
-            if (revocations === ceremonies) {
-              throw new Error('live count must select either revocations or anonymous ceremonies');
-            }
+            expect(clause).toContain('challenge.purpose <> :purpose');
             if (clause.includes('challenge.client_key = :clientKey')) {
-              expect(ceremonies).toBe(true);
               events.push('count:client');
               return counts.perClient?.[params.clientKey as string] ?? 0;
             }
-            if (clause.includes('challenge.wallet_account_id = :walletAccountId')) {
-              expect(revocations).toBe(true);
-              events.push('count:account');
-              return counts.perAccount?.[params.walletAccountId as string] ?? 0;
-            }
             if (clause.includes('challenge.client_network_key = :clientNetworkKey')) {
-              expect(ceremonies).toBe(true);
               events.push('count:network');
               return counts.perNetwork?.[params.clientNetworkKey as string] ?? 0;
             }
@@ -742,6 +754,10 @@ function challengeRepository(events: string[], saved: SavedChallenge[], counts: 
       return deleted;
     },
     create: (data: { id?: string }) => data,
+    delete: async (ids: string[]) => {
+      events.push(`evict:${ids.join(',')}`);
+      return { affected: ids.length };
+    },
     save: async (record: { id?: string }) => {
       events.push('save');
       saved.push(record);

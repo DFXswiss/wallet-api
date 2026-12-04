@@ -36,4 +36,8 @@ export class PasskeyChallenge {
   /** HMAC of the network (IPv4 /24, IPv6 /48) of the client of a register or authenticate ceremony; else null. */
   @Column({ name: 'client_network_key', type: 'text', nullable: true })
   clientNetworkKey: string | null;
+
+  /** SHA-256 of the session token that began a revocation; null for register and authenticate ceremonies. */
+  @Column({ name: 'session_key', type: 'text', nullable: true })
+  sessionKey: string | null;
 }
