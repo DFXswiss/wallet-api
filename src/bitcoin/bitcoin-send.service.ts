@@ -318,7 +318,9 @@ export class BitcoinSendService {
     if (!isSignedP2wpkh(tx, prevoutScripts)) {
       throw walletError(400, 'TransactionNotSigned');
     }
-    const known = await this.store.outgoing(blockchain, record.txid);
+    // Only this prepared payment's own row answers: a row of another payment (another account's, or a final one of
+    // the same transaction) neither answers this submit nor keeps it from being queued.
+    const known = await this.store.outgoingOfPrepare(blockchain, record.id, walletAccountId);
     if (known) {
       return this.answer(blockchain, record, true);
     }
@@ -374,7 +376,7 @@ export class BitcoinSendService {
 
   /** Waits for the broadcaster's first result, then maps the row to the answer of submit. */
   private async answer(blockchain: string, record: PreparedRow, alreadySubmitted: boolean): Promise<SubmitResult> {
-    const row = await this.waitForResult(blockchain, record.txid);
+    const row = await this.waitForResult(blockchain, record);
     const status = row?.status ?? 'queued';
     if (status === 'rejected') {
       throw walletError(422, 'BroadcastRejected');
@@ -389,13 +391,13 @@ export class BitcoinSendService {
   }
 
   /**
-   * Reads the outgoing row until the broadcaster has tried it once (or it is final), at most for the wait time. The
-   * row of a transaction that is still queued after that is answered as it is.
+   * Reads the prepared payment's outgoing row until the broadcaster has tried it once (or it is final), at most for
+   * the wait time. The row of a transaction that is still queued after that is answered as it is.
    */
-  private async waitForResult(blockchain: string, txid: string): Promise<OutgoingRow | undefined> {
+  private async waitForResult(blockchain: string, record: PreparedRow): Promise<OutgoingRow | undefined> {
     const deadline = Date.now() + this.timing.waitMs;
     for (;;) {
-      const row = await this.store.outgoing(blockchain, txid);
+      const row = await this.store.outgoingOfPrepare(blockchain, record.id, record.walletAccountId);
       if (!row || row.status !== 'queued' || row.attempts > 0 || Date.now() >= deadline) {
         return row;
       }
@@ -416,8 +418,11 @@ export class BitcoinSendService {
   }
 
   /**
-   * Asks the sync service to watch the spending addresses and the change address, and answers 409
-   * `AccountSyncPending` while a spending address is not synced (new, rolled back, or failed last time).
+   * Asks the sync service to watch the spending addresses and the change address, answers 403 `AddressNotOwned` when
+   * a spending address belongs to another wallet account (`BitcoinSendStore.foreignAddresses`), and 409
+   * `AccountSyncPending` while a spending address is not synced (new, rolled back, or failed last time). The ownership
+   * is checked after the watch request, so an address no account asked for before becomes this account's and is
+   * answered as pending, like before.
    */
   private async assertAddressesSynced(
     blockchain: string,
@@ -433,6 +438,9 @@ export class BitcoinSendService {
     );
     if (!statuses) {
       throw walletError(409, 'TooManyAddresses');
+    }
+    if ((await this.store.foreignAddresses(blockchain, walletAccountId, addresses)).length > 0) {
+      throw walletError(403, 'AddressNotOwned');
     }
     const synced = (address: string) => (statuses.get(address) as WatchedStatus) === 'synced';
     if (!addresses.every(synced)) {

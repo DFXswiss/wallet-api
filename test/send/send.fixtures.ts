@@ -51,7 +51,10 @@ export class MemorySendStore {
   readonly outputs: Array<SpendableOutput & { spentBy?: string }> = [];
   readonly transactions = new Map<string, string>();
   readonly prepared = new Map<string, MemoryPrepared>();
+  /** Outgoing rows by an id of their own; several rows may have one txid. */
   readonly outbox = new Map<string, MemoryOutgoing>();
+  /** Addresses that belong to a wallet account (by descriptor or first request); others belong to the caller. */
+  readonly owners = new Map<string, string>();
   readonly notifications: string[] = [];
   readonly locks: Array<[string, string | null]> = [];
   sweeps = 0;
@@ -139,9 +142,22 @@ export class MemorySendStore {
     return work(new MemorySpendTransaction(this, blockchain) as unknown as SpendTransaction);
   }
 
-  async outgoing(blockchain: string, txid: string): Promise<OutgoingRow | undefined> {
-    const row = this.outbox.get(`${blockchain}:${txid}`);
-    return row ? { ...row } : undefined;
+  async foreignAddresses(_blockchain: string, walletAccountId: string, addresses: readonly string[]) {
+    return addresses.filter((address) => (this.owners.get(address) ?? walletAccountId) !== walletAccountId);
+  }
+
+  /** The outgoing row of a prepared payment, as the test sees it (not a copy). */
+  rowOf(prepareId: string): MemoryOutgoing | undefined {
+    return [...this.outbox.values()].find((row) => row.prepareId === prepareId);
+  }
+
+  async outgoingOfPrepare(
+    blockchain: string,
+    prepareId: string,
+    walletAccountId: string,
+  ): Promise<OutgoingRow | undefined> {
+    const row = this.rowOf(prepareId);
+    return row && row.blockchain === blockchain && row.walletAccountId === walletAccountId ? { ...row } : undefined;
   }
 
   async outgoingOfAccount(walletAccountId: string, blockchain: string): Promise<OutgoingRow[]> {
@@ -233,13 +249,13 @@ class MemorySpendTransaction {
   }
 
   async queue(outgoing: NewOutgoing): Promise<boolean> {
-    const key = `${outgoing.blockchain}:${outgoing.txid}`;
+    // Like the SQL: one row per prepared payment; another payment's row with the same txid does not count.
+    if (this.store.rowOf(outgoing.prepareId)) {
+      return false;
+    }
     const prepared = this.store.prepared.get(outgoing.prepareId) as MemoryPrepared;
     prepared.submittedAt = new Date(this.store.now());
     this.store.notifications.push(outgoing.blockchain);
-    if (this.store.outbox.has(key)) {
-      return false;
-    }
     const row: MemoryOutgoing = {
       blockchain: outgoing.blockchain,
       walletAccountId: outgoing.walletAccountId,
@@ -258,7 +274,7 @@ class MemorySpendTransaction {
       confirmedAt: null,
       blockHeight: null,
     };
-    this.store.outbox.set(key, row);
+    this.store.outbox.set(randomUUID(), row);
     this.store.onQueue(row);
     return true;
   }

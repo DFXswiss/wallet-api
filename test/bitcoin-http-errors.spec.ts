@@ -258,7 +258,7 @@ describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
         body: { txid: payment.txid, prepareId: payment.prepareId, status: 'queued', alreadySubmitted: false },
       });
 
-      const row = send.store.outbox.get(`BitcoinRegtest:${payment.txid}`);
+      const row = send.store.rowOf(payment.prepareId);
       Object.assign(row as object, { status: 'broadcast', attempts: 1 });
       await expect(
         call('POST', 'BitcoinRegtest/submit', { prepareId: payment.prepareId, transactionHex }),

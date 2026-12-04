@@ -356,6 +356,23 @@ describe('prepare from the database', () => {
     });
   });
 
+  it('answers 403 AddressNotOwned for a spending address of another account and reserves nothing', async () => {
+    const { service, store } = funded();
+    store.owners.set(RECEIVE, ACCOUNT);
+    store.locks.length = 0;
+    for (const addresses of [[RECEIVE], [CHANGE, RECEIVE]]) {
+      expect(
+        await walletCodeAsync(() =>
+          service.prepare(OTHER_ACCOUNT, REGTEST, prepareDto({ addresses, changeAddress: CHANGE, amount: 'max' })),
+        ),
+      ).toEqual({ status: 403, code: 'AddressNotOwned' });
+    }
+    expect(store.locks).toEqual([]);
+    expect(store.prepared.size).toBe(0);
+    // The owner still spends its outputs.
+    await expect(service.prepare(ACCOUNT, REGTEST, prepareDto())).resolves.toMatchObject({ amount: 40_000 });
+  });
+
   it('answers 409 TooManyAddresses when the account has requested its cap of addresses', async () => {
     const { service, store } = funded();
     store.watchRefused = true;
@@ -431,7 +448,7 @@ describe('prepare from the database', () => {
       status: 422,
       code: 'InsufficientFunds',
     });
-    const row = store.outbox.get(`${REGTEST}:${second.txid}`) as OutgoingRow;
+    const row = store.rowOf(second.prepareId) as OutgoingRow;
     row.status = 'broadcast';
     expect(await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto()))).toEqual({
       status: 422,
@@ -501,7 +518,7 @@ describe('submit into the outbox', () => {
       [REGTEST, ACCOUNT],
       [REGTEST, null],
     ]);
-    const row = store.outbox.get(`${REGTEST}:${payment.txid}`);
+    const row = store.rowOf(payment.prepareId);
     expect(row).toMatchObject({
       rawHex: transactionHex,
       walletAccountId: ACCOUNT,
@@ -529,7 +546,7 @@ describe('submit into the outbox', () => {
     );
     const psbt = Buffer.from(signed.toPSBT()).toString('base64');
     await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, psbt });
-    const row = store.outbox.get(`${REGTEST}:${payment.txid}`);
+    const row = store.rowOf(payment.prepareId);
     expect(parseRawTransaction(Buffer.from(row?.rawHex as string, 'hex')).txid).toBe(payment.txid);
   });
 
@@ -669,7 +686,7 @@ describe('submit into the outbox', () => {
     await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex });
     // This request read the prepared payment before the other one queued it.
     jest.spyOn(store, 'findPrepared').mockResolvedValueOnce(unsubmitted);
-    jest.spyOn(store, 'outgoing').mockResolvedValueOnce(undefined);
+    jest.spyOn(store, 'outgoingOfPrepare').mockResolvedValueOnce(undefined);
     await expect(
       service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex }),
     ).resolves.toMatchObject({
@@ -691,23 +708,47 @@ describe('submit into the outbox', () => {
     });
   });
 
-  it('keeps a queued transaction when its txid was queued by another prepared payment', async () => {
+  it('queues its own row when another account’s row with the same txid failed, and answers only its own', async () => {
     const { service, store, payment, transactionHex } = await prepared();
-    store.outbox.set(`${REGTEST}:${payment.txid}`, {
+    store.outbox.set('foreign', {
       blockchain: REGTEST,
-      walletAccountId: ACCOUNT,
+      walletAccountId: OTHER_ACCOUNT,
+      prepareId: randomUUID(),
       txid: payment.txid,
-      status: 'broadcast',
-      attempts: 1,
-      inputs: [],
+      status: 'failed',
+      attempts: 9,
+      inputs: payment.inputs,
     } as any);
-    jest.spyOn(store, 'outgoing').mockResolvedValueOnce(undefined);
     await expect(
       service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex }),
-    ).resolves.toMatchObject({
-      body: { status: 'broadcast', alreadySubmitted: true },
+    ).resolves.toEqual({
+      httpStatus: 200,
+      body: { txid: payment.txid, prepareId: payment.prepareId, status: 'broadcast', alreadySubmitted: false },
     });
-    expect(store.prepared.get(payment.prepareId)?.submittedAt).toBeInstanceOf(Date);
+    expect(store.rowOf(payment.prepareId)).toMatchObject({ walletAccountId: ACCOUNT, rawHex: transactionHex });
+    expect(store.outbox.size).toBe(2);
+    expect(store.notifications).toEqual([REGTEST]);
+  });
+
+  it('marks nothing submitted when the prepared payment has a row already', async () => {
+    const { service, store, payment, transactionHex } = await prepared({ timing: { waitMs: 20, pollMs: 5 } });
+    store.outbox.set('earlier', {
+      blockchain: REGTEST,
+      walletAccountId: ACCOUNT,
+      prepareId: payment.prepareId,
+      txid: payment.txid,
+      status: 'queued',
+      attempts: 0,
+      inputs: payment.inputs,
+    } as any);
+    // This request read no row before it took the lock.
+    jest.spyOn(store, 'outgoingOfPrepare').mockResolvedValueOnce(undefined);
+    await expect(
+      service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex }),
+    ).resolves.toMatchObject({ httpStatus: 202, body: { status: 'queued', alreadySubmitted: true } });
+    expect(store.prepared.get(payment.prepareId)?.submittedAt).toBeNull();
+    expect(store.notifications).toEqual([]);
+    expect(store.outbox.size).toBe(1);
   });
 
   it('deletes prepared payments past retention in the next prepare', async () => {
