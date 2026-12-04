@@ -8,6 +8,7 @@ import {
   MAX_LIVE_PREPARES,
   MAX_PREVIOUS_TRANSACTIONS_BYTES,
   MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+  MAX_SPENDABLE_OUTPUTS_READ,
   PREPARE_TTL_MS,
 } from './bitcoin-limits';
 import {
@@ -20,7 +21,15 @@ import {
 import { AMOUNT_PATTERN, BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } from './bitcoin-prepare.dto';
 import { BitcoinSendStore, OutgoingRow, PreparedRow, SpendTransaction, WatchedStatus } from './bitcoin-send.store';
 import { BitcoinOutgoingDto, BitcoinSubmitRequestDto, BitcoinSubmitResponseDto } from './bitcoin-submit.dto';
-import { CoinSelection, CoinSelectionRequest, MAX_MONEY_SATS, SelectableUtxo, selectCoins } from './coin-selection';
+import {
+  CoinSelection,
+  CoinSelectionRequest,
+  MAX_MONEY_SATS,
+  P2WPKH_INPUT_VBYTES,
+  SelectableUtxo,
+  compareUtxos,
+  selectCoins,
+} from './coin-selection';
 import { FEE_RATE_CHOICES, FeeRates, MAX_FEE_RATE_SAT_PER_VB, feeRatesFromEstimates } from './fee-estimates';
 import { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS } from './chain/chain-account';
 import { chainNetwork } from './chain/chain-networks';
@@ -50,6 +59,7 @@ export const RETRY_LATER_CODES: ReadonlySet<string> = new Set([
   'AccountSyncPending',
   'ChainSyncStale',
   'FeeEstimatesStale',
+  'SpendLockBusy',
 ]);
 
 /** Outgoing transactions that became final within this time stay in the account view. */
@@ -107,6 +117,53 @@ export function storedEstimates(estimates: unknown): Map<number, number> {
     }
   }
   return parsed;
+}
+
+/** A UTXO with the bytes of its stored previous transaction (without witness; 0 when it is not stored). */
+export type BudgetedUtxo = SelectableUtxo & { previousBytes: number };
+
+/**
+ * Coin selection within the bound on the previous transactions the PSBT carries (`nonWitnessUtxo`, one copy per
+ * input): one pass over the UTXOs keeps each one whose previous transaction fits the rest of `budget` and leaves out
+ * (`oversized`) each one that does not, then {@link selectCoins} runs once on the kept ones. `"max"` takes the lightest
+ * previous transactions first, so it spends as many UTXOs as fit; a fixed amount goes largest value first, like the
+ * selection, and counts only the UTXOs left out before its last input. UTXOs that are uneconomical at the fee rate are
+ * never spent and use no budget. When the selection fails (422) after a UTXO was left out, the answer is 422
+ * `PsbtTooLarge`. The work is one sort and one pass, whatever the UTXOs are.
+ */
+export function selectWithinPreviousBytes(
+  utxos: readonly BudgetedUtxo[],
+  request: Omit<CoinSelectionRequest, 'utxos'>,
+  budget: number = MAX_PREVIOUS_TRANSACTIONS_BYTES,
+): { selection: CoinSelection; oversized: number } {
+  const economical = (utxo: SelectableUtxo) => utxo.value > P2WPKH_INPUT_VBYTES * request.feeRate;
+  const max = request.amount === 'max';
+  const order = utxos
+    .filter(economical)
+    .sort(max ? (a, b) => a.previousBytes - b.previousBytes || compareUtxos(a, b) : compareUtxos);
+  const kept: SelectableUtxo[] = utxos.filter((utxo) => !economical(utxo));
+  const skipped: SelectableUtxo[] = [];
+  let remaining = budget;
+  for (const utxo of order) {
+    if (utxo.previousBytes <= remaining) {
+      remaining -= utxo.previousBytes;
+      kept.push(utxo);
+    } else {
+      skipped.push(utxo);
+    }
+  }
+  let selection: CoinSelection;
+  try {
+    selection = selectCoins({ ...request, utxos: kept });
+  } catch (error) {
+    if (skipped.length > 0 && error instanceof HttpException && error.getStatus() === 422) {
+      throw walletError(422, 'PsbtTooLarge');
+    }
+    throw error;
+  }
+  const last = selection.inputs[selection.inputs.length - 1];
+  const oversized = max ? skipped.length : skipped.filter((utxo) => compareUtxos(utxo, last) < 0).length;
+  return { selection, oversized };
 }
 
 function iso(value: Date | null): string | null {
@@ -184,22 +241,32 @@ export class BitcoinSendService {
 
     const scripts = new Map(wallet.map((decoded) => [decoded.address, decoded.script]));
     return this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
-      const utxos = (await tx.spendableOutputs([...scripts.keys()]))
-        .map((output): SelectableUtxo => ({
+      const utxos = (
+        await tx.spendableOutputs([...scripts.keys()], includeUnconfirmed, MAX_SPENDABLE_OUTPUTS_READ)
+      ).map(
+        (output): BudgetedUtxo => ({
           txid: output.txid,
           vout: output.vout,
           value: output.value,
           address: output.address,
           confirmed: output.blockHeight !== null,
-        }))
-        .filter((utxo) => includeUnconfirmed || utxo.confirmed);
+          previousBytes: output.previousBytes,
+        }),
+      );
 
-      const { selection, spent, previous, oversized } = await this.selectWithinPsbtBound(tx, utxos, scripts, {
+      const { selection, oversized } = selectWithinPreviousBytes(utxos, {
         amount,
         feeRate,
         destinationScriptLength: destination.script.length,
         destinationDust: DUST_THRESHOLD[destination.type],
       });
+      const spent: SpentInput[] = selection.inputs.map(({ txid, vout, value, address }) => ({
+        txid,
+        vout,
+        value,
+        script: scripts.get(address) as Uint8Array,
+      }));
+      const previous = await this.readPreviousTransactions(tx, spent);
 
       const outputs: Array<BitcoinPreparedOutput & { script: Uint8Array }> = [
         { address: destination.address, value: selection.amount, kind: 'destination', script: destination.script },
@@ -441,64 +508,16 @@ export class BitcoinSendService {
   }
 
   /**
-   * Selects the inputs and reads their previous transactions (stored by the sync service, without witness) for the
-   * PSBT's `nonWitnessUtxo`. The PSBT holds a copy of a previous transaction for every input that spends it, and these
-   * copies may add up to {@link MAX_PREVIOUS_TRANSACTIONS_BYTES}; while they add up to more, the input with the largest
-   * previous transaction is left out (`oversized`) and the selection runs again. When the remaining outputs cannot pay
-   * the request, the prepare answers 422 `PsbtTooLarge` instead of the selection's own answer.
-   */
-  private async selectWithinPsbtBound(
-    tx: SpendTransaction,
-    utxos: SelectableUtxo[],
-    scripts: Map<string, Uint8Array>,
-    request: Omit<CoinSelectionRequest, 'utxos'>,
-  ): Promise<{ selection: CoinSelection; spent: SpentInput[]; previous: PreviousTransactions; oversized: number }> {
-    const previous: PreviousTransactions = new Map();
-    const excluded = new Set<string>();
-    for (;;) {
-      let selection: CoinSelection;
-      try {
-        selection = selectCoins({
-          ...request,
-          utxos: utxos.filter((utxo) => !excluded.has(outpointKey(utxo.txid, utxo.vout))),
-        });
-      } catch (error) {
-        if (excluded.size > 0 && error instanceof HttpException && error.getStatus() === 422) {
-          throw walletError(422, 'PsbtTooLarge');
-        }
-        throw error;
-      }
-      const spent = selection.inputs.map(({ txid, vout, value, address }) => ({
-        txid,
-        vout,
-        value,
-        script: scripts.get(address) as Uint8Array,
-      }));
-      await this.readPreviousTransactions(tx, spent, previous);
-      const size = (input: SpentInput) => (previous.get(input.txid) as ParsedTransaction).withoutWitness.length;
-      const embedded = spent.reduce((sum, input) => sum + size(input), 0);
-      if (embedded <= MAX_PREVIOUS_TRANSACTIONS_BYTES) {
-        return { selection, spent, previous, oversized: excluded.size };
-      }
-      const heaviest = spent.reduce((largest, input) => (size(input) > size(largest) ? input : largest));
-      excluded.add(outpointKey(heaviest.txid, heaviest.vout));
-    }
-  }
-
-  /**
-   * Reads every previous transaction of `inputs` that is not in `previous` yet from `btc_transaction`. Each must be
-   * stored, parse with the requested txid, and pay exactly the output's value to the wallet address's script at
-   * `vout`. Anything else means the sync service is in the middle of an update (a reorg, a replaced transaction): 409
+   * Reads the previous transactions of the selected `inputs` from `btc_transaction`, each once. Each must be stored,
+   * parse with the requested txid, and pay exactly the output's value to the wallet address's script at `vout`.
+   * Anything else means the sync service is in the middle of an update (a reorg, a replaced transaction): 409
    * `AccountSyncPending`, and the client tries again.
    */
-  private async readPreviousTransactions(
-    tx: SpendTransaction,
-    inputs: SpentInput[],
-    previous: PreviousTransactions,
-  ): Promise<void> {
-    const missing = [...new Set(inputs.map((input) => input.txid))].filter((txid) => !previous.has(txid));
-    const stored = missing.length > 0 ? await tx.previousTransactions(missing) : new Map<string, string>();
-    for (const txid of missing) {
+  private async readPreviousTransactions(tx: SpendTransaction, inputs: SpentInput[]): Promise<PreviousTransactions> {
+    const previous: PreviousTransactions = new Map();
+    const txids = [...new Set(inputs.map((input) => input.txid))];
+    const stored = await tx.previousTransactions(txids);
+    for (const txid of txids) {
       const hex = stored.get(txid);
       let parsed: ParsedTransaction | undefined;
       try {
@@ -518,6 +537,7 @@ export class BitcoinSendService {
         throw walletError(409, 'AccountSyncPending');
       }
     }
+    return previous;
   }
 
   private async resolveFeeRate(network: BitcoinNetwork, dto: BitcoinPrepareRequestDto): Promise<number> {

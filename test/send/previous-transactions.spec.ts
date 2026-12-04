@@ -1,11 +1,13 @@
 import * as btc from '@scure/btc-signer';
 import {
   MAX_PREVIOUS_TRANSACTIONS_BYTES,
+  MAX_SPENDABLE_OUTPUTS_READ,
   PSBT_BYTES_PER_INPUT,
   PSBT_FIXED_BYTES,
 } from '../../src/bitcoin/bitcoin-limits';
 import { BITCOIN_NETWORKS, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
-import { MAX_INPUTS } from '../../src/bitcoin/coin-selection';
+import { BudgetedUtxo, selectWithinPreviousBytes } from '../../src/bitcoin/bitcoin-send.service';
+import { MAX_INPUTS, selectCoins } from '../../src/bitcoin/coin-selection';
 import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '../../src/bitcoin/psbt-builder';
 import {
   MAX_PREVIOUS_TRANSACTION_BYTES,
@@ -118,6 +120,87 @@ describe('prepare puts the stored previous transactions into the PSBT', () => {
   });
 });
 
+describe('selection within the bound in one pass', () => {
+  const utxo = (byte: string, value: number, previousBytes: number): BudgetedUtxo => ({
+    txid: txid(byte),
+    vout: 0,
+    value,
+    address: RECEIVE,
+    confirmed: true,
+    previousBytes,
+  });
+  const request = (amount: number | 'max') => ({
+    amount,
+    feeRate: 1,
+    destinationScriptLength: 22,
+    destinationDust: 294,
+  });
+  const select = (utxos: BudgetedUtxo[], amount: number | 'max', budget = 1_000) => {
+    const run = () => selectWithinPreviousBytes(utxos, request(amount), budget);
+    try {
+      const { selection, oversized } = run();
+      return { inputs: selection.inputs.map((input) => input.txid[0]), oversized };
+    } catch {
+      return walletCode(run);
+    }
+  };
+
+  it('selects exactly as before while the previous transactions fit', () => {
+    const utxos = [utxo('a', 5_000, 100), utxo('b', 20_000, 100), utxo('c', 10_000, 100), utxo('d', 50, 0)];
+    for (const amount of [1_000, 15_000, 25_000, 'max'] as const) {
+      const before = selectCoins({ ...request(amount), utxos });
+      const { selection, oversized } = selectWithinPreviousBytes(utxos, request(amount), 1_000);
+      expect(selection).toEqual(before);
+      expect(oversized).toBe(0);
+    }
+  });
+
+  it('pays a fixed amount largest first and counts only the outputs left out before its last input', () => {
+    // b does not fit after a; c still does. e, left out after the last input, is not counted.
+    const utxos = [utxo('a', 30_000, 600), utxo('b', 20_000, 600), utxo('c', 10_000, 300), utxo('e', 5_000, 900)];
+    expect(select(utxos, 35_000)).toEqual({ inputs: ['a', 'c'], oversized: 1 });
+    expect(select(utxos, 20_000)).toEqual({ inputs: ['a'], oversized: 0 });
+    expect(select(utxos, 60_000)).toEqual({ status: 422, code: 'PsbtTooLarge' });
+    expect(select(utxos, 70_000, 10_000)).toEqual({ status: 422, code: 'InsufficientFunds' });
+  });
+
+  it('sends the maximum from the lightest previous transactions, larger value first among equals', () => {
+    const utxos = [utxo('a', 30_000, 600), utxo('b', 20_000, 400), utxo('c', 10_000, 400), utxo('d', 5_000, 300)];
+    expect(select(utxos, 'max')).toEqual({ inputs: ['b', 'd'], oversized: 2 });
+    expect(select(utxos, 'max', 100)).toEqual({ status: 422, code: 'PsbtTooLarge' });
+  });
+
+  it('spends no budget on uneconomical outputs and passes other errors on', () => {
+    const utxos = [utxo('a', 10_000, 500), utxo('b', 68, 900), utxo('c', 9_000, 600)];
+    expect(selectWithinPreviousBytes(utxos, request('max'), 1_000)).toMatchObject({
+      selection: { uneconomicalUtxos: 1, inputs: [{ txid: txid('a') }] },
+      oversized: 1,
+    });
+    expect(() => selectWithinPreviousBytes([utxo('a', 10_000, 500)], { ...request(1_000), feeRate: 1.5 })).toThrow(
+      'Coin selection received a non-integer amount',
+    );
+    expect(() =>
+      selectWithinPreviousBytes([utxo('a', 10_000, 500), utxo('c', 9_000, 600)], { ...request(1_000), feeRate: 1.5 }, 1_000),
+    ).toThrow('Coin selection received a non-integer amount');
+  });
+
+  it('runs one selection over many outputs from large previous transactions', () => {
+    const many = Array.from({ length: 12_000 }, (_, index) => ({
+      ...utxo('a', 10_000, 93_000),
+      vout: index,
+    }));
+    const started = Date.now();
+    expect(walletCode(() => selectWithinPreviousBytes(many, request(1_000_000)))).toEqual({
+      status: 422,
+      code: 'PsbtTooLarge',
+    });
+    const { selection, oversized } = selectWithinPreviousBytes(many, request(50_000));
+    expect(selection.inputs).toHaveLength(6);
+    expect(oversized).toBe(0);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+});
+
 describe('previous transactions total bound', () => {
   it('accepts previous transactions up to the bound and refuses one byte group beyond it', async () => {
     expect(MAX_PREVIOUS_TRANSACTIONS_BYTES).toBe(600_000);
@@ -202,6 +285,38 @@ describe('previous transactions total bound', () => {
     expect(MAX_PREVIOUS_TRANSACTIONS_BYTES + MAX_INPUTS * PSBT_BYTES_PER_INPUT + PSBT_FIXED_BYTES).toBeLessThanOrEqual(
       (MAX_PSBT_BASE64_LENGTH / 4) * 3,
     );
+  });
+
+  it('reads at most the largest outputs of the bound, without the unconfirmed ones unless asked', async () => {
+    const { service, store } = sendSetup();
+    store.synced(CHANGE);
+    const count = MAX_SPENDABLE_OUTPUTS_READ + 5;
+    const raw = serializeWithoutWitness(
+      [{ txid: txid('e'), vout: 0 }],
+      Array.from({ length: count }, (_, index) => ({ value: 1_000 + index, script: script(RECEIVE) })),
+      FINAL_SEQUENCE,
+    );
+    for (let index = 0; index < count; index++) {
+      store.addOutput(raw.toString('hex'), txidFromSerialization(raw), index, 1_000 + index, RECEIVE);
+    }
+    store.fund(1_000_000, 'f', RECEIVE, false);
+    const reads: Array<[boolean, number, number]> = [];
+    const original = store.underSpendLock.bind(store);
+    jest.spyOn(store, 'underSpendLock').mockImplementation((blockchain, account, work) =>
+      original(blockchain, account, async (spend) => {
+        const read = spend.spendableOutputs.bind(spend);
+        spend.spendableOutputs = async (addresses, includeUnconfirmed, limit) => {
+          const outputs = await read(addresses, includeUnconfirmed, limit);
+          reads.push([includeUnconfirmed, limit, outputs.length]);
+          return outputs;
+        };
+        return work(spend);
+      }),
+    );
+    const prepared = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '3000' }));
+    // Largest first: the two largest confirmed outputs pay it.
+    expect(prepared.inputs.map((input) => input.value)).toEqual([1_000 + count - 1, 1_000 + count - 2]);
+    expect(reads).toEqual([[false, MAX_SPENDABLE_OUTPUTS_READ, MAX_SPENDABLE_OUTPUTS_READ]]);
   });
 
   it('parses previous transactions up to the block weight limit and still caps submitted transactions', () => {
