@@ -249,8 +249,14 @@ describe('Bitcoin sync against regtest (bitcoind + electrs)', () => {
       120_000,
     );
     expect(log.messages('warn')).toContain('Electrum connection lost');
-    expect(log.messages('info').filter((message) => message === 'Electrum connected').length).toBeGreaterThanOrEqual(2);
+    // Three connections (chain, addresses, probe), each connected again.
+    expect(log.messages('info').filter((message) => message === 'Electrum connected').length).toBeGreaterThanOrEqual(6);
     const health = await fetch(`http://127.0.0.1:${running.port}/metrics`);
-    expect(await health.text()).toMatch(/wallet_sync_electrum_connects_total\{blockchain="BitcoinRegtest"\} [2-9]/);
+    const text = await health.text();
+    for (const role of ['chain', 'addresses', 'probe']) {
+      expect(text).toMatch(
+        new RegExp(`wallet_sync_electrum_connects_total\\{blockchain="BitcoinRegtest",connection="${role}"\\} [2-9]`),
+      );
+    }
   });
 });

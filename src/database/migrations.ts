@@ -9,6 +9,7 @@ import { DescriptorRequestColumns1798100000000 } from '../migrations/17981000000
 import { SparkWallet1798200000000 } from '../migrations/1798200000000-SparkWallet';
 import { DescriptorAccountKey1798300000000 } from '../migrations/1798300000000-DescriptorAccountKey';
 import { OutgoingPerPrepare1798305800000 } from '../migrations/1798305800000-OutgoingPerPrepare';
+import { WatchedAddressQuarantine1798347261537 } from '../migrations/1798347261537-WatchedAddressQuarantine';
 import { SparkIdentityProof1798360000000 } from '../migrations/1798360000000-SparkIdentityProof';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
@@ -24,5 +25,6 @@ export const WALLET_MIGRATIONS = [
   SparkWallet1798200000000,
   DescriptorAccountKey1798300000000,
   OutgoingPerPrepare1798305800000,
+  WatchedAddressQuarantine1798347261537,
   SparkIdentityProof1798360000000,
 ];
