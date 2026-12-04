@@ -22,11 +22,16 @@ function readWorkflow(file: string): string {
   return readFileSync(join(workflowDir, file), 'utf8');
 }
 
+// Only full-line comments are dropped: a `#` later in a line may be part of a string or a shell command.
+function codeLines(text: string): string[] {
+  return text.split('\n').map((line) => (/^\s*#/.test(line) ? '' : line));
+}
+
 // The workflows of this repository use two-space indentation: `jobs:` at column 0, job ids at column 2, job keys at
-// column 4. Comments are dropped so that a commented-out key does not count.
+// column 4.
 function jobsOf(text: string): Job[] {
-  const lines = text.split('\n').map((line) => line.replace(/\s+#.*$/, '').replace(/^\s*#.*$/, ''));
-  const start = lines.findIndex((line) => line === 'jobs:');
+  const lines = codeLines(text);
+  const start = lines.findIndex((line) => /^jobs:\s*$/.test(line));
   if (start < 0) return [];
 
   const jobs: Job[] = [];
@@ -42,6 +47,12 @@ function jobsOf(text: string): Job[] {
   return jobs;
 }
 
+function workflowLevelLines(text: string): string[] {
+  const lines = codeLines(text);
+  const start = lines.findIndex((line) => /^jobs:\s*$/.test(line));
+  return start < 0 ? lines : lines.slice(0, start);
+}
+
 function environmentOf(job: Job): string | undefined {
   for (const line of job.lines) {
     const match = /^ {4}environment:\s*(\S.*?)\s*$/.exec(line);
@@ -50,11 +61,32 @@ function environmentOf(job: Job): string | undefined {
   return undefined;
 }
 
-// `secrets.GITHUB_TOKEN` is the job's own token, limited by its `permissions:`; every other secret is a stored one.
-const storedSecret = /\bsecrets\.(?!GITHUB_TOKEN\b)[A-Za-z_]/;
+// Every way a line can hand a stored secret or an identity token to a job. `secrets.GITHUB_TOKEN` is the job's own
+// token, limited by its `permissions:`; every other secret is a stored one.
+const tokenForms: RegExp[] = [
+  /\bsecrets\.(?!GITHUB_TOKEN\b)[A-Za-z_]/, // ${{ secrets.NAME }}
+  /\bsecrets\s*\[/, // ${{ secrets['NAME'] }}
+  /toJSON\(\s*secrets\s*\)/i, // ${{ toJSON(secrets) }}
+  /permissions:\s*write-all\b/, // every permission, id-token included
+  /\bid-token['"]?\s*:\s*write\b/, // id-token: write, also inline { id-token: write }
+];
+// A `secrets:` key of a job that calls a reusable workflow, with any value (`inherit` or a map).
+const secretsKey = /^\s+secrets\s*:/;
 
 function usesSecrets(job: Job): boolean {
-  return job.lines.some((line) => storedSecret.test(line) || /^\s+id-token:\s*write\s*$/.test(line));
+  return job.lines.some((line) => secretsKey.test(line) || tokenForms.some((form) => form.test(line)));
+}
+
+function unprotectedJobs(file: string, text: string): string[] {
+  return jobsOf(text)
+    .filter((job) => usesSecrets(job) && !environmentOf(job))
+    .map((job) => `${file}:${job.id}`);
+}
+
+// Above `jobs:` a `secrets:` key only declares the inputs of a reusable workflow; every other form would reach every
+// job of the workflow, environment or not.
+function workflowLevelUse(text: string): string[] {
+  return workflowLevelLines(text).filter((line) => tokenForms.some((form) => form.test(line)));
 }
 
 const releaseWorkflows = [
@@ -63,6 +95,56 @@ const releaseWorkflows = [
   { file: 'wallet-api-prd.yml', environment: 'production', branch: 'main' },
 ];
 
+const probeWorkflow = [
+  'name: probe',
+  'on: workflow_dispatch',
+  'jobs:',
+  '  inherit:',
+  '    uses: ./.github/workflows/reusable.yml',
+  '    secrets: inherit',
+  '  secret-map:',
+  '    uses: ./.github/workflows/reusable.yml',
+  '    secrets:',
+  '      token: ${{ secrets.GITHUB_TOKEN }}',
+  '  write-all:',
+  '    runs-on: ubuntu-latest',
+  '    permissions: write-all',
+  '    steps:',
+  '      - run: echo hi',
+  '  inline-id-token:',
+  '    runs-on: ubuntu-latest',
+  '    permissions: { contents: read, id-token: write }',
+  '    steps:',
+  '      - run: echo hi',
+  '  bracket:',
+  '    runs-on: ubuntu-latest',
+  '    steps:',
+  '      - run: echo "${{ secrets[\'DOCKER_PASSWORD\'] }}"',
+  '  after-hash:',
+  '    runs-on: ubuntu-latest',
+  '    steps:',
+  '      - run: echo "a #b ${{ secrets.DOCKER_PASSWORD }}"',
+  '  to-json:',
+  '    runs-on: ubuntu-latest',
+  '    env:',
+  '      ALL: ${{ toJSON(secrets) }}',
+  '    steps:',
+  '      - run: echo hi',
+  '  protected:',
+  '    runs-on: ubuntu-latest',
+  '    environment: production',
+  '    permissions:',
+  '      id-token: write',
+  '    steps:',
+  '      - run: echo "${{ secrets.DOCKER_PASSWORD }}"',
+  '  own-token-only:',
+  '    runs-on: ubuntu-latest',
+  '    steps:',
+  '      # - run: echo "${{ secrets.DOCKER_PASSWORD }}"',
+  '      - run: echo "${{ secrets.GITHUB_TOKEN }}"',
+  '',
+].join('\n');
+
 describe('release workflows', () => {
   it('finds the jobs of every workflow', () => {
     for (const file of workflowFiles()) {
@@ -70,21 +152,31 @@ describe('release workflows', () => {
     }
   });
 
+  it('detects every form of secret and token use in a probe workflow', () => {
+    expect(unprotectedJobs('probe.yml', probeWorkflow)).toEqual([
+      'probe.yml:inherit',
+      'probe.yml:secret-map',
+      'probe.yml:write-all',
+      'probe.yml:inline-id-token',
+      'probe.yml:bracket',
+      'probe.yml:after-hash',
+      'probe.yml:to-json',
+    ]);
+    expect(
+      workflowLevelUse(
+        ['name: probe', 'permissions: write-all', 'env:', "  A: ${{ secrets['X'] }}", 'jobs:', '  a:'].join('\n'),
+      ),
+    ).toEqual(['permissions: write-all', "  A: ${{ secrets['X'] }}"]);
+  });
+
   it('runs every job that reads a secret or requests an identity token in an environment', () => {
-    const unprotected = workflowFiles().flatMap((file) =>
-      jobsOf(readWorkflow(file))
-        .filter((job) => usesSecrets(job) && !environmentOf(job))
-        .map((job) => `${file}:${job.id}`),
-    );
+    const unprotected = workflowFiles().flatMap((file) => unprotectedJobs(file, readWorkflow(file)));
     expect(unprotected).toEqual([]);
   });
 
   it('reads no secret and requests no identity token at workflow level', () => {
     for (const file of workflowFiles()) {
-      const text = readWorkflow(file);
-      const head = text.split('\n').slice(0, Math.max(0, text.split('\n').indexOf('jobs:')));
-      const offending = head.filter((line) => storedSecret.test(line) || /id-token:\s*write/.test(line));
-      expect({ file, offending }).toEqual({ file, offending: [] });
+      expect({ file, offending: workflowLevelUse(readWorkflow(file)) }).toEqual({ file, offending: [] });
     }
   });
 

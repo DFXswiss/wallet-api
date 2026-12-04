@@ -92,11 +92,18 @@ and GitHub releases the environment's secrets only to a run from a branch that t
 | `wallet-api-dev.yml` | `build-and-push`, `promote` | `development` | `develop`         | `beta`   |
 
 `test/release-workflows.spec.ts` (part of `npm test`) fails when a job of a workflow in `.github/workflows/` reads a
-stored secret (any secret but the job's own `GITHUB_TOKEN`) or requests an identity token without an environment, when a release job names another environment than the
-table, or when a release workflow loses its branch check.
+stored secret (any secret but the job's own `GITHUB_TOKEN`, also through `secrets: inherit`, `secrets['NAME']` or
+`toJSON(secrets)`) or may request an identity token (`id-token: write`, `permissions: write-all`) without an
+environment, when a release job names another environment than the table, or when a release workflow loses its branch
+check.
 
-An admin of the repository applies these settings before GitHub Actions are switched on again; the workflows do not
-work without them, and without them the secrets stay readable for an edited copy of a workflow:
+The `environment:` lines alone protect nothing. When a job names an environment that does not exist, GitHub creates it
+on the first run, without a branch policy and without secrets, and the job runs; repository and organization secrets
+stay readable by every job, with or without an environment. The protection holds only once the environments exist with
+their branch policy (steps 1 and 2) and the secrets at repository and organization level are deleted (step 3). Step 3
+is the step that closes the gap: after it, a run from any other branch gets no secret, and a release job on its own
+branch fails rather than publishing when its environment lacks a secret. An admin of the repository applies these
+settings before GitHub Actions are switched on again:
 
 1. Settings > Environments: create `production`, `staging` and `development`. For each, "Deployment branches and
    tags": "Selected branches and tags" with exactly one branch rule, `main` for `production`, `staging` for `staging`,
