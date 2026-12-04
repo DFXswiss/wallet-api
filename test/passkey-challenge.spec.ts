@@ -1,4 +1,6 @@
 import { HttpException } from '@nestjs/common';
+import { IsNull, Not } from 'typeorm';
+import { WalletAccount } from '../src/entities/wallet-account.entity';
 import {
   MAX_LIVE_CHALLENGES,
   MAX_LIVE_CHALLENGES_PER_CLIENT,
@@ -322,7 +324,7 @@ describe('single-use passkey challenges', () => {
     ]);
   });
 
-  it('locks the credential before it samples the revocation clock', async () => {
+  it('locks the account and the credential before it samples the revocation clock', async () => {
     const events: string[] = [];
     const updates: Array<{ revokedAt?: Date; sessionValidAfter?: Date }> = [];
     const challengeId = '00000000-0000-4000-8000-000000000001';
@@ -341,12 +343,12 @@ describe('single-use passkey challenges', () => {
         if (entity) {
           const builder = {
             setLock: () => {
-              events.push('lock');
+              events.push(entity === WalletAccount ? 'lock account' : 'lock credential');
               return builder;
             },
             where: () => builder,
             andWhere: () => builder,
-            getOne: async () => credential,
+            getOne: async () => (entity === WalletAccount ? { id: accountId } : credential),
           };
           return builder;
         }
@@ -358,6 +360,10 @@ describe('single-use passkey challenges', () => {
           execute: async () => ({ affected: 1 }),
         };
         return deleted;
+      },
+      count: async () => {
+        events.push('count');
+        return 1;
       },
       update: async (_entity: unknown, _criteria: unknown, values: { revokedAt?: Date; sessionValidAfter?: Date }) => {
         updates.push(values);
@@ -392,7 +398,7 @@ describe('single-use passkey challenges', () => {
         response: { id: 'cred', response: { clientDataJSON } },
       }),
     ).resolves.toEqual({ revokedAt: stamped.toISOString() });
-    expect(events).toEqual(['lock', 'now']);
+    expect(events).toEqual(['lock account', 'lock credential', 'count', 'now']);
     expect(updates).toEqual([{ revokedAt: stamped }, { sessionValidAfter: stamped }]);
   });
 
@@ -428,6 +434,7 @@ describe('single-use passkey challenges', () => {
           execute: async () => ({ affected: 1 }),
         };
       },
+      count: async () => 0,
       update: async (_entity: unknown, _criteria: unknown, values: { revokedAt?: Date; backedUp?: boolean }) => {
         updates.push(values);
         return { affected: 1 };
@@ -452,9 +459,137 @@ describe('single-use passkey challenges', () => {
     );
     await service.finishRevocation(accountId, {
       challengeId,
+      confirmLast: true,
       response: { id: 'cred', response: { clientDataJSON } },
     });
     expect(updates[0]).toMatchObject({ backedUp: true });
+  });
+
+  describe('the last active passkey', () => {
+    const challengeId = '00000000-0000-4000-8000-000000000031';
+    const accountId = '00000000-0000-4000-8000-000000000032';
+    const clientDataJSON = Buffer.from(JSON.stringify({ challenge: 'abc' })).toString('base64url');
+
+    function revocation(options: { others: number; owner?: boolean }) {
+      const updates: Array<Record<string, unknown>> = [];
+      const deletes: string[] = [];
+      const counted: Array<{ where: Record<string, unknown> }> = [];
+      const credential = {
+        id: 'cred-row',
+        credentialId: 'cred',
+        publicKey: 'pk',
+        walletAccountId: accountId,
+        revokedAt: null,
+        transports: '[]',
+      };
+      const manager = {
+        createQueryBuilder: (entity?: unknown) => {
+          if (entity) {
+            const builder = {
+              setLock: () => builder,
+              where: () => builder,
+              andWhere: () => builder,
+              getOne: async () => {
+                if (entity === WalletAccount) {
+                  return options.owner === false ? null : { id: accountId };
+                }
+                return credential;
+              },
+            };
+            return builder;
+          }
+          const deleted = {
+            delete: () => deleted,
+            from: () => deleted,
+            where: () => deleted,
+            andWhere: () => deleted,
+            execute: async () => {
+              deletes.push(challengeId);
+              return { affected: 1 };
+            },
+          };
+          return deleted;
+        },
+        count: async (_entity: unknown, query: { where: Record<string, unknown> }) => {
+          counted.push(query);
+          return options.others;
+        },
+        update: async (_entity: unknown, _criteria: unknown, values: Record<string, unknown>) => {
+          updates.push(values);
+          return { affected: 1 };
+        },
+      };
+      const service = new PasskeyService(
+        { findOneBy: async () => credential } as any,
+        {
+          findOneBy: async () => ({
+            id: challengeId,
+            purpose: 'revoke',
+            challenge: 'abc',
+            usedAt: null,
+            expiresAt: new Date(Date.now() + 60_000),
+            walletAccountId: accountId,
+          }),
+        } as any,
+        { assertConfigured: () => ({ rpId: 'localhost', origin: 'https://localhost' }) } as any,
+        {} as any,
+        { transaction: async (run: (tx: typeof manager) => Promise<unknown>) => run(manager) } as any,
+        { verifyAuthentication: async () => ({ verified: true }) } as any,
+      );
+      return { service, updates, deletes, counted };
+    }
+
+    const body = (extra: Record<string, unknown> = {}) => ({
+      challengeId,
+      response: { id: 'cred', response: { clientDataJSON } },
+      ...extra,
+    });
+
+    it('refuses the last passkey without confirmLast and changes nothing', async () => {
+      const { service, updates, deletes, counted } = revocation({ others: 0 });
+      const error = await captureError(service.finishRevocation(accountId, body()));
+      expect(error.getStatus()).toBe(409);
+      expect(error.getResponse()).toEqual({ statusCode: 409, code: 'LastCredential', message: 'LastCredential' });
+      expect(updates).toEqual([]);
+      expect(deletes).toEqual([]);
+      expect(counted).toHaveLength(1);
+      expect(counted[0].where).toMatchObject({ walletAccountId: accountId });
+      expect(counted[0].where.revokedAt).toEqual(IsNull());
+      expect(counted[0].where.id).toEqual(Not('cred-row'));
+    });
+
+    it.each([['true'], [1], [{}], [false], [null]])(
+      'counts only the boolean true as the confirmation (%p)',
+      async (confirmLast) => {
+        const { service, updates } = revocation({ others: 0 });
+        const error = await captureError(service.finishRevocation(accountId, body({ confirmLast })));
+        expect(error.getResponse()).toMatchObject({ code: 'LastCredential' });
+        expect(updates).toEqual([]);
+      },
+    );
+
+    it('revokes the last passkey with confirmLast: true', async () => {
+      const { service, updates, deletes } = revocation({ others: 0 });
+      await expect(service.finishRevocation(accountId, body({ confirmLast: true }))).resolves.toEqual({
+        revokedAt: expect.any(String),
+      });
+      expect(deletes).toEqual([challengeId]);
+      expect(updates).toEqual([{ revokedAt: expect.any(Date) }, { sessionValidAfter: expect.any(Date) }]);
+    });
+
+    it('revokes one of two passkeys without a confirmation', async () => {
+      const { service, updates } = revocation({ others: 1 });
+      await expect(service.finishRevocation(accountId, body())).resolves.toEqual({ revokedAt: expect.any(String) });
+      expect(updates).toHaveLength(2);
+    });
+
+    it('answers 401 SessionInvalid when the account row is gone', async () => {
+      const { service, updates, counted } = revocation({ others: 0, owner: false });
+      const error = await captureError(service.finishRevocation(accountId, body({ confirmLast: true })));
+      expect(error.getResponse()).toMatchObject({ statusCode: 401, code: 'SessionInvalid' });
+      expect(counted).toEqual([]);
+      expect(updates).toEqual([]);
+    });
   });
 
   it('stores a changed backup flag during authentication', async () => {
