@@ -282,8 +282,8 @@ room as described below:
 | ---------------------------------------------- | ------------------------------------------------ | --------------- |
 | Per client (see "Client address" below)        | `POST register/begin`, `POST authenticate/begin` | 20              |
 | Per network of the client (IPv4 /24, IPv6 /48) | `POST register/begin`, `POST authenticate/begin` | 500             |
-| Pool size, makes room in heavier networks      | `POST register/begin`                            | 10,000          |
-| Pool size, makes room in heavier networks      | `POST authenticate/begin`                        | 10,000          |
+| Pool size, makes room from an old challenge    | `POST register/begin`                            | 10,000          |
+| Pool size, makes room from an old challenge    | `POST authenticate/begin`                        | 10,000          |
 | Per session, the oldest one is replaced        | `POST revoke/begin`                              | 5               |
 | Per account and client                         | `POST revoke/begin`                              | 20              |
 | Per account and network of the client          | `POST revoke/begin`                              | 100             |
@@ -306,8 +306,9 @@ network.
 Register and authenticate each have a pool of 10,000 live challenges, so a flood of registrations never touches login.
 A begin at a full pool makes room by deleting the oldest challenge of its route that is at least 90 seconds old (the
 WebAuthn timeout of 60 seconds plus a margin) from one bucket that has such a challenge: the bucket with the most live
-challenges of the route, on a tie the one with the smallest key, and the requester's own bucket only when no other
-has one. A bucket is the network key, else the client key, else all requests without a client address together; the
+challenges of the route, also when it holds fewer than the requester's own; on a tie the one with the smallest key,
+and the requests without a client address after all keys; the requester's own bucket only when no other has one. A
+bucket is the network key, else the client key, else all requests without a client address together; the
 keys are HMACs under the service's secret, so no client can choose its place in that order. The begin answers 429
 only when no live challenge of the route is 90 seconds old. A challenge younger than 90 seconds is never displaced; a
 slower ceremony, up to the 5-minute lifetime, can be displaced while the pool is full. The pool size stays the bound
