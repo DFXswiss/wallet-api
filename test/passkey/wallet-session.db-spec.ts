@@ -2,11 +2,7 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { DataSource } from 'typeorm';
 import { SessionAccountService } from '../../src/auth/session-account.service';
-import {
-  END_ACCOUNT_SESSIONS_SQL,
-  SessionService,
-  WALLET_SESSION_TTL_SECONDS,
-} from '../../src/auth/session.service';
+import { END_ACCOUNT_SESSIONS_SQL, SessionService, WALLET_SESSION_TTL_SECONDS } from '../../src/auth/session.service';
 import { BitcoinPreparedPayment } from '../../src/entities/bitcoin-prepared-payment.entity';
 import { PasskeyAddress } from '../../src/entities/passkey-address.entity';
 import { PasskeyChallenge } from '../../src/entities/passkey-challenge.entity';
