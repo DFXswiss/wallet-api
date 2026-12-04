@@ -1,5 +1,5 @@
-# Pull-request event signal for the dfx pr guard, unchanged from DFXswiss/agent examples/a38-pr-event.yml
-# (docs/a38-guard.md, "Installation without pull_request_target"). .github/workflows/a38-guard.yml lists its name
+# Pull-request event signal for the dfx pr guard, the body of examples/a38-pr-event.yml of DFXswiss/agent#623 at
+# 2b1f4211feab5ffd21484e7c30d84f4d98a04bef. .github/workflows/a38-guard.yml lists its name
 # "a38 pr event" under workflow_run. It runs on pull_request with no permissions, checks out nothing and runs no
 # pull-request code; its completion starts the guard on the default branch.
 

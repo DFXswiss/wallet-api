@@ -1,10 +1,12 @@
 # Signal of the check "Main only from develop": pull requests into main must come from this repository's develop
 # branch. There is no native source-branch restriction; that check is the gate.
 # This part runs on pull_request, also for a pull request from a fork: no permissions, no secret, no checkout, and it
-# runs nothing of the pull request. Its completion starts .github/workflows/main-pr-status.yml through workflow_run,
-# which runs from the default branch, reads the pull request through the API and posts the commit status
-# "Main only from develop" on its head. A pull request cannot change that definition.
-# The job has its own name so that its check run does not collide with that status.
+# runs nothing of the pull request. It only makes the status arrive sooner: its completion starts
+# .github/workflows/main-pr-status.yml through workflow_run. That workflow runs from the default branch, also every
+# 10 minutes on its own, judges every open pull request into main through the API and posts the commit status
+# "Main only from develop" on each head. A pull request that deletes or renames this file still gets that status.
+# The job has its own name; a job of a pull request named like the status does not pass the branch rule while the
+# status fails, because GitHub requires both to pass (see CONTRIBUTING.md).
 # Never add a checkout, a secret, a permission or pull request code here; never use pull_request_target
 # (test/workflow-triggers.spec.ts fails on it).
 
