@@ -3,11 +3,13 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { walletError } from '../common/wallet-error';
 import { WalletAccount } from '../entities/wallet-account.entity';
-import { SessionService, sessionStillCurrent } from './session.service';
+import { SessionService } from './session.service';
 
 /**
  * Whether the session row of a token is live: it belongs to the token's account, is not ended and has not expired, all
- * by the database's clock. The token's own expiry is checked by the service's clock as well (`SessionService.verify`).
+ * by the database's clock. Sign-out and passkey revocation end rows (`revoked_at`), so no clock of this service is
+ * compared with a stored time. The token's own expiry is checked by the service's clock as well
+ * (`SessionService.verify`).
  */
 export const LIVE_SESSION_SQL = `
 SELECT 1 FROM "wallet_session"
@@ -31,7 +33,7 @@ export class SessionAccountService {
   async requireAccountId(token: string): Promise<string> {
     const claims = await this.sessions.verify(token);
     const account = await this.accounts.findOneBy({ id: claims.sub });
-    if (!account || !sessionStillCurrent(claims.iat, account.sessionValidAfter)) {
+    if (!account) {
       throw walletError(401, 'SessionInvalid');
     }
     const live = (await this.dataSource.query(LIVE_SESSION_SQL, [claims.jti, account.id])) as unknown[];

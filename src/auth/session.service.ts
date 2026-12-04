@@ -19,16 +19,6 @@ export type WalletSessionClaims = {
   jti: string;
 };
 
-export function sessionStillCurrent(iatSeconds: number, validAfter: Date | null): boolean {
-  if (!Number.isSafeInteger(iatSeconds) || iatSeconds < 0) {
-    return false;
-  }
-  if (!validAfter) {
-    return true;
-  }
-  return iatSeconds > Math.floor(validAfter.getTime() / 1000);
-}
-
 /**
  * Inserts the `wallet_session` row of a new token: issued now and expiring after {@link WALLET_SESSION_TTL_SECONDS},
  * both in database time. Rows of the account that expired are deleted on the way, so the table holds at most the live

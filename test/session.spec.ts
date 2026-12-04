@@ -6,7 +6,6 @@ import {
   WALLET_SESSION_AUDIENCE,
   WALLET_SESSION_ISSUER,
   WALLET_SESSION_TTL_SECONDS,
-  sessionStillCurrent,
 } from '../src/auth/session.service';
 
 const SECRET = 'a-test-session-secret-with-at-least-32-characters';
@@ -68,14 +67,6 @@ describe('wallet session tokens', () => {
       },
     );
     await expect(service().verify(notUuid)).rejects.toMatchObject({ response: { code: 'SessionInvalid' } });
-  });
-
-  it('rejects a token issued in the same second as revocation', () => {
-    const cutoff = new Date('2026-11-05T10:00:00.500Z');
-    const iat = Math.floor(cutoff.getTime() / 1000);
-    expect(sessionStillCurrent(iat, cutoff)).toBe(false);
-    expect(sessionStillCurrent(iat + 1, cutoff)).toBe(true);
-    expect(sessionStillCurrent(iat, null)).toBe(true);
   });
 
   it('refuses a session secret shorter than 32 characters at boot', () => {

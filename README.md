@@ -280,8 +280,8 @@ The stg and dev hosts are not under `app.dfx.swiss`, so script on them cannot cl
 hosts `stg.app.dfx.swiss` and `dev.app.dfx.swiss` are under `app.dfx.swiss` and are accepted in no environment.
 
 Session tokens are HMAC-signed JWTs with issuer `wallet-api`, audience `wallet`, and a 12-hour lifetime. Revoking a
-credential locks that row before the clock is read. The same timestamp invalidates tokens issued in that second or
-earlier. A successful finish deletes the challenge. Storing a challenge deletes expired rows. A challenge lives 5
+credential locks that row before the clock is read and ends every session row of the account in the same transaction
+(see the session rows below). A successful finish deletes the challenge. Storing a challenge deletes expired rows. A challenge lives 5
 minutes: the WebAuthn timeout of 60 seconds is only a hint to the browser, and a platform passkey sheet may stay open
 longer. Each limit on live challenges refuses the insert with 429 `ChallengeRateLimited` (`{ statusCode, code,
 message }` like every wallet error), except the per-session limit on revoke challenges and the pool sizes, which make
