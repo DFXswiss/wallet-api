@@ -1,0 +1,24 @@
+# Starts the dfx pr guard for pull request events without pull_request_target.
+# This workflow runs in the context of the pull request, also from a fork: it has no permission, no secret and no
+# checkout, and only names the event. Its completion starts .github/workflows/a38-guard.yml through workflow_run, which
+# runs from the default branch and finds the pull request by the run's head branch and head SHA.
+# Do not add a checkout, a secret, a permission or any other step here.
+
+name: a38 pr event
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+
+permissions: {}
+
+jobs:
+  event:
+    name: a38 pr event
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Name the event
+        env:
+          ACTION: ${{ github.event.action }}
+        run: echo "Pull request event ${ACTION}; the dfx pr guard follows through workflow_run."

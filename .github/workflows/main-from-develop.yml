@@ -1,13 +1,15 @@
 # Pull requests into main must come from this repository's develop branch.
 # There is no native source-branch restriction; this job is the gate.
-# The gate uses pull_request_target so a pull request cannot change the definition that judges it.
-# It checks out nothing and only reads the event's head metadata.
+# It runs on pull_request with a read-only token and no secret, also for a pull request from a fork; it checks out
+# nothing and only reads the event's head metadata. Never add a checkout, a secret, a write permission or pull request
+# code here; never use pull_request_target (test/workflow-triggers.spec.ts fails on it).
+# Keep the check name "Main only from develop": the branch rules of main may require it.
 # Do not add a YAML conditional on the job or on any step. A skipped check counts as passing.
 
 name: Main source branch
 
 on:
-  pull_request_target:
+  pull_request:
     branches:
       - main
     types:
@@ -21,6 +23,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   only-develop:

@@ -129,6 +129,11 @@
       "reason": "Reconciles review and CI evidence for the pull request. It is not an author test."
     },
     {
+      "workflow": ".github/workflows/a38-pr-event.yml",
+      "job": "event",
+      "reason": "Only names a pull request event so that the dfx pr guard runs through workflow_run. It is not an author test."
+    },
+    {
       "workflow": ".github/workflows/ensure-branches.yml",
       "job": "ensure",
       "reason": "Creates the develop ref when it is absent. It is housekeeping, not an author test."

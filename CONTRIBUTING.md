@@ -81,9 +81,10 @@ The time limits keep every run of a pull request or a push, waiting included, un
 
 - `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. A new commit of a pull request cancels the run of
   the older one; every push has a concurrency group of its own, so it neither waits nor is cancelled.
-- `a38-guard.yml`: 4 minutes for a pull request, a comment or a finished CI run, so an event that waits for the run of
-  the same head still ends within 8 minutes. The scheduled sweep of all open pull requests may take 45 minutes; it is
-  no pull request or push run.
+- `a38-pr-event.yml`: 1 minute. It only names a pull request event; its completion starts the guard.
+- `a38-guard.yml`: 4 minutes for a pull request event, a comment or a finished CI run, so an event that waits for the
+  run of the same head still ends within 8 minutes. The scheduled sweep of all open pull requests may take 45 minutes;
+  it is no pull request or push run.
 - `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml`: build 5 minutes, then promote 2 minutes. Promote
   queues behind the promote of the same tag, so build, wait and promote end within 9 minutes.
 - `staging-from-main.yml` and `auto-release-pr.yaml` queue behind their own previous run: 4 minutes each, so wait and
@@ -93,6 +94,15 @@ The workflows use GitHub-hosted runners only, never self-hosted ones. Pull reque
 of a pull request read none, its token is read-only, and nothing is built for deployment or published from a pull
 request; images are published only on a push to `develop`, `staging` or `main` or by `workflow_dispatch`. Every action
 from outside this repository is pinned to a full commit SHA.
+
+No workflow uses `pull_request_target`; `test/workflow-triggers.spec.ts` (part of `npm test`) fails if one does. A check
+of a pull request runs on `pull_request` with a read-only token and reads no secret. Work that needs a write permission
+or a secret is split: an unprivileged `pull_request` workflow only names the event, and a `workflow_run` workflow that
+runs from the default branch and never checks out or runs pull request code does the privileged part. The A38 guard
+works this way: `a38-pr-event.yml` runs on every pull request event without permissions, and `a38-guard.yml` follows
+its completion through `workflow_run` and finds the pull request by the run's head branch and head SHA. The checks
+"Release PR from the bot" and "Main only from develop" read only the event's metadata and run on `pull_request` under
+their old names.
 
 Reviews follow [REVIEW.md](REVIEW.md).
 
