@@ -305,6 +305,19 @@ describe('proxy signers', () => {
       (error: unknown) => error,
     );
 
+  // An own `__proto__` key would become the prototype of the copy: the check would read an inherited userStatement
+  // that the sign request does not carry.
+  it('refuses a request with an own __proto__ key, without a sign request', async () => {
+    const { bridge, signers } = setup();
+    for (const method of ['prepareStaticDepositClaim', 'startStaticDepositRefund', 'startWatchtowerExitRecovery']) {
+      const request: unknown = JSON.parse('{"__proto__":{"userStatement":[1,2,3]},"index":0}');
+      const refusal = await refusalOf((signers.spark[method] as (value: unknown) => Promise<unknown>)(request));
+      expect(refusal).toBeInstanceOf(SignRefusedError);
+      expect((refusal as SignRefusedError).code).toBe(NOT_PLAIN_REFUSAL);
+    }
+    expect(bridge.call).not.toHaveBeenCalled();
+  });
+
   // The proxy checked the caller's objects once, and the bridge encoded the same objects again for the sign request
   // (`value.map`, `Object.entries`, `JSON.stringify`). An object that answers the second read differently passed the
   // check as harmless bytes and put the proof text into the request, which the device's signer then signed.
@@ -479,6 +492,11 @@ describe('proxy signers', () => {
       new Date(0),
       new Map(),
       new String('m'),
+      // An own `__proto__` key, as JSON.parse makes one: at the top, at depth, with bytes as its value.
+      JSON.parse('{"__proto__":{"a":1}}'),
+      { request: { nested: JSON.parse('{"index":0,"__proto__":{"userStatement":[1]}}') } },
+      Object.defineProperty({}, '__proto__', { value: new Uint8Array([1]), enumerable: true }),
+      [JSON.parse('{"__proto__":null}')],
     ]) {
       expect(notPlain(value)).toBe(NOT_PLAIN_REFUSAL);
     }

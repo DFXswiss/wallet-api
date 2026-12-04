@@ -248,7 +248,12 @@ function plainValue(value: unknown, ancestors: readonly object[]): unknown {
     return Array.from({ length }, (_, index) => read(descriptors[String(index)]));
   }
   const prototype = Object.getPrototypeOf(value) as unknown;
-  if (prototype !== Object.prototype && prototype !== null) {
+  // An own `__proto__` key (as `JSON.parse` makes one) would run the `__proto__` setter of the copy below and become its
+  // prototype instead of a property; the SDK never sends one.
+  if (
+    (prototype !== Object.prototype && prototype !== null) ||
+    Object.prototype.hasOwnProperty.call(descriptors, '__proto__')
+  ) {
     throw notPlain();
   }
   const copy: Record<string, unknown> = {};
@@ -261,13 +266,19 @@ function plainValue(value: unknown, ancestors: readonly object[]): unknown {
 }
 
 /**
- * A copy of signer arguments as plain data, read once: bytes (`Uint8Array`, also a `Buffer`) as a fresh `Uint8Array`,
- * arrays as fresh arrays of their indices, plain objects (prototype `Object.prototype` or null) as fresh objects of
- * their own enumerable data properties, and strings, numbers, booleans, bigints, null and undefined as they are. A
- * Proxy, a getter or setter, a function (also a `toJSON`), a symbol, an object of another class and a cycle are
- * refused (`not-plain`). The proxy checks this copy and forwards exactly this copy, so the bytes it checked are the
- * bytes the sign request carries: an argument cannot answer one read with harmless bytes and the next with a proof
- * text. SDK 0.28.3 passes its signers only such plain data (`ExternalSparkSigner`, `ExternalBreezSigner`).
+ * A copy of signer arguments as plain data, read once, each property as a descriptor (no getter runs):
+ * - a `Uint8Array`, also a `Buffer` or another subclass: a fresh plain `Uint8Array` of its bytes;
+ * - an array, also a subclass: a fresh plain array of its indices (a hole as `undefined`); every other own property,
+ *   for example an own `map` or `toJSON` function, is dropped;
+ * - a plain object (prototype `Object.prototype` or null): a fresh object (prototype `Object.prototype`) of its own
+ *   enumerable string-keyed properties; non-enumerable and symbol-keyed members are dropped;
+ * - strings, numbers, booleans, bigints, null and undefined as they are.
+ * Refused as `not-plain`: a Proxy, a getter or setter among the values copied (an index of an array, an enumerable
+ * property of an object), a function or symbol among them (also an enumerable `toJSON`), an object of another class
+ * (`Date`, `Map`, a `String` object), a cycle, and an own `__proto__` key of an object. The proxy checks this copy and
+ * forwards exactly this copy, so the bytes it checked are the bytes the sign request carries: an argument cannot answer
+ * one read with harmless bytes and the next with a proof text. SDK 0.28.3 passes its signers only such plain data
+ * (`ExternalSparkSigner`, `ExternalBreezSigner`).
  */
 export function plainSignerArgs(args: readonly unknown[]): unknown[] {
   return plainValue(Array.from(args), []) as unknown[];
@@ -391,10 +402,11 @@ export function proxySigners(
   // `prepareStaticDepositClaim`, `startStaticDepositRefund` and `startWatchtowerExitRecovery`) is forwarded only when
   // those bytes are a `Uint8Array` or an array of integers 0 to 255 without the title: bytes in any other form are
   // refused (`not-bytes`, fail closed), bytes with the title anywhere are refused (`identity-proof`). Every check runs
-  // on the plain-data copy of the arguments that is then forwarded (`plainSignerArgs`); arguments that are no plain
-  // data (a Proxy, a getter, a `toJSON`, an object of another class) are refused (`not-plain`). A Breez signer
-  // call that signs a caller-chosen digest is forwarded only on a strict child path (`isChildKeyPath`): the root is
-  // refused (`identity-key`), any other path or value (`not-path`, fail closed). Of the other calls (SDK 0.28.3),
+  // on the plain-data copy of the arguments that is then forwarded (`plainSignerArgs`); arguments it cannot copy as
+  // plain data (a Proxy, a getter or setter, a function, an object of another class, a cycle, an own `__proto__` key)
+  // are refused first (`not-plain`), before any other check. A Breez signer call that signs a caller-chosen digest is
+  // forwarded only on a strict child path (`isChildKeyPath`): the root is refused (`identity-key`), any other plain
+  // value (`not-path`, fail closed). Of the other calls (SDK 0.28.3),
   // `prepareTransfer` signs with the identity key in that scheme only over payloads that cannot equal a proof text
   // (`IDENTITY_ECDSA_BYTES`); `signSparkInvoice` and `prepareTokenTransaction` sign with it only in Schnorr form, which
   // no ECDSA proof accepts; all others sign with leaf, deposit or FROST keys. So no sign request the proxy writes asks
