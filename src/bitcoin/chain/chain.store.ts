@@ -111,8 +111,9 @@ export async function requestWatchedAddresses(
       return undefined;
     }
   }
-  // `btc_watched_address` first, then `btc_address_request`, each in address order: the order of the sync service's
-  // expiry (`BitcoinStore.expireRequested`), so the two never wait on each other in a circle.
+  // `btc_watched_address` first, then `btc_address_owner`, then `btc_address_request`, each in address order: the
+  // order of the sync service's expiry (`BitcoinStore.expireRequested`, which deletes watch rows, then requests, and
+  // never touches `btc_address_owner`), so the two never wait on each other in a circle.
   await runner.query(
     `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "first_requested_at",
        "last_requested_at")

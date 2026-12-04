@@ -101,12 +101,25 @@ describe('bitcoinModule', () => {
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
       expect(triggered).toContain('bitcoin.BitcoinRegtest.tip');
+      // Three connections: the tip, the fees, and the broadcasts; the confirmed addresses; the addresses on probation.
+      while (mock.openConnections < 3) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(mock.connections).toBe(3);
       mock.notify('aa', 'bb');
-      // Every job reaches its part of the sync over the one connection (this mock knows neither headers nor fees).
+      // Every job reaches its part of the sync (this mock knows neither headers nor fees).
       await expect(module.jobs[0].run()).rejects.toThrow('unknown blockchain.block.headers');
       await expect(module.jobs[1].run()).rejects.toThrow('unknown blockchain.estimatefee');
-      await expect(module.jobs[2].run()).resolves.toBeUndefined();
-      // The broadcaster sends over the same connection (this mock does not know the method: tried again later); its
+      // The address job waits for its own connection.
+      const waiting = Date.now();
+      let addresses = await module.jobs[2].run().catch((error: Error) => error);
+      while (addresses instanceof Error && Date.now() - waiting < 2000) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        addresses = await module.jobs[2].run().catch((error: Error) => error);
+      }
+      expect(addresses).toBeUndefined();
+      expect(value.metrics.get('wallet_sync_bitcoin_failing_addresses', { blockchain: 'BitcoinRegtest' })).toBe(0);
+      // The broadcaster sends over the chain connection (this mock does not know the method: tried again later); its
       // batch of one is full, so it wakes itself for the rest.
       await expect(module.jobs[3].run()).resolves.toEqual({ lagSeconds: 0 });
       expect(wakes()).toBe(3);

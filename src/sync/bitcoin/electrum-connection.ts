@@ -2,14 +2,31 @@ import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
 import type { ElectrumEndpoint } from './bitcoin-config';
 import { parseHeader } from './chain-data';
-import { Connector, ElectrumClient, ElectrumError, socketConnector } from './electrum-client';
+import {
+  Connector,
+  ElectrumClient,
+  ElectrumDisconnectedError,
+  ElectrumError,
+  socketConnector,
+} from './electrum-client';
 
 export type ElectrumHandlers = {
   /** The status hash of a scripthash: from a (re)subscription or a notification. */
   onStatus(scripthash: string, status: string | null): void;
   /** The newest header the server knows, at connect and on every new block. */
   onHeader(height: number, hex: string): void;
+  /**
+   * A scripthash whose subscription the server refused or did not answer in time (not one lost with the connection). It
+   * is no longer watched, on this connection or after a reconnect, until `subscribe` names it again.
+   */
+  onSubscribeFailed(scripthash: string, error: Error): void;
 };
+
+/**
+ * What a connection carries: the tip, fees, broadcasts, and the control request (`chain`), the confirmed addresses
+ * with their subscriptions (`addresses`), or the reads of addresses on probation, without subscriptions (`probe`).
+ */
+export type ElectrumRole = 'chain' | 'addresses' | 'probe';
 
 export type ElectrumConnectionOptions = {
   requestTimeoutMs: number;
@@ -32,11 +49,15 @@ export const CLIENT_NAME = 'wallet-sync';
 export const PROTOCOL_VERSION = '1.4';
 
 /**
- * The one Electrum connection of a blockchain (docs/sync-migration-plan.md, 2.2): `server.version`, the genesis
- * header of the configured network (a server of another chain is never used), then `server.ping` as keep-alive. On a
- * lost connection it reconnects with exponential backoff, subscribes every wanted scripthash again, and hands each
- * status hash to `onStatus`, so the caller can compare it with the stored one. A scripthash counts as subscribed only
- * once the server answered its subscription on the current connection.
+ * An Electrum connection of a blockchain (docs/sync-migration-plan.md, 2.2): `server.version`, the genesis header of
+ * the configured network (a server of another chain is never used), then `server.ping` as keep-alive. On a lost
+ * connection it reconnects with exponential backoff, subscribes every wanted scripthash again, and hands each status
+ * hash to `onStatus`, so the caller can compare it with the stored one. A scripthash counts as subscribed only once the
+ * server answered its subscription on the current connection. A subscription the server refuses fails only its
+ * scripthash (`onSubscribeFailed`, no longer wanted), and the connection stays. One it does not answer in time fails its
+ * scripthash the same way, but the timeout closes the connection: the subscriptions still open on it count as lost
+ * (`subscribe` throws), and the next connect subscribes every wanted scripthash again, without that one. The backoff
+ * starts again from its minimum once a connect has resubscribed without losing the connection.
  */
 export class ElectrumConnection {
   private client: ElectrumClient | undefined;
@@ -62,6 +83,7 @@ export class ElectrumConnection {
     private readonly metrics: SyncMetrics,
     private readonly options: ElectrumConnectionOptions = DEFAULT_ELECTRUM_OPTIONS,
     private readonly connector: Connector = socketConnector,
+    private readonly role: ElectrumRole = 'chain',
   ) {
     this.backoffMs = options.minBackoffMs;
   }
@@ -95,15 +117,16 @@ export class ElectrumConnection {
   /** A request on the current connection; fails at once while there is none. */
   request<T>(method: string, params: readonly unknown[] = []): Promise<T> {
     if (!this.client) {
-      return Promise.reject(new ElectrumError(`${this.blockchain} Electrum not connected`));
+      return Promise.reject(new ElectrumDisconnectedError(`${this.blockchain} Electrum not connected`));
     }
     return this.client.request<T>(method, params);
   }
 
   /**
-   * Subscribes the scripthashes (wanted for every later reconnect) and answers their status hashes. While there is no
-   * connection it only keeps them; the next connect subscribes them. Throws when a subscription failed: that
-   * scripthash is not subscribed, and the caller tries it again.
+   * Subscribes the scripthashes (wanted for every later reconnect) and answers the status hashes of those the server
+   * confirmed. While there is no connection it only keeps them; the next connect subscribes them. A scripthash the
+   * server refused or did not answer in time goes to `onSubscribeFailed` and is not wanted any more. Throws when the
+   * connection was lost meanwhile: the scripthashes it took stay wanted and are subscribed on the next connect.
    */
   async subscribe(scripthashes: readonly string[]): Promise<Map<string, string | null>> {
     scripthashes.forEach((scripthash) => this.wanted.add(scripthash));
@@ -111,30 +134,29 @@ export class ElectrumConnection {
     if (!client) {
       return new Map();
     }
-    const { statuses, failed } = await this.subscribeOn(client, scripthashes);
-    if (failed > 0) {
-      throw new ElectrumError(`${failed} of ${scripthashes.length} scripthash subscriptions failed`);
+    const { statuses, lost } = await this.subscribeOn(client, scripthashes);
+    if (lost > 0) {
+      throw new ElectrumDisconnectedError(
+        `${lost} of ${scripthashes.length} scripthash subscriptions lost with the connection`,
+      );
     }
     return statuses;
   }
 
+  /** Stops watching a scripthash: no longer counted as subscribed, and not subscribed again after a reconnect. */
+  unwatch(scripthash: string): void {
+    this.wanted.delete(scripthash);
+    this.subscriptions.delete(scripthash);
+    this.reportSubscriptions();
+  }
+
   /**
-   * Stops watching the scripthashes: they are no longer subscribed after a reconnect, and the server is asked to stop
-   * sending their notifications (`blockchain.scripthash.unsubscribe`, protocol 1.4.2). Its answer is not needed: a
-   * server without the method keeps notifying until the next reconnect, and the sync ignores scripthashes it does not
-   * watch.
+   * Stops watching the scripthashes (`unwatch`), and asks the server to stop sending their notifications
+   * (`blockchain.scripthash.unsubscribe`, protocol 1.4.2). Its answer is not needed: a server without the method keeps
+   * notifying until the next reconnect, and the sync ignores scripthashes it does not watch.
    */
   async unsubscribe(scripthashes: readonly string[]): Promise<void> {
-    scripthashes.forEach((scripthash) => {
-      this.wanted.delete(scripthash);
-      this.subscriptions.delete(scripthash);
-    });
-    this.metrics.set(
-      'wallet_sync_electrum_subscriptions',
-      'Scripthashes subscribed at the Electrum server.',
-      { blockchain: this.blockchain },
-      this.subscriptions.size,
-    );
+    scripthashes.forEach((scripthash) => this.unwatch(scripthash));
     const client = this.client;
     if (!client) {
       return;
@@ -147,13 +169,16 @@ export class ElectrumConnection {
     }
   }
 
-  /** Subscribes in batches; only the confirmed scripthashes count as subscribed. */
+  /**
+   * Subscribes in batches; only the confirmed scripthashes count as subscribed. A failure of the connection is counted
+   * as `lost`; any other failure belongs to its scripthash, which is no longer watched.
+   */
   private async subscribeOn(
     client: ElectrumClient,
     scripthashes: readonly string[],
-  ): Promise<{ statuses: Map<string, string | null>; failed: number }> {
+  ): Promise<{ statuses: Map<string, string | null>; lost: number }> {
     const statuses = new Map<string, string | null>();
-    let failed = 0;
+    let lost = 0;
     for (let start = 0; start < scripthashes.length; start += RESUBSCRIBE_BATCH) {
       const batch = scripthashes.slice(start, start + RESUBSCRIBE_BATCH);
       const answers = await Promise.allSettled(
@@ -164,18 +189,26 @@ export class ElectrumConnection {
         if (answer.status === 'fulfilled') {
           this.subscriptions.add(scripthash);
           statuses.set(scripthash, answer.value ?? null);
+        } else if (answer.reason instanceof ElectrumDisconnectedError) {
+          lost++;
         } else {
-          failed++;
+          this.unwatch(scripthash);
+          this.log.warn('Electrum subscription failed', { blockchain: this.blockchain, error: answer.reason });
+          this.handlers.onSubscribeFailed(scripthash, answer.reason);
         }
       });
     }
+    this.reportSubscriptions();
+    return { statuses, lost };
+  }
+
+  private reportSubscriptions(): void {
     this.metrics.set(
       'wallet_sync_electrum_subscriptions',
       'Scripthashes subscribed at the Electrum server.',
-      { blockchain: this.blockchain },
+      this.labels,
       this.subscriptions.size,
     );
-    return { statuses, failed };
   }
 
   private async connect(): Promise<void> {
@@ -210,29 +243,25 @@ export class ElectrumConnection {
         () => void opened.request('server.ping').catch(() => undefined),
         this.options.pingIntervalMs,
       ).unref();
-      const { statuses, failed } = await this.subscribeOn(opened, [...this.wanted]);
+      // A failed subscription fails its scripthash; a refusal keeps the connection, a timeout closes it (see below).
+      const { statuses } = await this.subscribeOn(opened, [...this.wanted]);
       statuses.forEach((status, scripthash) => this.handlers.onStatus(scripthash, status));
-      if (failed > 0) {
-        // A connection that cannot watch every address is no good: closed and opened again.
-        throw new ElectrumError(`${failed} of ${this.wanted.size} scripthash subscriptions failed`);
+      if (this.client === opened) {
+        // Lost during the resubscription (a timeout closes it), the backoff keeps growing: `closed` reconnects.
+        this.backoffMs = this.options.minBackoffMs;
       }
-      // Only a connection that subscribed everything resets the backoff.
-      this.backoffMs = this.options.minBackoffMs;
     } catch (error) {
+      // Only the handshake throws; the connection is not active yet.
       this.log.warn('Electrum connect failed', { blockchain: this.blockchain, error });
-      const active = client !== undefined && this.client === client;
       client?.close();
-      // An active connection reconnects through `closed`; before the handshake was done, this does.
-      if (!active) {
-        this.scheduleReconnect();
-      }
+      this.scheduleReconnect();
     } finally {
       this.connecting = false;
     }
   }
 
   private get labels() {
-    return { blockchain: this.blockchain };
+    return { blockchain: this.blockchain, connection: this.role };
   }
 
   private closed(client: ElectrumClient): void {

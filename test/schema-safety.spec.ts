@@ -61,6 +61,7 @@ describe('wallet schema safety', () => {
       'btc_address_transaction',
       'btc_utxo',
       'btc_address_request',
+      'btc_address_owner',
       'price_quote',
       'price_point',
       'spark_session',
