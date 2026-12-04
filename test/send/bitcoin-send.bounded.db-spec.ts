@@ -7,7 +7,14 @@ import * as coinSelection from '../../src/bitcoin/coin-selection';
 import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '../../src/bitcoin/psbt-builder';
 import { API_ROLE } from '../../src/database/database-roles';
 import { isolatedConfig, txid, walletCodeAsync } from '../bitcoin-fixtures';
-import { ACCOUNT, CHANGE, PREVIOUS_TRANSACTIONS, RECEIVE, prepareDto, spendableUtxo } from '../bitcoin-service.fixtures';
+import {
+  ACCOUNT,
+  CHANGE,
+  PREVIOUS_TRANSACTIONS,
+  RECEIVE,
+  prepareDto,
+  spendableUtxo,
+} from '../bitcoin-service.fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 
 // Finding wallet-api:bitcoin-prepare:global-spend-lock-unbounded-work of the security audit of 2026-12-03: a wallet
@@ -97,13 +104,14 @@ describe('prepare under the spend lock (Postgres, role wallet_api)', () => {
     const selections = jest.spyOn(coinSelection, 'selectCoins');
     const reads: number[] = [];
     const original = SpendTransaction.prototype.spendableOutputs;
-    const spy = jest
-      .spyOn(SpendTransaction.prototype, 'spendableOutputs')
-      .mockImplementation(async function (this: SpendTransaction, ...args) {
-        const outputs = await original.apply(this, args);
-        reads.push(outputs.length);
-        return outputs;
-      });
+    const spy = jest.spyOn(SpendTransaction.prototype, 'spendableOutputs').mockImplementation(async function (
+      this: SpendTransaction,
+      ...args
+    ) {
+      const outputs = await original.apply(this, args);
+      reads.push(outputs.length);
+      return outputs;
+    });
     try {
       let started = Date.now();
       // 1,000,000 sats need 101 inputs; 6 previous transactions of 93 kB fit the bound.
@@ -121,7 +129,7 @@ describe('prepare under the spend lock (Postgres, role wallet_api)', () => {
       expect(prepared.inputs).toHaveLength(6);
       expect(selections).toHaveBeenCalledTimes(2);
 
-      // Before the fix the refused prepare took 8.7 s at this size (one selection per output left out).
+      // Before the fix the refused prepare ran 5,900 selections (one per output left out) and took over 10 seconds.
       expect(refusedMs).toBeLessThan(2_000);
       expect(preparedMs).toBeLessThan(2_000);
     } finally {

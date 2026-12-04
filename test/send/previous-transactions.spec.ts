@@ -180,7 +180,11 @@ describe('selection within the bound in one pass', () => {
       'Coin selection received a non-integer amount',
     );
     expect(() =>
-      selectWithinPreviousBytes([utxo('a', 10_000, 500), utxo('c', 9_000, 600)], { ...request(1_000), feeRate: 1.5 }, 1_000),
+      selectWithinPreviousBytes(
+        [utxo('a', 10_000, 500), utxo('c', 9_000, 600)],
+        { ...request(1_000), feeRate: 1.5 },
+        1_000,
+      ),
     ).toThrow('Coin selection received a non-integer amount');
   });
 

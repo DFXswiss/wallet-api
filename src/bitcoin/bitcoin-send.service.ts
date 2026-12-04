@@ -243,16 +243,14 @@ export class BitcoinSendService {
     return this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
       const utxos = (
         await tx.spendableOutputs([...scripts.keys()], includeUnconfirmed, MAX_SPENDABLE_OUTPUTS_READ)
-      ).map(
-        (output): BudgetedUtxo => ({
-          txid: output.txid,
-          vout: output.vout,
-          value: output.value,
-          address: output.address,
-          confirmed: output.blockHeight !== null,
-          previousBytes: output.previousBytes,
-        }),
-      );
+      ).map((output): BudgetedUtxo => ({
+        txid: output.txid,
+        vout: output.vout,
+        value: output.value,
+        address: output.address,
+        confirmed: output.blockHeight !== null,
+        previousBytes: output.previousBytes,
+      }));
 
       const { selection, oversized } = selectWithinPreviousBytes(utxos, {
         amount,
