@@ -39,7 +39,8 @@ CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`); wallet-api inserts requests and renews their times only (an expired request
-starts again with a new `first_requested_at`).
+starts again with a new `first_requested_at`). wallet-api records the first requester of an address once
+(`btc_address_owner`); the sync service only reads it, and nobody changes or deletes it.
 
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the
@@ -180,10 +181,14 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   180 for an address with activity, also when the address stays watched for someone else; wallet-api starts an
   expired request again as a first request. A wallet that comes back after the window sees such an address as syncing
   for one pass. The addresses are deleted in a transaction of their own, locked in address order, and the requests of
-  each account under its advisory lock, so the expiry never deadlocks with a request of wallet-api.
+  each account under its advisory lock, so the expiry never deadlocks with a request of wallet-api. The expiry never
+  touches `btc_address_owner`: the account that asked for an address first stays its owner for prepare, also when
+  another account asks for the address after its watch row was deleted.
 - **Requests after the last sync.** wallet-api answers an address as not synced to an account until the address was
   synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so the
-  answer never tells whether someone else watches it. Every address run also reads again the addresses with such a
+  answers of `account` and `balance-history` never tell whether someone else watches it. Prepare is the exception: it
+  answers 403 `AddressNotOwned` for an address another account owns, which tells the caller that another account owns
+  it, until the device proves ownership with a descriptor. Every address run also reads again the addresses with such a
   newer request, even when Electrum reports no change; a watched and an unwatched address thereby both take one pass.
 - **Blocks and reorgs.** `btc_block` keeps hash and time per height: the newest `SYNC_BITCOIN_REORG_DEPTH` blocks
   (from `blockchain.block.headers`) and the heights of the transactions (from `blockchain.block.header`). On every tip

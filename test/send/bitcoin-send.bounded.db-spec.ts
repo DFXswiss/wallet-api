@@ -77,6 +77,34 @@ describe('prepare under the spend lock (Postgres, role wallet_api)', () => {
        SELECT $1, $2, a, now() - interval '1 minute', now() - interval '1 minute' FROM unnest($3::text[]) AS a`,
       [REGTEST, ACCOUNT, [RECEIVE, CHANGE]],
     );
+    await owner.query(
+      `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id")
+       SELECT $1, a, $2 FROM unnest($3::text[]) AS a`,
+      [REGTEST, ACCOUNT, [RECEIVE, CHANGE]],
+    );
+  });
+
+  // Ownership survives the expiry of the watch row: after the sync service stopped watching the addresses, another
+  // account asked for them first and its watch rows name it, but the addresses stay the owner's.
+  it('lets only the owner prepare from an address whose watch row another account added after its expiry', async () => {
+    const other = '00000000-0000-4000-8000-0000000000c9';
+    await owner.query('INSERT INTO "wallet_account" ("id") VALUES ($1)', [other]);
+    await owner.query(`UPDATE "btc_watched_address" SET "wallet_account_id" = $1`, [other]);
+    await owner.query(
+      `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+         "last_requested_at")
+       SELECT $1, $2, a, now() - interval '1 minute', now() - interval '1 minute' FROM unnest($3::text[]) AS a`,
+      [REGTEST, other, [RECEIVE, CHANGE]],
+    );
+    const utxo = spendableUtxo(100_000, '4');
+    await storeOutputs(Buffer.from(PREVIOUS_TRANSACTIONS.get(utxo.txid) as string, 'hex'), utxo.value, 1);
+    expect(await walletCodeAsync(() => service.prepare(other, REGTEST, prepareDto({ amount: '50000' })))).toEqual({
+      status: 403,
+      code: 'AddressNotOwned',
+    });
+    await expect(service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '50000' }))).resolves.toMatchObject({
+      amount: 50_000,
+    });
   });
 
   /** Stores a previous transaction and `count` of its outputs, from `first` on, as unspent outputs of RECEIVE. */

@@ -3,6 +3,8 @@ import { DataSource, QueryFailedError } from 'typeorm';
 import {
   PREPARE_RETENTION_MS,
   PREPARE_SWEEP_INTERVAL_MS,
+  REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
+  REQUESTED_ADDRESSES_WINDOW_DAYS,
   SPEND_LOCK_TIMEOUT_MS,
 } from '../../src/bitcoin/bitcoin-limits';
 import { walletCodeAsync } from '../bitcoin-fixtures';
@@ -14,6 +16,8 @@ import {
   OUTGOING_CHANNEL,
 } from '../../src/bitcoin/bitcoin-send.store';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
+import { SyncDatabase } from '../../src/sync/database';
 import { DatabaseListener, pgListenClient } from '../../src/sync/database-listener';
 import { SyncMetrics } from '../../src/sync/metrics';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
@@ -450,13 +454,56 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     expect(await owner.query(`SELECT "txid" FROM "btc_outgoing_transaction"`)).toEqual([{ txid: txid('8') }]);
   });
 
+  // The sync service stops watching an address nobody asked for within the window; ownership must survive that, or
+  // the next account to ask for the address would become its owner and could spend from it.
+  it('keeps the owner of an address through the expiry of its watch row', async () => {
+    const address = 'bcrt1qexpired';
+    await expect(store.watch(REGTEST, ACCOUNT, [address], 1000)).resolves.toBeDefined();
+    const old = `now() - make_interval(days => ${REQUESTED_ADDRESSES_WINDOW_DAYS + 10})`;
+    await owner.query(
+      `UPDATE "btc_watched_address" SET "first_requested_at" = ${old}, "last_requested_at" = ${old} WHERE "address" = $1`,
+      [address],
+    );
+    await owner.query(`UPDATE "btc_address_request" SET "first_requested_at" = ${old}, "last_requested_at" = ${old}`);
+    const url = new URL(testDatabaseUrl());
+    url.searchParams.set('options', `-c role=${SYNC_ROLE}`);
+    const syncDb = SyncDatabase.connect(url.toString(), new MemoryLogger());
+    try {
+      await new BitcoinStore(syncDb, REGTEST).expireRequested(
+        REQUESTED_ADDRESSES_WINDOW_DAYS,
+        REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
+      );
+    } finally {
+      await syncDb.close();
+    }
+    expect(await owner.query(`SELECT 1 FROM "btc_watched_address" WHERE "address" = $1`, [address])).toEqual([]);
+    // Another account asks for it now: the watch row is new and names that account, the owner stays.
+    await store.watch(REGTEST, OTHER, [address], 1000);
+    expect(
+      await owner.query(`SELECT "wallet_account_id" FROM "btc_watched_address" WHERE "address" = $1`, [address]),
+    ).toEqual([{ wallet_account_id: OTHER }]);
+    await expect(store.foreignAddresses(REGTEST, ACCOUNT, [address])).resolves.toEqual([]);
+    await expect(store.foreignAddresses(REGTEST, OTHER, [address])).resolves.toEqual([address]);
+    expect(await owner.query(`SELECT "wallet_account_id" FROM "btc_address_owner"`)).toEqual([
+      { wallet_account_id: ACCOUNT },
+    ]);
+  });
+
   it('answers the spending addresses an account does not own', async () => {
-    const watch = (address: string, account: string | null, descriptor: string | null = null) =>
-      owner.query(
+    // A watched address, and its owner as wallet-api records the account that asks for it first.
+    const watch = async (address: string, account: string | null, descriptor: string | null = null) => {
+      await owner.query(
         `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "status")
          VALUES ($1, $2, $3, $4, 'synced')`,
         [REGTEST, address, account, descriptor],
       );
+      if (account !== null) {
+        await owner.query(
+          `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id") VALUES ($1, $2, $3)`,
+          [REGTEST, address, account],
+        );
+      }
+    };
     const descriptor = async (account: string | null, key: string) =>
       (
         await owner.query(
@@ -473,11 +520,25 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     await watch('bcrt1qrequested', ACCOUNT);
     await watch('bcrt1qnobody', null);
     await watch('bcrt1qorphan', ACCOUNT, orphan);
-    const all = ['bcrt1qderived', 'bcrt1qrequested', 'bcrt1qnobody', 'bcrt1qorphan', 'bcrt1qunknown'];
+    // The watch row names an account that is not the owner (the row was added again after an expiry): the owner decides.
+    await owner.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status")
+       VALUES ($1, 'bcrt1qwatchonly', $2, 'synced')`,
+      [REGTEST, ACCOUNT],
+    );
+    const all = [
+      'bcrt1qderived',
+      'bcrt1qrequested',
+      'bcrt1qnobody',
+      'bcrt1qorphan',
+      'bcrt1qunknown',
+      'bcrt1qwatchonly',
+    ];
     await expect(store.foreignAddresses(REGTEST, ACCOUNT, all)).resolves.toEqual([
       'bcrt1qnobody',
       'bcrt1qorphan',
       'bcrt1qunknown',
+      'bcrt1qwatchonly',
     ]);
     await expect(store.foreignAddresses(REGTEST, OTHER, all)).resolves.toEqual(all.slice().sort());
     await expect(store.foreignAddresses('BitcoinTestnet4', ACCOUNT, ['bcrt1qrequested'])).resolves.toEqual([

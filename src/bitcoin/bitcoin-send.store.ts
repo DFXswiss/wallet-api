@@ -383,15 +383,17 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
   /**
    * The addresses of `addresses` the wallet account may not spend from. An address derived from a registered
    * descriptor belongs to the account of that descriptor, whoever asked for it first. Any other address belongs to the
-   * account that asked the sync service to watch it first (`wallet_account_id`); an address no account asked for, or
-   * one that is not watched, belongs to none.
+   * account that asked the sync service to watch it first (`btc_address_owner`). That ownership is durable: it
+   * survives the sync service's expiry of the watch row, so an account that asks for the address after the expiry does
+   * not become its owner. An address no account asked for belongs to none.
    */
   async foreignAddresses(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<string[]> {
     const rows: { address: string }[] = await this.dataSource.query(
       `SELECT a."address" FROM unnest($2::text[]) AS a("address")
        LEFT JOIN "btc_watched_address" w ON w."blockchain" = $1 AND w."address" = a."address"
        LEFT JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
-       WHERE CASE WHEN w."descriptor_id" IS NOT NULL THEN d."wallet_account_id" ELSE w."wallet_account_id" END
+       LEFT JOIN "btc_address_owner" o ON o."blockchain" = $1 AND o."address" = a."address"
+       WHERE CASE WHEN w."descriptor_id" IS NOT NULL THEN d."wallet_account_id" ELSE o."wallet_account_id" END
              IS DISTINCT FROM $3::uuid
        ORDER BY a."address"`,
       [blockchain, addresses, walletAccountId],

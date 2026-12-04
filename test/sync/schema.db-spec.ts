@@ -107,6 +107,20 @@ describe('sync schema and database roles', () => {
     );
     expect(await asRole(source, SYNC_ROLE, `DELETE FROM "btc_address_request"`)).toBe('ok');
 
+    // The owner of an address: wallet-api records the first requester once, nobody changes or deletes it.
+    const insertOwner = `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id")
+      VALUES ('BitcoinRegtest', 'bcrt1qowned', '00000000-0000-4000-8000-0000000000e1')`;
+    expect(await asRole(source, API_ROLE, insertOwner)).toBe('ok');
+    expect(await asRole(source, API_ROLE, 'SELECT * FROM "btc_address_owner"')).toBe('ok');
+    for (const role of [API_ROLE, SYNC_ROLE]) {
+      expect(await asRole(source, role, `UPDATE "btc_address_owner" SET "wallet_account_id" = NULL`)).toContain(
+        'permission denied',
+      );
+      expect(await asRole(source, role, `DELETE FROM "btc_address_owner"`)).toContain('permission denied');
+    }
+    expect(await asRole(source, SYNC_ROLE, insertOwner)).toContain('permission denied');
+    expect(await asRole(source, SYNC_ROLE, 'SELECT * FROM "btc_address_owner"')).toBe('ok');
+
     const insertDescriptor = `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor", "account_key")
       VALUES ('Bitcoin', 'd', repeat('a', 130))`;
     expect(await asRole(source, API_ROLE, insertDescriptor)).toBe('ok');
@@ -249,6 +263,15 @@ describe('sync schema and database roles', () => {
         last_requested_at: new Date('2026-11-20T00:00:00Z'),
       },
     ]);
+    // The owners are the accounts the watch rows name; an address no account asked for has none.
+    expect(
+      await source.query(
+        `SELECT "address", "wallet_account_id", "created_at" FROM "btc_address_owner" ORDER BY "address"`,
+      ),
+    ).toEqual([
+      { address: 'first-only', wallet_account_id: account, created_at: new Date('2026-11-02T00:00:00Z') },
+      { address: 'requested', wallet_account_id: account, created_at: new Date('2026-11-01T00:00:00Z') },
+    ]);
     await source.query(`DELETE FROM "btc_watched_address"`);
     await source.query(`DELETE FROM "wallet_account" WHERE "id" = ANY($1::uuid[])`, [[account, other]]);
   });
@@ -261,6 +284,7 @@ describe('sync schema and database roles', () => {
     expect(await source.query(`SELECT to_regclass('btc_utxo') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT to_regclass('price_point') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT to_regclass('btc_address_request') AS t`)).toEqual([{ t: null }]);
+    expect(await source.query(`SELECT to_regclass('btc_address_owner') AS t`)).toEqual([{ t: null }]);
     expect(await asRole(source, API_ROLE, 'SELECT * FROM "wallet_account"')).toContain('permission denied');
     await source.runMigrations();
     expect(await asRole(source, API_ROLE, 'SELECT * FROM "wallet_account"')).toBe('ok');

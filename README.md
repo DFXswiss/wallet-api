@@ -591,9 +591,11 @@ of the addresses (`btc_utxo`), their previous transactions (`btc_transaction`), 
 of `addresses` must belong to the wallet account, else 403 `AddressNotOwned` and nothing is reserved: an address
 derived from a registered descriptor (`POST descriptor`) belongs to the account of that descriptor, whoever asked for
 it first; any other address belongs to the account that first asked the sync service to watch it (`account`,
-`balance-history`, or `prepare`). An address nobody asked for before therefore becomes the requesting account's. The
-passkey app registers no descriptor yet and sends its receive addresses, which it asks `account` about before it
-shows or spends them. It answers
+`balance-history`, or `prepare`). An address nobody asked for before therefore becomes the requesting account's. This
+ownership is durable: it survives the sync service's expiry of the address, so an account that asks for it later does
+not become its owner. The 403 tells the caller that another account owns the address; `account` and
+`balance-history` do not tell it. The passkey app registers no descriptor yet and sends its receive addresses, which
+it asks `account` about before it shows or spends them. It answers
 409 `AccountSyncPending` while one of `addresses` is not synced yet (new, not synced since the wallet account first
 asked for it, being synced again after a reorg, or failed last time), and 503 `ChainSyncStale` while the sync service has no chain tip of the last 60 seconds or its Electrum
 index is more than 2 blocks behind its node; both carry `Retry-After: 5`. Outputs that an unconfirmed transaction
