@@ -47,9 +47,26 @@ export const ACCOUNT_LIMITER_MAX_ACCOUNTS = 100_000;
  * counted). Every watched address is a subscription at DFX's Electrum index, so the table cannot be filled quickly from
  * outside; a wallet with 50 addresses per request stays far below it. An address counts from its last request, so a
  * long-lived wallet is never locked out: addresses it stopped asking for leave the count after the window.
+ *
+ * The count is the account's own: every address it asked for and does not own through a registered descriptor counts,
+ * whether or not another account or a descriptor already has the address watched (`btc_address_request`), so the
+ * answers of `account` and `balance-history` never tell whether someone else watches an address. Prepare is the
+ * exception: it answers 403 `AddressNotOwned` for an address another account owns (`btc_address_owner`), which tells
+ * the caller that another account owns it, until the device proves ownership with a descriptor. The sync service stops
+ * watching an address without
+ * descriptor that nobody asked for within the window ({@link REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS} for an address
+ * with activity), and deletes its expired requests.
  */
 export const MAX_REQUESTED_ADDRESSES_PER_ACCOUNT = 1_000;
 export const REQUESTED_ADDRESSES_WINDOW_DAYS = 30;
+
+/**
+ * Days an address without descriptor that had activity (transactions or outputs) stays watched after its last request.
+ * Longer than {@link REQUESTED_ADDRESSES_WINDOW_DAYS}, so a wallet that comes back after a month still finds its
+ * balance at once; still bounded, so requested addresses with history cannot fill the watch set for good. A wallet
+ * that comes back later sees the address as syncing for one pass of the sync service.
+ */
+export const REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS = 180;
 
 /**
  * Bytes (without witness data) of the previous transactions one prepare puts into the PSBT (`nonWitnessUtxo`),

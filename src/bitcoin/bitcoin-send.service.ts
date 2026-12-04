@@ -570,9 +570,9 @@ export class BitcoinSendService {
   /**
    * Asks the sync service to watch the spending addresses and the change address, answers 403 `AddressNotOwned` when
    * a spending address belongs to another wallet account (`BitcoinSendStore.foreignAddresses`), and 409
-   * `AccountSyncPending` while a spending address is not synced (new, rolled back, or failed last time). The ownership
-   * is checked after the watch request, so an address no account asked for before becomes this account's and is
-   * answered as pending, like before.
+   * `AccountSyncPending` while a spending address is not synced (new, not synced since the wallet account first asked
+   * for it, rolled back, or failed last time). The ownership is checked after the watch request, so an address no
+   * account asked for before becomes this account's and is answered as pending, like before.
    */
   private async assertAddressesSynced(
     blockchain: string,

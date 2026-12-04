@@ -12,6 +12,7 @@ const migrations = [
   'src/migrations/1798200000000-SparkWallet.ts',
   'src/migrations/1798356420000-PasskeyChallengeSessionKey.ts',
   'src/migrations/1798360000000-SparkIdentityProof.ts',
+  'src/migrations/1798450000000-BtcAddressRequest.ts',
 ];
 const files = [
   ...migrations,
@@ -61,6 +62,8 @@ describe('wallet schema safety', () => {
       'btc_transaction',
       'btc_address_transaction',
       'btc_utxo',
+      'btc_address_request',
+      'btc_address_owner',
       'price_quote',
       'price_point',
       'spark_session',

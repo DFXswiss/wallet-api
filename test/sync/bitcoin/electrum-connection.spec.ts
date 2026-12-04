@@ -113,6 +113,31 @@ describe('ElectrumConnection (Electrum mock)', () => {
     await until(() => mock.calls.some((call) => call.method === 'server.ping'));
   });
 
+  it('unsubscribes scripthashes for good, also from a server without the method and while disconnected', async () => {
+    // Unknown to the server (an answer with an error) and while there is no connection: nothing fails.
+    await connection.unsubscribe(['cc']);
+    connection.start();
+    await until(() => connection.connected);
+    await connection.subscribe(['aa', 'bb']);
+    await connection.unsubscribe(['aa']);
+    expect(connection.isSubscribed('aa')).toBe(false);
+    expect(connection.subscribed).toBe(1);
+    expect(
+      metrics.get('wallet_sync_electrum_subscriptions', { blockchain: 'BitcoinRegtest', connection: 'chain' }),
+    ).toBe(1);
+    expect(mock.calls).toContainEqual({ method: 'blockchain.scripthash.unsubscribe', params: ['aa'] });
+    // A server that knows the method answers it; a new connection subscribes only what is still wanted.
+    mock.handlers['blockchain.scripthash.unsubscribe'] = () => true;
+    await connection.unsubscribe(['bb']);
+    await connection.subscribe(['bb']);
+    await connection.stop();
+    mock.calls.length = 0;
+    connection.start();
+    await until(() => connection.connected && connection.isSubscribed('bb'));
+    const resubscribed = mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe');
+    expect(resubscribed.map((call) => call.params[0])).toEqual(['bb']);
+  });
+
   it('ignores malformed notifications', async () => {
     connection.start();
     await until(() => connection.connected);

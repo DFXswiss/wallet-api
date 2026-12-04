@@ -659,7 +659,10 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
   });
 
   it('ends all but the most recently seen open session of an identity before it adds the unique index', async () => {
-    await owner.undoLastMigration();
+    // SparkIdentityProof is not the last migration: revert every later one with it.
+    while ((await owner.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'SparkIdentityProof%'`)).length > 0) {
+      await owner.undoLastMigration();
+    }
     expect(await owner.query(`SELECT to_regclass('spark_identity_challenge') AS t`)).toEqual([{ t: null }]);
     await owner.query(`DELETE FROM spark_session`);
     await owner.query(
