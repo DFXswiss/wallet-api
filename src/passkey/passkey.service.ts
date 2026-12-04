@@ -232,7 +232,7 @@ export class PasskeyService {
           revokedAt: null,
         });
         await manager.save(credential);
-        return { token: this.sessions.issue(account.id), accountId: account.id };
+        return { token: await this.sessions.issue(account.id, manager), accountId: account.id };
       });
     } catch (error) {
       if (uniqueViolation(error)) {
@@ -319,7 +319,10 @@ export class PasskeyService {
         await manager.update(PasskeyCredential, { id: fresh.id }, backup);
       }
       await this.deleteUsableChallenge(manager, challenge.id, new Date());
-      return { token: this.sessions.issue(credential.walletAccountId), accountId: credential.walletAccountId };
+      return {
+        token: await this.sessions.issue(credential.walletAccountId, manager),
+        accountId: credential.walletAccountId,
+      };
     });
   }
 

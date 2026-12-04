@@ -1,17 +1,22 @@
 import { Injectable, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
+import { EntityManager } from 'typeorm';
 import { walletError } from '../common/wallet-error';
 
 export const WALLET_SESSION_ISSUER = 'wallet-api';
 export const WALLET_SESSION_AUDIENCE = 'wallet';
 export const WALLET_SESSION_TTL_SECONDS = 12 * 60 * 60;
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 export type WalletSessionClaims = {
   sub: string;
   iss: string;
   aud: string;
   iat: number;
+  /** The `wallet_session` row of this token. */
+  jti: string;
 };
 
 export function sessionStillCurrent(iatSeconds: number, validAfter: Date | null): boolean {
@@ -23,6 +28,19 @@ export function sessionStillCurrent(iatSeconds: number, validAfter: Date | null)
   }
   return iatSeconds > Math.floor(validAfter.getTime() / 1000);
 }
+
+/**
+ * Inserts the `wallet_session` row of a new token: issued now and expiring after {@link WALLET_SESSION_TTL_SECONDS},
+ * both in database time. Rows of the account that expired are deleted on the way, so the table holds at most the live
+ * sessions of each account plus the ones that expired since its last sign-in.
+ */
+export const OPEN_SESSION_SQL = `
+WITH "swept" AS (
+  DELETE FROM "wallet_session" WHERE "wallet_account_id" = $1 AND "expires_at" <= now()
+)
+INSERT INTO "wallet_session" ("wallet_account_id", "expires_at")
+VALUES ($1, now() + make_interval(secs => $2))
+RETURNING "id"`;
 
 @Injectable()
 export class SessionService implements OnModuleInit {
@@ -38,7 +56,19 @@ export class SessionService implements OnModuleInit {
     }
   }
 
-  issue(walletAccountId: string): string {
+  /**
+   * Opens a session of the account: stores its `wallet_session` row through `manager` (inside the caller's transaction,
+   * so a failed sign-in leaves no row) and signs a token whose `jti` names that row. `POST /v1/wallet/logout` ends it.
+   */
+  async issue(walletAccountId: string, manager: EntityManager): Promise<string> {
+    const rows = (await manager.query(OPEN_SESSION_SQL, [walletAccountId, WALLET_SESSION_TTL_SECONDS])) as {
+      id: string;
+    }[];
+    return this.sign(walletAccountId, rows[0].id);
+  }
+
+  /** Signs a token for the stored session `sessionId`; {@link issue} stores the row first. */
+  sign(walletAccountId: string, sessionId: string): string {
     return this.jwt.sign(
       { sub: walletAccountId },
       {
@@ -46,11 +76,13 @@ export class SessionService implements OnModuleInit {
         issuer: WALLET_SESSION_ISSUER,
         audience: WALLET_SESSION_AUDIENCE,
         expiresIn: WALLET_SESSION_TTL_SECONDS,
+        jwtid: sessionId,
         algorithm: 'HS256',
       },
     );
   }
 
+  /** Checks signature, issuer, audience and expiry. A token without a session id (`jti`) is refused. */
   async verify(token: string): Promise<WalletSessionClaims> {
     try {
       const payload = await this.jwt.verifyAsync<Record<string, unknown>>(token, {
@@ -65,7 +97,16 @@ export class SessionService implements OnModuleInit {
       if (typeof payload.iat !== 'number' || !Number.isSafeInteger(payload.iat)) {
         throw walletError(401, 'SessionInvalid');
       }
-      return { sub: payload.sub, iss: WALLET_SESSION_ISSUER, aud: WALLET_SESSION_AUDIENCE, iat: payload.iat };
+      if (typeof payload.jti !== 'string' || !UUID_PATTERN.test(payload.jti)) {
+        throw walletError(401, 'SessionInvalid');
+      }
+      return {
+        sub: payload.sub,
+        iss: WALLET_SESSION_ISSUER,
+        aud: WALLET_SESSION_AUDIENCE,
+        iat: payload.iat,
+        jti: payload.jti,
+      };
     } catch {
       throw walletError(401, 'SessionInvalid');
     }
