@@ -583,14 +583,25 @@ last time), and 503 `ChainSyncStale` while the sync service has no chain tip of 
 index is more than 2 blocks behind its node; both carry `Retry-After: 5`. Outputs that an unconfirmed transaction
 spends are not used, and neither are the inputs of an unexpired, unsubmitted prepared payment or of a submitted
 transaction that is `queued` or `broadcast`: reading the free outputs and storing the prepared payment happen in one
-database transaction under a lock per blockchain, so two prepares never spend the same output.
+database transaction under a lock per blockchain, so two prepares never spend the same output. Since every prepare and
+submit of the blockchain waits for that lock, the work under it is bounded: prepare reads at most the 1,000 free
+outputs of largest value (of the requested confirmation state), selects at most twice over them, and reads only the
+previous transactions of the selected inputs. A wallet with more outputs prepares from its 1,000 largest, `"max"`
+included, and `uneconomicalUtxos` counts among them. A prepare or submit that does not get the lock within 5 seconds
+answers 503 `SpendLockBusy` with `Retry-After: 5` and stores nothing.
 
 Each previous transaction must be stored, have the requested txid, and for every input spending it, output `vout` must
 pay exactly the output's value to the wallet address's script; else 409 `AccountSyncPending` (the sync service is in
 the middle of an update). The PSBT carries a copy of a previous transaction, without witness data, for every input
 that spends it. These copies may add up to 600,000 bytes, which keeps a signed PSBT of up to 200 inputs within the
-`psbt` limit of `submit` (1,000,000 base64 characters). While the selected inputs exceed this, the input with the
-largest previous transaction is left out and the selection runs again, `oversizedUtxos` counting the inputs left out.
+`psbt` limit of `submit` (1,000,000 base64 characters). The size of each previous transaction is read with its
+output. For a fixed amount, while the selected inputs exceed this, the input with the largest previous transaction is
+left out and the selection goes on with the next outputs by value; this walks the outputs once, so it costs one
+selection however many outputs it leaves out. When the outputs kept that way cannot pay the amount, one more pass keeps
+outputs from the smallest previous transaction up as long as they fit, and the selection runs once more on them.
+`"max"` makes only that pass (among equal previous transactions, the larger value first), so it spends as many outputs
+as fit. Prepare selects at most twice. `oversizedUtxos` counts the outputs left out (after the second pass for a fixed
+amount, those left out before its last input).
 
 So anyone who pays a wallet from large transactions cannot block it: `"max"` spends every UTXO that can be used, and a
 fixed amount uses others when they suffice. When the UTXOs that can be used cannot pay the amount, the answer is 422
@@ -635,6 +646,7 @@ Errors:
   than 2 blocks behind its node.
 - 503 `FeeEstimatesStale` (with `Retry-After`): `feeRate` was chosen and the stored estimates are missing or older than
   2 minutes.
+- 503 `SpendLockBusy` (with `Retry-After`): the spend lock of the blockchain was not free within 5 seconds.
 - 503 `FeeEstimatesUnavailable`: `feeRate` was chosen and the stored estimates have none; `BitcoinTestnet4` and
   `BitcoinRegtest` use the fallback rates of `GET fees` outside `prd`.
 
@@ -693,6 +705,8 @@ Errors:
   with another sighash type), also on a repeat after a successful submit. Nothing is queued and the inputs stay
   reserved only by the prepared payment.
 - 422 `BroadcastRejected`, 502 `BroadcastFailed`: see above.
+- 503 `SpendLockBusy` (with `Retry-After: 5`): the spend lock of the blockchain was not free within 5 seconds; nothing
+  was queued.
 
 ## Spark addresses
 

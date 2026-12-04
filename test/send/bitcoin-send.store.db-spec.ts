@@ -1,6 +1,11 @@
 import { Logger } from '@nestjs/common';
-import { DataSource } from 'typeorm';
-import { PREPARE_RETENTION_MS, PREPARE_SWEEP_INTERVAL_MS } from '../../src/bitcoin/bitcoin-limits';
+import { DataSource, QueryFailedError } from 'typeorm';
+import {
+  PREPARE_RETENTION_MS,
+  PREPARE_SWEEP_INTERVAL_MS,
+  SPEND_LOCK_TIMEOUT_MS,
+} from '../../src/bitcoin/bitcoin-limits';
+import { walletCodeAsync } from '../bitcoin-fixtures';
 import {
   BITCOIN_SPEND_ADVISORY_LOCK,
   BitcoinSendStore,
@@ -207,12 +212,76 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
         JSON.stringify([{ txid: txid('c'), vout: 2 }]),
       ],
     );
-    const spendable = await store.underSpendLock(REGTEST, null, (tx) => tx.spendableOutputs([ADDRESS, CHANGE]));
+    await owner.query(
+      `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "vsize", "status", "synced_at")
+       VALUES ($1, $2, 'beefbeef', 10, 'confirmed', now()), ('BitcoinTestnet4', $3, 'dead', 10, 'confirmed', now())`,
+      [REGTEST, txid('a'), txid('c')],
+    );
+    const spendable = await store.underSpendLock(REGTEST, null, (tx) =>
+      tx.spendableOutputs([ADDRESS, CHANGE], true, 10),
+    );
     expect(spendable).toEqual([
-      { txid: txid('a'), vout: 1, value: 1000, address: ADDRESS, blockHeight: 100 },
-      { txid: txid('c'), vout: 2, value: 1000, address: ADDRESS, blockHeight: 100 },
-      { txid: txid('d'), vout: 9, value: 1000, address: CHANGE, blockHeight: null },
+      { txid: txid('a'), vout: 1, value: 1000, address: ADDRESS, blockHeight: 100, previousBytes: 4 },
+      { txid: txid('c'), vout: 2, value: 1000, address: ADDRESS, blockHeight: 100, previousBytes: 0 },
+      { txid: txid('d'), vout: 9, value: 1000, address: CHANGE, blockHeight: null, previousBytes: 0 },
     ]);
+    const confirmed = await store.underSpendLock(REGTEST, null, (tx) =>
+      tx.spendableOutputs([ADDRESS, CHANGE], false, 10),
+    );
+    expect(confirmed.map((output) => output.txid)).toEqual([txid('a'), txid('c')]);
+  });
+
+  it('reads the spendable outputs largest value first, at most the limit', async () => {
+    await utxo('a', 0);
+    await utxo('b', 0);
+    await utxo('c', 0);
+    await owner.query(`UPDATE "btc_utxo" SET "value" = 5000 WHERE "txid" = $1`, [txid('b')]);
+    await owner.query(`UPDATE "btc_utxo" SET "value" = 3000 WHERE "txid" = $1`, [txid('c')]);
+    const read = (limit: number) =>
+      store.underSpendLock(REGTEST, null, async (tx) =>
+        (await tx.spendableOutputs([ADDRESS], false, limit)).map((output) => [output.txid[0], output.value]),
+      );
+    expect(await read(10)).toEqual([
+      ['b', 5000],
+      ['c', 3000],
+      ['a', 1000],
+    ]);
+    expect(await read(2)).toEqual([
+      ['b', 5000],
+      ['c', 3000],
+    ]);
+  });
+
+  it('answers 503 SpendLockBusy when the spend lock stays taken, and passes other errors on', async () => {
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let entered = false;
+    const holder = store.underSpendLock(REGTEST, null, async () => {
+      entered = true;
+      await held;
+    });
+    while (!entered) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const waiting = new BitcoinSendStore(api);
+    waiting.lockTimeoutMs = 100;
+    const started = Date.now();
+    const work = jest.fn();
+    expect(await walletCodeAsync(() => waiting.underSpendLock(REGTEST, ACCOUNT, work))).toEqual({
+      status: 503,
+      code: 'SpendLockBusy',
+    });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(work).not.toHaveBeenCalled();
+    release();
+    await holder;
+    expect(store.lockTimeoutMs).toBe(SPEND_LOCK_TIMEOUT_MS);
+    // Free again: the same store takes the lock. Errors of the work are passed on unchanged.
+    await expect(waiting.underSpendLock(REGTEST, null, async () => 'ok')).resolves.toBe('ok');
+    const failure = new QueryFailedError('SELECT', [], Object.assign(new Error('syntax'), { code: '42601' }));
+    await expect(waiting.underSpendLock(REGTEST, null, () => Promise.reject(failure))).rejects.toBe(failure);
+    const plain = new Error('boom');
+    await expect(waiting.underSpendLock(REGTEST, null, () => Promise.reject(plain))).rejects.toBe(plain);
   });
 
   it('reads stored previous transactions', async () => {
