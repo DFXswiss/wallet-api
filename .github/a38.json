@@ -131,32 +131,32 @@
     {
       "workflow": ".github/workflows/wallet-api-dev.yml",
       "job": "build-and-push",
-      "reason": "Publishes the develop container image by its commit SHA. It is not an author test."
+      "reason": "Publishes the develop container image by its commit SHA in the environment development. It is not an author test."
     },
     {
       "workflow": ".github/workflows/wallet-api-dev.yml",
       "job": "promote",
-      "reason": "Points the beta tag at the image of the current develop head. It is not an author test."
+      "reason": "Points the beta tag at the image of the current develop head in the environment development. It is not an author test."
     },
     {
       "workflow": ".github/workflows/wallet-api-stg.yml",
       "job": "build-and-push",
-      "reason": "Publishes the staging container image by its commit SHA. It is not an author test."
+      "reason": "Publishes the staging container image by its commit SHA in the environment staging. It is not an author test."
     },
     {
       "workflow": ".github/workflows/wallet-api-stg.yml",
       "job": "promote",
-      "reason": "Points the stg tag at the image of the current staging head. It is not an author test."
+      "reason": "Points the stg tag at the image of the current staging head in the environment staging. It is not an author test."
     },
     {
       "workflow": ".github/workflows/wallet-api-prd.yml",
       "job": "build-and-push",
-      "reason": "Publishes the production container image by its commit SHA. It is not an author test."
+      "reason": "Publishes the production container image by its commit SHA in the environment production. It is not an author test."
     },
     {
       "workflow": ".github/workflows/wallet-api-prd.yml",
       "job": "promote",
-      "reason": "Points the latest tag at the image of the current main head. It is not an author test."
+      "reason": "Points the latest tag at the image of the current main head in the environment production. It is not an author test."
     },
     {
       "workflow": ".github/workflows/main-from-develop.yml",

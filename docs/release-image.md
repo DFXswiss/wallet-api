@@ -76,3 +76,43 @@ The tag `dfxswiss/wallet-api:<sha>` of that commit has the same digest
 (`docker buildx imagetools inspect dfxswiss/wallet-api:<sha>`).
 
 Once GitHub Actions run again, the workflow publishes as before and this is not needed.
+
+## GitHub settings of the release workflows
+
+The release workflows read the Docker Hub and dispatch secrets and request an identity token for the image publish
+endpoint. The branch check at the top of each workflow is part of the workflow file, which anyone with write access
+can change on a branch of their own and start with `workflow_dispatch`; it does not protect the secrets. They are
+protected by GitHub environments: every job that reads a secret or requests an identity token names its environment,
+and GitHub releases the environment's secrets only to a run from a branch that the environment allows.
+
+| Workflow             | Jobs                        | Environment   | Deployment branch | Tag      |
+| -------------------- | --------------------------- | ------------- | ----------------- | -------- |
+| `wallet-api-prd.yml` | `build-and-push`, `promote` | `production`  | `main`            | `latest` |
+| `wallet-api-stg.yml` | `build-and-push`, `promote` | `staging`     | `staging`         | `stg`    |
+| `wallet-api-dev.yml` | `build-and-push`, `promote` | `development` | `develop`         | `beta`   |
+
+`test/release-workflows.spec.ts` (part of `npm test`) fails when a job of a workflow in `.github/workflows/` reads a
+stored secret (any secret but the job's own `GITHUB_TOKEN`) or requests an identity token without an environment, when a release job names another environment than the
+table, or when a release workflow loses its branch check.
+
+An admin of the repository applies these settings before GitHub Actions are switched on again; the workflows do not
+work without them, and without them the secrets stay readable for an edited copy of a workflow:
+
+1. Settings > Environments: create `production`, `staging` and `development`. For each, "Deployment branches and
+   tags": "Selected branches and tags" with exactly one branch rule, `main` for `production`, `staging` for `staging`,
+   `develop` for `development`. No tag rule, no wildcard.
+2. Put `DOCKER_USERNAME` and `DOCKER_PASSWORD` into each of the three environments as environment secrets, and
+   `DISPATCH_TOKEN` and `DISPATCH_REPO` into `production` and `development` (the two workflows that send the
+   dispatch). A separate Docker Hub token per environment is preferred, so that the `development` token cannot write
+   `latest` where Docker Hub allows that scope.
+3. Delete the same secrets at repository level (Settings > Secrets and variables > Actions > Repository secrets) and
+   make sure no organization secret of the same name is available to this repository. A repository or organization
+   secret would still be readable by any job, with or without an environment.
+4. The image publish endpoint (`https://image-published.dfxserve.com/v1/image-published`) accepts a token for the
+   `latest` tag only with the claims `repository` `DFXswiss/wallet-api`, `environment` `production` and `ref`
+   `refs/heads/main`; for `stg` it requires `environment` `staging` and `ref` `refs/heads/staging`, for `beta`
+   `environment` `development` and `ref` `refs/heads/develop`. With an environment the token's `sub` becomes
+   `repo:DFXswiss/wallet-api:environment:<environment>` instead of `repo:DFXswiss/wallet-api:ref:<ref>`: an endpoint
+   that matches the old `sub` refuses the new tokens and must be changed with this setting.
+5. Required reviewers or a wait timer on `production` are optional. `main` itself only moves through the reviewed
+   release pull request (`main-from-develop.yml`, `release-pr-author.yml`).

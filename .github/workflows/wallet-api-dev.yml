@@ -1,3 +1,7 @@
+# Every job that reads a secret or requests an identity token runs in the environment `development`. Its deployment
+# branch policy (develop only), its secrets and the claims the image publish endpoint requires are GitHub settings, not
+# this file: docs/release-image.md, "GitHub settings of the release workflows". The branch check below stays as a
+# second guard.
 name: wallet-api DEV
 
 on:
@@ -15,6 +19,7 @@ permissions:
 jobs:
   build-and-push:
     name: Build and push Docker image (DEV)
+    environment: development
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Check publish branch
@@ -50,6 +55,7 @@ jobs:
   promote:
     name: Promote channel tag (DEV)
     needs: build-and-push
+    environment: development
     permissions:
       contents: read
       id-token: write
