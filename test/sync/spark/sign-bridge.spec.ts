@@ -6,7 +6,9 @@ import {
   IDENTITY_PROOF_REFUSAL,
   LOGIN_METHOD,
   NOT_BYTES_REFUSAL,
-  isIdentityKeyPath,
+  NOT_PATH_REFUSAL,
+  digestPathRefusal,
+  isChildKeyPath,
   signerBytes,
   isIdentityProofMessage,
   SESSION_JOB,
@@ -203,9 +205,11 @@ describe('proxy signers', () => {
       expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, current.job, 'spark', method, argsOf(method));
     }
     current.job = { job: 'claim', jobRef: null };
+    // The digest signers need a child path (see below); the others take any arguments.
+    const breezArgs = ['m', "m/1220588449'/0'/0'/0/0"];
     for (const method of BREEZ_SIGNER_METHODS) {
-      await (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)('m');
-      expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'claim', jobRef: null }, 'breez', method, ['m']);
+      await (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)(...breezArgs);
+      expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'claim', jobRef: null }, 'breez', method, breezArgs);
     }
   });
 
@@ -369,13 +373,16 @@ describe('proxy signers', () => {
     },
   );
 
-  // The root `m` of the Breez signer is the Spark identity key (SDK 0.28.3, identity_master_key): signEcdsa on `m` with
-  // the SHA-256 of a proof message would yield a valid proof. SDK 0.28.3 signs with the Breez signer only on child paths.
-  it('refuses a Breez signer request that signs a digest with the identity key (path m)', async () => {
+  // The root of the Breez signer is the Spark identity key (SDK 0.28.3, identity_master_key): signEcdsa on the root
+  // with the SHA-256 of a proof message would yield a valid proof. `bitcoin` 0.32 reads '', 'm' and 'm/' as the root,
+  // and a signer may read a path that is no string (an empty array or bytes) as the root too.
+  const DIGEST_METHODS = ['signEcdsa', 'signEcdsaRecoverable', 'signHashSchnorr'];
+  const digest = { bytes: [...Buffer.alloc(32, 7)] };
+
+  it('refuses a Breez signer request that signs a digest on the root as the identity key', async () => {
     const { bridge, signers } = setup();
-    const digest = { bytes: [...Buffer.alloc(32, 7)] };
-    for (const method of ['signEcdsa', 'signEcdsaRecoverable', 'signHashSchnorr']) {
-      for (const path of ['m', 'M', 'm/', ' m ', '']) {
+    for (const method of DIGEST_METHODS) {
+      for (const path of ['', 'm', 'm/']) {
         const refusal = await refusalOf(
           (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)(digest, path),
         );
@@ -384,21 +391,90 @@ describe('proxy signers', () => {
       }
     }
     expect(bridge.call).not.toHaveBeenCalled();
+  });
 
-    // A child path, and the methods that sign nothing, still go to the device.
-    const child = "m/1220588449'/1'/0'/0/0";
-    for (const method of ['signEcdsa', 'signEcdsaRecoverable', 'signHashSchnorr']) {
-      await (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)(digest, child);
-      expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'receive', jobRef: 'r7' }, 'breez', method, [
-        digest,
-        child,
-      ]);
+  it('refuses a digest signer on every path that is no strict child path string (fail closed)', async () => {
+    const { bridge, signers } = setup();
+    const notPaths: unknown[] = [
+      // Values that are no primitive string, which a signer may read as the root.
+      [],
+      { length: 0 },
+      new Uint8Array(0),
+      Buffer.alloc(0),
+      [0x80000000],
+      new String("m/0'"),
+      undefined,
+      null,
+      0,
+      // Root spellings and odd strings.
+      'M',
+      ' m ',
+      'm//',
+      "m/0'/",
+      String.fromCharCode(0xfeff) + "m/0'",
+      "m/0' ",
+      " m/0'",
+      "m/0'\n",
+      'm/ 0',
+      "M/0'",
+      "0'/1",
+      "/0'",
+      'm/+1',
+      'm/01',
+      'm/-1',
+      'm/0x1',
+      "m/0''",
+      'm/0H',
+      'm/2147483648',
+      "m/2147483648'",
+      'm/99999999999',
+      'm\\0',
+    ];
+    for (const method of DIGEST_METHODS) {
+      for (const path of notPaths) {
+        const refusal = await refusalOf(
+          (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)(digest, path),
+        );
+        expect(refusal).toBeInstanceOf(SignRefusedError);
+        expect((refusal as SignRefusedError).code).toBe(NOT_PATH_REFUSAL);
+      }
+    }
+    expect(bridge.call).not.toHaveBeenCalled();
+    expect(digestPathRefusal(undefined)).toBe(NOT_PATH_REFUSAL);
+    expect(isChildKeyPath('m')).toBe(false);
+  });
+
+  it("forwards the SDK's child paths, and the methods that sign no digest, to the device", async () => {
+    const { bridge, signers } = setup();
+    // The paths SDK 0.28.3 writes into its signer calls (strings of breez_sdk_spark_wasm_bg.wasm, DerivationPath text),
+    // an LNURL-auth path and the largest index in both forms.
+    const children = [
+      "m/1220588449'/0'/0'/0/0",
+      "m/1220588449'/1'/0'/0/0",
+      "m/1220588449'/1'/1'/0/0",
+      "m/1782705014'/0'/0'/0/0",
+      "m/1782705014'/1'/1'/0/0",
+      "m/44'/1237'/55'/0/0",
+      "m/8797555'/0'",
+      "m/138'/0",
+      'm/0',
+      'm/0h/1h',
+      'm/2147483647',
+      "m/2147483647'",
+    ];
+    for (const method of DIGEST_METHODS) {
+      for (const child of children) {
+        expect(digestPathRefusal(child)).toBeUndefined();
+        await (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)(digest, child);
+        expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'receive', jobRef: 'r7' }, 'breez', method, [
+          digest,
+          child,
+        ]);
+      }
     }
     for (const method of ['derivePublicKey', 'hmacSha256']) {
       await (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)('m');
       expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'receive', jobRef: 'r7' }, 'breez', method, ['m']);
     }
-    expect(isIdentityKeyPath("m/0'")).toBe(false);
-    expect(isIdentityKeyPath(undefined)).toBe(false);
   });
 });

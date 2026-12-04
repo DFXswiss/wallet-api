@@ -252,16 +252,50 @@ const IDENTITY_ECDSA_BYTES: Record<string, (args: unknown[]) => unknown> = {
   startWatchtowerExitRecovery: userStatement,
 };
 
+/** The refusal code of a Breez signer request whose path is no child derivation path the proxy can check. */
+export const NOT_PATH_REFUSAL = 'not-path';
+
 /**
  * The Breez signer calls that sign a digest or hash given by the caller with the key at `path` (their second argument).
- * The root of the Breez signer is the Spark identity key (SDK 0.28.3, `identity_master_key`), so on the path `m` they
- * would sign any digest with it, also the digest of an identity proof.
+ * The root of the Breez signer is the Spark identity key (SDK 0.28.3, `identity_master_key`), so on the root they would
+ * sign any digest with it, also the digest of an identity proof. The signer reads the path with `DerivationPath` of
+ * `bitcoin` 0.32, which takes `""`, `m` and `m/` as the root, also accepts a path without `m/`, and a device's own
+ * signer may read a path that is no string (an empty array or bytes) as the root as well.
  */
 const DIGEST_SIGNERS = new Set<string>(['signEcdsa', 'signEcdsaRecoverable', 'signHashSchnorr']);
 
-/** True for the derivation path of the Breez signer's root, the identity key (`m`, also written `m/` or empty). */
-export function isIdentityKeyPath(path: unknown): boolean {
-  return typeof path === 'string' && /^\s*(m\/?)?\s*$/i.test(path);
+/** `m` and one or more `/<index>`, each hardened with `'` or `h` or not; no sign, no leading zero, no space. */
+const CHILD_KEY_PATH = /^m(?:\/(?:0|[1-9][0-9]{0,9})['h]?)+$/;
+
+/** The highest index of a child number in either form (BIP 32: `2^31 - 1`, hardened by the marker). */
+const MAX_CHILD_INDEX = 0x7fffffff;
+
+/**
+ * True only for a primitive string that is a child derivation path in the form `DerivationPath` of `bitcoin` 0.32
+ * writes (`m/1220588449'/1'/0'/0/0`): `m`, then one or more `/<index>` with an optional `'` or `h`, each index at most
+ * `2^31 - 1`. The SDK passes every path in this form (SDK 0.28.3 gives the JavaScript signer the text of a
+ * `DerivationPath`). Everything else is false: the root in any spelling, a path without `m/`, whitespace, a BOM, a sign
+ * or leading zero, a `String` object, an array, bytes and any other value.
+ */
+export function isChildKeyPath(path: unknown): path is string {
+  if (typeof path !== 'string' || !CHILD_KEY_PATH.test(path)) {
+    return false;
+  }
+  return path
+    .slice('m/'.length)
+    .split('/')
+    .every((segment) => Number(segment.replace(/['h]$/, '')) <= MAX_CHILD_INDEX);
+}
+
+/**
+ * Why a digest signer may not sign on `path`: `identity-key` for a text `bitcoin` 0.32 reads as the root (`""`, `m`,
+ * `m/`), `not-path` for anything else that is no child path (`isChildKeyPath`); `undefined` for a child path.
+ */
+export function digestPathRefusal(path: unknown): string | undefined {
+  if (isChildKeyPath(path)) {
+    return undefined;
+  }
+  return path === '' || path === 'm' || path === 'm/' ? IDENTITY_KEY_REFUSAL : NOT_PATH_REFUSAL;
 }
 
 /**
@@ -291,7 +325,8 @@ export function proxySigners(
   // `prepareStaticDepositClaim`, `startStaticDepositRefund` and `startWatchtowerExitRecovery`) is forwarded only when
   // those bytes are a `Uint8Array` or an array of integers 0 to 255 without the title: bytes in any other form are
   // refused (`not-bytes`, fail closed), bytes with the title anywhere are refused (`identity-proof`). A Breez signer
-  // call that signs a caller-chosen digest is refused on the identity key's path. Of the other calls (SDK 0.28.3),
+  // call that signs a caller-chosen digest is forwarded only on a strict child path (`isChildKeyPath`): the root is
+  // refused (`identity-key`), any other path or value (`not-path`, fail closed). Of the other calls (SDK 0.28.3),
   // `prepareTransfer` signs with the identity key in that scheme only over payloads that cannot equal a proof text
   // (`IDENTITY_ECDSA_BYTES`); `signSparkInvoice` and `prepareTokenTransaction` sign with it only in Schnorr form, which
   // no ECDSA proof accepts; all others sign with leaf, deposit or FROST keys. So the sync service can never ask a device
@@ -324,8 +359,9 @@ export function proxySigners(
   for (const method of BREEZ_SIGNER_METHODS) {
     const signsDigest = DIGEST_SIGNERS.has(method);
     breez[method] = async (...args: unknown[]) => {
-      if (signsDigest && isIdentityKeyPath(args[1])) {
-        throw new SignRefusedError(IDENTITY_KEY_REFUSAL);
+      const refusal = signsDigest ? digestPathRefusal(args[1]) : undefined;
+      if (refusal) {
+        throw new SignRefusedError(refusal);
       }
       return bridge.call(accountId, job(), 'breez', method, args);
     };
