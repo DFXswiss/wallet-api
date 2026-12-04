@@ -18,7 +18,16 @@ import { HistoryItem, electrumStatus, scripthash } from '../../../src/sync/bitco
 import { ElectrumConnection } from '../../../src/sync/bitcoin/electrum-connection';
 import { SyncDatabase } from '../../../src/sync/database';
 import { SyncMetrics } from '../../../src/sync/metrics';
-import { Block, Tx, fundingTx, makeChain, makeHeader, spendTx, testAccount } from '../support/chain-fixtures';
+import {
+  Block,
+  Tx,
+  fixtureAccountKeySql,
+  fundingTx,
+  makeChain,
+  makeHeader,
+  spendTx,
+  testAccount,
+} from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { ElectrumMock } from '../support/electrum-mock';
 import { MemoryLogger } from '../support/fakes';
@@ -172,7 +181,8 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
   const addDescriptor = async (descriptor = account.descriptor) =>
     (
       await source.query(
-        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor") VALUES ('BitcoinRegtest', $1) RETURNING "id"`,
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor", "account_key")
+         VALUES ('BitcoinRegtest', $1, ${fixtureAccountKeySql('$1')}) RETURNING "id"`,
         [descriptor],
       )
     )[0].id as string;

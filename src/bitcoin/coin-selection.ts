@@ -83,7 +83,8 @@ export function estimateVsize(inputCount: number, outputScriptLengths: number[])
   return Math.ceil((base * 4 + witness) / 4);
 }
 
-function compareUtxos(a: SelectableUtxo, b: SelectableUtxo): number {
+/** The order of {@link selectCoins}: largest value first, then by txid and vout. */
+export function compareUtxos(a: SelectableUtxo, b: SelectableUtxo): number {
   if (a.value !== b.value) {
     return b.value - a.value;
   }

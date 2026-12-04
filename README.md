@@ -108,10 +108,10 @@ lookups, database access, and outbound requests. `PUT /v1/wallet/addresses` chec
 session it answers 401. After the session check, the refusal comes before body validation, lookups, database access,
 and outbound requests. The `/v1/wallet/bitcoin/:blockchain/*` routes check the family first: while `bitcoin` is off
 they answer 403 even without a session or with an invalid one, and no session lookup happens. The
-`/v1/wallet/spark/*` routes do the same while `spark` is off. The body parsers run before any of these checks. On every route, a JSON (`application/json`) or form
-(`application/x-www-form-urlencoded`) body that cannot be parsed is answered with 400, and one larger than 1 MB with 413
-`PayloadTooLarge`. A body of any other content type, or without a content type, is not read by these parsers and gets
-neither answer, whatever its size.
+`/v1/wallet/spark/*` routes do the same while `spark` is off. The JSON body parser runs before any of these checks. On every route, a JSON (`application/json`) body
+that cannot be parsed is answered with 400, and one larger than 1 MB with 413 `PayloadTooLarge`. JSON is the only body
+format: there is no form parser, so a form (`application/x-www-form-urlencoded`) body, a body of any other content type,
+or one without a content type is not read and gets neither answer, whatever its size; the route sees an empty body.
 The routes per family:
 
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
@@ -373,8 +373,8 @@ them with each request, signs the returned PSBT with the key of each input's add
 Seeds and private keys never reach this service.
 
 Every route is `/v1/wallet/bitcoin/:blockchain/...` and belongs to the `bitcoin` wallet family: while it is off, after the
-body parser (a JSON or form body that cannot be parsed answers 400, one over 1 MB answers 413 `PayloadTooLarge`;
-a body of another content type is not read by the parser and is not checked for size), every route answers 403 `WalletFamilyDisabled` before the session check, validation, the blockchain lookup, database access,
+JSON body parser (a JSON body that cannot be parsed answers 400, one over 1 MB answers 413 `PayloadTooLarge`;
+a body of any other content type, form bodies included, is not read and is not checked for size), every route answers 403 `WalletFamilyDisabled` before the session check, validation, the blockchain lookup, database access,
 and any other work. While it is on, every route requires a wallet session (`Authorization: Bearer <token>`).
 `:blockchain` is `Bitcoin`, `BitcoinTestnet4`, or `BitcoinRegtest`, `BitcoinRegtest` only on `stg`, `dev`, and `loc`;
 any other id answers 404 `EsploraNotConfigured`. For `prepare` and `submit` a known id the sync service does not sync
@@ -388,9 +388,9 @@ type (for example a number for `amount`, a string for `historyLimit`, or a non-s
 400 `BadRequest`, and `message` is then an array of validation messages. An optional field may be left out, but JSON
 `null` is a wrong JSON type on every field, optional ones included: `null` never means "not given" or "use the
 default" and also answers 400 `BadRequest`. Second, the service checks count, format, and
-range and answers the documented codes below, also over HTTP. Unknown fields are dropped. A JSON or form request body larger
+range and answers the documented codes below, also over HTTP. Unknown fields are dropped. A JSON request body larger
 than 1 MB is refused before both steps with 413 `PayloadTooLarge`; every size limit documented below fits within 1 MB.
-A body of another content type, or without a content type, is not read and gets no 413; the route then sees an empty
+A body of another content type (form bodies included), or without a content type, is not read and gets no 413; the route then sees an empty
 body and answers 400 `BadRequest` for the missing required fields.
 
 `account`, `fees`, and `descriptor` (step 3 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)),
@@ -406,7 +406,8 @@ when given. The origin is required and is the BIP-84 account path of the network
 `{ descriptorId, descriptor, scannedAt }`; `descriptor` is the stored form (hardened steps written `h`, the fingerprint
 in lower case, with its checksum), and `scannedAt` is null until the sync service has scanned the gap limit. The sync
 service derives the addresses and keeps 20 unused ones after the last used one per chain. A descriptor is identified
-by its account key: registering the same key again, also with another origin, answers its registration.
+by the chain code and public key of its account key: registering the same key again, also with another origin or with
+the key encoded with another parent fingerprint or child number, answers its registration.
 
 Errors: 400 `BadRequest` (no string), 400 `DescriptorInvalid`, 404 `EsploraNotConfigured`, 409
 `DescriptorRegisteredElsewhere` (another wallet account registered it), 409 `TooManyDescriptors` (5 per account and
@@ -591,14 +592,25 @@ asked for it, being synced again after a reorg, or failed last time), and 503 `C
 index is more than 2 blocks behind its node; both carry `Retry-After: 5`. Outputs that an unconfirmed transaction
 spends are not used, and neither are the inputs of an unexpired, unsubmitted prepared payment or of a submitted
 transaction that is `queued` or `broadcast`: reading the free outputs and storing the prepared payment happen in one
-database transaction under a lock per blockchain, so two prepares never spend the same output.
+database transaction under a lock per blockchain, so two prepares never spend the same output. Since every prepare and
+submit of the blockchain waits for that lock, the work under it is bounded: prepare reads at most the 1,000 free
+outputs of largest value (of the requested confirmation state), selects at most twice over them, and reads only the
+previous transactions of the selected inputs. A wallet with more outputs prepares from its 1,000 largest, `"max"`
+included, and `uneconomicalUtxos` counts among them. A prepare or submit that does not get the lock within 5 seconds
+answers 503 `SpendLockBusy` with `Retry-After: 5` and stores nothing.
 
 Each previous transaction must be stored, have the requested txid, and for every input spending it, output `vout` must
 pay exactly the output's value to the wallet address's script; else 409 `AccountSyncPending` (the sync service is in
 the middle of an update). The PSBT carries a copy of a previous transaction, without witness data, for every input
 that spends it. These copies may add up to 600,000 bytes, which keeps a signed PSBT of up to 200 inputs within the
-`psbt` limit of `submit` (1,000,000 base64 characters). While the selected inputs exceed this, the input with the
-largest previous transaction is left out and the selection runs again, `oversizedUtxos` counting the inputs left out.
+`psbt` limit of `submit` (1,000,000 base64 characters). The size of each previous transaction is read with its
+output. For a fixed amount, while the selected inputs exceed this, the input with the largest previous transaction is
+left out and the selection goes on with the next outputs by value; this walks the outputs once, so it costs one
+selection however many outputs it leaves out. When the outputs kept that way cannot pay the amount, one more pass keeps
+outputs from the smallest previous transaction up as long as they fit, and the selection runs once more on them.
+`"max"` makes only that pass (among equal previous transactions, the larger value first), so it spends as many outputs
+as fit. Prepare selects at most twice. `oversizedUtxos` counts the outputs left out (after the second pass for a fixed
+amount, those left out before its last input).
 
 So anyone who pays a wallet from large transactions cannot block it: `"max"` spends every UTXO that can be used, and a
 fixed amount uses others when they suffice. When the UTXOs that can be used cannot pay the amount, the answer is 422
@@ -643,6 +655,7 @@ Errors:
   than 2 blocks behind its node.
 - 503 `FeeEstimatesStale` (with `Retry-After`): `feeRate` was chosen and the stored estimates are missing or older than
   2 minutes.
+- 503 `SpendLockBusy` (with `Retry-After`): the spend lock of the blockchain was not free within 5 seconds.
 - 503 `FeeEstimatesUnavailable`: `feeRate` was chosen and the stored estimates have none; `BitcoinTestnet4` and
   `BitcoinRegtest` use the fallback rates of `GET fees` outside `prd`.
 
@@ -674,7 +687,8 @@ electrs to its node. The request then waits up to 5 seconds on the database for 
 
 A repeated submit of the same payment queues nothing again: it answers the status of the queued transaction with
 `alreadySubmitted: true`, also after the prepared payment expired. A repeat with the unsigned transaction or an
-incomplete witness answers 400 `TransactionNotSigned`, never `alreadySubmitted: true`.
+incomplete witness answers 400 `TransactionNotSigned`, and one with an invalid signature 422 `SignatureInvalid`, never
+`alreadySubmitted: true`.
 
 Prepared payments are deleted once they expired more than 24 hours ago. The delete runs in every prepare and once an
 hour in each running instance, so a payment is gone at the latest about 25 hours after it expired even without further
@@ -693,9 +707,15 @@ Errors:
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id.
 - 410 `PrepareExpired`: the prepared payment expired before it was submitted.
-- 413 `PayloadTooLarge`: JSON or form request body larger than 1 MB.
+- 413 `PayloadTooLarge`: JSON request body larger than 1 MB.
 - 422 `TransactionMismatch`: the transaction's txid differs from the prepared one.
+- 422 `SignatureInvalid`: a signature is not a valid BIP-143 signature of the input's public key over the prepared
+  payment with `SIGHASH_ALL`, in strict DER with a low `s` (for example signed by another key, over other amounts, or
+  with another sighash type), also on a repeat after a successful submit. Nothing is queued and the inputs stay
+  reserved only by the prepared payment.
 - 422 `BroadcastRejected`, 502 `BroadcastFailed`: see above.
+- 503 `SpendLockBusy` (with `Retry-After: 5`): the spend lock of the blockchain was not free within 5 seconds; nothing
+  was queued.
 
 ## Spark addresses
 

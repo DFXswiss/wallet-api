@@ -9,7 +9,7 @@ import { LOCK_ACCOUNT_REQUESTS, requestExpired } from './address-request';
  * the one of the address requests is `CHAIN_REQUEST_ADVISORY_LOCK` (./address-request), shared with the sync service.
  */
 export const CHAIN_DESCRIPTOR_ADVISORY_LOCK = 481201008;
-/** Advisory lock of one account key (xpub or tpub) of a blockchain while it is registered. */
+/** Advisory lock of one account key (chain code and public key) of a blockchain while it is registered. */
 export const CHAIN_DESCRIPTOR_KEY_ADVISORY_LOCK = 481201009;
 
 /** `btc_chain_tip`: the tip of the Electrum index and the height of its node. */
@@ -324,8 +324,9 @@ export class ChainStore {
 
   /**
    * Registers a descriptor for the wallet account; the sync service derives its addresses. A descriptor is identified
-   * by its account key (`accountKey`, the xpub or tpub), so another spelling of a registered one (with or without its
-   * origin) answers the registered row (`walletAccountId` tells whose it is). A new one is inserted only while the
+   * by its account key (`accountKey`, chain code and public key in hex, `descriptorAccountKey`), so another spelling of
+   * a registered one (another origin, another encoding of the key) answers the registered row (`walletAccountId` tells
+   * whose it is); the database keeps one row per blockchain and account key. A new one is inserted only while the
    * account has fewer than `max` descriptors of the blockchain, else the answer is `undefined`. The lookup, the count,
    * and the insert run under a lock of the account key and then of the account, so parallel registrations can neither
    * store one key twice nor pass the limit together.
@@ -350,18 +351,19 @@ export class ChainStore {
         return undefined;
       }
       await manager.query(
-        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor") VALUES ($1, $2, $3)`,
-        [blockchain, walletAccountId, descriptor],
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+         VALUES ($1, $2, $3, $4)`,
+        [blockchain, walletAccountId, descriptor, accountKey],
       );
       return (await store.findDescriptor(blockchain, accountKey)) as DescriptorRegistration;
     });
   }
 
-  /** The registered descriptor of the blockchain with this account key (xpub or tpub), whatever its spelling. */
+  /** The registered descriptor of the blockchain with this account key (`descriptorAccountKey`), whatever its spelling. */
   async findDescriptor(blockchain: string, accountKey: string): Promise<DescriptorRegistration | undefined> {
     const [row] = await this.db.query(
       `SELECT "id", "wallet_account_id", "descriptor", "scanned_at" FROM "btc_wallet_descriptor"
-       WHERE "blockchain" = $1 AND strpos("descriptor", $2 || '/<0;1>/*)') > 0`,
+       WHERE "blockchain" = $1 AND "account_key" = $2`,
       [blockchain, accountKey],
     );
     return row
