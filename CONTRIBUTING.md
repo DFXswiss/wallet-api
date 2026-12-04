@@ -67,7 +67,8 @@ There is no GitHub check for them; without a passing run the pull request is not
   [docs/architecture-rule.md](docs/architecture-rule.md)).
 - `npm run test:sync` passes (needs `SYNC_TEST_DATABASE_URL`, see [docs/sync-service.md](docs/sync-service.md)): the
   database tests of the sync service, of sending through the database, and of the price routes, among them the grants
-  of the two database roles, and 100 % coverage of their modules.
+  of the two database roles, and 100 % coverage of their modules; it also runs the passkey database tests
+  (`test/passkey/`), which are not counted in its coverage.
 - `npm run test:spark` passes (needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and grants,
   and 100 % coverage of `src/spark/` and the Spark migration.
 

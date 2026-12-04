@@ -1,4 +1,5 @@
 import { HttpException } from '@nestjs/common';
+import { randomBytes } from 'node:crypto';
 import { DataSource } from 'typeorm';
 import { BitcoinPreparedPayment } from '../../src/entities/bitcoin-prepared-payment.entity';
 import { PasskeyAddress } from '../../src/entities/passkey-address.entity';
@@ -72,11 +73,24 @@ describe('revoking the last passkey on Postgres', () => {
     });
   }
 
-  /** A revoke ceremony of `credentialId`: a stored challenge and the body the client sends back. */
+  /**
+   * A revoke ceremony of `credentialId`: a live revoke challenge row of the account, as `revoke/begin` stores it, and
+   * the body the client sends back. The row is written directly, so the test does not depend on how `beginRevocation`
+   * is called or limited.
+   */
   async function ceremony(credentialId: string, extra: Record<string, unknown> = {}) {
-    const begin = await service.beginRevocation(ACCOUNT);
-    const clientDataJSON = Buffer.from(JSON.stringify({ challenge: begin.options.challenge })).toString('base64url');
-    return { challengeId: begin.challengeId, response: { id: credentialId, response: { clientDataJSON } }, ...extra };
+    const challenge = randomBytes(32).toString('base64url');
+    const stored = await source.getRepository(PasskeyChallenge).save({
+      challenge,
+      purpose: 'revoke' as const,
+      walletAccountId: ACCOUNT,
+      clientKey: null,
+      clientNetworkKey: null,
+      expiresAt: new Date(Date.now() + 60_000),
+      usedAt: null,
+    });
+    const clientDataJSON = Buffer.from(JSON.stringify({ challenge })).toString('base64url');
+    return { challengeId: stored.id, response: { id: credentialId, response: { clientDataJSON } }, ...extra };
   }
 
   async function active(): Promise<string[]> {
