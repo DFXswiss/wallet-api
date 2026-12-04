@@ -176,13 +176,15 @@ describe('Spark SDK loader', () => {
     expect(importSdk).toHaveBeenCalledTimes(1);
   });
 
-  it('loads the real Node build of the SDK, pinned to 0.27.2, only when asked', async () => {
+  // 0.28.3 is the first version whose remote-signer instances keep their state under their own identity in a shared
+  // storage (see buildSparkSdk); test/sync/spark/spark-sdk-tenant.db-spec.ts checks that behaviour itself.
+  it('loads the real Node build of the SDK, pinned to 0.28.3, only when asked', async () => {
     const sdk = (await importSparkSdk()) as { SdkBuilder: { newWithSigner: unknown }; defaultServerConfig: unknown };
     expect(typeof sdk.SdkBuilder.newWithSigner).toBe('function');
     expect(typeof sdk.defaultServerConfig).toBe('function');
     const installed = JSON.parse(
       readFileSync(join(__dirname, '../../../node_modules/@breeztech/breez-sdk-spark/package.json'), 'utf8'),
     ) as { version: string };
-    expect(installed.version).toBe('0.27.2');
+    expect(installed.version).toBe('0.28.3');
   });
 });

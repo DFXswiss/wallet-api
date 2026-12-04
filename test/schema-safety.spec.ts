@@ -11,6 +11,7 @@ const migrations = [
   'src/migrations/1798000000000-PriceSync.ts',
   'src/migrations/1798200000000-SparkWallet.ts',
   'src/migrations/1798356420000-PasskeyChallengeSessionKey.ts',
+  'src/migrations/1798360000000-SparkIdentityProof.ts',
 ];
 const files = [
   ...migrations,
@@ -68,6 +69,7 @@ describe('wallet schema safety', () => {
       'spark_payment',
       'spark_receive_request',
       'spark_send_request',
+      'spark_identity_challenge',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }

@@ -16,6 +16,7 @@ import {
 } from '../bitcoin-service.fixtures';
 import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
+import { signSparkMessage } from '../spark-identity-proof.fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { KNOWN_ENDPOINT_VIOLATIONS } from './known-violations';
 import { NetworkGuard } from './network-guard';
@@ -98,6 +99,7 @@ type Context = {
   registerBody: () => Promise<unknown>;
   authenticateBody: () => Promise<unknown>;
   revokeBody: () => Promise<unknown>;
+  sparkSessionBody: () => Promise<unknown>;
 };
 
 function cases(context: Context): Case[] {
@@ -318,13 +320,22 @@ function cases(context: Context): Case[] {
     // Spark (spark family): the device's session, its sign requests, and the requests the sync service carries out.
     // The cases run in this order; the session ends last, so the sign requests are polled on a live session.
     {
+      route: 'POST /v1/wallet/spark/identity-challenge',
+      label: 'Spark identity challenge',
+      status: 201,
+      method: 'POST',
+      path: '/v1/wallet/spark/identity-challenge',
+      session: true,
+      json: { identityPublicKey: SPARK_IDENTITY, purpose: 'session' },
+    },
+    {
       route: 'PUT /v1/wallet/spark/session',
       label: 'Spark session start',
       status: 200,
       method: 'PUT',
       path: '/v1/wallet/spark/session',
       session: true,
-      json: { identityPublicKey: SPARK_IDENTITY },
+      json: () => context.sparkSessionBody(),
     },
     {
       route: 'GET /v1/wallet/spark/state',
@@ -480,6 +491,20 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       const begin = await post('/v1/wallet/revoke/begin', {}, revokerToken);
       return { challengeId: begin.challengeId, response: revoked.authenticate(begin.challenge) };
     },
+    // The stored Spark address is the key of the secret 1 (VALID_SPARK_ADDRESS); the device proves it holds it.
+    sparkSessionBody: async () => {
+      const issued = await post(
+        '/v1/wallet/spark/identity-challenge',
+        { identityPublicKey: SPARK_IDENTITY, purpose: 'session' },
+        token,
+        201,
+      );
+      return {
+        identityPublicKey: SPARK_IDENTITY,
+        challenge: issued.challenge,
+        signature: signSparkMessage(1n, issued.message),
+      };
+    },
   });
 
   beforeAll(async () => {
@@ -610,14 +635,14 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     return { status: response.status, code };
   }
 
-  async function post(path: string, json: unknown, session?: string): Promise<any> {
+  async function post(path: string, json: unknown, session?: string, status = 200): Promise<any> {
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (session) {
       headers.authorization = `Bearer ${session}`;
     }
     const response = await fetch(`${baseUrl}${path}`, { method: 'POST', headers, body: JSON.stringify(json) });
     const body = await response.json();
-    if (response.status !== 200) {
+    if (response.status !== status) {
       throw new Error(`${path} answered ${response.status}: ${JSON.stringify(body)}`);
     }
     return body;

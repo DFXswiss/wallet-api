@@ -3,7 +3,7 @@ import { DataSource } from 'typeorm';
 import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { SPARK_TABLES } from '../../src/migrations/1798200000000-SparkWallet';
-import { SPARK_CHANNELS, SparkStore } from '../../src/spark/spark.store';
+import { SPARK_CHANNELS, SparkStore, isOpenIdentityConflict } from '../../src/spark/spark.store';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 
@@ -262,6 +262,58 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
         expect(await tryAs(owner, SYNC_ROLE, `SELECT * FROM "${table}"`)).toBe('ok');
       }
     });
+
+    it('lets only the endpoints use the identity challenges', async () => {
+      const insert = `INSERT INTO spark_identity_challenge
+        (wallet_account_id, purpose, identity_public_key, challenge, expires_at)
+        VALUES ('${ACCOUNT}', 'session', '${IDENTITY}', '${'ab'.repeat(32)}', now())`;
+      for (const sql of [insert, 'SELECT * FROM spark_identity_challenge', 'DELETE FROM spark_identity_challenge']) {
+        expect(await tryAs(owner, API_ROLE, sql)).toBe('ok');
+        expect(await tryAs(owner, SYNC_ROLE, sql)).toContain('permission denied');
+      }
+    });
+  });
+
+  describe('identity challenges', () => {
+    const CHALLENGE = 'ab'.repeat(32);
+
+    it('takes a challenge once, only for its account, purpose and identity, and only before it expires', async () => {
+      const { expiresAt } = await store.issueIdentityChallenge(ACCOUNT, 'session', IDENTITY, CHALLENGE, 120);
+      expect(expiresAt.getTime()).toBeGreaterThan(Date.now() + 100_000);
+      expect(await store.takeIdentityChallenge(OTHER, 'session', IDENTITY, CHALLENGE)).toBe(false);
+      expect(await store.takeIdentityChallenge(ACCOUNT, 'address', IDENTITY, CHALLENGE)).toBe(false);
+      expect(await store.takeIdentityChallenge(ACCOUNT, 'session', IDENTITY, 'cd'.repeat(32))).toBe(false);
+      expect(await store.takeIdentityChallenge(ACCOUNT, 'session', IDENTITY, CHALLENGE)).toBe(true);
+      expect(await store.takeIdentityChallenge(ACCOUNT, 'session', IDENTITY, CHALLENGE)).toBe(false);
+
+      // For another identity: taken, but not valid.
+      await store.issueIdentityChallenge(ACCOUNT, 'session', IDENTITY, CHALLENGE, 120);
+      expect(await store.takeIdentityChallenge(ACCOUNT, 'session', OTHER_IDENTITY, CHALLENGE)).toBe(false);
+      expect(await store.takeIdentityChallenge(ACCOUNT, 'session', IDENTITY, CHALLENGE)).toBe(false);
+
+      // Expired: taken, but not valid.
+      await store.issueIdentityChallenge(ACCOUNT, 'session', IDENTITY, CHALLENGE, 0);
+      expect(await store.takeIdentityChallenge(ACCOUNT, 'session', IDENTITY, CHALLENGE)).toBe(false);
+      expect(await owner.query(`SELECT count(*)::int AS n FROM spark_identity_challenge`)).toEqual([{ n: 0 }]);
+    });
+
+    it('keeps one challenge per account and purpose: a new one replaces the old one', async () => {
+      await store.issueIdentityChallenge(ACCOUNT, 'address', IDENTITY, CHALLENGE, 120);
+      await store.issueIdentityChallenge(ACCOUNT, 'address', OTHER_IDENTITY, 'cd'.repeat(32), 120);
+      await store.issueIdentityChallenge(ACCOUNT, 'session', IDENTITY, 'ef'.repeat(32), 120);
+      expect(await store.takeIdentityChallenge(ACCOUNT, 'address', IDENTITY, CHALLENGE)).toBe(false);
+      expect(await store.takeIdentityChallenge(ACCOUNT, 'address', OTHER_IDENTITY, 'cd'.repeat(32))).toBe(true);
+      expect(await store.takeIdentityChallenge(ACCOUNT, 'session', IDENTITY, 'ef'.repeat(32))).toBe(true);
+    });
+
+    it('refuses a malformed challenge or identity', async () => {
+      await expect(store.issueIdentityChallenge(ACCOUNT, 'session', IDENTITY, 'xyz', 120)).rejects.toThrow(
+        /check constraint/,
+      );
+      await expect(store.issueIdentityChallenge(ACCOUNT, 'session', 'not-a-key', CHALLENGE, 120)).rejects.toThrow(
+        /check constraint/,
+      );
+    });
   });
 
   describe('sessions', () => {
@@ -310,6 +362,43 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
 
     it('refuses an identity that is not a compressed key', async () => {
       await expect(store.upsertSession(OTHER, 'not-a-key')).rejects.toThrow(/check constraint/);
+    });
+
+    // Regression (wallet-api:spark:identity-binding-without-proof-of-possession): two accounts could hold open sessions
+    // on one identity, so the sync service opened two SDK instances on it.
+    it('lets one identity have one open session across accounts; a stale one of another account is ended', async () => {
+      // ACCOUNT holds an open, live session on IDENTITY (the test above).
+      const conflict = await store.upsertSession(OTHER, IDENTITY).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(isOpenIdentityConflict(conflict)).toBe(true);
+
+      // Still live: nothing is ended.
+      await store.endStaleSessions(OTHER, IDENTITY, 60);
+      expect((await store.session(ACCOUNT))?.endedAt).toBeNull();
+
+      // Not seen for two minutes: ended (and the sync service is told), so the identity is free.
+      await owner.query(
+        `UPDATE spark_session SET last_seen_at = now() - interval '2 minutes' WHERE wallet_account_id = $1`,
+        [ACCOUNT],
+      );
+      notifications.length = 0;
+      await store.endStaleSessions(OTHER, IDENTITY, 60);
+      expect((await store.session(ACCOUNT))?.endedAt).toBeInstanceOf(Date);
+      expect(await notified(1)).toEqual([{ channel: SPARK_CHANNELS.session, payload: ACCOUNT }]);
+      // The account's own session is never ended this way.
+      await store.upsertSession(OTHER, IDENTITY);
+      await owner.query(
+        `UPDATE spark_session SET last_seen_at = now() - interval '2 minutes' WHERE wallet_account_id = $1`,
+        [OTHER],
+      );
+      await store.endStaleSessions(OTHER, IDENTITY, 60);
+      expect((await store.session(OTHER))?.endedAt).toBeNull();
+
+      // Back to ACCOUNT holding the identity, as the tests below expect.
+      await store.endSession(OTHER);
+      await store.upsertSession(ACCOUNT, IDENTITY);
     });
 
     it('reads the wallet state the sync service keeps', async () => {
@@ -567,6 +656,27 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
         await Promise.all(sources.map((source) => source.destroy()));
       }
     });
+  });
+
+  it('ends all but the most recently seen open session of an identity before it adds the unique index', async () => {
+    await owner.undoLastMigration();
+    expect(await owner.query(`SELECT to_regclass('spark_identity_challenge') AS t`)).toEqual([{ t: null }]);
+    await owner.query(`DELETE FROM spark_session`);
+    await owner.query(
+      `INSERT INTO spark_session (wallet_account_id, identity_public_key, last_seen_at, ended_at) VALUES
+         ($1, $3, now() - interval '1 minute', NULL),
+         ($2, $3, now(), NULL)`,
+      [ACCOUNT, OTHER, IDENTITY],
+    );
+    await owner.runMigrations();
+    expect(
+      await owner.query(
+        `SELECT wallet_account_id AS account, ended_at IS NULL AS open FROM spark_session ORDER BY wallet_account_id`,
+      ),
+    ).toEqual([
+      { account: ACCOUNT, open: false },
+      { account: OTHER, open: true },
+    ]);
   });
 
   it('migrates down and up again', async () => {
