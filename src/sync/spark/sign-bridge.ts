@@ -203,10 +203,13 @@ function hexToBytes(hex: string): number[] {
   return [...Buffer.from(hex, 'hex')];
 }
 
-/** The refusal code of a `signMessage` that carries the identity proof's title. */
+/** The refusal code of a request whose bytes carry the identity proof's title. */
 export const IDENTITY_PROOF_REFUSAL = 'identity-proof';
 
-/** True when `message` (the bytes the SDK passes to `signMessage`) carries the title of wallet-api's identity proof. */
+/** The refusal code of a Breez signer request that would sign a raw digest with the identity key. */
+export const IDENTITY_KEY_REFUSAL = 'identity-key';
+
+/** True when `message` (bytes the SDK passes to a signer) contains the title of wallet-api's identity proof. */
 export function isIdentityProofMessage(message: unknown): boolean {
   if (!(message instanceof Uint8Array) && !Array.isArray(message)) {
     return false;
@@ -214,6 +217,28 @@ export function isIdentityProofMessage(message: unknown): boolean {
   return Buffer.from(message as Uint8Array | number[])
     .toString('utf8')
     .includes(SPARK_IDENTITY_PROOF_TITLE);
+}
+
+/**
+ * The Spark signer calls that sign bytes chosen by the caller with the identity key, ECDSA over SHA-256 of the bytes,
+ * the scheme of wallet-api's identity proof (SDK 0.28.3, `SparkSignerAdapter`): the bytes of each, by its arguments.
+ */
+const IDENTITY_ECDSA_BYTES: Record<string, (args: unknown[]) => unknown> = {
+  signMessage: (args) => args[0],
+  signAuthenticationChallenge: (args) => args[0],
+  prepareStaticDepositClaim: (args) => (Object(args[0]) as { userStatement?: unknown }).userStatement,
+};
+
+/**
+ * The Breez signer calls that sign a digest or hash given by the caller with the key at `path` (their second argument).
+ * The root of the Breez signer is the Spark identity key (SDK 0.28.3, `identity_master_key`), so on the path `m` they
+ * would sign any digest with it, also the digest of an identity proof.
+ */
+const DIGEST_SIGNERS = new Set<string>(['signEcdsa', 'signEcdsaRecoverable', 'signHashSchnorr']);
+
+/** True for the derivation path of the Breez signer's root, the identity key (`m`, also written `m/` or empty). */
+export function isIdentityKeyPath(path: unknown): boolean {
+  return typeof path === 'string' && /^\s*(m\/?)?\s*$/i.test(path);
 }
 
 /**
@@ -236,18 +261,22 @@ export function proxySigners(
     supportsAdaptorV2: () => false,
     getIdentityPublicKey: async () => ({ bytes: hexToBytes(identityPublicKey) }),
   };
+  // Domain separation: the identity proof of wallet-api (docs/spark-spike.md, section 9) is an ECDSA signature by the
+  // identity key over SHA-256 of a text that contains its title. It is signed only in the device's own flow. No
+  // request that could yield one becomes a sign request: a call that signs caller-chosen bytes with the identity key
+  // in that scheme (`signMessage`, `signAuthenticationChallenge`, the user statement of `prepareStaticDepositClaim`)
+  // is refused when the bytes contain the title, and a Breez signer call that signs a caller-chosen digest is refused
+  // on the identity key's path. The other calls sign with other keys, or with the identity key only in Schnorr form,
+  // which no ECDSA proof accepts. So the sync service can never ask a device to bind its identity to another account.
   for (const method of SPARK_SIGNER_METHODS) {
-    spark[method] = (...args: unknown[]) => bridge.call(accountId, jobOf(method), 'spark', method, args);
+    const proofBytes = IDENTITY_ECDSA_BYTES[method];
+    spark[method] = async (...args: unknown[]) => {
+      if (proofBytes && isIdentityProofMessage(proofBytes(args))) {
+        throw new SignRefusedError(IDENTITY_PROOF_REFUSAL);
+      }
+      return bridge.call(accountId, jobOf(method), 'spark', method, args);
+    };
   }
-  // Domain separation: the identity proof of wallet-api (docs/spark-spike.md, section 9) is signed only in the device's
-  // own flow. A message that carries its title is refused here, before any sign request exists, so the sync service can
-  // never ask a device to bind its identity to another account.
-  spark.signMessage = async (...args: unknown[]) => {
-    if (isIdentityProofMessage(args[0])) {
-      throw new SignRefusedError(IDENTITY_PROOF_REFUSAL);
-    }
-    return bridge.call(accountId, job(), 'spark', 'signMessage', args);
-  };
   spark.getPublicKeyForLeaf = async (leaf: { id: string }) => {
     const cached = leafKeys.get(leaf.id);
     if (cached !== undefined) {
@@ -259,7 +288,13 @@ export function proxySigners(
   };
   const breez: SdkSignerObject = {};
   for (const method of BREEZ_SIGNER_METHODS) {
-    breez[method] = (...args: unknown[]) => bridge.call(accountId, job(), 'breez', method, args);
+    const signsDigest = DIGEST_SIGNERS.has(method);
+    breez[method] = async (...args: unknown[]) => {
+      if (signsDigest && isIdentityKeyPath(args[1])) {
+        throw new SignRefusedError(IDENTITY_KEY_REFUSAL);
+      }
+      return bridge.call(accountId, job(), 'breez', method, args);
+    };
   }
   return { breez, spark };
 }

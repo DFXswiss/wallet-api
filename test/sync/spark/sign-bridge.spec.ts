@@ -2,8 +2,10 @@ import { sparkIdentityProofMessage } from '../../../src/spark/spark-identity-pro
 import { SPARK_IDENTITY_PROOF_TITLE } from '../../../src/spark/spark-session';
 import {
   BREEZ_SIGNER_METHODS,
+  IDENTITY_KEY_REFUSAL,
   IDENTITY_PROOF_REFUSAL,
   LOGIN_METHOD,
+  isIdentityKeyPath,
   isIdentityProofMessage,
   SESSION_JOB,
   SPARK_SIGNER_METHODS,
@@ -249,5 +251,86 @@ describe('proxy signers', () => {
       other,
     ]);
     expect(isIdentityProofMessage('DFX wallet: prove Spark identity')).toBe(false);
+  });
+
+  /** The refusal of `call`, or undefined when it resolved. */
+  const refusalOf = (call: Promise<unknown>) =>
+    call.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+  // signAuthenticationChallenge and prepareStaticDepositClaim sign their bytes with the identity key, ECDSA over
+  // SHA-256, like signMessage (SDK 0.28.3, SparkSignerAdapter): either would yield a valid proof.
+  it("refuses a signAuthenticationChallenge or prepareStaticDepositClaim that carries the identity proof's title", async () => {
+    const { bridge, signers } = setup();
+    const proof = new TextEncoder().encode(
+      sparkIdentityProofMessage({
+        purpose: 'address',
+        accountId: '00000000-0000-4000-8000-0000000000ff',
+        identityPublicKey: IDENTITY,
+        challenge: 'cd'.repeat(32),
+      }),
+    );
+    const login = signers.spark[LOGIN_METHOD] as (challenge: unknown) => Promise<unknown>;
+    const claim = signers.spark.prepareStaticDepositClaim as (request: unknown) => Promise<unknown>;
+    for (const refused of [
+      login(proof),
+      login([...proof]),
+      claim({ index: 0, userStatement: proof }),
+      claim({ index: 0, userStatement: [...proof] }),
+    ]) {
+      const refusal = await refusalOf(refused);
+      expect(refusal).toBeInstanceOf(SignRefusedError);
+      expect((refusal as SignRefusedError).code).toBe(IDENTITY_PROOF_REFUSAL);
+    }
+    expect(bridge.call).not.toHaveBeenCalled();
+
+    // An operator challenge and a statement without the title still go to the device.
+    const challenge = new Uint8Array([1, 2, 3]);
+    await expect(login(challenge)).resolves.toEqual({ bytes: [9] });
+    expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, SESSION_JOB, 'spark', LOGIN_METHOD, [challenge]);
+    const statement = { index: 1, userStatement: new TextEncoder().encode('claim deposit') };
+    await expect(claim(statement)).resolves.toEqual({ bytes: [9] });
+    expect(bridge.call).toHaveBeenLastCalledWith(
+      ACCOUNT,
+      { job: 'receive', jobRef: 'r7' },
+      'spark',
+      'prepareStaticDepositClaim',
+      [statement],
+    );
+  });
+
+  // The root `m` of the Breez signer is the Spark identity key (SDK 0.28.3, identity_master_key): signEcdsa on `m` with
+  // the SHA-256 of a proof message would yield a valid proof. SDK 0.28.3 signs with the Breez signer only on child paths.
+  it('refuses a Breez signer request that signs a digest with the identity key (path m)', async () => {
+    const { bridge, signers } = setup();
+    const digest = { bytes: [...Buffer.alloc(32, 7)] };
+    for (const method of ['signEcdsa', 'signEcdsaRecoverable', 'signHashSchnorr']) {
+      for (const path of ['m', 'M', 'm/', ' m ', '']) {
+        const refusal = await refusalOf(
+          (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)(digest, path),
+        );
+        expect(refusal).toBeInstanceOf(SignRefusedError);
+        expect((refusal as SignRefusedError).code).toBe(IDENTITY_KEY_REFUSAL);
+      }
+    }
+    expect(bridge.call).not.toHaveBeenCalled();
+
+    // A child path, and the methods that sign nothing, still go to the device.
+    const child = "m/1220588449'/1'/0'/0/0";
+    for (const method of ['signEcdsa', 'signEcdsaRecoverable', 'signHashSchnorr']) {
+      await (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)(digest, child);
+      expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'receive', jobRef: 'r7' }, 'breez', method, [
+        digest,
+        child,
+      ]);
+    }
+    for (const method of ['derivePublicKey', 'hmacSha256']) {
+      await (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)('m');
+      expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'receive', jobRef: 'r7' }, 'breez', method, ['m']);
+    }
+    expect(isIdentityKeyPath("m/0'")).toBe(false);
+    expect(isIdentityKeyPath(undefined)).toBe(false);
   });
 });
