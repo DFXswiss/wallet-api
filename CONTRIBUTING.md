@@ -84,12 +84,17 @@ identity verification, purchasing, selling, or account linking for another servi
 
 ## Seeds and private keys: encrypted only, never in plaintext
 
-A seed, a private key, or a key that encrypts a seed (a key-encryption key, KEK) never reaches this service in
-plaintext: not in a request, a response, a log, the database, or a backup. This service may store **encrypted** wallet
-seeds (owner decision of 2026-12-04): one ciphertext per sign-in method of a wallet, made on the device under a key
-that only the device can derive, and returned to the device as it was stored. This service can neither open nor
-re-encrypt a ciphertext and never holds what would open it. The planned model is
-[docs/encrypted-seed-storage.md](docs/encrypted-seed-storage.md).
+A wallet seed, a wallet private key (any key derived from the seed), a passkey private key, or a key that encrypts a
+seed (a key-encryption key, KEK) never reaches this service in plaintext: not in a request, a response, a log, the
+database, or a backup. This service may store **encrypted** wallet seeds (owner decision of 2026-12-04): one
+ciphertext per sign-in method of a wallet, made on the device under a key that only the device can derive, and
+returned to the device as it was stored. This service can neither open nor re-encrypt a ciphertext and never holds what
+would open it. The planned model is [docs/encrypted-seed-storage.md](docs/encrypted-seed-storage.md).
 
-A pull request that sends, stores, logs, or derives a seed, a private key, or a KEK in plaintext in this service is
-rejected, as is one that lets this service decrypt a stored ciphertext or lowers the strength floor of that document.
+The OPAQUE server setup of the password method (OPRF seed, server key-exchange key pair, fake key pair) is this
+service's own secret, not a key of a wallet: it is kept in the service's environment, never in the database, an export,
+or a backup, and it is never a key that opens a slot.
+
+A pull request that sends, stores, logs, or derives a wallet seed, a wallet or passkey private key, or a KEK in
+plaintext in this service is rejected, as is one that lets this service decrypt a stored ciphertext or lowers the
+strength floor of that document.

@@ -41,8 +41,9 @@ the slot name enter the associated data of the encryption), so a ciphertext cann
   Argon2id as key stretching, implemented with [`@serenity-kit/opaque`](https://github.com/serenity-kit/opaque) on the
   device and in this service (it runs in Node). The password never leaves the device; the service stores the OPAQUE
   registration record only, and the export key that yields the KEK is known only to the device after a successful
-  login. The OPAQUE server setup (OPRF seed and server keys) is a secret of the service's environment, never in the
-  database, an export, or a backup, so a copy of the database alone allows no offline guess. Unknown handles get the
+  login. The OPAQUE server setup (OPRF seed, server key-exchange key pair, fake key pair) is the service's own secret,
+  not a key of a wallet: it is kept in the service's environment, never in the database, an export, or a backup, and it
+  is never a key that opens a slot. A copy of the database alone therefore allows no offline guess. Unknown handles get the
   fake answer of RFC 9807 §10.9, so a login does not tell whether a wallet exists.
 - **Passphrase for a passkey without PRF.** A passkey that gives no PRF output still signs in; the device then asks for
   a passphrase, registered with OPAQUE under that passkey's credential. The device shows one plain, non-blocking notice
@@ -51,9 +52,14 @@ the slot name enter the associated data of the encryption), so a ciphertext cann
   the existing address-signature login); opening the seed always needs the X25519 half, because a signature key alone
   cannot open a slot.
 
-Adding, replacing, or removing a method needs the opened seed on the device (only it can make a new slot) and a proof
-made with the opened secret that the service checks before it stores the slot. No server path can grant decryption.
-The last sign-in method of a wallet cannot be removed.
+Changing the methods of a wallet:
+
+- **Adding or replacing a slot** needs the opened seed on the device (only it can make a slot) and a proof made with the
+  opened seed, which the service checks before it stores the slot. No server path can grant decryption.
+- **Every add, replace, or remove** needs a fresh proof of a method of the wallet: a sign-in that finished at most
+  300 s ago, or a proof ceremony
+  ([ADR-563 §7.2](https://github.com/DFXswiss/agent/blob/develop/docs/platform/adr/563-one-account-model.md)).
+- **Removal** deletes the method's slot and record; the last sign-in method of a wallet cannot be removed.
 
 ## Domain prefix
 
@@ -96,5 +102,7 @@ identifier and evaluates no existing record, so it is no guessing oracle.
 ## What this service stores and sees
 
 Stored: the slot ciphertexts, the OPAQUE registration records, the handles (in clear), the public halves of keys and
-passkeys, and the proofs that came with each slot. Never stored, logged, or received: a seed, a private key, a password,
-a passphrase, a PRF output, an OPAQUE export key, or a KEK.
+passkeys, and the proofs that came with each slot. Never stored, logged, or received: a wallet seed, a wallet private
+key (any key derived from the seed), a passkey private key, a password, a passphrase, a PRF output, an OPAQUE export
+key, or a KEK. For the sign-in methods this service holds only its own OPAQUE server setup, in its environment
+(section "Slots"); it opens no slot.
