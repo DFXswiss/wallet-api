@@ -1,4 +1,5 @@
 import { WALLET_API_VERSION } from '../../outbound/http-transport';
+import { PriceAccess, isAllowedPriceUrl } from './price-config';
 
 /** The sync service names itself; some sources (CoinGecko, for one) refuse requests without a User-Agent. */
 export const SYNC_USER_AGENT = `DFX-wallet-sync/${WALLET_API_VERSION} (+https://dfx.swiss)`;
@@ -6,8 +7,8 @@ export const SYNC_USER_AGENT = `DFX-wallet-sync/${WALLET_API_VERSION} (+https://
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
 /**
- * A GET of a JSON document from a configured source: only to a listed host, no redirect, a time limit, and a size
- * limit on the body. Anything else is an error, which the job records in `sync_job_state`.
+ * A GET of a JSON document from a configured source: only to a listed HTTPS host or the price proxy, no redirect, a
+ * time limit, and a size limit on the body. Anything else is an error, which the job records in `sync_job_state`.
  */
 export class HttpJsonClient {
   constructor(
@@ -15,9 +16,9 @@ export class HttpJsonClient {
     private readonly timeoutMs = 15_000,
   ) {}
 
-  async getJson(url: URL, hosts: ReadonlySet<string>, maxBytes: number): Promise<unknown> {
-    if (url.protocol !== 'https:' || !hosts.has(url.hostname.toLowerCase())) {
-      throw new Error(`refused request to ${url.hostname}: not a listed HTTPS host`);
+  async getJson(url: URL, access: PriceAccess, maxBytes: number): Promise<unknown> {
+    if (!isAllowedPriceUrl(url, access)) {
+      throw new Error(`refused request to ${url.hostname}: neither a listed HTTPS host nor the price proxy`);
     }
     const response = await this.fetchImpl(url.toString(), {
       method: 'GET',

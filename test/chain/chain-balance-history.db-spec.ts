@@ -6,7 +6,7 @@ import { ChainStore } from '../../src/bitcoin/chain/chain.store';
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../../src/bitcoin/bitcoin-limits';
 import { readSnapshot } from '../../src/database/read-snapshot';
 import { freshSchema } from '../sync/support/database';
-import { testAccount } from '../sync/support/chain-fixtures';
+import { fixtureAccountKeySql, testAccount } from '../sync/support/chain-fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000d1';
 const NOW = 1_800_000_000;
@@ -193,8 +193,8 @@ describe('POST balance-history from the database (step 5)', () => {
     await prices([[NOW - DAY, 50_000]]);
     expect(await failure(history({}))).toBe('404 DescriptorNotRegistered');
     const [descriptor] = await source.query(
-      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor")
-       VALUES ('BitcoinRegtest', $1, $2) RETURNING "id"`,
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+       VALUES ('BitcoinRegtest', $1, $2, ${fixtureAccountKeySql('$2')}) RETURNING "id"`,
       [ACCOUNT, account.descriptor],
     );
     await source.query(

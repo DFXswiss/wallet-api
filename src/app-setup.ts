@@ -1,6 +1,6 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
-import { json, urlencoded } from 'express';
+import { json } from 'express';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from './common/wallet-exception.filter';
 import { configureCors } from './config/cors';
 import { WalletEnvironment } from './config/environment';
@@ -15,8 +15,9 @@ export function configureWalletApp(
   passkeyOrigin: string | undefined,
 ): void {
   configureCors(app, environment, passkeyOrigin);
+  // JSON is the only body format of the API. There is deliberately no form (urlencoded) parser: no route takes form
+  // bodies, and parsing deeply nested form keys before routing blocked the event loop for seconds.
   app.use(json({ limit: '1mb' }));
-  app.use(urlencoded({ extended: true, limit: '1mb' }));
   const filter = new WalletExceptionFilter();
   app.use(walletParserErrorMiddleware(filter));
   app.setGlobalPrefix('v1');
