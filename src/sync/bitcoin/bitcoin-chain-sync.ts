@@ -645,9 +645,9 @@ export class BitcoinChainSync {
 
   /**
    * Addresses on probation (never synced, or failed and out of quarantine), at most `PROBE_BATCH`, one after the other
-   * on the probe connection; a timeout closes it and ends the pass, also when it reconnects meanwhile. An address that syncs is confirmed and subscribed
-   * on the address connection. An address that is no address of this network is marked as an error
-   * and left out; it never stops the others.
+   * on the probe connection; a timeout closes it and ends the pass, also when it reconnects meanwhile. An address that
+   * syncs is confirmed and subscribed on the address connection. An address that is no address of this network is
+   * marked as an error and left out; it never stops the others.
    */
   private async probeAddresses(): Promise<boolean> {
     const rows: WatchedAddress[] = [];

@@ -1470,6 +1470,53 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect(disconnects('probe')).toBe(1);
     });
 
+    it('keeps the request cursor when a requested read timed out, even when the connection is back by then', async () => {
+      const ACCOUNT = '00000000-0000-4000-8000-0000000000a4';
+      await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1) ON CONFLICT DO NOTHING`, [ACCOUNT]);
+      await connectAll();
+      const [first, second] = [account.address(0, 1), account.address(0, 2)];
+      await insertAddresses(first, second);
+      await split.syncAddresses();
+      expect(addressConnection.isSubscribed(hashOf(0, 1)) && addressConnection.isSubscribed(hashOf(0, 2))).toBe(true);
+      // The first one is read first (synced longest ago) and times out; an account asks for both.
+      await source.query(
+        `UPDATE "btc_watched_address" SET "synced_at" = now() - interval '1 minute' WHERE "address" = $1`,
+        [first],
+      );
+      for (const address of [first, second]) {
+        await source.query(
+          `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address") VALUES ('BitcoinRegtest', $1, $2)`,
+          [ACCOUNT, address],
+        );
+      }
+      slow(hashOf(0, 1));
+      // The control request of the failure answers only after the address connection has reconnected.
+      const control = mock.handlers['blockchain.transaction.id_from_pos'];
+      mock.handlers['blockchain.transaction.id_from_pos'] = (params, socket) =>
+        new Promise((resolve) => setTimeout(() => resolve(control(params, socket)), TIMEOUT / 2));
+      // The pass sees the database time twice the cursor margin on, so a cursor it moved would pass both requests.
+      const requestedSinceSync = BitcoinStore.prototype.requestedSinceSync;
+      const later = jest.spyOn(BitcoinStore.prototype, 'requestedSinceSync').mockImplementation(async function (
+        this: BitcoinStore,
+        since: Date | null,
+      ) {
+        const answer = await requestedSinceSync.call(this, since);
+        return { ...answer, now: new Date(answer.now.getTime() + 2 * REQUEST_CURSOR_MARGIN_MS) };
+      });
+      try {
+        await split.syncAddresses();
+      } finally {
+        later.mockRestore();
+      }
+      expect(addressConnection.connected).toBe(true);
+      expect(disconnects('addresses')).toBe(1);
+      expect(historyReads(hashOf(0, 2))).toBe(1);
+      // The next run still reads the second request, which the cut pass left.
+      mock.handlers['blockchain.transaction.id_from_pos'] = control;
+      await split.syncAddresses();
+      expect(historyReads(hashOf(0, 2))).toBe(2);
+    });
+
     it('leaves the addresses on probation for a later run while the probe connection is down', async () => {
       await connectAll();
       await probeConnection.stop();
