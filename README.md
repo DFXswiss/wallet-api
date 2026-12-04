@@ -270,17 +270,8 @@ RP ids and origin hosts are compared exactly, in lower case and without a traili
 The stg and dev hosts are not under `app.dfx.swiss`, so script on them cannot claim the production RP id. The former
 hosts `stg.app.dfx.swiss` and `dev.app.dfx.swiss` are under `app.dfx.swiss` and are accepted in no environment.
 
-Session tokens are HMAC-signed JWTs with issuer `wallet-api`, audience `wallet`, and a 12-hour lifetime. Each token
-has a row in `wallet_session` (its `jti`, issued and expiry time and `revoked_at`, all in database time); a session
-route accepts a token only while that row belongs to the token's account, is not ended and has not expired. A token
-without such a row (also one issued before the table existed) answers 401 `SessionInvalid`. A sign-in deletes the
-expired rows of its account.
-
-`POST /v1/wallet/logout` signs out: it needs a session, takes no body and answers 204. It ends exactly the session of
-its bearer token (`revoked_at = now()`); the account's other sessions stay open, and no request can name another
-session. A second sign-out of the same token answers 401 `SessionInvalid`.
-
-Revoking a credential locks that row before the clock is read. The same timestamp invalidates tokens issued in that second or
+Session tokens are HMAC-signed JWTs with issuer `wallet-api`, audience `wallet`, and a 12-hour lifetime. Revoking a
+credential locks that row before the clock is read. The same timestamp invalidates tokens issued in that second or
 earlier. A successful finish deletes the challenge. Storing a challenge deletes expired rows. A challenge lives 5
 minutes: the WebAuthn timeout of 60 seconds is only a hint to the browser, and a platform passkey sheet may stay open
 longer. Each limit on live challenges refuses the insert with 429 `ChallengeRateLimited` (`{ statusCode, code,
@@ -333,8 +324,17 @@ The cost under the challenge lock: below a full pool a begin only counts the liv
 at 10,000 rows on Postgres 16); at a full pool one statement also groups them by bucket (about 3.5 ms). The index
 `IDX_passkey_challenge_pool` on purpose, bucket and expiry serves both once the table is larger than the pools.
 
-Revoking a credential ends every session of the account; signing out (`POST /v1/wallet/logout`, above) ends one
-session. One revocation needs one challenge, and 5 per session allow
+Each session token has a row in `wallet_session` (its `jti`, issued and expiry time and `revoked_at`, all in database
+time); a session route accepts a token only while that row belongs to the token's account, is not ended and has not
+expired. A token without such a row (also one issued before the table existed) answers 401 `SessionInvalid`. A sign-in
+deletes the expired rows of its account.
+
+`POST /v1/wallet/logout` signs out: it needs a session, takes no body and answers 204. It ends exactly the session of
+its bearer token (`revoked_at = now()`); the account's other sessions stay open, and no request can name another
+session. A second sign-out of the same token answers 401 `SessionInvalid`.
+
+Revoking a credential ends every session of the account; signing out ends one session. One revocation needs one
+challenge, and 5 per session allow
 retries. A revoke challenge belongs to its account and to the session that began it (`passkey_challenge.session_key`,
 the SHA-256 of the session token); a sixth begin of the same session replaces that session's oldest challenge. From
 the client and network of the replaced challenge it is never refused; from another client or network it adds a row
