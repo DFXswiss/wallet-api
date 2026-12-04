@@ -47,14 +47,27 @@ export type DescriptorRegistration = {
 const number = (value: unknown): number => Number(value);
 const nullableNumber = (value: unknown): number | null => (value === null ? null : Number(value));
 
+/** The answer of a request for one address; `fresh` when the account had no current request of it before. */
+export type RequestedAddress = { address: string; status: AddressRow['status']; fresh: boolean };
+
+/**
+ * SQL: `address` (a column) is an address of the account's own registered descriptors, derived by the sync service;
+ * `$1` is the blockchain, `$2` the wallet account.
+ */
+const ownDescriptorAddress = (address: string) => `EXISTS (
+  SELECT 1 FROM "btc_watched_address" w JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
+  WHERE w."blockchain" = $1 AND w."address" = ${address} AND d."wallet_account_id" = $2)`;
+
 /**
  * Asks the sync service to watch the addresses, inside the caller's transaction: a new address is added as `pending`
  * for the wallet account, a known one is marked requested again; answers the status of each. Answers `undefined` and
- * writes nothing when the new addresses would take the account over `cap` addresses of the blockchain requested within
- * the last `REQUESTED_ADDRESSES_WINDOW_DAYS` (counted from the last request; addresses of registered descriptors are not counted). The count
- * runs under a lock of the account, and the rows are
- * written in address order, so overlapping requests cannot deadlock. `account`, `balance-history`, and `prepare` share
- * it.
+ * writes nothing when the account's new requests would take it over `cap` addresses of the blockchain requested within
+ * the last `REQUESTED_ADDRESSES_WINDOW_DAYS` (counted from the last request). The count is the account's own
+ * (`btc_address_request`): every address it asks for counts, whether or not another account or a descriptor has it
+ * watched already; only the addresses of its own registered descriptors do not count. So neither the refusal nor the
+ * status tells whether someone else watches an address: an address the account asks for the first time (`fresh`) is
+ * answered `pending`, whatever its row holds. The count runs under a lock of the account, and the rows are written in
+ * address order, so overlapping requests cannot deadlock. `account`, `balance-history`, and `prepare` share it.
  */
 export async function requestWatchedAddresses(
   runner: Queryable,
@@ -62,33 +75,54 @@ export async function requestWatchedAddresses(
   walletAccountId: string,
   addresses: readonly string[],
   cap: number,
-): Promise<{ address: string; status: AddressRow['status'] }[] | undefined> {
+): Promise<RequestedAddress[] | undefined> {
   const sorted = [...addresses].sort();
   await runner.query(`SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text || ':' || $3::text))`, [
     CHAIN_REQUEST_ADVISORY_LOCK,
     blockchain,
     walletAccountId,
   ]);
-  const [counts] = await runner.query(
-    `SELECT
-       (SELECT count(*) FROM "btc_watched_address"
-        WHERE "blockchain" = $1 AND "wallet_account_id" = $2 AND "descriptor_id" IS NULL
-          AND COALESCE("last_requested_at", "first_requested_at") > now() - make_interval(days => $4::int)) AS "requested",
-       (SELECT count(*) FROM unnest($3::text[]) AS a(address)
-        WHERE NOT EXISTS (SELECT 1 FROM "btc_watched_address" w
-                          WHERE w."blockchain" = $1 AND w."address" = a.address)) AS "unknown"`,
+  /** SQL: `r` is a current request of the account; `days` names the parameter of the window. */
+  const current = (days: string) => `r."blockchain" = $1 AND r."wallet_account_id" = $2
+    AND r."last_requested_at" > now() - make_interval(days => ${days}::int)`;
+  const fresh: { address: string }[] = await runner.query(
+    `SELECT a."address" FROM unnest($3::text[]) AS a("address")
+     WHERE NOT ${ownDescriptorAddress('a."address"')}
+       AND NOT EXISTS (SELECT 1 FROM "btc_address_request" r WHERE ${current('$4')} AND r."address" = a."address")`,
     [blockchain, walletAccountId, sorted, REQUESTED_ADDRESSES_WINDOW_DAYS],
   );
-  if (number(counts.unknown) > 0 && number(counts.requested) + number(counts.unknown) > cap) {
-    return undefined;
+  if (fresh.length > 0) {
+    const [counts] = await runner.query(
+      `SELECT count(*) AS "requested" FROM "btc_address_request" r
+       WHERE ${current('$3')} AND NOT ${ownDescriptorAddress('r."address"')}`,
+      [blockchain, walletAccountId, REQUESTED_ADDRESSES_WINDOW_DAYS],
+    );
+    if (number(counts.requested) + fresh.length > cap) {
+      return undefined;
+    }
   }
-  return runner.query(
+  await runner.query(
+    `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+       "last_requested_at")
+     SELECT $1, $2, a."address", now(), now() FROM unnest($3::text[]) AS a("address")
+     WHERE NOT ${ownDescriptorAddress('a."address"')}
+     ORDER BY a."address"
+     ON CONFLICT ("blockchain", "wallet_account_id", "address") DO UPDATE SET "last_requested_at" = now()`,
+    [blockchain, walletAccountId, sorted],
+  );
+  const rows: { address: string; status: AddressRow['status'] }[] = await runner.query(
     `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "first_requested_at",
        "last_requested_at")
      SELECT $1, address, $2, now(), now() FROM unnest($3::text[]) AS address ORDER BY address
      ON CONFLICT ("blockchain", "address") DO UPDATE SET "last_requested_at" = now()
      RETURNING "address", "status"`,
     [blockchain, walletAccountId, sorted],
+  );
+  const isFresh = new Set(fresh.map((row) => row.address));
+  return rows.map((row) =>
+    isFresh.has(row.address)
+      ? { address: row.address, status: 'pending', fresh: true }
+      : { address: row.address, status: row.status, fresh: false },
   );
 }
 
@@ -134,20 +168,22 @@ export class ChainStore {
 
   /**
    * Asks the sync service to watch the addresses: a new one is added as `pending` for the wallet account; a known one is
-   * marked requested again. Answers false and writes nothing when the new addresses would take the wallet account
-   * over `cap` requested addresses of the blockchain. The only write of the account and balance-history routes. The
-   * rows are written in address order, so two requests with the same addresses never wait on each other in a circle.
+   * marked requested again. Answers the addresses the account asked for the first time (`fresh`, answered as not
+   * synced yet whatever their rows hold), or `undefined` and writes nothing when the new requests would take the wallet
+   * account over `cap` requested addresses of the blockchain. The only write of the account and balance-history routes.
+   * The rows are written in address order, so two requests with the same addresses never wait on each other in a
+   * circle.
    */
   async requestAddresses(
     blockchain: string,
     walletAccountId: string,
     addresses: readonly string[],
     cap: number,
-  ): Promise<boolean> {
+  ): Promise<Set<string> | undefined> {
     const rows = await this.dataSource().transaction((manager) =>
       requestWatchedAddresses(manager, blockchain, walletAccountId, addresses, cap),
     );
-    return rows !== undefined;
+    return rows && new Set(rows.filter((row) => row.fresh).map((row) => row.address));
   }
 
   /** The addresses of the wallet account's registered descriptors, in derivation order. */

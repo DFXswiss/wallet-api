@@ -19,6 +19,7 @@ import {
   deriveAddress,
   parseWalletDescriptor,
 } from '../../bitcoin/chain/wallet-descriptor';
+import { REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
 import type { HealthCheck } from '../health-server';
 
 /** The part of the Electrum connection the sync uses. */
@@ -27,8 +28,23 @@ export type ElectrumApi = {
   readonly tip: { height: number; hex: string } | undefined;
   request<T>(method: string, params?: readonly unknown[]): Promise<T>;
   subscribe(scripthashes: readonly string[]): Promise<Map<string, string | null>>;
+  unsubscribe(scripthashes: readonly string[]): Promise<void>;
   isSubscribed(scripthash: string): boolean;
 };
+
+/**
+ * Longest history (entries of `blockchain.scripthash.get_history`) of a requested address without descriptor that the
+ * sync follows. Anyone can ask to watch any address, and every status change of an address reads and writes its whole
+ * history under the lock of the blockchain; a longer one is marked `HISTORY_TOO_LONG`, unsubscribed, and not read
+ * again. The addresses of registered descriptors are always followed.
+ */
+export const MAX_REQUESTED_ADDRESS_HISTORY = 5_000;
+
+/** How often the address job stops watching requested addresses nobody asked for within the request window. */
+export const EXPIRE_INTERVAL_MS = 60 * 60 * 1000;
+
+/** A requested address whose history is longer than {@link MAX_REQUESTED_ADDRESS_HISTORY}. */
+class HistoryTooLong extends Error {}
 
 export type ChainSyncSettings = { gapLimit: number; reorgDepth: number; maxIndexLag: number };
 
@@ -45,6 +61,7 @@ export const ELECTRUM_METHODS = [
   'blockchain.block.headers',
   'blockchain.estimatefee',
   'blockchain.scripthash.subscribe',
+  'blockchain.scripthash.unsubscribe',
   'blockchain.scripthash.get_history',
   'blockchain.scripthash.listunspent',
   'blockchain.transaction.get',
@@ -97,6 +114,8 @@ export class BitcoinChainSync {
   private readonly notified = new Map<string, string | null>();
   private readonly descriptors = new Map<string, WalletDescriptor>();
   private loadedAll = false;
+  /** Unix milliseconds of the next expiry of requested addresses (`expireRequested`); the first run expires. */
+  private nextExpiry = 0;
   private index: { indexHeight: number; nodeHeight: number | null; lagBlocks: number | null } | undefined;
   private readonly lock = new Mutex();
 
@@ -313,6 +332,7 @@ export class BitcoinChainSync {
       if (!this.electrum.connected) {
         throw new Error(`${this.blockchain} Electrum not connected`);
       }
+      await this.expireRequested();
       let failed = 0;
       for (let round = 0; round < MAX_GAP_ROUNDS; round++) {
         await this.extendGaps();
@@ -335,6 +355,23 @@ export class BitcoinChainSync {
         throw new Error(`${failed} address(es) of ${this.blockchain} failed to sync`);
       }
     });
+  }
+
+  /**
+   * At most every {@link EXPIRE_INTERVAL_MS}: stops watching the addresses without descriptor that nobody asked for
+   * within `REQUESTED_ADDRESSES_WINDOW_DAYS` (rows and expired requests deleted, scripthashes unsubscribed).
+   */
+  private async expireRequested(): Promise<void> {
+    const now = Date.now();
+    if (now < this.nextExpiry) {
+      return;
+    }
+    const scripthashes = await this.store.expireRequested(REQUESTED_ADDRESSES_WINDOW_DAYS);
+    this.nextExpiry = now + EXPIRE_INTERVAL_MS;
+    if (scripthashes.length > 0) {
+      await this.electrum.unsubscribe(scripthashes);
+      this.log.info('requested addresses expired', { blockchain: this.blockchain, addresses: scripthashes.length });
+    }
   }
 
   private async syncChangedAddresses(): Promise<{ failed: number; descriptorUsed: boolean }> {
@@ -395,12 +432,21 @@ export class BitcoinChainSync {
         (statuses.has(row.scripthash as string) && statuses.get(row.scripthash as string) !== row.electrumStatus),
     );
     let failed = 0;
+    let refused = 0;
     let descriptorUsed = false;
     for (const row of changed) {
       try {
         const used = await this.syncAddress(row);
         descriptorUsed ||= used && row.descriptorId !== null;
       } catch (error) {
+        if (error instanceof HistoryTooLong) {
+          // Not a failure of the run: the address is left out until a descriptor derives it.
+          refused++;
+          this.log.warn('address refused', { blockchain: this.blockchain, reason: 'history too long' });
+          await this.store.markHistoryTooLong(row.address);
+          await this.electrum.unsubscribe([row.scripthash as string]);
+          continue;
+        }
         failed++;
         this.log.warn('address sync failed', { blockchain: this.blockchain, error });
         await this.store.markAddressError(row.address, error);
@@ -413,8 +459,16 @@ export class BitcoinChainSync {
         ...this.labels,
         result: 'ok',
       },
-      changed.length - failed,
+      changed.length - failed - refused,
     );
+    if (refused > 0) {
+      this.metrics.inc(
+        'wallet_sync_bitcoin_address_syncs_total',
+        'Address syncs by result.',
+        { ...this.labels, result: 'history_too_long' },
+        refused,
+      );
+    }
     if (failed > 0) {
       this.metrics.inc(
         'wallet_sync_bitcoin_address_syncs_total',
@@ -434,6 +488,10 @@ export class BitcoinChainSync {
       this.electrum.request<HistoryItem[]>('blockchain.scripthash.get_history', [hash]),
       this.electrum.request<Unspent[]>('blockchain.scripthash.listunspent', [hash]),
     ]);
+    if (row.descriptorId === null && history.length > MAX_REQUESTED_ADDRESS_HISTORY) {
+      // Before any transaction is read or written.
+      throw new HistoryTooLong();
+    }
     // Connected, so the server's tip is known.
     const tipHeight = (this.electrum.tip as { height: number }).height;
     const txids = [...new Set(history.map((item) => item.tx_hash))];

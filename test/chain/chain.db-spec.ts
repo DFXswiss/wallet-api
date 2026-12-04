@@ -56,11 +56,20 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
   beforeEach(async () => {
     await source.query(
       'TRUNCATE "btc_utxo", "btc_address_transaction", "btc_transaction", "btc_watched_address", ' +
-        '"btc_wallet_descriptor", "btc_chain_tip", "btc_fee_estimate", "btc_outgoing_transaction"',
+        '"btc_wallet_descriptor", "btc_chain_tip", "btc_fee_estimate", "btc_outgoing_transaction", ' +
+        '"btc_address_request"',
     );
     environment = 'loc';
     service = build();
   });
+
+  /** The account asked for the address before (an address asked for the first time is answered as syncing). */
+  const requested = (address: string, walletAccountId = ACCOUNT) =>
+    source.query(
+      `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address")
+       VALUES ('BitcoinRegtest', $1, $2)`,
+      [walletAccountId, address],
+    );
 
   const tip = (height: number, nodeHeight: number | null) =>
     source.query(
@@ -137,6 +146,16 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
                 ('BitcoinRegtest', $3, 0, $2, 7, '00', 101, $1, now())`,
         [funding.txid, A, 'ef'.repeat(32)],
       );
+      // Another account watches A; this account asks for it the first time: answered as if nobody watched it.
+      const first = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A], historyLimit: 10 });
+      expect(first).toMatchObject({
+        balance: { confirmed: 0, unconfirmed: 0, total: 0 },
+        addresses: [{ address: A, syncing: true, txCount: 0 }],
+        utxos: [],
+        history: [],
+        complete: false,
+        syncedAt: null,
+      });
       const view = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A], historyLimit: 10 });
       expect(view).toMatchObject({
         balance: { confirmed: 5_000, unconfirmed: 0, total: 5_000 },
@@ -163,6 +182,7 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
          VALUES ('BitcoinRegtest', $1, $2, 'synced', now(), 101, 6000, 'x')`,
         [A, ACCOUNT],
       );
+      await requested(A);
       const [queued, broadcast, rejected, free] = ['a1', 'b2', 'c3', 'd4'].map((byte) => byte.repeat(32));
       await source.query(
         `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height",
@@ -403,12 +423,18 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
 
   describe('requested addresses', () => {
     /** Fills the account up to `count` requested addresses of BitcoinRegtest (placeholders, never synced). */
-    const fill = (count: number) =>
+    const fill = (count: number, walletAccountId = ACCOUNT) =>
       source.query(
-        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id")
+        `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id")
          SELECT 'BitcoinRegtest', 'placeholder-' || n, $1 FROM generate_series(1, $2::int) AS n`,
-        [ACCOUNT, count],
+        [walletAccountId, count],
       );
+    const requests = async (walletAccountId = ACCOUNT) =>
+      (
+        await source.query(`SELECT count(*)::int AS "n" FROM "btc_address_request" WHERE "wallet_account_id" = $1`, [
+          walletAccountId,
+        ])
+      )[0].n;
 
     it(`caps the addresses an account may request at ${MAX_REQUESTED_ADDRESSES_PER_ACCOUNT}`, async () => {
       await tip(100, 100);
@@ -417,17 +443,54 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A, B] }))).toBe(
         '409 TooManyAddresses',
       );
-      expect(await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address"`)).toEqual([
-        { n: MAX_REQUESTED_ADDRESSES_PER_ACCOUNT - 1 },
-      ]);
-      // One more fits, and a known address is always answered.
+      expect(await requests()).toBe(MAX_REQUESTED_ADDRESSES_PER_ACCOUNT - 1);
+      expect(await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address"`)).toEqual([{ n: 0 }]);
+      // One more fits, and an address the account asked for is always answered.
       await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A] });
       await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A] });
-      // Another account is not limited by it; an address another account requested counts for that one only.
+      expect(await requests()).toBe(MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+      // Another account is not limited by it; its requests count for it alone.
       await service.account(OTHER_ACCOUNT, 'BitcoinRegtest', { addresses: [A, B] });
-      expect(await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address"`)).toEqual([
-        { n: MAX_REQUESTED_ADDRESSES_PER_ACCOUNT + 1 },
-      ]);
+      expect(await requests(OTHER_ACCOUNT)).toBe(2);
+      expect(await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address"`)).toEqual([{ n: 2 }]);
+    });
+
+    it('answers the same for an address someone else watches as for one nobody watches', async () => {
+      await tip(100, 100);
+      // A is watched for another account (synced), B for nobody.
+      await service.account(OTHER_ACCOUNT, 'BitcoinRegtest', { addresses: [A] });
+      await source.query(`UPDATE "btc_watched_address" SET "status" = 'synced', "scripthash" = 'x'`);
+      // Below the cap: both are new to this account and answered alike, as syncing.
+      const below = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A, B] });
+      expect(below.addresses.map((entry) => entry.syncing)).toEqual([true, true]);
+      // At the cap: both are refused alike, every time, and nothing is written.
+      await source.query(`TRUNCATE "btc_address_request"`);
+      await fill(MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+      for (const address of [A, B, A]) {
+        expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [address] }))).toBe(
+          '409 TooManyAddresses',
+        );
+      }
+      expect(await requests()).toBe(MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+    });
+
+    it("does not count the addresses of the account's own descriptors", async () => {
+      await tip(100, 100);
+      const registered = await service.registerDescriptor(ACCOUNT, 'BitcoinRegtest', account.descriptor);
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index",
+           "status", "scripthash")
+         VALUES ('BitcoinRegtest', $1, $2, 0, 0, 'synced', 'x')`,
+        [A, registered.descriptorId],
+      );
+      await fill(MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+      const view = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A] });
+      expect(view.addresses).toEqual([expect.objectContaining({ address: A, syncing: false })]);
+      expect(await requests()).toBe(MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+      // For another account it is an address like any other: counted, and new to it.
+      const other = await service.account(OTHER_ACCOUNT, 'BitcoinRegtest', { addresses: [A] });
+      expect(other.addresses[0].syncing).toBe(true);
+      expect(await requests(OTHER_ACCOUNT)).toBe(1);
     });
 
     it(`counts an address for ${REQUESTED_ADDRESSES_WINDOW_DAYS} days from its last request`, async () => {
@@ -439,7 +502,7 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       // One address the wallet stopped asking for leaves the count after the window (its last request decides, also
       // when it was first requested recently): the account is not locked out.
       await source.query(
-        `UPDATE "btc_watched_address" SET "last_requested_at" = now() - make_interval(days => $1::int + 1)
+        `UPDATE "btc_address_request" SET "last_requested_at" = now() - make_interval(days => $1::int + 1)
          WHERE "address" = 'placeholder-1'`,
         [REQUESTED_ADDRESSES_WINDOW_DAYS],
       );
@@ -451,13 +514,15 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [B] }))).toBe(
         '409 TooManyAddresses',
       );
-      // Without a last request, the first request counts.
+      // An expired request of its own is new again: asking for it renews it once there is room.
       await source.query(
-        `UPDATE "btc_watched_address" SET "first_requested_at" = now() - make_interval(days => $1::int + 1)
-         WHERE "address" = 'placeholder-2'`,
-        [REQUESTED_ADDRESSES_WINDOW_DAYS],
+        `UPDATE "btc_address_request" SET "last_requested_at" = now() - make_interval(days => $1::int + 1)
+         WHERE "address" IN ('placeholder-2', $2)`,
+        [REQUESTED_ADDRESSES_WINDOW_DAYS, A],
       );
-      await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [B] });
+      const view = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A] });
+      expect(view.addresses[0].syncing).toBe(true);
+      expect(await requests()).toBe(MAX_REQUESTED_ADDRESSES_PER_ACCOUNT + 1);
     });
 
     it('reads only the newest transactions up to the history limit', async () => {
@@ -467,6 +532,7 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
          VALUES ('BitcoinRegtest', $1, $2, 'synced', 'x')`,
         [A, ACCOUNT],
       );
+      await requested(A);
       const txids = ['a1', 'b2', 'c3'].map((byte) => byte.repeat(32));
       for (const [index, txid] of txids.entries()) {
         await source.query(

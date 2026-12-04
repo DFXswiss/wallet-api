@@ -118,6 +118,35 @@ export class ElectrumConnection {
     return statuses;
   }
 
+  /**
+   * Stops watching the scripthashes: they are no longer subscribed after a reconnect, and the server is asked to stop
+   * sending their notifications (`blockchain.scripthash.unsubscribe`, protocol 1.4.2). Its answer is not needed: a
+   * server without the method keeps notifying until the next reconnect, and the sync ignores scripthashes it does not
+   * watch.
+   */
+  async unsubscribe(scripthashes: readonly string[]): Promise<void> {
+    scripthashes.forEach((scripthash) => {
+      this.wanted.delete(scripthash);
+      this.subscriptions.delete(scripthash);
+    });
+    this.metrics.set(
+      'wallet_sync_electrum_subscriptions',
+      'Scripthashes subscribed at the Electrum server.',
+      { blockchain: this.blockchain },
+      this.subscriptions.size,
+    );
+    const client = this.client;
+    if (!client) {
+      return;
+    }
+    for (let start = 0; start < scripthashes.length; start += RESUBSCRIBE_BATCH) {
+      const batch = scripthashes.slice(start, start + RESUBSCRIBE_BATCH);
+      await Promise.allSettled(
+        batch.map((scripthash) => client.request('blockchain.scripthash.unsubscribe', [scripthash])),
+      );
+    }
+  }
+
   /** Subscribes in batches; only the confirmed scripthashes count as subscribed. */
   private async subscribeOn(
     client: ElectrumClient,

@@ -417,10 +417,15 @@ blockchain).
 Request: `{ "addresses"?: string[1..50], "historyLimit"?: 1..100 }` (default 50). Without `addresses` the account
 answers from the addresses of the registered descriptors (`POST descriptor`). Duplicate addresses (also the same
 bech32 address in upper and lower case) are merged. Given addresses the sync service does not watch yet are added
-for it and answered as `syncing` with no balance; their data follows within seconds. A wallet account may have at
-most 1000 such addresses per blockchain requested within the last 30 days (counted from each address's last request;
-addresses of registered descriptors are not counted); new ones beyond answer 409 `TooManyAddresses` and are not
-added. An address the wallet no longer asks for leaves the count after 30 days. Everything of the answer, `outgoing` included, is read in one
+for it. An address the wallet account asks for the first time (or again after 30 days) is answered as `syncing` with
+no balance, whether or not the service already watches it for someone else; its data follows with the next request,
+within seconds for a new one. A wallet account may have at most 1000 such addresses per blockchain requested within
+the last 30 days (counted from each address's last request by this account, whoever else watches it; the addresses of
+its own registered descriptors are not counted); new ones beyond answer 409 `TooManyAddresses` and are not added. An
+address the wallet no longer asks for leaves the count after 30 days, and the sync service stops watching an address
+without descriptor that no account asked for within 30 days. An address without descriptor with more than 5000
+transactions is not followed (it stays `syncing`); the addresses of registered descriptors always are. Everything of
+the answer, `outgoing` included, is read in one
 read-only snapshot of the database, so balances, outputs, history, and tip are of one moment. Response 200:
 
 - `balance`: `{ confirmed, unconfirmed, total }`. `unconfirmed` is negative while a spend is in the mempool.
@@ -457,8 +462,8 @@ Errors:
 - 400 `HistoryLimitInvalid`: `historyLimit` not an integer from 1 to 100 (for example `0`, `101`, `1.5`).
 - 404 `DescriptorNotRegistered`: no `addresses` and no registered descriptor.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
-- 409 `TooManyAddresses`: the new addresses would take the wallet account over 1000 addresses of the blockchain
-  requested within the last 30 days.
+- 409 `TooManyAddresses`: the addresses new to the wallet account would take it over 1000 addresses of the
+  blockchain it requested within the last 30 days.
 - 429 `AccountRateLimited`: the account sent 60 requests in the last minute to this instance. Every request that
   passes the session check and the JSON type check uses this budget (a sliding window kept in the memory of each
   running instance), also one that is then refused.
@@ -577,8 +582,8 @@ txid nor the outputs depend on it.
 Prepare reads only the database, which the sync service fills (docs/sync-migration-plan.md, 1.5): the unspent outputs
 of the addresses (`btc_utxo`), their previous transactions (`btc_transaction`), and, for `feeRate`, the fee estimates
 (`btc_fee_estimate`). It adds every address and `changeAddress` to the addresses the sync service watches. It answers
-409 `AccountSyncPending` while one of `addresses` is not synced yet (new, being synced again after a reorg, or failed
-last time), and 503 `ChainSyncStale` while the sync service has no chain tip of the last 60 seconds or its Electrum
+409 `AccountSyncPending` while one of `addresses` is not synced yet (new, asked for by the wallet account the first
+time, being synced again after a reorg, or failed last time), and 503 `ChainSyncStale` while the sync service has no chain tip of the last 60 seconds or its Electrum
 index is more than 2 blocks behind its node; both carry `Retry-After: 5`. Outputs that an unconfirmed transaction
 spends are not used, and neither are the inputs of an unexpired, unsubmitted prepared payment or of a submitted
 transaction that is `queued` or `broadcast`: reading the free outputs and storing the prepared payment happen in one

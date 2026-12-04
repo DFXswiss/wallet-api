@@ -72,6 +72,18 @@ export type AddressSync = {
 
 const big = (value: bigint | null) => (value === null ? null : value.toString());
 
+/**
+ * `last_error` of a requested address (without descriptor) whose history is longer than the sync service follows. It
+ * is not subscribed and not tried again; a descriptor that derives the address syncs it again.
+ */
+export const HISTORY_TOO_LONG = 'history too long';
+
+/** SQL: the row (of `table` when named) is a requested address refused for its long history (`HISTORY_TOO_LONG`). */
+const refused = (table = '') => {
+  const prefix = table ? `"${table}".` : '';
+  return `(${prefix}"status" = 'error' AND ${prefix}"last_error" = '${HISTORY_TOO_LONG}')`;
+};
+
 type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
 
 /** The Bitcoin tables of the sync service (docs/sync-migration-plan.md, 2.3), per blockchain. */
@@ -197,7 +209,7 @@ export class BitcoinStore {
 
   /**
    * Adds derived addresses and moves the descriptor's indexes, in one transaction. An address that wallet-api added
-   * before (without descriptor) is linked to the descriptor.
+   * before (without descriptor) is linked to the descriptor; one refused for its long history is synced again.
    */
   async addDerived(descriptorId: string, rows: readonly NewWatchedAddress[], next: [number, number]): Promise<void> {
     await this.db.transaction(async (tx) => {
@@ -208,7 +220,11 @@ export class BitcoinStore {
            VALUES ($1, $2, $3, $4, $5, $6, $7)
            ON CONFLICT ("blockchain", "address") DO UPDATE SET "descriptor_id" = $4, "chain" = $5,
              "derivation_index" = $6, "scripthash" = $7,
-             "wallet_account_id" = COALESCE("btc_watched_address"."wallet_account_id", $3)
+             "wallet_account_id" = COALESCE("btc_watched_address"."wallet_account_id", $3),
+             "status" = CASE WHEN ${refused('btc_watched_address')} THEN 'pending'
+               ELSE "btc_watched_address"."status" END,
+             "last_error" = CASE WHEN ${refused('btc_watched_address')} THEN NULL
+               ELSE "btc_watched_address"."last_error" END
            WHERE "btc_watched_address"."descriptor_id" IS NULL`,
           [this.blockchain, row.address, row.walletAccountId, row.descriptorId, row.chain, row.index, row.scripthash],
         );
@@ -236,12 +252,46 @@ export class BitcoinStore {
     ]);
   }
 
+  /** Watched addresses; one refused for its long history is left out (not subscribed, not synced). */
   private async addresses(where: string, params: readonly unknown[]): Promise<WatchedAddress[]> {
     return this.db.query<WatchedAddress>(
       `SELECT "address", "scripthash", "status", "electrum_status" AS "electrumStatus", "descriptor_id" AS "descriptorId"
-       FROM "btc_watched_address" WHERE "blockchain" = $1 AND (${where}) ORDER BY "first_requested_at", "address"`,
+       FROM "btc_watched_address" WHERE "blockchain" = $1 AND (${where}) AND NOT ${refused()}
+       ORDER BY "first_requested_at", "address"`,
       [this.blockchain, ...params],
     );
+  }
+
+  /** Marks a requested address whose history is too long (`HISTORY_TOO_LONG`); its rows stay as they were. */
+  async markHistoryTooLong(address: string): Promise<void> {
+    await this.db.query(
+      `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $3 WHERE "blockchain" = $1 AND "address" = $2`,
+      [this.blockchain, address, HISTORY_TOO_LONG],
+    );
+  }
+
+  /**
+   * Stops watching the addresses without descriptor that nobody asked for within `windowDays` (counted from the last
+   * request): deletes their rows (their transactions and outputs go with them) and the expired requests of the
+   * accounts, in one transaction. Answers the scripthashes of the deleted addresses, to unsubscribe them. A request of
+   * wallet-api that comes in meanwhile either renews the row first (then it stays) or adds it again (then it is new).
+   */
+  async expireRequested(windowDays: number): Promise<string[]> {
+    return this.db.transaction(async (tx) => {
+      const deleted = await tx.query<{ scripthash: string | null }>(
+        `DELETE FROM "btc_watched_address"
+         WHERE "blockchain" = $1 AND "descriptor_id" IS NULL
+           AND COALESCE("last_requested_at", "first_requested_at") < now() - make_interval(days => $2::int)
+         RETURNING "scripthash"`,
+        [this.blockchain, windowDays],
+      );
+      await tx.query(
+        `DELETE FROM "btc_address_request"
+         WHERE "blockchain" = $1 AND "last_requested_at" < now() - make_interval(days => $2::int)`,
+        [this.blockchain, windowDays],
+      );
+      return deleted.flatMap((row) => (row.scripthash === null ? [] : [row.scripthash]));
+    });
   }
 
   allAddresses(): Promise<WatchedAddress[]> {

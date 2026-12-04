@@ -47,6 +47,11 @@ export const ACCOUNT_LIMITER_MAX_ACCOUNTS = 100_000;
  * counted). Every watched address is a subscription at DFX's Electrum index, so the table cannot be filled quickly from
  * outside; a wallet with 50 addresses per request stays far below it. An address counts from its last request, so a
  * long-lived wallet is never locked out: addresses it stopped asking for leave the count after the window.
+ *
+ * The count is the account's own: every address it asked for and does not own through a registered descriptor counts,
+ * whether or not another account or a descriptor already has the address watched (`btc_address_request`), so the
+ * answer never tells whether someone else watches an address. The sync service stops watching an address without
+ * descriptor nobody asked for within the window, and deletes the expired requests.
  */
 export const MAX_REQUESTED_ADDRESSES_PER_ACCOUNT = 1_000;
 export const REQUESTED_ADDRESSES_WINDOW_DAYS = 30;

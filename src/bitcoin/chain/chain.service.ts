@@ -74,9 +74,10 @@ export class ChainService {
       throw walletError(400, 'HistoryLimitInvalid');
     }
     let given: string[] | null = null;
+    let fresh = new Set<string>();
     if (request.addresses !== undefined && request.addresses !== null) {
       given = decodeWalletAddresses(network, request.addresses).map((decoded) => decoded.address);
-      await this.requestAddresses(blockchain, walletAccountId, given);
+      fresh = await this.requestAddresses(blockchain, walletAccountId, given);
     }
     return this.store.snapshot(async (chain, db) => {
       let addresses: string[];
@@ -87,23 +88,37 @@ export class ChainService {
       } else {
         addresses = await chain.descriptorAddresses(blockchain, walletAccountId);
       }
+      // An address the account asks for the first time is answered as not synced yet, whatever its rows hold.
+      const read = addresses.filter((address) => !fresh.has(address));
       const tip = await chain.tip(blockchain);
-      const rows = await chain.addresses(blockchain, addresses);
-      const utxos = await chain.utxos(blockchain, addresses);
-      const history = await chain.history(blockchain, addresses, historyLimit + 1);
+      const rows = await chain.addresses(blockchain, read);
+      const utxos = await chain.utxos(blockchain, read);
+      const history = await chain.history(blockchain, read, historyLimit + 1);
       const extra = alongside ? await alongside(db) : undefined;
       const view = buildChainAccountView({ blockchain, addresses, tip, rows, utxos, history, historyLimit, now });
       return { ...view, alongside: extra };
     });
   }
 
-  /** Asks the sync service to watch the addresses; 409 `TooManyAddresses` beyond the cap of the wallet account. */
-  async requestAddresses(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<void> {
-    if (
-      !(await this.store.requestAddresses(blockchain, walletAccountId, addresses, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT))
-    ) {
+  /**
+   * Asks the sync service to watch the addresses and answers the ones the account asked for the first time; 409
+   * `TooManyAddresses` beyond the cap of the wallet account.
+   */
+  async requestAddresses(
+    blockchain: string,
+    walletAccountId: string,
+    addresses: readonly string[],
+  ): Promise<Set<string>> {
+    const fresh = await this.store.requestAddresses(
+      blockchain,
+      walletAccountId,
+      addresses,
+      MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+    );
+    if (!fresh) {
       throw walletError(409, 'TooManyAddresses');
     }
+    return fresh;
   }
 
   /**

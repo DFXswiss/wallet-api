@@ -1,7 +1,15 @@
 import { DataSource } from 'typeorm';
 import { BITCOIN_NETWORKS } from '../../../src/bitcoin/bitcoin-network';
-import { BitcoinChainSync, FEE_TARGETS, MAX_GAP_ROUNDS, Mutex } from '../../../src/sync/bitcoin/bitcoin-chain-sync';
-import { BitcoinStore } from '../../../src/sync/bitcoin/bitcoin-store';
+import { REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../../src/bitcoin/bitcoin-limits';
+import {
+  BitcoinChainSync,
+  EXPIRE_INTERVAL_MS,
+  FEE_TARGETS,
+  MAX_GAP_ROUNDS,
+  MAX_REQUESTED_ADDRESS_HISTORY,
+  Mutex,
+} from '../../../src/sync/bitcoin/bitcoin-chain-sync';
+import { BitcoinStore, HISTORY_TOO_LONG } from '../../../src/sync/bitcoin/bitcoin-store';
 import { HistoryItem, electrumStatus, scripthash } from '../../../src/sync/bitcoin/chain-data';
 import { ElectrumConnection } from '../../../src/sync/bitcoin/electrum-connection';
 import { SyncDatabase } from '../../../src/sync/database';
@@ -91,7 +99,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
   beforeEach(async () => {
     await source.query(
       'TRUNCATE "btc_utxo", "btc_address_transaction", "btc_transaction", "btc_watched_address", ' +
-        '"btc_wallet_descriptor", "btc_block", "btc_chain_tip", "btc_fee_estimate"',
+        '"btc_wallet_descriptor", "btc_block", "btc_chain_tip", "btc_fee_estimate", "btc_address_request"',
     );
     histories.clear();
     unspent.clear();
@@ -630,6 +638,122 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
 
     it('fails while Electrum is down', async () => {
       await expect(sync.syncAddresses()).rejects.toThrow('BitcoinRegtest Electrum not connected');
+    });
+  });
+
+  describe('bounded requested addresses', () => {
+    const method = (name: string) => mock.calls.filter((call) => call.method === name);
+
+    it('leaves out a requested address with a too long history and follows it once a descriptor derives it', async () => {
+      await connect();
+      const address = account.address(0, 1);
+      const hash = hashOf(0, 1);
+      await source.query(`INSERT INTO "btc_watched_address" ("blockchain", "address") VALUES ('BitcoinRegtest', $1)`, [
+        address,
+      ]);
+      const funding = fundingTx([[address, 1_000n]]);
+      addTx(funding);
+      // One entry more than followed (the same transaction again and again: only the count matters).
+      histories.set(
+        hash,
+        Array.from({ length: MAX_REQUESTED_ADDRESS_HISTORY + 1 }, () => ({ tx_hash: funding.txid, height: 0 })),
+      );
+      // Not a failure of the run.
+      await sync.syncAddresses();
+      expect(await watched(address)).toMatchObject({ status: 'error', last_error: HISTORY_TOO_LONG });
+      // No transaction read or written, no subscription kept, and the server asked to stop notifying.
+      expect(method('blockchain.transaction.get')).toEqual([]);
+      expect(await source.query(`SELECT * FROM "btc_transaction"`)).toEqual([]);
+      expect(connection.isSubscribed(hash)).toBe(false);
+      expect(method('blockchain.scripthash.unsubscribe')).toEqual([
+        { method: 'blockchain.scripthash.unsubscribe', params: [hash] },
+      ]);
+      expect(log.messages('warn')).toContain('address refused');
+      expect(
+        metrics.get('wallet_sync_bitcoin_address_syncs_total', {
+          blockchain: 'BitcoinRegtest',
+          result: 'history_too_long',
+        }),
+      ).toBe(1);
+      // Not read again: neither on the next run, nor on a notification, nor after a restart of the sync.
+      sync.onStatus(hash, 'changed');
+      await sync.syncAddresses();
+      expect(method('blockchain.scripthash.get_history')).toHaveLength(1);
+      const store = new BitcoinStore(db, 'BitcoinRegtest');
+      expect((await store.allAddresses()).map((row) => row.address)).not.toContain(address);
+      expect(await store.addressesByScripthash([hash])).toEqual([]);
+
+      // The wallet's own descriptor derives it: it is synced again, whatever its history.
+      await addDescriptor();
+      await sync.syncAddresses();
+      expect(await watched(address)).toMatchObject({ status: 'synced', last_error: null, unconfirmed_balance: '1000' });
+      expect(connection.isSubscribed(hash)).toBe(true);
+    });
+
+    it('stops watching requested addresses nobody asked for within the window, at most once per interval', async () => {
+      const ACCOUNT = '00000000-0000-4000-8000-0000000000a1';
+      await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1) ON CONFLICT DO NOTHING`, [ACCOUNT]);
+      await addDescriptor();
+      const [stale, current, never] = [account.address(0, 10), account.address(0, 11), account.address(0, 12)];
+      for (const address of [stale, current, never]) {
+        await source.query(
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "last_requested_at")
+           VALUES ('BitcoinRegtest', $1, $2, now())`,
+          [address, ACCOUNT],
+        );
+        await source.query(
+          `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address") VALUES ('BitcoinRegtest', $1, $2)`,
+          [ACCOUNT, address],
+        );
+      }
+      const funding = fundingTx([[stale, 3_000n]]);
+      addTx(funding);
+      histories.set(hashOf(0, 10), [{ tx_hash: funding.txid, height: 0 }]);
+      unspent.set(hashOf(0, 10), [{ tx_hash: funding.txid, tx_pos: 0, height: 0, value: 3_000 }]);
+      await connect();
+      await sync.syncAddresses();
+      expect(connection.isSubscribed(hashOf(0, 10))).toBe(true);
+
+      // A month later nobody asked for `stale` again; `never` was never synced (no scripthash).
+      const old = `now() - make_interval(days => ${REQUESTED_ADDRESSES_WINDOW_DAYS} + 1)`;
+      await source.query(
+        `UPDATE "btc_watched_address" SET "last_requested_at" = ${old} WHERE "address" = ANY($1::text[])`,
+        [[stale, never]],
+      );
+      await source.query(`UPDATE "btc_watched_address" SET "scripthash" = NULL WHERE "address" = $1`, [never]);
+      await source.query(
+        `UPDATE "btc_address_request" SET "last_requested_at" = ${old} WHERE "address" = ANY($1::text[])`,
+        [[stale, never]],
+      );
+      // Within the interval nothing expires.
+      await sync.syncAddresses();
+      expect(await watched(stale)).toBeDefined();
+
+      const later = Date.now() + EXPIRE_INTERVAL_MS + 1;
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(later);
+      try {
+        await sync.syncAddresses();
+      } finally {
+        clock.mockRestore();
+      }
+      expect(await watched(stale)).toBeUndefined();
+      expect(await watched(never)).toBeUndefined();
+      expect(await watched(current)).toMatchObject({ status: 'synced' });
+      // The descriptor's own addresses stay, whenever they were requested.
+      expect(await watched(account.address(0, 0))).toMatchObject({ status: 'synced' });
+      // Its transactions and outputs went with it; the transaction itself stays.
+      expect(await source.query(`SELECT * FROM "btc_utxo" WHERE "address" = $1`, [stale])).toEqual([]);
+      expect(await source.query(`SELECT * FROM "btc_address_transaction" WHERE "address" = $1`, [stale])).toEqual([]);
+      expect(connection.isSubscribed(hashOf(0, 10))).toBe(false);
+      expect(method('blockchain.scripthash.unsubscribe')).toEqual([
+        { method: 'blockchain.scripthash.unsubscribe', params: [hashOf(0, 10)] },
+      ]);
+      expect(await source.query(`SELECT "address" FROM "btc_address_request" ORDER BY "address"`)).toEqual([
+        { address: current },
+      ]);
+      expect(log.entries.find((entry) => entry.message === 'requested addresses expired')?.fields).toMatchObject({
+        addresses: 1,
+      });
     });
   });
 

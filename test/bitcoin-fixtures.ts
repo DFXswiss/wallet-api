@@ -25,7 +25,7 @@ export function emptyChainService(environment = 'loc', families: WalletFamilies 
   const store: Record<string, unknown> = {
     tip: async () => undefined,
     fees: async () => undefined,
-    requestAddresses: async () => true,
+    requestAddresses: async () => new Set<string>(),
     snapshot: (read: (store: unknown, db: unknown) => Promise<unknown>) => read(store, { query: async () => [] }),
     descriptorAddresses: async () => [],
     countDescriptors: async () => 0,
