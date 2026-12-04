@@ -295,11 +295,12 @@ expiresAt }`: `challenge` is 32 random bytes in hex, valid for 120 s. An account
    The sync service's proxy signer refuses the same requests itself and writes no sign request for them. It first
    copies the arguments once into plain data (`plainSignerArgs`), reading every property as a descriptor, so no getter
    runs: a `Uint8Array`, also a subclass such as `Buffer`, becomes a fresh plain `Uint8Array` of its bytes; an array,
-   also a subclass, a fresh plain array of its indices, and every other own property of it (for example an own `map` or
-   `toJSON` function) is dropped; a plain object (prototype `Object.prototype` or null) a fresh object of its own
-   enumerable string-keyed properties, and its non-enumerable and symbol-keyed members are dropped. Refused as
-   `not-plain`, before any other check: a Proxy, a getter or setter, a function or symbol among the values copied, an
-   object of another class, a cycle, and an own `__proto__` key. It checks this copy and writes exactly this copy into
+   also a subclass, that owns nothing but its index elements and `length`, a fresh plain array of its indices; a plain
+   object (prototype `Object.prototype` or null) a fresh object of its own enumerable string-keyed properties, and its
+   non-enumerable and symbol-keyed members are dropped. Refused as `not-plain`, before any other check: a Proxy; an
+   array with any other own property, also a non-enumerable or symbol-keyed one (an own `map` or `toJSON`, a
+   `__proto__` key, a getter); a getter or setter, a function or symbol among the values copied; an object of another
+   class; a cycle; and an own `__proto__` key of an object. It checks this copy and writes exactly this copy into
    the sign request, so the bytes it checked are the bytes the request carries. The device checks the bytes of the
    request it reads, which are plain JSON, and signs those. Of the other
    methods (SDK 0.28.3, `SparkSignerAdapter`), `prepareTransfer` signs with the identity key in the proof's scheme,

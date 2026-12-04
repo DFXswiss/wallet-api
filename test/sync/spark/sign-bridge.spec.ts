@@ -318,6 +318,74 @@ describe('proxy signers', () => {
     expect(bridge.call).not.toHaveBeenCalled();
   });
 
+  // An array may own only its index elements and length: any other own property is refused, not left behind.
+  it('refuses an array that owns anything but its elements and length, and forwards plain arrays and bytes', async () => {
+    const { bridge, signers } = setup();
+    const bytes = () => [1, 2, 3];
+    const symbol = Symbol('extra');
+    const arrays: [string, () => unknown][] = [
+      ['an own __proto__', () => Object.defineProperty(bytes(), '__proto__', { value: [4], enumerable: true })],
+      ['a getter', () => Object.defineProperty(bytes(), 'extra', { get: () => [4], enumerable: true })],
+      ['an own map', () => Object.assign(bytes(), { map: () => [4] })],
+      ['an own toJSON', () => Object.assign(bytes(), { toJSON: () => [4] })],
+      ['a symbol key', () => Object.assign(bytes(), { [symbol]: 1 })],
+      ['a non-enumerable property', () => Object.defineProperty(bytes(), 'hidden', { value: 1 })],
+      [
+        'an index beyond its length',
+        () => Object.defineProperty(bytes(), '4294967295', { value: 1, enumerable: true }),
+      ],
+    ];
+    const statements = ['prepareStaticDepositClaim', 'startStaticDepositRefund', 'startWatchtowerExitRecovery'];
+    for (const [label, array] of arrays) {
+      for (const method of ['signMessage', LOGIN_METHOD]) {
+        const refusal = await refusalOf((signers.spark[method] as (value: unknown) => Promise<unknown>)(array()));
+        expect([label, method, (refusal as SignRefusedError).code]).toEqual([label, method, NOT_PLAIN_REFUSAL]);
+      }
+      for (const method of statements) {
+        const call = (signers.spark[method] as (value: unknown) => Promise<unknown>)({
+          index: 0,
+          userStatement: array(),
+        });
+        expect([label, method, ((await refusalOf(call)) as SignRefusedError).code]).toEqual([
+          label,
+          method,
+          NOT_PLAIN_REFUSAL,
+        ]);
+      }
+      // Also as a Breez signer argument and nested deeper.
+      const nested = await refusalOf(
+        (signers.breez.signEcdsa as (...args: unknown[]) => Promise<unknown>)({ bytes: array() }, "0'/1"),
+      );
+      expect([label, (nested as SignRefusedError).code]).toEqual([label, NOT_PLAIN_REFUSAL]);
+    }
+    expect(bridge.call).not.toHaveBeenCalled();
+
+    // The shapes the SDK sends still go to the device: plain number arrays, Uint8Array and Buffer, nested in requests,
+    // also a sparse array (a hole is copied as undefined).
+    const sparse: number[] = [1];
+    sparse[2] = 3;
+    const forwarded: [string, unknown[]][] = [
+      ['signMessage', [new Uint8Array([1, 2])]],
+      ['signMessage', [[1, 2]]],
+      [LOGIN_METHOD, [Buffer.from([7])]],
+      ['prepareStaticDepositClaim', [{ index: 0, userStatement: [1, 2] }]],
+      ['signFrost', [[{ message: new Uint8Array([1]), keyPackage: { ids: [1, 2] } }]]],
+      ['prepareTransfer', [{ leaves: [{ id: 'leaf-1' }], extra: sparse }]],
+    ];
+    for (const [method, args] of forwarded) {
+      await expect((signers.spark[method] as (...values: unknown[]) => Promise<unknown>)(...args)).resolves.toEqual({
+        bytes: [9],
+      });
+    }
+    expect(bridge.call).toHaveBeenCalledTimes(forwarded.length);
+    expect((bridge.call.mock.calls[5] as unknown[])[4]).toEqual([
+      { leaves: [{ id: 'leaf-1' }], extra: [1, undefined, 3] },
+    ]);
+    await expect(
+      (signers.breez.signEcdsa as (...args: unknown[]) => Promise<unknown>)({ bytes: [1, 2] }, "1220588449'/0'/0'/0/0"),
+    ).resolves.toEqual({ bytes: [9] });
+  });
+
   // The proxy checked the caller's objects once, and the bridge encoded the same objects again for the sign request
   // (`value.map`, `Object.entries`, `JSON.stringify`). An object that answers the second read differently passed the
   // check as harmless bytes and put the proof text into the request, which the device's signer then signed.
@@ -361,10 +429,11 @@ describe('proxy signers', () => {
       [
         'an array with its own map',
         () => Object.assign([...benign], { map: (fn: (byte: number) => unknown) => proof.map(fn) }),
-        false,
+        true,
       ],
+      // The subclass owns only its indices and length; its map stays on the prototype and is not copied.
       ['an Array subclass overriding map', () => FlippingArray.from(benign), false],
-      ['an array with toJSON', () => Object.assign([...benign], { toJSON: () => proof }), false],
+      ['an array with toJSON', () => Object.assign([...benign], { toJSON: () => proof }), true],
       [
         'a Proxy array',
         () =>
