@@ -231,8 +231,16 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
 - **SDK.** Breez SDK Spark `0.27.2` (Node build) in server mode (`defaultServerConfig`, no background work), mainnet in
   every environment. One instance per wallet whose device holds a live session (`spark_session`, seen within the 60 s
   that the endpoints use as well, `src/spark/spark-session.ts`); it is closed when the session ends, once its current
-  work is done. At most `SPARK_MAX_PARALLEL_OPENS` wallets open at the same time. Private mode is turned on at every
-  open.
+  work is done. At most `SPARK_MAX_PARALLEL_OPENS` wallets build their instance at the same time; the steps of an open
+  that wait for the device (the operator login when private mode is turned on, at every open) run on the wallet's own
+  queue, so a device that does not answer delays only its own wallet. At most `SPARK_MAX_OPEN_WALLETS` instances exist
+  at once; accounts without failed opens are opened first, then those that have waited longest for an instance. A wallet that failed to open is tried again after a minute,
+  twice as long after each further failure in a row, at most after 30 minutes; a failure is forgotten after an hour
+  without one.
+- **Requests.** Each run of `spark.requests` reads at most 100 open receive requests and 100 open sends, at most 10 per
+  account (the open cap of the endpoints) and in turns: every account's oldest request first, then every account's
+  second, and so on. The endpoints check that cap under a lock per account, so requests that arrive at the same time
+  cannot pass it together.
 - **What the SDK reaches.** The Spark operators, the SSP and Breez (with the API key), nothing else. Its chain service
   is the sync service's own (`src/sync/spark/spark-chain-service.ts`): tip and fee rates from `btc_chain_tip` and
   `btc_fee_estimate` of `Bitcoin`, every other chain lookup refused, so Spark's on-chain deposits and withdrawals stay
@@ -271,7 +279,8 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
 | ---------------------------------- | ---------------- | ---------------------------------------------------------------------- |
 | `SPARK_BREEZ_API_KEY`              | when spark is on | Breez API key; only the sync service reads it                          |
 | `SPARK_STORAGE`                    | when spark is on | `postgres://` URL of the SDK's own database, or a directory            |
-| `SPARK_MAX_PARALLEL_OPENS`         | no               | wallets that may open at the same time, 4 (1 to 32)                    |
+| `SPARK_MAX_PARALLEL_OPENS`         | no               | wallets that may build their instance at the same time, 4 (1 to 32)    |
+| `SPARK_MAX_OPEN_WALLETS`           | no               | SDK instances that may exist at the same time, 200 (1 to 10000)        |
 | `SPARK_SESSION_INTERVAL_SECONDS`   | no               | interval of `spark.sessions`, 5                                        |
 | `SPARK_SYNC_INTERVAL_SECONDS`      | no               | interval of `spark.sync`, 30                                           |
 | `SPARK_REQUEST_INTERVAL_SECONDS`   | no               | interval of `spark.requests`, 2                                        |

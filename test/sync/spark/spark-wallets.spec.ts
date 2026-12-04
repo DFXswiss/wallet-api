@@ -14,9 +14,12 @@ import {
   Limiter,
   SPARK_MAX_PAYMENT_PAGES,
   SPARK_PAYMENTS_PER_PAGE,
+  SPARK_FAILURE_MEMORY_MS,
   SPARK_REOPEN_AFTER_MS,
+  SPARK_REOPEN_MAX_MS,
   SparkWallets,
   sparkErrorCode,
+  sparkReopenDelayMs,
   toStoredPayment,
 } from '../../../src/sync/spark/spark-wallets';
 import { MemoryLogger } from '../support/fakes';
@@ -40,6 +43,7 @@ const CONFIG: Extract<SparkSyncConfig, { enabled: true }> = {
   packageLifetimeMs: 300000,
   requestTimeoutMs: 600000,
   maxParallelOpens: 4,
+  maxOpenWallets: 200,
 };
 
 function deferred<T = void>() {
@@ -110,6 +114,7 @@ function setup(
     sessions?: { accountId: string; identityPublicKey: string }[];
     storage?: typeof CONFIG.storage;
     maxParallelOpens?: number;
+    maxOpenWallets?: number;
   } = {},
 ) {
   const sdks = new Map<string, FakeSdk>([
@@ -185,6 +190,7 @@ function setup(
       ...CONFIG,
       storage: options.storage ?? CONFIG.storage,
       maxParallelOpens: options.maxParallelOpens ?? CONFIG.maxParallelOpens,
+      maxOpenWallets: options.maxOpenWallets ?? CONFIG.maxOpenWallets,
     },
     loader: loader as unknown as SparkSdkLoader,
     bridge: bridge as unknown as SignBridge,
@@ -441,6 +447,116 @@ describe('SparkWallets sessions', () => {
     load.resolve();
     await wallets.idle();
     expect(store.setWalletState.mock.calls).toEqual([[A, { status: 'connecting' }]]);
+  });
+
+  it('waits twice as long after each failed open in a row, at most SPARK_REOPEN_MAX_MS, and starts over after a success or a quiet spell', async () => {
+    const { wallets, store, loader, clock, module } = setup();
+    loader.load.mockRejectedValue(new Error('down'));
+    /** Advances the clock, reconciles and answers how many opens were tried. */
+    const attempt = async (advanceMs: number) => {
+      clock.now += advanceMs;
+      loader.load.mockClear();
+      await wallets.reconcile();
+      await wallets.idle();
+      return loader.load.mock.calls.length;
+    };
+    expect(await attempt(0)).toBe(1);
+    expect(await attempt(SPARK_REOPEN_AFTER_MS)).toBe(1);
+    // Two failures: two minutes; three failures: four minutes.
+    expect(await attempt(SPARK_REOPEN_AFTER_MS)).toBe(0);
+    expect(await attempt(SPARK_REOPEN_AFTER_MS)).toBe(1);
+    expect(await attempt(4 * SPARK_REOPEN_AFTER_MS - 1)).toBe(0);
+    expect(await attempt(1)).toBe(1);
+    expect([1, 2, 3, 5, 6, 60].map(sparkReopenDelayMs)).toEqual([
+      60_000,
+      120_000,
+      240_000,
+      960_000,
+      SPARK_REOPEN_MAX_MS,
+      SPARK_REOPEN_MAX_MS,
+    ]);
+
+    // A successful open forgets the failures: the next failure waits one minute again.
+    loader.load.mockResolvedValue(module);
+    expect(await attempt(8 * SPARK_REOPEN_AFTER_MS)).toBe(1);
+    expect(wallets.openAccounts).toEqual([A]);
+    store.liveSessions.mockResolvedValueOnce([]);
+    await wallets.reconcile();
+    await wallets.idle();
+    loader.load.mockRejectedValue(new Error('down'));
+    expect(await attempt(0)).toBe(1);
+    expect(await attempt(SPARK_REOPEN_AFTER_MS)).toBe(1);
+    expect(await attempt(SPARK_REOPEN_AFTER_MS)).toBe(0);
+
+    // So does a spell of SPARK_FAILURE_MEMORY_MS without a failure (here without a session).
+    store.liveSessions.mockResolvedValueOnce([]);
+    clock.now += SPARK_FAILURE_MEMORY_MS;
+    await wallets.reconcile();
+    expect(await attempt(0)).toBe(1);
+    expect(await attempt(SPARK_REOPEN_AFTER_MS)).toBe(1);
+  });
+
+  it('keeps at most maxOpenWallets instances, also while one closes, and opens accounts without failures first', async () => {
+    const sessions = [
+      { accountId: A, identityPublicKey: ID_A },
+      { accountId: B, identityPublicKey: ID_B },
+    ];
+    const { wallets, store, loader, clock, identities, log } = setup({ sessions, maxOpenWallets: 1 });
+    identities.push(ID_B, ID_B);
+    const limited = () =>
+      log.entries.filter((entry) => entry.message === 'spark wallet limit reached').map((entry) => entry.fields);
+
+    // A comes first and fails; B waits for the free instance.
+    loader.load.mockRejectedValueOnce(new Error('down'));
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(limited()).toEqual([{ waiting: 1 }]);
+    expect(store.setWalletState.mock.calls.filter((call) => call[0] === B)).toEqual([]);
+
+    // A waits for its retry; B opens.
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([B]);
+
+    // B's session ends: its instance counts until it is closed, so A, due again, still waits.
+    clock.now += SPARK_REOPEN_AFTER_MS;
+    store.liveSessions.mockResolvedValueOnce([sessions[0]]);
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([]);
+    expect(limited()).toHaveLength(2);
+
+    // Both due: B (no failure) goes before A (one failure), though A comes first.
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([B]);
+    expect(limited()).toEqual([{ waiting: 1 }, { waiting: 1 }, { waiting: 1 }]);
+  });
+
+  it('gives a free instance to the account that has waited longest, not to the lowest account id', async () => {
+    const C = '00000000-0000-4000-8000-0000000000c3';
+    const [a, b, c] = [
+      { accountId: A, identityPublicKey: ID_A },
+      { accountId: B, identityPublicKey: ID_B },
+      { accountId: C, identityPublicKey: ID_A },
+    ];
+    const { wallets, store, clock } = setup({ maxOpenWallets: 1 });
+    const reconcile = async (sessions: (typeof a)[]) => {
+      clock.now += 1000;
+      store.liveSessions.mockResolvedValueOnce(sessions);
+      await wallets.reconcile();
+      await wallets.idle();
+    };
+    // A takes the only instance; B and C start to wait.
+    await reconcile([a, b, c]);
+    expect(wallets.openAccounts).toEqual([A]);
+    // B's session ends, so B no longer waits; once it is back, it waits afresh, after C.
+    await reconcile([a, c]);
+    await reconcile([b, c]);
+    expect(wallets.openAccounts).toEqual([]);
+    // A is back as well, and has the lowest id, but C has waited longest.
+    await reconcile([a, b, c]);
+    expect(wallets.openAccounts).toEqual([C]);
   });
 });
 

@@ -39,6 +39,26 @@ export type SendRequest = {
 
 const sats = (value: unknown): number | null => (value === null || value === undefined ? null : Number(value));
 
+/** Open requests read per run of `spark.requests`. */
+export const SPARK_REQUEST_WINDOW = 100;
+/** Open requests of one account read per run: the open cap of the endpoints (`SPARK_LIMITS.maxOpenRequests`). */
+export const SPARK_REQUESTS_PER_ACCOUNT = 10;
+
+/**
+ * Reads the open requests of `open` (a SELECT with `created_at`, `id` and `wallet_account_id`) as a fair window: at
+ * most SPARK_REQUESTS_PER_ACCOUNT per account, taken in turns (every account's oldest request first, then every
+ * account's second, ...), at most SPARK_REQUEST_WINDOW in all. Accounts with many open requests therefore cannot keep
+ * the request of another account out of the window until it expires.
+ */
+function fairWindow(open: string): string {
+  return `SELECT * FROM (
+      SELECT candidate.*, row_number() OVER (PARTITION BY "wallet_account_id" ORDER BY "created_at", "id") AS "turn"
+      FROM (${open}) AS candidate
+    ) AS ranked
+    WHERE "turn" <= ${SPARK_REQUESTS_PER_ACCOUNT}
+    ORDER BY "turn", "created_at", "id" LIMIT ${SPARK_REQUEST_WINDOW}`;
+}
+
 export class SparkSyncStore {
   constructor(private readonly db: Queryable) {}
 
@@ -104,11 +124,14 @@ export class SparkSyncStore {
     return new Set(rows.map((row) => row.id));
   }
 
-  /** Open receive requests of the given (open) wallets, oldest first. */
+  /** Open receive requests of the given (open) wallets, a fair share per account (`fairWindow`). */
   async openReceives(accountIds: string[]): Promise<ReceiveRequest[]> {
     const rows = await this.db.query<any>(
-      `SELECT "id", "wallet_account_id", "method", "amount_sats", "description" FROM "spark_receive_request"
-       WHERE "status" = 'requested' AND "wallet_account_id" = ANY($1::uuid[]) ORDER BY "created_at", "id" LIMIT 100`,
+      fairWindow(
+        `SELECT "id", "wallet_account_id", "method", "amount_sats", "description", "created_at"
+         FROM "spark_receive_request"
+         WHERE "status" = 'requested' AND "wallet_account_id" = ANY($1::uuid[])`,
+      ),
       [accountIds],
     );
     return rows.map((row) => ({
@@ -129,14 +152,18 @@ export class SparkSyncStore {
     );
   }
 
-  /** Sends of the given (open) wallets to prepare (`requested`) and to publish (`signed`, unexpired), oldest first. */
+  /**
+   * Sends of the given (open) wallets to prepare (`requested`) and to publish (`signed`, unexpired), a fair share per
+   * account (`fairWindow`).
+   */
   async openSends(accountIds: string[]): Promise<SendRequest[]> {
     const rows = await this.db.query<any>(
-      `SELECT "id", "wallet_account_id", "destination", "amount_sats", "status", "package", "signature"
-       FROM "spark_send_request"
-       WHERE "wallet_account_id" = ANY($1::uuid[])
-         AND ("status" = 'requested' OR ("status" = 'signed' AND "expires_at" > now()))
-       ORDER BY "created_at", "id" LIMIT 100`,
+      fairWindow(
+        `SELECT "id", "wallet_account_id", "destination", "amount_sats", "status", "package", "signature", "created_at"
+         FROM "spark_send_request"
+         WHERE "wallet_account_id" = ANY($1::uuid[])
+           AND ("status" = 'requested' OR ("status" = 'signed' AND "expires_at" > now()))`,
+      ),
       [accountIds],
     );
     return rows.map((row) => ({

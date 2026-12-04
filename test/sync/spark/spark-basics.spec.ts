@@ -69,6 +69,7 @@ describe('Spark sync configuration', () => {
       packageLifetimeMs: 300000,
       requestTimeoutMs: 600000,
       maxParallelOpens: 4,
+      maxOpenWallets: 200,
     });
   });
 
@@ -81,6 +82,7 @@ describe('Spark sync configuration', () => {
         SPARK_SIGN_TIMEOUT_SECONDS: '90',
         SPARK_SESSION_LIVE_SECONDS: '30',
         SPARK_MAX_PARALLEL_OPENS: '8',
+        SPARK_MAX_OPEN_WALLETS: '500',
       },
       'dev',
       on,
@@ -91,6 +93,7 @@ describe('Spark sync configuration', () => {
       signTimeoutMs: 90000,
       sessionLiveSeconds: SPARK_SESSION_LIVE_SECONDS,
       maxParallelOpens: 8,
+      maxOpenWallets: 500,
     });
   });
 
