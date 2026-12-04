@@ -193,8 +193,8 @@ answers by this table and refuses everything else:
 | `signFrost`, `signLeafRefundSpend`                                         | inside one of the jobs above. The sighash cannot be interpreted on the device; operators co-sign only transactions they have validated themselves (for example `handler/tree_creation_handler.go:161`, `handler/lightning_handler.go:491`), and a user share alone signs nothing. This is Spark's normal trust in the operators.                                                                                        |
 | `signMessage`                                                              | only for known message formats (for example the Lightning-address transfer), never free text. A message with the identity-proof title `DFX wallet: prove Spark identity` (section 9) is always refused as a sign request: the device signs a proof only in its own flow (section 9); the sync service's proxy signer does not forward one either                                                                        |
 | `signSparkInvoice`                                                         | job `receive`                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `prepareStaticDeposit`, `prepareStaticDepositClaim`, static-deposit refund | never (section 3). `prepareStaticDepositClaim` signs its `userStatement` with the identity key in the scheme of the identity proof; the sync service's proxy signer does not forward one whose statement contains the identity-proof title                                                                                                                                                                              |
-| token methods, watchtower recovery                                         | never at first; a later feature has to bring its own rule                                                                                                                                                                                                                                                                                                                                                               |
+| `prepareStaticDeposit`, `prepareStaticDepositClaim`, static-deposit refund | never (section 3). `prepareStaticDepositClaim` and `startStaticDepositRefund` sign their `userStatement` with the identity key in the scheme of the identity proof; the sync service's proxy signer does not forward one whose statement contains the identity-proof title                                                                                                                                              |
+| token methods, watchtower recovery                                         | never at first; a later feature has to bring its own rule. `startWatchtowerExitRecovery` signs its `userStatement` with the identity key in the scheme of the identity proof; the sync service's proxy signer does not forward one whose statement contains the identity-proof title. The token methods sign with the identity key only in Schnorr form                                                                 |
 | Breez signer                                                               | never at first; allow-list of paths, never `m` (section 3). The root `m` of the Breez signer is the Spark identity key, so `signEcdsa`, `signEcdsaRecoverable` and `signHashSchnorr` on `m` would sign any digest with it, also the digest of an identity proof: the device always refuses them, and the sync service's proxy signer does not forward them (SDK 0.28.3 signs with the Breez signer only on child paths) |
 
 The device also never signs a DFX login text with a Spark key (`isDfxLoginText`, as today in `@dfx.swiss/wallet`).
@@ -277,14 +277,18 @@ expiresAt }`: `challenge` is 32 random bytes in hex, valid for 120 s. An account
    another account (domain separation, section 6.2). The device therefore refuses, as a sign request:
 
    - `signMessage` and `signAuthenticationChallenge` whose bytes contain the title `DFX wallet: prove Spark identity`,
-     and `prepareStaticDepositClaim` whose `userStatement` contains it: all three sign the given bytes with the
-     identity key, ECDSA over SHA-256, the scheme of the proof;
+     and `prepareStaticDepositClaim`, `startStaticDepositRefund` and `startWatchtowerExitRecovery` whose
+     `userStatement` contains it: all five sign the given bytes with the identity key, ECDSA over SHA-256, the scheme
+     of the proof;
    - the Breez signer's `signEcdsa`, `signEcdsaRecoverable` and `signHashSchnorr` on the path `m`: the Breez signer's
      root is the identity key, so they would sign any given digest with it, also the SHA-256 of a proof message.
 
-   The sync service's proxy signer refuses the same requests itself and writes no sign request for them. The other
-   methods sign with other keys, or with the identity key only in Schnorr form (`signSparkInvoice`,
-   `prepareTokenTransaction`), which no proof accepts.
+   The sync service's proxy signer refuses the same requests itself and writes no sign request for them. Of the other
+   methods (SDK 0.28.3, `SparkSignerAdapter`), `prepareTransfer` signs with the identity key in the proof's scheme,
+   but only over `leaf_id || transfer_id || secret_cipher`, which ends with a cipher the device makes of a fresh random
+   key, and over a tagged hash of the transfer: neither can equal a proof text. `signSparkInvoice` and
+   `prepareTokenTransaction` sign with the identity key only in Schnorr form, which no proof accepts. All other methods
+   sign with leaf, static-deposit or FROST keys.
 
 3. The device sends `challenge` and `signature` (hex, 128 characters) with the request: in the body of
    `PUT /v1/wallet/addresses` next to `chain` and `address`, or of `PUT /v1/wallet/spark/session` next to

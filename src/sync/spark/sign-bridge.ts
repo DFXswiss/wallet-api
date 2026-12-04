@@ -219,14 +219,23 @@ export function isIdentityProofMessage(message: unknown): boolean {
     .includes(SPARK_IDENTITY_PROOF_TITLE);
 }
 
+/** The `userStatement` of a request object (the first argument). */
+const userStatement = (args: unknown[]) => (Object(args[0]) as { userStatement?: unknown }).userStatement;
+
 /**
  * The Spark signer calls that sign bytes chosen by the caller with the identity key, ECDSA over SHA-256 of the bytes,
  * the scheme of wallet-api's identity proof (SDK 0.28.3, `SparkSignerAdapter`): the bytes of each, by its arguments.
+ * `startStaticDepositRefund` and `startWatchtowerExitRecovery` sign their `userStatement` in `start_commit_first`.
+ * `prepareTransfer` also signs with the identity key in this scheme, but over payloads no caller can make a proof text
+ * of (`leaf_id || transfer_id || secret_cipher`, which ends with a cipher the device makes of a fresh random key, and a
+ * tagged hash of the transfer); it is not listed.
  */
 const IDENTITY_ECDSA_BYTES: Record<string, (args: unknown[]) => unknown> = {
   signMessage: (args) => args[0],
   signAuthenticationChallenge: (args) => args[0],
-  prepareStaticDepositClaim: (args) => (Object(args[0]) as { userStatement?: unknown }).userStatement,
+  prepareStaticDepositClaim: userStatement,
+  startStaticDepositRefund: userStatement,
+  startWatchtowerExitRecovery: userStatement,
 };
 
 /**
@@ -264,10 +273,13 @@ export function proxySigners(
   // Domain separation: the identity proof of wallet-api (docs/spark-spike.md, section 9) is an ECDSA signature by the
   // identity key over SHA-256 of a text that contains its title. It is signed only in the device's own flow. No
   // request that could yield one becomes a sign request: a call that signs caller-chosen bytes with the identity key
-  // in that scheme (`signMessage`, `signAuthenticationChallenge`, the user statement of `prepareStaticDepositClaim`)
-  // is refused when the bytes contain the title, and a Breez signer call that signs a caller-chosen digest is refused
-  // on the identity key's path. The other calls sign with other keys, or with the identity key only in Schnorr form,
-  // which no ECDSA proof accepts. So the sync service can never ask a device to bind its identity to another account.
+  // in that scheme (`signMessage`, `signAuthenticationChallenge`, and the `userStatement` of
+  // `prepareStaticDepositClaim`, `startStaticDepositRefund` and `startWatchtowerExitRecovery`) is refused when the
+  // bytes contain the title, and a Breez signer call that signs a caller-chosen digest is refused on the identity key's
+  // path. Of the other calls (SDK 0.28.3), `prepareTransfer` signs with the identity key in that scheme only over
+  // payloads that cannot equal a proof text (`IDENTITY_ECDSA_BYTES`); `signSparkInvoice` and `prepareTokenTransaction`
+  // sign with it only in Schnorr form, which no ECDSA proof accepts; all others sign with leaf, deposit or FROST keys.
+  // So the sync service can never ask a device to bind its identity to another account.
   for (const method of SPARK_SIGNER_METHODS) {
     const proofBytes = IDENTITY_ECDSA_BYTES[method];
     spark[method] = async (...args: unknown[]) => {

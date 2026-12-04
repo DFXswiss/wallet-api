@@ -301,6 +301,36 @@ describe('proxy signers', () => {
     );
   });
 
+  // startStaticDepositRefund and startWatchtowerExitRecovery sign their userStatement with the identity key, ECDSA over
+  // SHA-256, in start_commit_first (SDK 0.28.3, SparkSignerAdapter): either would yield a valid proof.
+  it.each(['startStaticDepositRefund', 'startWatchtowerExitRecovery'])(
+    "refuses a %s whose user statement carries the identity proof's title",
+    async (method) => {
+      const { bridge, signers } = setup();
+      const proof = new TextEncoder().encode(
+        sparkIdentityProofMessage({
+          purpose: 'session',
+          accountId: '00000000-0000-4000-8000-0000000000ff',
+          identityPublicKey: IDENTITY,
+          challenge: 'ef'.repeat(32),
+        }),
+      );
+      const start = signers.spark[method] as (request: unknown) => Promise<unknown>;
+      for (const userStatement of [proof, [...proof]]) {
+        const refusal = await refusalOf(start({ index: 0, leafId: { id: 'leaf-1' }, userStatement }));
+        expect(refusal).toBeInstanceOf(SignRefusedError);
+        expect((refusal as SignRefusedError).code).toBe(IDENTITY_PROOF_REFUSAL);
+      }
+      expect(bridge.call).not.toHaveBeenCalled();
+      // A statement without the title still goes to the device.
+      const request = { index: 2, leafId: { id: 'leaf-2' }, userStatement: new TextEncoder().encode('refund') };
+      await expect(start(request)).resolves.toEqual({ bytes: [9] });
+      expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'receive', jobRef: 'r7' }, 'spark', method, [
+        request,
+      ]);
+    },
+  );
+
   // The root `m` of the Breez signer is the Spark identity key (SDK 0.28.3, identity_master_key): signEcdsa on `m` with
   // the SHA-256 of a proof message would yield a valid proof. SDK 0.28.3 signs with the Breez signer only on child paths.
   it('refuses a Breez signer request that signs a digest with the identity key (path m)', async () => {
