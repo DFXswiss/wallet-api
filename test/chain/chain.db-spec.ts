@@ -8,6 +8,7 @@ import {
   MAX_DESCRIPTORS_PER_ACCOUNT,
   MAX_DESCRIPTOR_LENGTH,
 } from '../../src/bitcoin/chain/chain.service';
+import { HISTORY_TOO_LONG } from '../../src/bitcoin/chain/address-request';
 import { ChainStore, requestWatchedAddresses } from '../../src/bitcoin/chain/chain.store';
 import {
   MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
@@ -596,6 +597,36 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       ];
       expect(await answer([A, B, C, D])).toEqual(expected);
       expect(await answer([A, B, C, D])).toEqual(expected);
+    });
+
+    it('counts an address refused for its long history as without activity, also with rows from before', async () => {
+      await tip(100, 100);
+      // A is watched for another account and was refused for its long history; rows from before the refusal remain.
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status", "last_error",
+           "scripthash", "synced_at", "last_requested_at", "confirmed_balance")
+         VALUES ('BitcoinRegtest', $1, $2, 'error', $3, 'x', now() - interval '35 days', now(), 1000)`,
+        [A, OTHER_ACCOUNT, HISTORY_TOO_LONG],
+      );
+      await requested(A, OTHER_ACCOUNT);
+      await source.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+         VALUES ('BitcoinRegtest', $1, $2, 1000, 0, 90)`,
+        [A, 'ab'.repeat(32)],
+      );
+      // This account asked for A just past the window of an address without activity.
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+           "last_requested_at")
+         VALUES ('BitcoinRegtest', $1, $2, now() - interval '200 days', now() - make_interval(days => $3::int + 1))`,
+        [ACCOUNT, A, REQUESTED_ADDRESSES_WINDOW_DAYS],
+      );
+      // It answers like B, which nobody watches.
+      const view = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A, B] });
+      expect(view.addresses.map((entry) => [entry.address, entry.syncing, entry.total])).toEqual([
+        [A, true, 0],
+        [B, true, 0],
+      ]);
     });
 
     it('lets a request and the expiry of the sync service run at the same time', async () => {

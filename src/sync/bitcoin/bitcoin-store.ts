@@ -1,6 +1,11 @@
 import type { Queryable, SyncDatabase } from '../database';
 import { errorText } from '../job-state.store';
-import { LOCK_ACCOUNT_REQUESTS, requestExpired } from '../../bitcoin/chain/address-request';
+import {
+  HISTORY_TOO_LONG,
+  LOCK_ACCOUNT_REQUESTS,
+  refusedForHistory as refused,
+  requestExpired,
+} from '../../bitcoin/chain/address-request';
 
 export type StoredBlock = { height: number; hash: string; time: Date };
 
@@ -72,18 +77,6 @@ export type AddressSync = {
 };
 
 const big = (value: bigint | null) => (value === null ? null : value.toString());
-
-/**
- * `last_error` of a requested address (without descriptor) whose history is longer than the sync service follows. It
- * is not subscribed and not tried again; a descriptor that derives the address syncs it again.
- */
-export const HISTORY_TOO_LONG = 'history too long';
-
-/** SQL: the row (of `table` when named) is a requested address refused for its long history (`HISTORY_TOO_LONG`). */
-const refused = (table = '') => {
-  const prefix = table ? `"${table}".` : '';
-  return `(${prefix}"status" = 'error' AND ${prefix}"last_error" = '${HISTORY_TOO_LONG}')`;
-};
 
 type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
 
@@ -263,12 +256,23 @@ export class BitcoinStore {
     );
   }
 
-  /** Marks a requested address whose history is too long (`HISTORY_TOO_LONG`); its rows stay as they were. */
+  /**
+   * Marks a requested address whose history is too long (`HISTORY_TOO_LONG`) and deletes the transaction and output
+   * rows it had from before, in one transaction: it shows no stale balance, and it counts as an address without
+   * activity for the expiry of the address and of its requests alike. The transactions themselves stay.
+   */
   async markHistoryTooLong(address: string): Promise<void> {
-    await this.db.query(
-      `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $3 WHERE "blockchain" = $1 AND "address" = $2`,
-      [this.blockchain, address, HISTORY_TOO_LONG],
-    );
+    await this.db.transaction(async (tx) => {
+      const params = [this.blockchain, address];
+      await tx.query(`DELETE FROM "btc_address_transaction" WHERE "blockchain" = $1 AND "address" = $2`, params);
+      await tx.query(`DELETE FROM "btc_utxo" WHERE "blockchain" = $1 AND "address" = $2`, params);
+      await tx.query(
+        `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $3, "confirmed_balance" = 0,
+           "unconfirmed_balance" = 0, "electrum_status" = NULL
+         WHERE "blockchain" = $1 AND "address" = $2`,
+        [...params, HISTORY_TOO_LONG],
+      );
+    });
   }
 
   /**

@@ -12,7 +12,8 @@ import {
   MAX_REQUESTED_ADDRESS_HISTORY,
   Mutex,
 } from '../../../src/sync/bitcoin/bitcoin-chain-sync';
-import { BitcoinStore, HISTORY_TOO_LONG } from '../../../src/sync/bitcoin/bitcoin-store';
+import { HISTORY_TOO_LONG } from '../../../src/bitcoin/chain/address-request';
+import { BitcoinStore } from '../../../src/sync/bitcoin/bitcoin-store';
 import { HistoryItem, electrumStatus, scripthash } from '../../../src/sync/bitcoin/chain-data';
 import { ElectrumConnection } from '../../../src/sync/bitcoin/electrum-connection';
 import { SyncDatabase } from '../../../src/sync/database';
@@ -691,6 +692,38 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       await sync.syncAddresses();
       expect(await watched(address)).toMatchObject({ status: 'synced', last_error: null, unconfirmed_balance: '1000' });
       expect(connection.isSubscribed(hash)).toBe(true);
+    });
+
+    it('drops the rows an address had before it was refused for its long history', async () => {
+      await connect();
+      const address = account.address(0, 1);
+      const hash = hashOf(0, 1);
+      await source.query(`INSERT INTO "btc_watched_address" ("blockchain", "address") VALUES ('BitcoinRegtest', $1)`, [
+        address,
+      ]);
+      const funding = fundingTx([[address, 1_000n]]);
+      addTx(funding);
+      histories.set(hash, [{ tx_hash: funding.txid, height: 0 }]);
+      unspent.set(hash, [{ tx_hash: funding.txid, tx_pos: 0, height: 0, value: 1_000 }]);
+      await sync.syncAddresses();
+      expect(await watched(address)).toMatchObject({ status: 'synced', unconfirmed_balance: '1000' });
+      // It grows past the limit.
+      await setAddress(
+        hash,
+        Array.from({ length: MAX_REQUESTED_ADDRESS_HISTORY + 1 }, () => ({ tx_hash: funding.txid, height: 0 })),
+        [{ tx_hash: funding.txid, tx_pos: 0, height: 0, value: 1_000 }],
+      );
+      await sync.syncAddresses();
+      expect(await watched(address)).toMatchObject({
+        status: 'error',
+        last_error: HISTORY_TOO_LONG,
+        confirmed_balance: '0',
+        unconfirmed_balance: '0',
+        electrum_status: null,
+      });
+      expect(await source.query(`SELECT * FROM "btc_address_transaction" WHERE "address" = $1`, [address])).toEqual([]);
+      expect(await source.query(`SELECT * FROM "btc_utxo" WHERE "address" = $1`, [address])).toEqual([]);
+      expect(await one(`SELECT count(*)::int AS "n" FROM "btc_transaction"`)).toEqual({ n: 1 });
     });
 
     it('syncs an address again when an account asked for it after its last sync, once', async () => {

@@ -9,15 +9,32 @@ export const CHAIN_REQUEST_ADVISORY_LOCK = 481201007;
 export const LOCK_ACCOUNT_REQUESTS = `SELECT pg_advisory_xact_lock(${CHAIN_REQUEST_ADVISORY_LOCK}, hashtext($1::text || ':' || $2::text))`;
 
 /**
+ * `last_error` of a requested address (without descriptor) whose history is longer than the sync service follows. It
+ * is not subscribed and not tried again, and its transaction and output rows are deleted; a descriptor that derives
+ * the address syncs it again. It counts as an address without activity.
+ */
+export const HISTORY_TOO_LONG = 'history too long';
+
+/** SQL: the row (of `table` when named) is a requested address refused for its long history (`HISTORY_TOO_LONG`). */
+export const refusedForHistory = (table = ''): string => {
+  const prefix = table ? `"${table}".` : '';
+  return `(${prefix}"status" = 'error' AND ${prefix}"last_error" = '${HISTORY_TOO_LONG}')`;
+};
+
+/**
  * SQL: the row `request` (an alias of `btc_address_request`) expired by its own last request: `windowDays` (a
- * parameter) ago, or `activeWindowDays` ago for an address with activity (transactions or outputs), whether or not the
- * address stays watched for someone else. wallet-api starts an expired request again as a first request
- * (`requestWatchedAddresses`), and the sync service deletes it (`BitcoinStore.expireRequested`): one rule for both.
+ * parameter) ago, or `activeWindowDays` ago for an address with activity (transactions or outputs, and not refused for
+ * its long history: the same rule as the expiry of the address), whether or not the address stays watched for someone
+ * else. wallet-api starts an expired request again as a first request (`requestWatchedAddresses`), and the sync
+ * service deletes it (`BitcoinStore.expireRequested`): one rule for both.
  */
 export const requestExpired = (request: string, windowDays: string, activeWindowDays: string): string =>
   `${request}."last_requested_at" < now() - make_interval(days => CASE WHEN
-     EXISTS (SELECT 1 FROM "btc_address_transaction" x
-             WHERE x."blockchain" = ${request}."blockchain" AND x."address" = ${request}."address")
-     OR EXISTS (SELECT 1 FROM "btc_utxo" x
-                WHERE x."blockchain" = ${request}."blockchain" AND x."address" = ${request}."address")
+     (EXISTS (SELECT 1 FROM "btc_address_transaction" x
+              WHERE x."blockchain" = ${request}."blockchain" AND x."address" = ${request}."address")
+      OR EXISTS (SELECT 1 FROM "btc_utxo" x
+                 WHERE x."blockchain" = ${request}."blockchain" AND x."address" = ${request}."address"))
+     AND NOT EXISTS (SELECT 1 FROM "btc_watched_address" x
+                     WHERE x."blockchain" = ${request}."blockchain" AND x."address" = ${request}."address"
+                       AND ${refusedForHistory('x')})
      THEN ${activeWindowDays}::int ELSE ${windowDays}::int END)`;
