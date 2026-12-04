@@ -56,19 +56,20 @@ export const MAX_LIVE_CHALLENGES_PER_NETWORK = 500;
  * Live revoke challenges per session of a wallet account; one revocation needs one. A further begin of that session
  * replaces its oldest one and is never refused, and sessions do not share them, so whoever holds one session (also a
  * stolen one) can never take the owner's other session's revocations. This alone does not bound the table: every login
- * makes a new session, so the rows a client may add are limited below.
+ * makes a new session, so the rows one account may add are limited below.
  */
 export const MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION = 5;
 /**
- * Live revoke challenges per client bucket (an IPv4 address or an IPv6 /64), counted apart from register and
- * authenticate. Checked only when a begin adds a row, that is when its session holds fewer than
- * {@link MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION}; a session at that limit replaces its oldest one instead. 20 are four
- * sessions at their limit, so one stolen session on the owner's client cannot use them up. There is no global revoke
- * cap, which accounts of one attacker could fill for everyone: the table holds at most this many revoke challenges per
- * client and {@link MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK} per network, within one challenge lifetime.
+ * Live revoke challenges of one wallet account per client bucket (an IPv4 address or an IPv6 /64; all begins without a
+ * public client address share one bucket). Checked only when a begin adds a row, that is when its session holds fewer
+ * than {@link MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION}; a session at that limit replaces its oldest one instead. Only
+ * the account's own rows count, so no other account can use up an owner's revocations, and an account without a live
+ * revoke challenge is never refused. 20 are four sessions at their limit: one stolen session holds at most 5 of them.
+ * There is no global revoke cap, which accounts of one attacker could fill for everyone; the number of accounts is
+ * bounded by the `register/finish` limits instead.
  */
 export const MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT = 20;
-/** Live revoke challenges per network (an IPv4 /24 or an IPv6 /48), checked after the client limit. */
+/** Live revoke challenges of one wallet account per network (an IPv4 /24 or an IPv6 /48), after the client limit. */
 export const MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK = 100;
 const GLOBAL_CAPS: Record<'register' | 'authenticate', number> = {
   register: MAX_LIVE_REGISTER_CHALLENGES,
@@ -282,7 +283,8 @@ export class PasskeyService {
 
   /**
    * `sessionKey` names the caller's session (`SessionGuard`); its revoke challenges count apart from other sessions.
-   * `client` holds the per-client keys of the caller (`ClientKeyService`); null skips the per-client limits.
+   * `client` holds the per-client keys of the caller (`ClientKeyService`); null (no public client address) counts in
+   * the account's one bucket of begins without a client.
    */
   async beginRevocation(
     walletAccountId: string,
@@ -401,13 +403,13 @@ export class PasskeyService {
   /**
    * Stores a challenge under one global advisory lock after deleting expired rows. A revoke challenge whose session
    * holds {@link MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION} live ones replaces the oldest of them and is never refused;
-   * any other revoke challenge adds a row and is refused with 429 `ChallengeRateLimited` once its client has
-   * {@link MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT} live revoke challenges or its network
-   * {@link MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK}. A register or authenticate challenge is refused once its client has
-   * {@link MAX_LIVE_CHALLENGES_PER_CLIENT} live ones or its network {@link MAX_LIVE_CHALLENGES_PER_NETWORK}, and then
-   * once the global cap of its purpose is reached, as the last guard for the table size; register and authenticate
-   * each have their own, so filling one never blocks the other. Without client keys (no public client address is
-   * known) a challenge skips its client and network limits.
+   * any other revoke challenge adds a row and is refused with 429 `ChallengeRateLimited` once its own account holds
+   * {@link MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT} live revoke challenges from its client (begins without a public
+   * client address share one bucket) or {@link MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK} from its network. A register or
+   * authenticate challenge is refused once its client has {@link MAX_LIVE_CHALLENGES_PER_CLIENT} live ones or its
+   * network {@link MAX_LIVE_CHALLENGES_PER_NETWORK} (without a public client address it skips both), and then once the
+   * global cap of its purpose is reached, as the last guard for the table size; register and authenticate each have
+   * their own, so filling one never blocks the other.
    */
   private async storeChallenge(
     challenge: string,
@@ -445,10 +447,10 @@ export class PasskeyService {
           sessionKey as string,
         );
         if (!replaced) {
-          await this.checkClientLimits(challenges, now, true, clientKey, clientNetworkKey);
+          await this.checkRevokeLimits(challenges, now, walletAccountId as string, clientKey, clientNetworkKey);
         }
       } else {
-        await this.checkClientLimits(challenges, now, false, clientKey, clientNetworkKey);
+        await this.checkCeremonyLimits(challenges, now, clientKey, clientNetworkKey);
         await this.checkGlobalCap(challenges, now, purpose);
       }
       const record = challenges.create({
@@ -493,14 +495,10 @@ export class PasskeyService {
     return true;
   }
 
-  /**
-   * Refuses a challenge whose client or network holds its limit of live challenges: of revocations for a revoke
-   * challenge, else of register and authenticate ceremonies together.
-   */
-  private async checkClientLimits(
+  /** Refuses a register or authenticate challenge whose client or network holds its limit of live ceremonies. */
+  private async checkCeremonyLimits(
     challenges: Repository<PasskeyChallenge>,
     now: Date,
-    revoke: boolean,
     clientKey: string | null,
     clientNetworkKey: string | null,
   ): Promise<void> {
@@ -508,18 +506,48 @@ export class PasskeyService {
       challenges
         .createQueryBuilder('challenge')
         .where('challenge.expires_at > :now', { now })
-        .andWhere(revoke ? 'challenge.purpose = :purpose' : 'challenge.purpose <> :purpose', { purpose: 'revoke' });
+        .andWhere('challenge.purpose <> :purpose', { purpose: 'revoke' });
     if (clientKey) {
       const own = live().andWhere('challenge.client_key = :clientKey', { clientKey });
-      const cap = revoke ? MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT : MAX_LIVE_CHALLENGES_PER_CLIENT;
-      if ((await own.getCount()) >= cap) {
+      if ((await own.getCount()) >= MAX_LIVE_CHALLENGES_PER_CLIENT) {
         throw walletError(429, 'ChallengeRateLimited');
       }
     }
     if (clientNetworkKey) {
       const network = live().andWhere('challenge.client_network_key = :clientNetworkKey', { clientNetworkKey });
-      const cap = revoke ? MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK : MAX_LIVE_CHALLENGES_PER_NETWORK;
-      if ((await network.getCount()) >= cap) {
+      if ((await network.getCount()) >= MAX_LIVE_CHALLENGES_PER_NETWORK) {
+        throw walletError(429, 'ChallengeRateLimited');
+      }
+    }
+  }
+
+  /**
+   * Refuses a revoke challenge that would add a row once its own account holds its limit of live revoke challenges
+   * from the same client (or, without a public client address, from no known client) or the same network. Rows of
+   * other accounts never count.
+   */
+  private async checkRevokeLimits(
+    challenges: Repository<PasskeyChallenge>,
+    now: Date,
+    walletAccountId: string,
+    clientKey: string | null,
+    clientNetworkKey: string | null,
+  ): Promise<void> {
+    const live = () =>
+      challenges
+        .createQueryBuilder('challenge')
+        .where('challenge.expires_at > :now', { now })
+        .andWhere('challenge.purpose = :purpose', { purpose: 'revoke' })
+        .andWhere('challenge.wallet_account_id = :walletAccountId', { walletAccountId });
+    const own = clientKey
+      ? live().andWhere('challenge.client_key = :clientKey', { clientKey })
+      : live().andWhere('challenge.client_key IS NULL');
+    if ((await own.getCount()) >= MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT) {
+      throw walletError(429, 'ChallengeRateLimited');
+    }
+    if (clientNetworkKey) {
+      const network = live().andWhere('challenge.client_network_key = :clientNetworkKey', { clientNetworkKey });
+      if ((await network.getCount()) >= MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK) {
         throw walletError(429, 'ChallengeRateLimited');
       }
     }

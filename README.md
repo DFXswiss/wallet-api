@@ -284,13 +284,14 @@ revoke challenges, which replaces the oldest one instead:
 | Global, last guard for the table size          | `POST register/begin`                            | 10,000          |
 | Global, last guard for the table size          | `POST authenticate/begin`                        | 10,000          |
 | Per session, the oldest one is replaced        | `POST revoke/begin`                              | 5               |
-| Per client                                     | `POST revoke/begin`                              | 20              |
-| Per network of the client (IPv4 /24, IPv6 /48) | `POST revoke/begin`                              | 100             |
+| Per account and client                         | `POST revoke/begin`                              | 20              |
+| Per account and network of the client          | `POST revoke/begin`                              | 100             |
 
 A register or authenticate begin is checked against its client, then its network, then the global cap of its own
-route. A revoke begin of a session that holds 5 live revoke challenges replaces the oldest of them; any other revoke
-begin is checked against its client, then its network (revocations count apart from register and authenticate).
-Without a public client address (see below) a begin skips its client and network limits.
+route; without a public client address (see below) against the global cap only. A revoke begin of a session that holds
+5 live revoke challenges replaces the oldest of them; any other revoke begin is checked against the live revoke
+challenges of its own account from its client, then from its network. Revocations count apart from register and
+authenticate, and the revocations of other accounts never count.
 
 One login or registration needs one begin and a retry a second; 20 per client in 2 minutes leaves room for several
 people behind one NAT. The trade-off: everyone behind one IPv4 address (a carrier-grade NAT, a company NAT, a VPN or
@@ -309,13 +310,16 @@ Revoking a credential is the only way to end a session. One revocation needs one
 retries. A revoke challenge belongs to its account and to the session that began it (`passkey_challenge.session_key`,
 the SHA-256 of the session token); a sixth begin of the same session replaces that session's oldest challenge and is
 never refused. Whoever holds a session, also a stolen one, can therefore never use up or replace the revocations of
-the owner's other session, and there is no shared revocation cap that other accounts could fill. The per-session limit
-alone does not bound the table: sessions are stateless tokens and every login makes a new one. A begin that adds a row
-is therefore also limited per client (20 live revoke challenges, four sessions at their limit) and per network (100).
-The table holds at most 20 revoke challenges per client and 100 per network, each of them at most 2 minutes old; the
-revoke begins of one client within one challenge lifetime cannot add more. The trade-off: one stolen session on the
-owner's own client holds at most 5 of that client's 20, so blocking the owner there needs four stolen sessions; an
-owner on another client or network is never affected.
+the owner's other session. The per-session limit alone does not bound the table: sessions are stateless tokens and
+every login makes a new one. A begin that adds a row is therefore also limited per account and client (20 live revoke
+challenges, four sessions at their limit) and per account and network (100). All begins of an account without a
+public client address share one such client bucket of 20. These limits count only the caller's own account, so no
+other account, wherever it sends from, can fill them for the owner, and an account without a live revoke challenge
+is never refused; there is no shared revocation cap. One account holds at most 20 revoke challenges per client and
+100 per network, each at most 2 minutes old; the number of accounts is bounded by the `register/finish` limits below.
+The trade-off: the thief of one session of the owner's account holds at most 5 of the account's 20 on the owner's
+client; blocking the owner there needs four stolen sessions of that account, and an owner on another client or
+network is not affected.
 
 `POST register/finish` can create a wallet account, and the per-account budgets of `prepare` and `balance-history`
 multiply with the accounts one client holds. Each client (as above) may therefore send 10 finishes per hour to each
@@ -351,8 +355,8 @@ address keys a limit:
   skipped in `X-Forwarded-For`.
 - When the address found is not public (for example front-api's own socket address because `CF-Connecting-IP` did
   not arrive), all requests would share one bucket. Such a request then skips the per-client limits: a register or
-  authenticate begin counts against the global cap only, a revoke begin against its session's limit only, and a
-  `register/finish` is not limited. A warning naming the route is logged at most once a minute per route.
+  authenticate begin counts against the global cap only, a revoke begin against its session's limit and the one
+  bucket of 20 its account has for begins without a client address, and a `register/finish` is not limited. A warning naming the route is logged at most once a minute per route.
 
 This relies on Cloudflare Tunnel being the only way to the origin; a client that reaches the origin directly can
 choose its address. The per-client limit counts an IPv4 address on its own and an IPv6 address by its /64 prefix,

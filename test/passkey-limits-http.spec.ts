@@ -88,7 +88,8 @@ function memoryChallenges() {
           (row) =>
             row.expiresAt > params.now &&
             (clause.includes('purpose = :purpose') ? row.purpose === params.purpose : row.purpose !== 'revoke') &&
-            (!clause.includes('client_key') || row.clientKey === params.clientKey) &&
+            (!clause.includes('challenge.client_key') ||
+              (clause.includes('client_key IS NULL') ? row.clientKey === null : row.clientKey === params.clientKey)) &&
             (!clause.includes('client_network_key') || row.clientNetworkKey === params.clientNetworkKey) &&
             (!clause.includes('wallet_account_id') || row.walletAccountId === params.walletAccountId) &&
             (!clause.includes('session_key') || row.sessionKey === params.sessionKey),
@@ -461,33 +462,64 @@ describe('per-session limit of POST revoke/begin', () => {
     });
   });
 
-  it('keeps one client from growing the table with new sessions, and still serves the owner elsewhere', async () => {
-    // Each login makes a new session; one client may add revocations until it holds its limit.
+  it('keeps one account from growing the table with new sessions, without blocking another account', async () => {
+    const owner = '81.2.69.9';
+    // Each login makes a new session; the attacker's own account logs in again and again on the owner's client.
     const sessions = MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT / MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION;
     for (let index = 0; index < sessions; index += 1) {
       for (let begun = 0; begun < MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION; begun += 1) {
-        await begin(`account-a.login${index}`);
+        await begin(`account-x.login${index}`, owner);
       }
     }
-    await expect(post(app, 'revoke/begin', session('account-a.login-next'))).resolves.toEqual({
+    await expect(post(app, 'revoke/begin', session('account-x.login-next', owner))).resolves.toEqual({
       status: 429,
       body: limited,
     });
     // A session at its limit replaces its oldest challenge, so it is never refused and the table does not grow.
-    await begin('account-a.login0');
+    await begin('account-x.login0', owner);
     expect(store.rows).toHaveLength(MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT);
-    // The same /24 is held at its network limit as well.
+    // More logins from other addresses of the owner's /24 fill the attacker's network limit as well.
     for (let host = 10; store.rows.length < MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK; host += 1) {
       for (let begun = 0; begun < MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION; begun += 1) {
-        await begin(`account-b.host${host}`, `81.2.69.${host}`);
+        await begin(`account-x.host${host}`, `81.2.69.${host}`);
       }
     }
-    await expect(post(app, 'revoke/begin', session('account-c', '81.2.69.200'))).resolves.toEqual({
+    await expect(post(app, 'revoke/begin', session('account-x.next', '81.2.69.200'))).resolves.toEqual({
       status: 429,
       body: limited,
     });
-    // The owner on another network is served.
-    await begin('account-a.owner', '81.2.70.5');
+    // The attacker's rows fill the owner's client and network, but count for the attacker's account only.
+    await begin('account-owner.fresh', owner);
+    await begin('account-other.fresh', '81.2.69.201');
+    expect(store.rows.filter((row) => row.walletAccountId === 'account-x')).toHaveLength(
+      MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK,
+    );
+  });
+
+  it('limits revocations without a client address per account and serves other accounts', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      // No forwarding headers: the socket address is the local test client, which is not public.
+      const unknown = (token: string) => ({ authorization: `Bearer ${token}` });
+      const sessions = MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT / MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION;
+      for (let index = 0; index < sessions; index += 1) {
+        for (let begun = 0; begun < MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION; begun += 1) {
+          await expect(post(app, 'revoke/begin', unknown(`account-x.login${index}`))).resolves.toMatchObject({
+            status: 200,
+          });
+        }
+      }
+      await expect(post(app, 'revoke/begin', unknown('account-x.next'))).resolves.toEqual({
+        status: 429,
+        body: limited,
+      });
+      await expect(post(app, 'revoke/begin', unknown('account-x.login0'))).resolves.toMatchObject({ status: 200 });
+      await expect(post(app, 'revoke/begin', unknown('account-owner'))).resolves.toMatchObject({ status: 200 });
+      expect(store.rows.every((row) => row.clientKey === null && row.clientNetworkKey === null)).toBe(true);
+      expect(store.rows).toHaveLength(MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT + 1);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('never lets a thief with many sessions evict or block the owner', async () => {

@@ -251,8 +251,8 @@ describe('single-use passkey challenges', () => {
       clientKey: null,
       sessionKey: SESSION_A,
     });
-    // A revocation reads only its own session's challenges: no global count, no refusal.
-    expect(events).toEqual(['lock', 'sweep', 'list:session', 'save']);
+    // A revocation reads only its own session's and account's challenges: no global count.
+    expect(events).toEqual(['lock', 'sweep', 'list:session', 'count:revoke-no-client', 'save']);
     expect(saved).toHaveLength(1);
     expect(saved[0].id).toBe('preset-id');
   });
@@ -274,7 +274,7 @@ describe('single-use passkey challenges', () => {
     await expect(
       (service as any).storeChallenge('abc', 'revoke', 'account-a', null, 'owner-id', SESSION_B),
     ).resolves.toMatchObject({ id: 'owner-id', walletAccountId: 'account-a', sessionKey: SESSION_B });
-    expect(events.slice(5)).toEqual(['lock', 'sweep', 'list:session', 'save']);
+    expect(events.slice(5)).toEqual(['lock', 'sweep', 'list:session', 'count:revoke-no-client', 'save']);
     expect(saved.map((record) => record.id)).toEqual(['thief-id', 'owner-id']);
   });
 
@@ -289,12 +289,12 @@ describe('single-use passkey challenges', () => {
     expect(events).toContain('evict:old-0,old-1');
   });
 
-  it('refuses a revocation that adds a row once its client or network holds its limit', async () => {
+  it('refuses a revocation that adds a row once its account holds its limit on the client or network', async () => {
     const events: string[] = [];
     const service = storeService(
       challengeRepository(events, [], {
-        revokePerClient: { [KEY_A]: MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT },
-        revokePerNetwork: { [NETWORK]: MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK },
+        revokePerClient: { [`account-a/${KEY_A}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT },
+        revokePerNetwork: { [`account-a/${NETWORK}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK },
         // Ceremonies of the same client do not count against revocations.
         perClient: { [KEY_B]: MAX_LIVE_CHALLENGES_PER_CLIENT },
       }),
@@ -320,14 +320,42 @@ describe('single-use passkey challenges', () => {
     );
     expect(network.getStatus()).toBe(429);
     expect(events.slice(4)).toEqual(['lock', 'sweep', 'list:session', 'count:revoke-client', 'count:revoke-network']);
+    // Another account on the same full client and network is served: only its own rows count.
+    await expect(
+      (service as any).storeChallenge(
+        'abc',
+        'revoke',
+        'account-b',
+        { key: KEY_A, networkKey: NETWORK },
+        'b-id',
+        SESSION_B,
+      ),
+    ).resolves.toMatchObject({ id: 'b-id', walletAccountId: 'account-b' });
+  });
+
+  it('limits revocations without a client address per account, never an account without live ones', async () => {
+    const events: string[] = [];
+    const service = storeService(
+      challengeRepository(events, [], {
+        revokePerClient: { 'account-a/none': MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT },
+      }),
+    );
+    const error = await captureError(
+      (service as any).storeChallenge('abc', 'revoke', 'account-a', null, 'a', SESSION_A),
+    );
+    expect(error.getStatus()).toBe(429);
+    expect(events).toEqual(['lock', 'sweep', 'list:session', 'count:revoke-no-client']);
+    await expect(
+      (service as any).storeChallenge('abc', 'revoke', 'account-b', null, 'b', SESSION_B),
+    ).resolves.toMatchObject({ id: 'b', clientKey: null, clientNetworkKey: null });
   });
 
   it('stores a revocation one below its client and network limits, with the client keys', async () => {
     const events: string[] = [];
     const service = storeService(
       challengeRepository(events, [], {
-        revokePerClient: { [KEY_A]: MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT - 1 },
-        revokePerNetwork: { [NETWORK]: MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK - 1 },
+        revokePerClient: { [`account-a/${KEY_A}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT - 1 },
+        revokePerNetwork: { [`account-a/${NETWORK}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK - 1 },
       }),
     );
     await expect(
@@ -348,7 +376,7 @@ describe('single-use passkey challenges', () => {
     const service = storeService(
       challengeRepository(events, [], {
         perSession: { [`account-a/${SESSION_A}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION },
-        revokePerClient: { [KEY_A]: MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT },
+        revokePerClient: { [`account-a/${KEY_A}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT },
       }),
     );
     await expect(
@@ -368,7 +396,7 @@ describe('single-use passkey challenges', () => {
     await expect(
       (service as any).storeChallenge('abc', 'revoke', 'account-a', null, 'id', SESSION_A),
     ).resolves.toMatchObject({ id: 'id' });
-    expect(events).toEqual(['lock', 'sweep', 'list:session', 'save']);
+    expect(events).toEqual(['lock', 'sweep', 'list:session', 'count:revoke-no-client', 'save']);
   });
 
   it.each<[string, string | null, ClientKeys | null, string | null]>([
@@ -728,7 +756,9 @@ type LiveCounts = {
   perNetwork?: Record<string, number>;
   /** Live revocations per `<account>/<session key>`. */
   perSession?: Record<string, number>;
+  /** Live revocations of one account per `<account>/<client key>`, or `<account>/none` without a client. */
   revokePerClient?: Record<string, number>;
+  /** Live revocations of one account per `<account>/<network key>`. */
   revokePerNetwork?: Record<string, number>;
 };
 
@@ -744,11 +774,12 @@ function storeService(challenges: ReturnType<typeof challengeRepository>): Passk
 }
 
 /**
- * A challenge repository whose live counts come from `counts`. Each count must select unexpired rows. A count filtered
- * by `client_key` or `client_network_key` must select either the revocations or the register and authenticate
- * ceremonies and answers the entry of that key in `revokePerClient`/`revokePerNetwork` or `perClient`/`perNetwork` (0
- * when absent); an unfiltered one must select one ceremony and answers its global count. The list of one session's revocations has as many rows as `perSession` names; `delete` records the
- * evicted ids.
+ * A challenge repository whose live counts come from `counts`. Each count must select unexpired rows. A count of the
+ * register and authenticate ceremonies of one client or network answers `perClient`/`perNetwork`; a count of the
+ * revocations of the caller's account answers `revokePerClient` under `<account>/<client key>` (`<account>/none`
+ * without a client) or `revokePerNetwork` under `<account>/<network key>` (0 when absent). An unfiltered count must
+ * select one ceremony and answers its global count. The list of one session's revocations has as many rows as
+ * `perSession` names; `delete` records the evicted ids.
  */
 function challengeRepository(events: string[], saved: SavedChallenge[], counts: LiveCounts) {
   const repository = {
@@ -790,33 +821,42 @@ function challengeRepository(events: string[], saved: SavedChallenge[], counts: 
           },
           getCount: async () => {
             expect(clause).toContain('challenge.expires_at > :now');
-            const filtered = ['client_key', 'client_network_key'].some((column) =>
-              clause.includes(`challenge.${column} = `),
+            const filtered = ['client_key = ', 'client_key IS NULL', 'client_network_key = '].some((filter) =>
+              clause.includes(`challenge.${filter}`),
             );
             if (!filtered) {
               // The global cap counts the live challenges of one ceremony only; revocations have none.
-              expect(clause).toContain('challenge.purpose = :purpose');
-              expect(clause).not.toContain('<>');
+              expect(clause).toBe('challenge.expires_at > :now challenge.purpose = :purpose');
               expect(['register', 'authenticate']).toContain(params.purpose);
               events.push('count:global');
               return counts[params.purpose as 'register' | 'authenticate'] ?? 0;
             }
-            // Client and network limits count either the revocations or the register and authenticate ceremonies.
             expect(params.purpose).toBe('revoke');
             const revocations = clause.includes('challenge.purpose = :purpose');
             expect(clause.includes('challenge.purpose <> :purpose')).toBe(!revocations);
-            const prefix = revocations ? 'count:revoke-' : 'count:';
+            // Revocations count the caller's own account only; ceremonies count every account.
+            expect(clause.includes('challenge.wallet_account_id = :walletAccountId')).toBe(revocations);
+            if (!revocations) {
+              if (clause.includes('challenge.client_key = :clientKey')) {
+                events.push('count:client');
+                return counts.perClient?.[params.clientKey as string] ?? 0;
+              }
+              expect(clause).toContain('challenge.client_network_key = :clientNetworkKey');
+              events.push('count:network');
+              return counts.perNetwork?.[params.clientNetworkKey as string] ?? 0;
+            }
+            const account = params.walletAccountId as string;
             if (clause.includes('challenge.client_key = :clientKey')) {
-              events.push(`${prefix}client`);
-              const perClient = revocations ? counts.revokePerClient : counts.perClient;
-              return perClient?.[params.clientKey as string] ?? 0;
+              events.push('count:revoke-client');
+              return counts.revokePerClient?.[`${account}/${params.clientKey}`] ?? 0;
             }
-            if (clause.includes('challenge.client_network_key = :clientNetworkKey')) {
-              events.push(`${prefix}network`);
-              const perNetwork = revocations ? counts.revokePerNetwork : counts.perNetwork;
-              return perNetwork?.[params.clientNetworkKey as string] ?? 0;
+            if (clause.includes('challenge.client_key IS NULL')) {
+              events.push('count:revoke-no-client');
+              return counts.revokePerClient?.[`${account}/none`] ?? 0;
             }
-            throw new Error(`unexpected live count: ${clause}`);
+            expect(clause).toContain('challenge.client_network_key = :clientNetworkKey');
+            events.push('count:revoke-network');
+            return counts.revokePerNetwork?.[`${account}/${params.clientNetworkKey}`] ?? 0;
           },
         };
         return counter;

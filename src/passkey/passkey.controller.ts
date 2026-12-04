@@ -92,7 +92,7 @@ export class PasskeyController {
     const result = await this.passkeys.beginRevocation(
       request.walletAccountId,
       request.walletSessionKey,
-      this.clientOf(request, 'revoke/begin', 'only the per-session revocation limit applies'),
+      this.clientOf(request, 'revoke/begin', 'the account shares one revocation limit for such begins'),
     );
     return { ...result.options, challengeId: result.challengeId };
   }
