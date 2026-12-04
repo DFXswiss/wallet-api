@@ -330,15 +330,16 @@ describe('P2WPKH signature verification', () => {
 
   it('refuses a public key that is no point of the curve and a witness that is not two items', () => {
     const { raw, witnesses } = signed();
-    const offCurve = Array.from({ length: 20 }, (_, x) => Buffer.concat([Buffer.from([0x02]), Buffer.alloc(31), Buffer.from([x])]))
-      .filter((key) => {
-        try {
-          createPublicKey({ key: Buffer.concat([SECP256K1_SPKI_PREFIX, key]), format: 'der', type: 'spki' });
-          return false;
-        } catch {
-          return true;
-        }
-      });
+    const offCurve = Array.from({ length: 20 }, (_, x) =>
+      Buffer.concat([Buffer.from([0x02]), Buffer.alloc(31), Buffer.from([x])]),
+    ).filter((key) => {
+      try {
+        createPublicKey({ key: Buffer.concat([SECP256K1_SPKI_PREFIX, key]), format: 'der', type: 'spki' });
+        return false;
+      } catch {
+        return true;
+      }
+    });
     expect(offCurve.length).toBeGreaterThan(0);
     expect(verified(withWitnesses(raw, [[witnesses[0][0], offCurve[0]], witnesses[1]]))).toBe(false);
     expect(verified(withWitnesses(raw, [[witnesses[0][0]], witnesses[1]]))).toBe(false);

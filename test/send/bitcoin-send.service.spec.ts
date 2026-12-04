@@ -624,10 +624,7 @@ describe('submit into the outbox', () => {
       // A DER-shaped junk signature next to the wallet's public key, which anyone can read from the chain.
       rewitnessedHex(payment, (w) => (w[0][0] = Buffer.concat([derSignature(BigInt(1), BigInt(1)), Buffer.from([1])]))),
       // A valid signature of the prepared payment by another key.
-      rewitnessedHex(
-        payment,
-        (w) => (w[0][0] = Buffer.concat([derSignature(foreign.r, foreign.s), Buffer.from([1])])),
-      ),
+      rewitnessedHex(payment, (w) => (w[0][0] = Buffer.concat([derSignature(foreign.r, foreign.s), Buffer.from([1])]))),
       // A valid signature of the wallet's key with another sighash type.
       Buffer.from(anyoneCanPay.extract()).toString('hex'),
     ];

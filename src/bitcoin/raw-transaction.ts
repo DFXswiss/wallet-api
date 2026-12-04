@@ -330,7 +330,11 @@ export function p2wpkhSighashPreimage(tx: ParsedTransaction, index: number, scri
     ),
   );
   // The script code of P2WPKH is the P2PKH script of the key hash: OP_DUP OP_HASH160 <20> OP_EQUALVERIFY OP_CHECKSIG.
-  const scriptCode = Buffer.concat([Buffer.from('1976a914', 'hex'), Buffer.from(script).subarray(2), Buffer.from('88ac', 'hex')]);
+  const scriptCode = Buffer.concat([
+    Buffer.from('1976a914', 'hex'),
+    Buffer.from(script).subarray(2),
+    Buffer.from('88ac', 'hex'),
+  ]);
   return Buffer.concat([
     u32le(tx.version),
     hashPrevouts,
