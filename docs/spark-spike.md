@@ -30,8 +30,8 @@ Owner decision of 2026-12-01:
 
   Note (2026-12-04): the mnemonic and every private key stay on the device in plaintext. Encrypted seed copies follow
   CONTRIBUTING.md, section "Seeds and private keys: encrypted only, never in plaintext", and
-  [encrypted-seed-storage.md](encrypted-seed-storage.md); this service cannot open them, so DFX still holds no key
-  that can move funds.
+  [encrypted-seed-storage.md](encrypted-seed-storage.md); wallet-api stores them and cannot open them, so DFX still
+  holds no key that can move funds.
 
 ## 2. Sources and method
 
