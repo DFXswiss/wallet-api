@@ -361,8 +361,8 @@ electrs node of older migration documents is not valid any more; its index is no
 
 Existing tables stay as they are: `wallet_account`, `passkey_credential`, `passkey_challenge`, `passkey_address`,
 `passkey_diagnostic`, `bitcoin_prepared_payment`. Inserts by unauthenticated routes into `btc_watched_address` and
-`external_lookup` get limits like today's challenge limits (per client, per network, global cap), so the tables cannot
-be filled from outside.
+`external_lookup` get limits like today's challenge limits (per client, per network, per-purpose pool), so the tables
+cannot be filled from outside.
 
 ### 2.4 Steps
 

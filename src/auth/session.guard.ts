@@ -1,9 +1,14 @@
 import { CanActivate, ExecutionContext, Injectable } from '@nestjs/common';
 import { Request } from 'express';
+import { createHash } from 'node:crypto';
 import { walletError } from '../common/wallet-error';
 import { SessionAccountService } from './session-account.service';
 
-export type AuthenticatedRequest = Request & { walletAccountId?: string };
+/**
+ * A request `SessionGuard` accepted: `walletAccountId` is its account, `walletSessionKey` the SHA-256 of its session
+ * token (hex), which tells two sessions of one account apart without storing the token.
+ */
+export type AuthenticatedRequest = Request & { walletAccountId?: string; walletSessionKey?: string };
 
 export function readBearerToken(request: Request): string | undefined {
   const header = request.headers.authorization;
@@ -28,6 +33,7 @@ export class SessionGuard implements CanActivate {
       throw walletError(401, 'SessionRequired');
     }
     request.walletAccountId = await this.accounts.requireAccountId(token);
+    request.walletSessionKey = createHash('sha256').update(token).digest('hex');
     return true;
   }
 }
