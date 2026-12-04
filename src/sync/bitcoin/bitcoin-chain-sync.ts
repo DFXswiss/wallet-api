@@ -118,9 +118,10 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, work: (item: T
 export class BitcoinChainSync {
   private readonly notified = new Map<string, string | null>();
   /**
-   * Scripthashes whose subscription failed at a (re)connect or in a batch: the next address run sends the address back
-   * to probation without counting a failure (`demoteSubscribeFailures`), or, for the subscription that confirms an
-   * address after its read on probation, books the failure (`confirmAddress`).
+   * Scripthashes whose subscription failed: one that failed in the batch of an address run goes back to probation in
+   * that same run, without counting a failure (`demoteSubscribeFailures` in the `finally` of `syncConfirmedAddresses`);
+   * one that failed at a (re)connect waits for the next address run. The subscription that confirms an address after
+   * its read on probation books the failure instead (`confirmAddress`).
    */
   private readonly subscribeFailures = new Map<string, Error>();
   private readonly descriptors = new Map<string, WalletDescriptor>();
@@ -175,8 +176,9 @@ export class BitcoinChainSync {
   }
 
   /**
-   * A subscription the server refused or did not answer in time; the next address run sends the address back to
-   * probation, or books the failure when it was the subscription that confirms the address.
+   * A subscription the server refused or did not answer in time. In the batch of an address run, that run sends the
+   * address back to probation; at a (re)connect, the next address run does. When it was the subscription that confirms
+   * an address after its read on probation, the failure is booked instead.
    */
   onSubscribeFailed(scripthash: string, error: Error): void {
     this.subscribeFailures.set(scripthash, error);
@@ -392,8 +394,10 @@ export class BitcoinChainSync {
    * fails while the server answers the control request is quarantined and counted, not a failure of the run. The run
    * fails, and books nothing on the address it was at, when the address connection is not connected at its start, when
    * a connection is lost during a read or a subscription (the batch of the confirmed addresses, or the subscription that
-   * confirms an address after its read on probation), when the server fails the control request, or when the database
-   * fails. A timeout closes its connection and is the failure of the address that caused it. After a timed-out read the
+   * confirms an address after its read on probation), when the server fails the control request after the read or the
+   * confirming subscription of an address failed, or when the database fails. A failed control request while failed
+   * batch subscriptions are handled fails nothing: nothing is booked, every confirmed address is loaded again, and the
+   * run goes on. A timeout closes its connection and is the failure of the address that caused it. After a timed-out read the
    * remaining addresses of that connection wait for the next run, and the run does not fail; a timed-out subscription
    * fails its scripthash, and the other subscriptions still open on that connection are lost, which fails the run. After
    * a failed run every confirmed address is

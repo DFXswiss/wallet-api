@@ -137,9 +137,10 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   it are lost (in an address run that fails the run), and the next connect subscribes every wanted scripthash again,
   without the one that timed out. electrs answers a connection in order, so the timer of a request starts at its turn, once every
   request before it is answered: a request is never blamed for the time of a batch. A subscription that failed among
-  others is not booked on its address: once the control request passes, the next address run sends the address back
-  to probation without counting a failure, and the probe reads it alone and decides; when the control request fails,
-  it is the server's failure, nothing is booked, and the addresses are subscribed again. The backoff starts again from
+  others is not booked on its address: once the control request passes, the address goes back to probation without
+  counting a failure (in the same address run when it failed in that run's batch, in the next address run when it
+  failed at a connect), and the probe reads it alone and decides; when the control request fails, it is the server's
+  failure, nothing is booked, the addresses are subscribed again, and the run goes on. The backoff starts again from
   its minimum after every connect whose resubscription kept the connection.
 - **Tip and node height.** `btc_chain_tip` holds the tip of the index (`height`, `hash`) and the height of its node
   (`node_height`). Electrum has no method for the node's height, so it is measured through electrs: the coinbase of
@@ -198,8 +199,9 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   successful read ends the pause, and the failures count until the server takes its subscription. A failing address is no failure of the job `.addresses`: the run fails, and books nothing on the address it was at, only when
   `addresses` is not connected at its start, a connection is lost during a read or a subscription (the batch of the
   confirmed addresses, or the subscription that confirms an address after its read on probation), the server fails the
-  control request, or the database fails (also while an address is read or written: that is no failure of the
-  address). A timeout closes its connection and is the failure of the address that caused it. After a timed-out read
+  control request after the read or the confirming subscription of an address failed (not when it fails while failed
+  batch subscriptions are handled: then nothing is booked and the run goes on), or the database fails (also while an
+  address is read or written: that is no failure of the address). A timeout closes its connection and is the failure of the address that caused it. After a timed-out read
   the other addresses of that connection wait for the next run, and the run does not fail; a timed-out subscription
   fails its scripthash, and the other subscriptions still open on that connection are lost, which fails the run. So one
   address never keeps `/health` unhealthy for longer than a run. A rollback keeps an
