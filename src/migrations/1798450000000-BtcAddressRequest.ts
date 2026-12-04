@@ -14,10 +14,11 @@ export const ADDRESS_REQUEST_API_COLUMNS = [
  * The requests of each wallet account for addresses to watch (`btc_address_request`), so the cap of
  * `MAX_REQUESTED_ADDRESSES_PER_ACCOUNT` counts the account's own requests, whether or not another account or a
  * descriptor already has an address watched; the answer then no longer tells whether someone else watches it. The
- * existing requests (the addresses without descriptor, by the account that added them) are carried over.
+ * existing requests (the addresses without descriptor, by the account that added them, and the addresses of the
+ * prepared payments of each account) are carried over.
  *
- * The sync service stops watching an address without descriptor that nobody asked for within the window: it deletes
- * the row of `btc_watched_address` (its transactions and outputs go with it) and the expired requests.
+ * The sync service stops watching an address without descriptor that nobody asked for within the window and that never
+ * had any activity: it deletes the row of `btc_watched_address` and the expired requests of it.
  */
 export class BtcAddressRequest1798450000000 implements MigrationInterface {
   name = 'BtcAddressRequest1798450000000';
@@ -33,8 +34,12 @@ export class BtcAddressRequest1798450000000 implements MigrationInterface {
       CONSTRAINT "FK_btc_address_request_wallet_account" FOREIGN KEY ("wallet_account_id")
         REFERENCES "wallet_account"("id") ON DELETE CASCADE
     )`);
+    // The sync service looks up the requests of an address, and the requests newer than a time.
     await queryRunner.query(
-      `CREATE INDEX "IDX_btc_address_request_last" ON "btc_address_request" ("blockchain", "last_requested_at")`,
+      `CREATE INDEX "IDX_btc_address_request_address" ON "btc_address_request" ("blockchain", "address")`,
+    );
+    await queryRunner.query(
+      `CREATE INDEX "IDX_btc_address_request_first" ON "btc_address_request" ("blockchain", "first_requested_at")`,
     );
     await queryRunner.query(
       `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
@@ -42,6 +47,21 @@ export class BtcAddressRequest1798450000000 implements MigrationInterface {
        SELECT "blockchain", "wallet_account_id", "address", "first_requested_at",
          COALESCE("last_requested_at", "first_requested_at")
        FROM "btc_watched_address" WHERE "descriptor_id" IS NULL AND "wallet_account_id" IS NOT NULL`,
+    );
+    // Other accounts known to use an address: the inputs and change outputs of their prepared payments (kept for a
+    // day). Their requests date from the first prepare, so the addresses answer them at once after the deploy.
+    await queryRunner.query(
+      `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+         "last_requested_at")
+       SELECT p."blockchain", p."wallet_account_id", e->>'address', min(p."created_at"), max(p."created_at")
+       FROM "bitcoin_prepared_payment" p,
+         jsonb_array_elements(p."inputs" || COALESCE(
+           (SELECT jsonb_agg(o) FROM jsonb_array_elements(p."outputs") o WHERE o->>'kind' = 'change'), '[]'::jsonb)) e
+       WHERE e->>'address' IS NOT NULL
+         AND EXISTS (SELECT 1 FROM "btc_watched_address" w
+                     WHERE w."blockchain" = p."blockchain" AND w."address" = e->>'address' AND w."descriptor_id" IS NULL)
+       GROUP BY p."blockchain", p."wallet_account_id", e->>'address'
+       ON CONFLICT DO NOTHING`,
     );
 
     await queryRunner.query(requireRoleSql(API_ROLE));

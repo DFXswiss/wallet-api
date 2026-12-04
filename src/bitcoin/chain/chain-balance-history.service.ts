@@ -94,7 +94,7 @@ export class ChainBalanceHistoryService {
       if (!series) {
         throw walletError(503, 'PricesNotSynced');
       }
-      // As in `account`: an address the account asks for the first time is answered as not synced yet.
+      // As in `account`: an address not synced since the account first asked for it is answered as not synced.
       const read = addresses.filter((address) => !fresh.has(address));
       const tip = await chain.tip(blockchain);
       const rows = await chain.addresses(blockchain, read);

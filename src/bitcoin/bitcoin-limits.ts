@@ -51,7 +51,7 @@ export const ACCOUNT_LIMITER_MAX_ACCOUNTS = 100_000;
  * The count is the account's own: every address it asked for and does not own through a registered descriptor counts,
  * whether or not another account or a descriptor already has the address watched (`btc_address_request`), so the
  * answer never tells whether someone else watches an address. The sync service stops watching an address without
- * descriptor nobody asked for within the window, and deletes the expired requests.
+ * descriptor nobody asked for within the window that never had any activity, and deletes its expired requests.
  */
 export const MAX_REQUESTED_ADDRESSES_PER_ACCOUNT = 1_000;
 export const REQUESTED_ADDRESSES_WINDOW_DAYS = 30;

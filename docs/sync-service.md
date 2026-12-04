@@ -37,8 +37,8 @@ CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 | `wallet_api`  | everything          | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows            |
 | `wallet_sync` | the tables it syncs | `sync_job_state` and the synced rows (Bitcoin, `price_quote`, `price_point`); nothing of the others |
 
-The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and expired
-requests (`btc_address_request`); wallet-api inserts requests and renews `last_requested_at` only.
+The sync service also deletes expired unused requested addresses (`btc_watched_address` without descriptor) and their
+expired requests (`btc_address_request`); wallet-api inserts requests and renews `last_requested_at` only.
 
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the
@@ -170,9 +170,13 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   (`history too long`) before any of its transactions is read, unsubscribed (`blockchain.scripthash.unsubscribe`), and
   left out (also after a restart); it does not fail the run. A descriptor that derives it syncs it again. At most once
   an hour the address job deletes the addresses without descriptor that no account asked for within 30 days
-  (`REQUESTED_ADDRESSES_WINDOW_DAYS`; their `btc_address_transaction` and `btc_utxo` rows go with them), unsubscribes
-  them, and deletes the expired requests of `btc_address_request` (wallet-api counts each account's own requests
-  there).
+  (`REQUESTED_ADDRESSES_WINDOW_DAYS`) and that never had any activity (no transaction, no output, an empty history),
+  unsubscribes them, and deletes their expired requests of `btc_address_request` (wallet-api counts each account's own
+  requests there). An address with activity stays watched.
+- **Requests after the last sync.** wallet-api answers an address as not synced to an account until the address was
+  synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so the
+  answer never tells whether someone else watches it. Every address run also reads again the addresses with such a
+  newer request, even when Electrum reports no change; a watched and an unwatched address thereby both take one pass.
 - **Blocks and reorgs.** `btc_block` keeps hash and time per height: the newest `SYNC_BITCOIN_REORG_DEPTH` blocks
   (from `blockchain.block.headers`) and the heights of the transactions (from `blockchain.block.header`). On every tip
   run the stored hashes are compared with the server's headers from the top down; on a mismatch everything above the

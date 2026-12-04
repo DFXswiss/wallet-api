@@ -64,12 +64,16 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
   });
 
   /** The account asked for the address before (an address asked for the first time is answered as syncing). */
+  /** The account asked for the address before its last sync (an hour ago). */
   const requested = (address: string, walletAccountId = ACCOUNT) =>
     source.query(
-      `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address")
-       VALUES ('BitcoinRegtest', $1, $2)`,
+      `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at")
+       VALUES ('BitcoinRegtest', $1, $2, now() - interval '1 hour')`,
       [walletAccountId, address],
     );
+  /** What one pass of the sync service does to the rows that matter here: synced now. */
+  const syncPass = () =>
+    source.query(`UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now(), "scripthash" = 'x'`);
 
   const tip = (height: number, nodeHeight: number | null) =>
     source.query(
@@ -156,6 +160,10 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
         complete: false,
         syncedAt: null,
       });
+      // Asked again before the sync service synced A since: still the same answer.
+      const again = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A], historyLimit: 10 });
+      expect(again).toMatchObject({ balance: { total: 0 }, addresses: [{ syncing: true }], utxos: [], history: [] });
+      await syncPass();
       const view = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A], historyLimit: 10 });
       expect(view).toMatchObject({
         balance: { confirmed: 5_000, unconfirmed: 0, total: 5_000 },
@@ -463,6 +471,14 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       // Below the cap: both are new to this account and answered alike, as syncing.
       const below = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A, B] });
       expect(below.addresses.map((entry) => entry.syncing)).toEqual([true, true]);
+      // An immediate second request answers the same: both wait for a pass of the sync service.
+      const again = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A, B] });
+      expect(again.addresses).toEqual(below.addresses);
+      expect(again).toMatchObject({ complete: false, syncedAt: null });
+      // After it, both answer their rows.
+      await syncPass();
+      const synced = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A, B] });
+      expect(synced.addresses.map((entry) => entry.syncing)).toEqual([false, false]);
       // At the cap: both are refused alike, every time, and nothing is written.
       await source.query(`TRUNCATE "btc_address_request"`);
       await fill(MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
@@ -528,8 +544,9 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
     it('reads only the newest transactions up to the history limit', async () => {
       await tip(110, 110);
       await source.query(
-        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status", "scripthash")
-         VALUES ('BitcoinRegtest', $1, $2, 'synced', 'x')`,
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status", "scripthash",
+           "synced_at")
+         VALUES ('BitcoinRegtest', $1, $2, 'synced', 'x', now())`,
         [A, ACCOUNT],
       );
       await requested(A);

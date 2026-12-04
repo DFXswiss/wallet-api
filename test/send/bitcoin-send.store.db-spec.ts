@@ -154,12 +154,15 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     expect(await store.watch(REGTEST, ACCOUNT, [ADDRESS, CHANGE], 1)).toBeUndefined();
     expect(await owner.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address"`)).toEqual([{ n: 1 }]);
     expect(await owner.query(`SELECT count(*)::int AS "n" FROM "btc_address_request"`)).toEqual([{ n: 0 }]);
-    expect(await store.watch(REGTEST, ACCOUNT, [CHANGE, ADDRESS], 2)).toEqual(
-      new Map([
-        [ADDRESS, 'pending'],
-        [CHANGE, 'pending'],
-      ]),
-    );
+    const pending = new Map([
+      [ADDRESS, 'pending'],
+      [CHANGE, 'pending'],
+    ]);
+    expect(await store.watch(REGTEST, ACCOUNT, [CHANGE, ADDRESS], 2)).toEqual(pending);
+    // Asked again before the sync service synced ADDRESS since the account's first request: the same answer.
+    expect(await store.watch(REGTEST, ACCOUNT, [CHANGE, ADDRESS], 2)).toEqual(pending);
+    // A pass of the sync service synced ADDRESS.
+    await owner.query(`UPDATE "btc_watched_address" SET "synced_at" = now() WHERE "address" = $1`, [ADDRESS]);
     const statuses = await store.watch(REGTEST, ACCOUNT, [CHANGE, ADDRESS], 2);
     expect(statuses).toEqual(
       new Map([

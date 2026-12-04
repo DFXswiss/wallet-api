@@ -88,7 +88,7 @@ export class ChainService {
       } else {
         addresses = await chain.descriptorAddresses(blockchain, walletAccountId);
       }
-      // An address the account asks for the first time is answered as not synced yet, whatever its rows hold.
+      // An address not synced since the account first asked for it is answered as not synced, whatever its rows hold.
       const read = addresses.filter((address) => !fresh.has(address));
       const tip = await chain.tip(blockchain);
       const rows = await chain.addresses(blockchain, read);
@@ -101,7 +101,7 @@ export class ChainService {
   }
 
   /**
-   * Asks the sync service to watch the addresses and answers the ones the account asked for the first time; 409
+   * Asks the sync service to watch the addresses and answers the ones not synced since the account first asked for them; 409
    * `TooManyAddresses` beyond the cap of the wallet account.
    */
   async requestAddresses(

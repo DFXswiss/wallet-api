@@ -90,7 +90,8 @@ describe('POST balance-history from the database (step 5)', () => {
     );
     if (requested) {
       await source.query(
-        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address") VALUES ($1, $2, $3)`,
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at")
+         VALUES ($1, $2, $3, now() - interval '1 hour')`,
         [blockchain, ACCOUNT, address],
       );
     }
@@ -168,7 +169,9 @@ describe('POST balance-history from the database (step 5)', () => {
     const first = await history({ addresses: [A] });
     expect(first).toMatchObject({ complete: false, syncedAt: null });
     expect(first.points.every((point) => point.btc === '0')).toBe(true);
-    // From its second request on, the rows answer.
+    // An immediate second request answers the same; after a pass of the sync service the rows answer.
+    expect(await history({ addresses: [A] })).toEqual(first);
+    await source.query(`UPDATE "btc_watched_address" SET "synced_at" = now()`);
     const second = await history({ addresses: [A] });
     expect(second).toMatchObject({ complete: true });
     expect(second.points[119]).toMatchObject({ btc: '5000' });

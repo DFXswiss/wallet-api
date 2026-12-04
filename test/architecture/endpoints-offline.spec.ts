@@ -714,10 +714,11 @@ async function storeSyncedChain(dataSource: DataSource): Promise<void> {
      SELECT 'BitcoinRegtest', address, $1, 'synced', now(), 200 FROM unnest($2::text[]) AS address`,
     [ACCOUNT_ID, [RECEIVE, CHANGE]],
   );
-  // The account asked for them before (an address it asks for the first time is answered as not synced yet).
+  // The account asked for them before their last sync (an address the sync service has not synced since the
+  // account's first request is answered as not synced yet).
   await dataSource.query(
-    `INSERT INTO btc_address_request (blockchain, wallet_account_id, address)
-     SELECT 'BitcoinRegtest', $1, address FROM unnest($2::text[]) AS address`,
+    `INSERT INTO btc_address_request (blockchain, wallet_account_id, address, first_requested_at)
+     SELECT 'BitcoinRegtest', $1, address, now() - interval '1 hour' FROM unnest($2::text[]) AS address`,
     [ACCOUNT_ID, [RECEIVE, CHANGE]],
   );
   const raw = PREVIOUS_TRANSACTIONS.get(utxo.txid) as string;

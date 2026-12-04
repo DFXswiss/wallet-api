@@ -43,6 +43,9 @@ export const MAX_REQUESTED_ADDRESS_HISTORY = 5_000;
 /** How often the address job stops watching requested addresses nobody asked for within the request window. */
 export const EXPIRE_INTERVAL_MS = 60 * 60 * 1000;
 
+/** How far back each address run looks again for requests newer than the last sync of their address. */
+export const REQUEST_CURSOR_MARGIN_MS = 5 * 60 * 1000;
+
 /** A requested address whose history is longer than {@link MAX_REQUESTED_ADDRESS_HISTORY}. */
 class HistoryTooLong extends Error {}
 
@@ -116,6 +119,8 @@ export class BitcoinChainSync {
   private loadedAll = false;
   /** Unix milliseconds of the next expiry of requested addresses (`expireRequested`); the first run expires. */
   private nextExpiry = 0;
+  /** Requests made after this time are checked for a sync since (`requestedSinceSync`); null: all of them. */
+  private requestCursor: Date | null = null;
   private index: { indexHeight: number; nodeHeight: number | null; lagBlocks: number | null } | undefined;
   private readonly lock = new Mutex();
 
@@ -394,9 +399,14 @@ export class BitcoinChainSync {
     statuses: Map<string, string | null>,
   ): Promise<{ failed: number; descriptorUsed: boolean }> {
     const loaded = this.loadedAll ? await this.store.pendingAddresses() : await this.store.allAddresses();
-    const names = new Set(loaded.map((row) => row.address));
     const notifiedRows = await this.store.addressesByScripthash([...statuses.keys()]);
-    const candidates = [...loaded, ...notifiedRows.filter((row) => !names.has(row.address))];
+    // Addresses an account asked for after their last sync are read again, so the account sees them after this pass.
+    const requested = await this.store.requestedSinceSync(this.requestCursor);
+    const resync = new Set(requested.rows.map((row) => row.address));
+    const names = new Set<string>();
+    const candidates = [...loaded, ...notifiedRows, ...requested.rows].filter(
+      (row) => !names.has(row.address) && names.add(row.address),
+    );
 
     // An address that is no address of this network is marked as an error and left out; it never stops the others.
     const rows: WatchedAddress[] = [];
@@ -429,6 +439,7 @@ export class BitcoinChainSync {
     const changed = rows.filter(
       (row) =>
         row.status !== 'synced' ||
+        resync.has(row.address) ||
         (statuses.has(row.scripthash as string) && statuses.get(row.scripthash as string) !== row.electrumStatus),
     );
     let failed = 0;
@@ -461,6 +472,9 @@ export class BitcoinChainSync {
       },
       changed.length - failed - refused,
     );
+    // Every requested row is synced or marked for a retry (failed rows are pending); later passes look at newer
+    // requests only, with a margin for requests whose transaction started earlier but committed later.
+    this.requestCursor = new Date(requested.now.getTime() - REQUEST_CURSOR_MARGIN_MS);
     if (refused > 0) {
       this.metrics.inc(
         'wallet_sync_bitcoin_address_syncs_total',

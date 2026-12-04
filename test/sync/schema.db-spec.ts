@@ -166,11 +166,44 @@ describe('sync schema and database roles', () => {
               ('BitcoinRegtest', 'no-account', NULL, '2026-11-03T00:00:00Z', NULL)`,
       [account],
     );
+    // Another account prepared a payment from `requested` with change to `first-only` (and a destination nobody
+    // watches).
+    const other = '00000000-0000-4000-8000-0000000000e3';
+    await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [other]);
+    await source.query(
+      `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+         "amount", "fee", "fee_rate", "expires_at", "created_at")
+       VALUES ($1, 'BitcoinRegtest', $2, 'x', $3, $4, 1, 1, 1, now(), '2026-11-25T00:00:00Z')`,
+      [
+        other,
+        'ab'.repeat(32),
+        JSON.stringify([{ txid: 'cd'.repeat(32), vout: 0, value: 2, address: 'requested' }]),
+        JSON.stringify([
+          { address: 'destination', value: 1, kind: 'destination' },
+          { address: 'first-only', value: 1, kind: 'change' },
+        ]),
+      ],
+    );
     await source.runMigrations();
     expect(
       await source.query(
         `SELECT "address", "wallet_account_id", "first_requested_at", "last_requested_at" FROM "btc_address_request"
-         ORDER BY "address"`,
+         WHERE "wallet_account_id" = $1 ORDER BY "address"`,
+        [other],
+      ),
+    ).toEqual(
+      ['first-only', 'requested'].map((address) => ({
+        address,
+        wallet_account_id: other,
+        first_requested_at: new Date('2026-11-25T00:00:00Z'),
+        last_requested_at: new Date('2026-11-25T00:00:00Z'),
+      })),
+    );
+    expect(
+      await source.query(
+        `SELECT "address", "wallet_account_id", "first_requested_at", "last_requested_at" FROM "btc_address_request"
+         WHERE "wallet_account_id" = $1 ORDER BY "address"`,
+        [account],
       ),
     ).toEqual([
       {
@@ -187,7 +220,7 @@ describe('sync schema and database roles', () => {
       },
     ]);
     await source.query(`DELETE FROM "btc_watched_address"`);
-    await source.query(`DELETE FROM "wallet_account" WHERE "id" = $1`, [account]);
+    await source.query(`DELETE FROM "wallet_account" WHERE "id" = ANY($1::uuid[])`, [[account, other]]);
   });
 
   it('migrates down and up again', async () => {

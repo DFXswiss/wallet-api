@@ -272,26 +272,59 @@ export class BitcoinStore {
 
   /**
    * Stops watching the addresses without descriptor that nobody asked for within `windowDays` (counted from the last
-   * request): deletes their rows (their transactions and outputs go with them) and the expired requests of the
-   * accounts, in one transaction. Answers the scripthashes of the deleted addresses, to unsubscribe them. A request of
-   * wallet-api that comes in meanwhile either renews the row first (then it stays) or adds it again (then it is new).
+   * request) and that never had any activity: no transaction, no output, an empty Electrum history (or refused for its
+   * long history, which is not followed anyway). An address with activity stays, so a wallet that comes back after
+   * the window finds its balance and its used addresses at once. Deletes the rows and the expired requests of the
+   * deleted addresses, in one transaction, and answers the scripthashes of the deleted addresses, to unsubscribe them.
+   * A request of wallet-api that comes in meanwhile either renews the row first (then it stays) or adds it again
+   * (then it is new). A live prepare renews its addresses (change included) when it is made, so none of them is due.
    */
   async expireRequested(windowDays: number): Promise<string[]> {
     return this.db.transaction(async (tx) => {
       const deleted = await tx.query<{ scripthash: string | null }>(
-        `DELETE FROM "btc_watched_address"
-         WHERE "blockchain" = $1 AND "descriptor_id" IS NULL
-           AND COALESCE("last_requested_at", "first_requested_at") < now() - make_interval(days => $2::int)
-         RETURNING "scripthash"`,
+        `DELETE FROM "btc_watched_address" w
+         WHERE w."blockchain" = $1 AND w."descriptor_id" IS NULL
+           AND COALESCE(w."last_requested_at", w."first_requested_at") < now() - make_interval(days => $2::int)
+           AND (${refused('w')} OR (
+             w."electrum_status" IS NULL
+             AND NOT EXISTS (SELECT 1 FROM "btc_address_transaction" a
+                             WHERE a."blockchain" = w."blockchain" AND a."address" = w."address")
+             AND NOT EXISTS (SELECT 1 FROM "btc_utxo" u
+                             WHERE u."blockchain" = w."blockchain" AND u."address" = w."address")))
+         RETURNING w."scripthash"`,
         [this.blockchain, windowDays],
       );
       await tx.query(
-        `DELETE FROM "btc_address_request"
-         WHERE "blockchain" = $1 AND "last_requested_at" < now() - make_interval(days => $2::int)`,
+        `DELETE FROM "btc_address_request" r
+         WHERE r."blockchain" = $1 AND r."last_requested_at" < now() - make_interval(days => $2::int)
+           AND NOT EXISTS (SELECT 1 FROM "btc_watched_address" w
+                           WHERE w."blockchain" = r."blockchain" AND w."address" = r."address")`,
         [this.blockchain, windowDays],
       );
       return deleted.flatMap((row) => (row.scripthash === null ? [] : [row.scripthash]));
     });
+  }
+
+  /**
+   * Addresses an account asked for after their last sync (`first_requested_at` of a request newer than `synced_at`),
+   * among the requests made after `since` (all when null), and the database time to continue from. wallet-api answers
+   * such an address as not synced to that account until the next sync, so the sync reads it again even when Electrum
+   * reports no change. Refused addresses and addresses of another network are left out.
+   */
+  async requestedSinceSync(since: Date | null): Promise<{ rows: WatchedAddress[]; now: Date }> {
+    const rows = await this.db.query<WatchedAddress>(
+      `SELECT DISTINCT w."address", w."scripthash", w."status", w."electrum_status" AS "electrumStatus",
+         w."descriptor_id" AS "descriptorId"
+       FROM "btc_address_request" r
+       JOIN "btc_watched_address" w ON w."blockchain" = r."blockchain" AND w."address" = r."address"
+       WHERE r."blockchain" = $1 AND ($2::timestamptz IS NULL OR r."first_requested_at" > $2::timestamptz)
+         AND (w."synced_at" IS NULL OR w."synced_at" < r."first_requested_at")
+         AND NOT ${refused('w')} AND NOT (w."status" = 'error' AND w."scripthash" IS NULL)
+       ORDER BY w."address"`,
+      [this.blockchain, since],
+    );
+    const [{ now }] = await this.db.query<{ now: Date }>(`SELECT now() AS "now"`);
+    return { rows, now };
   }
 
   allAddresses(): Promise<WatchedAddress[]> {

@@ -47,8 +47,12 @@ export type DescriptorRegistration = {
 const number = (value: unknown): number => Number(value);
 const nullableNumber = (value: unknown): number | null => (value === null ? null : Number(value));
 
-/** The answer of a request for one address; `fresh` when the account had no current request of it before. */
-export type RequestedAddress = { address: string; status: AddressRow['status']; fresh: boolean };
+/**
+ * The answer of a request for one address; `fresh` when the account had no current request of it before (it counts
+ * toward the cap), `visible` once the sync service synced the address after the account's first request of it (or it
+ * is an address of the account's own descriptor). An address that is not visible is answered `pending`.
+ */
+export type RequestedAddress = { address: string; status: AddressRow['status']; fresh: boolean; visible: boolean };
 
 /**
  * SQL: `address` (a column) is an address of the account's own registered descriptors, derived by the sync service;
@@ -65,9 +69,13 @@ const ownDescriptorAddress = (address: string) => `EXISTS (
  * the last `REQUESTED_ADDRESSES_WINDOW_DAYS` (counted from the last request). The count is the account's own
  * (`btc_address_request`): every address it asks for counts, whether or not another account or a descriptor has it
  * watched already; only the addresses of its own registered descriptors do not count. So neither the refusal nor the
- * status tells whether someone else watches an address: an address the account asks for the first time (`fresh`) is
- * answered `pending`, whatever its row holds. The count runs under a lock of the account, and the rows are written in
- * address order, so overlapping requests cannot deadlock. `account`, `balance-history`, and `prepare` share it.
+ * status tells whether someone else watches an address: an address is answered `pending`, whatever its row holds,
+ * until the sync service synced it after the account's first request of it (`synced_at` of the address not before
+ * `first_requested_at` of the account's request; the sync service syncs every address with a newer request again).
+ * A watched and an unwatched address thereby both need one pass of the sync service before they answer. A renewed
+ * request keeps its first request time, so a returning wallet sees its addresses at once. The count runs under a lock
+ * of the account, and the rows are written in address order, so overlapping requests cannot deadlock. `account`,
+ * `balance-history`, and `prepare` share it.
  */
 export async function requestWatchedAddresses(
   runner: Queryable,
@@ -110,20 +118,30 @@ export async function requestWatchedAddresses(
      ON CONFLICT ("blockchain", "wallet_account_id", "address") DO UPDATE SET "last_requested_at" = now()`,
     [blockchain, walletAccountId, sorted],
   );
-  const rows: { address: string; status: AddressRow['status'] }[] = await runner.query(
+  await runner.query(
     `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "first_requested_at",
        "last_requested_at")
      SELECT $1, address, $2, now(), now() FROM unnest($3::text[]) AS address ORDER BY address
-     ON CONFLICT ("blockchain", "address") DO UPDATE SET "last_requested_at" = now()
-     RETURNING "address", "status"`,
+     ON CONFLICT ("blockchain", "address") DO UPDATE SET "last_requested_at" = now()`,
+    [blockchain, walletAccountId, sorted],
+  );
+  const rows: { address: string; status: AddressRow['status']; visible: boolean }[] = await runner.query(
+    `SELECT w."address", w."status",
+       (${ownDescriptorAddress('w."address"')} OR COALESCE(w."synced_at" >= r."first_requested_at", false)) AS "visible"
+     FROM "btc_watched_address" w
+     LEFT JOIN "btc_address_request" r
+       ON r."blockchain" = w."blockchain" AND r."wallet_account_id" = $2 AND r."address" = w."address"
+     WHERE w."blockchain" = $1 AND w."address" = ANY($3::text[])
+     ORDER BY w."address"`,
     [blockchain, walletAccountId, sorted],
   );
   const isFresh = new Set(fresh.map((row) => row.address));
-  return rows.map((row) =>
-    isFresh.has(row.address)
-      ? { address: row.address, status: 'pending', fresh: true }
-      : { address: row.address, status: row.status, fresh: false },
-  );
+  return rows.map((row) => ({
+    address: row.address,
+    status: row.visible ? row.status : 'pending',
+    fresh: isFresh.has(row.address),
+    visible: row.visible,
+  }));
 }
 
 /** The wallet's net change through one confirmed transaction; `time` is its block time, null while it is unknown. */
@@ -168,8 +186,8 @@ export class ChainStore {
 
   /**
    * Asks the sync service to watch the addresses: a new one is added as `pending` for the wallet account; a known one is
-   * marked requested again. Answers the addresses the account asked for the first time (`fresh`, answered as not
-   * synced yet whatever their rows hold), or `undefined` and writes nothing when the new requests would take the wallet
+   * marked requested again. Answers the addresses the sync service has not synced since the account first asked for
+   * them (answered as not synced yet whatever their rows hold), or `undefined` and writes nothing when the new requests would take the wallet
    * account over `cap` requested addresses of the blockchain. The only write of the account and balance-history routes.
    * The rows are written in address order, so two requests with the same addresses never wait on each other in a
    * circle.
@@ -183,7 +201,7 @@ export class ChainStore {
     const rows = await this.dataSource().transaction((manager) =>
       requestWatchedAddresses(manager, blockchain, walletAccountId, addresses, cap),
     );
-    return rows && new Set(rows.filter((row) => row.fresh).map((row) => row.address));
+    return rows && new Set(rows.filter((row) => !row.visible).map((row) => row.address));
   }
 
   /** The addresses of the wallet account's registered descriptors, in derivation order. */
