@@ -277,7 +277,7 @@ describe('single-use passkey challenges', () => {
     ).resolves.toMatchObject({ id: 'id', clientNetworkKey: NETWORK });
   });
 
-  it('stores a revocation when anonymous ceremonies already fill their caps', async () => {
+  it('stores a revocation when anonymous ceremonies already fill their pools', async () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
     const service = storeService(

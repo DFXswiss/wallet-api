@@ -430,7 +430,7 @@ describe('full challenge pools of POST register/begin and authenticate/begin', (
   });
 
   it('never displaces a young challenge of a small network for a flood spread over many networks', async () => {
-    // A user's network has 3 ceremonies in flight; 4,999 other networks hold 2 old challenges each.
+    // A user's network has 3 ceremonies in flight; 4,998 other networks hold 2 old challenges each, one more network 1.
     const now = Date.now();
     const young = new Date(now + CHALLENGE_TTL_SECONDS * 1000 - 5_000);
     const old = new Date(now + (CHALLENGE_TTL_SECONDS - MIN_EVICTABLE_CHALLENGE_AGE_SECONDS - 10) * 1000);
