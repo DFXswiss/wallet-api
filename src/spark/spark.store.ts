@@ -1,9 +1,17 @@
 /**
  * The SQL of the Spark endpoints (docs/spark-spike.md, step S1). Every statement reads or writes only the Spark tables
- * of migration 1798200000000-SparkWallet and the account's stored Spark address; nothing here reaches Spark, Breez or
- * the SSP. Writes name only the columns the `wallet_api` role may write.
+ * of migrations 1798200000000-SparkWallet and 1798360000000-SparkIdentityProof and the account's stored Spark address;
+ * nothing here reaches Spark, Breez or the SSP. Writes name only the columns the `wallet_api` role may write.
  */
 import { SPARK_OPEN_INVOICE_PREDICATE } from '../migrations/1798200000000-SparkWallet';
+import { SPARK_OPEN_IDENTITY_INDEX } from '../migrations/1798360000000-SparkIdentityProof';
+import type { SparkIdentityPurpose } from './spark-identity-proof';
+
+/** True for the error of a session on an identity that another account's open session holds already. */
+export function isOpenIdentityConflict(error: unknown): boolean {
+  const failure = error as { code?: unknown; constraint?: unknown } | null;
+  return failure?.code === '23505' && failure.constraint === SPARK_OPEN_IDENTITY_INDEX;
+}
 
 /** Anything that runs SQL: the TypeORM DataSource in the service, a recording fake in the tests. */
 export interface SparkDb {
@@ -159,7 +167,77 @@ export class SparkStore {
     return row?.address;
   }
 
-  /** Starts or renews the device session; a new identity or an ended session starts afresh. */
+  /** Stores the account's challenge for `purpose`, replacing the one before; answers when it expires. */
+  async issueIdentityChallenge(
+    accountId: string,
+    purpose: SparkIdentityPurpose,
+    identityPublicKey: string,
+    challenge: string,
+    lifetimeSeconds: number,
+  ): Promise<{ expiresAt: Date }> {
+    const [row] = await this.db.query(
+      `WITH issued AS (
+         INSERT INTO "spark_identity_challenge"
+           ("wallet_account_id", "purpose", "identity_public_key", "challenge", "expires_at")
+         VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))
+         ON CONFLICT ("wallet_account_id", "purpose") DO UPDATE SET
+           "identity_public_key" = EXCLUDED."identity_public_key",
+           "challenge" = EXCLUDED."challenge",
+           "created_at" = now(),
+           "expires_at" = EXCLUDED."expires_at"
+         RETURNING "expires_at"
+       )
+       SELECT "expires_at" FROM issued`,
+      [accountId, purpose, identityPublicKey, challenge, lifetimeSeconds],
+    );
+    return { expiresAt: row.expires_at };
+  }
+
+  /**
+   * Takes (deletes) the account's challenge for `purpose` with the value `challenge`, and answers whether it was issued
+   * for `identityPublicKey` and has not expired. A challenge is taken by the first proof that names it, whether that
+   * proof holds or not.
+   */
+  async takeIdentityChallenge(
+    accountId: string,
+    purpose: SparkIdentityPurpose,
+    identityPublicKey: string,
+    challenge: string,
+  ): Promise<boolean> {
+    const [row] = await this.db.query(
+      `WITH taken AS (
+         DELETE FROM "spark_identity_challenge"
+         WHERE "wallet_account_id" = $1 AND "purpose" = $2 AND "challenge" = $3
+         RETURNING "identity_public_key", "expires_at"
+       )
+       SELECT ("identity_public_key" = $4 AND "expires_at" > now()) AS "valid" FROM taken`,
+      [accountId, purpose, challenge, identityPublicKey],
+    );
+    return row?.valid === true;
+  }
+
+  /**
+   * Ends the sessions of other accounts on `identityPublicKey` that are no longer live (not seen within `liveSeconds`),
+   * so a device that left without ending its session does not keep the identity from a new one; notifies the sync
+   * service for each.
+   */
+  async endStaleSessions(accountId: string, identityPublicKey: string, liveSeconds: number): Promise<void> {
+    await this.db.query(
+      `WITH ended AS (
+         UPDATE "spark_session" SET "ended_at" = now()
+         WHERE "identity_public_key" = $1 AND "wallet_account_id" <> $2 AND "ended_at" IS NULL
+           AND "last_seen_at" <= now() - make_interval(secs => $3)
+         RETURNING "wallet_account_id"
+       )
+       SELECT pg_notify($4, "wallet_account_id"::text) FROM ended`,
+      [identityPublicKey, accountId, liveSeconds, SPARK_CHANNELS.session],
+    );
+  }
+
+  /**
+   * Starts or renews the device session; a new identity or an ended session starts afresh. Throws a unique violation of
+   * `SPARK_OPEN_IDENTITY_INDEX` (see `isOpenIdentityConflict`) when another account holds a session on the identity.
+   */
   async upsertSession(accountId: string, identityPublicKey: string): Promise<SessionRow> {
     const [row] = await this.db.query(
       `WITH upserted AS (

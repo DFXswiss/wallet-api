@@ -241,3 +241,44 @@ These open items, and the measurement above, block switching Spark on; they do n
 
 Both run with `npm i @breeztech/breez-sdk-spark@0.27.2 bip39` and Node 22 or later; they use regtest only and need no
 API key.
+
+## 9. Binding a Spark identity to an account
+
+The sync service treats the identity of a session as the wallet's: it opens the SDK instance on it (its storage tenant
+and its cached operator session) and stores what the SDK reports under the session's account. So wallet-api binds an
+identity to an account only when the device proves that it holds the identity key, and an identity has at most one
+open session across all accounts (`UQ_spark_session_open_identity`, migration `1798360000000-SparkIdentityProof`). The
+sync service also opens at most one instance per identity. The sync service pins Breez SDK `0.28.3` or later: from that
+version on the SDK's Postgres storage keeps each wallet with a remote signer under its own identity (see
+[sync-service.md](sync-service.md), Spark).
+
+**Client contract.** Before `PUT /v1/wallet/addresses` with chain `spark`, and before every `PUT /v1/wallet/spark/session`:
+
+1. `POST /v1/wallet/spark/identity-challenge` with `{ "identityPublicKey": "<33-byte compressed key, hex>",
+"purpose": "address" | "session" }`. The answer (201) is `{ purpose, identityPublicKey, challenge, message,
+expiresAt }`: `challenge` is 32 random bytes in hex, valid for 120 s. An account has one challenge per purpose; a new
+   one replaces the old one.
+2. The device checks that `message` is exactly these five lines, joined with `\n` and without a final line end, and
+   that every value is its own (its account, the purpose of the step it is in, its identity key):
+
+   ```text
+   DFX wallet: prove Spark identity
+   purpose: <address|session>
+   account: <wallet account id>
+   identity: <identity public key, lower-case hex>
+   challenge: <challenge>
+   ```
+
+   Then it signs the UTF-8 bytes with its Spark signer's `signMessage` (`ExternalSparkSigner.signMessage` of
+   `defaultExternalSigners`, the identity key): ECDSA secp256k1 over SHA-256 of the message, 64 bytes `r || s`. This is
+   a fixed format in the sense of section 6.2; the device signs no other text with `signMessage` for this purpose.
+
+3. The device sends `challenge` and `signature` (hex, 128 characters) with the request: in the body of
+   `PUT /v1/wallet/addresses` next to `chain` and `address`, or of `PUT /v1/wallet/spark/session` next to
+   `identityPublicKey`.
+
+wallet-api takes the challenge from the database (it can be used once, also when the proof fails), checks that it was
+issued for this account, purpose and identity and has not expired, and verifies the signature locally. No endpoint
+reaches anything but the database. Errors: 400 `SparkIdentityProofRequired` without `challenge` and `signature`, 403
+`SparkIdentityProofInvalid` for a proof that does not hold, 409 `SparkIdentityInUse` when another account holds a live
+session on the identity (a session of another account that has not been seen for 60 s is ended instead).

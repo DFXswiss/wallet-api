@@ -4,8 +4,9 @@ import { DataSource, Repository } from 'typeorm';
 import { walletError } from '../common/wallet-error';
 import { WalletFamilies, chainFamily } from '../config/wallet-families';
 import { PasskeyAddress } from '../entities/passkey-address.entity';
+import { SparkIdentityProofs } from '../spark/spark-identity-proof';
 import { UpsertAddressDto } from './addresses.dto';
-import { assertSparkAddress } from './spark-address';
+import { assertSparkAddress, decodeSparkAddress } from './spark-address';
 
 @Injectable()
 export class AddressesService {
@@ -14,6 +15,7 @@ export class AddressesService {
     private readonly addresses: Repository<PasskeyAddress>,
     private readonly dataSource: DataSource,
     private readonly families: WalletFamilies,
+    private readonly sparkProofs: SparkIdentityProofs,
   ) {}
 
   async upsert(walletAccountId: string, dto: UpsertAddressDto) {
@@ -21,9 +23,15 @@ export class AddressesService {
     // service from writing an address of a family that is off.
     this.families.assertEnabled(chainFamily(dto.chain));
     // A Spark address is checked before any database access: only a mainnet `spark1` address with the bare identity
-    // key is stored (400 `AddressInvalid` otherwise).
+    // key is stored (400 `AddressInvalid` otherwise). Its identity is stored only with a proof that the device holds
+    // the key (docs/spark-spike.md, section 9): another user's public address alone is not enough.
     if (dto.chain === 'spark') {
       assertSparkAddress(dto.address);
+      const { identityPublicKey } = decodeSparkAddress(dto.address) as { identityPublicKey: string };
+      await this.sparkProofs.verify(walletAccountId, 'address', identityPublicKey, {
+        challenge: dto.challenge,
+        signature: dto.signature,
+      });
     }
     const existing = await this.addresses.findOneBy({ walletAccountId, chain: dto.chain });
     if (existing) {

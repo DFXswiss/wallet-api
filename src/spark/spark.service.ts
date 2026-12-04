@@ -1,8 +1,9 @@
 import { decodeSparkAddress } from '../addresses/spark-address';
 import { WalletErrors } from '../common/wallet-error';
 import { classifySparkDestination } from './spark-destination';
+import { SparkIdentityProof, SparkIdentityProofs, SparkIdentityPurpose } from './spark-identity-proof';
 import { SPARK_SESSION_LIVE_SECONDS } from './spark-session';
-import { PaymentRow, ReceiveRow, SendRow, SignRequestRow, SparkStore } from './spark.store';
+import { PaymentRow, ReceiveRow, SendRow, SignRequestRow, SparkStore, isOpenIdentityConflict } from './spark.store';
 
 export const SPARK_LIMITS = {
   /** Open receive requests, and open sends (requested, prepared, signed or publishing), per account. */
@@ -77,17 +78,31 @@ function fitsAnswer(value: unknown): boolean {
  * factory of SparkModule; the clock and the pause of the long poll are parameters for the tests.
  */
 export class SparkService {
+  private readonly proofs: SparkIdentityProofs;
+
   constructor(
     private readonly store: SparkStore,
     private readonly now: () => number = Date.now,
     private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  ) {}
+  ) {
+    this.proofs = new SparkIdentityProofs(store);
+  }
 
   /**
-   * Starts or renews the device session. The identity must be the one of the account's stored Spark address, so a
-   * session can only be opened for the wallet the account registered.
+   * A challenge the device signs with its Spark identity key to prove that it holds it, before the identity is stored
+   * as the account's Spark address or bound to a device session (docs/spark-spike.md, section 9).
    */
-  async startSession(accountId: string, identityPublicKey: string): Promise<SparkStateView> {
+  issueIdentityChallenge(accountId: string, identityPublicKey: string, purpose: SparkIdentityPurpose) {
+    return this.proofs.issue(accountId, purpose, identityPublicKey);
+  }
+
+  /**
+   * Starts the device session. The identity must be the one of the account's stored Spark address, and the device must
+   * prove it holds its key (a challenge with purpose `session`), so a session can only be opened by the wallet that
+   * owns the identity. An identity has one open session at a time, across all accounts: a session of another account
+   * that is no longer live is ended, a live one refuses the start with 409 `SparkIdentityInUse`.
+   */
+  async startSession(accountId: string, identityPublicKey: string, proof: SparkIdentityProof): Promise<SparkStateView> {
     const stored = decodeSparkAddress(await this.store.storedSparkAddress(accountId));
     if (!stored) {
       throw WalletErrors.sparkAddressMissing();
@@ -95,7 +110,16 @@ export class SparkService {
     if (stored.identityPublicKey !== identityPublicKey.toLowerCase()) {
       throw WalletErrors.sparkIdentityMismatch();
     }
-    await this.store.upsertSession(accountId, stored.identityPublicKey);
+    await this.proofs.verify(accountId, 'session', stored.identityPublicKey, proof);
+    await this.store.endStaleSessions(accountId, stored.identityPublicKey, SPARK_LIMITS.sessionLiveSeconds);
+    try {
+      await this.store.upsertSession(accountId, stored.identityPublicKey);
+    } catch (error) {
+      if (isOpenIdentityConflict(error)) {
+        throw WalletErrors.sparkIdentityInUse();
+      }
+      throw error;
+    }
     return this.state(accountId);
   }
 

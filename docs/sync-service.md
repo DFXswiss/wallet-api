@@ -180,11 +180,13 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
 The Spark part (`src/sync/spark/`, [spark-spike.md](spark-spike.md), step S2) runs only while the spark family of the
 environment is on (`src/config/environments/<env>.ts`; off everywhere today). Then:
 
-- **SDK.** Breez SDK Spark `0.27.2` (Node build) in server mode (`defaultServerConfig`, no background work), mainnet in
+- **SDK.** Breez SDK Spark `0.28.3` (Node build) in server mode (`defaultServerConfig`, no background work), mainnet in
   every environment. One instance per wallet whose device holds a live session (`spark_session`, seen within the 60 s
   that the endpoints use as well, `src/spark/spark-session.ts`); it is closed when the session ends, once its current
   work is done. At most `SPARK_MAX_PARALLEL_OPENS` wallets open at the same time. Private mode is turned on at every
-  open.
+  open. An identity has at most one instance: a session on an identity whose wallet another account holds (opening,
+  open or closing) is not opened (wallet state `failed`, `identity-in-use`); wallet-api already allows only one open
+  session per identity and binds it with a proof of the identity key.
 - **What the SDK reaches.** The Spark operators, the SSP and Breez (with the API key), nothing else. Its chain service
   is the sync service's own (`src/sync/spark/spark-chain-service.ts`): tip and fee rates from `btc_chain_tip` and
   `btc_fee_estimate` of `Bitcoin`, every other chain lookup refused, so Spark's on-chain deposits and withdrawals stay
@@ -193,11 +195,16 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
   Spark (from the sync service's own price rows) are still open.
 - **Storage.** `SPARK_STORAGE` holds the SDK's state, among it the preimages of Lightning payments and its session
   tokens. It must be a database of its own: the sync service refuses to start when it names the database of
-  `SYNC_DATABASE_URL` or `DATABASE_URL`. Neither `wallet_api` nor `wallet_sync` needs access to it.
+  `SYNC_DATABASE_URL` or `DATABASE_URL`. Neither `wallet_api` nor `wallet_sync` needs access to it. All wallets share
+  it: with Postgres the SDK keeps each wallet under its own tenant, the identity of its signer, from SDK `0.28.3` on
+  (before, every wallet with a remote signer shared one tenant and saw the others' payments;
+  `test/sync/spark/spark-sdk-tenant.db-spec.ts` checks it with the pinned SDK). A directory keeps each identity in a
+  directory of its own.
 - **Signers.** The SDK gets proxy signers. Every call becomes a row of `spark_sign_request` with the job that caused it
   (`session`, `claim`, `receive`, `send`); the device answers through wallet-api. Each wallet runs one piece of work at
   a time, and the label is the job that runs; the operator login is always `session`. The identity public key comes
-  from the session, leaf public keys are cached; nothing else is signed here. The operator login waits at most
+  from the session, leaf public keys are cached; nothing else is signed here. `supportsAdaptorV2` answers `false`, so
+  FROST jobs keep the form the device signer of SDK `0.27.2` knows. The operator login waits at most
   `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` (operators refuse after one minute), every other call `SPARK_SIGN_TIMEOUT_SECONDS`.
   A waiting call learns of the answer from the notification `spark_sign_answer` (and polls once a second as a
   fallback).

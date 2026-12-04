@@ -217,6 +217,9 @@ export function proxySigners(
   const jobOf = (method: string) => (method === LOGIN_METHOD ? SESSION_JOB : job());
   const spark: SdkSignerObject = {
     isRemote: () => true,
+    // Asked synchronously by SDK 0.28: the FROST jobs the device gets keep the adaptor form of SDK 0.27 (`adaptorV2`
+    // false), the only one the device signer of `@dfx.swiss/wallet` (SDK 0.27.2) knows.
+    supportsAdaptorV2: () => false,
     getIdentityPublicKey: async () => ({ bytes: hexToBytes(identityPublicKey) }),
   };
   for (const method of SPARK_SIGNER_METHODS) {

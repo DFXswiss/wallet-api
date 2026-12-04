@@ -166,9 +166,10 @@ describe('proxy signers', () => {
     return { bridge, signers, current };
   }
 
-  it('answers the identity from the session without asking the device, and says it is remote', async () => {
+  it('answers the identity from the session without asking the device, says it is remote and keeps the adaptor form of SDK 0.27', async () => {
     const { bridge, signers } = setup();
     expect((signers.spark.isRemote as () => boolean)()).toBe(true);
+    expect((signers.spark.supportsAdaptorV2 as () => boolean)()).toBe(false);
     await expect((signers.spark.getIdentityPublicKey as () => Promise<unknown>)()).resolves.toEqual({
       bytes: [...Buffer.from(IDENTITY, 'hex')],
     });
