@@ -561,7 +561,8 @@ Errors: 404 `EsploraNotConfigured` (unknown `:blockchain`, or `BitcoinRegtest` o
 
 Request:
 
-- `addresses`: the wallet addresses whose UTXOs may be spent, 1 to 50; duplicates are merged.
+- `addresses`: the wallet addresses whose UTXOs may be spent, 1 to 50; duplicates are merged. Each must belong to the
+  wallet account (see below).
 - `changeAddress`: a P2WPKH address on the network.
 - `destination`: a P2PKH, P2SH, P2WPKH, P2WSH, or P2TR address on the network.
 - `amount`: integer sats as a decimal string, or `"max"`.
@@ -586,7 +587,13 @@ txid nor the outputs depend on it.
 
 Prepare reads only the database, which the sync service fills (docs/sync-migration-plan.md, 1.5): the unspent outputs
 of the addresses (`btc_utxo`), their previous transactions (`btc_transaction`), and, for `feeRate`, the fee estimates
-(`btc_fee_estimate`). It adds every address and `changeAddress` to the addresses the sync service watches. It answers
+(`btc_fee_estimate`). It adds every address and `changeAddress` to the addresses the sync service watches. Then each
+of `addresses` must belong to the wallet account, else 403 `AddressNotOwned` and nothing is reserved: an address
+derived from a registered descriptor (`POST descriptor`) belongs to the account of that descriptor, whoever asked for
+it first; any other address belongs to the account that first asked the sync service to watch it (`account`,
+`balance-history`, or `prepare`). An address nobody asked for before therefore becomes the requesting account's. The
+passkey app registers no descriptor yet and sends its receive addresses, which it asks `account` about before it
+shows or spends them. It answers
 409 `AccountSyncPending` while one of `addresses` is not synced yet (new, not synced since the wallet account first
 asked for it, being synced again after a reorg, or failed last time), and 503 `ChainSyncStale` while the sync service has no chain tip of the last 60 seconds or its Electrum
 index is more than 2 blocks behind its node; both carry `Retry-After: 5`. Outputs that an unconfirmed transaction
@@ -642,6 +649,7 @@ Errors:
 - 400 `FeeRateChoiceInvalid`: none or both of `feeRate` and `feeRateSatPerVb`, a `feeRate` other than `fast`,
   `normal`, `slow` (for example `"instant"`), or a `feeRateSatPerVb` that is not an integer from 1 to 1000 (for
   example `0`, `1001`, `1.5`).
+- 403 `AddressNotOwned`: one of `addresses` belongs to another wallet account (or to none).
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet, or a stored previous transaction
   does not match its output.
@@ -686,7 +694,9 @@ electrs to its node. The request then waits up to 5 seconds on the database for 
 - 502 `BroadcastFailed`: the transaction could not be sent within 24 hours.
 
 A repeated submit of the same payment queues nothing again: it answers the status of the queued transaction with
-`alreadySubmitted: true`, also after the prepared payment expired. A repeat with the unsigned transaction or an
+`alreadySubmitted: true`, also after the prepared payment expired. The outbox holds one row per prepared payment, and
+submit reads only the row of its own payment: a row of another payment with the same txid (of another wallet account,
+or a rejected or failed earlier one) neither answers it nor keeps it from being queued. A repeat with the unsigned transaction or an
 incomplete witness answers 400 `TransactionNotSigned`, and one with an invalid signature 422 `SignatureInvalid`, never
 `alreadySubmitted: true`.
 

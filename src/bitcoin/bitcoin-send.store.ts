@@ -220,15 +220,16 @@ export class SpendTransaction {
   }
 
   /**
-   * Queues the signed transaction and marks the prepared payment submitted, and wakes the broadcaster: the
-   * notification is delivered when this transaction commits. Answers false when the txid is queued already.
+   * Queues the signed transaction, marks the prepared payment submitted, and wakes the broadcaster: the notification
+   * is delivered when this transaction commits. A row of another prepared payment with the same txid does not stop it.
+   * Answers false, and changes nothing, when the prepared payment has a row already.
    */
   async queue(outgoing: NewOutgoing): Promise<boolean> {
     const inserted = await this.runner.query(
       `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "prepare_id", "wallet_account_id", "raw_hex",
          "inputs", "amount", "fee", "destination")
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-       ON CONFLICT ("blockchain", "txid") DO NOTHING RETURNING "id"`,
+       ON CONFLICT DO NOTHING RETURNING "id"`,
       [
         outgoing.blockchain,
         outgoing.txid,
@@ -241,12 +242,15 @@ export class SpendTransaction {
         outgoing.destination,
       ],
     );
+    if (inserted.length === 0) {
+      return false;
+    }
     await this.runner.query(
       `UPDATE "bitcoin_prepared_payment" SET "submitted_at" = now() WHERE "id" = $1 AND "submitted_at" IS NULL`,
       [outgoing.prepareId],
     );
     await this.runner.query('SELECT pg_notify($1, $2)', [OUTGOING_CHANNEL, outgoing.blockchain]);
-    return inserted.length > 0;
+    return true;
   }
 }
 
@@ -376,10 +380,35 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  async outgoing(blockchain: string, txid: string): Promise<OutgoingRow | undefined> {
+  /**
+   * The addresses of `addresses` the wallet account may not spend from. An address derived from a registered
+   * descriptor belongs to the account of that descriptor, whoever asked for it first. Any other address belongs to the
+   * account that asked the sync service to watch it first (`wallet_account_id`); an address no account asked for, or
+   * one that is not watched, belongs to none.
+   */
+  async foreignAddresses(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<string[]> {
+    const rows: { address: string }[] = await this.dataSource.query(
+      `SELECT a."address" FROM unnest($2::text[]) AS a("address")
+       LEFT JOIN "btc_watched_address" w ON w."blockchain" = $1 AND w."address" = a."address"
+       LEFT JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
+       WHERE CASE WHEN w."descriptor_id" IS NOT NULL THEN d."wallet_account_id" ELSE w."wallet_account_id" END
+             IS DISTINCT FROM $3::uuid
+       ORDER BY a."address"`,
+      [blockchain, addresses, walletAccountId],
+    );
+    return rows.map((row) => row.address);
+  }
+
+  /** The outgoing transaction of the account's prepared payment. */
+  async outgoingOfPrepare(
+    blockchain: string,
+    prepareId: string,
+    walletAccountId: string,
+  ): Promise<OutgoingRow | undefined> {
     const [row] = await this.dataSource.query(
-      `SELECT ${OUTGOING_COLUMNS} FROM "btc_outgoing_transaction" WHERE "blockchain" = $1 AND "txid" = $2`,
-      [blockchain, txid],
+      `SELECT ${OUTGOING_COLUMNS} FROM "btc_outgoing_transaction"
+       WHERE "blockchain" = $1 AND "prepare_id" = $2 AND "wallet_account_id" = $3`,
+      [blockchain, prepareId, walletAccountId],
     );
     return row;
   }

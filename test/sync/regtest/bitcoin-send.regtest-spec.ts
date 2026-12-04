@@ -31,6 +31,7 @@ jest.setTimeout(240_000);
 
 const TEST_VERSIONS = { private: 0x04358394, public: 0x043587cf };
 const ACCOUNT = '00000000-0000-4000-8000-0000000000d1';
+const OTHER_ACCOUNT = '00000000-0000-4000-8000-0000000000d2';
 const REGTEST = 'BitcoinRegtest';
 const ELECTRUM = { host: '127.0.0.1', port: 60401 };
 
@@ -400,5 +401,29 @@ describe('sending through the database against regtest (wallet-api, sync service
     ).resolves.toMatchObject({ httpStatus: 200, body: { status: 'broadcast', alreadySubmitted: true } });
     mine(1, minerAddress);
     await waitFor('the confirmation', async () => (await outgoing(prepared.txid))?.status === 'confirmed');
+  });
+
+  it('refuses another account a prepare from the wallet’s addresses and leaves the outputs to the wallet', async () => {
+    const address = addressOf(0, 4);
+    await fund(address, '0.1');
+    await owner.query('INSERT INTO "wallet_account" ("id") VALUES ($1)', [OTHER_ACCOUNT]);
+    const othersChange = btc.p2wpkh(HDKey.fromMasterSeed(randomBytes(32)).publicKey as Uint8Array, REGTEST_PARAMS)
+      .address as string;
+    expect(
+      await code(() =>
+        service.prepare(OTHER_ACCOUNT, REGTEST, {
+          addresses: [address],
+          changeAddress: othersChange,
+          destination: minerAddress,
+          amount: 'max',
+          feeRateSatPerVb: 2,
+        }),
+      ),
+    ).toEqual({ status: 403, code: 'AddressNotOwned' });
+    expect(
+      await owner.query(`SELECT 1 FROM "bitcoin_prepared_payment" WHERE "wallet_account_id" = $1`, [OTHER_ACCOUNT]),
+    ).toEqual([]);
+    const own = await prepareFrom([address], '1000000');
+    expect(own.inputs).toEqual([expect.objectContaining({ address, value: 10_000_000 })]);
   });
 });
