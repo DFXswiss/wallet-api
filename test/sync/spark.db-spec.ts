@@ -306,4 +306,42 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
       minimumFee: 3,
     });
   });
+
+  it('reads open requests in turns, at most ten per account, so older requests of other accounts cannot keep one out', async () => {
+    const crowd = Array.from({ length: 11 }, (_, index) => `00000000-0000-4000-8000-0000000001${10 + index}`);
+    const victim = '00000000-0000-4000-8000-000000000200';
+    for (const account of [...crowd, victim]) {
+      await owner.query('INSERT INTO wallet_account (id) VALUES ($1)', [account]);
+    }
+    // Every account of the crowd has twelve open requests of each kind, all older than the victim's one.
+    for (const [index, account] of crowd.entries()) {
+      await owner.query(
+        `INSERT INTO spark_receive_request (wallet_account_id, method, created_at)
+         SELECT $1, 'sparkAddress', now() - make_interval(secs => 300 - $2 * 12 - n) FROM generate_series(1, 12) AS n`,
+        [account, index],
+      );
+      await owner.query(
+        `INSERT INTO spark_send_request (wallet_account_id, destination, created_at)
+         SELECT $1, 'spark1crowd', now() - make_interval(secs => 300 - $2 * 12 - n) FROM generate_series(1, 12) AS n`,
+        [account, index],
+      );
+    }
+    await owner.query(`INSERT INTO spark_receive_request (wallet_account_id, method) VALUES ($1, 'sparkAddress')`, [
+      victim,
+    ]);
+    await owner.query(`INSERT INTO spark_send_request (wallet_account_id, destination) VALUES ($1, 'spark1victim')`, [
+      victim,
+    ]);
+
+    const accounts = [...crowd, victim];
+    for (const window of [await store.openReceives(accounts), await store.openSends(accounts)]) {
+      expect(window).toHaveLength(100);
+      const perAccount = new Map<string, number>();
+      window.forEach((request) => perAccount.set(request.accountId, (perAccount.get(request.accountId) ?? 0) + 1));
+      expect(perAccount.get(victim)).toBe(1);
+      expect(Math.max(...perAccount.values())).toBeLessThanOrEqual(10);
+      // In turns: the oldest request of every account first, the victim's among them.
+      expect(new Set(window.slice(0, 12).map((request) => request.accountId))).toEqual(new Set(accounts));
+    }
+  });
 });

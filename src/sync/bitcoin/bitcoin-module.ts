@@ -12,7 +12,12 @@ import { BitcoinBroadcaster, BroadcastSettings, DEFAULT_BROADCAST_SETTINGS } fro
 import { BitcoinChainSync } from './bitcoin-chain-sync';
 import { BitcoinStore } from './bitcoin-store';
 import { Connector, socketConnector } from './electrum-client';
-import { DEFAULT_ELECTRUM_OPTIONS, ElectrumConnection, ElectrumConnectionOptions } from './electrum-connection';
+import {
+  DEFAULT_ELECTRUM_OPTIONS,
+  ElectrumConnection,
+  ElectrumConnectionOptions,
+  ElectrumRole,
+} from './electrum-connection';
 import { Resolve, assertOwnChainEndpoints } from './endpoint-guard';
 import { OUTGOING_CHANNEL, OutgoingStore } from './outgoing-store';
 
@@ -34,8 +39,9 @@ export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string
 }
 
 /**
- * The Bitcoin part of the sync service: per configured blockchain one Electrum connection (its only chain source),
- * the jobs tip (with reorgs and the index lag), fees, addresses, and broadcast (the outbox of wallet-api), and the
+ * The Bitcoin part of the sync service: per configured blockchain three Electrum connections to its one server (its
+ * only chain source), for the tip, fees, and broadcasts, for the confirmed addresses, and for the addresses on
+ * probation, the jobs tip (with reorgs and the index lag), fees, addresses, and broadcast (the outbox of wallet-api), and the
  * index check of `/health`. One database listener wakes the broadcaster of a blockchain when wallet-api queued a
  * transaction. No blockchain configured: no jobs.
  */
@@ -57,8 +63,14 @@ export function bitcoinModule(
     );
     for (const chain of bitcoin.chains) {
       const blockchain = chain.network.blockchain;
-      const ref: { electrum?: ElectrumConnection } = {};
-      const electrumOf = () => ref.electrum as ElectrumConnection;
+      // Three connections: a request that times out closes its connection, and electrs answers in order. The address
+      // work has its own, so a slow address never holds up the tip, the fees, or a broadcast; the addresses on
+      // probation (never synced, or failed) are read on a third one, so a slow read on probation never closes the
+      // connection of the confirmed addresses. Only the subscription that confirms an address after its read goes to
+      // the address connection; if the server does not answer it in time, that connection closes like after any
+      // timeout and subscribes the confirmed addresses again when it reconnects.
+      const ref: Partial<Record<ElectrumRole, ElectrumConnection>> = {};
+      const electrumOf = () => ref.chain as ElectrumConnection;
       const sync = new BitcoinChainSync(
         chain,
         { gapLimit: bitcoin.gapLimit, reorgDepth: bitcoin.reorgDepth, maxIndexLag: bitcoin.maxIndexLag },
@@ -67,19 +79,24 @@ export function bitcoinModule(
         metrics,
         log,
         (kind) => trigger(bitcoinJobName(blockchain, kind)),
+        () => ref.addresses as ElectrumConnection,
+        () => ref.probe as ElectrumConnection,
       );
-      const connection = new ElectrumConnection(
-        blockchain,
-        chain.electrum,
-        chain.genesisHash,
-        sync,
-        log,
-        metrics,
-        deps.electrumOptions,
-        deps.connector,
-      );
-      ref.electrum = connection;
-      connections.push(connection);
+      for (const role of ['chain', 'addresses', 'probe'] as const) {
+        const connection = new ElectrumConnection(
+          blockchain,
+          chain.electrum,
+          chain.genesisHash,
+          sync,
+          log,
+          metrics,
+          deps.electrumOptions,
+          deps.connector,
+          role,
+        );
+        ref[role] = connection;
+        connections.push(connection);
+      }
       syncs.push(sync);
       const broadcastJob = bitcoinJobName(blockchain, 'broadcast');
       const broadcaster = new BitcoinBroadcaster(

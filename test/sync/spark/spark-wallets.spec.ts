@@ -14,9 +14,12 @@ import {
   Limiter,
   SPARK_MAX_PAYMENT_PAGES,
   SPARK_PAYMENTS_PER_PAGE,
+  SPARK_FAILURE_MEMORY_MS,
   SPARK_REOPEN_AFTER_MS,
+  SPARK_REOPEN_MAX_MS,
   SparkWallets,
   sparkErrorCode,
+  sparkReopenDelayMs,
   toStoredPayment,
 } from '../../../src/sync/spark/spark-wallets';
 import { MemoryLogger } from '../support/fakes';
@@ -40,6 +43,7 @@ const CONFIG: Extract<SparkSyncConfig, { enabled: true }> = {
   packageLifetimeMs: 300000,
   requestTimeoutMs: 600000,
   maxParallelOpens: 4,
+  maxOpenWallets: 200,
 };
 
 function deferred<T = void>() {
@@ -110,6 +114,7 @@ function setup(
     sessions?: { accountId: string; identityPublicKey: string }[];
     storage?: typeof CONFIG.storage;
     maxParallelOpens?: number;
+    maxOpenWallets?: number;
   } = {},
 ) {
   const sdks = new Map<string, FakeSdk>([
@@ -185,6 +190,7 @@ function setup(
       ...CONFIG,
       storage: options.storage ?? CONFIG.storage,
       maxParallelOpens: options.maxParallelOpens ?? CONFIG.maxParallelOpens,
+      maxOpenWallets: options.maxOpenWallets ?? CONFIG.maxOpenWallets,
     },
     loader: loader as unknown as SparkSdkLoader,
     bridge: bridge as unknown as SignBridge,
@@ -305,6 +311,67 @@ describe('SparkWallets sessions', () => {
     expect(module.SdkBuilder.newWithSigner).toHaveBeenCalledTimes(1);
   });
 
+  // Regression (wallet-api:spark:identity-binding-without-proof-of-possession): a second live session on an identity,
+  // under another account, opened a second SDK instance on the same identity, storage and operator session.
+  it("refuses a second account's session on an identity another account's wallet holds, until that wallet is gone", async () => {
+    const holder = { accountId: A, identityPublicKey: ID_A };
+    const second = { accountId: B, identityPublicKey: ID_A };
+    const { wallets, store, module, log } = setup({ sessions: [holder, second] });
+    await wallets.reconcile();
+    await wallets.idle();
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([A]);
+    expect(module.SdkBuilder.newWithSigner).toHaveBeenCalledTimes(1);
+    // Recorded once, not at every run.
+    expect(store.setWalletState.mock.calls.filter((call) => call[0] === B)).toEqual([
+      [B, { status: 'failed', errorCode: 'identity-in-use' }],
+    ]);
+    expect(log.messages('warn')).toEqual(['spark wallet not opened: identity in use by another account']);
+
+    // A's session ends: in that run A's wallet still closes, so B waits; once it is gone, B opens.
+    store.liveSessions.mockResolvedValueOnce([second]);
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([]);
+    expect(module.SdkBuilder.newWithSigner).toHaveBeenCalledTimes(1);
+    store.liveSessions.mockResolvedValueOnce([second]);
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([B]);
+
+    // A comes back: now A is refused, and B's earlier refusal is forgotten.
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([B]);
+    expect(store.setWalletState).toHaveBeenLastCalledWith(A, { status: 'failed', errorCode: 'identity-in-use' });
+  });
+
+  it('opens only the first of two new sessions on one identity, and logs a refusal it cannot store', async () => {
+    const sessions = [
+      { accountId: A, identityPublicKey: ID_A },
+      { accountId: B, identityPublicKey: ID_A },
+    ];
+    const { wallets, store, log } = setup({ sessions });
+    store.setWalletState.mockImplementation(async (account: string, state: { errorCode?: string }) => {
+      if (account === B && state.errorCode === 'identity-in-use') {
+        throw new Error('db down');
+      }
+    });
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([A]);
+    expect(log.messages('warn')).toEqual([
+      'spark wallet not opened: identity in use by another account',
+      'spark wallet state not stored',
+    ]);
+    // A session that is no longer live is forgotten: refused again when it comes back.
+    store.liveSessions.mockResolvedValueOnce([sessions[0]]);
+    await wallets.reconcile();
+    await wallets.reconcile();
+    expect(log.messages('warn')).toHaveLength(4);
+  });
+
   it('keeps the SDK state of each identity in its own directory when storage is a directory', async () => {
     const { wallets, builder } = setup({ storage: { kind: 'directory', path: '/var/lib/spark' } });
     await wallets.reconcile();
@@ -315,7 +382,8 @@ describe('SparkWallets sessions', () => {
   it('labels the operator login during an open as the session', async () => {
     const { wallets, builder, labels } = setup();
     builder.build.mockImplementationOnce(async () => {
-      await builder.signers[0].spark[LOGIN_METHOD]('challenge');
+      // The SDK passes the operators' challenge as bytes.
+      await builder.signers[0].spark[LOGIN_METHOD](new Uint8Array([1, 2, 3]));
       await builder.signers[0].spark.signFrost('x');
       const sdk = fakeSdk(ID_A);
       sdk.signers = builder.signers[0];
@@ -441,6 +509,182 @@ describe('SparkWallets sessions', () => {
     load.resolve();
     await wallets.idle();
     expect(store.setWalletState.mock.calls).toEqual([[A, { status: 'connecting' }]]);
+  });
+
+  it('waits twice as long after each failed open in a row, at most SPARK_REOPEN_MAX_MS, and starts over after a success or a quiet spell', async () => {
+    const { wallets, store, loader, clock, module } = setup();
+    loader.load.mockRejectedValue(new Error('down'));
+    /** Advances the clock, reconciles and answers how many opens were tried. */
+    const attempt = async (advanceMs: number) => {
+      clock.now += advanceMs;
+      loader.load.mockClear();
+      await wallets.reconcile();
+      await wallets.idle();
+      return loader.load.mock.calls.length;
+    };
+    expect(await attempt(0)).toBe(1);
+    expect(await attempt(SPARK_REOPEN_AFTER_MS)).toBe(1);
+    // Two failures: two minutes; three failures: four minutes.
+    expect(await attempt(SPARK_REOPEN_AFTER_MS)).toBe(0);
+    expect(await attempt(SPARK_REOPEN_AFTER_MS)).toBe(1);
+    expect(await attempt(4 * SPARK_REOPEN_AFTER_MS - 1)).toBe(0);
+    expect(await attempt(1)).toBe(1);
+    expect([1, 2, 3, 5, 6, 60].map(sparkReopenDelayMs)).toEqual([
+      60_000,
+      120_000,
+      240_000,
+      960_000,
+      SPARK_REOPEN_MAX_MS,
+      SPARK_REOPEN_MAX_MS,
+    ]);
+
+    // A successful open forgets the failures: the next failure waits one minute again.
+    loader.load.mockResolvedValue(module);
+    expect(await attempt(8 * SPARK_REOPEN_AFTER_MS)).toBe(1);
+    expect(wallets.openAccounts).toEqual([A]);
+    store.liveSessions.mockResolvedValueOnce([]);
+    await wallets.reconcile();
+    await wallets.idle();
+    loader.load.mockRejectedValue(new Error('down'));
+    expect(await attempt(0)).toBe(1);
+    expect(await attempt(SPARK_REOPEN_AFTER_MS)).toBe(1);
+    expect(await attempt(SPARK_REOPEN_AFTER_MS)).toBe(0);
+
+    // So does a spell of SPARK_FAILURE_MEMORY_MS without a failure (here without a session).
+    store.liveSessions.mockResolvedValueOnce([]);
+    clock.now += SPARK_FAILURE_MEMORY_MS;
+    await wallets.reconcile();
+    expect(await attempt(0)).toBe(1);
+    expect(await attempt(SPARK_REOPEN_AFTER_MS)).toBe(1);
+  });
+
+  it('keeps at most maxOpenWallets instances, also while one closes, and opens accounts without failures first', async () => {
+    const sessions = [
+      { accountId: A, identityPublicKey: ID_A },
+      { accountId: B, identityPublicKey: ID_B },
+    ];
+    const { wallets, store, loader, clock, identities, log } = setup({ sessions, maxOpenWallets: 1 });
+    identities.push(ID_B, ID_B);
+    const limited = () =>
+      log.entries.filter((entry) => entry.message === 'spark wallet limit reached').map((entry) => entry.fields);
+
+    // A comes first and fails; B waits for the free instance.
+    loader.load.mockRejectedValueOnce(new Error('down'));
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(limited()).toEqual([{ waiting: 1 }]);
+    expect(store.setWalletState.mock.calls.filter((call) => call[0] === B)).toEqual([]);
+
+    // A waits for its retry; B opens.
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([B]);
+
+    // B's session ends: its instance counts until it is closed, so A, due again, still waits.
+    clock.now += SPARK_REOPEN_AFTER_MS;
+    store.liveSessions.mockResolvedValueOnce([sessions[0]]);
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([]);
+    expect(limited()).toHaveLength(2);
+
+    // Both due: B (no failure) goes before A (one failure), though A comes first.
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([B]);
+    expect(limited()).toEqual([{ waiting: 1 }, { waiting: 1 }, { waiting: 1 }]);
+  });
+
+  it('gives a free instance to the account that has waited longest, not to the lowest account id', async () => {
+    const C = '00000000-0000-4000-8000-0000000000c3';
+    const ID_C = `02${'cc'.repeat(32)}`;
+    // Three identities: one identity has at most one instance (see the identity tests above).
+    const [a, b, c] = [
+      { accountId: A, identityPublicKey: ID_A },
+      { accountId: B, identityPublicKey: ID_B },
+      { accountId: C, identityPublicKey: ID_C },
+    ];
+    const { wallets, store, clock, sdks, identities } = setup({ maxOpenWallets: 1 });
+    sdks.set(ID_C, fakeSdk(ID_C));
+    identities.push(ID_A, ID_C);
+    const reconcile = async (sessions: (typeof a)[]) => {
+      clock.now += 1000;
+      store.liveSessions.mockResolvedValueOnce(sessions);
+      await wallets.reconcile();
+      await wallets.idle();
+    };
+    // A takes the only instance; B and C start to wait.
+    await reconcile([a, b, c]);
+    expect(wallets.openAccounts).toEqual([A]);
+    // B's session ends, so B no longer waits; once it is back, it waits afresh, after C.
+    await reconcile([a, c]);
+    await reconcile([b, c]);
+    expect(wallets.openAccounts).toEqual([]);
+    // A is back as well, and has the lowest id, but C has waited longest.
+    await reconcile([a, b, c]);
+    expect(wallets.openAccounts).toEqual([C]);
+  });
+
+  // #62 and #63 together: a session refused because its identity is held by another account's wallet is no failed
+  // open (no backoff, no failure that would put it behind others) and takes no instance of maxOpenWallets.
+  it('books no failed open for an identity refusal and lets it take no instance', async () => {
+    const C = '00000000-0000-4000-8000-0000000000c3';
+    const holder = { accountId: A, identityPublicKey: ID_A };
+    const refused = { accountId: B, identityPublicKey: ID_A };
+    const other = { accountId: C, identityPublicKey: ID_B };
+    const { wallets, store, clock, identities, log } = setup({ sessions: [holder, refused, other], maxOpenWallets: 2 });
+    identities.push(ID_A, ID_B, ID_A);
+    await wallets.reconcile();
+    await wallets.idle();
+    // B is refused, and C gets the second instance: the refusal took none, so the limit was not reached.
+    expect(wallets.openAccounts.sort()).toEqual([A, C].sort());
+    expect(log.messages('warn')).toEqual(['spark wallet not opened: identity in use by another account']);
+    expect(store.setWalletState.mock.calls.filter((call) => call[0] === B)).toEqual([
+      [B, { status: 'failed', errorCode: 'identity-in-use' }],
+    ]);
+
+    // A's session ends; once its wallet is gone, B opens in the very next run, at the same time: no backoff was booked.
+    store.liveSessions.mockResolvedValueOnce([refused, other]);
+    await wallets.reconcile();
+    await wallets.idle();
+    store.liveSessions.mockResolvedValueOnce([refused, other]);
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(wallets.openAccounts.sort()).toEqual([B, C].sort());
+    expect(clock.now).toBe(NOW);
+    expect(log.messages('warn')).not.toContain('spark wallet did not open');
+    expect(log.messages('warn')).not.toContain('spark wallet limit reached');
+  });
+
+  it('refuses the identity of a session that is due but waits for a free instance, without booking a failure', async () => {
+    const C = '00000000-0000-4000-8000-0000000000c3';
+    const busy = { accountId: C, identityPublicKey: ID_B };
+    const first = { accountId: A, identityPublicKey: ID_A };
+    const second = { accountId: B, identityPublicKey: ID_A };
+    const { wallets, store, identities, log } = setup({ sessions: [busy], maxOpenWallets: 1 });
+    identities.push(ID_B, ID_A);
+    await wallets.reconcile();
+    await wallets.idle();
+    // C holds the only instance. A is due and waits; B, on A's identity, is refused (A took it in this run).
+    store.liveSessions.mockResolvedValueOnce([busy, first, second]);
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([C]);
+    expect(log.entries.filter((entry) => entry.message === 'spark wallet limit reached').map((e) => e.fields)).toEqual([
+      { waiting: 1 },
+    ]);
+    expect(store.setWalletState.mock.calls.filter((call) => call[0] === B)).toEqual([
+      [B, { status: 'failed', errorCode: 'identity-in-use' }],
+    ]);
+    // C's session ends: A gets the instance, B stays refused while A holds the identity.
+    store.liveSessions.mockResolvedValueOnce([first, second]);
+    await wallets.reconcile();
+    await wallets.idle();
+    store.liveSessions.mockResolvedValueOnce([first, second]);
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([A]);
+    expect(log.messages('warn')).not.toContain('spark wallet did not open');
   });
 });
 

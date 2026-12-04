@@ -1,11 +1,21 @@
+import { HttpException } from '@nestjs/common';
 import * as btc from '@scure/btc-signer';
 import {
   MAX_PREVIOUS_TRANSACTIONS_BYTES,
+  MAX_SPENDABLE_OUTPUTS_READ,
   PSBT_BYTES_PER_INPUT,
   PSBT_FIXED_BYTES,
 } from '../../src/bitcoin/bitcoin-limits';
 import { BITCOIN_NETWORKS, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
-import { MAX_INPUTS } from '../../src/bitcoin/coin-selection';
+import { BudgetedUtxo, selectWithinPreviousBytes } from '../../src/bitcoin/bitcoin-send.service';
+import {
+  CoinSelection,
+  CoinSelectionRequest,
+  MAX_INPUTS,
+  SelectableUtxo,
+  selectCoins,
+} from '../../src/bitcoin/coin-selection';
+import { walletError } from '../../src/common/wallet-error';
 import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '../../src/bitcoin/psbt-builder';
 import {
   MAX_PREVIOUS_TRANSACTION_BYTES,
@@ -118,6 +128,200 @@ describe('prepare puts the stored previous transactions into the PSBT', () => {
   });
 });
 
+/**
+ * The selection of develop (61b2b3c) as a reference: select, and while the previous transactions of the inputs exceed
+ * the bound, leave out the input with the largest one and select again (one selection per output left out).
+ */
+function developLoop(
+  utxos: BudgetedUtxo[],
+  request: Omit<CoinSelectionRequest, 'utxos'>,
+  budget = MAX_PREVIOUS_TRANSACTIONS_BYTES,
+): { selection: CoinSelection; oversized: number } {
+  const excluded = new Set<SelectableUtxo>();
+  for (;;) {
+    let selection: CoinSelection;
+    try {
+      selection = selectCoins({ ...request, utxos: utxos.filter((item) => !excluded.has(item)) });
+    } catch (error) {
+      if (excluded.size > 0 && error instanceof HttpException && error.getStatus() === 422) {
+        throw walletError(422, 'PsbtTooLarge');
+      }
+      throw error;
+    }
+    const inputs = selection.inputs as BudgetedUtxo[];
+    if (inputs.reduce((sum, input) => sum + input.previousBytes, 0) <= budget) {
+      return { selection, oversized: excluded.size };
+    }
+    excluded.add(inputs.reduce((largest, input) => (input.previousBytes > largest.previousBytes ? input : largest)));
+  }
+}
+
+describe('selection within the bound', () => {
+  const utxo = (byte: string, value: number, previousBytes: number): BudgetedUtxo => ({
+    txid: txid(byte),
+    vout: 0,
+    value,
+    address: RECEIVE,
+    confirmed: true,
+    previousBytes,
+  });
+  const request = (amount: number | 'max') => ({
+    amount,
+    feeRate: 1,
+    destinationScriptLength: 22,
+    destinationDust: 294,
+  });
+  const select = (utxos: BudgetedUtxo[], amount: number | 'max', budget = 1_000) => {
+    const run = () => selectWithinPreviousBytes(utxos, request(amount), budget);
+    try {
+      const { selection, oversized } = run();
+      return { inputs: selection.inputs.map((input) => input.txid[0]), oversized };
+    } catch {
+      return walletCode(run);
+    }
+  };
+
+  it('selects exactly as before while the previous transactions fit', () => {
+    const utxos = [utxo('a', 5_000, 100), utxo('b', 20_000, 100), utxo('c', 10_000, 100), utxo('d', 50, 0)];
+    for (const amount of [1_000, 15_000, 25_000, 'max'] as const) {
+      const before = selectCoins({ ...request(amount), utxos });
+      const { selection, oversized } = selectWithinPreviousBytes(utxos, request(amount), 1_000);
+      expect(selection).toEqual(before);
+      expect(oversized).toBe(0);
+    }
+  });
+
+  it('pays a fixed amount largest first and counts only the outputs left out before its last input', () => {
+    // b does not fit after a; c still does. e, left out after the last input, is not counted.
+    const utxos = [utxo('a', 30_000, 600), utxo('b', 20_000, 600), utxo('c', 10_000, 300), utxo('e', 5_000, 900)];
+    expect(select(utxos, 35_000)).toEqual({ inputs: ['a', 'c'], oversized: 1 });
+    expect(select(utxos, 20_000)).toEqual({ inputs: ['a'], oversized: 0 });
+    expect(select(utxos, 60_000)).toEqual({ status: 422, code: 'PsbtTooLarge' });
+    expect(select(utxos, 70_000, 10_000)).toEqual({ status: 422, code: 'InsufficientFunds' });
+  });
+
+  it('pays a fixed amount from light previous transactions when large outputs with heavy ones use up the bound', () => {
+    // Six 20,000-sat outputs of a 99.9 kB transaction take 599.4 kB; leaving out the heaviest selected input one at a
+    // time pays with 5 heavy and 21 light outputs, as the loop of develop did.
+    const heavy = Array.from({ length: 6 }, (_, vout) => ({ ...utxo('a', 20_000, 99_900), vout }));
+    const light = Array.from({ length: 100 }, (_, vout) => ({ ...utxo('b', 10_000, 225), vout }));
+    const { selection, oversized } = selectWithinPreviousBytes([...heavy, ...light], request(300_000));
+    expect(selection.inputs).toHaveLength(26);
+    expect(selection.inputs.filter((input) => input.value === 20_000)).toHaveLength(5);
+    expect(selection.amount).toBe(300_000);
+    expect(oversized).toBe(1);
+    expect(developLoop([...heavy, ...light], request(300_000))).toEqual({ selection, oversized });
+    // The 1,120,000 sats would pay 1,095,000, but the 1,100,000 sats that fit the bound cannot.
+    expect(walletCode(() => selectWithinPreviousBytes([...heavy, ...light], request(1_095_000)))).toEqual({
+      status: 422,
+      code: 'PsbtTooLarge',
+    });
+  });
+
+  it('sends the maximum from the lightest previous transactions, larger value first among equals', () => {
+    const utxos = [utxo('a', 30_000, 600), utxo('b', 20_000, 400), utxo('c', 10_000, 400), utxo('d', 5_000, 300)];
+    expect(select(utxos, 'max')).toEqual({ inputs: ['b', 'd'], oversized: 2 });
+    expect(select(utxos, 'max', 100)).toEqual({ status: 422, code: 'PsbtTooLarge' });
+  });
+
+  it('spends no budget on uneconomical outputs and passes other errors on', () => {
+    const utxos = [utxo('a', 10_000, 500), utxo('b', 68, 900), utxo('c', 9_000, 600)];
+    expect(selectWithinPreviousBytes(utxos, request('max'), 1_000)).toMatchObject({
+      selection: { uneconomicalUtxos: 1, inputs: [{ txid: txid('a') }] },
+      oversized: 1,
+    });
+    expect(() => selectWithinPreviousBytes([utxo('a', 10_000, 500)], { ...request(1_000), feeRate: 1.5 })).toThrow(
+      'Coin selection received a non-integer amount',
+    );
+    expect(() =>
+      selectWithinPreviousBytes(
+        [utxo('a', 10_000, 500), utxo('c', 9_000, 600)],
+        { ...request(1_000), feeRate: 1.5 },
+        1_000,
+      ),
+    ).toThrow('Coin selection received a non-integer amount');
+  });
+
+  it('pays a fixed amount when heavy outputs above the wallet’s own and light dust from a third party both fill the bound', () => {
+    // The wallet: 50 x 100,000 sats from 2,000-byte transactions. A third party: 2 x 100,001 sats from a 299.9 kB
+    // transaction (first by value) and 320 x 300 sats from 1,900-byte transactions (first by size).
+    const honest = Array.from({ length: 50 }, (_, index) => ({ ...utxo('c', 100_000, 2_000), vout: index }));
+    const heavy = Array.from({ length: 2 }, (_, vout) => ({ ...utxo('a', 100_001, 299_900), vout }));
+    const dust = Array.from({ length: 320 }, (_, index) => ({ ...utxo('b', 300, 1_900), vout: index }));
+    const utxos = [...honest, ...heavy, ...dust];
+    for (const [amount, inputs] of [
+      [250_000, 3],
+      [3_000_000, 31],
+    ]) {
+      const result = selectWithinPreviousBytes(utxos, request(amount));
+      expect(result.selection.inputs).toHaveLength(inputs);
+      expect(result.oversized).toBe(1);
+      expect(result.selection.inputs.filter((input) => input.value === 300)).toHaveLength(0);
+      expect(developLoop(utxos, request(amount))).toEqual(result);
+    }
+    // At 5 sat/vB the 300-sat outputs cost more to spend than they are worth: never selected, no budget used.
+    const expensive = selectWithinPreviousBytes(utxos, { ...request(250_000), feeRate: 5 });
+    expect(expensive.selection.uneconomicalUtxos).toBe(320);
+    expect(expensive.selection.inputs.every((input) => input.value > 300)).toBe(true);
+  });
+
+  it('answers the selection’s own refusals of the amount and of too many inputs', () => {
+    const heavy = Array.from({ length: 3 }, (_, vout) => ({ ...utxo('a', 10_000, 600), vout }));
+    expect(select(heavy, 100)).toEqual({ status: 422, code: 'AmountBelowDust' });
+    const small = Array.from({ length: 250 }, (_, vout) => ({ ...utxo('b', 1_000, 1), vout }));
+    expect(select(small, 220_000)).toEqual({ status: 422, code: 'TooManyInputs' });
+  });
+
+  it('pays every amount the loop of develop paid, with the same inputs (random small wallets)', () => {
+    // A fixed Park-Miller sequence: the same wallets in every run.
+    let seed = 20_261_203;
+    const random = (bound: number) => {
+      seed = (seed * 48_271) % 2_147_483_647;
+      return seed % bound;
+    };
+    let paid = 0;
+    for (let round = 0; round < 2_000; round++) {
+      const utxos = Array.from({ length: 1 + random(10) }, (_, vout) => ({
+        ...utxo(random(2) === 0 ? 'a' : 'b', [50, 300, 1_000 + random(200_000)][random(3)], random(1_001)),
+        vout,
+      }));
+      const total = utxos.reduce((sum, item) => sum + item.value, 0);
+      const amount = random(5) === 0 ? 'max' : 294 + random(total);
+      const req = { ...request(amount), feeRate: 1 + random(3) };
+      let before: ReturnType<typeof developLoop>;
+      try {
+        before = developLoop(utxos, req, 1_000);
+      } catch {
+        continue;
+      }
+      paid++;
+      const after = selectWithinPreviousBytes(utxos, req, 1_000);
+      if (amount === 'max') {
+        expect(after.selection.amount).toBeGreaterThanOrEqual(before.selection.amount);
+      } else {
+        expect(after).toEqual(before);
+      }
+    }
+    expect(paid).toBeGreaterThan(500);
+  });
+
+  it('runs at most two selections over many outputs from large previous transactions', () => {
+    const many = Array.from({ length: 12_000 }, (_, index) => ({
+      ...utxo('a', 10_000, 93_000),
+      vout: index,
+    }));
+    const started = Date.now();
+    expect(walletCode(() => selectWithinPreviousBytes(many, request(1_000_000)))).toEqual({
+      status: 422,
+      code: 'PsbtTooLarge',
+    });
+    const { selection, oversized } = selectWithinPreviousBytes(many, request(50_000));
+    expect(selection.inputs).toHaveLength(6);
+    expect(oversized).toBe(0);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+});
+
 describe('previous transactions total bound', () => {
   it('accepts previous transactions up to the bound and refuses one byte group beyond it', async () => {
     expect(MAX_PREVIOUS_TRANSACTIONS_BYTES).toBe(600_000);
@@ -202,6 +406,38 @@ describe('previous transactions total bound', () => {
     expect(MAX_PREVIOUS_TRANSACTIONS_BYTES + MAX_INPUTS * PSBT_BYTES_PER_INPUT + PSBT_FIXED_BYTES).toBeLessThanOrEqual(
       (MAX_PSBT_BASE64_LENGTH / 4) * 3,
     );
+  });
+
+  it('reads at most the largest outputs of the bound, without the unconfirmed ones unless asked', async () => {
+    const { service, store } = sendSetup();
+    store.synced(CHANGE);
+    const count = MAX_SPENDABLE_OUTPUTS_READ + 5;
+    const raw = serializeWithoutWitness(
+      [{ txid: txid('e'), vout: 0 }],
+      Array.from({ length: count }, (_, index) => ({ value: 1_000 + index, script: script(RECEIVE) })),
+      FINAL_SEQUENCE,
+    );
+    for (let index = 0; index < count; index++) {
+      store.addOutput(raw.toString('hex'), txidFromSerialization(raw), index, 1_000 + index, RECEIVE);
+    }
+    store.fund(1_000_000, 'f', RECEIVE, false);
+    const reads: Array<[boolean, number, number]> = [];
+    const original = store.underSpendLock.bind(store);
+    jest.spyOn(store, 'underSpendLock').mockImplementation((blockchain, account, work) =>
+      original(blockchain, account, async (spend) => {
+        const read = spend.spendableOutputs.bind(spend);
+        spend.spendableOutputs = async (addresses, includeUnconfirmed, limit) => {
+          const outputs = await read(addresses, includeUnconfirmed, limit);
+          reads.push([includeUnconfirmed, limit, outputs.length]);
+          return outputs;
+        };
+        return work(spend);
+      }),
+    );
+    const prepared = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '3000' }));
+    // Largest first: the two largest confirmed outputs pay it.
+    expect(prepared.inputs.map((input) => input.value)).toEqual([1_000 + count - 1, 1_000 + count - 2]);
+    expect(reads).toEqual([[false, MAX_SPENDABLE_OUTPUTS_READ, MAX_SPENDABLE_OUTPUTS_READ]]);
   });
 
   it('parses previous transactions up to the block weight limit and still caps submitted transactions', () => {

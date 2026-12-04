@@ -58,9 +58,12 @@ describe('migration DescriptorAccountKey', () => {
       )
     ).length > 0;
 
-  /** The rows before the migration, then the migration (down first when it is applied). Answers the inserted ids. */
+  /**
+   * The rows before the migration, then the migration (down first when it is applied, together with every later
+   * migration). Answers the inserted ids.
+   */
   async function migrateWith(rows: [blockchain: string, descriptor: string][]): Promise<string[]> {
-    if (await applied()) {
+    while (await applied()) {
       await source.undoLastMigration();
     }
     expect(await hasColumn()).toBe(false);

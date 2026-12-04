@@ -1,3 +1,5 @@
+import { types } from 'node:util';
+import { SPARK_IDENTITY_PROOF_TITLE } from '../../spark/spark-session';
 import type { Queryable } from '../database';
 import { decodeSparkValue, encodeSparkValue } from './spark-codec';
 import type { SdkSignerObject } from './sdk-port';
@@ -202,6 +204,185 @@ function hexToBytes(hex: string): number[] {
   return [...Buffer.from(hex, 'hex')];
 }
 
+/** The refusal code of a request whose bytes carry the identity proof's title. */
+export const IDENTITY_PROOF_REFUSAL = 'identity-proof';
+
+/** The refusal code of a Breez signer request that would sign a raw digest with the identity key. */
+export const IDENTITY_KEY_REFUSAL = 'identity-key';
+
+/** The refusal code of a request whose bytes to sign are no bytes the proxy can check. */
+export const NOT_BYTES_REFUSAL = 'not-bytes';
+
+/** The refusal code of a request whose arguments are no plain data the proxy can copy (`plainSignerArgs`). */
+export const NOT_PLAIN_REFUSAL = 'not-plain';
+
+const notPlain = () => new SignRefusedError(NOT_PLAIN_REFUSAL);
+
+function plainValue(value: unknown, ancestors: readonly object[]): unknown {
+  if (value === null || ['string', 'number', 'boolean', 'bigint', 'undefined'].includes(typeof value)) {
+    return value;
+  }
+  // A function (also a `toJSON`), a symbol, a Proxy (its traps could answer differently on every read) or a cycle.
+  if (typeof value !== 'object' || types.isProxy(value) || ancestors.includes(value)) {
+    throw notPlain();
+  }
+  if (types.isUint8Array(value)) {
+    // Copies the bytes from the internal slots; nothing of the object (getters, overridden methods) is called.
+    return new Uint8Array(value);
+  }
+  const inner = [...ancestors, value];
+  // Reads every own property once, as a descriptor: no getter runs, and a getter or setter is refused.
+  const descriptors = Object.getOwnPropertyDescriptors(value) as Record<string, PropertyDescriptor>;
+  const read = (descriptor: PropertyDescriptor | undefined): unknown => {
+    if (descriptor === undefined) {
+      return undefined;
+    }
+    if (descriptor.get !== undefined || descriptor.set !== undefined) {
+      throw notPlain();
+    }
+    return plainValue(descriptor.value, inner);
+  };
+  if (Array.isArray(value)) {
+    // An array may own its index elements and `length` only. Any other own property, also a non-enumerable or
+    // symbol-keyed one (an own `map` or `toJSON`, a `__proto__` key, a getter), is refused rather than left behind.
+    const length = descriptors.length.value as number;
+    const isIndex = (key: string | symbol) =>
+      typeof key === 'string' && /^(?:0|[1-9][0-9]*)$/.test(key) && Number(key) < length;
+    if (Reflect.ownKeys(descriptors).some((key) => key !== 'length' && !isIndex(key))) {
+      throw notPlain();
+    }
+    // A fresh plain array of the indices; methods of a subclass stay on its prototype and are not copied.
+    return Array.from({ length }, (_, index) => read(descriptors[String(index)]));
+  }
+  const prototype = Object.getPrototypeOf(value) as unknown;
+  // An own `__proto__` key (as `JSON.parse` makes one) would run the `__proto__` setter of the copy below and become its
+  // prototype instead of a property; the SDK never sends one.
+  if (
+    (prototype !== Object.prototype && prototype !== null) ||
+    Object.prototype.hasOwnProperty.call(descriptors, '__proto__')
+  ) {
+    throw notPlain();
+  }
+  const copy: Record<string, unknown> = {};
+  for (const [key, descriptor] of Object.entries(descriptors)) {
+    if (descriptor.enumerable) {
+      copy[key] = read(descriptor);
+    }
+  }
+  return copy;
+}
+
+/**
+ * A copy of signer arguments as plain data, read once, each property as a descriptor (no getter runs):
+ * - a `Uint8Array`, also a `Buffer` or another subclass: a fresh plain `Uint8Array` of its bytes;
+ * - an array, also a subclass, that owns nothing but its index elements and `length`: a fresh plain array of its
+ *   indices (a hole as `undefined`); the methods of a subclass stay on its prototype and are not copied;
+ * - a plain object (prototype `Object.prototype` or null): a fresh object (prototype `Object.prototype`) of its own
+ *   enumerable string-keyed properties; its non-enumerable and symbol-keyed members are dropped;
+ * - strings, numbers, booleans, bigints, null and undefined as they are.
+ * Refused as `not-plain`: a Proxy; an array with any other own property, also a non-enumerable or symbol-keyed one
+ * (an own `map` or `toJSON`, a `__proto__` key, a getter); a getter or setter among the values copied (an index of an
+ * array, an enumerable property of an object); a function or symbol among them (also an enumerable `toJSON` of an
+ * object); an object of another class (`Date`, `Map`, a `String` object); a cycle; and an own `__proto__` key of an
+ * object. The proxy checks this copy and forwards exactly this copy, so the bytes it checked are the bytes the sign
+ * request carries: an argument cannot answer one read with harmless bytes and the next with a proof text. SDK 0.28.3
+ * passes its signers only such plain data (`ExternalSparkSigner`, `ExternalBreezSigner`).
+ */
+export function plainSignerArgs(args: readonly unknown[]): unknown[] {
+  return plainValue(Array.from(args), []) as unknown[];
+}
+
+/**
+ * The bytes of `value` when it is a `Uint8Array` (also a `Buffer`) or an array of integers 0 to 255, the two forms in
+ * which the SDK passes bytes; `undefined` for anything else (an array-like object, a string, a number array with other
+ * values, nothing), which the proxy cannot check and therefore never forwards to be signed.
+ */
+export function signerBytes(value: unknown): Buffer | undefined {
+  if (value instanceof Uint8Array) {
+    return Buffer.from(value);
+  }
+  if (Array.isArray(value) && value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
+    return Buffer.from(value as number[]);
+  }
+  return undefined;
+}
+
+/** True when `message` is bytes (`signerBytes`) that contain the title of wallet-api's identity proof. */
+export function isIdentityProofMessage(message: unknown): boolean {
+  const bytes = signerBytes(message);
+  return bytes !== undefined && bytes.toString('utf8').includes(SPARK_IDENTITY_PROOF_TITLE);
+}
+
+/** The `userStatement` of a request object (the first argument). */
+const userStatement = (args: unknown[]) => (Object(args[0]) as { userStatement?: unknown }).userStatement;
+
+/**
+ * The Spark signer calls that sign bytes chosen by the caller with the identity key, ECDSA over SHA-256 of the bytes,
+ * the scheme of wallet-api's identity proof (SDK 0.28.3, `SparkSignerAdapter`): the bytes of each, by its arguments.
+ * `startStaticDepositRefund` and `startWatchtowerExitRecovery` sign their `userStatement` in `start_commit_first`.
+ * `prepareTransfer` also signs with the identity key in this scheme, but over payloads no caller can make a proof text
+ * of (`leaf_id || transfer_id || secret_cipher`, which ends with a cipher the device makes of a fresh random key, and a
+ * tagged hash of the transfer); it is not listed.
+ */
+const IDENTITY_ECDSA_BYTES: Record<string, (args: unknown[]) => unknown> = {
+  signMessage: (args) => args[0],
+  signAuthenticationChallenge: (args) => args[0],
+  prepareStaticDepositClaim: userStatement,
+  startStaticDepositRefund: userStatement,
+  startWatchtowerExitRecovery: userStatement,
+};
+
+/** The refusal code of a Breez signer request whose path is no child derivation path the proxy can check. */
+export const NOT_PATH_REFUSAL = 'not-path';
+
+/**
+ * The Breez signer calls that sign a digest or hash given by the caller with the key at `path` (their second argument).
+ * The root of the Breez signer is the Spark identity key (SDK 0.28.3, `identity_master_key`), so on the root they would
+ * sign any digest with it, also the digest of an identity proof. The signer reads the path with `DerivationPath` of
+ * `bitcoin` 0.32, which takes `""`, `m` and `m/` as the root and accepts a path with or without `m/`, and a device's
+ * own signer may read a path that is no string (an empty array or bytes) as the root as well.
+ */
+const DIGEST_SIGNERS = new Set<string>(['signEcdsa', 'signEcdsaRecoverable', 'signHashSchnorr']);
+
+/** One child number: digits without sign or leading zero, hardened with `'` or `h` or not. */
+const CHILD_NUMBER = `(?:0|[1-9][0-9]{0,9})['h]?`;
+
+/** An optional `m/`, then one or more child numbers separated by `/`; no space, no empty segment. */
+const CHILD_KEY_PATH = new RegExp(`^(?:m/)?${CHILD_NUMBER}(?:/${CHILD_NUMBER})*$`);
+
+/** The highest index of a child number in either form (BIP 32: `2^31 - 1`, hardened by the marker). */
+const MAX_CHILD_INDEX = 0x7fffffff;
+
+/**
+ * True only for a primitive string that is a child derivation path: an optional `m/`, then one or more child numbers
+ * separated by `/`, each digits without sign or leading zero, at most `2^31 - 1`, with an optional `'` or `h`.
+ * SDK 0.28.3 gives the JavaScript signer the text of a `DerivationPath` (`derivation_path_to_string`,
+ * `path.to_string()`), which `bitcoin` 0.32.8 writes without `m/` (`1220588449'/0'/0'/0/0`; the root as `""`); the
+ * form with `m/` is what `DerivationPath` parses too. Everything else is false: the root in any spelling (`""`, `m`,
+ * `m/`), whitespace, a BOM, an empty segment, a sign or leading zero, an index above `2^31 - 1`, a `String` object, an
+ * array, bytes and any other value.
+ */
+export function isChildKeyPath(path: unknown): path is string {
+  if (typeof path !== 'string' || !CHILD_KEY_PATH.test(path)) {
+    return false;
+  }
+  return path
+    .replace(/^m\//, '')
+    .split('/')
+    .every((segment) => Number(segment.replace(/['h]$/, '')) <= MAX_CHILD_INDEX);
+}
+
+/**
+ * Why a digest signer may not sign on `path`: `identity-key` for a text `bitcoin` 0.32 reads as the root (`""`, `m`,
+ * `m/`), `not-path` for anything else that is no child path (`isChildKeyPath`); `undefined` for a child path.
+ */
+export function digestPathRefusal(path: unknown): string | undefined {
+  if (isChildKeyPath(path)) {
+    return undefined;
+  }
+  return path === '' || path === 'm' || path === 'm/' ? IDENTITY_KEY_REFUSAL : NOT_PATH_REFUSAL;
+}
+
 /**
  * The two signer objects for one wallet. The identity public key is answered from the device's session (public data,
  * no round trip); leaf public keys are cached once the device has answered them; everything else goes to the device,
@@ -213,27 +394,74 @@ export function proxySigners(
   identityPublicKey: string,
   job: () => SignJob,
 ): { breez: SdkSignerObject; spark: SdkSignerObject } {
-  const leafKeys = new Map<string, unknown>();
+  const leafKeys = new Map<unknown, unknown>();
   const jobOf = (method: string) => (method === LOGIN_METHOD ? SESSION_JOB : job());
   const spark: SdkSignerObject = {
     isRemote: () => true,
+    // Asked synchronously by SDK 0.28: the FROST jobs the device gets keep the adaptor form of SDK 0.27 (`adaptorV2`
+    // false), the only one the device signer of `@dfx.swiss/wallet` (SDK 0.27.2) knows.
+    supportsAdaptorV2: () => false,
     getIdentityPublicKey: async () => ({ bytes: hexToBytes(identityPublicKey) }),
   };
+  // Domain separation: the identity proof of wallet-api (docs/spark-spike.md, section 9) is an ECDSA signature by the
+  // identity key over SHA-256 of a text that contains its title. It is signed only in the device's own flow. No
+  // request that could yield one becomes a sign request. A call that signs caller-chosen bytes with the identity key
+  // in that scheme (`signMessage`, `signAuthenticationChallenge`, and the `userStatement` of
+  // `prepareStaticDepositClaim`, `startStaticDepositRefund` and `startWatchtowerExitRecovery`) is forwarded only when
+  // those bytes are a `Uint8Array` or an array of integers 0 to 255 without the title: bytes in any other form are
+  // refused (`not-bytes`, fail closed), bytes with the title anywhere are refused (`identity-proof`). Every check runs
+  // on the plain-data copy of the arguments that is then forwarded (`plainSignerArgs`); arguments it does not copy as
+  // plain data are refused first (`not-plain`), before any other check: a Proxy, an array that owns anything but its
+  // index elements and `length`, a getter or setter, function or symbol among the copied values, an object of another
+  // class, a cycle, an own `__proto__` key of an object (non-enumerable and symbol-keyed members of a plain object are
+  // dropped, not refused). A Breez signer call that signs a caller-chosen digest is
+  // forwarded only on a strict child path (`isChildKeyPath`): the root is refused (`identity-key`), any other plain
+  // value (`not-path`, fail closed). Of the other calls (SDK 0.28.3),
+  // `prepareTransfer` signs with the identity key in that scheme only over payloads that cannot equal a proof text
+  // (`IDENTITY_ECDSA_BYTES`); `signSparkInvoice` and `prepareTokenTransaction` sign with it only in Schnorr form, which
+  // no ECDSA proof accepts; all others sign with leaf, deposit or FROST keys. So no sign request the proxy writes asks
+  // the device, signing what the request carries, for a signature that verifies as an identity proof; the device
+  // applies the same refusals itself (docs/spark-spike.md, section 9).
+  // Every call is checked and forwarded as one plain-data copy of its arguments (`plainSignerArgs`), never as the
+  // caller's objects, which could answer the encoding of the sign request differently than the check.
   for (const method of SPARK_SIGNER_METHODS) {
-    spark[method] = (...args: unknown[]) => bridge.call(accountId, jobOf(method), 'spark', method, args);
+    const proofBytes = IDENTITY_ECDSA_BYTES[method];
+    spark[method] = async (...callerArgs: unknown[]) => {
+      const args = plainSignerArgs(callerArgs);
+      if (proofBytes) {
+        const bytes = signerBytes(proofBytes(args));
+        if (bytes === undefined) {
+          throw new SignRefusedError(NOT_BYTES_REFUSAL);
+        }
+        if (isIdentityProofMessage(bytes)) {
+          throw new SignRefusedError(IDENTITY_PROOF_REFUSAL);
+        }
+      }
+      return bridge.call(accountId, jobOf(method), 'spark', method, args);
+    };
   }
-  spark.getPublicKeyForLeaf = async (leaf: { id: string }) => {
-    const cached = leafKeys.get(leaf.id);
+  spark.getPublicKeyForLeaf = async (...callerArgs: unknown[]) => {
+    const args = plainSignerArgs(callerArgs);
+    const leafId = (Object(args[0]) as { id?: unknown }).id;
+    const cached = leafKeys.get(leafId);
     if (cached !== undefined) {
       return cached;
     }
-    const key = await bridge.call(accountId, job(), 'spark', 'getPublicKeyForLeaf', [leaf]);
-    leafKeys.set(leaf.id, key);
+    const key = await bridge.call(accountId, job(), 'spark', 'getPublicKeyForLeaf', args);
+    leafKeys.set(leafId, key);
     return key;
   };
   const breez: SdkSignerObject = {};
   for (const method of BREEZ_SIGNER_METHODS) {
-    breez[method] = (...args: unknown[]) => bridge.call(accountId, job(), 'breez', method, args);
+    const signsDigest = DIGEST_SIGNERS.has(method);
+    breez[method] = async (...callerArgs: unknown[]) => {
+      const args = plainSignerArgs(callerArgs);
+      const refusal = signsDigest ? digestPathRefusal(args[1]) : undefined;
+      if (refusal) {
+        throw new SignRefusedError(refusal);
+      }
+      return bridge.call(accountId, job(), 'breez', method, args);
+    };
   }
   return { breez, spark };
 }

@@ -47,20 +47,53 @@ export const ACCOUNT_LIMITER_MAX_ACCOUNTS = 100_000;
  * counted). Every watched address is a subscription at DFX's Electrum index, so the table cannot be filled quickly from
  * outside; a wallet with 50 addresses per request stays far below it. An address counts from its last request, so a
  * long-lived wallet is never locked out: addresses it stopped asking for leave the count after the window.
+ *
+ * The count is the account's own: every address it asked for and does not own through a registered descriptor counts,
+ * whether or not another account or a descriptor already has the address watched (`btc_address_request`), so the
+ * answers of `account` and `balance-history` never tell whether someone else watches an address. Prepare is the
+ * exception: it answers 403 `AddressNotOwned` for an address another account owns (`btc_address_owner`), which tells
+ * the caller that another account owns it, until the device proves ownership with a descriptor. The sync service stops
+ * watching an address without
+ * descriptor that nobody asked for within the window ({@link REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS} for an address
+ * with activity), and deletes its expired requests.
  */
 export const MAX_REQUESTED_ADDRESSES_PER_ACCOUNT = 1_000;
 export const REQUESTED_ADDRESSES_WINDOW_DAYS = 30;
 
 /**
+ * Days an address without descriptor that had activity (transactions or outputs) stays watched after its last request.
+ * Longer than {@link REQUESTED_ADDRESSES_WINDOW_DAYS}, so a wallet that comes back after a month still finds its
+ * balance at once; still bounded, so requested addresses with history cannot fill the watch set for good. A wallet
+ * that comes back later sees the address as syncing for one pass of the sync service.
+ */
+export const REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS = 180;
+
+/**
  * Bytes (without witness data) of the previous transactions one prepare puts into the PSBT (`nonWitnessUtxo`),
- * counted once per input, since every input carries its own copy; beyond this the heaviest inputs are left out of the
- * selection (`oversizedUtxos`). Anyone can pay a wallet from a large transaction, and a prepare spends up to 200
+ * counted once per input, since every input carries its own copy; outputs whose previous transaction does not fit the
+ * rest of this bound are left out of the selection (`oversizedUtxos`). Anyone can pay a wallet from a large
+ * transaction, and a prepare spends up to 200
  * inputs. The bound keeps the signed
  * PSBT within the `psbt` limit of submit (`MAX_PSBT_BASE64_LENGTH`, 750,000 decoded bytes): with at most
  * {@link PSBT_BYTES_PER_INPUT} per input and {@link PSBT_FIXED_BYTES} besides, a signed PSBT of 200 inputs stays below
  * it (checked by a test).
  */
 export const MAX_PREVIOUS_TRANSACTIONS_BYTES = 600_000;
+
+/**
+ * Unspent outputs one prepare reads, largest value first. The read, the selection, and the previous transactions all
+ * run under the spend lock of the blockchain, which every prepare and submit of that blockchain waits for, so their
+ * work must not grow with the outputs anyone can send to a wallet address. 1,000 is five times the 200 inputs a
+ * prepare can spend: a wallet with more outputs prepares from its 1,000 largest (`"max"` among them too), and
+ * `uneconomicalUtxos` counts only the uneconomical ones among them.
+ */
+export const MAX_SPENDABLE_OUTPUTS_READ = 1_000;
+
+/**
+ * How long a prepare or submit waits for the spend lock (and the other locks of its transaction) before it answers
+ * 503 `SpendLockBusy` with `Retry-After`, instead of queueing up requests behind a slow one.
+ */
+export const SPEND_LOCK_TIMEOUT_MS = 5_000;
 
 /**
  * Upper bound of the bytes a signed PSBT spends on one P2WPKH input apart from its previous transaction: the outpoint

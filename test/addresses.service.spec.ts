@@ -1,7 +1,10 @@
 import { AddressesService } from '../src/addresses/addresses.service';
+import { walletError } from '../src/common/wallet-error';
 import { WalletFamilies } from '../src/config/wallet-families';
+import { SparkIdentityProofs } from '../src/spark/spark-identity-proof';
 import { walletCodeAsync } from './bitcoin-fixtures';
-import { KEY_2G, VALID_SPARK_ADDRESS, encodeSpark, sparkAddress, sparkPayload } from './spark-address.fixtures';
+import { KEY_2G, KEY_G, VALID_SPARK_ADDRESS, encodeSpark, sparkAddress, sparkPayload } from './spark-address.fixtures';
+import { ANY_SPARK_PROOF, acceptingSparkProofs, signSparkMessage } from './spark-identity-proof.fixtures';
 import { allFamiliesOn, launchFamilies } from './wallet-families.fixtures';
 
 const ADDRESS_INVALID = { status: 400, code: 'AddressInvalid' };
@@ -20,8 +23,28 @@ function setup(families: WalletFamilies = allFamiliesOn()) {
       work({ create: (_entity: unknown, value: unknown) => value, save }),
     ),
   };
-  const service = new AddressesService(repository as any, dataSource as any, families);
-  return { service, repository, dataSource, save };
+  const proofs = acceptingSparkProofs();
+  const service = new AddressesService(repository as any, dataSource as any, families, proofs);
+  return { service, repository, dataSource, save, proofs };
+}
+
+/** The challenges of SparkStore in memory, for the real SparkIdentityProofs. */
+function memoryChallenges() {
+  const rows = new Map<string, { identity: string; challenge: string }>();
+  return {
+    issueIdentityChallenge: jest.fn(async (account: string, purpose: string, identity: string, challenge: string) => {
+      rows.set(`${account}/${purpose}`, { identity, challenge });
+      return { expiresAt: new Date(Date.now() + 120_000) };
+    }),
+    takeIdentityChallenge: jest.fn(async (account: string, purpose: string, identity: string, challenge: string) => {
+      const row = rows.get(`${account}/${purpose}`);
+      if (row?.challenge !== challenge) {
+        return false;
+      }
+      rows.delete(`${account}/${purpose}`);
+      return row.identity === identity;
+    }),
+  };
 }
 
 function uniqueViolation(): Error {
@@ -29,13 +52,76 @@ function uniqueViolation(): Error {
 }
 
 describe('AddressesService Spark addresses', () => {
-  it('stores a valid mainnet Spark address', async () => {
-    const { service, save } = setup();
-    await expect(service.upsert('account', { chain: 'spark', address: VALID_SPARK_ADDRESS })).resolves.toEqual({
+  it('stores a valid mainnet Spark address once its identity is proven', async () => {
+    const { service, save, proofs } = setup();
+    await expect(
+      service.upsert('account', { chain: 'spark', address: VALID_SPARK_ADDRESS, ...ANY_SPARK_PROOF }),
+    ).resolves.toEqual({
       chain: 'spark',
       address: VALID_SPARK_ADDRESS,
     });
+    expect(proofs.verify).toHaveBeenCalledWith('account', 'address', KEY_G, ANY_SPARK_PROOF);
     expect(save).toHaveBeenCalledWith({ walletAccountId: 'account', chain: 'spark', address: VALID_SPARK_ADDRESS });
+  });
+
+  it('stores nothing when the proof is refused', async () => {
+    const { service, repository, dataSource, proofs } = setup();
+    proofs.verify.mockRejectedValueOnce(walletError(403, 'SparkIdentityProofInvalid'));
+    await expect(
+      walletCodeAsync(() => service.upsert('account', { chain: 'spark', address: VALID_SPARK_ADDRESS })),
+    ).resolves.toEqual({ status: 403, code: 'SparkIdentityProofInvalid' });
+    expect(proofs.verify).toHaveBeenCalledWith('account', 'address', KEY_G, {
+      challenge: undefined,
+      signature: undefined,
+    });
+    expect(repository.findOneBy).not.toHaveBeenCalled();
+    expect(dataSource.transaction).not.toHaveBeenCalled();
+  });
+
+  // Regression (wallet-api:spark:identity-binding-without-proof-of-possession): another user's public Spark address
+  // was stored for any account, with no proof that the account's device holds the identity key.
+  it("refuses another user's Spark address: the account cannot sign a challenge for that identity", async () => {
+    const families = allFamiliesOn();
+    const save = jest.fn(async (value: unknown) => value);
+    const repository = { findOneBy: jest.fn(async () => null), find: jest.fn() };
+    const dataSource = {
+      transaction: jest.fn(async (work: (manager: unknown) => Promise<unknown>) =>
+        work({ create: (_entity: unknown, value: unknown) => value, save }),
+      ),
+    };
+    const proofs = new SparkIdentityProofs(memoryChallenges());
+    const service = new AddressesService(repository as any, dataSource as any, families, proofs);
+    const victim = sparkAddress(KEY_2G);
+
+    // Without a proof.
+    await expect(
+      walletCodeAsync(() => service.upsert('attacker', { chain: 'spark', address: victim })),
+    ).resolves.toEqual({ status: 400, code: 'SparkIdentityProofRequired' });
+    // With a challenge for the victim's identity, signed by the attacker's own key (the secret 3).
+    const issued = await proofs.issue('attacker', 'address', KEY_2G);
+    await expect(
+      walletCodeAsync(() =>
+        service.upsert('attacker', {
+          chain: 'spark',
+          address: victim,
+          challenge: issued.challenge,
+          signature: signSparkMessage(3n, issued.message),
+        }),
+      ),
+    ).resolves.toEqual({ status: 403, code: 'SparkIdentityProofInvalid' });
+    expect(save).not.toHaveBeenCalled();
+
+    // The owner of the key (the secret 2) proves it and stores the address.
+    const owned = await proofs.issue('owner', 'address', KEY_2G);
+    await expect(
+      service.upsert('owner', {
+        chain: 'spark',
+        address: victim,
+        challenge: owned.challenge,
+        signature: signSparkMessage(2n, owned.message),
+      }),
+    ).resolves.toEqual({ chain: 'spark', address: victim });
+    expect(save).toHaveBeenCalledWith({ walletAccountId: 'owner', chain: 'spark', address: victim });
   });
 
   it.each([
@@ -64,12 +150,13 @@ describe('AddressesService Spark addresses', () => {
     expect(repository.findOneBy).not.toHaveBeenCalled();
   });
 
-  it('does not apply the Spark check to other chains', async () => {
-    const { service } = setup();
+  it('does not apply the Spark checks to other chains', async () => {
+    const { service, proofs } = setup();
     await expect(service.upsert('account', { chain: 'bitcoin', address: VALID_SPARK_ADDRESS })).resolves.toEqual({
       chain: 'bitcoin',
       address: VALID_SPARK_ADDRESS,
     });
+    expect(proofs.verify).not.toHaveBeenCalled();
   });
 });
 
