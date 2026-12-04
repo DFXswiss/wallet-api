@@ -24,10 +24,12 @@ import { BitcoinOutgoingDto, BitcoinSubmitRequestDto, BitcoinSubmitResponseDto }
 import {
   CoinSelection,
   CoinSelectionRequest,
+  MAX_INPUTS,
   MAX_MONEY_SATS,
   P2WPKH_INPUT_VBYTES,
   SelectableUtxo,
   compareUtxos,
+  estimateVsize,
   selectCoins,
 } from './coin-selection';
 import { FEE_RATE_CHOICES, FeeRates, MAX_FEE_RATE_SAT_PER_VB, feeRatesFromEstimates } from './fee-estimates';
@@ -123,55 +125,121 @@ export function storedEstimates(estimates: unknown): Map<number, number> {
 export type BudgetedUtxo = SelectableUtxo & { previousBytes: number };
 
 /**
+ * The UTXOs a fixed amount leaves out, by the rule prepare always had: select largest value first; while the previous
+ * transactions of the selected inputs exceed `budget`, leave out the selected input with the largest one (the first
+ * of equals) and select again. Selecting again only extends the selection with the next UTXOs in value order (the
+ * inputs before it could not pay without the one left out), so this keeps the selection and its byte sum and walks
+ * the UTXOs once: at most `ordered.length` additions and as many removals, each removal a scan of at most
+ * {@link MAX_INPUTS} selected inputs. `ordered` holds the economical UTXOs in the order of {@link selectCoins}. When
+ * the UTXOs run out or the selection would need more than MAX_INPUTS inputs, the UTXOs left out so far are answered
+ * and the selection gives its own answer.
+ */
+function leftOutByLargestPrevious(
+  ordered: readonly BudgetedUtxo[],
+  request: Omit<CoinSelectionRequest, 'utxos'> & { amount: number },
+  budget: number,
+): Set<SelectableUtxo> {
+  const leftOut = new Set<SelectableUtxo>();
+  if (request.amount < request.destinationDust) {
+    // The selection refuses the amount before it selects anything.
+    return leftOut;
+  }
+  const selected: BudgetedUtxo[] = [];
+  let next = 0;
+  let total = 0;
+  let bytes = 0;
+  for (;;) {
+    while (
+      total <
+      request.amount + estimateVsize(selected.length, [request.destinationScriptLength]) * request.feeRate
+    ) {
+      if (next === ordered.length || selected.length === MAX_INPUTS) {
+        return leftOut;
+      }
+      const utxo = ordered[next++];
+      selected.push(utxo);
+      total += utxo.value;
+      bytes += utxo.previousBytes;
+    }
+    if (bytes <= budget) {
+      return leftOut;
+    }
+    let heaviest = 0;
+    for (let index = 1; index < selected.length; index++) {
+      if (selected[index].previousBytes > selected[heaviest].previousBytes) {
+        heaviest = index;
+      }
+    }
+    const [removed] = selected.splice(heaviest, 1);
+    leftOut.add(removed);
+    total -= removed.value;
+    bytes -= removed.previousBytes;
+  }
+}
+
+/** The UTXOs one pass, lightest previous transaction first, leaves out because they do not fit the rest of `budget`. */
+function leftOutByLightestFirst(ordered: readonly BudgetedUtxo[], budget: number): Set<SelectableUtxo> {
+  const leftOut = new Set<SelectableUtxo>();
+  let remaining = budget;
+  for (const utxo of [...ordered].sort((a, b) => a.previousBytes - b.previousBytes || compareUtxos(a, b))) {
+    if (utxo.previousBytes <= remaining) {
+      remaining -= utxo.previousBytes;
+    } else {
+      leftOut.add(utxo);
+    }
+  }
+  return leftOut;
+}
+
+/**
  * Coin selection within the bound on the previous transactions the PSBT carries (`nonWitnessUtxo`, one copy per
- * input): a pass over the UTXOs keeps each one whose previous transaction fits the rest of `budget` and leaves out
- * (`oversized`) each one that does not, then {@link selectCoins} runs once on the kept ones. `"max"` takes the lightest
- * previous transactions first, so it spends as many UTXOs as fit. A fixed amount goes largest value first, like the
- * selection; when that fails after a UTXO was left out (large UTXOs with heavy previous transactions can use up the
- * budget), a second pass takes the lightest previous transactions first, so heavy transactions never keep light UTXOs
- * from paying. A fixed amount counts only the UTXOs left out before its last input. UTXOs that are uneconomical at the
- * fee rate are never spent and use no budget. When the last selection fails (422) after a UTXO was left out, the answer
- * is 422 `PsbtTooLarge`. The work is at most two sorts, passes, and selections, whatever the UTXOs are.
+ * input), with bounded work: {@link selectCoins} runs at most twice, on the UTXOs that are not left out (`oversized`).
+ *
+ * - A fixed amount first leaves out what prepare always left out (largest previous transaction of the selection first,
+ *   {@link leftOutByLargestPrevious}), in one walk instead of one selection per UTXO left out, so it pays whenever
+ *   that rule paid, with the same inputs. When that selection fails after a UTXO was left out, one pass that keeps the
+ *   lightest previous transactions first ({@link leftOutByLightestFirst}) gives a second chance; the inputs of a
+ *   payment then count only the UTXOs left out before its last input.
+ * - `"max"` makes the lightest-first pass only, so it spends as many UTXOs as fit.
+ *
+ * UTXOs that are uneconomical at the fee rate are never spent and use no budget. When the last selection fails (422)
+ * after a UTXO was left out, the answer is 422 `PsbtTooLarge`.
  */
 export function selectWithinPreviousBytes(
   utxos: readonly BudgetedUtxo[],
   request: Omit<CoinSelectionRequest, 'utxos'>,
   budget: number = MAX_PREVIOUS_TRANSACTIONS_BYTES,
 ): { selection: CoinSelection; oversized: number } {
-  const economical = (utxo: SelectableUtxo) => utxo.value > P2WPKH_INPUT_VBYTES * request.feeRate;
-  const lightestFirst = (a: BudgetedUtxo, b: BudgetedUtxo) => a.previousBytes - b.previousBytes || compareUtxos(a, b);
-  const max = request.amount === 'max';
+  const ordered = utxos.filter((utxo) => utxo.value > P2WPKH_INPUT_VBYTES * request.feeRate).sort(compareUtxos);
 
-  /** One pass in `compare` order and one selection; undefined when it fails (422) after a UTXO was left out. */
-  const attempt = (compare: (a: BudgetedUtxo, b: BudgetedUtxo) => number) => {
-    const kept: SelectableUtxo[] = utxos.filter((utxo) => !economical(utxo));
-    const skipped: SelectableUtxo[] = [];
-    let remaining = budget;
-    for (const utxo of utxos.filter(economical).sort(compare)) {
-      if (utxo.previousBytes <= remaining) {
-        remaining -= utxo.previousBytes;
-        kept.push(utxo);
-      } else {
-        skipped.push(utxo);
-      }
-    }
+  /** One selection without `leftOut`; undefined when it fails (422) after a UTXO was left out. */
+  const attempt = (leftOut: Set<SelectableUtxo>) => {
     try {
-      return { selection: selectCoins({ ...request, utxos: kept }), skipped };
+      return selectCoins({ ...request, utxos: utxos.filter((utxo) => !leftOut.has(utxo)) });
     } catch (error) {
-      if (skipped.length > 0 && error instanceof HttpException && error.getStatus() === 422) {
+      if (leftOut.size > 0 && error instanceof HttpException && error.getStatus() === 422) {
         return undefined;
       }
       throw error;
     }
   };
 
-  const result = (max ? undefined : attempt(compareUtxos)) ?? attempt(lightestFirst);
-  if (!result) {
+  const amount = request.amount;
+  if (amount !== 'max') {
+    const largest = leftOutByLargestPrevious(ordered, { ...request, amount }, budget);
+    const selection = attempt(largest);
+    if (selection) {
+      return { selection, oversized: largest.size };
+    }
+  }
+  const lightest = leftOutByLightestFirst(ordered, budget);
+  const selection = attempt(lightest);
+  if (!selection) {
     throw walletError(422, 'PsbtTooLarge');
   }
-  const { selection, skipped } = result;
   const last = selection.inputs[selection.inputs.length - 1];
-  const oversized = max ? skipped.length : skipped.filter((utxo) => compareUtxos(utxo, last) < 0).length;
+  const oversized =
+    amount === 'max' ? lightest.size : [...lightest].filter((utxo) => compareUtxos(utxo, last) < 0).length;
   return { selection, oversized };
 }
 

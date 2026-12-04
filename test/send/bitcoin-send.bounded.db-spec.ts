@@ -119,7 +119,7 @@ describe('prepare under the spend lock (Postgres, role wallet_api)', () => {
         { status: 422, code: 'PsbtTooLarge' },
       );
       const refusedMs = Date.now() - started;
-      // Largest value first, then lightest previous transactions first: two selections.
+      // Leaving out the largest previous transactions (one walk), then lightest first: two selections.
       expect(selections).toHaveBeenCalledTimes(2);
       expect(reads).toEqual([MAX_SPENDABLE_OUTPUTS_READ]);
 

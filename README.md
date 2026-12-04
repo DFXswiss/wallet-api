@@ -584,7 +584,7 @@ spends are not used, and neither are the inputs of an unexpired, unsubmitted pre
 transaction that is `queued` or `broadcast`: reading the free outputs and storing the prepared payment happen in one
 database transaction under a lock per blockchain, so two prepares never spend the same output. Since every prepare and
 submit of the blockchain waits for that lock, the work under it is bounded: prepare reads at most the 1,000 free
-outputs of largest value (of the requested confirmation state), selects in at most two passes over them, and reads only the
+outputs of largest value (of the requested confirmation state), selects at most twice over them, and reads only the
 previous transactions of the selected inputs. A wallet with more outputs prepares from its 1,000 largest, `"max"`
 included, and `uneconomicalUtxos` counts among them. A prepare or submit that does not get the lock within 5 seconds
 answers 503 `SpendLockBusy` with `Retry-After: 5` and stores nothing.
@@ -594,13 +594,13 @@ pay exactly the output's value to the wallet address's script; else 409 `Account
 the middle of an update). The PSBT carries a copy of a previous transaction, without witness data, for every input
 that spends it. These copies may add up to 600,000 bytes, which keeps a signed PSBT of up to 200 inputs within the
 `psbt` limit of `submit` (1,000,000 base64 characters). The size of each previous transaction is read with its
-output, and one pass leaves out every output whose previous transaction does not fit what is left of the 600,000
-bytes; the selection then runs once on the outputs kept. `"max"` goes from the smallest previous transaction up (among
-equal ones, the larger value first), so it spends as many outputs as fit. A fixed amount goes largest value first, like
-the selection; when the outputs kept cannot pay it after one was left out, a second pass goes from the smallest
-previous transaction up, so large outputs from large transactions never keep the small ones from paying. Prepare does
-at most two such passes. `oversizedUtxos` counts the outputs left out (for a fixed amount, those left out before its
-last input).
+output. For a fixed amount, while the selected inputs exceed this, the input with the largest previous transaction is
+left out and the selection goes on with the next outputs by value; this walks the outputs once, so it costs one
+selection however many outputs it leaves out. When the outputs kept that way cannot pay the amount, one more pass keeps
+outputs from the smallest previous transaction up as long as they fit, and the selection runs once more on them.
+`"max"` makes only that pass (among equal previous transactions, the larger value first), so it spends as many outputs
+as fit. Prepare selects at most twice. `oversizedUtxos` counts the outputs left out (after the second pass for a fixed
+amount, those left out before its last input).
 
 So anyone who pays a wallet from large transactions cannot block it: `"max"` spends every UTXO that can be used, and a
 fixed amount uses others when they suffice. When the UTXOs that can be used cannot pay the amount, the answer is 422
