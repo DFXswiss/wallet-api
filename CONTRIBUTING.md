@@ -120,8 +120,9 @@ arrive only after that approval.
 
 One-time step at the release of this setup: the default branch is `main`, and GitHub runs a `workflow_run` workflow,
 `issue_comment` and `schedule` only from the default branch. So `main-pr-status.yml` and the guard's trigger on
-"a38 pr event" take effect only once the change is released to `main`. Until then the guard reacts only to comments and
-the schedule (its old `pull_request_target` trigger on `main` fails at start), and the old checks "Release PR from the
+"a38 pr event" take effect only once the change is released to `main`. Until then the guard reacts to comments, the
+schedule, manual dispatch and finished runs of Wallet API CI, but not to "a38 pr event" (its old `pull_request_target`
+trigger on `main` fails at start), and the old checks "Release PR from the
 bot" and "Main only from develop" on `main` fail at start as well. The release pull request that carries the change can
 therefore get the two statuses from no workflow. For that one release pull request an admin checks its author
 (`github-actions[bot]`) and head (`DFXswiss/wallet-api@develop`) and either sets the two commit statuses "Release PR from
