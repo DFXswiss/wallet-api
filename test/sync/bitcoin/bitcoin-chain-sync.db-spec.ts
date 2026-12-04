@@ -1435,7 +1435,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         // One timeout at most, whatever the number of slow addresses: each run reads one slow address, and the probe
         // connection is dropped once per run (counted, not timed). The wall clock only guards against waiting for
-        // every slow address in turn, which would take at least 8 timeouts; the bound leaves slow CI runners room.
+        // every slow address in turn, which would take at least 8 timeouts.
         expect(Date.now() - started).toBeLessThan(slowHashes.length * TIMEOUT);
         expect(slowHashes.reduce((sum, hash) => sum + historyReads(hash), 0)).toBe(run);
         await until(() => probeConnection.connected);
@@ -1453,6 +1453,30 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect(quarantined).toHaveLength(3);
       // A timeout pauses an address much longer than a refused answer.
       expect(await pauseSeconds(quarantined[0].address)).toBeCloseTo(QUARANTINE_TIMEOUT_SECONDS, -1);
+    });
+
+    it('ends the probe pass on its timeout even when the probe is connected again before the failure is booked', async () => {
+      await connectAll();
+      const slowHashes = Array.from({ length: 3 }, (_, index) => hashOf(0, index));
+      await insertAddresses(...slowHashes.map((_, index) => account.address(0, index)));
+      slow(...slowHashes);
+      // The control request of the failure answers only after the probe has reconnected (backoff 10 ms).
+      const control = mock.handlers['blockchain.transaction.id_from_pos'];
+      mock.handlers['blockchain.transaction.id_from_pos'] = (params, socket) =>
+        new Promise((resolve) => setTimeout(() => resolve(control(params, socket)), TIMEOUT / 2));
+      await expect(split.syncAddresses()).resolves.toBeUndefined();
+      expect(probeConnection.connected).toBe(true);
+      expect(slowHashes.reduce((sum, hash) => sum + historyReads(hash), 0)).toBe(1);
+      expect(disconnects('probe')).toBe(1);
+    });
+
+    it('leaves the addresses on probation for a later run while the probe connection is down', async () => {
+      await connectAll();
+      await probeConnection.stop();
+      await insertAddresses(account.address(0, 0));
+      await expect(split.syncAddresses()).resolves.toBeUndefined();
+      expect(historyReads(hashOf(0, 0))).toBe(0);
+      expect(await watched(account.address(0, 0))).toMatchObject({ synced_at: null });
     });
 
     it('subscribes an address synced on probation when the connection is lost later in its batch', async () => {

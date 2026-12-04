@@ -21,7 +21,7 @@ import {
 } from '../../bitcoin/chain/wallet-descriptor';
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
 import type { HealthCheck } from '../health-server';
-import { ElectrumDisconnectedError } from './electrum-client';
+import { ElectrumDisconnectedError, ElectrumTimeoutError } from './electrum-client';
 
 /** The part of the Electrum connection the sync uses. */
 export type ElectrumApi = {
@@ -50,6 +50,12 @@ export const REQUEST_CURSOR_MARGIN_MS = 5 * 60 * 1000;
 
 /** A requested address whose history is longer than {@link MAX_REQUESTED_ADDRESS_HISTORY}. */
 class HistoryTooLong extends Error {}
+
+/**
+ * An address read that timed out: the timeout closed its connection, which may be open again by the time the failure
+ * is booked, so the pass ends on the timeout itself.
+ */
+const TIMED_OUT = Symbol('timed out');
 
 export type ChainSyncSettings = { gapLimit: number; reorgDepth: number; maxIndexLag: number };
 
@@ -625,12 +631,13 @@ export class BitcoinChainSync {
     const everyRequestedRead = requested.rows.every((row) =>
       this.addressElectrum.isSubscribed(row.scripthash as string),
     );
-    const used = await this.syncRows(changed, this.addressElectrum);
-    if (everyRequestedRead && this.addressElectrum.connected) {
+    const { used, cut } = await this.syncRows(changed, this.addressElectrum);
+    if (everyRequestedRead && !cut && this.addressElectrum.connected) {
       // Every requested row was subscribed and read in this pass (a read that failed put the row into quarantine, out of
       // the confirmed addresses); later passes look at newer requests only, with a margin for requests whose
       // transaction started earlier but committed later. When a requested row was left out, or a timeout closed the
-      // connection, the cursor stays and the same requests are looked at again, however long that takes.
+      // connection (also when it is open again by now), the cursor stays and the same requests are looked at again,
+      // however long that takes.
       this.requestCursor = new Date(requested.now.getTime() - REQUEST_CURSOR_MARGIN_MS);
     }
     return used;
@@ -638,7 +645,7 @@ export class BitcoinChainSync {
 
   /**
    * Addresses on probation (never synced, or failed and out of quarantine), at most `PROBE_BATCH`, one after the other
-   * on the probe connection; a timeout closes it and ends the pass. An address that syncs is confirmed and subscribed
+   * on the probe connection; a timeout closes it and ends the pass, also when it reconnects meanwhile. An address that syncs is confirmed and subscribed
    * on the address connection. An address that is no address of this network is marked as an error
    * and left out; it never stops the others.
    */
@@ -664,7 +671,7 @@ export class BitcoinChainSync {
       rows.push(row);
     }
     const synced: string[] = [];
-    const used = await this.syncRows(rows, this.probeElectrum, (row) => synced.push(row.scripthash as string));
+    const { used } = await this.syncRows(rows, this.probeElectrum, (row) => synced.push(row.scripthash as string));
     // Each alone, so a failure is the address's own; a status that differs from the stored one is read again by the
     // next pass.
     for (const hash of synced) {
@@ -673,20 +680,31 @@ export class BitcoinChainSync {
     return used;
   }
 
-  /** Syncs the rows one after the other until the connection is gone; answers whether a descriptor address is used. */
+  /**
+   * Syncs the rows one after the other until a read times out or the connection is gone; answers whether a descriptor
+   * address is used, and whether rows were left for the next run (`cut`).
+   */
   private async syncRows(
     rows: readonly WatchedAddress[],
     electrum: ElectrumApi,
     synced: (row: WatchedAddress) => void = () => undefined,
-  ): Promise<boolean> {
+  ): Promise<{ used: boolean; cut: boolean }> {
     let ok = 0;
     let descriptorUsed = false;
+    let cut = false;
     for (const row of rows) {
       if (!electrum.connected) {
-        // A timeout closed it; the rest waits for the next run.
+        // Lost before this row; the rest waits for the next run.
+        cut = true;
         break;
       }
       const used = await this.syncAddressOrQuarantine(row, electrum);
+      if (used === TIMED_OUT) {
+        // The timeout closed the connection, which may have reconnected while the failure was booked; one timeout per
+        // pass, the rest waits for the next run.
+        cut = true;
+        break;
+      }
       if (used !== undefined) {
         ok++;
         synced(row);
@@ -699,7 +717,7 @@ export class BitcoinChainSync {
       { ...this.labels, result: 'ok' },
       ok,
     );
-    return descriptorUsed;
+    return { used: descriptorUsed, cut };
   }
 
   /**
@@ -709,7 +727,10 @@ export class BitcoinChainSync {
    * connection, a failing server (the control request fails too), and a failing database (`AddressStoreError`) are no
    * failure of the address: they end the run and book nothing on it.
    */
-  private async syncAddressOrQuarantine(row: WatchedAddress, electrum: ElectrumApi): Promise<boolean | undefined> {
+  private async syncAddressOrQuarantine(
+    row: WatchedAddress,
+    electrum: ElectrumApi,
+  ): Promise<boolean | undefined | typeof TIMED_OUT> {
     try {
       return await this.syncAddress(row, electrum);
     } catch (error) {
@@ -727,7 +748,7 @@ export class BitcoinChainSync {
         throw error;
       }
       await this.bookFailure(row.scripthash as string, error as Error);
-      return undefined;
+      return error instanceof ElectrumTimeoutError ? TIMED_OUT : undefined;
     }
   }
 
