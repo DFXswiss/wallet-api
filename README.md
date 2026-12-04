@@ -843,7 +843,17 @@ branch publishes the tag `stg`, and `main` publishes the tag `latest`. The `stag
 `staging` at every new `main` head as a fast-forward and starts the `stg` build for it, including when `staging`
 already points at the head. Every run pushes the commit SHA tag; each run points the channel tag at the image of the
 branch's current head once that image exists;
-a manual run publishes only from the channel's own branch. The image is built for linux/arm64 only.
+a manual run publishes only from the channel's own branch. The publishing jobs run in the GitHub environments
+`development`, `staging` and `production`. These protect the release secrets only once the settings in
+[docs/release-image.md](docs/release-image.md), "GitHub settings of the release workflows", are applied: the
+environments with their branch policy and secrets, the repository secrets deleted, separate credentials per
+environment and branch protection by an admin of this repository, the check of `image-published` per tag by the owner
+of the repository in `DISPATCH_REPO`, and the required claim check by the operator of the image publish endpoint;
+until then the
+`environment:` lines alone protect nothing. Separate credentials keep the `staging` and `development` jobs from
+writing `latest` only once `stg` and `beta` are published to repositories of their own; until then that residual
+stays. The image is built for
+linux/arm64 only.
 The container runs the application's own configuration check before the migrations, then listens. A
 failed check or migration does not listen. Started with the command `sync`, the same image runs the sync service
 instead ([docs/sync-service.md](docs/sync-service.md)): no migrations, no API, health and metrics on port 3001.

@@ -1,3 +1,7 @@
+# Every job that reads a secret or requests an identity token runs in the environment `production`. Its deployment
+# branch policy (main only) and its secrets are GitHub settings; the claims the image publish endpoint requires are
+# settings of that endpoint. Neither is in this file: docs/release-image.md, "GitHub settings of the release
+# workflows". The branch check below stays as a second guard.
 name: wallet-api PRD
 
 on:
@@ -15,6 +19,7 @@ permissions:
 jobs:
   build-and-push:
     name: Build and push Docker image (PRD)
+    environment: production
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
@@ -55,6 +60,7 @@ jobs:
   promote:
     name: Promote channel tag (PRD)
     needs: build-and-push
+    environment: production
     permissions:
       contents: read
       id-token: write
@@ -183,8 +189,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${GH_TOKEN}" ] || [ -z "${DISPATCH_REPO}" ]; then
-            echo "::warning::DISPATCH_TOKEN or DISPATCH_REPO is empty; skipping image-published notification"
-            exit 0
+            echo "::error::DISPATCH_TOKEN or DISPATCH_REPO is missing in this environment; the image-published notification was not sent"
+            exit 1
           fi
           gh api "repos/${DISPATCH_REPO}/dispatches" \
             -f event_type=image-published \
