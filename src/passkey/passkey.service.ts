@@ -32,14 +32,14 @@ import {
 export const CHALLENGE_TTL_SECONDS = 300;
 /**
  * A challenge younger than this is never deleted to make room in a full pool: the WebAuthn timeout of 60 seconds plus
- * a margin, so a ceremony in flight is not displaced.
+ * a margin. A slower ceremony, up to the challenge lifetime, can be displaced while the pool is full.
  */
 export const MIN_EVICTABLE_CHALLENGE_AGE_SECONDS = 90;
 /**
  * Table size of live register challenges of all clients together; a row is a few hundred bytes, so 10,000 rows stay
- * small. At this size a further begin may only replace a challenge older than
- * {@link MIN_EVICTABLE_CHALLENGE_AGE_SECONDS} of a bucket heavier than its own (see `makeRoomInPool`); if there is
- * none, it is refused. Register and authenticate have a pool each, so a registration flood never touches login.
+ * small. At this size a further begin replaces a challenge at least {@link MIN_EVICTABLE_CHALLENGE_AGE_SECONDS} old
+ * (see `makeRoomInPool`); it is refused only when there is none. Register and authenticate have a pool each, so a
+ * registration flood never touches login.
  */
 export const MAX_LIVE_REGISTER_CHALLENGES = 10_000;
 /** Table size of live authenticate challenges of all clients together, apart from registrations; as above. */
@@ -90,22 +90,20 @@ const POOL_BUCKET = 'COALESCE("client_network_key", "client_key")';
 /**
  * Makes room for one challenge of purpose $1 at $2 for a requester in bucket $3 and returns the id it deleted, or no
  * row. It deletes the oldest challenge that expires at or before $4 (so is at least
- * {@link MIN_EVICTABLE_CHALLENGE_AGE_SECONDS} old) of the bucket other than $3 that holds more live challenges of the
- * purpose than $3 does and has such an old one; among those the one with the most live challenges, and on a tie the
- * one with the smallest key. Keys are HMACs under the service's secret, so no client can choose its place in that
- * order.
+ * {@link MIN_EVICTABLE_CHALLENGE_AGE_SECONDS} old) of one bucket that has such an old challenge: another bucket before
+ * the requester's own, which is the last choice; among the others the one with the most live challenges of the
+ * purpose, and on a tie the one with the smallest key. Keys are HMACs under the service's secret, so no client can
+ * choose its place in that order. No row only when no live challenge of the purpose is that old.
  */
 export const POOL_MAKE_ROOM_SQL = `
 WITH "live" AS (
   SELECT "id", "expires_at", ${POOL_BUCKET} AS "bucket" FROM "passkey_challenge"
   WHERE "purpose" = $1 AND "expires_at" > $2
-), "own" AS (
-  SELECT count(*) AS "n" FROM "live" WHERE "bucket" IS NOT DISTINCT FROM $3::text
 ), "victim" AS (
-  SELECT "bucket" FROM "live" WHERE "bucket" IS DISTINCT FROM $3::text
+  SELECT "bucket" FROM "live"
   GROUP BY "bucket"
-  HAVING count(*) > (SELECT "n" FROM "own") AND min("expires_at") <= $4
-  ORDER BY count(*) DESC, "bucket" ASC NULLS LAST
+  HAVING min("expires_at") <= $4
+  ORDER BY ("bucket" IS NOT DISTINCT FROM $3::text) ASC, count(*) DESC, "bucket" ASC NULLS LAST
   LIMIT 1
 ), "evicted" AS (
   DELETE FROM "passkey_challenge" WHERE "id" = (
@@ -449,7 +447,7 @@ export class PasskeyService {
    * client address share one bucket) or {@link MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK} from its network. A register or
    * authenticate challenge is refused once its client has {@link MAX_LIVE_CHALLENGES_PER_CLIENT} live ones or its
    * network {@link MAX_LIVE_CHALLENGES_PER_NETWORK} (without a public client address it skips both). When the pool of
-   * its purpose is full, it replaces an old challenge of a heavier bucket or is refused (`makeRoomInPool`);
+   * its purpose is full, it replaces an old challenge, preferably of the heaviest bucket (`makeRoomInPool`);
    * register and authenticate each have their own pool, so filling one never touches the other.
    */
   private async storeChallenge(
@@ -596,17 +594,21 @@ export class PasskeyService {
 
   /**
    * Keeps the pool of one purpose at its size. Below it only the live challenges of the purpose are counted. At it,
-   * one challenge older than {@link MIN_EVICTABLE_CHALLENGE_AGE_SECONDS} is deleted from a bucket heavier than the
-   * requester's (`bucket`: its network key, else client key, else null for no known client), as
-   * {@link POOL_MAKE_ROOM_SQL} picks it; when there is none, the begin is refused with 429.
+   * one challenge at least {@link MIN_EVICTABLE_CHALLENGE_AGE_SECONDS} old is deleted, as {@link POOL_MAKE_ROOM_SQL}
+   * picks it: from the heaviest other bucket that has one (smallest key on a tie), else from the requester's own
+   * (`bucket`: its network key, else client key, else null for no known client). Only when no live challenge of the
+   * purpose is that old is the begin refused with 429.
    *
-   * A ceremony in flight is therefore never displaced, and whoever fills the pool can only displace old challenges of
-   * buckets heavier than their own. The residual: an attacker who keeps every one of the 10,000 challenges of a pool
-   * younger than 90 seconds, from at least 20 networks and 500 clients within their own limits (about 111 begins per
-   * second, each of which must itself find an old challenge of a heavier bucket to replace), blocks new begins of that
-   * route while this lasts. Cost under the challenge lock: below a full pool only the count of the purpose's live rows
-   * (about 1 ms at 10,000 rows on Postgres 16); at a full pool the statement also groups them by bucket (about 3.5 ms).
-   * The index `IDX_passkey_challenge_pool` serves both once the table is larger than the pools.
+   * A challenge younger than 90 seconds is therefore never displaced; a slower ceremony, up to the 5-minute lifetime,
+   * can be displaced while the pool is full. The residual: an attacker who keeps every one of the 10,000 challenges of
+   * a pool younger than 90 seconds blocks new begins of that route while this lasts. Within the per-client and
+   * per-network limits that needs about 111 begins per second from at least 20 networks and 500 clients, and as many
+   * of its own challenges removed before they turn 90 seconds old, for example about 111 `authenticate/finish` per
+   * second with one registered passkey.
+   *
+   * Cost under the challenge lock: below a full pool only the count of the purpose's live rows (about 1 ms at 10,000
+   * rows on Postgres 16); at a full pool the statement also groups them by bucket (about 3.5 ms). The index
+   * `IDX_passkey_challenge_pool` serves both once the table is larger than the pools.
    */
   private async makeRoomInPool(
     challenges: Repository<PasskeyChallenge>,

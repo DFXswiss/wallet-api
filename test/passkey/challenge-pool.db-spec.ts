@@ -146,6 +146,37 @@ describe('full passkey challenge pools on Postgres', () => {
     120_000,
   );
 
+  it('serves a network that already holds a challenge when the pool is filled thinly', async () => {
+    // 10,000 networks with one old challenge each.
+    await insert('authenticate', MAX_LIVE_AUTHENTICATE_CHALLENGES, old, `'thin-' || lpad(g::text, 5, '0')`);
+    // A retry from a network that already holds a live challenge, twice: each displaces another network's old one.
+    await expect(store('authenticate', 'thin-05000', '00000000-0000-4000-8000-000000000006')).resolves.toBeDefined();
+    await expect(store('authenticate', 'thin-05000', '00000000-0000-4000-8000-000000000007')).resolves.toBeDefined();
+    const counts = await networkCounts('authenticate');
+    // Ties at one challenge go by the smallest key; the requester's own old challenge is kept while others have one.
+    expect(counts['thin-00000']).toBeUndefined();
+    expect(counts['thin-00001']).toBeUndefined();
+    expect(counts['thin-00002']).toBe(1);
+    expect(counts['thin-05000']).toBe(3);
+  }, 120_000);
+
+  it('replaces the requester own old challenge as the last choice, and refuses only when nothing is old', async () => {
+    // The requester's network holds the only old challenges; every other network's are young.
+    await insert('authenticate', 400, old, `'own'`);
+    await insert('authenticate', MAX_LIVE_AUTHENTICATE_CHALLENGES - 400, 10, `'young-' || lpad((g / 2)::text, 4, '0')`);
+    await expect(store('authenticate', 'own', '00000000-0000-4000-8000-000000000008')).resolves.toBeDefined();
+    expect(await source.query(`SELECT 1 FROM "passkey_challenge" WHERE "challenge" = 'own-0'`)).toHaveLength(0);
+    expect((await networkCounts('authenticate')).own).toBe(400);
+    // Once no challenge is old, nothing may be displaced.
+    await source.query(
+      `UPDATE "passkey_challenge" SET "expires_at" = now() + make_interval(secs => $1) WHERE "client_network_key" = 'own'`,
+      [CHALLENGE_TTL_SECONDS - 10],
+    );
+    await expect(store('authenticate', 'other', '00000000-0000-4000-8000-000000000009')).rejects.toMatchObject({
+      status: 429,
+    });
+  }, 120_000);
+
   it('has the index the full-pool statement groups by', async () => {
     const [index] = await source.query(
       `SELECT indexdef FROM pg_indexes WHERE indexname = 'IDX_passkey_challenge_pool'`,

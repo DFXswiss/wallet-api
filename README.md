@@ -304,17 +304,20 @@ devices, which then share these 500; one of them needs 500 begins within 5 minut
 network.
 
 Register and authenticate each have a pool of 10,000 live challenges, so a flood of registrations never touches login.
-A begin at a full pool makes room by deleting one challenge of its route, if one qualifies, and answers 429 otherwise.
-It is the oldest challenge that is at least 90 seconds old (the WebAuthn timeout of 60 seconds plus a margin) in the
-bucket that holds more live challenges of the route than the requester's own bucket, has such an old challenge, and
-of those holds the most; on a tie, the bucket with the smallest key. A bucket is the network key, else the client
-key, else all requests without a client address together; the keys are HMACs under the service's secret, so no
-client can choose its place in that order. A ceremony in flight is never displaced, and a flood only displaces old
-challenges of buckets heavier than its own. The pool size stays the bound on the table size.
+A begin at a full pool makes room by deleting the oldest challenge of its route that is at least 90 seconds old (the
+WebAuthn timeout of 60 seconds plus a margin) from one bucket that has such a challenge: the bucket with the most live
+challenges of the route, on a tie the one with the smallest key, and the requester's own bucket only when no other
+has one. A bucket is the network key, else the client key, else all requests without a client address together; the
+keys are HMACs under the service's secret, so no client can choose its place in that order. The begin answers 429
+only when no live challenge of the route is 90 seconds old. A challenge younger than 90 seconds is never displaced; a
+slower ceremony, up to the 5-minute lifetime, can be displaced while the pool is full. The pool size stays the bound
+on the table size.
 
 The residual: an attacker who keeps all 10,000 challenges of a pool younger than 90 seconds blocks new begins of that
-route while this lasts. Within the per-client and per-network limits that needs at least 20 networks and 500 clients
-sending about 111 begins per second, each of which must itself find an old challenge of a heavier bucket to replace.
+route while this lasts, and a slower ceremony of a user can lose its challenge while the pool is full. Within the
+per-client and per-network limits, keeping the pool young needs about 111 begins per second from at least 20 networks
+and 500 clients, and as many of the attacker's own challenges removed before they turn 90 seconds old, for example
+about 111 `authenticate/finish` per second with one registered passkey.
 The cost under the challenge lock: below a full pool a begin only counts the live challenges of its route (about 1 ms
 at 10,000 rows on Postgres 16); at a full pool one statement also groups them by bucket (about 3.5 ms). The index
 `IDX_passkey_challenge_pool` on purpose, bucket and expiry serves both once the table is larger than the pools.

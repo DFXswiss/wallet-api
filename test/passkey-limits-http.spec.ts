@@ -109,15 +109,16 @@ function memoryChallenges() {
       expect(sql).toBe(POOL_MAKE_ROOM_SQL);
       const bucketOf = (row: Row) => row.clientNetworkKey ?? row.clientKey ?? null;
       const live = rows.filter((row) => row.purpose === purpose && row.expiresAt > now);
-      const own = live.filter((row) => bucketOf(row) === bucket).length;
       const groups = new Map<string | null, Row[]>();
-      for (const row of live.filter((candidate) => bucketOf(candidate) !== bucket)) {
+      for (const row of live) {
         groups.set(bucketOf(row), [...(groups.get(bucketOf(row)) ?? []), row]);
       }
+      // Other buckets before the requester's own, then the most live challenges, then the smallest key.
       const [victim] = [...groups.entries()]
-        .filter(([, members]) => members.length > own && members.some((row) => row.expiresAt <= evictableUntil))
+        .filter(([, members]) => members.some((row) => row.expiresAt <= evictableUntil))
         .sort(
           ([leftKey, left], [rightKey, right]) =>
+            Number(leftKey === bucket) - Number(rightKey === bucket) ||
             right.length - left.length ||
             (leftKey === null ? 1 : rightKey === null ? -1 : leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0),
         );
