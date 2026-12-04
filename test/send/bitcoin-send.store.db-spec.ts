@@ -11,6 +11,7 @@ import {
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { DatabaseListener, pgListenClient } from '../../src/sync/database-listener';
 import { SyncMetrics } from '../../src/sync/metrics';
+import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
 
@@ -379,8 +380,8 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     const descriptor = async (account: string | null, key: string) =>
       (
         await owner.query(
-          `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor") VALUES ($1, $2, $3)
-           RETURNING "id"`,
+          `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+           VALUES ($1, $2, $3, ${fixtureAccountKeySql('$3')}) RETURNING "id"`,
           [REGTEST, account, `wpkh([00000000/84h/1h/0h]${key}/<0;1>/*)`],
         )
       )[0].id as string;
