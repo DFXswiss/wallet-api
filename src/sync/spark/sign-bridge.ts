@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import { SPARK_IDENTITY_PROOF_TITLE } from '../../spark/spark-session';
 import type { Queryable } from '../database';
 import { decodeSparkValue, encodeSparkValue } from './spark-codec';
@@ -212,6 +213,66 @@ export const IDENTITY_KEY_REFUSAL = 'identity-key';
 /** The refusal code of a request whose bytes to sign are no bytes the proxy can check. */
 export const NOT_BYTES_REFUSAL = 'not-bytes';
 
+/** The refusal code of a request whose arguments are no plain data the proxy can copy (`plainSignerArgs`). */
+export const NOT_PLAIN_REFUSAL = 'not-plain';
+
+const notPlain = () => new SignRefusedError(NOT_PLAIN_REFUSAL);
+
+function plainValue(value: unknown, ancestors: readonly object[]): unknown {
+  if (value === null || ['string', 'number', 'boolean', 'bigint', 'undefined'].includes(typeof value)) {
+    return value;
+  }
+  // A function (also a `toJSON`), a symbol, a Proxy (its traps could answer differently on every read) or a cycle.
+  if (typeof value !== 'object' || types.isProxy(value) || ancestors.includes(value)) {
+    throw notPlain();
+  }
+  if (types.isUint8Array(value)) {
+    // Copies the bytes from the internal slots; nothing of the object (getters, overridden methods) is called.
+    return new Uint8Array(value);
+  }
+  const inner = [...ancestors, value];
+  // Reads every own property once, as a descriptor: no getter runs, and a getter or setter is refused.
+  const descriptors = Object.getOwnPropertyDescriptors(value) as Record<string, PropertyDescriptor>;
+  const read = (descriptor: PropertyDescriptor | undefined): unknown => {
+    if (descriptor === undefined) {
+      return undefined;
+    }
+    if (descriptor.get !== undefined || descriptor.set !== undefined) {
+      throw notPlain();
+    }
+    return plainValue(descriptor.value, inner);
+  };
+  if (Array.isArray(value)) {
+    // The indices only, into a fresh array: an own `map`, a subclass's methods and any other property are left behind.
+    const length = descriptors.length.value as number;
+    return Array.from({ length }, (_, index) => read(descriptors[String(index)]));
+  }
+  const prototype = Object.getPrototypeOf(value) as unknown;
+  if (prototype !== Object.prototype && prototype !== null) {
+    throw notPlain();
+  }
+  const copy: Record<string, unknown> = {};
+  for (const [key, descriptor] of Object.entries(descriptors)) {
+    if (descriptor.enumerable) {
+      copy[key] = read(descriptor);
+    }
+  }
+  return copy;
+}
+
+/**
+ * A copy of signer arguments as plain data, read once: bytes (`Uint8Array`, also a `Buffer`) as a fresh `Uint8Array`,
+ * arrays as fresh arrays of their indices, plain objects (prototype `Object.prototype` or null) as fresh objects of
+ * their own enumerable data properties, and strings, numbers, booleans, bigints, null and undefined as they are. A
+ * Proxy, a getter or setter, a function (also a `toJSON`), a symbol, an object of another class and a cycle are
+ * refused (`not-plain`). The proxy checks this copy and forwards exactly this copy, so the bytes it checked are the
+ * bytes the sign request carries: an argument cannot answer one read with harmless bytes and the next with a proof
+ * text. SDK 0.28.3 passes its signers only such plain data (`ExternalSparkSigner`, `ExternalBreezSigner`).
+ */
+export function plainSignerArgs(args: readonly unknown[]): unknown[] {
+  return plainValue(Array.from(args), []) as unknown[];
+}
+
 /**
  * The bytes of `value` when it is a `Uint8Array` (also a `Buffer`) or an array of integers 0 to 255, the two forms in
  * which the SDK passes bytes; `undefined` for anything else (an array-like object, a string, a number array with other
@@ -314,7 +375,7 @@ export function proxySigners(
   identityPublicKey: string,
   job: () => SignJob,
 ): { breez: SdkSignerObject; spark: SdkSignerObject } {
-  const leafKeys = new Map<string, unknown>();
+  const leafKeys = new Map<unknown, unknown>();
   const jobOf = (method: string) => (method === LOGIN_METHOD ? SESSION_JOB : job());
   const spark: SdkSignerObject = {
     isRemote: () => true,
@@ -329,16 +390,22 @@ export function proxySigners(
   // in that scheme (`signMessage`, `signAuthenticationChallenge`, and the `userStatement` of
   // `prepareStaticDepositClaim`, `startStaticDepositRefund` and `startWatchtowerExitRecovery`) is forwarded only when
   // those bytes are a `Uint8Array` or an array of integers 0 to 255 without the title: bytes in any other form are
-  // refused (`not-bytes`, fail closed), bytes with the title anywhere are refused (`identity-proof`). A Breez signer
+  // refused (`not-bytes`, fail closed), bytes with the title anywhere are refused (`identity-proof`). Every check runs
+  // on the plain-data copy of the arguments that is then forwarded (`plainSignerArgs`); arguments that are no plain
+  // data (a Proxy, a getter, a `toJSON`, an object of another class) are refused (`not-plain`). A Breez signer
   // call that signs a caller-chosen digest is forwarded only on a strict child path (`isChildKeyPath`): the root is
   // refused (`identity-key`), any other path or value (`not-path`, fail closed). Of the other calls (SDK 0.28.3),
   // `prepareTransfer` signs with the identity key in that scheme only over payloads that cannot equal a proof text
   // (`IDENTITY_ECDSA_BYTES`); `signSparkInvoice` and `prepareTokenTransaction` sign with it only in Schnorr form, which
-  // no ECDSA proof accepts; all others sign with leaf, deposit or FROST keys. So the sync service can never ask a device
-  // to bind its identity to another account.
+  // no ECDSA proof accepts; all others sign with leaf, deposit or FROST keys. So no sign request the proxy writes asks
+  // the device, signing what the request carries, for a signature that verifies as an identity proof; the device
+  // applies the same refusals itself (docs/spark-spike.md, section 9).
+  // Every call is checked and forwarded as one plain-data copy of its arguments (`plainSignerArgs`), never as the
+  // caller's objects, which could answer the encoding of the sign request differently than the check.
   for (const method of SPARK_SIGNER_METHODS) {
     const proofBytes = IDENTITY_ECDSA_BYTES[method];
-    spark[method] = async (...args: unknown[]) => {
+    spark[method] = async (...callerArgs: unknown[]) => {
+      const args = plainSignerArgs(callerArgs);
       if (proofBytes) {
         const bytes = signerBytes(proofBytes(args));
         if (bytes === undefined) {
@@ -351,19 +418,22 @@ export function proxySigners(
       return bridge.call(accountId, jobOf(method), 'spark', method, args);
     };
   }
-  spark.getPublicKeyForLeaf = async (leaf: { id: string }) => {
-    const cached = leafKeys.get(leaf.id);
+  spark.getPublicKeyForLeaf = async (...callerArgs: unknown[]) => {
+    const args = plainSignerArgs(callerArgs);
+    const leafId = (Object(args[0]) as { id?: unknown }).id;
+    const cached = leafKeys.get(leafId);
     if (cached !== undefined) {
       return cached;
     }
-    const key = await bridge.call(accountId, job(), 'spark', 'getPublicKeyForLeaf', [leaf]);
-    leafKeys.set(leaf.id, key);
+    const key = await bridge.call(accountId, job(), 'spark', 'getPublicKeyForLeaf', args);
+    leafKeys.set(leafId, key);
     return key;
   };
   const breez: SdkSignerObject = {};
   for (const method of BREEZ_SIGNER_METHODS) {
     const signsDigest = DIGEST_SIGNERS.has(method);
-    breez[method] = async (...args: unknown[]) => {
+    breez[method] = async (...callerArgs: unknown[]) => {
+      const args = plainSignerArgs(callerArgs);
       const refusal = signsDigest ? digestPathRefusal(args[1]) : undefined;
       if (refusal) {
         throw new SignRefusedError(refusal);

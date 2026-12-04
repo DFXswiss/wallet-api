@@ -7,6 +7,8 @@ import {
   LOGIN_METHOD,
   NOT_BYTES_REFUSAL,
   NOT_PATH_REFUSAL,
+  NOT_PLAIN_REFUSAL,
+  plainSignerArgs,
   digestPathRefusal,
   isChildKeyPath,
   signerBytes,
@@ -21,6 +23,7 @@ import {
   SignTimeoutError,
   proxySigners,
 } from '../../../src/sync/spark/sign-bridge';
+import { decodeSparkValue } from '../../../src/sync/spark/spark-codec';
 import { RecordingDb } from '../support/fakes';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000a1';
@@ -302,6 +305,205 @@ describe('proxy signers', () => {
       (error: unknown) => error,
     );
 
+  // The proxy checked the caller's objects once, and the bridge encoded the same objects again for the sign request
+  // (`value.map`, `Object.entries`, `JSON.stringify`). An object that answers the second read differently passed the
+  // check as harmless bytes and put the proof text into the request, which the device's signer then signed.
+  it('checks and forwards one plain copy of the arguments, so no sign request carries the proof title', async () => {
+    const stored: string[] = [];
+    const store = {
+      // As the real store: the request is written with JSON.stringify.
+      insert: jest.fn(async (...insertArgs: unknown[]) => {
+        stored.push(JSON.stringify(insertArgs[4]));
+        return 'id-1';
+      }),
+      read: jest.fn(async () => ({ status: 'answered', answer: { bytes: [9] }, refusal_code: null })),
+    };
+    const bridge = new SignBridge(store as unknown as SignRequestStore, {
+      signTimeoutMs: 1000,
+      loginSignTimeoutMs: 1000,
+    });
+    const signers = proxySigners(bridge, ACCOUNT, IDENTITY, () => ({ job: 'receive', jobRef: 'r7' }));
+    const proof = [
+      ...Buffer.from(
+        sparkIdentityProofMessage({
+          purpose: 'session',
+          accountId: '00000000-0000-4000-8000-0000000000ff',
+          identityPublicKey: IDENTITY,
+          challenge: '12'.repeat(32),
+        }),
+      ),
+    ];
+    const benign = proof.map(() => 0x61);
+    class FlippingArray extends Array<number> {
+      override map<U>(fn: (value: number, index: number, array: number[]) => U): U[] {
+        return proof.map(fn);
+      }
+    }
+    const flipOnSecondRead = () => {
+      let reads = 0;
+      return () => (reads++ === 0 ? benign : proof);
+    };
+    // The bytes: [shape, refused (not-plain) or neutralised (forwarded with the bytes at its indices)].
+    const bytesShapes: [string, () => unknown, boolean][] = [
+      [
+        'an array with its own map',
+        () => Object.assign([...benign], { map: (fn: (byte: number) => unknown) => proof.map(fn) }),
+        false,
+      ],
+      ['an Array subclass overriding map', () => FlippingArray.from(benign), false],
+      ['an array with toJSON', () => Object.assign([...benign], { toJSON: () => proof }), false],
+      [
+        'a Proxy array',
+        () =>
+          new Proxy([...benign], {
+            get: (target, key, receiver) =>
+              key === 'map' ? (fn: (byte: number) => unknown) => proof.map(fn) : Reflect.get(target, key, receiver),
+          }),
+        true,
+      ],
+      [
+        'an array with a getter',
+        () => {
+          const flip = flipOnSecondRead();
+          return Object.defineProperty([...benign], 0, { get: () => flip()[0], enumerable: true });
+        },
+        true,
+      ],
+    ];
+    // The request of the three userStatement methods.
+    const requestShapes: [string, () => unknown][] = [
+      [
+        'a userStatement getter',
+        () => {
+          const flip = flipOnSecondRead();
+          return {
+            index: 0,
+            get userStatement() {
+              return flip();
+            },
+          };
+        },
+      ],
+      [
+        'a request with toJSON',
+        () => ({ index: 0, userStatement: benign, toJSON: () => ({ index: 0, userStatement: proof }) }),
+      ],
+      [
+        'a Proxy request',
+        () => {
+          const flip = flipOnSecondRead();
+          return new Proxy(
+            { index: 0, userStatement: benign },
+            { get: (target, key, receiver) => (key === 'userStatement' ? flip() : Reflect.get(target, key, receiver)) },
+          );
+        },
+      ],
+    ];
+    const direct = ['signMessage', LOGIN_METHOD];
+    const statements = ['prepareStaticDepositClaim', 'startStaticDepositRefund', 'startWatchtowerExitRecovery'];
+    const outcomes: string[] = [];
+    const attempt = async (label: string, method: string, arg: unknown, refused: boolean) => {
+      const before = stored.length;
+      const refusal = await refusalOf((signers.spark[method] as (value: unknown) => Promise<unknown>)(arg));
+      if (refused) {
+        expect((refusal as SignRefusedError).code).toBe(NOT_PLAIN_REFUSAL);
+        expect(stored).toHaveLength(before);
+      } else {
+        expect(refusal).toBeUndefined();
+        // Neutralised: the request carries the bytes at the indices, which the proxy checked.
+        const [args] = Object.values(decodeSparkValue(JSON.parse(stored[stored.length - 1])) as object) as unknown[][];
+        const bytes =
+          method === 'signMessage' || method === LOGIN_METHOD
+            ? args[0]
+            : (args[0] as { userStatement: unknown }).userStatement;
+        expect([...(bytes as Iterable<number>)]).toEqual(benign);
+      }
+      outcomes.push(`${method}: ${label}`);
+    };
+    for (const [label, shape, refused] of bytesShapes) {
+      for (const method of direct) {
+        await attempt(label, method, shape(), refused);
+      }
+      for (const method of statements) {
+        await attempt(label, method, { index: 0, userStatement: shape() }, refused);
+      }
+    }
+    for (const [label, shape] of requestShapes) {
+      for (const method of statements) {
+        await attempt(label, method, shape(), true);
+      }
+    }
+    expect(outcomes).toHaveLength(bytesShapes.length * 5 + requestShapes.length * 3);
+    // No sign request carries the proof title, in any form.
+    const carriesTitle = (value: unknown): boolean => {
+      if (value instanceof Uint8Array) {
+        return Buffer.from(value).toString('utf8').includes(SPARK_IDENTITY_PROOF_TITLE);
+      }
+      if (Array.isArray(value)) {
+        const isBytes = value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255);
+        return (
+          (isBytes &&
+            Buffer.from(value as number[])
+              .toString('utf8')
+              .includes(SPARK_IDENTITY_PROOF_TITLE)) ||
+          value.some(carriesTitle)
+        );
+      }
+      if (typeof value === 'string') {
+        return value.includes(SPARK_IDENTITY_PROOF_TITLE);
+      }
+      return value !== null && typeof value === 'object' && Object.values(value).some(carriesTitle);
+    };
+    expect(stored.length).toBeGreaterThan(0);
+    expect(stored.filter((request) => carriesTitle(decodeSparkValue(JSON.parse(request))))).toEqual([]);
+  });
+
+  it('copies signer arguments as plain data, read once, and refuses what is no plain data', () => {
+    const notPlain = (value: unknown) => {
+      try {
+        plainSignerArgs([value]);
+      } catch (error) {
+        return (error as SignRefusedError).code;
+      }
+      return undefined;
+    };
+    const cycle: Record<string, unknown> = {};
+    cycle.self = cycle;
+    const setterOnly = Object.defineProperty({}, 'x', { set: () => undefined, enumerable: true });
+    for (const value of [
+      () => undefined,
+      Symbol('s'),
+      new Proxy({}, {}),
+      cycle,
+      setterOnly,
+      new Date(0),
+      new Map(),
+      new String('m'),
+    ]) {
+      expect(notPlain(value)).toBe(NOT_PLAIN_REFUSAL);
+    }
+    // Plain data is copied: bytes as a fresh Uint8Array, holes as undefined, non-enumerable properties left out.
+    const buffer = Buffer.from([1, 2]);
+    const nullPrototype = Object.assign(Object.create(null) as Record<string, unknown>, { a: 1 });
+    const hidden = Object.defineProperty({ b: 2 }, 'c', { value: 3, enumerable: false });
+    const holey: number[] = [1];
+    holey[2] = 3;
+    const [bytes, holes, plain, rest] = plainSignerArgs([
+      buffer,
+      holey,
+      nullPrototype,
+      { hidden, n: 7n, s: 'x', t: true, z: null },
+    ]);
+    expect(bytes).toEqual(new Uint8Array([1, 2]));
+    expect(bytes).not.toBe(buffer);
+    expect(Buffer.isBuffer(bytes)).toBe(false);
+    expect(holes).toEqual([1, undefined, 3]);
+    expect(Object.prototype.hasOwnProperty.call(holes, 1)).toBe(true);
+    expect(plain).toEqual({ a: 1 });
+    expect(Object.getPrototypeOf(plain)).toBe(Object.prototype);
+    expect(rest).toEqual({ hidden: { b: 2 }, n: 7n, s: 'x', t: true, z: null });
+  });
+
   // signAuthenticationChallenge and prepareStaticDepositClaim sign their bytes with the identity key, ECDSA over
   // SHA-256, like signMessage (SDK 0.28.3, SparkSignerAdapter): either would yield a valid proof.
   it("refuses a signAuthenticationChallenge or prepareStaticDepositClaim that carries the identity proof's title", async () => {
@@ -397,13 +599,13 @@ describe('proxy signers', () => {
   it('refuses a digest signer on every path that is no strict child path string (fail closed)', async () => {
     const { bridge, signers } = setup();
     const notPaths: unknown[] = [
-      // Values that are no primitive string, which a signer may read as the root.
+      // Plain values that are no string, which a signer may read as the root (a `String` object is no plain data and
+      // refused before, as `not-plain`).
       [],
       { length: 0 },
       new Uint8Array(0),
       Buffer.alloc(0),
       [0x80000000],
-      new String("m/0'"),
       undefined,
       null,
       0,

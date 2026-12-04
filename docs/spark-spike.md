@@ -292,7 +292,12 @@ expiresAt }`: `challenge` is 32 random bytes in hex, valid for 120 s. An account
      without `m/` (`1220588449'/0'/0'/0/0`) and the root as `""`. The device applies the same strict check as the proxy
      signer (`isChildKeyPath` in `src/sync/spark/sign-bridge.ts`).
 
-   The sync service's proxy signer refuses the same requests itself and writes no sign request for them. Of the other
+   The sync service's proxy signer refuses the same requests itself and writes no sign request for them. It checks a
+   plain-data copy of the arguments, read once (bytes as a fresh copy, arrays by their indices, plain objects by their
+   own enumerable data properties), and writes exactly that copy into the sign request; arguments that are no plain
+   data (a Proxy, a getter or setter, a function such as `toJSON`, an object of another class, a cycle) are refused as
+   `not-plain`. So the bytes it checked are the bytes the request carries. The device checks the bytes of the request
+   it reads, which are plain JSON, and signs those. Of the other
    methods (SDK 0.28.3, `SparkSignerAdapter`), `prepareTransfer` signs with the identity key in the proof's scheme,
    but only over `leaf_id || transfer_id || secret_cipher`, which ends with a cipher the device makes of a fresh random
    key, and over a tagged hash of the transfer: neither can equal a proof text. `signSparkInvoice` and
