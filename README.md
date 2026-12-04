@@ -276,14 +276,14 @@ earlier. A successful finish deletes the challenge. Storing a challenge deletes 
 minutes (the browser gives up on a ceremony after 60 seconds). Each limit on live challenges refuses the insert with
 429 `ChallengeRateLimited` (`{ statusCode, code, message }` like every wallet error):
 
-| Limit                                         | Routes                                           | Live challenges |
-| --------------------------------------------- | ------------------------------------------------ | --------------- |
-| Per client (see "Client address" below)       | `POST register/begin`, `POST authenticate/begin` | 20              |
+| Limit                                          | Routes                                           | Live challenges |
+| ---------------------------------------------- | ------------------------------------------------ | --------------- |
+| Per client (see "Client address" below)        | `POST register/begin`, `POST authenticate/begin` | 20              |
 | Per network of the client (IPv4 /24, IPv6 /48) | `POST register/begin`, `POST authenticate/begin` | 500             |
-| Per wallet account                            | `POST revoke/begin`                              | 5               |
-| Global, last guard for the table size         | `POST register/begin`                            | 10,000          |
-| Global, last guard for the table size         | `POST authenticate/begin`                        | 10,000          |
-| Global, last guard for the table size         | `POST revoke/begin`                              | 1000            |
+| Per wallet account                             | `POST revoke/begin`                              | 5               |
+| Global, last guard for the table size          | `POST register/begin`                            | 10,000          |
+| Global, last guard for the table size          | `POST authenticate/begin`                        | 10,000          |
+| Global, last guard for the table size          | `POST revoke/begin`                              | 1000            |
 
 A register or authenticate begin is checked against its client, then its network, then the global cap of its own
 route; a revoke begin against its account, then the global revoke cap of 1000. Without a public client address (see
