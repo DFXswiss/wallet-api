@@ -259,30 +259,35 @@ export const NOT_PATH_REFUSAL = 'not-path';
  * The Breez signer calls that sign a digest or hash given by the caller with the key at `path` (their second argument).
  * The root of the Breez signer is the Spark identity key (SDK 0.28.3, `identity_master_key`), so on the root they would
  * sign any digest with it, also the digest of an identity proof. The signer reads the path with `DerivationPath` of
- * `bitcoin` 0.32, which takes `""`, `m` and `m/` as the root, also accepts a path without `m/`, and a device's own
- * signer may read a path that is no string (an empty array or bytes) as the root as well.
+ * `bitcoin` 0.32, which takes `""`, `m` and `m/` as the root and accepts a path with or without `m/`, and a device's
+ * own signer may read a path that is no string (an empty array or bytes) as the root as well.
  */
 const DIGEST_SIGNERS = new Set<string>(['signEcdsa', 'signEcdsaRecoverable', 'signHashSchnorr']);
 
-/** `m` and one or more `/<index>`, each hardened with `'` or `h` or not; no sign, no leading zero, no space. */
-const CHILD_KEY_PATH = /^m(?:\/(?:0|[1-9][0-9]{0,9})['h]?)+$/;
+/** One child number: digits without sign or leading zero, hardened with `'` or `h` or not. */
+const CHILD_NUMBER = `(?:0|[1-9][0-9]{0,9})['h]?`;
+
+/** An optional `m/`, then one or more child numbers separated by `/`; no space, no empty segment. */
+const CHILD_KEY_PATH = new RegExp(`^(?:m/)?${CHILD_NUMBER}(?:/${CHILD_NUMBER})*$`);
 
 /** The highest index of a child number in either form (BIP 32: `2^31 - 1`, hardened by the marker). */
 const MAX_CHILD_INDEX = 0x7fffffff;
 
 /**
- * True only for a primitive string that is a child derivation path in the form `DerivationPath` of `bitcoin` 0.32
- * writes (`m/1220588449'/1'/0'/0/0`): `m`, then one or more `/<index>` with an optional `'` or `h`, each index at most
- * `2^31 - 1`. The SDK passes every path in this form (SDK 0.28.3 gives the JavaScript signer the text of a
- * `DerivationPath`). Everything else is false: the root in any spelling, a path without `m/`, whitespace, a BOM, a sign
- * or leading zero, a `String` object, an array, bytes and any other value.
+ * True only for a primitive string that is a child derivation path: an optional `m/`, then one or more child numbers
+ * separated by `/`, each digits without sign or leading zero, at most `2^31 - 1`, with an optional `'` or `h`.
+ * SDK 0.28.3 gives the JavaScript signer the text of a `DerivationPath` (`derivation_path_to_string`,
+ * `path.to_string()`), which `bitcoin` 0.32.8 writes without `m/` (`1220588449'/0'/0'/0/0`; the root as `""`); the
+ * form with `m/` is what `DerivationPath` parses too. Everything else is false: the root in any spelling (`""`, `m`,
+ * `m/`), whitespace, a BOM, an empty segment, a sign or leading zero, an index above `2^31 - 1`, a `String` object, an
+ * array, bytes and any other value.
  */
 export function isChildKeyPath(path: unknown): path is string {
   if (typeof path !== 'string' || !CHILD_KEY_PATH.test(path)) {
     return false;
   }
   return path
-    .slice('m/'.length)
+    .replace(/^m\//, '')
     .split('/')
     .every((segment) => Number(segment.replace(/['h]$/, '')) <= MAX_CHILD_INDEX);
 }

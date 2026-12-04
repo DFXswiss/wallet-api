@@ -206,7 +206,7 @@ describe('proxy signers', () => {
     }
     current.job = { job: 'claim', jobRef: null };
     // The digest signers need a child path (see below); the others take any arguments.
-    const breezArgs = ['m', "m/1220588449'/0'/0'/0/0"];
+    const breezArgs = ['m', "1220588449'/0'/0'/0/0"];
     for (const method of BREEZ_SIGNER_METHODS) {
       await (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)(...breezArgs);
       expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'claim', jobRef: null }, 'breez', method, breezArgs);
@@ -374,8 +374,9 @@ describe('proxy signers', () => {
   );
 
   // The root of the Breez signer is the Spark identity key (SDK 0.28.3, identity_master_key): signEcdsa on the root
-  // with the SHA-256 of a proof message would yield a valid proof. `bitcoin` 0.32 reads '', 'm' and 'm/' as the root,
-  // and a signer may read a path that is no string (an empty array or bytes) as the root too.
+  // with the SHA-256 of a proof message would yield a valid proof. `bitcoin` 0.32 reads '', 'm' and 'm/' as the root
+  // (and writes the root as ''), and a signer may read a path that is no string (an empty array or bytes) as the root
+  // too.
   const DIGEST_METHODS = ['signEcdsa', 'signEcdsaRecoverable', 'signHashSchnorr'];
   const digest = { bytes: [...Buffer.alloc(32, 7)] };
 
@@ -417,8 +418,17 @@ describe('proxy signers', () => {
       "m/0'\n",
       'm/ 0',
       "M/0'",
-      "0'/1",
       "/0'",
+      "0'/",
+      "0'//1",
+      "m0'",
+      "mm/0'",
+      ' 0',
+      '01',
+      '+1',
+      '2147483648',
+      "2147483648'",
+      "1220588449'/0'/0'/0/0 ",
       'm/+1',
       'm/01',
       'm/-1',
@@ -446,19 +456,32 @@ describe('proxy signers', () => {
 
   it("forwards the SDK's child paths, and the methods that sign no digest, to the device", async () => {
     const { bridge, signers } = setup();
-    // The paths SDK 0.28.3 writes into its signer calls (strings of breez_sdk_spark_wasm_bg.wasm, DerivationPath text),
-    // an LNURL-auth path and the largest index in both forms.
+    // SDK 0.28.3 hands its signer `derivation_path_to_string(path)` = `path.to_string()`, and `bitcoin` 0.32.8 writes a
+    // DerivationPath without `m/` (checked by printing these paths with bitcoin 0.32.8): real-time sync signing and
+    // encryption (rtsync.rs), the Nostr salt (passkey/derivation.rs), the Boltz secrets (storage_adapter.rs) and an
+    // LNURL-auth path (lnurl/auth.rs: 138' and four child numbers from an HMAC; here 0x12345678, 0x80000001, 7 and
+    // 0x7fffffff). The same paths with `m/`, which DerivationPath parses as well, the `h` marker and the largest index in
+    // both forms are forwarded too.
+    const sdkPaths = [
+      "1220588449'/0'/0'/0/0",
+      "1220588449'/1'/0'/0/0",
+      "1220588449'/1'/1'/0/0",
+      "1782705014'/0'/0'/0/0",
+      "1782705014'/1'/0'/0/0",
+      "1782705014'/1'/1'/0/0",
+      "44'/1237'/55'/0/0",
+      "1112493140'/0'/0'/0/0",
+      "138'/305419896/1'/7/2147483647",
+    ];
     const children = [
-      "m/1220588449'/0'/0'/0/0",
-      "m/1220588449'/1'/0'/0/0",
-      "m/1220588449'/1'/1'/0/0",
-      "m/1782705014'/0'/0'/0/0",
-      "m/1782705014'/1'/1'/0/0",
-      "m/44'/1237'/55'/0/0",
-      "m/8797555'/0'",
-      "m/138'/0",
-      'm/0',
+      ...sdkPaths,
+      ...sdkPaths.map((path) => `m/${path}`),
+      '0',
+      "0'/1",
+      '0h/1h',
       'm/0h/1h',
+      '2147483647',
+      "2147483647'",
       'm/2147483647',
       "m/2147483647'",
     ];

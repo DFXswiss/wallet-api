@@ -10,8 +10,8 @@ export const SPARK_SESSION_LIVE_SECONDS = 60;
  * `signAuthenticationChallenge`, and the `userStatement` of `prepareStaticDepositClaim`, `startStaticDepositRefund`
  * and `startWatchtowerExitRecovery`) only when those bytes are a `Uint8Array` or an array of integers 0 to 255 that
  * does not contain it anywhere, and a Breez signer request that signs a digest only on a strict child derivation path
- * (a primitive string `m/<index>[']...`, never the root, the identity key, and never another value), so no sign request
- * can ask the device for a proof; the device signs one only in its own flow, for a challenge it fetched for its own
- * account.
+ * (a primitive string `[m/]<index>[']/...`, never the root, the identity key, and never another value), so no sign
+ * request can ask the device for a proof; the device signs one only in its own flow, for a challenge it fetched for its
+ * own account.
  */
 export const SPARK_IDENTITY_PROOF_TITLE = 'DFX wallet: prove Spark identity';
