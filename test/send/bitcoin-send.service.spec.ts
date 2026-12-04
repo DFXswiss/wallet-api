@@ -719,9 +719,7 @@ describe('submit into the outbox', () => {
       attempts: 9,
       inputs: payment.inputs,
     } as any);
-    await expect(
-      service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex }),
-    ).resolves.toEqual({
+    await expect(service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex })).resolves.toEqual({
       httpStatus: 200,
       body: { txid: payment.txid, prepareId: payment.prepareId, status: 'broadcast', alreadySubmitted: false },
     });
