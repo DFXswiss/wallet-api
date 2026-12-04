@@ -15,6 +15,7 @@ import { descriptorChecksum } from '../../../src/bitcoin/chain/wallet-descriptor
 import { ElectrumClient, socketConnector } from '../../../src/sync/bitcoin/electrum-client';
 import { SyncDatabase } from '../../../src/sync/database';
 import { RunningSync, coreModule, startSync } from '../../../src/sync/sync-app';
+import { fixtureAccountKeySql } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { cli, cliJson, compose, fundedWallet, mine, send, waitFor } from './regtest-chain';
@@ -176,7 +177,8 @@ describe('sending through the database against regtest (wallet-api, sync service
     expect(descriptorChecksum(body)).toBe(info.checksum);
     // wallet-api registers the account's descriptor (as the role wallet_api); the sync service derives and watches.
     await api.query(
-      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor") VALUES ($1, $2, $3)`,
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+       VALUES ($1, $2, $3, ${fixtureAccountKeySql('$3')})`,
       [REGTEST, ACCOUNT, `${body}#${info.checksum}`],
     );
     running = await startSyncService();
