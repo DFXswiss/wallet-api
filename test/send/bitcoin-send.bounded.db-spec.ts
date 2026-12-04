@@ -64,9 +64,11 @@ describe('prepare under the spend lock (Postgres, role wallet_api)', () => {
     }
     await owner.query('INSERT INTO "wallet_account" ("id") VALUES ($1)', [ACCOUNT]);
     await owner.query(`INSERT INTO "btc_chain_tip" VALUES ($1, 105, 'h', 105, now())`, [REGTEST]);
+    // The account asked for both addresses first, so they are its own.
     await owner.query(
-      `INSERT INTO "btc_watched_address" ("blockchain", "address", "status") VALUES ($1, $2, 'synced'), ($1, $3, 'synced')`,
-      [REGTEST, RECEIVE, CHANGE],
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status")
+       VALUES ($1, $2, $4, 'synced'), ($1, $3, $4, 'synced')`,
+      [REGTEST, RECEIVE, CHANGE, ACCOUNT],
     );
   });
 
