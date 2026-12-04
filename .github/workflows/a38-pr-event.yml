@@ -1,0 +1,23 @@
+# Pull-request event signal for the dfx pr guard, the body of examples/a38-pr-event.yml of DFXswiss/agent#623 at
+# 2b1f4211feab5ffd21484e7c30d84f4d98a04bef. .github/workflows/a38-guard.yml lists its name
+# "a38 pr event" under workflow_run. It runs on pull_request with no permissions, checks out nothing and runs no
+# pull-request code; its completion starts the guard on the default branch.
+
+name: a38 pr event
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+
+permissions: {}
+
+jobs:
+  event:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Signal the pull request event to the A38 guard
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ACTION: ${{ github.event.action }}
+        run: echo "pull request ${PR_NUMBER} ${ACTION}"

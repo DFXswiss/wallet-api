@@ -15,15 +15,15 @@
   ],
   "workflow_approval": {
     "enabled": true,
-    "workflows": [".github/workflows/wallet-api-ci.yml"]
+    "workflows": [".github/workflows/wallet-api-ci.yml", ".github/workflows/a38-pr-event.yml"]
   },
   "lifecycle": {
     "enabled": true,
     "auto_ready": true,
     "required_workflows": [".github/workflows/wallet-api-ci.yml"],
-    "ignored_workflows": [".github/workflows/a38-guard.yml", ".github/workflows/ensure-branches.yml", ".github/workflows/auto-release-pr.yaml", ".github/workflows/release-pr-author.yml", ".github/workflows/wallet-api-dev.yml", ".github/workflows/wallet-api-stg.yml", ".github/workflows/wallet-api-prd.yml", ".github/workflows/main-from-develop.yml", ".github/workflows/staging-from-main.yml"],
+    "ignored_workflows": [".github/workflows/a38-guard.yml", ".github/workflows/a38-pr-event.yml", ".github/workflows/ensure-branches.yml", ".github/workflows/auto-release-pr.yaml", ".github/workflows/release-pr-author.yml", ".github/workflows/wallet-api-dev.yml", ".github/workflows/wallet-api-stg.yml", ".github/workflows/wallet-api-prd.yml", ".github/workflows/main-from-develop.yml", ".github/workflows/main-pr-status.yml", ".github/workflows/staging-from-main.yml"],
     "required_checks": {
-      ".github/workflows/wallet-api-ci.yml": ["Format", "Lint", "Build", "Test"]
+      ".github/workflows/wallet-api-ci.yml": ["Format", "Lint", "Build", "Test", "Architecture", "Sync tests", "Spark tests"]
     }
   }
 }

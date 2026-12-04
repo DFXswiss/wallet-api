@@ -24,6 +24,7 @@ import {
   RefuseSignRequestDto,
   SignRequestsQueryDto,
   SignSparkSendDto,
+  SparkIdentityChallengeDto,
   SparkPaymentsQueryDto,
   StartSparkSessionDto,
   queryNumber,
@@ -43,9 +44,17 @@ import { SparkService } from './spark.service';
 export class SparkController {
   constructor(private readonly spark: SparkService) {}
 
+  @Post('identity-challenge')
+  identityChallenge(@Req() request: AuthenticatedRequest, @Body() dto: SparkIdentityChallengeDto) {
+    return this.spark.issueIdentityChallenge(request.walletAccountId as string, dto.identityPublicKey, dto.purpose);
+  }
+
   @Put('session')
   startSession(@Req() request: AuthenticatedRequest, @Body() dto: StartSparkSessionDto) {
-    return this.spark.startSession(request.walletAccountId as string, dto.identityPublicKey);
+    return this.spark.startSession(request.walletAccountId as string, dto.identityPublicKey, {
+      challenge: dto.challenge,
+      signature: dto.signature,
+    });
   }
 
   @Delete('session')

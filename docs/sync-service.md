@@ -256,11 +256,24 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
 The Spark part (`src/sync/spark/`, [spark-spike.md](spark-spike.md), step S2) runs only while the spark family of the
 environment is on (`src/config/environments/<env>.ts`; off everywhere today). Then:
 
-- **SDK.** Breez SDK Spark `0.27.2` (Node build) in server mode (`defaultServerConfig`, no background work), mainnet in
+- **SDK.** Breez SDK Spark `0.28.3` (Node build) in server mode (`defaultServerConfig`, no background work), mainnet in
   every environment. One instance per wallet whose device holds a live session (`spark_session`, seen within the 60 s
   that the endpoints use as well, `src/spark/spark-session.ts`); it is closed when the session ends, once its current
-  work is done. At most `SPARK_MAX_PARALLEL_OPENS` wallets open at the same time. Private mode is turned on at every
-  open.
+  work is done. At most `SPARK_MAX_PARALLEL_OPENS` wallets build their instance at the same time; the steps of an open
+  that wait for the device (the operator login when private mode is turned on, at every open) run on the wallet's own
+  queue, so a device that does not answer delays only its own wallet. At most `SPARK_MAX_OPEN_WALLETS` instances exist
+  at once; accounts without failed opens are opened first, then those that have waited longest for an instance. A wallet that failed to open is tried again after a minute,
+  twice as long after each further failure in a row, at most after 30 minutes; a failure is forgotten after an hour
+  without one.
+- **One instance per identity.** A session on an identity whose wallet another account holds (opening, open or
+  closing), or that an earlier session of the same run took, is not opened (wallet state `failed`, `identity-in-use`);
+  wallet-api already allows only one open session per identity and binds it with a proof of the identity key. Such a
+  refusal is no failed open: it starts no backoff, takes no instance of `SPARK_MAX_OPEN_WALLETS` and is checked again
+  on every run until the other wallet is gone.
+- **Requests.** Each run of `spark.requests` reads at most 100 open receive requests and 100 open sends, at most 10 per
+  account (the open cap of the endpoints) and in turns: every account's oldest request first, then every account's
+  second, and so on. The endpoints check that cap under a lock per account, so requests that arrive at the same time
+  cannot pass it together.
 - **What the SDK reaches.** The Spark operators, the SSP and Breez (with the API key), nothing else. Its chain service
   is the sync service's own (`src/sync/spark/spark-chain-service.ts`): tip and fee rates from `btc_chain_tip` and
   `btc_fee_estimate` of `Bitcoin`, every other chain lookup refused, so Spark's on-chain deposits and withdrawals stay
@@ -269,11 +282,16 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
   Spark (from the sync service's own price rows) are still open.
 - **Storage.** `SPARK_STORAGE` holds the SDK's state, among it the preimages of Lightning payments and its session
   tokens. It must be a database of its own: the sync service refuses to start when it names the database of
-  `SYNC_DATABASE_URL` or `DATABASE_URL`. Neither `wallet_api` nor `wallet_sync` needs access to it.
+  `SYNC_DATABASE_URL` or `DATABASE_URL`. Neither `wallet_api` nor `wallet_sync` needs access to it. All wallets share
+  it: with Postgres the SDK keeps each wallet under its own tenant, the identity of its signer, from SDK `0.28.3` on
+  (before, every wallet with a remote signer shared one tenant and saw the others' payments;
+  `test/sync/spark/spark-sdk-tenant.db-spec.ts` checks it with the pinned SDK). A directory keeps each identity in a
+  directory of its own.
 - **Signers.** The SDK gets proxy signers. Every call becomes a row of `spark_sign_request` with the job that caused it
   (`session`, `claim`, `receive`, `send`); the device answers through wallet-api. Each wallet runs one piece of work at
   a time, and the label is the job that runs; the operator login is always `session`. The identity public key comes
-  from the session, leaf public keys are cached; nothing else is signed here. The operator login waits at most
+  from the session, leaf public keys are cached; nothing else is signed here. `supportsAdaptorV2` answers `false`, so
+  FROST jobs keep the form the device signer of SDK `0.27.2` knows. The operator login waits at most
   `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` (operators refuse after one minute), every other call `SPARK_SIGN_TIMEOUT_SECONDS`.
   A waiting call learns of the answer from the notification `spark_sign_answer` (and polls once a second as a
   fallback).
@@ -299,7 +317,8 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
 | ---------------------------------- | ---------------- | ---------------------------------------------------------------------- |
 | `SPARK_BREEZ_API_KEY`              | when spark is on | Breez API key; only the sync service reads it                          |
 | `SPARK_STORAGE`                    | when spark is on | `postgres://` URL of the SDK's own database, or a directory            |
-| `SPARK_MAX_PARALLEL_OPENS`         | no               | wallets that may open at the same time, 4 (1 to 32)                    |
+| `SPARK_MAX_PARALLEL_OPENS`         | no               | wallets that may build their instance at the same time, 4 (1 to 32)    |
+| `SPARK_MAX_OPEN_WALLETS`           | no               | SDK instances that may exist at the same time, 200 (1 to 10000)        |
 | `SPARK_SESSION_INTERVAL_SECONDS`   | no               | interval of `spark.sessions`, 5                                        |
 | `SPARK_SYNC_INTERVAL_SECONDS`      | no               | interval of `spark.sync`, 30                                           |
 | `SPARK_REQUEST_INTERVAL_SECONDS`   | no               | interval of `spark.requests`, 2                                        |
@@ -351,8 +370,9 @@ curl -s 127.0.0.1:3001/health
 
 ## Tests
 
-Checks run as npm scripts on agent.dfx.swiss, not in GitHub Actions. `npm run test:sync` is required before every
-merge (CONTRIBUTING.md).
+Checks run as npm scripts in GitHub Actions on GitHub-hosted runners (`.github/workflows/wallet-api-ci.yml`).
+`npm run test:sync` is the check "Sync tests" and `npm run test:spark` the check "Spark tests"; both are required before
+every merge (CONTRIBUTING.md).
 
 - `npm test` runs the unit tests of `test/sync/` with the others, without a database.
 - `npm run test:sync` runs them together with the database tests (`*.db-spec.ts`, the proof of the grants) and
