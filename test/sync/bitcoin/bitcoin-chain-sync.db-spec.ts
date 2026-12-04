@@ -12,6 +12,7 @@ import {
   MAX_GAP_ROUNDS,
   MAX_REQUESTED_ADDRESS_HISTORY,
   Mutex,
+  REQUEST_CURSOR_MARGIN_MS,
 } from '../../../src/sync/bitcoin/bitcoin-chain-sync';
 import { HISTORY_TOO_LONG } from '../../../src/bitcoin/chain/address-request';
 import {
@@ -913,6 +914,65 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       mock.handlers['blockchain.transaction.id_from_pos'] = coinbase;
       await sync.syncAddresses();
       expect(connection.isSubscribed(hashOf(0, 0))).toBe(true);
+    });
+
+    it('reads an address asked for while its resubscription and the control request failed, also after long', async () => {
+      const ACCOUNT = '00000000-0000-4000-8000-0000000000a3';
+      await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1) ON CONFLICT DO NOTHING`, [ACCOUNT]);
+      await connect();
+      const address = account.address(0, 0);
+      await insertAddresses(address);
+      await sync.syncAddresses();
+      await sync.syncAddresses();
+      const original = mock.handlers['blockchain.scripthash.subscribe'];
+      let refuse = true;
+      mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) => {
+        if (refuse) {
+          throw new Error('busy');
+        }
+        return original(params, socket);
+      };
+      const coinbase = mock.handlers['blockchain.transaction.id_from_pos'];
+      delete mock.handlers['blockchain.transaction.id_from_pos'];
+      triggers = [];
+      mock.dropAll();
+      await until(() => mock.connections === 2 && connection.connected && triggers.includes('addresses'));
+      // An account asks for the address while it stays confirmed but unsubscribed (nothing booked on it).
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address") VALUES ('BitcoinRegtest', $1, $2)`,
+        [ACCOUNT, address],
+      );
+      // The failure lasts longer than the cursor's margin: every pass of it sees the database time twice the margin on.
+      const requestedSinceSync = BitcoinStore.prototype.requestedSinceSync;
+      const later = jest.spyOn(BitcoinStore.prototype, 'requestedSinceSync').mockImplementation(async function (
+        this: BitcoinStore,
+        since: Date | null,
+      ) {
+        const answer = await requestedSinceSync.call(this, since);
+        return { ...answer, now: new Date(answer.now.getTime() + 2 * REQUEST_CURSOR_MARGIN_MS) };
+      });
+      try {
+        for (let pass = 0; pass < 3; pass++) {
+          await sync.syncAddresses();
+        }
+      } finally {
+        later.mockRestore();
+      }
+      expect(connection.isSubscribed(hashOf(0, 0))).toBe(false);
+      expect(await watched(address)).toMatchObject({ status: 'synced', failed_attempts: 0 });
+      const seen = () =>
+        one(
+          `SELECT w."synced_at" >= r."first_requested_at" AS "seen" FROM "btc_watched_address" w
+           JOIN "btc_address_request" r ON r."address" = w."address" WHERE r."wallet_account_id" = $1`,
+          [ACCOUNT],
+        );
+      expect(await seen()).toEqual({ seen: false });
+      // The server recovers: the address is subscribed again and read for the request, so the account sees it.
+      refuse = false;
+      mock.handlers['blockchain.transaction.id_from_pos'] = coinbase;
+      await sync.syncAddresses();
+      expect(connection.isSubscribed(hashOf(0, 0))).toBe(true);
+      expect(await seen()).toEqual({ seen: true });
     });
 
     it('sends many refused resubscriptions on a working server to probation, which books them one by one', async () => {

@@ -620,11 +620,17 @@ export class BitcoinChainSync {
             (statuses.has(row.scripthash as string) && statuses.get(row.scripthash as string) !== row.electrumStatus)),
       )
       .sort((a, b) => (a.syncedAt as Date).getTime() - (b.syncedAt as Date).getTime());
+    // A requested row that is not subscribed now is left out of this pass: its subscription was refused or timed out
+    // (on probation again, or nothing booked while the server fails), or the connection is down.
+    const everyRequestedRead = requested.rows.every((row) =>
+      this.addressElectrum.isSubscribed(row.scripthash as string),
+    );
     const used = await this.syncRows(changed, this.addressElectrum);
-    if (this.addressElectrum.connected) {
-      // Every requested row was read (or left the confirmed addresses); later passes look at newer requests only, with
-      // a margin for requests whose transaction started earlier but committed later. After a timeout closed the
-      // connection, the same requests are looked at again.
+    if (everyRequestedRead && this.addressElectrum.connected) {
+      // Every requested row was subscribed and read in this pass (a read that failed put the row into quarantine, out of
+      // the confirmed addresses); later passes look at newer requests only, with a margin for requests whose
+      // transaction started earlier but committed later. When a requested row was left out, or a timeout closed the
+      // connection, the cursor stays and the same requests are looked at again, however long that takes.
       this.requestCursor = new Date(requested.now.getTime() - REQUEST_CURSOR_MARGIN_MS);
     }
     return used;

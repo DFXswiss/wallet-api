@@ -24,8 +24,10 @@ export const refusedForHistory = (table = ''): string => {
 /**
  * SQL: the row `request` (an alias of `btc_address_request`) expired by its own last request: `windowDays` (a
  * parameter) ago, or `activeWindowDays` ago for an address with activity (transactions or outputs, and not refused for
- * its long history: the same rule as the expiry of the address), whether or not the address stays watched for someone
- * else. wallet-api starts an expired request again as a first request (`requestWatchedAddresses`), and the sync
+ * its long history), whether or not the address stays watched for someone else. The expiry of the address itself
+ * (`BitcoinStore.expireRequested`) also counts a non-null `electrum_status` as activity; a request of such an address
+ * without transactions or outputs therefore expires after `windowDays`, and is started again as a first request, while
+ * the address can stay watched until `activeWindowDays`. wallet-api starts an expired request again as a first request (`requestWatchedAddresses`), and the sync
  * service deletes it (`BitcoinStore.expireRequested`): one rule for both.
  */
 export const requestExpired = (request: string, windowDays: string, activeWindowDays: string): string =>
