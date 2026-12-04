@@ -77,7 +77,6 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
     service = build();
   });
 
-  /** The account asked for the address before (an address asked for the first time is answered as syncing). */
   /** The account asked for the address before its last sync (an hour ago). */
   const requested = (address: string, walletAccountId = ACCOUNT) =>
     source.query(

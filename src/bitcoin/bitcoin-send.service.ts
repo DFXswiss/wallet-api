@@ -567,7 +567,8 @@ export class BitcoinSendService {
 
   /**
    * Asks the sync service to watch the spending addresses and the change address, and answers 409
-   * `AccountSyncPending` while a spending address is not synced (new, rolled back, or failed last time).
+   * `AccountSyncPending` while a spending address is not synced (new, not synced since the wallet account first asked
+   * for it, rolled back, or failed last time).
    */
   private async assertAddressesSynced(
     blockchain: string,

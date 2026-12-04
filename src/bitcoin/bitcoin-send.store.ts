@@ -299,10 +299,12 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Asks the sync service to watch the addresses (a new row, or `last_requested_at` of a known one) and answers the
-   * sync status of each. Answers `undefined` and writes nothing when the new addresses would take the wallet account
-   * over `cap` requested addresses of the blockchain, under the same lock and count as the read routes
-   * (`ChainStore.requestAddresses`). The rows are written in address order, so overlapping requests cannot deadlock.
+   * Asks the sync service to watch the addresses (a new row, or `last_requested_at` of a known one) and records the
+   * wallet account's request of each, then answers the sync status of each as the account sees it: `pending` until
+   * the sync service synced the address after the account first asked for it. Answers `undefined` and writes nothing
+   * when the addresses the account has not asked for yet would take it over `cap` requested addresses of the
+   * blockchain, under the same lock and count as the read routes (`ChainStore.requestAddresses`). The rows are written
+   * in address order, so overlapping requests cannot deadlock.
    */
   async watch(
     blockchain: string,
