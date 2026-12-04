@@ -348,9 +348,10 @@ describe('full challenge pools of POST register/begin and authenticate/begin', (
   /**
    * Fills the pool of `purpose` as 20 IPv4 /24 networks do with 25 clients each at their own limits: every client and
    * every network is exactly at its limit, and the pool is full. The rows carry the keys `ClientKeyService` gives
-   * these addresses, as if they had come through `POST <purpose>/begin`. The rows begin one millisecond apart in the
-   * order they are added: the first `begunSecondsAgo + 20` seconds ago, the last (the 10,000th) just under
-   * `begunSecondsAgo + 10` seconds ago, so all of them are at least `begunSecondsAgo + 10` seconds old.
+   * these addresses, as if they had come through `POST <purpose>/begin`. Measured from the time the helper reads the
+   * clock, the first row began `begunSecondsAgo + 20` seconds ago, each further row one millisecond later than the row
+   * before, so the last (the 10,000th) began `begunSecondsAgo + 10.001` seconds ago, just over `begunSecondsAgo + 10`:
+   * all of them are more than `begunSecondsAgo + 10` seconds old.
    */
   function fillPool(purpose: 'register' | 'authenticate', begunSecondsAgo: number) {
     const expiresAt = Date.now() + CHALLENGE_TTL_SECONDS * 1000;
@@ -364,7 +365,8 @@ describe('full challenge pools of POST register/begin and authenticate/begin', (
             walletAccountId: null,
             clientKey: key,
             clientNetworkKey: networkKey,
-            // Begun `begunSecondsAgo + 20` seconds ago plus one millisecond per row added before it.
+            // The first row begun `begunSecondsAgo + 20` seconds ago, each row one millisecond later than the row
+            // before.
             expiresAt: new Date(expiresAt - begunSecondsAgo * 1000 - 20_000 + store.rows.length),
           });
         }
