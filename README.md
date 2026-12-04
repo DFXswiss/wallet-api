@@ -108,10 +108,10 @@ lookups, database access, and outbound requests. `PUT /v1/wallet/addresses` chec
 session it answers 401. After the session check, the refusal comes before body validation, lookups, database access,
 and outbound requests. The `/v1/wallet/bitcoin/:blockchain/*` routes check the family first: while `bitcoin` is off
 they answer 403 even without a session or with an invalid one, and no session lookup happens. The
-`/v1/wallet/spark/*` routes do the same while `spark` is off. The body parsers run before any of these checks. On every route, a JSON (`application/json`) or form
-(`application/x-www-form-urlencoded`) body that cannot be parsed is answered with 400, and one larger than 1 MB with 413
-`PayloadTooLarge`. A body of any other content type, or without a content type, is not read by these parsers and gets
-neither answer, whatever its size.
+`/v1/wallet/spark/*` routes do the same while `spark` is off. The JSON body parser runs before any of these checks. On every route, a JSON (`application/json`) body
+that cannot be parsed is answered with 400, and one larger than 1 MB with 413 `PayloadTooLarge`. JSON is the only body
+format: there is no form parser, so a form (`application/x-www-form-urlencoded`) body, a body of any other content type,
+or one without a content type is not read and gets neither answer, whatever its size; the route sees an empty body.
 The routes per family:
 
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
