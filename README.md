@@ -108,10 +108,10 @@ lookups, database access, and outbound requests. `PUT /v1/wallet/addresses` chec
 session it answers 401. After the session check, the refusal comes before body validation, lookups, database access,
 and outbound requests. The `/v1/wallet/bitcoin/:blockchain/*` routes check the family first: while `bitcoin` is off
 they answer 403 even without a session or with an invalid one, and no session lookup happens. The
-`/v1/wallet/spark/*` routes do the same while `spark` is off. The body parsers run before any of these checks. On every route, a JSON (`application/json`) or form
-(`application/x-www-form-urlencoded`) body that cannot be parsed is answered with 400, and one larger than 1 MB with 413
-`PayloadTooLarge`. A body of any other content type, or without a content type, is not read by these parsers and gets
-neither answer, whatever its size.
+`/v1/wallet/spark/*` routes do the same while `spark` is off. The JSON body parser runs before any of these checks. On every route, a JSON (`application/json`) body
+that cannot be parsed is answered with 400, and one larger than 1 MB with 413 `PayloadTooLarge`. JSON is the only body
+format: there is no form parser, so a form (`application/x-www-form-urlencoded`) body, a body of any other content type,
+or one without a content type is not read and gets neither answer, whatever its size; the route sees an empty body.
 The routes per family:
 
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
@@ -373,8 +373,8 @@ them with each request, signs the returned PSBT with the key of each input's add
 Seeds and private keys never reach this service.
 
 Every route is `/v1/wallet/bitcoin/:blockchain/...` and belongs to the `bitcoin` wallet family: while it is off, after the
-body parser (a JSON or form body that cannot be parsed answers 400, one over 1 MB answers 413 `PayloadTooLarge`;
-a body of another content type is not read by the parser and is not checked for size), every route answers 403 `WalletFamilyDisabled` before the session check, validation, the blockchain lookup, database access,
+JSON body parser (a JSON body that cannot be parsed answers 400, one over 1 MB answers 413 `PayloadTooLarge`;
+a body of any other content type, form bodies included, is not read and is not checked for size), every route answers 403 `WalletFamilyDisabled` before the session check, validation, the blockchain lookup, database access,
 and any other work. While it is on, every route requires a wallet session (`Authorization: Bearer <token>`).
 `:blockchain` is `Bitcoin`, `BitcoinTestnet4`, or `BitcoinRegtest`, `BitcoinRegtest` only on `stg`, `dev`, and `loc`;
 any other id answers 404 `EsploraNotConfigured`. For `prepare` and `submit` a known id the sync service does not sync
@@ -388,9 +388,9 @@ type (for example a number for `amount`, a string for `historyLimit`, or a non-s
 400 `BadRequest`, and `message` is then an array of validation messages. An optional field may be left out, but JSON
 `null` is a wrong JSON type on every field, optional ones included: `null` never means "not given" or "use the
 default" and also answers 400 `BadRequest`. Second, the service checks count, format, and
-range and answers the documented codes below, also over HTTP. Unknown fields are dropped. A JSON or form request body larger
+range and answers the documented codes below, also over HTTP. Unknown fields are dropped. A JSON request body larger
 than 1 MB is refused before both steps with 413 `PayloadTooLarge`; every size limit documented below fits within 1 MB.
-A body of another content type, or without a content type, is not read and gets no 413; the route then sees an empty
+A body of another content type (form bodies included), or without a content type, is not read and gets no 413; the route then sees an empty
 body and answers 400 `BadRequest` for the missing required fields.
 
 `account`, `fees`, and `descriptor` (step 3 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)),
@@ -684,7 +684,7 @@ Errors:
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id.
 - 410 `PrepareExpired`: the prepared payment expired before it was submitted.
-- 413 `PayloadTooLarge`: JSON or form request body larger than 1 MB.
+- 413 `PayloadTooLarge`: JSON request body larger than 1 MB.
 - 422 `TransactionMismatch`: the transaction's txid differs from the prepared one.
 - 422 `BroadcastRejected`, 502 `BroadcastFailed`: see above.
 
