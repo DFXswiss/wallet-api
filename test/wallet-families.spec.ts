@@ -24,6 +24,7 @@ import { ChainStore } from '../src/bitcoin/chain/chain.store';
 import { WalletDataService } from '../src/wallet/wallet-data.service';
 import { emptyChainService } from './bitcoin-fixtures';
 import { VALID_SPARK_ADDRESS } from './spark-address.fixtures';
+import { acceptingSparkProofs } from './spark-identity-proof.fixtures';
 import { allFamiliesOff, allFamiliesOn, launchFamilies } from './wallet-families.fixtures';
 
 const BASE_ENV = {
@@ -71,7 +72,11 @@ function addressesWith(families: WalletFamilies) {
       work({ create: (_entity: unknown, value: unknown) => value, save: async (value: unknown) => value }),
     ),
   };
-  return { service: new AddressesService(repository as any, dataSource as any, families), repository, dataSource };
+  return {
+    service: new AddressesService(repository as any, dataSource as any, families, acceptingSparkProofs()),
+    repository,
+    dataSource,
+  };
 }
 
 describe('wallet family configuration', () => {

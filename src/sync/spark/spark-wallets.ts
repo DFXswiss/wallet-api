@@ -1,4 +1,3 @@
-import { join } from 'node:path';
 import type { SyncLogger } from '../logger';
 import {
   SPARK_NETWORK,
@@ -17,9 +16,9 @@ import {
   SignTimeoutError,
   proxySigners,
 } from './sign-bridge';
-import { sparkFiatService, sparkLnurlClient } from './spark-chain-service';
 import { decodeSparkValue, encodeSparkValue } from './spark-codec';
 import type { SparkSyncConfig } from './spark-config';
+import { buildSparkSdk } from './spark-sdk-build';
 import { LiveSession, ReceiveRequest, SendRequest, SparkSyncStore, StoredPayment } from './spark-store';
 
 type EnabledConfig = Extract<SparkSyncConfig, { enabled: true }>;
@@ -176,6 +175,8 @@ export class SparkWallets {
   private readonly failures = new Map<string, { count: number; at: number }>();
   /** Since when each account that is due to open has been waiting for a free instance (`maxOpenWallets`). */
   private readonly waitingSince = new Map<string, number>();
+  /** Accounts whose live session was refused because another account's wallet holds its identity. */
+  private readonly identityRefused = new Set<string>();
   private readonly opens: Limiter;
   private readonly now: () => number;
 
@@ -198,7 +199,15 @@ export class SparkWallets {
     } while ([...this.wallets.values()].some((wallet) => !tails.includes(wallet.tail)));
   }
 
-  /** Opens the wallets of new live sessions and closes those whose session has ended or changed identity. */
+  /**
+   * Opens the wallets of new live sessions and closes those whose session has ended or changed identity. An identity
+   * has at most one SDK instance (one tenant of the SDK storage, one operator session): a session on an identity that
+   * the wallet of another account holds (opening, open or still closing), or that an earlier session of this run took,
+   * is refused (wallet state `failed`, `identity-in-use`) until that wallet is gone. wallet-api allows one open session
+   * per identity (`UQ_spark_session_open_identity`); this is the second line. A refused session books no failed open
+   * (no backoff) and takes no instance; the other sessions are opened by the rules of the class comment (backoff,
+   * `maxOpenWallets`, fewer failures and longer waits first).
+   */
   async reconcile(): Promise<void> {
     const sessions = await this.deps.store.liveSessions(this.deps.config.sessionLiveSeconds);
     const live = new Map(sessions.map((session) => [session.accountId, session]));
@@ -207,6 +216,27 @@ export class SparkWallets {
         this.close(wallet);
       }
     }
+    for (const accountId of this.identityRefused) {
+      if (!live.has(accountId)) {
+        this.identityRefused.delete(accountId);
+      }
+    }
+    // One instance per identity, before any open is planned. A refused session is no failed open: it books no failure
+    // (no backoff) and takes no instance (`maxOpenWallets`); it is tried again on every run until the holder is gone.
+    // The first session of a run on an identity takes it, also when it is not opened in this run (in backoff, or no
+    // free instance), so two accounts never race for one identity.
+    const holders = new Map([...this.wallets.values()].map((wallet) => [wallet.identityPublicKey, wallet.accountId]));
+    const candidates: LiveSession[] = [];
+    for (const session of sessions) {
+      const holder = holders.get(session.identityPublicKey);
+      if (holder !== undefined && holder !== session.accountId) {
+        await this.refuseIdentityInUse(session.accountId);
+        continue;
+      }
+      holders.set(session.identityPublicKey, session.accountId);
+      this.identityRefused.delete(session.accountId);
+      candidates.push(session);
+    }
     const now = this.now();
     for (const [accountId, failure] of this.failures) {
       if (now - failure.at >= SPARK_FAILURE_MEMORY_MS) {
@@ -214,7 +244,7 @@ export class SparkWallets {
       }
     }
     const failuresOf = (accountId: string) => this.failures.get(accountId)?.count ?? 0;
-    const due = sessions.filter((session) => {
+    const due = candidates.filter((session) => {
       const failure = this.failures.get(session.accountId);
       return (
         !this.wallets.has(session.accountId) &&
@@ -249,6 +279,18 @@ export class SparkWallets {
     }
   }
 
+  /** Records once per refusal that the account's session found its identity held by another account's wallet. */
+  private async refuseIdentityInUse(accountId: string): Promise<void> {
+    if (this.identityRefused.has(accountId)) {
+      return;
+    }
+    this.identityRefused.add(accountId);
+    this.deps.log.warn('spark wallet not opened: identity in use by another account', { account: accountId });
+    await this.deps.store
+      .setWalletState(accountId, { status: 'failed', errorCode: 'identity-in-use' })
+      .catch((error) => this.deps.log.warn('spark wallet state not stored', { error }));
+  }
+
   private open(session: LiveSession): void {
     const wallet: Wallet = {
       accountId: session.accountId,
@@ -279,23 +321,17 @@ export class SparkWallets {
     try {
       await this.deps.store.setWalletState(accountId, { status: 'connecting' });
       const module = await this.deps.loader.load();
-      const config = module.defaultServerConfig(SPARK_NETWORK);
-      config.apiKey = this.deps.config.apiKey;
-      // Only Spark addresses and BOLT11 invoices reach the SDK (wallet-api refuses the rest); no parser of the SDK may
-      // ask a third-party server about an input.
-      config.useDefaultExternalInputParsers = false;
-      config.externalInputParsers = [];
-      const signers = proxySigners(this.deps.bridge, accountId, identityPublicKey, () => wallet.job);
-      let builder = module.SdkBuilder.newWithSigner(config, signers.breez, signers.spark)
-        .withChainService(this.deps.chain)
-        .withFiatService(sparkFiatService)
-        .withLnurlClient(sparkLnurlClient);
-      const storage = this.deps.config.storage;
-      builder =
-        storage.kind === 'postgres'
-          ? builder.withStorageBackend(module.postgresStorage(module.defaultPostgresStorageConfig(storage.url)))
-          : await builder.withDefaultStorage(join(storage.path, identityPublicKey));
-      sdk = await builder.build();
+      sdk = await buildSparkSdk(module, {
+        network: SPARK_NETWORK,
+        apiKey: this.deps.config.apiKey,
+        storage: this.deps.config.storage,
+        chain: this.deps.chain,
+        identityPublicKey,
+        signers: proxySigners(this.deps.bridge, accountId, identityPublicKey, () => wallet.job),
+      });
+      // A consistency check only: the proxy signer answers the identity from the session. That the device holds its key
+      // is proven when the session starts (wallet-api, SparkService.startSession), and the operators check every
+      // signature.
       const info = await sdk.getInfo({ ensureSynced: false });
       if (info.identityPubkey.toLowerCase() !== identityPublicKey) {
         throw new Error('identity mismatch');

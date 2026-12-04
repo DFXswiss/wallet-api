@@ -11,6 +11,7 @@ permissions:
 jobs:
   ensure:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Create missing long-lived branches
         env:

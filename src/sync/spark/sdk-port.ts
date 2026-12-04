@@ -1,5 +1,5 @@
 /**
- * The part of Breez SDK Spark 0.27.2 (Node build) that the sync service uses, as structural types: the SDK is loaded
+ * The part of Breez SDK Spark 0.28.3 (Node build) that the sync service uses, as structural types: the SDK is loaded
  * with a dynamic import only when the spark family is on, so nothing here imports it. Field names follow the SDK's
  * TypeScript bindings.
  */
@@ -92,7 +92,7 @@ export interface SdkBuilderLike {
 }
 
 export interface SdkModule {
-  defaultServerConfig(network: 'mainnet'): SdkConfig;
+  defaultServerConfig(network: string): SdkConfig;
   defaultPostgresStorageConfig(connectionString: string): unknown;
   postgresStorage(config: unknown): unknown;
   SdkBuilder: {

@@ -146,8 +146,13 @@ stay in the database and are listed again when their family is switched on. `GET
 ## Spark
 
 The Breez SDK runs in the sync service; the device only signs ([docs/spark-spike.md](docs/spark-spike.md)). These
-routes connect the two through the database of wallet-api only: they read and write the Spark tables of migration
-`1798200000000-SparkWallet` and reach nothing else.
+routes connect the two through the database of wallet-api only: they read and write the Spark tables of migrations
+`1798200000000-SparkWallet` and `1798360000000-SparkIdentityProof` and reach nothing else.
+
+A Spark identity is bound to an account only when the device proves that it holds the identity key: storing the Spark
+address (`PUT /v1/wallet/addresses`) and starting a session each need a signature of a challenge of
+`POST /v1/wallet/spark/identity-challenge` (the client contract is section 9 of
+[docs/spark-spike.md](docs/spark-spike.md)). An identity has at most one open session, across all accounts.
 
 A send goes to a mainnet Spark address (with an amount) or a mainnet BOLT11 invoice only; a Lightning address, an
 LNURL or anything else is refused before a request is stored, because the SDK would have to ask a third-party server
@@ -159,21 +164,22 @@ certain outcome; the sync service then settles it from the wallet's payments and
 **Guard order:** the spark family first (403 `WalletFamilyDisabled` while it is off, before the token check and any
 lookup), then the session (401 without a valid session), then body and parameter validation (400), then the route.
 
-| Route                                             | Does                                                                                                   |
-| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `PUT /v1/wallet/spark/session`                    | starts or renews the device session; `identityPublicKey` must be that of the account's Spark address   |
-| `DELETE /v1/wallet/spark/session`                 | ends the session (204)                                                                                 |
-| `GET /v1/wallet/spark/state`                      | session (live or not), wallet status, balance, sync time                                               |
-| `GET /v1/wallet/spark/sign-requests`              | the pending sign requests; `waitSeconds` 0–25 waits on the database; every call marks the session seen |
-| `POST /v1/wallet/spark/sign-requests/:id/answer`  | stores the device's answer (204)                                                                       |
-| `POST /v1/wallet/spark/sign-requests/:id/refusal` | stores the device's refusal, a short code only (204)                                                   |
-| `GET /v1/wallet/spark/payments`                   | the payment history, `offset` 0–10000, `limit` 1–100                                                   |
-| `POST /v1/wallet/spark/receive`                   | a receive request (`bolt11` or `sparkAddress`)                                                         |
-| `GET /v1/wallet/spark/receive/:id`                | its status and, once ready, the invoice or address                                                     |
-| `POST /v1/wallet/spark/send`                      | a send request (Spark address with amount, or BOLT11 invoice)                                          |
-| `GET /v1/wallet/spark/send/:id`                   | its status and, once prepared, the package the device checks and signs                                 |
-| `POST /v1/wallet/spark/send/:id/signature`        | stores the device's signature of a prepared, unexpired package                                         |
-| `POST /v1/wallet/spark/send/:id/refusal`          | closes a prepared send the device will not sign, a short code only                                     |
+| Route                                             | Does                                                                                                     |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `POST /v1/wallet/spark/identity-challenge`        | a challenge for `identityPublicKey` and `purpose` (`address` or `session`), valid 120 s, single use      |
+| `PUT /v1/wallet/spark/session`                    | starts the device session for the identity of the account's Spark address, with `challenge`, `signature` |
+| `DELETE /v1/wallet/spark/session`                 | ends the session (204)                                                                                   |
+| `GET /v1/wallet/spark/state`                      | session (live or not), wallet status, balance, sync time                                                 |
+| `GET /v1/wallet/spark/sign-requests`              | the pending sign requests; `waitSeconds` 0–25 waits on the database; every call marks the session seen   |
+| `POST /v1/wallet/spark/sign-requests/:id/answer`  | stores the device's answer (204)                                                                         |
+| `POST /v1/wallet/spark/sign-requests/:id/refusal` | stores the device's refusal, a short code only (204)                                                     |
+| `GET /v1/wallet/spark/payments`                   | the payment history, `offset` 0–10000, `limit` 1–100                                                     |
+| `POST /v1/wallet/spark/receive`                   | a receive request (`bolt11` or `sparkAddress`)                                                           |
+| `GET /v1/wallet/spark/receive/:id`                | its status and, once ready, the invoice or address                                                       |
+| `POST /v1/wallet/spark/send`                      | a send request (Spark address with amount, or BOLT11 invoice)                                            |
+| `GET /v1/wallet/spark/send/:id`                   | its status and, once prepared, the package the device checks and signs                                   |
+| `POST /v1/wallet/spark/send/:id/signature`        | stores the device's signature of a prepared, unexpired package                                           |
+| `POST /v1/wallet/spark/send/:id/refusal`          | closes a prepared send the device will not sign, a short code only                                       |
 
 Error codes of these routes, besides `WalletFamilyDisabled`, `SessionRequired`, and validation errors:
 
@@ -181,6 +187,9 @@ Error codes of these routes, besides `WalletFamilyDisabled`, `SessionRequired`, 
 | ----------------------------- | ------ | --------------------------------------------------------------------------------------- |
 | `SparkAddressMissing`         | 409    | the account has no stored Spark address, so no session can be started                   |
 | `SparkIdentityMismatch`       | 409    | the session's identity is not that of the stored Spark address                          |
+| `SparkIdentityProofRequired`  | 400    | a Spark address or session without `challenge` or without `signature`                   |
+| `SparkIdentityProofInvalid`   | 403    | the challenge is unknown, used, expired or for another purpose, or the signature fails  |
+| `SparkIdentityInUse`          | 409    | another account holds a live session on this identity                                   |
 | `SparkSessionRequired`        | 409    | sign requests are polled without a live device session                                  |
 | `SparkRequestNotFound`        | 404    | no sign, receive, or send request of this id for the account                            |
 | `SparkRequestClosed`          | 409    | the request was already answered, refused, signed, or is not in the state for this step |
@@ -775,6 +784,11 @@ Anything else answers 400 `AddressInvalid` before any database access, including
 (BIP-173) checksum, a wrong checksum, the prefixes `sparkt`, `sparkrt`, `sparks`, `sparkl` and the legacy `sp1`, and a
 key that is not a compressed curve point. A body without an `address` string of 1 to 512 characters answers 400
 `BadRequest`. While the `spark` family is off, the route answers 403 `WalletFamilyDisabled` before this check.
+
+A valid address is stored only with a proof that the device holds its identity key: `challenge` and `signature` of a
+challenge with purpose `address` (section 9 of [docs/spark-spike.md](docs/spark-spike.md)); without them the route
+answers 400 `SparkIdentityProofRequired`, with a proof that does not hold 403 `SparkIdentityProofInvalid`. Every
+request takes its challenge, also a refused one.
 
 ## Database
 

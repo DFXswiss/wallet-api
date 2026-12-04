@@ -3,6 +3,7 @@ import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { SPARK_LIMITS, SparkService } from '../../src/spark/spark.service';
 import type { SparkStore } from '../../src/spark/spark.store';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
+import { signSparkMessage } from '../spark-identity-proof.fixtures';
 import { BOLT11_INVOICE } from './bolt11.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-000000000001';
@@ -14,7 +15,22 @@ const AT = new Date(NOW - 1000);
 type FakeStore = { [K in keyof SparkStore]: jest.Mock };
 
 function fakeStore(): FakeStore {
+  // The challenges as SparkStore keeps them: one per account and purpose, taken by the first proof that names it.
+  const challenges = new Map<string, { identity: string; challenge: string; expired: boolean }>();
   return {
+    issueIdentityChallenge: jest.fn(async (account: string, purpose: string, identity: string, challenge: string) => {
+      challenges.set(`${account}/${purpose}`, { identity, challenge, expired: false });
+      return { expiresAt: new Date(NOW + 120_000) };
+    }),
+    takeIdentityChallenge: jest.fn(async (account: string, purpose: string, identity: string, challenge: string) => {
+      const row = challenges.get(`${account}/${purpose}`);
+      if (row?.challenge !== challenge) {
+        return false;
+      }
+      challenges.delete(`${account}/${purpose}`);
+      return row.identity === identity && !row.expired;
+    }),
+    endStaleSessions: jest.fn(async () => undefined),
     storedSparkAddress: jest.fn(async () => VALID_SPARK_ADDRESS),
     upsertSession: jest.fn(async () => undefined),
     touchSession: jest.fn(async () => true),
@@ -103,10 +119,40 @@ const sendRow = {
   updatedAt: AT,
 };
 
+/** A proof of IDENTITY (the key of the secret 1) for ACCOUNT, signed as the device's Spark signer signs. */
+async function sessionProof(service: SparkService, secret = 1n, purpose: 'session' | 'address' = 'session') {
+  const issued = await service.issueIdentityChallenge(ACCOUNT, IDENTITY, purpose);
+  return { challenge: issued.challenge, signature: signSparkMessage(secret, issued.message) };
+}
+
 describe('SparkService sessions', () => {
-  it('starts a session for the identity of the stored Spark address, in any case', async () => {
+  it('issues a challenge bound to the account, the purpose and the identity', async () => {
     const { service, store } = setup();
-    const view = await service.startSession(ACCOUNT, IDENTITY.toUpperCase());
+    const issued = await service.issueIdentityChallenge(ACCOUNT, IDENTITY.toUpperCase(), 'session');
+    expect(issued).toEqual({
+      purpose: 'session',
+      identityPublicKey: IDENTITY,
+      challenge: expect.stringMatching(/^[0-9a-f]{64}$/),
+      message: [
+        'DFX wallet: prove Spark identity',
+        'purpose: session',
+        `account: ${ACCOUNT}`,
+        `identity: ${IDENTITY}`,
+        `challenge: ${issued.challenge}`,
+      ].join('\n'),
+      expiresAt: new Date(NOW + 120_000).toISOString(),
+    });
+    expect(store.issueIdentityChallenge).toHaveBeenCalledWith(ACCOUNT, 'session', IDENTITY, issued.challenge, 120);
+  });
+
+  it('starts a session for the proven identity of the stored Spark address, in any case', async () => {
+    const { service, store } = setup();
+    const proof = await sessionProof(service);
+    const view = await service.startSession(ACCOUNT, IDENTITY.toUpperCase(), {
+      challenge: proof.challenge.toUpperCase(),
+      signature: proof.signature.toUpperCase(),
+    });
+    expect(store.endStaleSessions).toHaveBeenCalledWith(ACCOUNT, IDENTITY, SPARK_LIMITS.sessionLiveSeconds);
     expect(store.upsertSession).toHaveBeenCalledWith(ACCOUNT, IDENTITY);
     expect(view).toEqual({
       session: null,
@@ -117,15 +163,96 @@ describe('SparkService sessions', () => {
   it('refuses a session without a stored Spark address', async () => {
     const { service, store } = setup();
     store.storedSparkAddress.mockResolvedValue(undefined);
-    expect(await code(service.startSession(ACCOUNT, IDENTITY))).toEqual({ status: 409, code: 'SparkAddressMissing' });
+    expect(await code(service.startSession(ACCOUNT, IDENTITY, await sessionProof(service)))).toEqual({
+      status: 409,
+      code: 'SparkAddressMissing',
+    });
     expect(store.upsertSession).not.toHaveBeenCalled();
   });
 
   it('refuses a session for another identity', async () => {
     const { service, store } = setup();
     const other = `02${'11'.repeat(32)}`;
-    expect(await code(service.startSession(ACCOUNT, other))).toEqual({ status: 409, code: 'SparkIdentityMismatch' });
+    expect(await code(service.startSession(ACCOUNT, other, await sessionProof(service)))).toEqual({
+      status: 409,
+      code: 'SparkIdentityMismatch',
+    });
     expect(store.upsertSession).not.toHaveBeenCalled();
+  });
+
+  // Regression (wallet-api:spark:identity-binding-without-proof-of-possession): a session was opened for any identity
+  // equal to the account's own stored address, which the account could copy from another user.
+  it.each([
+    ['no proof', async () => ({ challenge: '', signature: '' }), 400, 'SparkIdentityProofRequired'],
+    [
+      'a signature by another key',
+      (service: SparkService) => sessionProof(service, 3n),
+      403,
+      'SparkIdentityProofInvalid',
+    ],
+    [
+      'a challenge of another purpose',
+      (service: SparkService) => sessionProof(service, 1n, 'address'),
+      403,
+      'SparkIdentityProofInvalid',
+    ],
+    [
+      'a challenge that was not issued',
+      async () => ({ challenge: 'ab'.repeat(32), signature: signSparkMessage(1n, 'anything') }),
+      403,
+      'SparkIdentityProofInvalid',
+    ],
+    [
+      'a signature of another text',
+      async (service: SparkService) => {
+        const issued = await service.issueIdentityChallenge(ACCOUNT, IDENTITY, 'session');
+        return { challenge: issued.challenge, signature: signSparkMessage(1n, issued.challenge) };
+      },
+      403,
+      'SparkIdentityProofInvalid',
+    ],
+  ])('refuses a session with %s', async (_label, prove, status, expected) => {
+    const { service, store } = setup();
+    const proof = await prove(service);
+    expect(await code(service.startSession(ACCOUNT, IDENTITY, proof))).toEqual({ status, code: expected });
+    expect(store.upsertSession).not.toHaveBeenCalled();
+  });
+
+  it('takes a challenge once: a second start, and a start after a wrong signature, need a new one', async () => {
+    const { service, store } = setup();
+    const proof = await sessionProof(service);
+    await service.startSession(ACCOUNT, IDENTITY, proof);
+    expect(await code(service.startSession(ACCOUNT, IDENTITY, proof))).toEqual({
+      status: 403,
+      code: 'SparkIdentityProofInvalid',
+    });
+    const issued = await service.issueIdentityChallenge(ACCOUNT, IDENTITY, 'session');
+    const wrong = { challenge: issued.challenge, signature: signSparkMessage(3n, issued.message) };
+    await code(service.startSession(ACCOUNT, IDENTITY, wrong));
+    const right = { challenge: issued.challenge, signature: signSparkMessage(1n, issued.message) };
+    expect(await code(service.startSession(ACCOUNT, IDENTITY, right))).toEqual({
+      status: 403,
+      code: 'SparkIdentityProofInvalid',
+    });
+    expect(store.upsertSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses with 409 SparkIdentityInUse while another account's open session holds the identity", async () => {
+    const { service, store } = setup();
+    store.upsertSession.mockRejectedValueOnce(
+      Object.assign(new Error('duplicate key'), { code: '23505', constraint: 'UQ_spark_session_open_identity' }),
+    );
+    expect(await code(service.startSession(ACCOUNT, IDENTITY, await sessionProof(service)))).toEqual({
+      status: 409,
+      code: 'SparkIdentityInUse',
+    });
+  });
+
+  it('passes any other error of the session write on', async () => {
+    const { service, store } = setup();
+    const failure = Object.assign(new Error('other unique'), { code: '23505', constraint: 'spark_session_pkey' });
+    store.upsertSession.mockRejectedValueOnce(failure);
+    await expect(service.startSession(ACCOUNT, IDENTITY, await sessionProof(service))).rejects.toBe(failure);
   });
 
   it('ends the session', async () => {

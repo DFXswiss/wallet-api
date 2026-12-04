@@ -91,6 +91,12 @@ describe('passkey_challenge columns used by the queries', () => {
     );
     expect(migration).toContain('DROP INDEX IF EXISTS "IDX_passkey_challenge_pool"');
     expect(challenge.indices.find((index) => index.name === 'IDX_passkey_challenge_pool')?.synchronize).toBe(false);
-    expect(WALLET_MIGRATIONS[WALLET_MIGRATIONS.length - 1]).toBe(PasskeyChallengeSessionKey1798356420000);
+    // Listed once, and the list runs in timestamp order: every earlier migration before it, every later one after it.
+    expect(WALLET_MIGRATIONS.filter((migration) => migration === PasskeyChallengeSessionKey1798356420000)).toHaveLength(
+      1,
+    );
+    const stamps = WALLET_MIGRATIONS.map((migration) => Number(/(\d{13})$/.exec(migration.name)?.[1]));
+    expect(stamps.every((stamp) => Number.isInteger(stamp))).toBe(true);
+    expect(stamps).toEqual([...stamps].sort((a, b) => a - b));
   });
 });
