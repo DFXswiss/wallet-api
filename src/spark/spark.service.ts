@@ -102,7 +102,11 @@ export class SparkService {
    * owns the identity. An identity has one open session at a time, across all accounts: a session of another account
    * that is no longer live is ended, a live one refuses the start with 409 `SparkIdentityInUse`.
    */
-  async startSession(accountId: string, identityPublicKey: string, proof: SparkIdentityProof): Promise<SparkStateView> {
+  async startSession(
+    accountId: string,
+    identityPublicKey: string,
+    proof: Partial<SparkIdentityProof>,
+  ): Promise<SparkStateView> {
     const stored = decodeSparkAddress(await this.store.storedSparkAddress(accountId));
     if (!stored) {
       throw WalletErrors.sparkAddressMissing();

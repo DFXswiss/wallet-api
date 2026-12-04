@@ -17,13 +17,18 @@ export class StartSparkSessionDto {
   @Matches(IDENTITY_PATTERN)
   identityPublicKey: string;
 
-  /** A challenge with purpose `session` for this identity (docs/spark-spike.md, section 9). */
+  /**
+   * Required: a challenge with purpose `session` for this identity (docs/spark-spike.md, section 9). Optional here, as
+   * in `UpsertAddressDto`, so a start without it answers 400 `SparkIdentityProofRequired` rather than a validation error.
+   */
+  @IsOptional()
   @Matches(SPARK_CHALLENGE_PATTERN)
-  challenge: string;
+  challenge?: string;
 
-  /** The identity key's signature of the challenge's message. */
+  /** Required: the identity key's signature of the challenge's message (64 bytes r || s, hex); optional here as above. */
+  @IsOptional()
   @Matches(SPARK_SIGNATURE_PATTERN)
-  signature: string;
+  signature?: string;
 }
 
 export class SparkIdentityChallengeDto {

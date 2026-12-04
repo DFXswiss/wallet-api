@@ -5,6 +5,7 @@ import { SessionGuard } from '../../src/auth/session.guard';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { SparkFamilyGuard } from '../../src/spark/spark-family.guard';
+import { SparkIdentityProof, SparkIdentityProofs } from '../../src/spark/spark-identity-proof';
 import { SparkController } from '../../src/spark/spark.controller';
 import { SparkService } from '../../src/spark/spark.service';
 import { allFamiliesOn, launchFamilies } from '../wallet-families.fixtures';
@@ -171,16 +172,44 @@ describe('Spark routes while the spark family is on', () => {
     ['no key', { ...PROOF }],
     ['an uncompressed key', { identityPublicKey: `04${'ab'.repeat(32)}`, ...PROOF }],
     ['a short key', { identityPublicKey: '02ab', ...PROOF }],
-    ['no proof', { identityPublicKey: IDENTITY }],
-    ['no signature', { identityPublicKey: IDENTITY, challenge: PROOF.challenge }],
     [
       'a DER signature',
       { identityPublicKey: IDENTITY, challenge: PROOF.challenge, signature: `3044${'00'.repeat(68)}` },
     ],
+    ['a short challenge', { identityPublicKey: IDENTITY, challenge: 'ab', signature: PROOF.signature }],
   ])('refuses a session with %s', async (_label, body) => {
     const response = await request(baseUrl, 'PUT', '/v1/wallet/spark/session', body);
     expect(response.status).toBe(400);
     expect(service.startSession).not.toHaveBeenCalled();
+  });
+
+  // A missing part of the proof passes validation, as on PUT addresses, so the proof check answers its own code.
+  it.each([
+    ['no proof', { identityPublicKey: IDENTITY }, { challenge: undefined, signature: undefined }],
+    [
+      'no signature',
+      { identityPublicKey: IDENTITY, challenge: PROOF.challenge },
+      { challenge: PROOF.challenge, signature: undefined },
+    ],
+    [
+      'no challenge',
+      { identityPublicKey: IDENTITY, signature: PROOF.signature },
+      { challenge: undefined, signature: PROOF.signature },
+    ],
+  ])('answers 400 SparkIdentityProofRequired for a session with %s', async (_label, body, proof) => {
+    const challenges = { issueIdentityChallenge: jest.fn(), takeIdentityChallenge: jest.fn() };
+    service.startSession.mockImplementation((account: string, identity: string, given: SparkIdentityProof) =>
+      new SparkIdentityProofs(challenges).verify(account, 'session', identity, given),
+    );
+    const response = await request(baseUrl, 'PUT', '/v1/wallet/spark/session', body);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      statusCode: 400,
+      code: 'SparkIdentityProofRequired',
+      message: 'SparkIdentityProofRequired',
+    });
+    expect(service.startSession).toHaveBeenCalledWith(ACCOUNT, IDENTITY, proof);
+    expect(challenges.takeIdentityChallenge).not.toHaveBeenCalled();
   });
 
   it('reads the state', async () => {

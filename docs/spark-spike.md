@@ -296,6 +296,7 @@ expiresAt }`: `challenge` is 32 random bytes in hex, valid for 120 s. An account
 
 wallet-api takes the challenge from the database (it can be used once, also when the proof fails), checks that it was
 issued for this account, purpose and identity and has not expired, and verifies the signature locally. No endpoint
-reaches anything but the database. Errors: 400 `SparkIdentityProofRequired` without `challenge` and `signature`, 403
+reaches anything but the database. Errors: 400 `SparkIdentityProofRequired` without `challenge` or without
+`signature` (both routes accept the request without them, so this code comes back rather than a validation error), 403
 `SparkIdentityProofInvalid` for a proof that does not hold, 409 `SparkIdentityInUse` when another account holds a live
 session on the identity (a session of another account that has not been seen for 60 s is ended instead).

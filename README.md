@@ -187,7 +187,7 @@ Error codes of these routes, besides `WalletFamilyDisabled`, `SessionRequired`, 
 | ----------------------------- | ------ | --------------------------------------------------------------------------------------- |
 | `SparkAddressMissing`         | 409    | the account has no stored Spark address, so no session can be started                   |
 | `SparkIdentityMismatch`       | 409    | the session's identity is not that of the stored Spark address                          |
-| `SparkIdentityProofRequired`  | 400    | a Spark address or session without `challenge` and `signature`                          |
+| `SparkIdentityProofRequired`  | 400    | a Spark address or session without `challenge` or without `signature`                   |
 | `SparkIdentityProofInvalid`   | 403    | the challenge is unknown, used, expired or for another purpose, or the signature fails  |
 | `SparkIdentityInUse`          | 409    | another account holds a live session on this identity                                   |
 | `SparkSessionRequired`        | 409    | sign requests are polled without a live device session                                  |
