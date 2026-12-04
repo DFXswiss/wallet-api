@@ -80,7 +80,7 @@ export const MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION = 5;
 export const MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT = 20;
 /** Live revoke challenges of one wallet account per network (an IPv4 /24 or an IPv6 /48), after the client limit. */
 export const MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK = 100;
-const GLOBAL_CAPS: Record<'register' | 'authenticate', number> = {
+const POOL_SIZES: Record<'register' | 'authenticate', number> = {
   register: MAX_LIVE_REGISTER_CHALLENGES,
   authenticate: MAX_LIVE_AUTHENTICATE_CHALLENGES,
 };
@@ -631,7 +631,7 @@ export class PasskeyService {
       .createQueryBuilder('challenge')
       .where('challenge.expires_at > :now', { now })
       .andWhere('challenge.purpose = :purpose', { purpose });
-    if ((await pool.getCount()) < GLOBAL_CAPS[purpose]) {
+    if ((await pool.getCount()) < POOL_SIZES[purpose]) {
       return;
     }
     const evictableUntil = new Date(

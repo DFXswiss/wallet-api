@@ -101,14 +101,14 @@ describe('single-use passkey challenges', () => {
     ).rejects.toMatchObject({ status: 400 });
   });
 
-  it('deletes expired challenges and refuses a new one at the live cap when no other bucket is heavier', async () => {
+  it('deletes expired challenges and refuses a new one at a full pool when no challenge of the route is old enough to replace', async () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
     const service = storeService(challengeRepository(events, saved, { register: MAX_LIVE_REGISTER_CHALLENGES }));
     const error = await captureError((service as any).storeChallenge('abc', 'register', null, CLIENT_A, 'preset-id'));
     expect(error.getStatus()).toBe(429);
     expect(error.getResponse()).toMatchObject({ code: 'ChallengeRateLimited' });
-    expect(events).toEqual(['lock', 'sweep', 'count:client', 'count:global', `make-room:${KEY_A}`]);
+    expect(events).toEqual(['lock', 'sweep', 'count:client', 'count:pool', `make-room:${KEY_A}`]);
     expect(saved).toEqual([]);
 
     const accepted: string[] = [];
@@ -118,7 +118,7 @@ describe('single-use passkey challenges', () => {
     await expect(
       (openService as any).storeChallenge('abc', 'register', null, CLIENT_A, 'preset-id'),
     ).resolves.toMatchObject({ id: 'preset-id', clientKey: KEY_A, clientNetworkKey: null, walletAccountId: null });
-    expect(accepted).toEqual(['lock', 'sweep', 'count:client', 'count:global', 'save']);
+    expect(accepted).toEqual(['lock', 'sweep', 'count:client', 'count:pool', 'save']);
     expect(saved).toHaveLength(1);
     expect(saved[0].id).toBe('preset-id');
     // A challenge outlives the 60-second WebAuthn timeout hint, for passkey sheets that stay open longer.
@@ -128,7 +128,7 @@ describe('single-use passkey challenges', () => {
     expect(lifetime).toBeGreaterThan(CHALLENGE_TTL_SECONDS * 1000 - 5000);
   });
 
-  it('stores a login while registrations fill their global cap, and refuses one at its own cap', async () => {
+  it('stores a login while registrations fill their pool, and refuses one at its own full pool', async () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
     const service = storeService(
@@ -170,7 +170,7 @@ describe('single-use passkey challenges', () => {
       'sweep',
       'count:client',
       'count:network',
-      'count:global',
+      'count:pool',
       `make-room:${NETWORK}`,
       'save',
     ]);
@@ -178,7 +178,7 @@ describe('single-use passkey challenges', () => {
     expect(MIN_EVICTABLE_CHALLENGE_AGE_SECONDS).toBe(90);
   });
 
-  it('refuses at a full pool when there is no old challenge of a heavier bucket to replace', async () => {
+  it('refuses at a full pool when no challenge of the pool, in any bucket, is old enough to replace', async () => {
     const events: string[] = [];
     const service = storeService(challengeRepository(events, [], { register: MAX_LIVE_REGISTER_CHALLENGES }));
     const error = await captureError((service as any).storeChallenge('abc', 'register', null, CLIENT_A));
@@ -187,10 +187,10 @@ describe('single-use passkey challenges', () => {
       code: 'ChallengeRateLimited',
       message: 'ChallengeRateLimited',
     });
-    expect(events).toEqual(['lock', 'sweep', 'count:client', 'count:global', `make-room:${KEY_A}`]);
+    expect(events).toEqual(['lock', 'sweep', 'count:client', 'count:pool', `make-room:${KEY_A}`]);
   });
 
-  it('refuses a client at its own limit before the global cap and still stores another client', async () => {
+  it('refuses a client at its own limit before the pool is counted and still stores another client', async () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
     const service = storeService(
@@ -208,7 +208,7 @@ describe('single-use passkey challenges', () => {
         message: 'ChallengeRateLimited',
       });
     }
-    // The client limit answers before the global count is read.
+    // The client limit answers before the pool is counted.
     expect(events).toEqual(['lock', 'sweep', 'count:client', 'lock', 'sweep', 'count:client']);
     await expect(
       (service as any).storeChallenge('abc', 'authenticate', null, CLIENT_B, 'other-id'),
@@ -226,7 +226,7 @@ describe('single-use passkey challenges', () => {
     });
   });
 
-  it('refuses a network at its limit after the client limit and before the global cap', async () => {
+  it('refuses a network at its limit after the client limit and before the pool is counted', async () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
     const service = storeService(
@@ -258,12 +258,12 @@ describe('single-use passkey challenges', () => {
       'sweep',
       'count:client',
       'count:network',
-      'count:global',
+      'count:pool',
       'save',
       'lock',
       'sweep',
       'count:client',
-      'count:global',
+      'count:pool',
       'save',
     ]);
   });
@@ -295,7 +295,7 @@ describe('single-use passkey challenges', () => {
       clientKey: null,
       sessionKey: SESSION_A,
     });
-    // A revocation reads only its own session's and account's challenges: no global count.
+    // A revocation reads only its own session's and account's challenges: no pool count.
     expect(events).toEqual(['lock', 'sweep', 'list:session', 'count:revoke-no-client', 'save']);
     expect(saved).toHaveLength(1);
     expect(saved[0].id).toBe('preset-id');
@@ -532,7 +532,7 @@ describe('single-use passkey challenges', () => {
       clientKey: null,
       clientNetworkKey: null,
     });
-    expect(events).toEqual(['lock', 'sweep', 'count:global', 'save']);
+    expect(events).toEqual(['lock', 'sweep', 'count:pool', 'save']);
     const full = storeService(challengeRepository([], [], { register: MAX_LIVE_REGISTER_CHALLENGES }));
     const error = await captureError((full as any).storeChallenge('abc', 'register', null, null));
     expect(error.getStatus()).toBe(429);
@@ -885,7 +885,7 @@ function storeService(challenges: ReturnType<typeof challengeRepository>): Passk
  * register and authenticate ceremonies of one client or network answers `perClient`/`perNetwork`; a count of the
  * revocations of the caller's account answers `revokePerClient` under `<account>/<client key>` (`<account>/none`
  * without a client) or `revokePerNetwork` under `<account>/<network key>` (0 when absent). An unfiltered count must
- * select one ceremony and answers its global count. The list of one session's revocations has as many rows as
+ * select one ceremony and answers the count of its pool. The list of one session's revocations has as many rows as
  * `perSession` names; `delete` records the evicted ids.
  */
 function challengeRepository(events: string[], saved: SavedChallenge[], counts: LiveCounts) {
@@ -936,10 +936,10 @@ function challengeRepository(events: string[], saved: SavedChallenge[], counts: 
               clause.includes(`challenge.${filter}`),
             );
             if (!filtered) {
-              // The global cap counts the live challenges of one ceremony only; revocations have none.
+              // A pool counts the live challenges of one ceremony only; revocations have none.
               expect(clause).toBe('challenge.expires_at > :now challenge.purpose = :purpose');
               expect(['register', 'authenticate']).toContain(params.purpose);
-              events.push('count:global');
+              events.push('count:pool');
               return counts[params.purpose as 'register' | 'authenticate'] ?? 0;
             }
             expect(params.purpose).toBe('revoke');
