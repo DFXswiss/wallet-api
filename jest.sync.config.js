@@ -31,6 +31,7 @@ module.exports = {
     'src/migrations/1798000000000-PriceSync.ts',
     'src/migrations/1798100000000-DescriptorRequestColumns.ts',
     'src/migrations/1798300000000-DescriptorAccountKey.ts',
+    'src/migrations/1798305800000-OutgoingPerPrepare.ts',
     'src/migrations/1798347261537-WatchedAddressQuarantine.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
