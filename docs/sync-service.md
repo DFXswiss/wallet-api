@@ -186,7 +186,7 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
   work is done. At most `SPARK_MAX_PARALLEL_OPENS` wallets build their instance at the same time; the steps of an open
   that wait for the device (the operator login when private mode is turned on, at every open) run on the wallet's own
   queue, so a device that does not answer delays only its own wallet. At most `SPARK_MAX_OPEN_WALLETS` instances exist
-  at once; accounts without failed opens are opened first. A wallet that failed to open is tried again after a minute,
+  at once; accounts without failed opens are opened first, then those that have waited longest for an instance. A wallet that failed to open is tried again after a minute,
   twice as long after each further failure in a row, at most after 30 minutes; a failure is forgotten after an hour
   without one.
 - **Requests.** Each run of `spark.requests` reads at most 100 open receive requests and 100 open sends, at most 10 per

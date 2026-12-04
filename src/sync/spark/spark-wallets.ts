@@ -168,12 +168,14 @@ export type SparkWalletsDependencies = {
  * Opening is fair across accounts: only building the instance, which asks the device nothing, takes one of the
  * `maxParallelOpens` slots; the steps that wait for the device (the operator login) run on the wallet's own queue. A
  * wallet that fails to open waits longer after each failure in a row (`sparkReopenDelayMs`), at most `maxOpenWallets`
- * instances exist at once, and accounts without failures are opened first.
+ * instances exist at once, and accounts without failures are opened first, then the ones that have waited longest.
  */
 export class SparkWallets {
   private readonly wallets = new Map<string, Wallet>();
   /** Failed opens in a row per account, and when the last one failed. */
   private readonly failures = new Map<string, { count: number; at: number }>();
+  /** Since when each account that is due to open has been waiting for a free instance (`maxOpenWallets`). */
+  private readonly waitingSince = new Map<string, number>();
   private readonly opens: Limiter;
   private readonly now: () => number;
 
@@ -212,21 +214,37 @@ export class SparkWallets {
       }
     }
     const failuresOf = (accountId: string) => this.failures.get(accountId)?.count ?? 0;
-    const due = sessions
-      .filter((session) => {
-        const failure = this.failures.get(session.accountId);
-        return (
-          !this.wallets.has(session.accountId) &&
-          (failure === undefined || now - failure.at >= sparkReopenDelayMs(failure.count))
-        );
-      })
-      // Stable: accounts with fewer failures first, otherwise in the order of the sessions.
-      .sort((a, b) => failuresOf(a.accountId) - failuresOf(b.accountId));
+    const due = sessions.filter((session) => {
+      const failure = this.failures.get(session.accountId);
+      return (
+        !this.wallets.has(session.accountId) &&
+        (failure === undefined || now - failure.at >= sparkReopenDelayMs(failure.count))
+      );
+    });
+    // An account waits from the first run that found it due; one that is no longer due stops waiting.
+    const dueAccounts = new Set(due.map((session) => session.accountId));
+    for (const accountId of this.waitingSince.keys()) {
+      if (!dueAccounts.has(accountId)) {
+        this.waitingSince.delete(accountId);
+      }
+    }
+    for (const accountId of dueAccounts) {
+      if (!this.waitingSince.has(accountId)) {
+        this.waitingSince.set(accountId, now);
+      }
+    }
+    const waitedSince = (accountId: string) => this.waitingSince.get(accountId) as number;
+    // Stable: fewer failures first, then the longest wait, otherwise in the order of the sessions.
+    due.sort(
+      (a, b) =>
+        failuresOf(a.accountId) - failuresOf(b.accountId) || waitedSince(a.accountId) - waitedSince(b.accountId),
+    );
     for (const [index, session] of due.entries()) {
       if (this.wallets.size >= this.deps.config.maxOpenWallets) {
         this.deps.log.warn('spark wallet limit reached', { waiting: due.length - index });
         return;
       }
+      this.waitingSince.delete(session.accountId);
       this.open(session);
     }
   }

@@ -532,6 +532,32 @@ describe('SparkWallets sessions', () => {
     expect(wallets.openAccounts).toEqual([B]);
     expect(limited()).toEqual([{ waiting: 1 }, { waiting: 1 }, { waiting: 1 }]);
   });
+
+  it('gives a free instance to the account that has waited longest, not to the lowest account id', async () => {
+    const C = '00000000-0000-4000-8000-0000000000c3';
+    const [a, b, c] = [
+      { accountId: A, identityPublicKey: ID_A },
+      { accountId: B, identityPublicKey: ID_B },
+      { accountId: C, identityPublicKey: ID_A },
+    ];
+    const { wallets, store, clock } = setup({ maxOpenWallets: 1 });
+    const reconcile = async (sessions: (typeof a)[]) => {
+      clock.now += 1000;
+      store.liveSessions.mockResolvedValueOnce(sessions);
+      await wallets.reconcile();
+      await wallets.idle();
+    };
+    // A takes the only instance; B and C start to wait.
+    await reconcile([a, b, c]);
+    expect(wallets.openAccounts).toEqual([A]);
+    // B's session ends, so B no longer waits; once it is back, it waits afresh, after C.
+    await reconcile([a, c]);
+    await reconcile([b, c]);
+    expect(wallets.openAccounts).toEqual([]);
+    // A is back as well, and has the lowest id, but C has waited longest.
+    await reconcile([a, b, c]);
+    expect(wallets.openAccounts).toEqual([C]);
+  });
 });
 
 describe('SparkWallets jobs', () => {
