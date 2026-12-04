@@ -325,15 +325,20 @@ at 10,000 rows on Postgres 16); at a full pool one statement also groups them by
 
 Revoking a credential is the only way to end a session. One revocation needs one challenge, and 5 per session allow
 retries. A revoke challenge belongs to its account and to the session that began it (`passkey_challenge.session_key`,
-the SHA-256 of the session token); a sixth begin of the same session replaces that session's oldest challenge and is
-never refused. Whoever holds a session, also a stolen one, can therefore never use up or replace the revocations of
-the owner's other session. The per-session limit alone does not bound the table: sessions are stateless tokens and
-every login makes a new one. A begin that adds a row is therefore also limited per account and client (20 live revoke
-challenges, four sessions at their limit) and per account and network (100). All begins of an account without a
-public client address share one such client bucket of 20. These limits count only the caller's own account, so no
+the SHA-256 of the session token); a sixth begin of the same session replaces that session's oldest challenge. From
+the client and network of the replaced challenge it is never refused; from another client or network it adds a row
+there and is checked against the limits below, so a session cannot grow its account by moving its challenges. Whoever
+holds a session, also a stolen one, can therefore never use up or replace the revocations of the owner's other
+session. The per-session limit alone does not bound the table: sessions are stateless tokens and every login makes a
+new one. A begin that adds a row to a client or network is therefore also limited per account and client (20 live
+revoke challenges, four sessions at their limit) and per account and network (100). All begins of an account without
+a public client address share one such client bucket of 20. These limits count only the caller's own account, so no
 other account, wherever it sends from, can fill them for the owner, and an account without a live revoke challenge
 is never refused; there is no shared revocation cap. One account holds at most 20 revoke challenges per client and
-100 per network, each at most 5 minutes old; the number of accounts is bounded by the `register/finish` limits below.
+100 per network, each at most 5 minutes old. There is no total over all accounts: the revoke challenges of all
+accounts grow with the number of accounts. The `register/finish` limits below only slow down how fast one client or
+network creates accounts (a rate per instance, not a total), and a finish without a public client address is not
+limited.
 The trade-off: the thief of one session of the owner's account holds at most 5 of the account's 20 on the owner's
 client; blocking the owner there needs four stolen sessions of that account, and an owner on another client or
 network is not affected.
@@ -342,8 +347,8 @@ network is not affected.
 multiply with the accounts one client holds. Each client (as above) may therefore send 10 finishes per hour to each
 running instance, and all clients of one network (IPv4 /24, IPv6 /48) together 100 (sliding windows in memory); the
 next one answers 429 `RegistrationRateLimited` before the challenge is checked. Every finish of a client with a public
-address uses these budgets, also one that then fails; a finish refused per client uses no network budget. A finish without a public client
-address is not limited. Each window tracks at most 100,000 clients or networks per instance; beyond that the least
+address uses these budgets, also one that then fails; a finish refused per client uses no network budget. A finish
+without a public client address is not limited. Each window tracks at most 100,000 clients or networks per instance; beyond that the least
 recently used one is dropped and starts again with a full budget.
 
 Diagnostics accept a missing session. Rows older than 24 hours are deleted, and a further row is refused with 429
@@ -373,7 +378,8 @@ address keys a limit:
 - When the address found is not public (for example front-api's own socket address because `CF-Connecting-IP` did
   not arrive), all requests would share one bucket. Such a request then skips the per-client limits: a register or
   authenticate begin counts in the pool of its route only, a revoke begin against its session's limit and the one
-  bucket of 20 its account has for begins without a client address, and a `register/finish` is not limited. A warning naming the route is logged at most once a minute per route.
+  bucket of 20 its account has for begins without a client address, and a `register/finish` is not limited. A warning
+  naming the route is logged at most once a minute per route.
 
 This relies on Cloudflare Tunnel being the only way to the origin; a client that reaches the origin directly can
 choose its address. The per-client limit counts an IPv4 address on its own and an IPv6 address by its /64 prefix,

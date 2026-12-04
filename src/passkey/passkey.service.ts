@@ -60,19 +60,22 @@ export const MAX_LIVE_CHALLENGES_PER_CLIENT = 20;
 export const MAX_LIVE_CHALLENGES_PER_NETWORK = 500;
 /**
  * Live revoke challenges per session of a wallet account; one revocation needs one. A further begin of that session
- * replaces its oldest one and is never refused, and sessions do not share them, so whoever holds one session (also a
- * stolen one) can never take the owner's other session's revocations. This alone does not bound the table: every login
- * makes a new session, so the rows one account may add are limited below.
+ * replaces its oldest one; it is refused only when it comes from another client or network than the rows it replaces
+ * and the account is at its limit there (below), so a session cannot move its rows to grow the account past those
+ * limits. Sessions do not share them, so whoever holds one session (also a stolen one) can never take the owner's other
+ * session's revocations. This alone does not bound the table: every login makes a new session, so the rows one account
+ * may add are limited below.
  */
 export const MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION = 5;
 /**
  * Live revoke challenges of one wallet account per client bucket (an IPv4 address or an IPv6 /64; all begins without a
- * public client address share one bucket). Checked only when a begin adds a row, that is when its session holds fewer
- * than {@link MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION}; a session at that limit replaces its oldest one instead. Only
- * the account's own rows count, so no other account can use up an owner's revocations, and an account without a live
+ * public client address share one bucket). Checked when a begin adds a row to a bucket: when its session holds fewer
+ * than {@link MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION}, or when it replaces rows of another client or network. Only the
+ * account's own rows count, so no other account can use up an owner's revocations, and an account without a live
  * revoke challenge is never refused. 20 are four sessions at their limit: one stolen session holds at most 5 of them.
- * There is no global revoke cap, which accounts of one attacker could fill for everyone; the number of accounts is
- * bounded by the `register/finish` limits instead.
+ * There is no global revoke cap, which accounts of one attacker could fill for everyone, and no total: the rows of all
+ * accounts grow with the number of accounts. The `register/finish` limits only slow down how fast a client or network
+ * creates accounts (a rate per instance, not a total), and a finish without a public client address is not limited.
  */
 export const MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT = 20;
 /** Live revoke challenges of one wallet account per network (an IPv4 /24 or an IPv6 /48), after the client limit. */
@@ -441,8 +444,9 @@ export class PasskeyService {
 
   /**
    * Stores a challenge under one global advisory lock after deleting expired rows. A revoke challenge whose session
-   * holds {@link MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION} live ones replaces the oldest of them and is never refused;
-   * any other revoke challenge adds a row and is refused with 429 `ChallengeRateLimited` once its own account holds
+   * holds {@link MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION} live ones replaces the oldest of them; when it comes from the
+   * client and network of the replaced rows it is never refused. Any other revoke challenge adds a row to its client and
+   * network buckets and is refused with 429 `ChallengeRateLimited` once its own account holds
    * {@link MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT} live revoke challenges from its client (begins without a public
    * client address share one bucket) or {@link MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK} from its network. A register or
    * authenticate challenge is refused once its client has {@link MAX_LIVE_CHALLENGES_PER_CLIENT} live ones or its
@@ -485,7 +489,12 @@ export class PasskeyService {
           walletAccountId as string,
           sessionKey as string,
         );
-        if (!replaced) {
+        // A replacement in the buckets of the rows it replaces adds nothing to any of them. One from another client or
+        // network adds a row there, so it is checked like any begin that adds a row (the replaced rows no longer count).
+        const sameBuckets =
+          replaced.length > 0 &&
+          replaced.every((row) => row.clientKey === clientKey && row.clientNetworkKey === clientNetworkKey);
+        if (!sameBuckets) {
           await this.checkRevokeLimits(challenges, now, walletAccountId as string, clientKey, clientNetworkKey);
         }
       } else {
@@ -508,15 +517,16 @@ export class PasskeyService {
   }
 
   /**
-   * Deletes the oldest live revoke challenges of one session so that the next one keeps it at its limit. True when it
-   * deleted any, that is when the next one replaces a row instead of adding one.
+   * Deletes the oldest live revoke challenges of one session so that the next one keeps it at its limit, and answers
+   * the deleted rows: none when the next one adds a row, else the rows it replaces. The caller checks the client and
+   * network limits unless every replaced row is in the buckets of the next one.
    */
   private async evictOldestRevocations(
     challenges: Repository<PasskeyChallenge>,
     now: Date,
     walletAccountId: string,
     sessionKey: string,
-  ): Promise<boolean> {
+  ): Promise<PasskeyChallenge[]> {
     const own = await challenges
       .createQueryBuilder('challenge')
       .where('challenge.expires_at > :now', { now })
@@ -528,10 +538,11 @@ export class PasskeyService {
       .getMany();
     const surplus = own.length - (MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION - 1);
     if (surplus <= 0) {
-      return false;
+      return [];
     }
-    await challenges.delete(own.slice(0, surplus).map((row) => row.id));
-    return true;
+    const replaced = own.slice(0, surplus);
+    await challenges.delete(replaced.map((row) => row.id));
+    return replaced;
   }
 
   /** Refuses a register or authenticate challenge whose client or network holds its limit of live ceremonies. */
