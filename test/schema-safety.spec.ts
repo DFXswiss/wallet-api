@@ -10,6 +10,7 @@ const migrations = [
   'src/migrations/1797000100000-BitcoinSync.ts',
   'src/migrations/1798000000000-PriceSync.ts',
   'src/migrations/1798200000000-SparkWallet.ts',
+  'src/migrations/1798356420000-PasskeyChallengeSessionKey.ts',
   'src/migrations/1798450000000-BtcAddressRequest.ts',
 ];
 const files = [

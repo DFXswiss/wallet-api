@@ -16,6 +16,8 @@ module.exports = {
     '<rootDir>/test/price-history.spec.ts',
     '<rootDir>/test/price-history-http.spec.ts',
     '<rootDir>/test/wallet-lookups.spec.ts',
+    // The full passkey challenge pools on Postgres (the passkey modules are covered by `npm test`, not here).
+    '<rootDir>/test/passkey/**/*.db-spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
