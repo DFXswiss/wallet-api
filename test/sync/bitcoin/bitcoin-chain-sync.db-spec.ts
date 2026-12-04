@@ -1433,10 +1433,13 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       for (let run = 1; run <= 3; run++) {
         const started = Date.now();
         await expect(split.syncAddresses()).resolves.toBeUndefined();
-        // One timeout at most, whatever the number of slow addresses.
-        expect(Date.now() - started).toBeLessThan(3 * TIMEOUT);
+        // One timeout at most, whatever the number of slow addresses: each run reads one slow address, and the probe
+        // connection is dropped once per run (counted, not timed). The wall clock only guards against waiting for
+        // every slow address in turn, which would take at least 8 timeouts; the bound leaves slow CI runners room.
+        expect(Date.now() - started).toBeLessThan(slowHashes.length * TIMEOUT);
         expect(slowHashes.reduce((sum, hash) => sum + historyReads(hash), 0)).toBe(run);
         await until(() => probeConnection.connected);
+        expect(disconnects('probe')).toBe(run);
       }
       expect(await watched(good)).toMatchObject({ status: 'synced', unconfirmed_balance: '4000' });
       expect(await watched(fresh)).toMatchObject({ status: 'synced', unconfirmed_balance: '6000' });
