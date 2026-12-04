@@ -179,10 +179,13 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   anything else of a run. Every other address (never synced, or failed and out of quarantine) is on probation: per round
   of a run at most `PROBE_BATCH` (20) of them are read one after the other on `probe`, derived addresses of descriptors
   first, then those that never failed, then the most recently requested. The first timeout closes `probe` and ends the
-  round, so a run costs at most one timeout per round, whatever the number of slow addresses, and never touches the
-  confirmed addresses. An address that syncs on probation is subscribed alone on `addresses`: the server taking it
-  confirms the address (its failures are over); refusing it or not answering in time is a further failure of the
-  address, so its pause doubles.
+  round, so a run costs at most one timeout per round, whatever the number of slow addresses, and a slow read on
+  probation never closes `addresses`. An address that syncs on probation is subscribed alone on `addresses`: the server
+  taking it confirms the address (its failures are over); refusing it or not answering in time is a further failure of
+  the address, so its pause doubles. That one subscription is the only request of probation on `addresses`: when the
+  server does not answer it in time, `addresses` closes like after any timeout and subscribes the confirmed addresses
+  again when it reconnects. A run that fails after an address synced on probation but before its subscription leaves
+  it confirmed in the database; the next run loads every confirmed address and subscribes the ones that are not.
 - **Quarantine.** When the read or write of an address fails, or its subscription alone after a read on probation, the
   control request on `chain` decides whose failure it
   is: the server's tip, the coinbase of its tip block from the node (`blockchain.transaction.get`), and the subscription
@@ -190,9 +193,14 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   everything is tried again on the next run. Otherwise the address is marked `error` with `last_error`, counts
   `failed_attempts`, and waits until `next_retry_at`: 1 h after a timeout and 1 min after any other failure, doubling with
   every further failure up to 24 h. Meanwhile it is neither subscribed nor read (also not on a notification); a
-  successful read ends the pause, and the failures count until the server takes its subscription. A failing address is no failure of the job `.addresses`: the run fails only when
-  the Electrum connection, the server, or the database fails, so one address never keeps `/health` unhealthy.
-  `wallet_sync_bitcoin_failing_addresses` counts the addresses in this state. A row that is no address of the
+  successful read ends the pause, and the failures count until the server takes its subscription. A failing address is no failure of the job `.addresses`: the run fails, and books nothing on the address it was at, only when
+  `addresses` is not connected at its start, a connection is lost during a read, the server fails the control request,
+  or the database fails (also while an address is read or written: that is no failure of the address). A timeout
+  closes its connection and is the failure of the address that caused it; the other addresses of that connection wait
+  for the next run, and the run does not fail. So one address never keeps `/health` unhealthy. A rollback keeps an
+  address in quarantine or back on probation in that state.
+  `wallet_sync_bitcoin_failing_addresses` counts the addresses whose last sync or subscription failed: in quarantine,
+  or back on probation until a probe reads them (`error` with a scripthash). A row that is no address of the
   blockchain's network is marked `error` (`not an address of <blockchain>`, no scripthash), left out, and not tried
   again; it never stops the other addresses.
 - **Blocks and reorgs.** `btc_block` keeps hash and time per height: the newest `SYNC_BITCOIN_REORG_DEPTH` blocks
@@ -271,7 +279,7 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
   - `unhealthy` (503) while a job has not succeeded within its limit, for example while Electrum is unreachable;
   - `degraded` (200) while a check is not ok: per blockchain `bitcoin.<blockchain>.index` with `indexHeight`,
     `nodeHeight`, and `lagBlocks`, degraded while the index is more than `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS` (2) behind
-    its node, while the lag cannot be measured, while the Electrum connection is down (at once), and before the first
+    its node, while the lag cannot be measured, while its `chain` Electrum connection is down (at once), and before the first
     tip run after a connect; this is the state while electrs catches up after its first index;
   - `ok` (200) otherwise.
 

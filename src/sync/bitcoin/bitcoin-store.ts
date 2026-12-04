@@ -147,8 +147,9 @@ export class BitcoinStore {
 
   /**
    * Rolls back everything above `forkHeight` in one transaction: the blocks go, transactions above it are back in the
-   * mempool until the chain shows them again, and every address with such a transaction is synced again. Answers the
-   * number of addresses marked for a new sync.
+   * mempool until the chain shows them again, and every address with such a transaction is synced again (one in
+   * quarantine or back on probation keeps that state and is read by the probe). Answers the number of addresses
+   * affected.
    */
   async rollback(forkHeight: number): Promise<number> {
     return this.db.transaction(async (tx) => {
@@ -173,8 +174,11 @@ export class BitcoinStore {
         `UPDATE "btc_utxo" SET "block_height" = NULL WHERE "blockchain" = $1 AND "block_height" > $2`,
         params,
       );
+      // An address in quarantine or back on probation (`error`) keeps that state: its pause, its failures, and its
+      // probe read stay as they were; the probe reads it again in full anyway.
       await tx.query(
-        `UPDATE "btc_watched_address" SET "status" = 'pending', "electrum_status" = NULL
+        `UPDATE "btc_watched_address"
+         SET "status" = CASE WHEN "status" = 'error' THEN 'error' ELSE 'pending' END, "electrum_status" = NULL
          WHERE "blockchain" = $1 AND "address" = ANY($2::text[])`,
         [this.blockchain, affected.map((row) => row.address)],
       );
@@ -300,7 +304,10 @@ export class BitcoinStore {
     return Number(row.count);
   }
 
-  /** Addresses whose last sync or subscription failed and that wait for their next try. */
+  /**
+   * Addresses whose last sync or subscription failed (`error` with a scripthash): in quarantine until `next_retry_at`,
+   * or back on probation until a probe reads them. A row that is no address of the network (no scripthash) is not one.
+   */
   async countFailing(): Promise<number> {
     const [row] = await this.db.query<{ count: string }>(
       `SELECT count(*) AS "count" FROM "btc_watched_address"

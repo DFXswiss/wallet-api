@@ -6,8 +6,9 @@ export const QUARANTINE_COLUMNS = ['failed_attempts', 'next_retry_at'];
 
 /**
  * An address whose sync or Electrum subscription failed waits before it is tried again (docs/sync-service.md,
- * "Addresses"): `failed_attempts` counts the failures since its last successful sync, `next_retry_at` is the end of its
- * quarantine. The sync service writes both (its role has UPDATE on the whole table already, granted again here by
+ * "Quarantine" and "Confirmed and on probation"): `failed_attempts` counts its failures until the server takes its
+ * subscription after a successful read on probation (only that confirmation resets it, not a successful sync alone),
+ * `next_retry_at` is the end of its quarantine. The sync service writes both (its role has UPDATE on the whole table already, granted again here by
  * column so the grant does not depend on that); wallet-api only reads them.
  */
 export class WatchedAddressQuarantine1798347261537 implements MigrationInterface {

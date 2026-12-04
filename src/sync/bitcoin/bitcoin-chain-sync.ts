@@ -76,6 +76,13 @@ export const CONTROL_SCRIPTHASH = scripthash(
 
 type Unspent = { tx_hash: string; tx_pos: number; height: number; value: number };
 
+/** A database failure during the sync of one address: a failure of the run, never of the address. */
+export class AddressStoreError extends Error {
+  constructor(readonly failure: unknown) {
+    super(`database failed: ${String(failure)}`);
+  }
+}
+
 /** Runs one task at a time, in order. */
 export class Mutex {
   private tail: Promise<unknown> = Promise.resolve();
@@ -110,7 +117,11 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, work: (item: T
  */
 export class BitcoinChainSync {
   private readonly notified = new Map<string, string | null>();
-  /** Scripthashes whose subscription failed at a (re)connect, put into quarantine by the next address run. */
+  /**
+   * Scripthashes whose subscription failed at a (re)connect or in a batch: the next address run sends the address back
+   * to probation without counting a failure (`demoteSubscribeFailures`), or, for the subscription that confirms an
+   * address after its read on probation, books the failure (`confirmAddress`).
+   */
   private readonly subscribeFailures = new Map<string, Error>();
   private readonly descriptors = new Map<string, WalletDescriptor>();
   private loadedAll = false;
@@ -163,7 +174,10 @@ export class BitcoinChainSync {
     this.trigger('tip');
   }
 
-  /** A subscription the server refused or did not answer in time; the next address run quarantines the address. */
+  /**
+   * A subscription the server refused or did not answer in time; the next address run sends the address back to
+   * probation, or books the failure when it was the subscription that confirms the address.
+   */
   onSubscribeFailed(scripthash: string, error: Error): void {
     this.subscribeFailures.set(scripthash, error);
     this.trigger('addresses');
@@ -311,9 +325,18 @@ export class BitcoinChainSync {
     await this.store.saveBlocks(blocks);
   }
 
+  /** A database call of an address sync: its failure is the run's, never the address's. */
+  private async stored<T>(work: () => Promise<T>): Promise<T> {
+    try {
+      return await work();
+    } catch (error) {
+      throw new AddressStoreError(error);
+    }
+  }
+
   /** The headers of the heights the cache lacks, read from the server before the chain lock is taken. */
   private async missingBlocks(heights: readonly number[], electrum: ElectrumApi): Promise<Map<number, StoredBlock>> {
-    const known = await this.store.blocksAt(heights);
+    const known = await this.stored(() => this.store.blocksAt(heights));
     const fetched = await mapLimit(
       heights.filter((height) => !known.has(height)),
       FETCH_CONCURRENCY,
@@ -331,11 +354,11 @@ export class BitcoinChainSync {
     read: Map<number, StoredBlock>,
     electrum: ElectrumApi,
   ): Promise<Map<number, StoredBlock>> {
-    const known = await this.store.blocksAt(heights);
+    const known = await this.stored(() => this.store.blocksAt(heights));
     const missing = heights.filter((height) => !known.has(height) && !read.has(height));
     const fetched = await mapLimit(missing, FETCH_CONCURRENCY, (height) => this.header(height, electrum));
     const added = [...[...read.values()].filter((block) => !known.has(block.height)), ...fetched];
-    await this.store.saveBlocks(added);
+    await this.stored(() => this.store.saveBlocks(added));
     added.forEach((block) => known.set(block.height, block));
     return known;
   }
@@ -365,11 +388,14 @@ export class BitcoinChainSync {
 
   /**
    * One run of the address work: first the confirmed addresses (synced before, not failed since) on the address
-   * connection, then at most `PROBE_BATCH` addresses on probation per round on the probe connection, ended by the first
-   * timeout. An address that fails while the server answers the control request is quarantined and counted, not a
-   * failure of the run; the run fails when the Electrum connection, the server, or the database fails, and then books
-   * nothing on the addresses. The chain lock is taken per gap extension and per address write, never for the whole run,
-   * so the tip runs in between.
+   * connection, then at most `PROBE_BATCH` addresses on probation per round on the probe connection. An address that
+   * fails while the server answers the control request is quarantined and counted, not a failure of the run. The run
+   * fails, and books nothing on the address it was at, when the address connection is not connected at its start, when
+   * a connection is lost during a read, when the server fails the control request, or when the database fails. A timeout
+   * closes its connection: it is the failure of the address that caused it, and the remaining addresses of that
+   * connection wait for the next run, which the run does not fail for. After a failed run every confirmed address is
+   * loaded again, so none stays synced but unsubscribed. The chain lock is taken per gap extension and per address
+   * write, never for the whole run, so the tip runs in between.
    */
   async syncAddresses(): Promise<void> {
     if (!this.addressElectrum.connected) {
@@ -393,7 +419,7 @@ export class BitcoinChainSync {
     );
     this.metrics.set(
       'wallet_sync_bitcoin_failing_addresses',
-      'Watched addresses whose last sync or subscription failed, waiting in quarantine.',
+      'Watched addresses whose last sync or subscription failed: in quarantine, or back on probation until a probe reads them.',
       this.labels,
       await this.store.countFailing(),
     );
@@ -407,6 +433,9 @@ export class BitcoinChainSync {
       const probedUsed = await this.probeAddresses();
       return confirmedUsed || probedUsed;
     } catch (error) {
+      // An address the run synced on probation may be confirmed in the database but not subscribed yet (the run ended
+      // before its subscription): the next run loads every confirmed address and subscribes the ones that are not.
+      this.loadedAll = false;
       // Nothing of this run is lost: its notifications are compared again on the next run.
       statuses.forEach((status, hash) => {
         if (!this.notified.has(hash)) {
@@ -603,13 +632,13 @@ export class BitcoinChainSync {
   /**
    * Syncs one address; answers whether it is used, or `undefined` when it failed and was put into quarantine (it is no
    * longer watched until then). A lost Electrum connection, a failing server (the control request fails too), and a
-   * failing database are no failure of the address: they end the run and book nothing on it.
+   * failing database (`AddressStoreError`) are no failure of the address: they end the run and book nothing on it.
    */
   private async syncAddressOrQuarantine(row: WatchedAddress, electrum: ElectrumApi): Promise<boolean | undefined> {
     try {
       return await this.syncAddress(row, electrum);
     } catch (error) {
-      if (error instanceof ElectrumDisconnectedError) {
+      if (error instanceof ElectrumDisconnectedError || error instanceof AddressStoreError) {
         throw error;
       }
       await this.bookFailure(row.scripthash as string, error as Error);
@@ -628,7 +657,7 @@ export class BitcoinChainSync {
     // Connected, so the server's tip is known.
     const tipHeight = (electrum.tip as { height: number }).height;
     const txids = [...new Set(history.map((item) => item.tx_hash))];
-    const stored = await this.store.transactions(txids);
+    const stored = await this.stored(() => this.store.transactions(txids));
     const transactions = new Map<string, AnalysedTransaction>();
     await mapLimit(txids, FETCH_CONCURRENCY, async (txid) => {
       const known = stored.get(txid);
@@ -745,7 +774,7 @@ export class BitcoinChainSync {
       });
     }
     sync.utxos = [...utxos.values()];
-    await this.store.saveAddressSync(sync);
+    await this.stored(() => this.store.saveAddressSync(sync));
     return history.length > 0;
   }
 
