@@ -11,6 +11,7 @@ import { DescriptorAccountKey1798300000000 } from '../migrations/1798300000000-D
 import { OutgoingPerPrepare1798305800000 } from '../migrations/1798305800000-OutgoingPerPrepare';
 import { WatchedAddressQuarantine1798347261537 } from '../migrations/1798347261537-WatchedAddressQuarantine';
 import { PasskeyChallengeSessionKey1798356420000 } from '../migrations/1798356420000-PasskeyChallengeSessionKey';
+import { SparkIdentityProof1798360000000 } from '../migrations/1798360000000-SparkIdentityProof';
 import { WalletSession1798400000000 } from '../migrations/1798400000000-WalletSession';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
@@ -28,5 +29,6 @@ export const WALLET_MIGRATIONS = [
   OutgoingPerPrepare1798305800000,
   WatchedAddressQuarantine1798347261537,
   PasskeyChallengeSessionKey1798356420000,
+  SparkIdentityProof1798360000000,
   WalletSession1798400000000,
 ];

@@ -16,7 +16,7 @@ import { RelyingPartyService } from '../config/relying-party.service';
 import { PasskeyChallenge } from '../entities/passkey-challenge.entity';
 import { PasskeyCredential } from '../entities/passkey-credential.entity';
 import { WalletAccount } from '../entities/wallet-account.entity';
-import { SessionService } from '../auth/session.service';
+import { END_ACCOUNT_SESSIONS_SQL, SessionService } from '../auth/session.service';
 import {
   WEBAUTHN_VERIFIER,
   WebAuthnVerifier,
@@ -426,6 +426,8 @@ export class PasskeyService {
       if (!account.affected) {
         throw walletError(401, 'SessionInvalid');
       }
+      // Every session of the account ends with the revocation, by the database clock.
+      await manager.query(END_ACCOUNT_SESSIONS_SQL, [walletAccountId]);
       return stampedAt;
     });
     return { revokedAt: revokedAt.toISOString() };

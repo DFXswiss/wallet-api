@@ -6,10 +6,39 @@ export const MAX_SATS = 2_100_000_000_000_000;
 /** BOLT11 descriptions are at most 639 bytes; longer text never fits an invoice. */
 export const MAX_DESCRIPTION_LENGTH = 639;
 
+/** A challenge of `POST /v1/wallet/spark/identity-challenge`: 32 bytes, hex. */
+export const SPARK_CHALLENGE_PATTERN = /^[0-9a-fA-F]{64}$/;
+/** An ECDSA signature as 64 bytes r || s, hex (what the SDK's Spark signer returns for `signMessage`). */
+export const SPARK_SIGNATURE_PATTERN = /^[0-9a-fA-F]{128}$/;
+const IDENTITY_PATTERN = /^0[23][0-9a-fA-F]{64}$/;
+
 export class StartSparkSessionDto {
   /** The compressed identity public key of the device's Spark signer (hex); must match the stored Spark address. */
-  @Matches(/^0[23][0-9a-fA-F]{64}$/)
+  @Matches(IDENTITY_PATTERN)
   identityPublicKey: string;
+
+  /**
+   * Required: a challenge with purpose `session` for this identity (docs/spark-spike.md, section 9). Optional here, as
+   * in `UpsertAddressDto`, so a start without it answers 400 `SparkIdentityProofRequired` rather than a validation error.
+   */
+  @IsOptional()
+  @Matches(SPARK_CHALLENGE_PATTERN)
+  challenge?: string;
+
+  /** Required: the identity key's signature of the challenge's message (64 bytes r || s, hex); optional here as above. */
+  @IsOptional()
+  @Matches(SPARK_SIGNATURE_PATTERN)
+  signature?: string;
+}
+
+export class SparkIdentityChallengeDto {
+  /** The compressed identity public key the device will prove (hex). */
+  @Matches(IDENTITY_PATTERN)
+  identityPublicKey: string;
+
+  /** What the proof is for: storing the Spark address (`address`) or starting a device session (`session`). */
+  @IsIn(['address', 'session'])
+  purpose: 'address' | 'session';
 }
 
 /**

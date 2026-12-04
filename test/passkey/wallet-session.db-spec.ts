@@ -2,7 +2,11 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { DataSource } from 'typeorm';
 import { SessionAccountService } from '../../src/auth/session-account.service';
-import { SessionService, WALLET_SESSION_TTL_SECONDS } from '../../src/auth/session.service';
+import {
+  END_ACCOUNT_SESSIONS_SQL,
+  SessionService,
+  WALLET_SESSION_TTL_SECONDS,
+} from '../../src/auth/session.service';
 import { BitcoinPreparedPayment } from '../../src/entities/bitcoin-prepared-payment.entity';
 import { PasskeyAddress } from '../../src/entities/passkey-address.entity';
 import { PasskeyChallenge } from '../../src/entities/passkey-challenge.entity';
@@ -114,6 +118,19 @@ describe('wallet sessions on Postgres', () => {
   it('refuses a token without a stored session', async () => {
     const token = sessions.sign(ACCOUNT, '00000000-0000-4000-8000-0000000007ff');
     expect(await status(accounts.requireAccountId(token))).toBe('401 SessionInvalid');
+  });
+
+  it('ends every session of the account on a passkey revocation, and only those, by the database clock', async () => {
+    const first = await open();
+    const second = await open();
+    const other = await open(OTHER_ACCOUNT);
+    // The statement finishRevocation runs in its transaction.
+    await source.transaction((manager) => manager.query(END_ACCOUNT_SESSIONS_SQL, [ACCOUNT]));
+    expect(await status(accounts.requireAccountId(first))).toBe('401 SessionInvalid');
+    expect(await status(accounts.requireAccountId(second))).toBe('401 SessionInvalid');
+    await expect(accounts.requireAccountId(other)).resolves.toBe(OTHER_ACCOUNT);
+    // A sign-in after the revocation opens a new, live session.
+    await expect(accounts.requireAccountId(await open())).resolves.toBe(ACCOUNT);
   });
 
   it('drops the sessions of a deleted account', async () => {

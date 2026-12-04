@@ -109,9 +109,29 @@
   ],
   "exclusions": [
     {
+      "workflow": ".github/workflows/wallet-api-ci.yml",
+      "job": "architecture",
+      "reason": "Runs npm run check:architecture against a Postgres service container that the job starts. It needs that database, so it runs only on GitHub-hosted runners and is required as the GitHub check Architecture."
+    },
+    {
+      "workflow": ".github/workflows/wallet-api-ci.yml",
+      "job": "sync",
+      "reason": "Runs npm run test:sync against a Postgres service container that the job starts. It needs that database, so it runs only on GitHub-hosted runners and is required as the GitHub check Sync tests."
+    },
+    {
+      "workflow": ".github/workflows/wallet-api-ci.yml",
+      "job": "spark",
+      "reason": "Runs npm run test:spark against a Postgres service container that the job starts. It needs that database, so it runs only on GitHub-hosted runners and is required as the GitHub check Spark tests."
+    },
+    {
       "workflow": ".github/workflows/a38-guard.yml",
       "job": "guard",
       "reason": "Reconciles review and CI evidence for the pull request. It is not an author test."
+    },
+    {
+      "workflow": ".github/workflows/a38-pr-event.yml",
+      "job": "event",
+      "reason": "Only names a pull request event so that the dfx pr guard runs through workflow_run. It is not an author test."
     },
     {
       "workflow": ".github/workflows/ensure-branches.yml",
@@ -125,8 +145,13 @@
     },
     {
       "workflow": ".github/workflows/release-pr-author.yml",
-      "job": "bot-author",
-      "reason": "Checks that pull requests into main are opened by github-actions[bot]. It is not an author test."
+      "job": "signal",
+      "reason": "Signals a pull request event into main so that Main pull request status judges its author. It is not an author test."
+    },
+    {
+      "workflow": ".github/workflows/main-pr-status.yml",
+      "job": "status",
+      "reason": "Posts the statuses Release PR from the bot and Main only from develop on the head of a pull request into main. It is not an author test."
     },
     {
       "workflow": ".github/workflows/wallet-api-dev.yml",
@@ -160,8 +185,8 @@
     },
     {
       "workflow": ".github/workflows/main-from-develop.yml",
-      "job": "only-develop",
-      "reason": "Checks that pull requests into main come from develop. It is not an author test."
+      "job": "signal",
+      "reason": "Signals a pull request event into main so that Main pull request status judges its source branch. It is not an author test."
     },
     {
       "workflow": ".github/workflows/staging-from-main.yml",

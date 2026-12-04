@@ -5,6 +5,7 @@ import { SessionGuard } from '../../src/auth/session.guard';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { SparkFamilyGuard } from '../../src/spark/spark-family.guard';
+import { SparkIdentityProof, SparkIdentityProofs } from '../../src/spark/spark-identity-proof';
 import { SparkController } from '../../src/spark/spark.controller';
 import { SparkService } from '../../src/spark/spark.service';
 import { allFamiliesOn, launchFamilies } from '../wallet-families.fixtures';
@@ -15,8 +16,11 @@ const IDENTITY = `02${'ab'.repeat(32)}`;
 
 type FakeService = { [K in keyof SparkService]: jest.Mock };
 
+const PROOF = { challenge: 'ab'.repeat(32), signature: 'cd'.repeat(64) };
+
 function fakeService(): FakeService {
   return {
+    issueIdentityChallenge: jest.fn(async () => ({ challenge: PROOF.challenge })),
     startSession: jest.fn(async () => ({ session: null })),
     endSession: jest.fn(async () => undefined),
     state: jest.fn(async () => ({ session: null })),
@@ -58,7 +62,8 @@ async function start(
 
 // Every row has three values: with fewer values than parameters, Jest would pass a `done` callback as the body.
 const ROUTES: [string, string, unknown][] = [
-  ['PUT', '/v1/wallet/spark/session', { identityPublicKey: IDENTITY }],
+  ['POST', '/v1/wallet/spark/identity-challenge', { identityPublicKey: IDENTITY, purpose: 'session' }],
+  ['PUT', '/v1/wallet/spark/session', { identityPublicKey: IDENTITY, ...PROOF }],
   ['DELETE', '/v1/wallet/spark/session', undefined],
   ['GET', '/v1/wallet/spark/state', undefined],
   ['GET', '/v1/wallet/spark/sign-requests', undefined],
@@ -133,23 +138,78 @@ describe('Spark routes while the spark family is on', () => {
     expect(response.status).toBe(401);
   });
 
-  it('starts and ends the session', async () => {
-    let response = await request(baseUrl, 'PUT', '/v1/wallet/spark/session', { identityPublicKey: IDENTITY });
+  it('issues identity challenges for both purposes', async () => {
+    for (const purpose of ['address', 'session']) {
+      const response = await request(baseUrl, 'POST', '/v1/wallet/spark/identity-challenge', {
+        identityPublicKey: IDENTITY,
+        purpose,
+      });
+      expect(response.status).toBe(201);
+      expect(service.issueIdentityChallenge).toHaveBeenLastCalledWith(ACCOUNT, IDENTITY, purpose);
+    }
+  });
+
+  it.each([
+    ['no purpose', { identityPublicKey: IDENTITY }],
+    ['another purpose', { identityPublicKey: IDENTITY, purpose: 'login' }],
+    ['a short key', { identityPublicKey: '02ab', purpose: 'session' }],
+  ])('refuses a challenge with %s', async (_label, body) => {
+    const response = await request(baseUrl, 'POST', '/v1/wallet/spark/identity-challenge', body);
+    expect(response.status).toBe(400);
+    expect(service.issueIdentityChallenge).not.toHaveBeenCalled();
+  });
+
+  it('starts the session with the proof, and ends it', async () => {
+    let response = await request(baseUrl, 'PUT', '/v1/wallet/spark/session', { identityPublicKey: IDENTITY, ...PROOF });
     expect(response.status).toBe(200);
-    expect(service.startSession).toHaveBeenCalledWith(ACCOUNT, IDENTITY);
+    expect(service.startSession).toHaveBeenCalledWith(ACCOUNT, IDENTITY, PROOF);
     response = await request(baseUrl, 'DELETE', '/v1/wallet/spark/session');
     expect(response.status).toBe(204);
     expect(service.endSession).toHaveBeenCalledWith(ACCOUNT);
   });
 
   it.each([
-    ['no key', {}],
-    ['an uncompressed key', { identityPublicKey: `04${'ab'.repeat(32)}` }],
-    ['a short key', { identityPublicKey: '02ab' }],
+    ['no key', { ...PROOF }],
+    ['an uncompressed key', { identityPublicKey: `04${'ab'.repeat(32)}`, ...PROOF }],
+    ['a short key', { identityPublicKey: '02ab', ...PROOF }],
+    [
+      'a DER signature',
+      { identityPublicKey: IDENTITY, challenge: PROOF.challenge, signature: `3044${'00'.repeat(68)}` },
+    ],
+    ['a short challenge', { identityPublicKey: IDENTITY, challenge: 'ab', signature: PROOF.signature }],
   ])('refuses a session with %s', async (_label, body) => {
     const response = await request(baseUrl, 'PUT', '/v1/wallet/spark/session', body);
     expect(response.status).toBe(400);
     expect(service.startSession).not.toHaveBeenCalled();
+  });
+
+  // A missing part of the proof passes validation, as on PUT addresses, so the proof check answers its own code.
+  it.each([
+    ['no proof', { identityPublicKey: IDENTITY }, { challenge: undefined, signature: undefined }],
+    [
+      'no signature',
+      { identityPublicKey: IDENTITY, challenge: PROOF.challenge },
+      { challenge: PROOF.challenge, signature: undefined },
+    ],
+    [
+      'no challenge',
+      { identityPublicKey: IDENTITY, signature: PROOF.signature },
+      { challenge: undefined, signature: PROOF.signature },
+    ],
+  ])('answers 400 SparkIdentityProofRequired for a session with %s', async (_label, body, proof) => {
+    const challenges = { issueIdentityChallenge: jest.fn(), takeIdentityChallenge: jest.fn() };
+    service.startSession.mockImplementation((account: string, identity: string, given: SparkIdentityProof) =>
+      new SparkIdentityProofs(challenges).verify(account, 'session', identity, given),
+    );
+    const response = await request(baseUrl, 'PUT', '/v1/wallet/spark/session', body);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      statusCode: 400,
+      code: 'SparkIdentityProofRequired',
+      message: 'SparkIdentityProofRequired',
+    });
+    expect(service.startSession).toHaveBeenCalledWith(ACCOUNT, IDENTITY, proof);
+    expect(challenges.takeIdentityChallenge).not.toHaveBeenCalled();
   });
 
   it('reads the state', async () => {
