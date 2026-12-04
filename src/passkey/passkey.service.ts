@@ -31,19 +31,23 @@ import {
  */
 export const CHALLENGE_TTL_SECONDS = 300;
 /**
+ * A challenge younger than this is never deleted to make room in a full pool: the WebAuthn timeout of 60 seconds plus
+ * a margin, so a ceremony in flight is not displaced.
+ */
+export const MIN_EVICTABLE_CHALLENGE_AGE_SECONDS = 90;
+/**
  * Table size of live register challenges of all clients together; a row is a few hundred bytes, so 10,000 rows stay
- * small. At this size a further begin does not simply fail: it replaces the oldest register challenge of the heaviest
- * network that holds more of them than the requester's own (see `makeRoomInPool`), so whoever fills the pool only
- * displaces their own kind and never locks out a client at its own limits. Register and authenticate have a pool each,
- * so a registration flood never touches login.
+ * small. At this size a further begin may only replace a challenge older than
+ * {@link MIN_EVICTABLE_CHALLENGE_AGE_SECONDS} of a bucket heavier than its own (see `makeRoomInPool`); if there is
+ * none, it is refused. Register and authenticate have a pool each, so a registration flood never touches login.
  */
 export const MAX_LIVE_REGISTER_CHALLENGES = 10_000;
 /** Table size of live authenticate challenges of all clients together, apart from registrations; as above. */
 export const MAX_LIVE_AUTHENTICATE_CHALLENGES = 10_000;
 /**
  * Live register and authenticate challenges per client bucket (an IPv4 address or an IPv6 /64), checked before the
- * pool of its purpose. One login or registration needs one begin, a retry a second; 20 within the 5-minute lifetime leaves room
- * for several people behind one NAT.
+ * pool of its purpose. One login or registration needs one begin, a retry a second; 20 within the 5-minute lifetime
+ * leaves room for several people behind one NAT.
  */
 export const MAX_LIVE_CHALLENGES_PER_CLIENT = 20;
 /**
@@ -78,22 +82,41 @@ const GLOBAL_CAPS: Record<'register' | 'authenticate', number> = {
   authenticate: MAX_LIVE_AUTHENTICATE_CHALLENGES,
 };
 const CHALLENGE_ADVISORY_LOCK = '481201001';
-/** The bucket a ceremony counts in when its pool is full: its network, else its client, else no known client (null). */
+/**
+ * The bucket a ceremony counts in when its pool is full: its network, else its client, else no known client (null).
+ * Index `IDX_passkey_challenge_pool` covers (purpose, this, expires_at).
+ */
 const POOL_BUCKET = 'COALESCE("client_network_key", "client_key")';
-/** Live challenges of one purpose ($1) at $2 in one bucket ($3). */
-export const POOL_BUCKET_LIVE_SQL =
-  `SELECT count(*)::int AS "live" FROM "passkey_challenge" ` +
-  `WHERE "purpose" = $1 AND "expires_at" > $2 AND ${POOL_BUCKET} IS NOT DISTINCT FROM $3::text`;
-/** The bucket other than $3 that holds the most live challenges of purpose $1 at $2, with their number. */
-export const POOL_HEAVIEST_OTHER_SQL =
-  `SELECT ${POOL_BUCKET} AS "bucket", count(*)::int AS "live" FROM "passkey_challenge" ` +
-  `WHERE "purpose" = $1 AND "expires_at" > $2 AND ${POOL_BUCKET} IS DISTINCT FROM $3::text ` +
-  `GROUP BY 1 ORDER BY 2 DESC LIMIT 1`;
-/** Deletes the oldest live challenge of purpose $1 at $2 in bucket $3. */
-export const POOL_EVICT_OLDEST_SQL =
-  `DELETE FROM "passkey_challenge" WHERE "id" = (SELECT "id" FROM "passkey_challenge" ` +
-  `WHERE "purpose" = $1 AND "expires_at" > $2 AND ${POOL_BUCKET} IS NOT DISTINCT FROM $3::text ` +
-  `ORDER BY "expires_at" ASC, "id" ASC LIMIT 1)`;
+/**
+ * Makes room for one challenge of purpose $1 at $2 for a requester in bucket $3 and returns the id it deleted, or no
+ * row. It deletes the oldest challenge that expires at or before $4 (so is at least
+ * {@link MIN_EVICTABLE_CHALLENGE_AGE_SECONDS} old) of the bucket other than $3 that holds more live challenges of the
+ * purpose than $3 does and has such an old one; among those the one with the most live challenges, and on a tie the
+ * one with the smallest key. Keys are HMACs under the service's secret, so no client can choose its place in that
+ * order.
+ */
+export const POOL_MAKE_ROOM_SQL = `
+WITH "live" AS (
+  SELECT "id", "expires_at", ${POOL_BUCKET} AS "bucket" FROM "passkey_challenge"
+  WHERE "purpose" = $1 AND "expires_at" > $2
+), "own" AS (
+  SELECT count(*) AS "n" FROM "live" WHERE "bucket" IS NOT DISTINCT FROM $3::text
+), "victim" AS (
+  SELECT "bucket" FROM "live" WHERE "bucket" IS DISTINCT FROM $3::text
+  GROUP BY "bucket"
+  HAVING count(*) > (SELECT "n" FROM "own") AND min("expires_at") <= $4
+  ORDER BY count(*) DESC, "bucket" ASC NULLS LAST
+  LIMIT 1
+), "evicted" AS (
+  DELETE FROM "passkey_challenge" WHERE "id" = (
+    SELECT "live"."id" FROM "live" JOIN "victim" ON "live"."bucket" IS NOT DISTINCT FROM "victim"."bucket"
+    WHERE "live"."expires_at" <= $4
+    ORDER BY "live"."expires_at" ASC, "live"."id" ASC
+    LIMIT 1
+  )
+  RETURNING "id"
+)
+SELECT "id" FROM "evicted"`;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function uniqueViolation(error: unknown): boolean {
@@ -426,8 +449,8 @@ export class PasskeyService {
    * client address share one bucket) or {@link MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK} from its network. A register or
    * authenticate challenge is refused once its client has {@link MAX_LIVE_CHALLENGES_PER_CLIENT} live ones or its
    * network {@link MAX_LIVE_CHALLENGES_PER_NETWORK} (without a public client address it skips both). When the pool of
-   * its purpose is full, it replaces a challenge of a heavier bucket or is refused (`makeRoomInPool`); register and
-   * authenticate each have their own pool, so filling one never touches the other.
+   * its purpose is full, it replaces an old challenge of a heavier bucket or is refused (`makeRoomInPool`);
+   * register and authenticate each have their own pool, so filling one never touches the other.
    */
   private async storeChallenge(
     challenge: string,
@@ -572,12 +595,18 @@ export class PasskeyService {
   }
 
   /**
-   * Keeps the pool of one purpose at its size. Below it nothing happens. At it, the oldest live challenge of that
-   * purpose is deleted from the heaviest other bucket (`bucket`: the requester's network key, else client key, else
-   * null for no known client), but only when that bucket holds more of them than the requester's own; otherwise the
-   * begin is refused with 429. Whoever fills the pool can thus only displace buckets heavier than their own, and a
-   * client within its own limits always finds room while others hold more. The oldest challenge of the whole pool is
-   * never taken: that would let a flood evict every in-flight ceremony and free its own budget doing so.
+   * Keeps the pool of one purpose at its size. Below it only the live challenges of the purpose are counted. At it,
+   * one challenge older than {@link MIN_EVICTABLE_CHALLENGE_AGE_SECONDS} is deleted from a bucket heavier than the
+   * requester's (`bucket`: its network key, else client key, else null for no known client), as
+   * {@link POOL_MAKE_ROOM_SQL} picks it; when there is none, the begin is refused with 429.
+   *
+   * A ceremony in flight is therefore never displaced, and whoever fills the pool can only displace old challenges of
+   * buckets heavier than their own. The residual: an attacker who keeps every one of the 10,000 challenges of a pool
+   * younger than 90 seconds, from at least 20 networks and 500 clients within their own limits (about 111 begins per
+   * second, each of which must itself find an old challenge of a heavier bucket to replace), blocks new begins of that
+   * route while this lasts. Cost under the challenge lock: below a full pool only the count of the purpose's live rows
+   * (about 1 ms at 10,000 rows on Postgres 16); at a full pool the statement also groups them by bucket (about 3.5 ms).
+   * The index `IDX_passkey_challenge_pool` serves both once the table is larger than the pools.
    */
   private async makeRoomInPool(
     challenges: Repository<PasskeyChallenge>,
@@ -592,15 +621,15 @@ export class PasskeyService {
     if ((await pool.getCount()) < GLOBAL_CAPS[purpose]) {
       return;
     }
-    const [own] = (await challenges.query(POOL_BUCKET_LIVE_SQL, [purpose, now, bucket])) as { live: number }[];
-    const [heaviest] = (await challenges.query(POOL_HEAVIEST_OTHER_SQL, [purpose, now, bucket])) as {
-      bucket: string | null;
-      live: number;
+    const evictableUntil = new Date(
+      now.getTime() + (CHALLENGE_TTL_SECONDS - MIN_EVICTABLE_CHALLENGE_AGE_SECONDS) * 1000,
+    );
+    const evicted = (await challenges.query(POOL_MAKE_ROOM_SQL, [purpose, now, bucket, evictableUntil])) as {
+      id: string;
     }[];
-    if (!heaviest || heaviest.live <= (own?.live ?? 0)) {
+    if (evicted.length === 0) {
       throw walletError(429, 'ChallengeRateLimited');
     }
-    await challenges.query(POOL_EVICT_OLDEST_SQL, [purpose, now, heaviest.bucket]);
   }
 
   private async findUsableChallenge(

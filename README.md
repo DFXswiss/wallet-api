@@ -304,12 +304,20 @@ devices, which then share these 500; one of them needs 500 begins within 5 minut
 network.
 
 Register and authenticate each have a pool of 10,000 live challenges, so a flood of registrations never touches login.
-Twenty networks at their limits fill a pool, but a full pool does not lock anyone out: a begin then deletes the oldest
-live challenge of its route from the bucket that holds the most of them (the network key, else the client key, else
-all requests without a client address together), as long as that bucket holds more than the requester's own; else it
-answers 429. A client of another network therefore always gets its challenge, and a flood that goes on only displaces
-the challenges of the flooding networks, which hold the most. The oldest challenge of the whole pool is never taken,
-so a flood cannot evict challenges in flight from small networks. The pool size stays the bound on the table size.
+A begin at a full pool makes room by deleting one challenge of its route, if one qualifies, and answers 429 otherwise.
+It is the oldest challenge that is at least 90 seconds old (the WebAuthn timeout of 60 seconds plus a margin) in the
+bucket that holds more live challenges of the route than the requester's own bucket, has such an old challenge, and
+of those holds the most; on a tie, the bucket with the smallest key. A bucket is the network key, else the client
+key, else all requests without a client address together; the keys are HMACs under the service's secret, so no
+client can choose its place in that order. A ceremony in flight is never displaced, and a flood only displaces old
+challenges of buckets heavier than its own. The pool size stays the bound on the table size.
+
+The residual: an attacker who keeps all 10,000 challenges of a pool younger than 90 seconds blocks new begins of that
+route while this lasts. Within the per-client and per-network limits that needs at least 20 networks and 500 clients
+sending about 111 begins per second, each of which must itself find an old challenge of a heavier bucket to replace.
+The cost under the challenge lock: below a full pool a begin only counts the live challenges of its route (about 1 ms
+at 10,000 rows on Postgres 16); at a full pool one statement also groups them by bucket (about 3.5 ms). The index
+`IDX_passkey_challenge_pool` on purpose, bucket and expiry serves both once the table is larger than the pools.
 
 Revoking a credential is the only way to end a session. One revocation needs one challenge, and 5 per session allow
 retries. A revoke challenge belongs to its account and to the session that began it (`passkey_challenge.session_key`,

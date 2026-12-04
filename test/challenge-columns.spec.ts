@@ -84,6 +84,13 @@ describe('passkey_challenge columns used by the queries', () => {
     expect(migration).toContain('ALTER TABLE "passkey_challenge" ADD COLUMN "session_key" text NULL');
     expect(migration).toContain('ALTER TABLE "passkey_challenge" DROP COLUMN IF EXISTS "session_key"');
     expect(challenge.findColumnWithDatabaseName('session_key')?.isNullable).toBe(true);
+    // The full-pool queries group by this expression; the entity names the index and leaves it to the migration.
+    expect(migration.replace(/['`]\s*\+\s*['`]/g, '')).toContain(
+      'CREATE INDEX "IDX_passkey_challenge_pool" ON "passkey_challenge" ' +
+        '("purpose", (COALESCE("client_network_key", "client_key")), "expires_at")',
+    );
+    expect(migration).toContain('DROP INDEX IF EXISTS "IDX_passkey_challenge_pool"');
+    expect(challenge.indices.find((index) => index.name === 'IDX_passkey_challenge_pool')?.synchronize).toBe(false);
     expect(WALLET_MIGRATIONS[WALLET_MIGRATIONS.length - 1]).toBe(PasskeyChallengeSessionKey1798356420000);
   });
 });

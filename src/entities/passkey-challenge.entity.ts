@@ -6,6 +6,9 @@ export type PasskeyChallengePurpose = 'register' | 'authenticate' | 'revoke';
 @Entity('passkey_challenge')
 @Index('IDX_passkey_challenge_client_key', ['clientKey', 'expiresAt'])
 @Index('IDX_passkey_challenge_client_network_key', ['clientNetworkKey', 'expiresAt'])
+// An expression index of the migration (purpose, COALESCE(client_network_key, client_key), expires_at); TypeORM
+// cannot declare its columns, so it only names it here and leaves it to the migration.
+@Index('IDX_passkey_challenge_pool', { synchronize: false })
 export class PasskeyChallenge {
   @PrimaryGeneratedColumn('uuid')
   id: string;

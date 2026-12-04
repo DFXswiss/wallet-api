@@ -25,9 +25,8 @@ import {
   MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK,
   MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION,
   PasskeyService,
-  POOL_BUCKET_LIVE_SQL,
-  POOL_EVICT_OLDEST_SQL,
-  POOL_HEAVIEST_OTHER_SQL,
+  MIN_EVICTABLE_CHALLENGE_AGE_SECONDS,
+  POOL_MAKE_ROOM_SQL,
 } from '../src/passkey/passkey.service';
 import { isolatedConfig } from './bitcoin-fixtures';
 
@@ -105,28 +104,32 @@ function memoryChallenges() {
       rows.splice(0, rows.length, ...keep);
       return { affected };
     },
-    // The pool queries of a full register or authenticate pool (`POOL_*_SQL`).
-    query: async (sql: string, [purpose, now, bucket]: [string, Date, string | null]) => {
+    // `POOL_MAKE_ROOM_SQL` in memory, as test/passkey/challenge-pool.db-spec.ts checks it on Postgres.
+    query: async (sql: string, [purpose, now, bucket, evictableUntil]: [string, Date, string | null, Date]) => {
+      expect(sql).toBe(POOL_MAKE_ROOM_SQL);
       const bucketOf = (row: Row) => row.clientNetworkKey ?? row.clientKey ?? null;
       const live = rows.filter((row) => row.purpose === purpose && row.expiresAt > now);
-      if (sql === POOL_BUCKET_LIVE_SQL) {
-        return [{ live: live.filter((row) => bucketOf(row) === bucket).length }];
+      const own = live.filter((row) => bucketOf(row) === bucket).length;
+      const groups = new Map<string | null, Row[]>();
+      for (const row of live.filter((candidate) => bucketOf(candidate) !== bucket)) {
+        groups.set(bucketOf(row), [...(groups.get(bucketOf(row)) ?? []), row]);
       }
-      if (sql === POOL_HEAVIEST_OTHER_SQL) {
-        const counts = new Map<string | null, number>();
-        for (const row of live.filter((candidate) => bucketOf(candidate) !== bucket)) {
-          counts.set(bucketOf(row), (counts.get(bucketOf(row)) ?? 0) + 1);
-        }
-        const [heaviest] = [...counts.entries()].sort((left, right) => right[1] - left[1]);
-        return heaviest ? [{ bucket: heaviest[0], live: heaviest[1] }] : [];
+      const [victim] = [...groups.entries()]
+        .filter(([, members]) => members.length > own && members.some((row) => row.expiresAt <= evictableUntil))
+        .sort(
+          ([leftKey, left], [rightKey, right]) =>
+            right.length - left.length ||
+            (leftKey === null ? 1 : rightKey === null ? -1 : leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0),
+        );
+      if (!victim) {
+        return [];
       }
-      expect(sql).toBe(POOL_EVICT_OLDEST_SQL);
-      const [oldest] = live
-        .filter((row) => bucketOf(row) === bucket)
+      const [oldest] = victim[1]
+        .filter((row) => row.expiresAt <= evictableUntil)
         .sort((left, right) => left.expiresAt.getTime() - right.expiresAt.getTime() || (left.id < right.id ? -1 : 1));
       rows.splice(rows.indexOf(oldest), 1);
       evicted.push(oldest);
-      return [];
+      return [{ id: oldest.id }];
     },
     create: (data: Row) => data,
     save: async (row: Row) => {
@@ -344,9 +347,9 @@ describe('full challenge pools of POST register/begin and authenticate/begin', (
   /**
    * Fills the pool of `purpose` as 20 IPv4 /24 networks do with 25 clients each at their own limits: every client and
    * every network is exactly at its limit, and the pool is full. The rows carry the keys `ClientKeyService` gives
-   * these addresses, as if they had come through `POST <purpose>/begin`.
+   * these addresses, as if they had come through `POST <purpose>/begin` over the 20 seconds up to `begunSecondsAgo`.
    */
-  function fillPool(purpose: 'register' | 'authenticate') {
+  function fillPool(purpose: 'register' | 'authenticate', begunSecondsAgo: number) {
     const expiresAt = Date.now() + CHALLENGE_TTL_SECONDS * 1000;
     for (let network = 0; network < networks; network += 1) {
       for (let client = 0; client < clientsPerNetwork; client += 1) {
@@ -358,8 +361,8 @@ describe('full challenge pools of POST register/begin and authenticate/begin', (
             walletAccountId: null,
             clientKey: key,
             clientNetworkKey: networkKey,
-            // In the order they were begun, a millisecond apart.
-            expiresAt: new Date(expiresAt - 20_000 + store.rows.length),
+            // Begun `begunSecondsAgo` seconds ago and before, a millisecond apart.
+            expiresAt: new Date(expiresAt - begunSecondsAgo * 1000 - 20_000 + store.rows.length),
           });
         }
       }
@@ -374,15 +377,15 @@ describe('full challenge pools of POST register/begin and authenticate/begin', (
     ['authenticate', MAX_LIVE_AUTHENTICATE_CHALLENGES],
     ['register', MAX_LIVE_REGISTER_CHALLENGES],
   ])(
-    'serves a fresh client at a full %s pool, and a further flood displaces only the flooding networks',
+    'serves a fresh client at a full %s pool of old challenges, and a further flood displaces only flooding networks',
     async (purpose, cap) => {
-      const attackerNetworks = fillPool(purpose);
+      const attackerNetworks = fillPool(purpose, MIN_EVICTABLE_CHALLENGE_AGE_SECONDS + 10);
       // The flooding clients themselves are at their own limits.
       await expect(post(app, `${purpose}/begin`, { 'cf-connecting-ip': attacker(0, 0) })).resolves.toEqual({
         status: 429,
         body: limited,
       });
-      // A client of another network gets its challenge; the oldest challenge of a full flooding network makes room.
+      // A client of another network gets its challenge; an old challenge of a full flooding network makes room.
       const answer = await post(app, `${purpose}/begin`, { 'cf-connecting-ip': '81.9.9.9' });
       expect(answer).toMatchObject({ status: 200, body: { challengeId: expect.any(String) } });
       const challengeId = answer.body.challengeId as string;
@@ -415,8 +418,44 @@ describe('full challenge pools of POST register/begin and authenticate/begin', (
     120_000,
   );
 
+  it('refuses a fresh client while a flood keeps every challenge of the pool younger than the eviction age', async () => {
+    // The documented residual: nothing in the pool may be displaced, so the begin is refused until challenges age.
+    fillPool('authenticate', 0);
+    await expect(post(app, 'authenticate/begin', { 'cf-connecting-ip': '81.9.9.9' })).resolves.toEqual({
+      status: 429,
+      body: limited,
+    });
+    expect(store.evicted).toHaveLength(0);
+  });
+
+  it('never displaces a young challenge of a small network for a flood spread over many networks', async () => {
+    // A user's network has 3 ceremonies in flight; 4,999 other networks hold 2 old challenges each.
+    const now = Date.now();
+    const young = new Date(now + CHALLENGE_TTL_SECONDS * 1000 - 5_000);
+    const old = new Date(now + (CHALLENGE_TTL_SECONDS - MIN_EVICTABLE_CHALLENGE_AGE_SECONDS - 10) * 1000);
+    const row = (id: string, network: string, expiresAt: Date): Row => ({
+      id,
+      purpose: 'authenticate',
+      walletAccountId: null,
+      clientKey: `${network}-client`,
+      clientNetworkKey: network,
+      expiresAt,
+    });
+    for (let index = 0; index < 3; index += 1) {
+      store.rows.push(row(`user-${index}`, 'user-network', young));
+    }
+    for (let index = 3; index < MAX_LIVE_AUTHENTICATE_CHALLENGES; index += 1) {
+      store.rows.push(row(`spread-${index}`, `spread-${Math.floor(index / 2)}`, old));
+    }
+    await expect(post(app, 'authenticate/begin', { 'cf-connecting-ip': '81.9.9.9' })).resolves.toMatchObject({
+      status: 200,
+    });
+    expect(store.evicted.map((evicted) => evicted.clientNetworkKey)).not.toContain('user-network');
+    expect(store.rows.filter((candidate) => candidate.clientNetworkKey === 'user-network')).toHaveLength(3);
+  });
+
   it('keeps login untouched while registrations fill their pool', async () => {
-    fillPool('register');
+    fillPool('register', 0);
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     try {
       for (const client of [{ 'cf-connecting-ip': '81.2.90.1' }, { 'cf-connecting-ip': '2a01:4f8:90::1' }, {}]) {
