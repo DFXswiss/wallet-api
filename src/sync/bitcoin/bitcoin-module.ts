@@ -12,7 +12,12 @@ import { BitcoinBroadcaster, BroadcastSettings, DEFAULT_BROADCAST_SETTINGS } fro
 import { BitcoinChainSync } from './bitcoin-chain-sync';
 import { BitcoinStore } from './bitcoin-store';
 import { Connector, socketConnector } from './electrum-client';
-import { DEFAULT_ELECTRUM_OPTIONS, ElectrumConnection, ElectrumConnectionOptions } from './electrum-connection';
+import {
+  DEFAULT_ELECTRUM_OPTIONS,
+  ElectrumConnection,
+  ElectrumConnectionOptions,
+  ElectrumRole,
+} from './electrum-connection';
 import { Resolve, assertOwnChainEndpoints } from './endpoint-guard';
 import { OUTGOING_CHANNEL, OutgoingStore } from './outgoing-store';
 
@@ -34,8 +39,8 @@ export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string
 }
 
 /**
- * The Bitcoin part of the sync service: per configured blockchain one Electrum connection (its only chain source),
- * the jobs tip (with reorgs and the index lag), fees, addresses, and broadcast (the outbox of wallet-api), and the
+ * The Bitcoin part of the sync service: per configured blockchain two Electrum connections to its one server (its only
+ * chain source), one for the tip, fees, and broadcasts and one for the watched addresses, the jobs tip (with reorgs and the index lag), fees, addresses, and broadcast (the outbox of wallet-api), and the
  * index check of `/health`. One database listener wakes the broadcaster of a blockchain when wallet-api queued a
  * transaction. No blockchain configured: no jobs.
  */
@@ -57,8 +62,10 @@ export function bitcoinModule(
     );
     for (const chain of bitcoin.chains) {
       const blockchain = chain.network.blockchain;
-      const ref: { electrum?: ElectrumConnection } = {};
-      const electrumOf = () => ref.electrum as ElectrumConnection;
+      // Two connections: the address work has its own, so a slow or failing address never holds up the tip, the
+      // fees, or a broadcast (a request that times out closes its connection, and electrs answers in order).
+      const ref: Partial<Record<ElectrumRole, ElectrumConnection>> = {};
+      const electrumOf = () => ref.chain as ElectrumConnection;
       const sync = new BitcoinChainSync(
         chain,
         { gapLimit: bitcoin.gapLimit, reorgDepth: bitcoin.reorgDepth, maxIndexLag: bitcoin.maxIndexLag },
@@ -67,19 +74,23 @@ export function bitcoinModule(
         metrics,
         log,
         (kind) => trigger(bitcoinJobName(blockchain, kind)),
+        () => ref.addresses as ElectrumConnection,
       );
-      const connection = new ElectrumConnection(
-        blockchain,
-        chain.electrum,
-        chain.genesisHash,
-        sync,
-        log,
-        metrics,
-        deps.electrumOptions,
-        deps.connector,
-      );
-      ref.electrum = connection;
-      connections.push(connection);
+      for (const role of ['chain', 'addresses'] as const) {
+        const connection = new ElectrumConnection(
+          blockchain,
+          chain.electrum,
+          chain.genesisHash,
+          sync,
+          log,
+          metrics,
+          deps.electrumOptions,
+          deps.connector,
+          role,
+        );
+        ref[role] = connection;
+        connections.push(connection);
+      }
       syncs.push(sync);
       const broadcastJob = bitcoinJobName(blockchain, 'broadcast');
       const broadcaster = new BitcoinBroadcaster(

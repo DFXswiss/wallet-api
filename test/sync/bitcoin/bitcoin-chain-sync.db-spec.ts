@@ -1,7 +1,7 @@
 import { DataSource } from 'typeorm';
 import { BITCOIN_NETWORKS } from '../../../src/bitcoin/bitcoin-network';
 import { BitcoinChainSync, FEE_TARGETS, MAX_GAP_ROUNDS, Mutex } from '../../../src/sync/bitcoin/bitcoin-chain-sync';
-import { BitcoinStore } from '../../../src/sync/bitcoin/bitcoin-store';
+import { BitcoinStore, QUARANTINE_MAX_SECONDS, QUARANTINE_MIN_SECONDS } from '../../../src/sync/bitcoin/bitcoin-store';
 import { HistoryItem, electrumStatus, scripthash } from '../../../src/sync/bitcoin/chain-data';
 import { ElectrumConnection } from '../../../src/sync/bitcoin/electrum-connection';
 import { SyncDatabase } from '../../../src/sync/database';
@@ -50,6 +50,29 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
   const one = async <T>(sql: string, params: unknown[] = []): Promise<T> => (await source.query(sql, params))[0];
   const watched = (address: string) =>
     one<Record<string, unknown>>(`SELECT * FROM "btc_watched_address" WHERE "address" = $1`, [address]);
+  /** Adds addresses as wallet-api does, one after the other (so they are requested in this order). */
+  const insertAddresses = async (...addresses: string[]) => {
+    for (const address of addresses) {
+      await source.query(`INSERT INTO "btc_watched_address" ("blockchain", "address") VALUES ('BitcoinRegtest', $1)`, [
+        address,
+      ]);
+    }
+  };
+  const endQuarantine = (address: string) =>
+    source.query(
+      `UPDATE "btc_watched_address" SET "next_retry_at" = now() - interval '1 second' WHERE "address" = $1`,
+      [address],
+    );
+  /** Seconds from now to the end of the address's quarantine. */
+  const pauseSeconds = async (address: string) =>
+    Number(
+      (
+        await one<{ seconds: string }>(
+          `SELECT extract(epoch FROM "next_retry_at" - now()) AS "seconds" FROM "btc_watched_address" WHERE "address" = $1`,
+          [address],
+        )
+      ).seconds,
+    );
 
   /** How many blocks the node behind the mock index is ahead of it. */
   let nodeAhead: number;
@@ -541,34 +564,74 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       ).toBe(1);
     });
 
-    it('subscribes and syncs an address again on the next run when its subscription failed', async () => {
+    it('quarantines an address whose subscription the server refuses, syncs the others, and tries it again later', async () => {
       await connect();
       const address = account.address(0, 0);
-      await source.query(`INSERT INTO "btc_watched_address" ("blockchain", "address") VALUES ('BitcoinRegtest', $1)`, [
-        address,
+      const other = account.address(0, 1);
+      await insertAddresses(address, other);
+      const funding = fundingTx([
+        [address, 1_000n],
+        [other, 2_000n],
       ]);
-      const funding = fundingTx([[address, 1_000n]]);
       addTx(funding);
       histories.set(hashOf(0, 0), [{ tx_hash: funding.txid, height: 0 }]);
+      histories.set(hashOf(0, 1), [{ tx_hash: funding.txid, height: 0 }]);
       const original = mock.handlers['blockchain.scripthash.subscribe'];
       let refuse = true;
       mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) => {
-        if (refuse) {
-          // A notification that arrives while the run fails is newer than the one the run took and is kept.
-          sync.onStatus('kept', 'during');
+        if (refuse && params[0] === hashOf(0, 0)) {
           throw new Error('busy');
         }
         return original(params, socket);
       };
-      sync.onStatus('kept', 'before');
-      sync.onStatus('restored', 'before');
-      await expect(sync.syncAddresses()).rejects.toThrow('1 of 1 scripthash subscriptions failed');
+      await sync.syncAddresses();
       expect(connection.isSubscribed(hashOf(0, 0))).toBe(false);
-      expect(await watched(address)).toMatchObject({ status: 'pending' });
+      expect(await watched(address)).toMatchObject({
+        status: 'error',
+        failed_attempts: 1,
+        last_error: 'ElectrumError: busy',
+      });
+      expect(await watched(other)).toMatchObject({ status: 'synced', unconfirmed_balance: '2000' });
+      expect(metrics.get('wallet_sync_bitcoin_failing_addresses', { blockchain: 'BitcoinRegtest' })).toBe(1);
+      // Not before its time.
       refuse = false;
       await sync.syncAddresses();
+      expect(await watched(address)).toMatchObject({ status: 'error' });
+      await endQuarantine(address);
+      await sync.syncAddresses();
       expect(connection.isSubscribed(hashOf(0, 0))).toBe(true);
-      expect(await watched(address)).toMatchObject({ status: 'synced', unconfirmed_balance: '1000' });
+      expect(await watched(address)).toMatchObject({
+        status: 'synced',
+        unconfirmed_balance: '1000',
+        failed_attempts: 0,
+        next_retry_at: null,
+      });
+      expect(metrics.get('wallet_sync_bitcoin_failing_addresses', { blockchain: 'BitcoinRegtest' })).toBe(0);
+    });
+
+    it('quarantines an address whose resubscription fails at a reconnect, without losing the connection', async () => {
+      await connect();
+      const address = account.address(0, 0);
+      await insertAddresses(address, account.address(0, 1));
+      await sync.syncAddresses();
+      const original = mock.handlers['blockchain.scripthash.subscribe'];
+      mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) => {
+        if (params[0] === hashOf(0, 0)) {
+          throw new Error('history too large');
+        }
+        return original(params, socket);
+      };
+      triggers = [];
+      mock.dropAll();
+      await until(() => mock.connections === 2 && connection.connected && triggers.includes('addresses'));
+      expect(connection.isSubscribed(hashOf(0, 1))).toBe(true);
+      await sync.syncAddresses();
+      expect(await watched(address)).toMatchObject({
+        status: 'error',
+        failed_attempts: 1,
+        last_error: 'ElectrumError: history too large',
+      });
+      expect(mock.connections).toBe(2);
     });
 
     it('links an address wallet-api added before to the descriptor', async () => {
@@ -607,25 +670,123 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect((await one<{ count: string }>(`SELECT count(*) FROM "btc_watched_address"`)).count).toBe(String(2 * GAP));
     });
 
-    it('records an address that fails and reports the run as failed', async () => {
+    it('quarantines a poison address with a growing pause and keeps the run successful', async () => {
       await connect();
       const address = account.address(0, 0);
-      await source.query(`INSERT INTO "btc_watched_address" ("blockchain", "address") VALUES ('BitcoinRegtest', $1)`, [
-        address,
-      ]);
+      const other = account.address(0, 1);
+      await insertAddresses(address, other);
       histories.set(hashOf(0, 0), [{ tx_hash: 'ab'.repeat(32), height: 0 }]);
-      await expect(sync.syncAddresses()).rejects.toThrow('1 address(es) of BitcoinRegtest failed to sync');
+      // The job does not fail on one address: /health stays healthy while the other addresses sync.
+      await expect(sync.syncAddresses()).resolves.toBeUndefined();
       expect(await watched(address)).toMatchObject({
         status: 'error',
+        failed_attempts: 1,
         last_error: expect.stringContaining('unknown transaction'),
       });
+      expect(await watched(other)).toMatchObject({ status: 'synced' });
+      expect(await pauseSeconds(address)).toBeCloseTo(QUARANTINE_MIN_SECONDS, -1);
       expect(
         metrics.get('wallet_sync_bitcoin_address_syncs_total', { blockchain: 'BitcoinRegtest', result: 'error' }),
       ).toBe(1);
-      // An address in error is tried again on the next run.
-      histories.set(hashOf(0, 0), []);
+      expect(metrics.get('wallet_sync_bitcoin_failing_addresses', { blockchain: 'BitcoinRegtest' })).toBe(1);
+      expect(log.messages('warn')).toContain('address sync failed');
+      // It is neither watched nor read again during its quarantine, also not on a notification.
+      expect(connection.isSubscribed(hashOf(0, 0))).toBe(false);
+      const reads = () => mock.calls.filter((call) => call.method === 'blockchain.scripthash.get_history').length;
+      const before = reads();
+      sync.onStatus(hashOf(0, 0), 'changed');
       await sync.syncAddresses();
-      expect(await watched(address)).toMatchObject({ status: 'synced', last_error: null });
+      expect(reads()).toBe(before);
+      // Failing again doubles the pause.
+      await endQuarantine(address);
+      await sync.syncAddresses();
+      expect(await watched(address)).toMatchObject({ failed_attempts: 2 });
+      expect(await pauseSeconds(address)).toBeCloseTo(2 * QUARANTINE_MIN_SECONDS, -1);
+      // A successful sync ends the quarantine.
+      histories.set(hashOf(0, 0), []);
+      await endQuarantine(address);
+      await sync.syncAddresses();
+      expect(await watched(address)).toMatchObject({ status: 'synced', last_error: null, failed_attempts: 0 });
+    });
+
+    it('caps the quarantine pause', async () => {
+      await connect();
+      const address = account.address(0, 0);
+      await insertAddresses(address);
+      await source.query(`UPDATE "btc_watched_address" SET "failed_attempts" = 40`);
+      histories.set(hashOf(0, 0), [{ tx_hash: 'ab'.repeat(32), height: 0 }]);
+      await sync.syncAddresses();
+      expect(await pauseSeconds(address)).toBeCloseTo(QUARANTINE_MAX_SECONDS, -1);
+    });
+
+    it('fails the run, not the address, when the database fails', async () => {
+      await connect();
+      const address = account.address(0, 0);
+      await insertAddresses(address);
+      histories.set(hashOf(0, 0), [{ tx_hash: 'ab'.repeat(32), height: 0 }]);
+      const store = new BitcoinStore(db, 'BitcoinRegtest');
+      jest.spyOn(store, 'quarantine').mockRejectedValue(new Error('database down'));
+      const broken = new BitcoinChainSync(
+        { network: REGTEST, genesisHash: GENESIS, electrum: { host: '127.0.0.1', port: mock.port } },
+        { gapLimit: GAP, reorgDepth: DEPTH, maxIndexLag: 2 },
+        store,
+        () => connection,
+        metrics,
+        log,
+        (job) => triggers.push(job),
+      );
+      await expect(broken.syncAddresses()).rejects.toThrow('database down');
+    });
+
+    it('lets the tip sync run between two addresses of a long address run', async () => {
+      await connect();
+      const addresses = [0, 1, 2].map((index) => account.address(0, index));
+      await insertAddresses(...addresses);
+      // Each address takes a while at the server.
+      mock.handlers['blockchain.scripthash.get_history'] = () =>
+        new Promise((resolve) => setTimeout(() => resolve([]), 150));
+      const reads = () => mock.calls.filter((call) => call.method === 'blockchain.scripthash.get_history').length;
+      let runDone = false;
+      const run = sync.syncAddresses().then(() => {
+        runDone = true;
+      });
+      await until(() => reads() === 1);
+      await sync.syncTip();
+      // The tip waited for one address at most, not for the whole run.
+      expect(runDone).toBe(false);
+      expect(reads()).toBeLessThan(3);
+      expect(await one(`SELECT "height" FROM "btc_chain_tip"`)).toEqual({ height: 100 });
+      await run;
+      for (const address of addresses) {
+        expect(await watched(address)).toMatchObject({ status: 'synced' });
+      }
+    });
+
+    it('syncs the longest unsynced address first', async () => {
+      await connect();
+      const [fresh, old, never] = [0, 1, 2].map((index) => account.address(0, index));
+      await insertAddresses(fresh, old, never);
+      await sync.syncAddresses();
+      await source.query(
+        `UPDATE "btc_watched_address" SET "status" = 'pending', "synced_at" = now() - make_interval(secs => $2)
+         WHERE "address" = $1`,
+        [old, 600],
+      );
+      await source.query(
+        `UPDATE "btc_watched_address" SET "status" = 'pending', "synced_at" = now() WHERE "address" = $1`,
+        [fresh],
+      );
+      await source.query(
+        `UPDATE "btc_watched_address" SET "status" = 'pending', "synced_at" = NULL WHERE "address" = $1`,
+        [never],
+      );
+      const before = mock.calls.length;
+      await sync.syncAddresses();
+      const order = mock.calls
+        .slice(before)
+        .filter((call) => call.method === 'blockchain.scripthash.get_history')
+        .map((call) => call.params[0]);
+      expect(order).toEqual([hashOf(0, 2), hashOf(0, 1), hashOf(0, 0)]);
     });
 
     it('fails while Electrum is down', async () => {
@@ -699,6 +860,90 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       await until(() => connection.tip?.height === 50);
       await sync.syncTip();
       expect(log.messages('warn')).not.toContain('reorg rolled back');
+    });
+  });
+
+  describe('an address that outlasts the request timeout', () => {
+    let addressConnection: ElectrumConnection;
+    let split: BitcoinChainSync;
+
+    beforeEach(() => {
+      // The address work on its own connection, as the module builds it, with a short request timeout.
+      split = new BitcoinChainSync(
+        { network: REGTEST, genesisHash: GENESIS, electrum: { host: '127.0.0.1', port: mock.port } },
+        { gapLimit: GAP, reorgDepth: DEPTH, maxIndexLag: 2 },
+        new BitcoinStore(db, 'BitcoinRegtest'),
+        () => connection,
+        metrics,
+        log,
+        (job) => triggers.push(job),
+        () => addressConnection,
+      );
+      addressConnection = new ElectrumConnection(
+        'BitcoinRegtest',
+        { host: '127.0.0.1', port: mock.port },
+        GENESIS,
+        split,
+        log,
+        metrics,
+        { requestTimeoutMs: 200, pingIntervalMs: 10_000, minBackoffMs: 10, maxBackoffMs: 20 },
+        undefined,
+        'addresses',
+      );
+    });
+
+    afterEach(() => addressConnection.stop());
+
+    it('never holds up the tip or a broadcast, is quarantined, and the address work goes on', async () => {
+      await connect();
+      addressConnection.start();
+      await until(() => addressConnection.connected);
+      const [poisoned, good] = [0, 1].map((index) => account.address(0, index));
+      await insertAddresses(poisoned, good);
+      const funding = fundingTx([[good, 3_000n]]);
+      addTx(funding);
+      histories.set(hashOf(0, 1), [{ tx_hash: funding.txid, height: 0 }]);
+      const history = mock.handlers['blockchain.scripthash.get_history'];
+      // Like electrs on a huge history: the answer comes after the request timeout.
+      mock.handlers['blockchain.scripthash.get_history'] = (params, socket) =>
+        params[0] === hashOf(0, 0)
+          ? new Promise((resolve) => setTimeout(() => resolve([]), 1_000))
+          : history(params, socket);
+      mock.handlers['blockchain.transaction.broadcast'] = ([hex]) => `sent:${hex}`;
+
+      const run = split.syncAddresses();
+      await until(() =>
+        mock.calls.some((call) => call.params[0] === hashOf(0, 0) && call.method.endsWith('get_history')),
+      );
+      // While the address connection waits for the slow answer, the chain connection serves at once.
+      const started = Date.now();
+      await expect(connection.request('blockchain.transaction.broadcast', ['00'])).resolves.toBe('sent:00');
+      await split.syncTip();
+      await split.syncFees();
+      expect(Date.now() - started).toBeLessThan(150);
+      // The timeout closed only the address connection: this run ends, the next one goes on without the address.
+      await expect(run).rejects.toThrow('Electrum not connected');
+      expect(await watched(poisoned)).toMatchObject({
+        status: 'error',
+        failed_attempts: 1,
+        last_error: 'ElectrumError: Electrum blockchain.scripthash.get_history timed out',
+      });
+      expect(
+        metrics.get('wallet_sync_electrum_disconnects_total', { blockchain: 'BitcoinRegtest', connection: 'chain' }),
+      ).toBeUndefined();
+      await until(() => addressConnection.connected);
+      await expect(split.syncAddresses()).resolves.toBeUndefined();
+      expect(await watched(good)).toMatchObject({ status: 'synced', unconfirmed_balance: '3000' });
+      expect(addressConnection.isSubscribed(hashOf(0, 0))).toBe(false);
+      expect(
+        mock.calls.filter((call) => call.method.endsWith('get_history') && call.params[0] === hashOf(0, 0)),
+      ).toHaveLength(1);
+      expect(
+        metrics.get('wallet_sync_electrum_disconnects_total', {
+          blockchain: 'BitcoinRegtest',
+          connection: 'addresses',
+        }),
+      ).toBe(1);
     });
   });
 

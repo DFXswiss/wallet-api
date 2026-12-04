@@ -9,7 +9,12 @@ export type WatchedAddress = {
   status: 'pending' | 'synced' | 'error';
   electrumStatus: string | null;
   descriptorId: string | null;
+  syncedAt: Date | null;
 };
+
+/** The first pause of an address that failed; it doubles with every further failure up to `QUARANTINE_MAX_SECONDS`. */
+export const QUARANTINE_MIN_SECONDS = 60;
+export const QUARANTINE_MAX_SECONDS = 86_400;
 
 export type DescriptorRow = {
   id: string;
@@ -236,10 +241,17 @@ export class BitcoinStore {
     ]);
   }
 
+  /**
+   * Watched addresses, the longest unsynced first. An address in quarantine (`next_retry_at` in the future) is left
+   * out until its time has come.
+   */
   private async addresses(where: string, params: readonly unknown[]): Promise<WatchedAddress[]> {
     return this.db.query<WatchedAddress>(
-      `SELECT "address", "scripthash", "status", "electrum_status" AS "electrumStatus", "descriptor_id" AS "descriptorId"
-       FROM "btc_watched_address" WHERE "blockchain" = $1 AND (${where}) ORDER BY "first_requested_at", "address"`,
+      `SELECT "address", "scripthash", "status", "electrum_status" AS "electrumStatus", "descriptor_id" AS "descriptorId",
+         "synced_at" AS "syncedAt"
+       FROM "btc_watched_address"
+       WHERE "blockchain" = $1 AND ("next_retry_at" IS NULL OR "next_retry_at" <= now()) AND (${where})
+       ORDER BY "synced_at" NULLS FIRST, "first_requested_at", "address"`,
       [this.blockchain, ...params],
     );
   }
@@ -249,8 +261,8 @@ export class BitcoinStore {
   }
 
   /**
-   * Addresses that need a sync: new, rolled back, or failed last time (tried again on every run). An address refused as
-   * no address of this network (`error` without scripthash) is not tried again; it stays visible as an error.
+   * Addresses that need a sync: new, rolled back, or failed (tried again once their quarantine ended). An address
+   * refused as no address of this network (`error` without scripthash) is not tried again; it stays visible as an error.
    */
   pendingAddresses(): Promise<WatchedAddress[]> {
     return this.addresses(`"status" <> 'synced' AND NOT ("status" = 'error' AND "scripthash" IS NULL)`, []);
@@ -266,6 +278,31 @@ export class BitcoinStore {
       [this.blockchain],
     );
     return Number(row.count);
+  }
+
+  /** Addresses whose last sync or subscription failed and that wait for their next try. */
+  async countFailing(): Promise<number> {
+    const [row] = await this.db.query<{ count: string }>(
+      `SELECT count(*) AS "count" FROM "btc_watched_address"
+       WHERE "blockchain" = $1 AND "status" = 'error' AND "scripthash" IS NOT NULL`,
+      [this.blockchain],
+    );
+    return Number(row.count);
+  }
+
+  /**
+   * Records a failed sync or subscription of the address with this scripthash and puts it into quarantine: it is not
+   * watched or synced again before `next_retry_at`, which starts at `QUARANTINE_MIN_SECONDS` and doubles with every
+   * further failure up to `QUARANTINE_MAX_SECONDS`. A successful sync ends it.
+   */
+  async quarantine(scripthash: string, error: unknown): Promise<void> {
+    await this.db.query(
+      `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $3,
+         "failed_attempts" = "failed_attempts" + 1,
+         "next_retry_at" = now() + make_interval(secs => LEAST($4 * power(2, LEAST("failed_attempts", 20)), $5))
+       WHERE "blockchain" = $1 AND "scripthash" = $2`,
+      [this.blockchain, scripthash, errorText(error), QUARANTINE_MIN_SECONDS, QUARANTINE_MAX_SECONDS],
+    );
   }
 
   async setScripthash(address: string, scripthash: string): Promise<void> {
@@ -294,47 +331,59 @@ export class BitcoinStore {
   /**
    * Writes the result of one address sync in one transaction: its transactions, its rows of
    * `btc_address_transaction` and `btc_utxo` (rows that are gone are deleted; a mempool transaction that no watched
-   * address shows any more is marked dropped), and its status and balances.
+   * address shows any more is marked dropped), and its status and balances; a quarantine ends. Each table is written
+   * with one statement for all rows (the txids of a sync are distinct, and so are its outpoints).
    */
   async saveAddressSync(sync: AddressSync): Promise<void> {
     const { address } = sync;
+    const transactions = sync.transactions;
     await this.db.transaction(async (tx) => {
-      for (const row of sync.transactions) {
-        await tx.query(
-          `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "block_hash", "block_time",
-             "fee", "vsize", "status", "synced_at")
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
-           ON CONFLICT ("blockchain", "txid") DO UPDATE SET "block_height" = $4, "block_hash" = $5, "block_time" = $6,
-             "fee" = COALESCE($7, "btc_transaction"."fee"), "status" = $9, "synced_at" = now()`,
-          [
-            this.blockchain,
-            row.txid,
-            row.rawHex,
-            row.blockHeight,
-            row.blockHash,
-            row.blockTime,
-            big(row.fee),
-            row.vsize,
-            row.blockHeight === null ? 'mempool' : 'confirmed',
-          ],
-        );
-      }
+      await tx.query(
+        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "block_hash", "block_time",
+           "fee", "vsize", "status", "synced_at")
+         SELECT $1, t."txid", t."raw_hex", t."block_height", t."block_hash", t."block_time", t."fee", t."vsize",
+           CASE WHEN t."block_height" IS NULL THEN 'mempool' ELSE 'confirmed' END, now()
+         FROM unnest($2::text[], $3::text[], $4::int[], $5::text[], $6::timestamptz[], $7::bigint[], $8::int[])
+           AS t("txid", "raw_hex", "block_height", "block_hash", "block_time", "fee", "vsize")
+         ON CONFLICT ("blockchain", "txid") DO UPDATE SET "block_height" = EXCLUDED."block_height",
+           "block_hash" = EXCLUDED."block_hash", "block_time" = EXCLUDED."block_time",
+           "fee" = COALESCE(EXCLUDED."fee", "btc_transaction"."fee"), "status" = EXCLUDED."status", "synced_at" = now()`,
+        [
+          this.blockchain,
+          transactions.map((row) => row.txid),
+          transactions.map((row) => row.rawHex),
+          transactions.map((row) => row.blockHeight),
+          transactions.map((row) => row.blockHash),
+          transactions.map((row) => row.blockTime),
+          transactions.map((row) => big(row.fee)),
+          transactions.map((row) => row.vsize),
+        ],
+      );
       const current = sync.addressTransactions.map((row) => row.txid);
       const removed = await tx.query<{ txid: string }>(
         `DELETE FROM "btc_address_transaction"
          WHERE "blockchain" = $1 AND "address" = $2 AND NOT ("txid" = ANY($3::text[])) RETURNING "txid"`,
         [this.blockchain, address, current],
       );
-      for (const row of sync.addressTransactions) {
-        await tx.query(
-          `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height",
-             "block_time")
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
-           ON CONFLICT ("blockchain", "address", "txid") DO UPDATE SET "received" = $4, "sent" = $5,
-             "block_height" = $6, "block_time" = $7`,
-          [this.blockchain, address, row.txid, big(row.received), big(row.sent), row.blockHeight, row.blockTime],
-        );
-      }
+      const flows = sync.addressTransactions;
+      await tx.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height",
+           "block_time")
+         SELECT $1, $2, t."txid", t."received", t."sent", t."block_height", t."block_time"
+         FROM unnest($3::text[], $4::bigint[], $5::bigint[], $6::int[], $7::timestamptz[])
+           AS t("txid", "received", "sent", "block_height", "block_time")
+         ON CONFLICT ("blockchain", "address", "txid") DO UPDATE SET "received" = EXCLUDED."received",
+           "sent" = EXCLUDED."sent", "block_height" = EXCLUDED."block_height", "block_time" = EXCLUDED."block_time"`,
+        [
+          this.blockchain,
+          address,
+          current,
+          flows.map((row) => big(row.received)),
+          flows.map((row) => big(row.sent)),
+          flows.map((row) => row.blockHeight),
+          flows.map((row) => row.blockTime),
+        ],
+      );
       if (removed.length > 0) {
         await tx.query(
           `UPDATE "btc_transaction" t SET "status" = 'dropped', "synced_at" = now()
@@ -350,19 +399,31 @@ export class BitcoinStore {
            AND NOT ("txid" || ':' || "vout" = ANY($3::text[]))`,
         [this.blockchain, address, outpoints],
       );
-      for (const row of sync.utxos) {
-        await tx.query(
-          `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height",
-             "spent_by_txid", "synced_at")
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
-           ON CONFLICT ("blockchain", "txid", "vout") DO UPDATE SET "address" = $4, "value" = $5, "script" = $6,
-             "block_height" = $7, "spent_by_txid" = $8, "synced_at" = now()`,
-          [this.blockchain, row.txid, row.vout, address, big(row.value), row.script, row.blockHeight, row.spentByTxid],
-        );
-      }
+      const utxos = sync.utxos;
+      await tx.query(
+        `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height",
+           "spent_by_txid", "synced_at")
+         SELECT $1, t."txid", t."vout", $2, t."value", t."script", t."block_height", t."spent_by_txid", now()
+         FROM unnest($3::text[], $4::int[], $5::bigint[], $6::text[], $7::int[], $8::text[])
+           AS t("txid", "vout", "value", "script", "block_height", "spent_by_txid")
+         ON CONFLICT ("blockchain", "txid", "vout") DO UPDATE SET "address" = EXCLUDED."address",
+           "value" = EXCLUDED."value", "script" = EXCLUDED."script", "block_height" = EXCLUDED."block_height",
+           "spent_by_txid" = EXCLUDED."spent_by_txid", "synced_at" = now()`,
+        [
+          this.blockchain,
+          address,
+          utxos.map((row) => row.txid),
+          utxos.map((row) => row.vout),
+          utxos.map((row) => big(row.value)),
+          utxos.map((row) => row.script),
+          utxos.map((row) => row.blockHeight),
+          utxos.map((row) => row.spentByTxid),
+        ],
+      );
       await tx.query(
         `UPDATE "btc_watched_address" SET "electrum_status" = $3, "synced_at" = now(), "synced_tip_height" = $4,
-           "confirmed_balance" = $5, "unconfirmed_balance" = $6, "status" = 'synced', "last_error" = NULL
+           "confirmed_balance" = $5, "unconfirmed_balance" = $6, "status" = 'synced', "last_error" = NULL,
+           "failed_attempts" = 0, "next_retry_at" = NULL
          WHERE "blockchain" = $1 AND "address" = $2`,
         [
           this.blockchain,

@@ -50,6 +50,17 @@ export class ElectrumError extends Error {
   }
 }
 
+/**
+ * A request that failed because the connection is gone (closed, or not connected), not because of what it asked. A
+ * timeout or an error answer of the server is an `ElectrumError` only: it belongs to the request that caused it.
+ */
+export class ElectrumDisconnectedError extends ElectrumError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ElectrumDisconnectedError';
+  }
+}
+
 /** Longest line the client accepts; a longer answer closes the connection. */
 export const MAX_LINE_BYTES = 64 * 1024 * 1024;
 
@@ -83,7 +94,7 @@ export class ElectrumClient extends EventEmitter {
 
   request<T>(method: string, params: readonly unknown[] = []): Promise<T> {
     if (this.closed) {
-      return Promise.reject(new ElectrumError('Electrum connection closed'));
+      return Promise.reject(new ElectrumDisconnectedError('Electrum connection closed'));
     }
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
@@ -105,7 +116,7 @@ export class ElectrumClient extends EventEmitter {
     this.socket.destroy();
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer);
-      pending.reject(new ElectrumError('Electrum connection closed'));
+      pending.reject(new ElectrumDisconnectedError('Electrum connection closed'));
       this.pending.delete(id);
     }
     this.emit('close');
