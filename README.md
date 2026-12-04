@@ -290,9 +290,10 @@ room as described below:
 
 A register or authenticate begin is checked against its client, then its network (without a public client address,
 see below, against neither), then the pool of its own route. A revoke begin of a session that holds 5 live revoke
-challenges replaces the oldest of them; any other revoke begin is checked against the live revoke challenges of its
-own account from its client, then from its network. Revocations count apart from register and authenticate, and the
-revocations of other accounts never count.
+challenges replaces the oldest of them. Every revoke begin is checked against the live revoke challenges of its own
+account from its client, then from its network, except a replacing one whose replaced challenges all have its client
+key and its network key: that one adds no row to any bucket and is never refused. Revocations count apart from
+register and authenticate, and the revocations of other accounts never count.
 
 One login or registration needs one begin and a retry a second; 20 per client in 5 minutes leaves room for several
 people behind one NAT. The trade-off: everyone behind one IPv4 address (a carrier-grade NAT, a company NAT, a VPN or
@@ -311,8 +312,8 @@ and the requests without a client address after all keys; the requester's own bu
 bucket is the network key, else the client key, else all requests without a client address together; the
 keys are HMACs under the service's secret, so no client can choose its place in that order. The begin answers 429
 only when no live challenge of the route is 90 seconds old. A challenge younger than 90 seconds is never displaced; a
-slower ceremony, up to the 5-minute lifetime, can be displaced while the pool is full. The pool size stays the bound
-on the table size.
+slower ceremony, up to the 5-minute lifetime, can be displaced while the pool is full. The pool sizes bound the
+register and authenticate challenges of the table; revoke challenges have no total (see below).
 
 The residual: an attacker who keeps all 10,000 challenges of a pool younger than 90 seconds blocks new begins of that
 route while this lasts, and a slower ceremony of a user can lose its challenge while the pool is full. Within the
@@ -348,8 +349,8 @@ multiply with the accounts one client holds. Each client (as above) may therefor
 running instance, and all clients of one network (IPv4 /24, IPv6 /48) together 100 (sliding windows in memory); the
 next one answers 429 `RegistrationRateLimited` before the challenge is checked. Every finish of a client with a public
 address uses these budgets, also one that then fails; a finish refused per client uses no network budget. A finish
-without a public client address is not limited. Each window tracks at most 100,000 clients or networks per instance; beyond that the least
-recently used one is dropped and starts again with a full budget.
+without a public client address is not limited. Each window tracks at most 100,000 clients or networks per instance;
+beyond that the least recently used one is dropped and starts again with a full budget.
 
 Diagnostics accept a missing session. Rows older than 24 hours are deleted, and a further row is refused with 429
 `DiagnosticRateLimited` once 500 remain.
