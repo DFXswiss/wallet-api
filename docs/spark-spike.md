@@ -279,7 +279,8 @@ expiresAt }`: `challenge` is 32 random bytes in hex, valid for 120 s. An account
    - `signMessage` and `signAuthenticationChallenge` whose bytes contain the title `DFX wallet: prove Spark identity`,
      and `prepareStaticDepositClaim`, `startStaticDepositRefund` and `startWatchtowerExitRecovery` whose
      `userStatement` contains it: all five sign the given bytes with the identity key, ECDSA over SHA-256, the scheme
-     of the proof;
+     of the proof. The device also refuses any of these five whose bytes are not a `Uint8Array` or an array of integers
+     0 to 255 (for example an array-like object), because it cannot check them for the title;
    - the Breez signer's `signEcdsa`, `signEcdsaRecoverable` and `signHashSchnorr` on the path `m`: the Breez signer's
      root is the identity key, so they would sign any given digest with it, also the SHA-256 of a proof message.
 

@@ -209,14 +209,28 @@ export const IDENTITY_PROOF_REFUSAL = 'identity-proof';
 /** The refusal code of a Breez signer request that would sign a raw digest with the identity key. */
 export const IDENTITY_KEY_REFUSAL = 'identity-key';
 
-/** True when `message` (bytes the SDK passes to a signer) contains the title of wallet-api's identity proof. */
-export function isIdentityProofMessage(message: unknown): boolean {
-  if (!(message instanceof Uint8Array) && !Array.isArray(message)) {
-    return false;
+/** The refusal code of a request whose bytes to sign are no bytes the proxy can check. */
+export const NOT_BYTES_REFUSAL = 'not-bytes';
+
+/**
+ * The bytes of `value` when it is a `Uint8Array` (also a `Buffer`) or an array of integers 0 to 255, the two forms in
+ * which the SDK passes bytes; `undefined` for anything else (an array-like object, a string, a number array with other
+ * values, nothing), which the proxy cannot check and therefore never forwards to be signed.
+ */
+export function signerBytes(value: unknown): Buffer | undefined {
+  if (value instanceof Uint8Array) {
+    return Buffer.from(value);
   }
-  return Buffer.from(message as Uint8Array | number[])
-    .toString('utf8')
-    .includes(SPARK_IDENTITY_PROOF_TITLE);
+  if (Array.isArray(value) && value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
+    return Buffer.from(value as number[]);
+  }
+  return undefined;
+}
+
+/** True when `message` is bytes (`signerBytes`) that contain the title of wallet-api's identity proof. */
+export function isIdentityProofMessage(message: unknown): boolean {
+  const bytes = signerBytes(message);
+  return bytes !== undefined && bytes.toString('utf8').includes(SPARK_IDENTITY_PROOF_TITLE);
 }
 
 /** The `userStatement` of a request object (the first argument). */
@@ -272,19 +286,27 @@ export function proxySigners(
   };
   // Domain separation: the identity proof of wallet-api (docs/spark-spike.md, section 9) is an ECDSA signature by the
   // identity key over SHA-256 of a text that contains its title. It is signed only in the device's own flow. No
-  // request that could yield one becomes a sign request: a call that signs caller-chosen bytes with the identity key
+  // request that could yield one becomes a sign request. A call that signs caller-chosen bytes with the identity key
   // in that scheme (`signMessage`, `signAuthenticationChallenge`, and the `userStatement` of
-  // `prepareStaticDepositClaim`, `startStaticDepositRefund` and `startWatchtowerExitRecovery`) is refused when the
-  // bytes contain the title, and a Breez signer call that signs a caller-chosen digest is refused on the identity key's
-  // path. Of the other calls (SDK 0.28.3), `prepareTransfer` signs with the identity key in that scheme only over
-  // payloads that cannot equal a proof text (`IDENTITY_ECDSA_BYTES`); `signSparkInvoice` and `prepareTokenTransaction`
-  // sign with it only in Schnorr form, which no ECDSA proof accepts; all others sign with leaf, deposit or FROST keys.
-  // So the sync service can never ask a device to bind its identity to another account.
+  // `prepareStaticDepositClaim`, `startStaticDepositRefund` and `startWatchtowerExitRecovery`) is forwarded only when
+  // those bytes are a `Uint8Array` or an array of integers 0 to 255 without the title: bytes in any other form are
+  // refused (`not-bytes`, fail closed), bytes with the title anywhere are refused (`identity-proof`). A Breez signer
+  // call that signs a caller-chosen digest is refused on the identity key's path. Of the other calls (SDK 0.28.3),
+  // `prepareTransfer` signs with the identity key in that scheme only over payloads that cannot equal a proof text
+  // (`IDENTITY_ECDSA_BYTES`); `signSparkInvoice` and `prepareTokenTransaction` sign with it only in Schnorr form, which
+  // no ECDSA proof accepts; all others sign with leaf, deposit or FROST keys. So the sync service can never ask a device
+  // to bind its identity to another account.
   for (const method of SPARK_SIGNER_METHODS) {
     const proofBytes = IDENTITY_ECDSA_BYTES[method];
     spark[method] = async (...args: unknown[]) => {
-      if (proofBytes && isIdentityProofMessage(proofBytes(args))) {
-        throw new SignRefusedError(IDENTITY_PROOF_REFUSAL);
+      if (proofBytes) {
+        const bytes = signerBytes(proofBytes(args));
+        if (bytes === undefined) {
+          throw new SignRefusedError(NOT_BYTES_REFUSAL);
+        }
+        if (isIdentityProofMessage(bytes)) {
+          throw new SignRefusedError(IDENTITY_PROOF_REFUSAL);
+        }
       }
       return bridge.call(accountId, jobOf(method), 'spark', method, args);
     };

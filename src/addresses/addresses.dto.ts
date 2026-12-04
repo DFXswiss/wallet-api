@@ -11,8 +11,9 @@ export class UpsertAddressDto {
   address: string;
 
   /**
-   * Required for `spark`, ignored for other chains: a challenge of `POST /v1/wallet/spark/identity-challenge` with
-   * purpose `address` for the address's identity (docs/spark-spike.md, section 9).
+   * Required for `spark`, not used for other chains: a challenge of `POST /v1/wallet/spark/identity-challenge` with
+   * purpose `address` for the address's identity (docs/spark-spike.md, section 9). When given, it must be 32 bytes in
+   * hex on every chain, else 400 `BadRequest`; the same holds for `signature`.
    */
   @IsOptional()
   @Matches(SPARK_CHALLENGE_PATTERN)

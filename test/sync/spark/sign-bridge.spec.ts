@@ -5,7 +5,9 @@ import {
   IDENTITY_KEY_REFUSAL,
   IDENTITY_PROOF_REFUSAL,
   LOGIN_METHOD,
+  NOT_BYTES_REFUSAL,
   isIdentityKeyPath,
+  signerBytes,
   isIdentityProofMessage,
   SESSION_JOB,
   SPARK_SIGNER_METHODS,
@@ -184,11 +186,21 @@ describe('proxy signers', () => {
 
   it('forwards every other Spark and Breez method to the device, labelled with the current job', async () => {
     const { bridge, signers, current } = setup();
+    // The methods that sign bytes with the identity key get bytes; the others take any arguments.
+    const argsOf = (method: string): unknown[] => {
+      if (method === 'signMessage') {
+        return [new Uint8Array([1, 2])];
+      }
+      if (['prepareStaticDepositClaim', 'startStaticDepositRefund', 'startWatchtowerExitRecovery'].includes(method)) {
+        return [{ index: 0, userStatement: [1, 2] }];
+      }
+      return ['a', 1];
+    };
     for (const method of SPARK_SIGNER_METHODS.filter(
       (name) => name !== 'getPublicKeyForLeaf' && name !== LOGIN_METHOD,
     )) {
-      await (signers.spark[method] as (...args: unknown[]) => Promise<unknown>)('a', 1);
-      expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, current.job, 'spark', method, ['a', 1]);
+      await (signers.spark[method] as (...args: unknown[]) => Promise<unknown>)(...argsOf(method));
+      expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, current.job, 'spark', method, argsOf(method));
     }
     current.job = { job: 'claim', jobRef: null };
     for (const method of BREEZ_SIGNER_METHODS) {
@@ -199,8 +211,34 @@ describe('proxy signers', () => {
 
   it('labels the operator login as the session, whatever job runs', async () => {
     const { bridge, signers } = setup();
-    await (signers.spark[LOGIN_METHOD] as (...args: unknown[]) => Promise<unknown>)('challenge');
-    expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, SESSION_JOB, 'spark', LOGIN_METHOD, ['challenge']);
+    const challenge = new Uint8Array([7, 7]);
+    await (signers.spark[LOGIN_METHOD] as (...args: unknown[]) => Promise<unknown>)(challenge);
+    expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, SESSION_JOB, 'spark', LOGIN_METHOD, [challenge]);
+  });
+
+  // Fail closed: the five methods that sign caller-chosen bytes with the identity key forward only bytes the proxy can
+  // check. An array-like object, for example, would pass a check for the title and be signed by the SDK signer.
+  it('refuses the bytes of an identity-key signature in any form it cannot check', async () => {
+    const { bridge, signers } = setup();
+    const proof = [...Buffer.from(`${SPARK_IDENTITY_PROOF_TITLE}\npurpose: session`)];
+    const arrayLike = { length: proof.length, ...Object.fromEntries(proof.map((byte, index) => [index, byte])) };
+    const unreadable = [arrayLike, 'text', [1, 256], [1.5], [-1], undefined, { 0: 1 }];
+    const direct = ['signMessage', LOGIN_METHOD];
+    const statements = ['prepareStaticDepositClaim', 'startStaticDepositRefund', 'startWatchtowerExitRecovery'];
+    for (const value of unreadable) {
+      for (const method of direct) {
+        const refusal = await refusalOf((signers.spark[method] as (arg: unknown) => Promise<unknown>)(value));
+        expect((refusal as SignRefusedError).code).toBe(NOT_BYTES_REFUSAL);
+      }
+      for (const method of statements) {
+        const request = { index: 0, userStatement: value };
+        const refusal = await refusalOf((signers.spark[method] as (arg: unknown) => Promise<unknown>)(request));
+        expect((refusal as SignRefusedError).code).toBe(NOT_BYTES_REFUSAL);
+      }
+    }
+    expect(bridge.call).not.toHaveBeenCalled();
+    expect(signerBytes(Buffer.from([1, 2]))).toEqual(Buffer.from([1, 2]));
+    expect(signerBytes(arrayLike)).toBeUndefined();
   });
 
   it('asks the device for a leaf key once and keeps it', async () => {
