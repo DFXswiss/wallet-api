@@ -33,7 +33,7 @@ export class PasskeyChallenge {
   @Column({ name: 'client_key', type: 'text', nullable: true })
   clientKey: string | null;
 
-  /** HMAC of the /48 network of an IPv6 client of a register or authenticate ceremony; else null. */
+  /** HMAC of the network (IPv4 /24, IPv6 /48) of the client of a register or authenticate ceremony; else null. */
   @Column({ name: 'client_network_key', type: 'text', nullable: true })
   clientNetworkKey: string | null;
 }

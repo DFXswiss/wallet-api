@@ -1,8 +1,10 @@
 import { HttpException } from '@nestjs/common';
 import {
-  MAX_LIVE_CHALLENGES,
+  CHALLENGE_TTL_SECONDS,
+  MAX_LIVE_AUTHENTICATE_CHALLENGES,
   MAX_LIVE_CHALLENGES_PER_CLIENT,
   MAX_LIVE_CHALLENGES_PER_NETWORK,
+  MAX_LIVE_REGISTER_CHALLENGES,
   MAX_LIVE_REVOKE_CHALLENGES,
   MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT,
   PasskeyService,
@@ -97,7 +99,7 @@ describe('single-use passkey challenges', () => {
   it('deletes expired challenges and refuses a new one at the live cap', async () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
-    const service = storeService(challengeRepository(events, saved, { anonymous: MAX_LIVE_CHALLENGES }));
+    const service = storeService(challengeRepository(events, saved, { register: MAX_LIVE_REGISTER_CHALLENGES }));
     const error = await captureError((service as any).storeChallenge('abc', 'register', null, CLIENT_A, 'preset-id'));
     expect(error.getStatus()).toBe(429);
     expect(error.getResponse()).toMatchObject({ code: 'ChallengeRateLimited' });
@@ -105,13 +107,40 @@ describe('single-use passkey challenges', () => {
     expect(saved).toEqual([]);
 
     const accepted: string[] = [];
-    const openService = storeService(challengeRepository(accepted, saved, { anonymous: MAX_LIVE_CHALLENGES - 1 }));
+    const openService = storeService(
+      challengeRepository(accepted, saved, { register: MAX_LIVE_REGISTER_CHALLENGES - 1 }),
+    );
     await expect(
       (openService as any).storeChallenge('abc', 'register', null, CLIENT_A, 'preset-id'),
     ).resolves.toMatchObject({ id: 'preset-id', clientKey: KEY_A, clientNetworkKey: null, walletAccountId: null });
     expect(accepted).toEqual(['lock', 'sweep', 'count:client', 'count:global', 'save']);
     expect(saved).toHaveLength(1);
     expect(saved[0].id).toBe('preset-id');
+    // A challenge outlives the 60-second WebAuthn timeout by a minute, no more.
+    expect(CHALLENGE_TTL_SECONDS).toBe(120);
+    const lifetime = (saved[0].expiresAt?.getTime() ?? 0) - Date.now();
+    expect(lifetime).toBeLessThanOrEqual(CHALLENGE_TTL_SECONDS * 1000);
+    expect(lifetime).toBeGreaterThan(CHALLENGE_TTL_SECONDS * 1000 - 5000);
+  });
+
+  it('stores a login while registrations fill their global cap, and refuses one at its own cap', async () => {
+    const events: string[] = [];
+    const saved: SavedChallenge[] = [];
+    const service = storeService(
+      challengeRepository(events, saved, {
+        register: MAX_LIVE_REGISTER_CHALLENGES,
+        authenticate: MAX_LIVE_AUTHENTICATE_CHALLENGES - 1,
+      }),
+    );
+    await expect(
+      (service as any).storeChallenge('abc', 'authenticate', null, CLIENT_A, 'login-id'),
+    ).resolves.toMatchObject({ id: 'login-id', purpose: 'authenticate' });
+    const register = await captureError((service as any).storeChallenge('abc', 'register', null, CLIENT_B));
+    expect(register.getStatus()).toBe(429);
+    const full = storeService(challengeRepository([], [], { authenticate: MAX_LIVE_AUTHENTICATE_CHALLENGES }));
+    const login = await captureError((full as any).storeChallenge('abc', 'authenticate', null, CLIENT_A));
+    expect(login.getResponse()).toMatchObject({ code: 'ChallengeRateLimited' });
+    expect(saved.map((record) => record.id)).toEqual(['login-id']);
   });
 
   it('refuses a client at its own limit before the global cap and still stores another client', async () => {
@@ -119,7 +148,7 @@ describe('single-use passkey challenges', () => {
     const saved: SavedChallenge[] = [];
     const service = storeService(
       challengeRepository(events, saved, {
-        anonymous: MAX_LIVE_CHALLENGES_PER_CLIENT,
+        register: MAX_LIVE_CHALLENGES_PER_CLIENT,
         perClient: { [KEY_A]: MAX_LIVE_CHALLENGES_PER_CLIENT },
       }),
     );
@@ -150,16 +179,16 @@ describe('single-use passkey challenges', () => {
     });
   });
 
-  it('refuses an IPv6 network at its limit after the client limit and before the global cap', async () => {
+  it('refuses a network at its limit after the client limit and before the global cap', async () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
     const service = storeService(
       challengeRepository(events, saved, {
-        anonymous: MAX_LIVE_CHALLENGES_PER_NETWORK,
+        register: MAX_LIVE_CHALLENGES_PER_NETWORK,
         perNetwork: { [NETWORK]: MAX_LIVE_CHALLENGES_PER_NETWORK },
       }),
     );
-    // A fresh /64 of a full /48: its own count is 0, the network count refuses.
+    // A fresh client of a full network: its own count is 0, the network count refuses.
     const error = await captureError(
       (service as any).storeChallenge('abc', 'register', null, { key: KEY_A, networkKey: NETWORK }),
     );
@@ -169,7 +198,7 @@ describe('single-use passkey challenges', () => {
       message: 'ChallengeRateLimited',
     });
     expect(events).toEqual(['lock', 'sweep', 'count:client', 'count:network']);
-    // Another /48 and an IPv4 client (no network key) are still served.
+    // Another network and a client without a network key are still served.
     await expect(
       (service as any).storeChallenge('abc', 'authenticate', null, { key: KEY_B, networkKey: 'd'.repeat(64) }, 'v6'),
     ).resolves.toMatchObject({ id: 'v6', clientKey: KEY_B, clientNetworkKey: 'd'.repeat(64) });
@@ -201,10 +230,15 @@ describe('single-use passkey challenges', () => {
     ).resolves.toMatchObject({ id: 'id', clientNetworkKey: NETWORK });
   });
 
-  it('stores a revocation when anonymous ceremonies already fill their cap', async () => {
+  it('stores a revocation when anonymous ceremonies already fill their caps', async () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
-    const service = storeService(challengeRepository(events, saved, { anonymous: MAX_LIVE_CHALLENGES }));
+    const service = storeService(
+      challengeRepository(events, saved, {
+        register: MAX_LIVE_REGISTER_CHALLENGES,
+        authenticate: MAX_LIVE_AUTHENTICATE_CHALLENGES,
+      }),
+    );
     await expect(
       (service as any).storeChallenge('abc', 'revoke', 'account-1', null, 'preset-id'),
     ).resolves.toMatchObject({ id: 'preset-id', purpose: 'revoke', walletAccountId: 'account-1', clientKey: null });
@@ -217,7 +251,10 @@ describe('single-use passkey challenges', () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
     const service = storeService(
-      challengeRepository(events, saved, { anonymous: MAX_LIVE_CHALLENGES - 1, revoke: MAX_LIVE_REVOKE_CHALLENGES }),
+      challengeRepository(events, saved, {
+        register: MAX_LIVE_REGISTER_CHALLENGES - 1,
+        revoke: MAX_LIVE_REVOKE_CHALLENGES,
+      }),
     );
     const error = await captureError((service as any).storeChallenge('abc', 'revoke', 'account-1', null, 'revoke-id'));
     expect(error.getStatus()).toBe(429);
@@ -286,14 +323,16 @@ describe('single-use passkey challenges', () => {
   it('counts a ceremony without a known client against the global cap only', async () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
-    const service = storeService(challengeRepository(events, saved, { anonymous: MAX_LIVE_CHALLENGES - 1 }));
+    const service = storeService(
+      challengeRepository(events, saved, { authenticate: MAX_LIVE_AUTHENTICATE_CHALLENGES - 1 }),
+    );
     await expect((service as any).storeChallenge('abc', 'authenticate', null, null, 'id')).resolves.toMatchObject({
       id: 'id',
       clientKey: null,
       clientNetworkKey: null,
     });
     expect(events).toEqual(['lock', 'sweep', 'count:global', 'save']);
-    const full = storeService(challengeRepository([], [], { anonymous: MAX_LIVE_CHALLENGES }));
+    const full = storeService(challengeRepository([], [], { register: MAX_LIVE_REGISTER_CHALLENGES }));
     const error = await captureError((full as any).storeChallenge('abc', 'register', null, null));
     expect(error.getStatus()).toBe(429);
   });
@@ -609,10 +648,12 @@ type SavedChallenge = {
   walletAccountId?: string | null;
   clientKey?: string | null;
   clientNetworkKey?: string | null;
+  expiresAt?: Date;
 };
 
 type LiveCounts = {
-  anonymous?: number;
+  register?: number;
+  authenticate?: number;
   revoke?: number;
   perClient?: Record<string, number>;
   perAccount?: Record<string, number>;
@@ -631,9 +672,10 @@ function storeService(challenges: ReturnType<typeof challengeRepository>): Passk
 }
 
 /**
- * A challenge repository whose live counts come from `counts`. Each count must select unexpired rows and either the
- * revocations or the other ceremonies; a count filtered by `client_key` or `wallet_account_id` answers the entry of
- * that key in `perClient` or `perAccount` (0 when absent), an unfiltered one the global count.
+ * A challenge repository whose live counts come from `counts`. Each count must select unexpired rows. A count filtered
+ * by `client_key`, `client_network_key` or `wallet_account_id` must select either the revocations or the other
+ * ceremonies and answers the entry of that key in `perClient`, `perNetwork` or `perAccount` (0 when absent); an
+ * unfiltered one must select one purpose and answers its global count.
  */
 function challengeRepository(events: string[], saved: SavedChallenge[], counts: LiveCounts) {
   const repository = {
@@ -654,6 +696,16 @@ function challengeRepository(events: string[], saved: SavedChallenge[], counts: 
           },
           getCount: async () => {
             expect(clause).toContain('challenge.expires_at > :now');
+            const filtered = ['client_key', 'wallet_account_id', 'client_network_key'].some((column) =>
+              clause.includes(`challenge.${column} = `),
+            );
+            if (!filtered) {
+              // The global cap counts the live challenges of one purpose only.
+              expect(clause).toContain('challenge.purpose = :purpose');
+              expect(clause).not.toContain('<>');
+              events.push('count:global');
+              return counts[params.purpose as 'register' | 'authenticate' | 'revoke'] ?? 0;
+            }
             expect(params.purpose).toBe('revoke');
             const revocations = clause.includes('challenge.purpose = :purpose');
             const ceremonies = clause.includes('challenge.purpose <> :purpose');
@@ -675,8 +727,7 @@ function challengeRepository(events: string[], saved: SavedChallenge[], counts: 
               events.push('count:network');
               return counts.perNetwork?.[params.clientNetworkKey as string] ?? 0;
             }
-            events.push('count:global');
-            return (revocations ? counts.revoke : counts.anonymous) ?? 0;
+            throw new Error(`unexpected live count: ${clause}`);
           },
         };
         return counter;

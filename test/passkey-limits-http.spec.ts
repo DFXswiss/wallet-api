@@ -16,8 +16,11 @@ import {
   RegistrationLimiter,
 } from '../src/passkey/registration-limiter';
 import {
+  CHALLENGE_TTL_SECONDS,
+  MAX_LIVE_AUTHENTICATE_CHALLENGES,
   MAX_LIVE_CHALLENGES_PER_CLIENT,
   MAX_LIVE_CHALLENGES_PER_NETWORK,
+  MAX_LIVE_REGISTER_CHALLENGES,
   MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT,
   PasskeyService,
 } from '../src/passkey/passkey.service';
@@ -34,7 +37,8 @@ type Row = {
 
 /**
  * The passkey_challenge table in memory, answering exactly the queries `storeChallenge` sends: the sweep of expired
- * rows and the live counts (all ceremonies or all revocations, optionally of one client key or one account).
+ * rows and the live counts (all ceremonies or all revocations of one client key, network or account, or all live
+ * challenges of one purpose).
  */
 function memoryChallenges() {
   const rows: Row[] = [];
@@ -75,7 +79,7 @@ function memoryChallenges() {
           rows.filter(
             (row) =>
               row.expiresAt > params.now &&
-              (clause.includes('purpose = :purpose') ? row.purpose === 'revoke' : row.purpose !== 'revoke') &&
+              (clause.includes('purpose = :purpose') ? row.purpose === params.purpose : row.purpose !== 'revoke') &&
               (!clause.includes('client_key') || row.clientKey === params.clientKey) &&
               (!clause.includes('client_network_key') || row.clientNetworkKey === params.clientNetworkKey) &&
               (!clause.includes('wallet_account_id') || row.walletAccountId === params.walletAccountId),
@@ -224,6 +228,25 @@ describe('per-client limit of POST register/begin and authenticate/begin', () =>
     }
   });
 
+  it('answers 429 to an IPv4 /24 at its network limit, whichever address of it asks', async () => {
+    const host = (index: number) => ({ 'cf-connecting-ip': `81.2.80.${index}` });
+    const clients = MAX_LIVE_CHALLENGES_PER_NETWORK / MAX_LIVE_CHALLENGES_PER_CLIENT;
+    for (let client = 1; client <= clients; client += 1) {
+      for (let index = 0; index < MAX_LIVE_CHALLENGES_PER_CLIENT; index += 1) {
+        await expect(post(app, 'authenticate/begin', host(client))).resolves.toMatchObject({ status: 200 });
+      }
+    }
+    await expect(post(app, 'register/begin', host(200))).resolves.toEqual({ status: 429, body: limited });
+    await expect(post(app, 'authenticate/begin', host(254))).resolves.toEqual({ status: 429, body: limited });
+    await expect(post(app, 'authenticate/begin', { 'cf-connecting-ip': '::ffff:81.2.80.9' })).resolves.toEqual({
+      status: 429,
+      body: limited,
+    });
+    await expect(post(app, 'register/begin', { 'cf-connecting-ip': '81.2.81.1' })).resolves.toMatchObject({
+      status: 200,
+    });
+  });
+
   it('counts requests without a public client address against the global cap only and warns once', async () => {
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     try {
@@ -246,6 +269,59 @@ describe('per-client limit of POST register/begin and authenticate/begin', () =>
     await expect(post(app, 'authenticate/begin', client)).resolves.toMatchObject({ status: 429 });
     store.rows.forEach((row) => (row.expiresAt = new Date(Date.now() - 1)));
     await expect(post(app, 'authenticate/begin', client)).resolves.toMatchObject({ status: 200 });
+  });
+});
+
+describe('global caps of POST register/begin and authenticate/begin', () => {
+  let app: INestApplication;
+  const store = memoryChallenges();
+
+  beforeAll(async () => {
+    app = await launch(store);
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  it('keeps login available while registrations of many clients fill their cap', async () => {
+    // Many clients, each within its own and its network's limit, together hold every live registration there may be.
+    const expiresAt = new Date(Date.now() + CHALLENGE_TTL_SECONDS * 1000);
+    const clientsPerNetwork = MAX_LIVE_CHALLENGES_PER_NETWORK / MAX_LIVE_CHALLENGES_PER_CLIENT;
+    for (let index = 0; index < MAX_LIVE_REGISTER_CHALLENGES; index += 1) {
+      const client = Math.floor(index / MAX_LIVE_CHALLENGES_PER_CLIENT);
+      store.rows.push({
+        id: `flood-${index}`,
+        purpose: 'register',
+        walletAccountId: null,
+        clientKey: `client-${client}`,
+        clientNetworkKey: `network-${Math.floor(client / clientsPerNetwork)}`,
+        expiresAt,
+      });
+    }
+    const fresh = [{ 'cf-connecting-ip': '81.2.90.1' }, { 'cf-connecting-ip': '2a01:4f8:90::1' }, {}];
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      for (const client of fresh) {
+        await expect(post(app, 'register/begin', client)).resolves.toEqual({ status: 429, body: limited });
+        await expect(post(app, 'authenticate/begin', client)).resolves.toMatchObject({
+          status: 200,
+          body: { challengeId: expect.any(String) },
+        });
+      }
+    } finally {
+      warn.mockRestore();
+    }
+    // The authenticate cap is a pool of its own and refuses logins once it is full.
+    const logins = store.rows.filter((row) => row.purpose === 'authenticate');
+    expect(logins).toHaveLength(fresh.length);
+    for (let index = logins.length; index < MAX_LIVE_AUTHENTICATE_CHALLENGES; index += 1) {
+      store.rows.push({ ...logins[0], id: `login-${index}`, clientKey: `login-${index}`, clientNetworkKey: null });
+    }
+    await expect(post(app, 'authenticate/begin', { 'cf-connecting-ip': '81.2.91.1' })).resolves.toEqual({
+      status: 429,
+      body: limited,
+    });
   });
 });
 

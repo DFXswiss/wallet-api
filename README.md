@@ -272,32 +272,35 @@ hosts `stg.app.dfx.swiss` and `dev.app.dfx.swiss` are under `app.dfx.swiss` and 
 
 Session tokens are HMAC-signed JWTs with issuer `wallet-api`, audience `wallet`, and a 12-hour lifetime. Revoking a
 credential locks that row before the clock is read. The same timestamp invalidates tokens issued in that second or
-earlier. A successful finish deletes the challenge. Storing a challenge deletes expired rows. A challenge lives 10
-minutes. Each limit on live challenges refuses the insert with 429 `ChallengeRateLimited` (`{ statusCode, code,
-message }` like every wallet error):
+earlier. A successful finish deletes the challenge. Storing a challenge deletes expired rows. A challenge lives 2
+minutes (the browser gives up on a ceremony after 60 seconds). Each limit on live challenges refuses the insert with
+429 `ChallengeRateLimited` (`{ statusCode, code, message }` like every wallet error):
 
-| Limit                                   | Routes                                           | Live challenges |
-| --------------------------------------- | ------------------------------------------------ | --------------- |
-| Per client (see "Client address" below) | `POST register/begin`, `POST authenticate/begin` | 20              |
-| Per IPv6 /48 network of the client      | `POST register/begin`, `POST authenticate/begin` | 500             |
-| Per wallet account                      | `POST revoke/begin`                              | 5               |
-| Global, last guard for the table size   | register and authenticate together               | 10,000          |
-| Global, last guard for the table size   | `POST revoke/begin`                              | 1000            |
+| Limit                                         | Routes                                           | Live challenges |
+| --------------------------------------------- | ------------------------------------------------ | --------------- |
+| Per client (see "Client address" below)       | `POST register/begin`, `POST authenticate/begin` | 20              |
+| Per network of the client (IPv4 /24, IPv6 /48) | `POST register/begin`, `POST authenticate/begin` | 500             |
+| Per wallet account                            | `POST revoke/begin`                              | 5               |
+| Global, last guard for the table size         | `POST register/begin`                            | 10,000          |
+| Global, last guard for the table size         | `POST authenticate/begin`                        | 10,000          |
+| Global, last guard for the table size         | `POST revoke/begin`                              | 1000            |
 
-A register or authenticate begin is checked against its client, then (IPv6 only) its /48 network, then the global
-cap of 10,000; a revoke begin against its account, then the global revoke cap of 1000. Without a public client
-address (see below) a register or authenticate begin is checked against the global cap only.
+A register or authenticate begin is checked against its client, then its network, then the global cap of its own
+route; a revoke begin against its account, then the global revoke cap of 1000. Without a public client address (see
+below) a register or authenticate begin is checked against the global cap only.
 
-One login or registration needs one begin and a retry a second; 20 per client in 10 minutes leaves room for several
+One login or registration needs one begin and a retry a second; 20 per client in 2 minutes leaves room for several
 people behind one NAT. The trade-off: everyone behind one IPv4 address (a carrier-grade NAT, a company NAT, a VPN or
 iCloud Private Relay exit) shares these 20, so one of them can block register and login for the others behind that
-address with 20 begins every 10 minutes. A fixed-line subscriber or a site often holds a whole IPv6 /56 or /48 (256
-or 65,536 /64 prefixes), so a /48 is held at 500 (25 /64 clients at their limit). The trade-off: a mobile carrier may
-hand single /64s of one /48 to many unrelated devices, which then share these 500; one of them needs 500 begins within
-10 minutes to block the others of that /48. Filling the global cap of 10,000 needs at least 500 IPv4 addresses or 20
-IPv6 /48 networks; before these limits, one client could fill the former cap of 1000 at 1.7 requests per second. An
-attacker who controls that many addresses (for example a botnet) can still fill it for 10 minutes; the global cap
-stays as the last guard for the table size.
+address with 20 begins every 2 minutes. A fixed-line subscriber or a site often holds a whole IPv6 /56 or /48 (256
+or 65,536 /64 prefixes), and a hoster or a botnet often many addresses of one IPv4 /24, so a network is held at 500
+(25 clients at their limit). The trade-off: a mobile carrier may hand addresses of one network to many unrelated
+devices, which then share these 500; one of them needs 500 begins within 2 minutes to block the others of that
+network. Filling a global cap of 10,000 needs at least 20 networks (IPv4 /24 or IPv6 /48) with 25 clients each,
+about 83 begins per second for as long as it lasts. Register and authenticate each have their own global cap, so a
+flood of registrations never blocks the login of an existing wallet. An attacker who controls that many networks (for
+example a botnet) can still fill the authenticate cap while the flood lasts and 2 minutes after; the global caps stay
+as the last guard for the table size.
 
 One revocation needs one challenge, so 5 per account allow retries, and one account can no longer fill the global
 revocation cap: that needs 200 accounts, each with its own passkey. Anonymous ceremonies cannot fill the revocation
@@ -305,9 +308,9 @@ cap.
 
 `POST register/finish` can create a wallet account, and the per-account budgets of `prepare` and `balance-history`
 multiply with the accounts one client holds. Each client (as above) may therefore send 10 finishes per hour to each
-running instance, and all clients of one IPv6 /48 together 100 (sliding windows in memory); the next one answers 429
-`RegistrationRateLimited` before the challenge is checked. Every finish of a client with a public address uses these
-budgets, also one that then fails; a finish refused per client uses no /48 budget. A finish without a public client
+running instance, and all clients of one network (IPv4 /24, IPv6 /48) together 100 (sliding windows in memory); the
+next one answers 429 `RegistrationRateLimited` before the challenge is checked. Every finish of a client with a public
+address uses these budgets, also one that then fails; a finish refused per client uses no network budget. A finish without a public client
 address is not limited. Each window tracks at most 100,000 clients or networks per instance; beyond that the least
 recently used one is dropped and starts again with a full budget.
 
@@ -342,7 +345,8 @@ address keys a limit:
 
 This relies on Cloudflare Tunnel being the only way to the origin; a client that reaches the origin directly can
 choose its address. The per-client limit counts an IPv4 address on its own and an IPv6 address by its /64 prefix,
-since one subscriber usually holds a whole /64; an IPv6 client is also counted in its /48 network. The database stores
+since one subscriber usually holds a whole /64; a client is also counted in its network, the /24 of an IPv4 address
+or the /48 of an IPv6 address. The database stores
 only an HMAC-SHA256 of each bucket (`passkey_challenge.client_key` and `client_network_key`), under a key derived from
 `WALLET_SESSION_SECRET` (the service does not start without one of at least 32 characters), and deletes them with the
 expired challenge.

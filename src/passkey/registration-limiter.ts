@@ -11,15 +11,16 @@ import { walletError } from '../common/wallet-error';
  */
 export const REGISTRATIONS_PER_WINDOW = 10;
 /**
- * `register/finish` requests per IPv6 /48 network and hour, in each running instance, on top of the client limit: one
- * holder of a /48 has 65,536 /64 buckets. 100 are ten /64 clients at their limit.
+ * `register/finish` requests per network (an IPv4 /24 or an IPv6 /48) and hour, in each running instance, on top of
+ * the client limit: one holder of a /48 has 65,536 /64 buckets, one of a /24 256 addresses. 100 are ten clients at
+ * their limit.
  */
 export const REGISTRATIONS_PER_NETWORK_WINDOW = 100;
 export const REGISTRATION_WINDOW_MS = 60 * 60 * 1000;
 /** Client buckets and networks tracked by one instance, each; the least recently used one is dropped beyond. */
 export const REGISTRATION_LIMITER_MAX_CLIENTS = 100_000;
 
-/** The per-client and per-/48 budgets of `POST /v1/wallet/register/finish` in this instance. */
+/** The per-client and per-network budgets of `POST /v1/wallet/register/finish` in this instance. */
 @Injectable()
 export class RegistrationLimiter {
   readonly clients = new SlidingWindowLimiter(
@@ -34,8 +35,8 @@ export class RegistrationLimiter {
   );
 
   /**
-   * Throws 429 `RegistrationRateLimited` once the client, or for IPv6 its /48 network, used its budget of the current
-   * window. The client budget is checked first; a finish it refuses uses no network budget.
+   * Throws 429 `RegistrationRateLimited` once the client, or its network (IPv4 /24, IPv6 /48), used its budget of the
+   * current window. The client budget is checked first; a finish it refuses uses no network budget.
    */
   take(client: ClientKeys): void {
     if (!this.clients.take(client.key)) {

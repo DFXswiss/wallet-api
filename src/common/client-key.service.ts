@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Request } from 'express';
 import { createHmac } from 'node:crypto';
+import { isIPv4 } from 'node:net';
 import { getVerifiedIp, ipv6Groups, isPublicIp, normalizeIp } from './client-ip';
 
 /** Label of the HMAC key derived from `WALLET_SESSION_SECRET`, so the stored key is no session MAC. */
@@ -37,13 +38,20 @@ export function clientBucket(ip: string): string {
   return prefix === undefined ? normalized : `${prefix}::/64`;
 }
 
-/** The wider network an IPv6 client is also counted in: its /48 prefix. Undefined for IPv4 and anything else. */
+/**
+ * The wider network a client is also counted in: the /24 of an IPv4 address (also when written IPv4-mapped), or the
+ * /48 prefix of an IPv6 address. Undefined for anything that is no IP address.
+ */
 export function networkBucket(ip: string): string | undefined {
-  const prefix = ipv6Prefix48(normalizeIp(ip));
+  const normalized = normalizeIp(ip);
+  if (isIPv4(normalized)) {
+    return `${normalized.split('.').slice(0, 3).join('.')}.0/24`;
+  }
+  const prefix = ipv6Prefix48(normalized);
   return prefix === undefined ? undefined : `${prefix}::/48`;
 }
 
-/** The per-client keys of one request: the client bucket, and for IPv6 also its /48 network (else null). */
+/** The per-client keys of one request: the client bucket and its network (see {@link networkBucket}). */
 export type ClientKeys = { key: string; networkKey: string | null };
 
 /**
@@ -74,6 +82,7 @@ export class ClientKeyService {
     return isPublicIp(ip) ? this.keysOfIp(ip) : null;
   }
 
+  /** The keys of a client address; the network key is null only for a value that is no IP address. */
   keysOfIp(ip: string): ClientKeys {
     const network = networkBucket(ip);
     return { key: this.mac(clientBucket(ip)), networkKey: network === undefined ? null : this.mac(network) };

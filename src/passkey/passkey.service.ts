@@ -25,30 +25,42 @@ import {
   type PasskeyResponseLike,
 } from './webauthn.verifier';
 
-export const CHALLENGE_TTL_SECONDS = 600;
 /**
- * Last guard for the table size: live register and authenticate challenges of all clients together. Far above the
- * per-client limits, so that filling it needs many clients (500 IPv4 addresses or 20 IPv6 /48 networks); a row is a
- * few hundred bytes, so 10,000 rows stay small.
+ * Lifetime of a challenge. The browser gives up on a ceremony after its 60-second timeout; two minutes leave room for
+ * the finish request, and keep every limit on live challenges short-lived.
  */
-export const MAX_LIVE_CHALLENGES = 10_000;
+export const CHALLENGE_TTL_SECONDS = 120;
+/**
+ * Last guard for the table size: live register challenges of all clients together. Far above the per-client limits, so
+ * that filling it needs many networks (20 IPv4 /24 or IPv6 /48 networks); a row is a few hundred bytes, so 10,000 rows
+ * stay small. Register and authenticate have a cap each, so a registration flood never blocks login.
+ */
+export const MAX_LIVE_REGISTER_CHALLENGES = 10_000;
+/** Last guard for the table size: live authenticate challenges of all clients together, apart from registrations. */
+export const MAX_LIVE_AUTHENTICATE_CHALLENGES = 10_000;
 /** Last guard for the table size: live revoke challenges of all accounts together. */
 export const MAX_LIVE_REVOKE_CHALLENGES = 1000;
 /**
  * Live register and authenticate challenges per client bucket (an IPv4 address or an IPv6 /64), checked before the
- * global cap. One login or registration needs one begin, a retry a second; 20 within the 10-minute lifetime leaves room
+ * global cap. One login or registration needs one begin, a retry a second; 20 within the 2-minute lifetime leaves room
  * for several people behind one NAT.
  */
 export const MAX_LIVE_CHALLENGES_PER_CLIENT = 20;
 /**
- * Live register and authenticate challenges per IPv6 /48 network, checked after the client limit. A fixed-line
- * subscriber or a site often holds a whole /56 or /48 (256 or 65,536 /64 buckets); this keeps such a holder at 500
- * (25 /64 clients at their limit). A mobile carrier may hand single /64s of one /48 to many unrelated devices; they
- * then share these 500, so one of them needs 500 begins within 10 minutes to block the others of that /48.
+ * Live register and authenticate challenges per network (an IPv4 /24 or an IPv6 /48), checked after the client limit.
+ * A fixed-line subscriber or a site often holds a whole IPv6 /56 or /48 (256 or 65,536 /64 buckets), a hoster or a
+ * botnet many addresses of one IPv4 /24; this keeps such a holder at 500 (25 clients at their limit). A mobile carrier
+ * may hand addresses of one network to many unrelated devices; they then share these 500, so one of them needs 500
+ * begins within 2 minutes to block the others of that network.
  */
 export const MAX_LIVE_CHALLENGES_PER_NETWORK = 500;
 /** Live revoke challenges per wallet account; one revocation needs one. */
 export const MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT = 5;
+const GLOBAL_CAPS: Record<'register' | 'authenticate' | 'revoke', number> = {
+  register: MAX_LIVE_REGISTER_CHALLENGES,
+  authenticate: MAX_LIVE_AUTHENTICATE_CHALLENGES,
+  revoke: MAX_LIVE_REVOKE_CHALLENGES,
+};
 const CHALLENGE_ADVISORY_LOCK = '481201001';
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -361,10 +373,10 @@ export class PasskeyService {
   /**
    * Stores a challenge under one global advisory lock after deleting expired rows. A revoke challenge is refused with
    * 429 `ChallengeRateLimited` once its account has {@link MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT} live ones, a
-   * register or authenticate challenge once its client has {@link MAX_LIVE_CHALLENGES_PER_CLIENT}, or its IPv6 /48
-   * network {@link MAX_LIVE_CHALLENGES_PER_NETWORK}. A register or authenticate challenge without client keys (no
-   * public client address is known) skips these two limits. Only then are the global caps checked, as the last guard
-   * for the table size.
+   * register or authenticate challenge once its client has {@link MAX_LIVE_CHALLENGES_PER_CLIENT}, or its network
+   * {@link MAX_LIVE_CHALLENGES_PER_NETWORK}. A register or authenticate challenge without client keys (no public
+   * client address is known) skips these two limits. Only then is the global cap of its purpose checked, as the last
+   * guard for the table size; register and authenticate each have their own, so filling one never blocks the other.
    */
   private async storeChallenge(
     challenge: string,
@@ -414,8 +426,11 @@ export class PasskeyService {
           throw walletError(429, 'ChallengeRateLimited');
         }
       }
-      const cap = revoke ? MAX_LIVE_REVOKE_CHALLENGES : MAX_LIVE_CHALLENGES;
-      if ((await live().getCount()) >= cap) {
+      const pool = challenges
+        .createQueryBuilder('challenge')
+        .where('challenge.expires_at > :now', { now })
+        .andWhere('challenge.purpose = :purpose', { purpose });
+      if ((await pool.getCount()) >= GLOBAL_CAPS[purpose]) {
         throw walletError(429, 'ChallengeRateLimited');
       }
       const record = challenges.create({
