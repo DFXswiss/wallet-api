@@ -9,6 +9,9 @@ import {
   MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK,
   MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION,
   PasskeyService,
+  POOL_BUCKET_LIVE_SQL,
+  POOL_EVICT_OLDEST_SQL,
+  POOL_HEAVIEST_OTHER_SQL,
 } from '../src/passkey/passkey.service';
 import { ClientKeys } from '../src/common/client-key.service';
 import { WalletErrors } from '../src/common/wallet-error';
@@ -99,14 +102,14 @@ describe('single-use passkey challenges', () => {
     ).rejects.toMatchObject({ status: 400 });
   });
 
-  it('deletes expired challenges and refuses a new one at the live cap', async () => {
+  it('deletes expired challenges and refuses a new one at the live cap when no other bucket is heavier', async () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
     const service = storeService(challengeRepository(events, saved, { register: MAX_LIVE_REGISTER_CHALLENGES }));
     const error = await captureError((service as any).storeChallenge('abc', 'register', null, CLIENT_A, 'preset-id'));
     expect(error.getStatus()).toBe(429);
     expect(error.getResponse()).toMatchObject({ code: 'ChallengeRateLimited' });
-    expect(events).toEqual(['lock', 'sweep', 'count:client', 'count:global']);
+    expect(events).toEqual(['lock', 'sweep', 'count:client', 'count:global', 'count:bucket', 'find:heaviest']);
     expect(saved).toEqual([]);
 
     const accepted: string[] = [];
@@ -119,8 +122,8 @@ describe('single-use passkey challenges', () => {
     expect(accepted).toEqual(['lock', 'sweep', 'count:client', 'count:global', 'save']);
     expect(saved).toHaveLength(1);
     expect(saved[0].id).toBe('preset-id');
-    // A challenge outlives the 60-second WebAuthn timeout by a minute, no more.
-    expect(CHALLENGE_TTL_SECONDS).toBe(120);
+    // A challenge outlives the 60-second WebAuthn timeout hint, for passkey sheets that stay open longer.
+    expect(CHALLENGE_TTL_SECONDS).toBe(300);
     const lifetime = (saved[0].expiresAt?.getTime() ?? 0) - Date.now();
     expect(lifetime).toBeLessThanOrEqual(CHALLENGE_TTL_SECONDS * 1000);
     expect(lifetime).toBeGreaterThan(CHALLENGE_TTL_SECONDS * 1000 - 5000);
@@ -144,6 +147,62 @@ describe('single-use passkey challenges', () => {
     const login = await captureError((full as any).storeChallenge('abc', 'authenticate', null, CLIENT_A));
     expect(login.getResponse()).toMatchObject({ code: 'ChallengeRateLimited' });
     expect(saved.map((record) => record.id)).toEqual(['login-id']);
+  });
+
+  it('makes room in a full pool by replacing the oldest challenge of the heaviest other bucket', async () => {
+    const events: string[] = [];
+    const saved: SavedChallenge[] = [];
+    const service = storeService(
+      challengeRepository(events, saved, {
+        authenticate: MAX_LIVE_AUTHENTICATE_CHALLENGES,
+        buckets: { authenticate: { [NETWORK]: MAX_LIVE_CHALLENGES_PER_NETWORK, [KEY_B]: 3 } },
+      }),
+    );
+    await expect(
+      (service as any).storeChallenge('abc', 'authenticate', null, CLIENT_A, 'login-id'),
+    ).resolves.toMatchObject({ id: 'login-id' });
+    expect(events).toEqual([
+      'lock',
+      'sweep',
+      'count:client',
+      'count:global',
+      'count:bucket',
+      'find:heaviest',
+      `evict-pool:${NETWORK}`,
+      'save',
+    ]);
+    // Without a known client the requester's bucket is the one of all such requests.
+    await expect(
+      (service as any).storeChallenge('abc', 'authenticate', null, null, 'anonymous-id'),
+    ).resolves.toMatchObject({ id: 'anonymous-id' });
+    expect(saved.map((record) => record.id)).toEqual(['login-id', 'anonymous-id']);
+  });
+
+  it('refuses at a full pool when its own bucket is as heavy as every other', async () => {
+    const own = { key: KEY_A, networkKey: NETWORK };
+    const tie = storeService(
+      challengeRepository([], [], {
+        register: MAX_LIVE_REGISTER_CHALLENGES,
+        buckets: { register: { [NETWORK]: 500, ['d'.repeat(64)]: 500 } },
+      }),
+    );
+    expect((await captureError((tie as any).storeChallenge('abc', 'register', null, own))).getStatus()).toBe(429);
+    const heaviest = storeService(
+      challengeRepository([], [], {
+        register: MAX_LIVE_REGISTER_CHALLENGES,
+        buckets: { register: { [NETWORK]: 500, ['d'.repeat(64)]: 499 } },
+      }),
+    );
+    expect((await captureError((heaviest as any).storeChallenge('abc', 'register', null, own))).getStatus()).toBe(429);
+    const anonymous = storeService(
+      challengeRepository([], [], {
+        register: MAX_LIVE_REGISTER_CHALLENGES,
+        buckets: { register: { none: 10, [KEY_B]: 10 } },
+      }),
+    );
+    expect((await captureError((anonymous as any).storeChallenge('abc', 'register', null, null))).getStatus()).toBe(
+      429,
+    );
   });
 
   it('refuses a client at its own limit before the global cap and still stores another client', async () => {
@@ -418,7 +477,7 @@ describe('single-use passkey challenges', () => {
     },
   );
 
-  it('counts a ceremony without a known client against the global cap only', async () => {
+  it('counts a ceremony without a known client in its pool only', async () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
     const service = storeService(
@@ -760,6 +819,8 @@ type LiveCounts = {
   revokePerClient?: Record<string, number>;
   /** Live revocations of one account per `<account>/<network key>`. */
   revokePerNetwork?: Record<string, number>;
+  /** Live challenges of a full pool per bucket (network key, else client key, else `none`). */
+  buckets?: Partial<Record<'register' | 'authenticate', Record<string, number>>>;
 };
 
 function storeService(challenges: ReturnType<typeof challengeRepository>): PasskeyService {
@@ -869,6 +930,27 @@ function challengeRepository(events: string[], saved: SavedChallenge[], counts: 
         execute: async () => ({ affected: 0 }),
       };
       return deleted;
+    },
+    // The pool queries of a full register or authenticate pool, answered from `counts.buckets`.
+    query: async (sql: string, [purpose, now, bucket]: [string, Date, string | null]) => {
+      expect(['register', 'authenticate']).toContain(purpose);
+      expect(now).toBeInstanceOf(Date);
+      const live = counts.buckets?.[purpose as 'register' | 'authenticate'] ?? {};
+      const own = bucket ?? 'none';
+      if (sql === POOL_BUCKET_LIVE_SQL) {
+        events.push('count:bucket');
+        return [{ live: live[own] ?? 0 }];
+      }
+      if (sql === POOL_HEAVIEST_OTHER_SQL) {
+        events.push('find:heaviest');
+        const others = Object.entries(live)
+          .filter(([key]) => key !== own)
+          .sort((left, right) => right[1] - left[1]);
+        return others.slice(0, 1).map(([key, count]) => ({ bucket: key === 'none' ? null : key, live: count }));
+      }
+      expect(sql).toBe(POOL_EVICT_OLDEST_SQL);
+      events.push(`evict-pool:${bucket ?? 'none'}`);
+      return [];
     },
     create: (data: { id?: string }) => data,
     delete: async (ids: string[]) => {

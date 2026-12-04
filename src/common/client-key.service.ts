@@ -75,7 +75,9 @@ export class ClientKeyService {
   /**
    * The keys of the request's client, or null when no public client address is known (`CF-Connecting-IP` and
    * `X-Forwarded-For` missing and the socket address non-public, for example front-api's own address). Every request
-   * would then share one bucket, so a null answer means: count against the global cap only.
+   * would then share one bucket, so a null answer skips the per-client and per-network limits: a register or
+   * authenticate begin counts only in the pool of its purpose, a revoke begin in its session and in its account's one
+   * bucket of 20 begins without a client, and a `register/finish` is not limited.
    */
   keysOf(request: Request): ClientKeys | null {
     const ip = getVerifiedIp(request);

@@ -26,21 +26,23 @@ import {
 } from './webauthn.verifier';
 
 /**
- * Lifetime of a challenge. The browser gives up on a ceremony after its 60-second timeout; two minutes leave room for
- * the finish request, and keep every limit on live challenges short-lived.
+ * Lifetime of a challenge. The WebAuthn timeout of 60 seconds is only a hint to the browser, and a platform passkey
+ * sheet may stay open longer; five minutes leave room for that and for the finish request.
  */
-export const CHALLENGE_TTL_SECONDS = 120;
+export const CHALLENGE_TTL_SECONDS = 300;
 /**
- * Last guard for the table size: live register challenges of all clients together. Far above the per-client limits, so
- * that filling it needs many networks (20 IPv4 /24 or IPv6 /48 networks); a row is a few hundred bytes, so 10,000 rows
- * stay small. Register and authenticate have a cap each, so a registration flood never blocks login.
+ * Table size of live register challenges of all clients together; a row is a few hundred bytes, so 10,000 rows stay
+ * small. At this size a further begin does not simply fail: it replaces the oldest register challenge of the heaviest
+ * network that holds more of them than the requester's own (see `makeRoomInPool`), so whoever fills the pool only
+ * displaces their own kind and never locks out a client at its own limits. Register and authenticate have a pool each,
+ * so a registration flood never touches login.
  */
 export const MAX_LIVE_REGISTER_CHALLENGES = 10_000;
-/** Last guard for the table size: live authenticate challenges of all clients together, apart from registrations. */
+/** Table size of live authenticate challenges of all clients together, apart from registrations; as above. */
 export const MAX_LIVE_AUTHENTICATE_CHALLENGES = 10_000;
 /**
  * Live register and authenticate challenges per client bucket (an IPv4 address or an IPv6 /64), checked before the
- * global cap. One login or registration needs one begin, a retry a second; 20 within the 2-minute lifetime leaves room
+ * pool of its purpose. One login or registration needs one begin, a retry a second; 20 within the 5-minute lifetime leaves room
  * for several people behind one NAT.
  */
 export const MAX_LIVE_CHALLENGES_PER_CLIENT = 20;
@@ -49,7 +51,7 @@ export const MAX_LIVE_CHALLENGES_PER_CLIENT = 20;
  * A fixed-line subscriber or a site often holds a whole IPv6 /56 or /48 (256 or 65,536 /64 buckets), a hoster or a
  * botnet many addresses of one IPv4 /24; this keeps such a holder at 500 (25 clients at their limit). A mobile carrier
  * may hand addresses of one network to many unrelated devices; they then share these 500, so one of them needs 500
- * begins within 2 minutes to block the others of that network.
+ * begins within 5 minutes to block the others of that network.
  */
 export const MAX_LIVE_CHALLENGES_PER_NETWORK = 500;
 /**
@@ -76,6 +78,22 @@ const GLOBAL_CAPS: Record<'register' | 'authenticate', number> = {
   authenticate: MAX_LIVE_AUTHENTICATE_CHALLENGES,
 };
 const CHALLENGE_ADVISORY_LOCK = '481201001';
+/** The bucket a ceremony counts in when its pool is full: its network, else its client, else no known client (null). */
+const POOL_BUCKET = 'COALESCE("client_network_key", "client_key")';
+/** Live challenges of one purpose ($1) at $2 in one bucket ($3). */
+export const POOL_BUCKET_LIVE_SQL =
+  `SELECT count(*)::int AS "live" FROM "passkey_challenge" ` +
+  `WHERE "purpose" = $1 AND "expires_at" > $2 AND ${POOL_BUCKET} IS NOT DISTINCT FROM $3::text`;
+/** The bucket other than $3 that holds the most live challenges of purpose $1 at $2, with their number. */
+export const POOL_HEAVIEST_OTHER_SQL =
+  `SELECT ${POOL_BUCKET} AS "bucket", count(*)::int AS "live" FROM "passkey_challenge" ` +
+  `WHERE "purpose" = $1 AND "expires_at" > $2 AND ${POOL_BUCKET} IS DISTINCT FROM $3::text ` +
+  `GROUP BY 1 ORDER BY 2 DESC LIMIT 1`;
+/** Deletes the oldest live challenge of purpose $1 at $2 in bucket $3. */
+export const POOL_EVICT_OLDEST_SQL =
+  `DELETE FROM "passkey_challenge" WHERE "id" = (SELECT "id" FROM "passkey_challenge" ` +
+  `WHERE "purpose" = $1 AND "expires_at" > $2 AND ${POOL_BUCKET} IS NOT DISTINCT FROM $3::text ` +
+  `ORDER BY "expires_at" ASC, "id" ASC LIMIT 1)`;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function uniqueViolation(error: unknown): boolean {
@@ -123,7 +141,7 @@ export class PasskeyService {
     private readonly verifier: WebAuthnVerifier,
   ) {}
 
-  /** `client` holds the per-client keys of the caller (`ClientKeyService`); null counts against the global cap only. */
+  /** `client` holds the per-client keys of the caller (`ClientKeyService`); null counts in the pool only. */
   async beginRegistration(client: ClientKeys | null): Promise<RegisterBeginResult> {
     const rp = this.relyingParty.assertConfigured();
     const challengeId = randomUUID();
@@ -200,7 +218,7 @@ export class PasskeyService {
     }
   }
 
-  /** `client` holds the per-client keys of the caller (`ClientKeyService`); null counts against the global cap only. */
+  /** `client` holds the per-client keys of the caller (`ClientKeyService`); null counts in the pool only. */
   async beginAuthentication(credentialIdInput: unknown, client: ClientKeys | null): Promise<AuthenticateBeginResult> {
     const rp = this.relyingParty.assertConfigured();
     let allowCredentials: { id: string; type: 'public-key'; transports?: any[] }[] | undefined;
@@ -407,9 +425,9 @@ export class PasskeyService {
    * {@link MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT} live revoke challenges from its client (begins without a public
    * client address share one bucket) or {@link MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK} from its network. A register or
    * authenticate challenge is refused once its client has {@link MAX_LIVE_CHALLENGES_PER_CLIENT} live ones or its
-   * network {@link MAX_LIVE_CHALLENGES_PER_NETWORK} (without a public client address it skips both), and then once the
-   * global cap of its purpose is reached, as the last guard for the table size; register and authenticate each have
-   * their own, so filling one never blocks the other.
+   * network {@link MAX_LIVE_CHALLENGES_PER_NETWORK} (without a public client address it skips both). When the pool of
+   * its purpose is full, it replaces a challenge of a heavier bucket or is refused (`makeRoomInPool`); register and
+   * authenticate each have their own pool, so filling one never touches the other.
    */
   private async storeChallenge(
     challenge: string,
@@ -451,7 +469,7 @@ export class PasskeyService {
         }
       } else {
         await this.checkCeremonyLimits(challenges, now, clientKey, clientNetworkKey);
-        await this.checkGlobalCap(challenges, now, purpose);
+        await this.makeRoomInPool(challenges, now, purpose, clientNetworkKey ?? clientKey);
       }
       const record = challenges.create({
         id,
@@ -553,19 +571,36 @@ export class PasskeyService {
     }
   }
 
-  /** Refuses a register or authenticate challenge once the live challenges of its purpose reach their global cap. */
-  private async checkGlobalCap(
+  /**
+   * Keeps the pool of one purpose at its size. Below it nothing happens. At it, the oldest live challenge of that
+   * purpose is deleted from the heaviest other bucket (`bucket`: the requester's network key, else client key, else
+   * null for no known client), but only when that bucket holds more of them than the requester's own; otherwise the
+   * begin is refused with 429. Whoever fills the pool can thus only displace buckets heavier than their own, and a
+   * client within its own limits always finds room while others hold more. The oldest challenge of the whole pool is
+   * never taken: that would let a flood evict every in-flight ceremony and free its own budget doing so.
+   */
+  private async makeRoomInPool(
     challenges: Repository<PasskeyChallenge>,
     now: Date,
     purpose: 'register' | 'authenticate',
+    bucket: string | null,
   ): Promise<void> {
     const pool = challenges
       .createQueryBuilder('challenge')
       .where('challenge.expires_at > :now', { now })
       .andWhere('challenge.purpose = :purpose', { purpose });
-    if ((await pool.getCount()) >= GLOBAL_CAPS[purpose]) {
+    if ((await pool.getCount()) < GLOBAL_CAPS[purpose]) {
+      return;
+    }
+    const [own] = (await challenges.query(POOL_BUCKET_LIVE_SQL, [purpose, now, bucket])) as { live: number }[];
+    const [heaviest] = (await challenges.query(POOL_HEAVIEST_OTHER_SQL, [purpose, now, bucket])) as {
+      bucket: string | null;
+      live: number;
+    }[];
+    if (!heaviest || heaviest.live <= (own?.live ?? 0)) {
       throw walletError(429, 'ChallengeRateLimited');
     }
+    await challenges.query(POOL_EVICT_OLDEST_SQL, [purpose, now, heaviest.bucket]);
   }
 
   private async findUsableChallenge(

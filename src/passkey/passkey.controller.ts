@@ -43,7 +43,7 @@ export class PasskeyController {
   @UseGuards(PasskeyConfiguredGuard)
   async beginRegistration(@Req() request: Request) {
     const result = await this.passkeys.beginRegistration(
-      this.clientOf(request, 'register/begin', 'only the global challenge cap applies'),
+      this.clientOf(request, 'register/begin', 'only the challenge pool of the route applies'),
     );
     return {
       ...result.options,
@@ -72,7 +72,7 @@ export class PasskeyController {
   async beginAuthentication(@Req() request: Request, @Body() body: { credentialId?: unknown } | undefined) {
     const result = await this.passkeys.beginAuthentication(
       body?.credentialId,
-      this.clientOf(request, 'authenticate/begin', 'only the global challenge cap applies'),
+      this.clientOf(request, 'authenticate/begin', 'only the challenge pool of the route applies'),
     );
     return { ...result.options, challengeId: result.challengeId };
   }

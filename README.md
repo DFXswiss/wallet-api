@@ -272,39 +272,44 @@ hosts `stg.app.dfx.swiss` and `dev.app.dfx.swiss` are under `app.dfx.swiss` and 
 
 Session tokens are HMAC-signed JWTs with issuer `wallet-api`, audience `wallet`, and a 12-hour lifetime. Revoking a
 credential locks that row before the clock is read. The same timestamp invalidates tokens issued in that second or
-earlier. A successful finish deletes the challenge. Storing a challenge deletes expired rows. A challenge lives 2
-minutes (the browser gives up on a ceremony after 60 seconds). Each limit on live challenges refuses the insert with
-429 `ChallengeRateLimited` (`{ statusCode, code, message }` like every wallet error), except the per-session limit on
-revoke challenges, which replaces the oldest one instead:
+earlier. A successful finish deletes the challenge. Storing a challenge deletes expired rows. A challenge lives 5
+minutes: the WebAuthn timeout of 60 seconds is only a hint to the browser, and a platform passkey sheet may stay open
+longer. Each limit on live challenges refuses the insert with 429 `ChallengeRateLimited` (`{ statusCode, code,
+message }` like every wallet error), except the per-session limit on revoke challenges and the pool sizes, which make
+room as described below:
 
 | Limit                                          | Routes                                           | Live challenges |
 | ---------------------------------------------- | ------------------------------------------------ | --------------- |
 | Per client (see "Client address" below)        | `POST register/begin`, `POST authenticate/begin` | 20              |
 | Per network of the client (IPv4 /24, IPv6 /48) | `POST register/begin`, `POST authenticate/begin` | 500             |
-| Global, last guard for the table size          | `POST register/begin`                            | 10,000          |
-| Global, last guard for the table size          | `POST authenticate/begin`                        | 10,000          |
+| Pool size, makes room in heavier networks      | `POST register/begin`                            | 10,000          |
+| Pool size, makes room in heavier networks      | `POST authenticate/begin`                        | 10,000          |
 | Per session, the oldest one is replaced        | `POST revoke/begin`                              | 5               |
 | Per account and client                         | `POST revoke/begin`                              | 20              |
 | Per account and network of the client          | `POST revoke/begin`                              | 100             |
 
-A register or authenticate begin is checked against its client, then its network, then the global cap of its own
-route; without a public client address (see below) against the global cap only. A revoke begin of a session that holds
-5 live revoke challenges replaces the oldest of them; any other revoke begin is checked against the live revoke
-challenges of its own account from its client, then from its network. Revocations count apart from register and
-authenticate, and the revocations of other accounts never count.
+A register or authenticate begin is checked against its client, then its network (without a public client address,
+see below, against neither), then the pool of its own route. A revoke begin of a session that holds 5 live revoke
+challenges replaces the oldest of them; any other revoke begin is checked against the live revoke challenges of its
+own account from its client, then from its network. Revocations count apart from register and authenticate, and the
+revocations of other accounts never count.
 
-One login or registration needs one begin and a retry a second; 20 per client in 2 minutes leaves room for several
+One login or registration needs one begin and a retry a second; 20 per client in 5 minutes leaves room for several
 people behind one NAT. The trade-off: everyone behind one IPv4 address (a carrier-grade NAT, a company NAT, a VPN or
 iCloud Private Relay exit) shares these 20, so one of them can block register and login for the others behind that
-address with 20 begins every 2 minutes. A fixed-line subscriber or a site often holds a whole IPv6 /56 or /48 (256
+address with 20 begins every 5 minutes. A fixed-line subscriber or a site often holds a whole IPv6 /56 or /48 (256
 or 65,536 /64 prefixes), and a hoster or a botnet often many addresses of one IPv4 /24, so a network is held at 500
 (25 clients at their limit). The trade-off: a mobile carrier may hand addresses of one network to many unrelated
-devices, which then share these 500; one of them needs 500 begins within 2 minutes to block the others of that
-network. Filling a global cap of 10,000 needs at least 20 networks (IPv4 /24 or IPv6 /48) with 25 clients each,
-about 83 begins per second for as long as it lasts. Register and authenticate each have their own global cap, so a
-flood of registrations never blocks the login of an existing wallet. An attacker who controls that many networks (for
-example a botnet) can still fill the authenticate cap while the flood lasts and 2 minutes after; the global caps stay
-as the last guard for the table size.
+devices, which then share these 500; one of them needs 500 begins within 5 minutes to block the others of that
+network.
+
+Register and authenticate each have a pool of 10,000 live challenges, so a flood of registrations never touches login.
+Twenty networks at their limits fill a pool, but a full pool does not lock anyone out: a begin then deletes the oldest
+live challenge of its route from the bucket that holds the most of them (the network key, else the client key, else
+all requests without a client address together), as long as that bucket holds more than the requester's own; else it
+answers 429. A client of another network therefore always gets its challenge, and a flood that goes on only displaces
+the challenges of the flooding networks, which hold the most. The oldest challenge of the whole pool is never taken,
+so a flood cannot evict challenges in flight from small networks. The pool size stays the bound on the table size.
 
 Revoking a credential is the only way to end a session. One revocation needs one challenge, and 5 per session allow
 retries. A revoke challenge belongs to its account and to the session that began it (`passkey_challenge.session_key`,
@@ -316,7 +321,7 @@ challenges, four sessions at their limit) and per account and network (100). All
 public client address share one such client bucket of 20. These limits count only the caller's own account, so no
 other account, wherever it sends from, can fill them for the owner, and an account without a live revoke challenge
 is never refused; there is no shared revocation cap. One account holds at most 20 revoke challenges per client and
-100 per network, each at most 2 minutes old; the number of accounts is bounded by the `register/finish` limits below.
+100 per network, each at most 5 minutes old; the number of accounts is bounded by the `register/finish` limits below.
 The trade-off: the thief of one session of the owner's account holds at most 5 of the account's 20 on the owner's
 client; blocking the owner there needs four stolen sessions of that account, and an owner on another client or
 network is not affected.
@@ -355,7 +360,7 @@ address keys a limit:
   skipped in `X-Forwarded-For`.
 - When the address found is not public (for example front-api's own socket address because `CF-Connecting-IP` did
   not arrive), all requests would share one bucket. Such a request then skips the per-client limits: a register or
-  authenticate begin counts against the global cap only, a revoke begin against its session's limit and the one
+  authenticate begin counts in the pool of its route only, a revoke begin against its session's limit and the one
   bucket of 20 its account has for begins without a client address, and a `register/finish` is not limited. A warning naming the route is logged at most once a minute per route.
 
 This relies on Cloudflare Tunnel being the only way to the origin; a client that reaches the origin directly can
