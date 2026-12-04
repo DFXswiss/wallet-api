@@ -33,6 +33,12 @@ export function makeChain(tip: number, salt = 0, forkAt = 0, base: Block[] = [])
 
 export const TEST_VERSIONS = { private: 0x04358394, public: 0x043587cf };
 
+/**
+ * SQL for the `account_key` of a descriptor row a test inserts directly: 130 hex characters derived from the descriptor
+ * text in the query parameter `param` (for example `$1`), so each descriptor text gets its own.
+ */
+export const fixtureAccountKeySql = (param: string): string => `left(repeat(md5(${param}::text), 5), 130)`;
+
 /** A regtest BIP-84 account with its descriptor (with checksum). */
 export function testAccount(seed = randomBytes(32)) {
   const master = HDKey.fromMasterSeed(seed, TEST_VERSIONS);

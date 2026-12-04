@@ -8,6 +8,7 @@ import { descriptorChecksum } from '../../../src/bitcoin/chain/wallet-descriptor
 import { ElectrumClient, socketConnector } from '../../../src/sync/bitcoin/electrum-client';
 import { SyncDatabase } from '../../../src/sync/database';
 import { RunningSync, coreModule, startSync } from '../../../src/sync/sync-app';
+import { fixtureAccountKeySql } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { cli, cliJson, compose, fundedWallet, mine, send, waitFor } from './regtest-chain';
@@ -45,7 +46,8 @@ describe('Bitcoin sync against regtest (bitcoind + electrs)', () => {
     // Our checksum agrees with Bitcoin Core's.
     expect(descriptorChecksum(body)).toBe(info.checksum);
     [{ id: descriptorId }] = await source.query(
-      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor") VALUES ('BitcoinRegtest', $1) RETURNING "id"`,
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor", "account_key")
+       VALUES ('BitcoinRegtest', $1, ${fixtureAccountKeySql('$1')}) RETURNING "id"`,
       [`${body}#${info.checksum}`],
     );
     running = await startSync(

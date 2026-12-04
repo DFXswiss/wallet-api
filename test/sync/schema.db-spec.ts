@@ -102,9 +102,38 @@ describe('sync schema and database roles', () => {
       ),
     ).toContain('permission denied');
 
-    const insertDescriptor = `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor") VALUES ('Bitcoin', 'd')`;
+    const insertDescriptor = `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor", "account_key")
+      VALUES ('Bitcoin', 'd', repeat('a', 130))`;
     expect(await asRole(source, API_ROLE, insertDescriptor)).toBe('ok');
     expect(await asRole(source, SYNC_ROLE, insertDescriptor)).toContain('permission denied');
+    // The account key is required, hex of chain code and public key, and one row per blockchain and account key.
+    expect(
+      await asRole(
+        source,
+        API_ROLE,
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor") VALUES ('Bitcoin', 'd')`,
+      ),
+    ).toContain('null value in column "account_key"');
+    expect(
+      await asRole(
+        source,
+        API_ROLE,
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor", "account_key") VALUES ('Bitcoin', 'd', 'tpub')`,
+      ),
+    ).toContain('CHK_btc_wallet_descriptor_account_key');
+    expect(
+      await asRole(
+        source,
+        API_ROLE,
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor", "account_key")
+         VALUES ('Bitcoin', 'd', repeat('a', 130)), ('Bitcoin', 'e', repeat('a', 130))`,
+      ),
+    ).toContain('UQ_btc_wallet_descriptor_account_key');
+    for (const role of [API_ROLE, SYNC_ROLE]) {
+      expect(
+        await asRole(source, role, `UPDATE "btc_wallet_descriptor" SET "account_key" = repeat('b', 130)`),
+      ).toContain('permission denied');
+    }
     // wallet-api inserts only the request columns; the gap limit and the scan state are the sync service's.
     for (const column of ['gap_limit', 'next_receive_index', 'next_change_index', 'scanned_at', 'last_error']) {
       const value = column === 'scanned_at' ? 'now()' : column === 'last_error' ? `'x'` : '1000';
