@@ -1,7 +1,7 @@
 # Every job that reads a secret or requests an identity token runs in the environment `staging`. Its deployment
-# branch policy (staging only), its secrets and the claims the image publish endpoint requires are GitHub settings, not
-# this file: docs/release-image.md, "GitHub settings of the release workflows". The branch check below stays as a
-# second guard.
+# branch policy (staging only) and its secrets are GitHub settings; the claims the image publish endpoint requires are
+# settings of that endpoint. Neither is in this file: docs/release-image.md, "GitHub settings of the release
+# workflows". The branch check below stays as a second guard.
 name: wallet-api STG
 
 on:

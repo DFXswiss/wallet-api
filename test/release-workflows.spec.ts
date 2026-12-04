@@ -1,15 +1,26 @@
 import { readdirSync, readFileSync } from 'fs';
 import { join } from 'path';
+import { parse } from 'yaml';
 
 // The release secrets (Docker Hub, dispatch) and the identity token of the image publish endpoint are protected by
 // GitHub environments, not by the branch check inside a workflow file that a branch can edit
 // (docs/release-image.md, "GitHub settings of the release workflows").
+//
+// Each workflow is parsed as YAML (the `yaml` package, YAML 1.2 as GitHub reads it; anchors, aliases and merge keys
+// resolved; a duplicate key refused). Every string of a job, keys included, is scanned, so a `#` line inside a
+// `run: |` block, a quoted or spaced job id, flow-style jobs and values reused through aliases are all seen.
 
 const workflowDir = join(__dirname, '..', '.github', 'workflows');
 
+type Mapping = Record<string, unknown>;
+
 interface Job {
   id: string;
-  lines: string[];
+  body: Mapping;
+}
+
+function isMapping(value: unknown): value is Mapping {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function workflowFiles(): string[] {
@@ -22,87 +33,79 @@ function readWorkflow(file: string): string {
   return readFileSync(join(workflowDir, file), 'utf8');
 }
 
-// Only full-line comments are dropped: a `#` later in a line may be part of a string or a shell command.
-function codeLines(text: string): string[] {
-  return text.split('\n').map((line) => (/^\s*#/.test(line) ? '' : line));
+function parseWorkflow(text: string): Mapping {
+  const workflow: unknown = parse(text, { merge: true, uniqueKeys: true, maxAliasCount: -1 });
+  if (!isMapping(workflow)) throw new Error('a workflow must be a mapping');
+  return workflow;
 }
 
-// A top-level key line (`jobs:`), also with a trailing comment.
-const jobsKey = /^jobs:\s*(?:#.*)?$/;
-
-// The workflows of this repository use two-space indentation: `jobs:` at column 0, job ids at column 2, job keys at
-// column 4. The jobs block ends at the next line at column 0.
 function jobsOf(text: string): Job[] {
-  const lines = codeLines(text);
-  const start = lines.findIndex((line) => jobsKey.test(line));
-  if (start < 0) return [];
+  const jobs = parseWorkflow(text).jobs;
+  if (!isMapping(jobs)) throw new Error('a workflow must have a mapping of jobs');
+  return Object.entries(jobs).map(([id, body]) => {
+    if (!isMapping(body)) throw new Error(`job ${id} must be a mapping`);
+    return { id, body };
+  });
+}
 
-  const jobs: Job[] = [];
-  for (const line of lines.slice(start + 1)) {
-    if (/^\S/.test(line)) break;
-    const id = /^ {2}([A-Za-z0-9_-]+):\s*(?:#.*)?$/.exec(line);
-    if (id) {
-      jobs.push({ id: id[1], lines: [] });
-    } else if (jobs.length > 0) {
-      jobs[jobs.length - 1].lines.push(line);
-    }
+// Every string of a value with its path, mapping keys included (a key is listed as `<path>{key}`).
+function stringsOf(value: unknown, path: string): [string, string][] {
+  if (typeof value === 'string') return [[path, value]];
+  if (Array.isArray(value)) return value.flatMap((item, index) => stringsOf(item, `${path}[${index}]`));
+  if (isMapping(value)) {
+    return Object.entries(value).flatMap(([key, item]) => [
+      [`${path}{key}`, key] as [string, string],
+      ...stringsOf(item, `${path}.${key}`),
+    ]);
   }
-  return jobs;
+  return [];
 }
 
-// Every line outside the jobs block: before `jobs:` and after it (top-level keys such as `permissions:` or `env:` may
-// follow `jobs:` as well).
-function workflowLevelLines(text: string): string[] {
-  const lines = codeLines(text);
-  const start = lines.findIndex((line) => jobsKey.test(line));
-  if (start < 0) return lines;
-  const end = lines.findIndex((line, index) => index > start && /^\S/.test(line));
-  return [...lines.slice(0, start), ...(end < 0 ? [] : lines.slice(end))];
-}
-
-// The environment of a job in the short form `environment: name` (quoted or not, with a trailing comment or not). The
-// map form (`environment:` with `name:` below) is not read and counts as no environment, so such a job fails the test.
-function environmentOf(job: Job): string | undefined {
-  for (const line of job.lines) {
-    const match = /^ {4}environment:\s*(['"]?)([A-Za-z0-9_.-]+)\1\s*(?:#.*)?$/.exec(line);
-    if (match) return match[2];
-  }
-  return undefined;
-}
-
-// The test reads lines and does not parse YAML. It does not see an expression split over several lines, a job id or a
-// job key in another indentation than two spaces per level, or a `permissions:` block whose `id-token` line is written
-// in another form than `id-token: write` (quoted or not); an environment in map form counts as none, so such a job fails
-// the test.
-
-// The `${{ ... }}` expressions of a line.
-function expressionsOf(line: string): string[] {
-  return [...line.matchAll(/\$\{\{([\s\S]*?)\}\}/g)].map((match) => match[1]);
-}
-
-// Any use of the `secrets` context in an expression (the context name is case-insensitive in GitHub Actions) other
-// than `secrets.GITHUB_TOKEN`, the job's own token limited by its `permissions:`: `secrets.NAME`, `secrets['NAME']`,
+// Any use of the `secrets` context (the context name is case-insensitive in GitHub Actions) other than
+// `secrets.GITHUB_TOKEN`, the job's own token limited by its `permissions:`: `secrets.NAME`, `secrets['NAME']`,
 // `secrets.*`, `toJSON(secrets)`, `join(secrets.*, ',')`, the bare context `secrets`. `secrets['GITHUB_TOKEN']` counts
 // as a stored secret too (stricter than needed).
 const storedSecret = /\bsecrets\b(?!\s*\.\s*GITHUB_TOKEN\b)/i;
-// Every permission (id-token included) or the identity token itself, quoted or not, also inline in `{ ... }`.
-const tokenPermission: RegExp[] = [
-  /\bpermissions['"]?\s*:\s*['"]?write-all['"]?/i,
-  /\bid-token['"]?\s*:\s*['"]?write['"]?/i,
-];
 
-function handsOutToken(line: string): boolean {
-  return (
-    expressionsOf(line).some((expression) => storedSecret.test(expression)) ||
-    tokenPermission.some((form) => form.test(line))
+// GitHub evaluates `${{ }}` in every string, and an `if:` value as an expression also without `${{ }}`.
+function readsStoredSecret(path: string, text: string): boolean {
+  const expressions = [...text.matchAll(/\$\{\{([\s\S]*?)\}\}/g)].map((match) => match[1]);
+  if (/\.if$/.test(path)) expressions.push(text);
+  return expressions.some((expression) => storedSecret.test(expression));
+}
+
+// `permissions: write-all` (every permission, id-token included) or `id-token: write`, any letter case.
+function grantsIdentityToken(permissions: unknown): boolean {
+  if (typeof permissions === 'string') return /^\s*write-all\s*$/i.test(permissions);
+  if (!isMapping(permissions)) return false;
+  return Object.entries(permissions).some(
+    ([key, value]) => /^\s*id-token\s*$/i.test(key) && typeof value === 'string' && /^\s*write\s*$/i.test(value),
   );
 }
 
-// A `secrets:` key of a job that calls a reusable workflow, with any value (`inherit` or a map).
-const secretsKey = /^\s+secrets\s*:/;
+// What hands a stored secret or an identity token to the job: a `secrets:` key (a call of a reusable workflow, with
+// `inherit` or a map), the `secrets` context in any string of the job, or its permissions.
+function secretUse(job: Job): string[] {
+  const uses = stringsOf(job.body, job.id)
+    .filter(([path, text]) => readsStoredSecret(path, text))
+    .map(([path]) => path);
+  if ('secrets' in job.body) uses.push(`${job.id}.secrets`);
+  if (grantsIdentityToken(job.body.permissions)) uses.push(`${job.id}.permissions`);
+  return uses;
+}
 
 function usesSecrets(job: Job): boolean {
-  return job.lines.some((line) => secretsKey.test(line) || handsOutToken(line));
+  return secretUse(job).length > 0;
+}
+
+const knownEnvironments = ['production', 'staging', 'development'];
+
+// The environment of a job, in short form (`environment: name`) or map form (`name:` below). An expression or any
+// other value is no known environment.
+function environmentOf(job: Job): string | undefined {
+  const environment = job.body.environment;
+  const name = isMapping(environment) ? environment.name : environment;
+  return typeof name === 'string' && knownEnvironments.includes(name) ? name : undefined;
 }
 
 function unprotectedJobs(file: string, text: string): string[] {
@@ -111,10 +114,16 @@ function unprotectedJobs(file: string, text: string): string[] {
     .map((job) => `${file}:${job.id}`);
 }
 
-// Above `jobs:` a `secrets:` key only declares the inputs of a reusable workflow; every other form would reach every
-// job of the workflow, environment or not.
+// Outside `jobs` (wherever it stands in the file) a secret or an identity token would reach every job of the workflow,
+// environment or not. `on.workflow_call.secrets` only declares the inputs of a reusable workflow, its names are no use.
 function workflowLevelUse(text: string): string[] {
-  return workflowLevelLines(text).filter(handsOutToken);
+  const workflow = parseWorkflow(text);
+  const outside = Object.fromEntries(Object.entries(workflow).filter(([key]) => key !== 'jobs'));
+  const uses = stringsOf(outside, 'workflow')
+    .filter(([path, value]) => readsStoredSecret(path, value))
+    .map(([path]) => path);
+  if (grantsIdentityToken(workflow.permissions)) uses.push('workflow.permissions');
+  return uses;
 }
 
 const releaseWorkflows = [
@@ -151,7 +160,8 @@ const probeWorkflow = [
   '  after-hash:',
   '    runs-on: ubuntu-latest',
   '    steps:',
-  '      - run: echo "a #b ${{ secrets.DOCKER_PASSWORD }}"',
+  // Quoted, so the `#` is part of the string (in a plain scalar ` #` would start a YAML comment, also for GitHub).
+  '      - run: \'echo "a #b ${{ secrets.DOCKER_PASSWORD }}"\'',
   '  to-json:',
   '    runs-on: ubuntu-latest',
   '    env:',
@@ -193,11 +203,74 @@ const probeWorkflow = [
   '    runs-on: ubuntu-latest',
   '    steps:',
   '      - run: echo "${{ secrets.DOCKER_PASSWORD }}"',
+  '  hash-in-run:',
+  '    runs-on: ubuntu-latest',
+  '    steps:',
+  '      - run: |',
+  '          # GitHub evaluates this expression although the shell sees a comment',
+  '          # ${{ secrets.DOCKER_PASSWORD }}',
+  '          echo hi',
+  '  "quoted-id":',
+  '    runs-on: ubuntu-latest',
+  '    steps:',
+  '      - run: echo "${{ secrets.DOCKER_PASSWORD }}"',
+  '  spaced-id :',
+  '    runs-on: ubuntu-latest',
+  '    steps:',
+  '      - run: echo "${{ secrets.DOCKER_PASSWORD }}"',
+  '  step-if:',
+  '    runs-on: ubuntu-latest',
+  '    steps:',
+  "      - if: secrets.DOCKER_PASSWORD != ''",
+  '        run: echo hi',
+  '  anchored: &job',
+  '    runs-on: ubuntu-latest',
+  '    steps:',
+  '      - run: echo "${{ secrets.DOCKER_PASSWORD }}"',
+  '  aliased-job: *job',
+  '  defines-anchors:',
+  '    runs-on: ubuntu-latest',
+  '    environment: production',
+  '    permissions: &perm',
+  '      id-token: write',
+  '    env: &senv',
+  '      PASSWORD: ${{ secrets.DOCKER_PASSWORD }}',
+  '    steps:',
+  '      - run: echo hi',
+  '  alias-permissions:',
+  '    runs-on: ubuntu-latest',
+  '    permissions: *perm',
+  '    steps:',
+  '      - run: echo hi',
+  '  alias-env:',
+  '    runs-on: ubuntu-latest',
+  '    env: *senv',
+  '    steps:',
+  '      - run: echo hi',
+  '  merged-env:',
+  '    runs-on: ubuntu-latest',
+  '    env:',
+  '      <<: *senv',
+  '      OTHER: x',
+  '    steps:',
+  '      - run: echo hi',
+  '  expression-environment:',
+  '    runs-on: ubuntu-latest',
+  '    environment: ${{ inputs.target }}',
+  '    steps:',
+  '      - run: echo "${{ secrets.DOCKER_PASSWORD }}"',
   '  protected:',
   '    runs-on: ubuntu-latest',
   "    environment: 'production' # main only",
   '    permissions:',
   '      id-token: write',
+  '    steps:',
+  '      - run: echo "${{ secrets.DOCKER_PASSWORD }}"',
+  '  protected-map:',
+  '    runs-on: ubuntu-latest',
+  '    environment:',
+  '      name: staging',
+  '      url: https://example.com',
   '    steps:',
   '      - run: echo "${{ secrets.DOCKER_PASSWORD }}"',
   '  own-token-lower-case:',
@@ -212,6 +285,14 @@ const probeWorkflow = [
   '',
 ].join('\n');
 
+// Flow-style jobs: the whole jobs mapping on one line.
+const flowWorkflow = [
+  'name: flow',
+  'on: workflow_dispatch',
+  "jobs: { flow: { runs-on: ubuntu-latest, steps: [ { run: 'echo ${{ secrets.DOCKER_PASSWORD }}' } ] } }",
+  '',
+].join('\n');
+
 describe('release workflows', () => {
   it('finds the jobs of every workflow', () => {
     for (const file of workflowFiles()) {
@@ -219,7 +300,7 @@ describe('release workflows', () => {
     }
   });
 
-  it('detects the forms of secret and token use of the probe workflow', () => {
+  it('detects the forms of secret and token use of the probe workflows', () => {
     expect(unprotectedJobs('probe.yml', probeWorkflow)).toEqual([
       'probe.yml:inherit',
       'probe.yml:secret-map',
@@ -235,29 +316,57 @@ describe('release workflows', () => {
       'probe.yml:upper-case',
       'probe.yml:bare-context',
       'probe.yml:commented-id',
+      'probe.yml:hash-in-run',
+      'probe.yml:quoted-id',
+      'probe.yml:spaced-id',
+      'probe.yml:step-if',
+      'probe.yml:anchored',
+      'probe.yml:aliased-job',
+      'probe.yml:alias-permissions',
+      'probe.yml:alias-env',
+      'probe.yml:merged-env',
+      'probe.yml:expression-environment',
     ]);
-    expect(
-      workflowLevelUse(
-        [
-          'name: probe',
-          'permissions: write-all',
-          'env:',
-          "  A: ${{ secrets['X'] }}",
-          'jobs: # the jobs',
-          '  a:',
-          '    runs-on: ubuntu-latest',
-          "permissions: 'write-all'",
-          'env:',
-          '  B: ${{ Secrets.Y }}',
-          '  C: ${{ secrets.GITHUB_TOKEN }}',
-        ].join('\n'),
-      ),
-    ).toEqual([
+    expect(unprotectedJobs('flow.yml', flowWorkflow)).toEqual(['flow.yml:flow']);
+  });
+
+  it('detects secret and token use at workflow level, before and after the jobs', () => {
+    const before = [
+      'name: probe',
+      'on:',
+      '  workflow_call:',
+      '    secrets:',
+      '      DOCKER_PASSWORD:',
+      '        required: true',
       'permissions: write-all',
+      'env:',
       "  A: ${{ secrets['X'] }}",
-      "permissions: 'write-all'",
+      '  OWN: ${{ secrets.GITHUB_TOKEN }}',
+      'jobs: # the jobs',
+      '  a:',
+      '    runs-on: ubuntu-latest',
+    ].join('\n');
+    expect(workflowLevelUse(before)).toEqual(['workflow.env.A', 'workflow.permissions']);
+    const after = [
+      'name: probe',
+      'on: workflow_dispatch',
+      'jobs:',
+      '  a:',
+      '    runs-on: ubuntu-latest',
+      'permissions:',
+      "  id-token: 'write'",
+      'env: &env',
       '  B: ${{ Secrets.Y }}',
-    ]);
+      'run-name: ${{ toJSON(secrets) }}',
+    ].join('\n');
+    expect(workflowLevelUse(after)).toEqual(['workflow.env.B', 'workflow.run-name', 'workflow.permissions']);
+  });
+
+  it('refuses a workflow it cannot read as a mapping of jobs', () => {
+    expect(() => jobsOf('name: x\njobs: [a, b]\n')).toThrow('a workflow must have a mapping of jobs');
+    expect(() => jobsOf('jobs:\n  a: run\n')).toThrow('job a must be a mapping');
+    expect(() => jobsOf('jobs:\n  a: {}\n  a: {}\n')).toThrow();
+    expect(() => parseWorkflow('- a\n')).toThrow('a workflow must be a mapping');
   });
 
   it('runs every job that reads a secret or requests an identity token in an environment', () => {
@@ -276,16 +385,19 @@ describe('release workflows', () => {
     const secretJobs = jobs.filter(usesSecrets);
     expect(secretJobs.map((job) => job.id).sort()).toEqual(['build-and-push', 'promote']);
     for (const job of jobs) {
-      const actual = environmentOf(job);
-      if (actual !== undefined) expect({ job: job.id, environment: actual }).toEqual({ job: job.id, environment });
+      if (job.body.environment !== undefined) {
+        expect({ job: job.id, environment: environmentOf(job) }).toEqual({ job: job.id, environment });
+      }
     }
   });
 
   it.each(releaseWorkflows)('$file keeps its branch check for $branch as a second guard', ({ file, branch }) => {
-    const text = readWorkflow(file);
-    expect(text).toContain(`    branches: [${branch}]`);
-    expect(text).toContain(`if [ "\${REF}" != "refs/heads/${branch}" ]; then`);
-    const build = jobsOf(text).find((job) => job.id === 'build-and-push');
-    expect(build?.lines.join('\n')).toContain('- name: Check publish branch');
+    const workflow = parseWorkflow(readWorkflow(file));
+    expect((workflow.on as Mapping).push).toEqual({ branches: [branch] });
+    const build = jobsOf(readWorkflow(file)).find((job) => job.id === 'build-and-push') as Job;
+    const [first] = build.body.steps as Mapping[];
+    expect(first.name).toBe('Check publish branch');
+    expect(first.env).toEqual({ REF: '${{ github.ref }}' });
+    expect(first.run).toContain(`if [ "\${REF}" != "refs/heads/${branch}" ]; then`);
   });
 });
