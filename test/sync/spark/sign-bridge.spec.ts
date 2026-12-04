@@ -1,6 +1,10 @@
+import { sparkIdentityProofMessage } from '../../../src/spark/spark-identity-proof';
+import { SPARK_IDENTITY_PROOF_TITLE } from '../../../src/spark/spark-session';
 import {
   BREEZ_SIGNER_METHODS,
+  IDENTITY_PROOF_REFUSAL,
   LOGIN_METHOD,
+  isIdentityProofMessage,
   SESSION_JOB,
   SPARK_SIGNER_METHODS,
   SignBridge,
@@ -211,5 +215,39 @@ describe('proxy signers', () => {
       'getPublicKeyForLeaf',
       [{ id: 'leaf-2' }],
     );
+  });
+
+  // Domain separation: a sign request must never ask the device for wallet-api's identity proof, which would bind the
+  // device's identity to another account (docs/spark-spike.md, sections 6.2 and 9).
+  it("refuses a signMessage that carries the identity proof's title, without a sign request", async () => {
+    const { bridge, signers } = setup();
+    const signMessage = signers.spark.signMessage as (message: unknown) => Promise<unknown>;
+    const proof = sparkIdentityProofMessage({
+      purpose: 'session',
+      accountId: '00000000-0000-4000-8000-0000000000ff',
+      identityPublicKey: IDENTITY,
+      challenge: 'ab'.repeat(32),
+    });
+    for (const message of [
+      new TextEncoder().encode(proof),
+      [...Buffer.from(proof)],
+      new TextEncoder().encode(`prefix\n${SPARK_IDENTITY_PROOF_TITLE}`),
+    ]) {
+      const refusal = await signMessage(message).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(refusal).toBeInstanceOf(SignRefusedError);
+      expect((refusal as SignRefusedError).code).toBe(IDENTITY_PROOF_REFUSAL);
+    }
+    expect(bridge.call).not.toHaveBeenCalled();
+
+    // Any other message still goes to the device as before.
+    const other = new TextEncoder().encode('lightning address transfer');
+    await expect(signMessage(other)).resolves.toEqual({ bytes: [9] });
+    expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'receive', jobRef: 'r7' }, 'spark', 'signMessage', [
+      other,
+    ]);
+    expect(isIdentityProofMessage('DFX wallet: prove Spark identity')).toBe(false);
   });
 });

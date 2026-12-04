@@ -1,3 +1,4 @@
+import { SPARK_IDENTITY_PROOF_TITLE } from '../../spark/spark-session';
 import type { Queryable } from '../database';
 import { decodeSparkValue, encodeSparkValue } from './spark-codec';
 import type { SdkSignerObject } from './sdk-port';
@@ -202,6 +203,19 @@ function hexToBytes(hex: string): number[] {
   return [...Buffer.from(hex, 'hex')];
 }
 
+/** The refusal code of a `signMessage` that carries the identity proof's title. */
+export const IDENTITY_PROOF_REFUSAL = 'identity-proof';
+
+/** True when `message` (the bytes the SDK passes to `signMessage`) carries the title of wallet-api's identity proof. */
+export function isIdentityProofMessage(message: unknown): boolean {
+  if (!(message instanceof Uint8Array) && !Array.isArray(message)) {
+    return false;
+  }
+  return Buffer.from(message as Uint8Array | number[])
+    .toString('utf8')
+    .includes(SPARK_IDENTITY_PROOF_TITLE);
+}
+
 /**
  * The two signer objects for one wallet. The identity public key is answered from the device's session (public data,
  * no round trip); leaf public keys are cached once the device has answered them; everything else goes to the device,
@@ -225,6 +239,15 @@ export function proxySigners(
   for (const method of SPARK_SIGNER_METHODS) {
     spark[method] = (...args: unknown[]) => bridge.call(accountId, jobOf(method), 'spark', method, args);
   }
+  // Domain separation: the identity proof of wallet-api (docs/spark-spike.md, section 9) is signed only in the device's
+  // own flow. A message that carries its title is refused here, before any sign request exists, so the sync service can
+  // never ask a device to bind its identity to another account.
+  spark.signMessage = async (...args: unknown[]) => {
+    if (isIdentityProofMessage(args[0])) {
+      throw new SignRefusedError(IDENTITY_PROOF_REFUSAL);
+    }
+    return bridge.call(accountId, job(), 'spark', 'signMessage', args);
+  };
   spark.getPublicKeyForLeaf = async (leaf: { id: string }) => {
     const cached = leafKeys.get(leaf.id);
     if (cached !== undefined) {

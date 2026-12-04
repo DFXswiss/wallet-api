@@ -1,5 +1,6 @@
 import { createPublicKey, randomBytes, verify } from 'node:crypto';
 import { WalletErrors } from '../common/wallet-error';
+import { SPARK_IDENTITY_PROOF_TITLE } from './spark-session';
 
 /**
  * Proof that the device holds the key of a Spark identity (docs/spark-spike.md, section 9). Before an identity is stored
@@ -13,9 +14,6 @@ export type SparkIdentityPurpose = 'address' | 'session';
 /** How long an issued challenge may be answered. */
 export const SPARK_IDENTITY_CHALLENGE_SECONDS = 120;
 
-/** The text the device signs; every line is fixed, so the device can recognise it before it signs (spike, 6.2). */
-export const SPARK_IDENTITY_PROOF_TITLE = 'DFX wallet: prove Spark identity';
-
 export type SparkIdentityChallenge = {
   purpose: SparkIdentityPurpose;
   accountId: string;
@@ -25,7 +23,10 @@ export type SparkIdentityChallenge = {
 
 export type SparkIdentityProof = { challenge: string; signature: string };
 
-/** The message of a challenge, as UTF-8 text with `\n` line ends and no final line end. */
+/**
+ * The message of a challenge, as UTF-8 text with `\n` line ends and no final line end. Every line is fixed, so the
+ * device can recognise it; it signs one only in its own flow, never as the answer to a sign request (spike, 6.2 and 9).
+ */
 export function sparkIdentityProofMessage(challenge: SparkIdentityChallenge): string {
   return [
     SPARK_IDENTITY_PROOF_TITLE,
