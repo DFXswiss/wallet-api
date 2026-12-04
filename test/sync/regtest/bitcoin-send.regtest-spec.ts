@@ -15,6 +15,7 @@ import { descriptorChecksum } from '../../../src/bitcoin/chain/wallet-descriptor
 import { ElectrumClient, socketConnector } from '../../../src/sync/bitcoin/electrum-client';
 import { SyncDatabase } from '../../../src/sync/database';
 import { RunningSync, coreModule, startSync } from '../../../src/sync/sync-app';
+import { fixtureAccountKeySql } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { cli, cliJson, compose, fundedWallet, mine, send, waitFor } from './regtest-chain';
@@ -176,7 +177,8 @@ describe('sending through the database against regtest (wallet-api, sync service
     expect(descriptorChecksum(body)).toBe(info.checksum);
     // wallet-api registers the account's descriptor (as the role wallet_api); the sync service derives and watches.
     await api.query(
-      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor") VALUES ($1, $2, $3)`,
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+       VALUES ($1, $2, $3, ${fixtureAccountKeySql('$3')})`,
       [REGTEST, ACCOUNT, `${body}#${info.checksum}`],
     );
     running = await startSyncService();
@@ -300,6 +302,51 @@ describe('sending through the database against regtest (wallet-api, sync service
     expect((await service.outgoing(ACCOUNT, REGTEST)).find((entry) => entry.txid === prepared.txid)).toMatchObject({
       status: 'rejected',
       reason: row.last_error,
+    });
+  });
+
+  it('refuses a junk signature before it is queued, and the broadcaster rejects one the node refuses', async () => {
+    const address = addressOf(0, 4);
+    await fund(address, '0.1');
+    const prepared = await prepareFrom([address], '1000000');
+    // A DER-shaped junk signature next to the wallet's public key, which anyone can read from the chain.
+    const junk = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(prepared.psbt, 'base64')));
+    junk.signIdx(keys.get(address) as Uint8Array, 0);
+    junk.finalize();
+    const publicKey = (junk.getInput(0).finalScriptWitness as Uint8Array[])[1];
+    junk.updateInput(
+      0,
+      { finalScriptWitness: [new Uint8Array([0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01, 0x01]), publicKey] },
+      true,
+    );
+    const junkHex = Buffer.from(junk.extract()).toString('hex');
+    expect(
+      await code(() => service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: junkHex })),
+    ).toEqual({ status: 422, code: 'SignatureInvalid' });
+    expect(await outgoing(prepared.txid)).toBeUndefined();
+
+    // Queued all the same (as before the check), the node refuses it with the wording of Bitcoin Core 30 and later,
+    // and the broadcaster takes that as a rejection instead of trying it again for a day.
+    const store = new BitcoinSendStore(api);
+    await store.underSpendLock(REGTEST, null, async (spend) => {
+      const locked = await spend.lockPrepared(prepared.prepareId, ACCOUNT);
+      return spend.queue({
+        blockchain: REGTEST,
+        txid: prepared.txid,
+        prepareId: prepared.prepareId,
+        walletAccountId: ACCOUNT,
+        rawHex: junkHex,
+        inputs: locked?.inputs ?? [],
+        amount: prepared.amount,
+        fee: prepared.fee,
+        destination: prepared.destination,
+      });
+    });
+    await waitFor('the rejection', async () => (await outgoing(prepared.txid))?.status === 'rejected');
+    expect((await outgoing(prepared.txid)).last_error).toMatch(/script-verify-flag/);
+    // Its input is free again.
+    await expect(prepareFrom([address], '1000000')).resolves.toMatchObject({
+      inputs: [expect.objectContaining({ txid: prepared.inputs[0].txid })],
     });
   });
 

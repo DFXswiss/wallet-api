@@ -146,8 +146,10 @@ export class BitcoinPrepareResponseDto {
 
   @ApiProperty({
     description:
-      'UTXOs left out because the PSBT would carry too many bytes of previous transactions with them (the heaviest ' +
-      'first). 0 when every selected UTXO fits.',
+      'UTXOs left out because their previous transactions did not fit the 600,000 bytes the PSBT may carry: for a ' +
+      'fixed amount the largest previous transaction of the selection first, or, when that cannot pay, those that did ' +
+      'not fit after the lightest ones (counted before the last input); for "max" those that did not fit after the ' +
+      'lightest ones. 0 when every selected UTXO fits.',
   })
   oversizedUtxos: number;
 
