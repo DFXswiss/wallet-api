@@ -1,0 +1,85 @@
+# Posts the commit statuses "Release PR from the bot" and "Main only from develop" on the head of a pull request into
+# main. The branch rule of main requires both names.
+# It starts through workflow_run when a signal run of "Release PR author" (release-pr-author.yml) or
+# "Main source branch" (main-from-develop.yml) completes, and so always runs this definition from the default branch:
+# a pull request cannot change the check that judges it. A fork pull request's signal run may wait for the approval of
+# its workflows; its statuses arrive after that approval.
+# It reads the pull request through the API only, by the signal run's head repository, head branch and head SHA. It
+# never checks out or runs pull request code and never reads workflow_run.pull_requests or artifacts.
+# Every open pull request into main at the same head SHA is judged, and one failure fails the status (fail closed).
+# Without a status the branch rule blocks the merge, so do not add a YAML conditional that skips a status.
+
+name: Main pull request status
+
+on:
+  workflow_run:
+    workflows:
+      - Release PR author
+      - Main source branch
+    types: [completed]
+
+permissions:
+  pull-requests: read
+  statuses: write
+
+jobs:
+  status:
+    name: Post main pull request statuses
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Judge the pull request and post the statuses
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ "${RUN_EVENT}" != "pull_request" ]; then
+            echo "::error::The signal run came from '${RUN_EVENT}', not from pull_request; nothing to judge."
+            exit 1
+          fi
+          if ! printf '%s' "${HEAD_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::The signal run has no valid head SHA."
+            exit 1
+          fi
+          if [ -z "${HEAD_REPO}" ] || [ -z "${HEAD_BRANCH}" ]; then
+            echo "::error::The signal run has no head repository or head branch; no status is posted."
+            exit 1
+          fi
+          prs=$(gh api --paginate "repos/${REPO}/pulls?state=open&base=main&per_page=100" \
+            --jq ".[] | select(.head.sha == \"${HEAD_SHA}\") | [.number, .user.login, (.head.repo.full_name // \"\"), .head.ref] | @tsv")
+          found=0
+          author_state=success
+          author_note="Opened by github-actions[bot]."
+          source_state=success
+          source_note="Head is ${REPO}@develop."
+          while IFS=$'\t' read -r number login head_repo head_ref; do
+            [ -n "${number}" ] || continue
+            if [ "${head_repo}" = "${HEAD_REPO}" ] && [ "${head_ref}" = "${HEAD_BRANCH}" ]; then
+              found=1
+            fi
+            if [ "${login}" != "github-actions[bot]" ]; then
+              author_state=failure
+              author_note="#${number} was opened by ${login}; only the Auto Release PR workflow opens it."
+            fi
+            if [ "${head_repo}" != "${REPO}" ] || [ "${head_ref}" != "develop" ]; then
+              source_state=failure
+              source_note="#${number} comes from ${head_repo:-a deleted repository}:${head_ref}; only ${REPO}@develop."
+            fi
+          done <<< "${prs}"
+          if [ "${found}" != 1 ]; then
+            echo "No open pull request into main has the head ${HEAD_REPO}:${HEAD_BRANCH} at ${HEAD_SHA}; no status is posted."
+            exit 0
+          fi
+          post() {
+            gh api -X POST "repos/${REPO}/statuses/${HEAD_SHA}" \
+              -f state="$1" -f context="$2" -f description="${3:0:140}" -f target_url="${RUN_URL}" > /dev/null
+            echo "$2: $1 ($3)"
+          }
+          post "${author_state}" "Release PR from the bot" "${author_note}"
+          post "${source_state}" "Main only from develop" "${source_note}"

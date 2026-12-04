@@ -30,7 +30,7 @@ permissions:
   checks: read
 
 concurrency:
-  group: a38-guard-${{ github.repository }}-${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')) && 'sweep' || format('event-{0}', github.event.workflow_run.head_sha || github.event.pull_request.head.sha || github.event.issue.number || inputs.pr_number || github.run_id) }}
+  group: a38-guard-${{ github.repository }}-${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')) && 'sweep' || format('event-{0}', github.event.workflow_run.head_sha || github.event.issue.number || inputs.pr_number || github.run_id) }}
   cancel-in-progress: false
 
 jobs:
@@ -44,5 +44,5 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           repository: ${{ github.repository }}
-          pr: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+          pr: ${{ github.event.issue.number || inputs.pr_number }}
           all_open: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '') }}

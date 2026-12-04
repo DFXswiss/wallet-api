@@ -44,7 +44,8 @@ becomes active when the bot release pull request reaches `main`. Later pull requ
 
 The pull request from `develop` into `main` is opened only by the Auto Release PR workflow, as `github-actions[bot]`. A
 person does not open it. On the next push to `develop`, the workflow closes a release pull request that a person opened
-and opens its own. The check "Release PR from the bot" fails any other author.
+and opens its own. The status "Release PR from the bot" fails any other author, and the status "Main only from develop"
+fails any other head than this repository's `develop`.
 
 A38 is the review and local CI standard. The job inventory is `.github/a38.json`. The branch scope is
 `.github/pr-guard.json`. The guard enforces A38 on pull requests into `develop`. `main` is excluded: its only
@@ -81,7 +82,10 @@ The time limits keep every run of a pull request or a push, waiting included, un
 
 - `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. A new commit of a pull request cancels the run of
   the older one; every push has a concurrency group of its own, so it neither waits nor is cancelled.
-- `a38-pr-event.yml`: 1 minute. It only names a pull request event; its completion starts the guard.
+- `a38-pr-event.yml`, `release-pr-author.yml`, `main-from-develop.yml`: 1 minute each. They only signal a pull request
+  event; their completion starts the guard or `main-pr-status.yml`.
+- `main-pr-status.yml`: 3 minutes and no queue, so signal and status end within 4 minutes after GitHub starts the
+  signal run.
 - `a38-guard.yml`: 4 minutes for a pull request event, a comment or a finished CI run, so an event that waits for the
   run of the same head still ends within 8 minutes. The scheduled sweep of all open pull requests may take 45 minutes;
   it is no pull request or push run.
@@ -100,9 +104,19 @@ of a pull request runs on `pull_request` with a read-only token and reads no sec
 or a secret is split: an unprivileged `pull_request` workflow only names the event, and a `workflow_run` workflow that
 runs from the default branch and never checks out or runs pull request code does the privileged part. The A38 guard
 works this way: `a38-pr-event.yml` runs on every pull request event without permissions, and `a38-guard.yml` follows
-its completion through `workflow_run` and finds the pull request by the run's head branch and head SHA. The checks
-"Release PR from the bot" and "Main only from develop" read only the event's metadata and run on `pull_request` under
-their old names.
+its completion through `workflow_run` and finds the pull request by the run's head branch and head SHA.
+
+The two gates of pull requests into `main` work the same way. `release-pr-author.yml` ("Release PR author", job "Release
+PR author signal") and `main-from-develop.yml` ("Main source branch", job "Main source branch signal") run on
+`pull_request` without permissions and only signal the event. `main-pr-status.yml` follows their completion through
+`workflow_run` from the default branch, reads the pull request through the API by the signal run's head repository, head
+branch and head SHA (never `workflow_run.pull_requests` or artifacts), and posts the commit statuses "Release PR from the
+bot" and "Main only from develop" on the head with `statuses: write`. A pull request cannot change these gates, and every
+open pull request into `main` at the same head is judged; one failure fails the status. The branch rule of `main` must
+require exactly these two status names, "Release PR from the bot" and "Main only from develop", and accept them as commit
+statuses set by GitHub Actions (any source, or the GitHub Actions app); the signal jobs have other names. Without a status
+the merge stays blocked. A fork pull request's signal run may wait for the approval of its workflows: its statuses
+arrive only after that approval.
 
 Reviews follow [REVIEW.md](REVIEW.md).
 

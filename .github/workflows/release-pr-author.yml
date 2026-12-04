@@ -1,9 +1,12 @@
-# Pull requests into main must be opened by the Auto Release PR workflow (github-actions[bot]).
-# It runs on pull_request with a read-only token and no secret, also for a pull request from a fork, and only reads the
-# event's author. Never add a checkout, a secret, a write permission or pull request code here; never use
-# pull_request_target (test/workflow-triggers.spec.ts fails on it).
-# Keep the check name "Release PR from the bot": the branch rules of main may require it.
-# Do not add a YAML conditional on the job or on any step. A skipped check counts as passing.
+# Signal of the check "Release PR from the bot": pull requests into main must be opened by the Auto Release PR workflow
+# (github-actions[bot]).
+# This part runs on pull_request, also for a pull request from a fork: no permissions, no secret, no checkout, and it
+# runs nothing of the pull request. Its completion starts .github/workflows/main-pr-status.yml through workflow_run,
+# which runs from the default branch, reads the pull request through the API and posts the commit status
+# "Release PR from the bot" on its head. A pull request cannot change that definition.
+# The job has its own name so that its check run does not collide with that status.
+# Never add a checkout, a secret, a permission or pull request code here; never use pull_request_target
+# (test/workflow-triggers.spec.ts fails on it).
 
 name: Release PR author
 
@@ -12,27 +15,16 @@ on:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review, edited]
 
-permissions:
-  contents: read
-  pull-requests: read
+permissions: {}
 
 jobs:
-  bot-author:
-    name: Release PR from the bot
+  signal:
+    name: Release PR author signal
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 1
     steps:
-      - name: Reject any author other than github-actions[bot]
+      - name: Signal the pull request event to Main pull request status
         env:
-          AUTHOR: ${{ github.event.pull_request.user.login }}
-        run: |
-          set -euo pipefail
-          if [ -z "${AUTHOR}" ]; then
-            echo "::error::Missing pull_request author; refusing to pass."
-            exit 1
-          fi
-          if [ "${AUTHOR}" != "github-actions[bot]" ]; then
-            echo "::error::Pull requests into main are opened by the Auto Release PR workflow only (got '${AUTHOR}'). Close this one and let the workflow open it."
-            exit 1
-          fi
-          echo "Author is github-actions[bot]."
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ACTION: ${{ github.event.action }}
+        run: echo "pull request ${PR_NUMBER} ${ACTION}"

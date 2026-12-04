@@ -1,10 +1,12 @@
-# Pull requests into main must come from this repository's develop branch.
-# There is no native source-branch restriction; this job is the gate.
-# It runs on pull_request with a read-only token and no secret, also for a pull request from a fork; it checks out
-# nothing and only reads the event's head metadata. Never add a checkout, a secret, a write permission or pull request
-# code here; never use pull_request_target (test/workflow-triggers.spec.ts fails on it).
-# Keep the check name "Main only from develop": the branch rules of main may require it.
-# Do not add a YAML conditional on the job or on any step. A skipped check counts as passing.
+# Signal of the check "Main only from develop": pull requests into main must come from this repository's develop
+# branch. There is no native source-branch restriction; that check is the gate.
+# This part runs on pull_request, also for a pull request from a fork: no permissions, no secret, no checkout, and it
+# runs nothing of the pull request. Its completion starts .github/workflows/main-pr-status.yml through workflow_run,
+# which runs from the default branch, reads the pull request through the API and posts the commit status
+# "Main only from develop" on its head. A pull request cannot change that definition.
+# The job has its own name so that its check run does not collide with that status.
+# Never add a checkout, a secret, a permission or pull request code here; never use pull_request_target
+# (test/workflow-triggers.spec.ts fails on it).
 
 name: Main source branch
 
@@ -21,33 +23,16 @@ on:
       - labeled
       - unlabeled
 
-permissions:
-  contents: read
-  pull-requests: read
+permissions: {}
 
 jobs:
-  only-develop:
-    name: Main only from develop
+  signal:
+    name: Main source branch signal
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 1
     steps:
-      - name: Reject any head other than this repo's develop
+      - name: Signal the pull request event to Main pull request status
         env:
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          THIS_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          if [ -z "$HEAD_REF" ] || [ -z "$HEAD_REPO" ] || [ -z "$THIS_REPO" ]; then
-            echo "::error::Missing pull_request head metadata; refusing to pass."
-            exit 1
-          fi
-          if [ "$HEAD_REPO" != "$THIS_REPO" ]; then
-            echo "::error::PRs into main must come from ${THIS_REPO}@develop, not a fork (${HEAD_REPO})."
-            exit 1
-          fi
-          if [ "$HEAD_REF" != "develop" ]; then
-            echo "::error::PRs into main must come from develop (got '${HEAD_REF}'). Merge into develop first."
-            exit 1
-          fi
-          echo "Head is ${THIS_REPO}@develop."
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ACTION: ${{ github.event.action }}
+        run: echo "pull request ${PR_NUMBER} ${ACTION}"
