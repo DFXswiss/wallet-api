@@ -1,10 +1,13 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Queryable, readSnapshot } from '../../database/read-snapshot';
-import { REQUESTED_ADDRESSES_WINDOW_DAYS } from '../bitcoin-limits';
+import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../bitcoin-limits';
+import { LOCK_ACCOUNT_REQUESTS, requestExpired } from './address-request';
 
-/** First keys of the advisory locks of the read routes' writes (the second key is a hash of blockchain and account). */
-export const CHAIN_REQUEST_ADVISORY_LOCK = 481201007;
+/**
+ * First keys of the advisory locks of the read routes' writes (the second key is a hash of blockchain and account);
+ * the one of the address requests is `CHAIN_REQUEST_ADVISORY_LOCK` (./address-request), shared with the sync service.
+ */
 export const CHAIN_DESCRIPTOR_ADVISORY_LOCK = 481201008;
 /** Advisory lock of one account key (xpub or tpub) of a blockchain while it is registered. */
 export const CHAIN_DESCRIPTOR_KEY_ADVISORY_LOCK = 481201009;
@@ -73,9 +76,10 @@ const ownDescriptorAddress = (address: string) => `EXISTS (
  * until the sync service synced it after the account's first request of it (`synced_at` of the address not before
  * `first_requested_at` of the account's request; the sync service syncs every address with a newer request again).
  * A watched and an unwatched address thereby both need one pass of the sync service before they answer. A renewed
- * request keeps its first request time, so a returning wallet sees its addresses at once. The count runs under a lock
- * of the account, and the rows are written in address order, so overlapping requests cannot deadlock. `account`,
- * `balance-history`, and `prepare` share it.
+ * request keeps its first request time while it has not expired ({@link requestExpired}), so a returning wallet sees
+ * its addresses at once; an expired one starts again, also when someone else kept the address watched. The count runs
+ * under a lock of the account, and the rows are written in one table order and in address order, so overlapping
+ * requests and the sync service's expiry cannot deadlock. `account`, `balance-history`, and `prepare` share it.
  */
 export async function requestWatchedAddresses(
   runner: Queryable,
@@ -85,11 +89,7 @@ export async function requestWatchedAddresses(
   cap: number,
 ): Promise<RequestedAddress[] | undefined> {
   const sorted = [...addresses].sort();
-  await runner.query(`SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text || ':' || $3::text))`, [
-    CHAIN_REQUEST_ADVISORY_LOCK,
-    blockchain,
-    walletAccountId,
-  ]);
+  await runner.query(LOCK_ACCOUNT_REQUESTS, [blockchain, walletAccountId]);
   /** SQL: `r` is a current request of the account; `days` names the parameter of the window. */
   const current = (days: string) => `r."blockchain" = $1 AND r."wallet_account_id" = $2
     AND r."last_requested_at" > now() - make_interval(days => ${days}::int)`;
@@ -109,21 +109,27 @@ export async function requestWatchedAddresses(
       return undefined;
     }
   }
-  await runner.query(
-    `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
-       "last_requested_at")
-     SELECT $1, $2, a."address", now(), now() FROM unnest($3::text[]) AS a("address")
-     WHERE NOT ${ownDescriptorAddress('a."address"')}
-     ORDER BY a."address"
-     ON CONFLICT ("blockchain", "wallet_account_id", "address") DO UPDATE SET "last_requested_at" = now()`,
-    [blockchain, walletAccountId, sorted],
-  );
+  // `btc_watched_address` first, then `btc_address_request`, each in address order: the order of the sync service's
+  // expiry (`BitcoinStore.expireRequested`), so the two never wait on each other in a circle.
   await runner.query(
     `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "first_requested_at",
        "last_requested_at")
      SELECT $1, address, $2, now(), now() FROM unnest($3::text[]) AS address ORDER BY address
      ON CONFLICT ("blockchain", "address") DO UPDATE SET "last_requested_at" = now()`,
     [blockchain, walletAccountId, sorted],
+  );
+  // A request that expired (by its own last request: `REQUESTED_ADDRESSES_WINDOW_DAYS`, or
+  // `REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS` for an address with activity) starts again as a first request, whether or
+  // not the address stayed watched for someone else.
+  await runner.query(
+    `INSERT INTO "btc_address_request" AS r ("blockchain", "wallet_account_id", "address", "first_requested_at",
+       "last_requested_at")
+     SELECT $1, $2, a."address", now(), now() FROM unnest($3::text[]) AS a("address")
+     WHERE NOT ${ownDescriptorAddress('a."address"')}
+     ORDER BY a."address"
+     ON CONFLICT ("blockchain", "wallet_account_id", "address") DO UPDATE SET "last_requested_at" = now(),
+       "first_requested_at" = CASE WHEN ${requestExpired('r', '$4', '$5')} THEN now() ELSE r."first_requested_at" END`,
+    [blockchain, walletAccountId, sorted, REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS],
   );
   const rows: { address: string; status: AddressRow['status']; visible: boolean }[] = await runner.query(
     `SELECT w."address", w."status",

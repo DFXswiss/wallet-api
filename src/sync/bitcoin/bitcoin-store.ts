@@ -1,5 +1,6 @@
 import type { Queryable, SyncDatabase } from '../database';
 import { errorText } from '../job-state.store';
+import { LOCK_ACCOUNT_REQUESTS, requestExpired } from '../../bitcoin/chain/address-request';
 
 export type StoredBlock = { height: number; hash: string; time: Date };
 
@@ -275,36 +276,53 @@ export class BitcoinStore {
    * any account): within `windowDays` for an address that never had any activity (no transaction, no output, an empty
    * Electrum history, or refused for its long history, which is not followed anyway), within `activeWindowDays` for one
    * with activity, so a wallet that comes back after a month still finds its balance at once, and requested addresses
-   * with history cannot fill the watch set for good. Deletes the rows and the expired requests of the deleted
-   * addresses, in one transaction, and answers the scripthashes of the deleted addresses, to unsubscribe them. A
-   * request of wallet-api that comes in meanwhile either renews the row first (then it stays) or adds it again (then
-   * it is new). A live prepare renews its addresses (change included) when it is made, so none of them is due.
+   * with history cannot fill the watch set for good. Then deletes the expired requests ({@link requestExpired}: by each
+   * request's own last request, whether or not the address stays watched for someone else). Answers the scripthashes
+   * of the deleted addresses, to unsubscribe them. A request of wallet-api that comes in meanwhile either renews a row
+   * first (then it stays) or adds it again (then it is new). A live prepare renews its addresses (change included)
+   * when it is made, so none of them is due.
+   *
+   * No deadlock with wallet-api's requests (`requestWatchedAddresses`, which writes `btc_watched_address` in address
+   * order, then `btc_address_request`, under the advisory lock of the account): the addresses are deleted in a
+   * transaction of their own that locks them in address order and touches nothing else, and the requests of each
+   * account in one more under that account's advisory lock.
    */
   async expireRequested(windowDays: number, activeWindowDays: number): Promise<string[]> {
-    return this.db.transaction(async (tx) => {
-      const deleted = await tx.query<{ scripthash: string | null }>(
-        `DELETE FROM "btc_watched_address" w
-         WHERE w."blockchain" = $1 AND w."descriptor_id" IS NULL
-           AND (COALESCE(w."last_requested_at", w."first_requested_at") < now() - make_interval(days => $3::int)
-             OR (COALESCE(w."last_requested_at", w."first_requested_at") < now() - make_interval(days => $2::int)
-               AND (${refused('w')} OR (
-                 w."electrum_status" IS NULL
-                 AND NOT EXISTS (SELECT 1 FROM "btc_address_transaction" a
-                                 WHERE a."blockchain" = w."blockchain" AND a."address" = w."address")
-                 AND NOT EXISTS (SELECT 1 FROM "btc_utxo" u
-                                 WHERE u."blockchain" = w."blockchain" AND u."address" = w."address")))))
-         RETURNING w."scripthash"`,
+    const deleted = await this.db.transaction(async (tx) =>
+      tx.query<{ scripthash: string | null }>(
+        `DELETE FROM "btc_watched_address" d
+         USING (SELECT w."address" FROM "btc_watched_address" w
+                WHERE w."blockchain" = $1 AND w."descriptor_id" IS NULL
+                  AND (COALESCE(w."last_requested_at", w."first_requested_at") < now() - make_interval(days => $3::int)
+                    OR (COALESCE(w."last_requested_at", w."first_requested_at") < now() - make_interval(days => $2::int)
+                      AND (${refused('w')} OR (
+                        w."electrum_status" IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM "btc_address_transaction" a
+                                        WHERE a."blockchain" = w."blockchain" AND a."address" = w."address")
+                        AND NOT EXISTS (SELECT 1 FROM "btc_utxo" u
+                                        WHERE u."blockchain" = w."blockchain" AND u."address" = w."address")))))
+                ORDER BY w."address" FOR UPDATE) due
+         WHERE d."blockchain" = $1 AND d."address" = due."address"
+         RETURNING d."scripthash"`,
         [this.blockchain, windowDays, activeWindowDays],
-      );
-      await tx.query(
-        `DELETE FROM "btc_address_request" r
-         WHERE r."blockchain" = $1 AND r."last_requested_at" < now() - make_interval(days => $2::int)
-           AND NOT EXISTS (SELECT 1 FROM "btc_watched_address" w
-                           WHERE w."blockchain" = r."blockchain" AND w."address" = r."address")`,
-        [this.blockchain, windowDays],
-      );
-      return deleted.flatMap((row) => (row.scripthash === null ? [] : [row.scripthash]));
-    });
+      ),
+    );
+    const accounts = await this.db.query<{ walletAccountId: string }>(
+      `SELECT DISTINCT r."wallet_account_id" AS "walletAccountId" FROM "btc_address_request" r
+       WHERE r."blockchain" = $1 AND ${requestExpired('r', '$2', '$3')}`,
+      [this.blockchain, windowDays, activeWindowDays],
+    );
+    for (const { walletAccountId } of accounts) {
+      await this.db.transaction(async (tx) => {
+        await tx.query(LOCK_ACCOUNT_REQUESTS, [this.blockchain, walletAccountId]);
+        await tx.query(
+          `DELETE FROM "btc_address_request" r
+           WHERE r."blockchain" = $1 AND r."wallet_account_id" = $4 AND ${requestExpired('r', '$2', '$3')}`,
+          [this.blockchain, windowDays, activeWindowDays, walletAccountId],
+        );
+      });
+    }
+    return deleted.flatMap((row) => (row.scripthash === null ? [] : [row.scripthash]));
   }
 
   /**

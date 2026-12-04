@@ -417,7 +417,8 @@ blockchain).
 Request: `{ "addresses"?: string[1..50], "historyLimit"?: 1..100 }` (default 50). Without `addresses` the account
 answers from the addresses of the registered descriptors (`POST descriptor`). Duplicate addresses (also the same
 bech32 address in upper and lower case) are merged. Given addresses the sync service does not watch yet are added
-for it. An address the wallet account asks for the first time is answered as `syncing` with no balance, whether or not
+for it. An address the wallet account asks for the first time (or again after its request expired: 30 days after
+its last request, 180 for an address with transactions) is answered as `syncing` with no balance, whether or not
 the service already watches it for someone else, until the sync service has synced it after that first request (one
 pass, normally within seconds); a client shows `syncing` and asks again. A wallet account may have at most 1000 such
 addresses per blockchain requested within the last 30 days (counted from each address's last request by this account,

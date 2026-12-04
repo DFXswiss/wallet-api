@@ -96,6 +96,7 @@ describe('sync schema and database roles', () => {
       VALUES ('BitcoinRegtest', '00000000-0000-4000-8000-0000000000e1', 'bcrt1qexample')`;
     expect(await asRole(source, API_ROLE, insertRequest)).toBe('ok');
     expect(await asRole(source, API_ROLE, `UPDATE "btc_address_request" SET "last_requested_at" = now()`)).toBe('ok');
+    expect(await asRole(source, API_ROLE, `UPDATE "btc_address_request" SET "first_requested_at" = now()`)).toBe('ok');
     expect(await asRole(source, API_ROLE, `UPDATE "btc_address_request" SET "address" = 'x'`)).toContain(
       'permission denied',
     );

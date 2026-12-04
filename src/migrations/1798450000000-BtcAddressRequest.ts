@@ -1,7 +1,7 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles';
 
-/** Columns wallet-api writes when an account asks for an address; it updates only `last_requested_at`. */
+/** Columns wallet-api writes when an account asks for an address; it updates only the two request times. */
 export const ADDRESS_REQUEST_API_COLUMNS = [
   'blockchain',
   'wallet_account_id',
@@ -68,7 +68,9 @@ export class BtcAddressRequest1798450000000 implements MigrationInterface {
     await queryRunner.query(requireRoleSql(SYNC_ROLE));
     const columns = ADDRESS_REQUEST_API_COLUMNS.map((column) => `"${column}"`).join(', ');
     await queryRunner.query(
-      `GRANT SELECT, INSERT (${columns}), UPDATE ("last_requested_at") ON "btc_address_request" TO "${API_ROLE}"`,
+      // A renewal updates the last request, and the first one when the request had expired.
+      `GRANT SELECT, INSERT (${columns}), UPDATE ("first_requested_at", "last_requested_at") ` +
+        `ON "btc_address_request" TO "${API_ROLE}"`,
     );
     await queryRunner.query(`GRANT SELECT, DELETE ON "btc_address_request" TO "${SYNC_ROLE}"`);
     // The sync service stops watching expired requested addresses.

@@ -38,7 +38,8 @@ CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 | `wallet_sync` | the tables it syncs | `sync_job_state` and the synced rows (Bitcoin, `price_quote`, `price_point`); nothing of the others |
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
-expired requests (`btc_address_request`); wallet-api inserts requests and renews `last_requested_at` only.
+expired requests (`btc_address_request`); wallet-api inserts requests and renews their times only (an expired request
+starts again with a new `first_requested_at`).
 
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the
@@ -172,9 +173,12 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   an hour the address job deletes the addresses without descriptor that no account asked for within 30 days
   (`REQUESTED_ADDRESSES_WINDOW_DAYS`) when they never had any activity (no transaction, no output, an empty history),
   or within 180 days (`REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS`) when they had; their `btc_address_transaction` and
-  `btc_utxo` rows go with them. It unsubscribes them and deletes their expired requests of `btc_address_request`
-  (wallet-api counts each account's own requests there). A wallet that comes back after the window sees such an
-  address as syncing for one pass.
+  `btc_utxo` rows go with them. It unsubscribes them. It also deletes every expired request of `btc_address_request`
+  (wallet-api counts each account's own requests there): a request expires by its own last request, after 30 days, or
+  180 for an address with activity, also when the address stays watched for someone else; wallet-api starts an
+  expired request again as a first request. A wallet that comes back after the window sees such an address as syncing
+  for one pass. The addresses are deleted in a transaction of their own, locked in address order, and the requests of
+  each account under its advisory lock, so the expiry never deadlocks with a request of wallet-api.
 - **Requests after the last sync.** wallet-api answers an address as not synced to an account until the address was
   synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so the
   answer never tells whether someone else watches it. Every address run also reads again the addresses with such a
