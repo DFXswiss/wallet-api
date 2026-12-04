@@ -91,35 +91,57 @@ and GitHub releases the environment's secrets only to a run from a branch that t
 | `wallet-api-stg.yml` | `build-and-push`, `promote` | `staging`     | `staging`         | `stg`    |
 | `wallet-api-dev.yml` | `build-and-push`, `promote` | `development` | `develop`         | `beta`   |
 
-`test/release-workflows.spec.ts` (part of `npm test`) fails when a job of a workflow in `.github/workflows/` reads a
-stored secret (any secret but the job's own `GITHUB_TOKEN`, also through `secrets: inherit`, `secrets['NAME']` or
-`toJSON(secrets)`) or may request an identity token (`id-token: write`, `permissions: write-all`) without an
-environment, when a release job names another environment than the table, or when a release workflow loses its branch
-check.
+`test/release-workflows.spec.ts` (part of `npm test`) fails when a job of a workflow in `.github/workflows/` without
+an environment reads a stored secret or may request an identity token, when a workflow does so at workflow level
+(before or after `jobs:`), when a release job names another environment than the table, or when a release workflow
+loses its branch check. A stored secret is any use of the `secrets` context in a `${{ }}` expression (case-insensitive)
+other than `secrets.GITHUB_TOKEN`: `secrets.NAME`, `secrets['NAME']`, `secrets.*` (also in `join(secrets.*, ',')`),
+`toJSON(secrets)`, the bare `secrets`; and a `secrets:` key of a job (`inherit` or a map). An identity token is
+`id-token: write` or `permissions: write-all`, quoted or not, also inline. The test reads lines and does not parse
+YAML: it does not see an expression split over several lines, a job or job key in another indentation than two spaces
+per level, or another spelling of the `id-token` permission; a job whose environment is written in map form counts as
+having none and fails the test.
 
 The `environment:` lines alone protect nothing. When a job names an environment that does not exist, GitHub creates it
 on the first run, without a branch policy and without secrets, and the job runs; repository and organization secrets
-stay readable by every job, with or without an environment. The protection holds only once the environments exist with
-their branch policy (steps 1 and 2) and the secrets at repository and organization level are deleted (step 3). Step 3
-is the step that closes the gap: after it, a run from any other branch gets no secret, and a release job on its own
-branch fails rather than publishing when its environment lacks a secret. An admin of the repository applies these
-settings before GitHub Actions are switched on again:
+stay readable by every job, with or without an environment. The protection holds only once an admin has applied all
+of the required steps 1 to 5 below. Step 3 (repository and organization secrets deleted) is the one that keeps the
+secrets away from runs of other branches; step 4 keeps the `development` and `staging` credentials from writing
+`latest`; step 5 keeps people from pushing to the release branches directly. After steps 1 to 3, a release job on its
+own branch whose environment lacks a secret fails: without the Docker Hub secrets before anything is pushed; without
+`DISPATCH_TOKEN` or `DISPATCH_REPO` (`production` and `development`, manual runs only) in the step "Notify
+infrastructure", which fails the run, but only after the promote step has already moved the channel tag. An admin of
+the repository applies these settings before GitHub Actions are switched on again:
 
 1. Settings > Environments: create `production`, `staging` and `development`. For each, "Deployment branches and
    tags": "Selected branches and tags" with exactly one branch rule, `main` for `production`, `staging` for `staging`,
    `develop` for `development`. No tag rule, no wildcard.
 2. Put `DOCKER_USERNAME` and `DOCKER_PASSWORD` into each of the three environments as environment secrets, and
    `DISPATCH_TOKEN` and `DISPATCH_REPO` into `production` and `development` (the two workflows that send the
-   dispatch). A separate Docker Hub token per environment is preferred, so that the `development` token cannot write
-   `latest` where Docker Hub allows that scope.
+   dispatch).
 3. Delete the same secrets at repository level (Settings > Secrets and variables > Actions > Repository secrets) and
    make sure no organization secret of the same name is available to this repository. A repository or organization
    secret would still be readable by any job, with or without an environment.
-4. The image publish endpoint (`https://image-published.dfxserve.com/v1/image-published`) accepts a token for the
+4. Separate Docker Hub credentials per environment: a Docker Hub account or access token of its own for each of
+   `production`, `staging` and `development`, so that the `staging` and `development` credentials cannot write
+   `latest`. Docker Hub scopes an access token to repositories (read, write, delete), not to tags: in one repository
+   `dfxswiss/wallet-api`, a token that can push `beta` or `stg` can also push `latest`. Separate credentials therefore
+   protect `latest` only when `stg` and `beta` are published to other repositories than `latest` (for example
+   `dfxswiss/wallet-api-stg` and `dfxswiss/wallet-api-dev`, with the workflows and the stacks changed to match). Until
+   that is done, the residual stays: whoever can run a job in the `staging` or `development` environment (a push to
+   `staging` or `develop`) holds credentials that can overwrite `latest`.
+5. Branch protection (Settings > Branches or rulesets) of `main`, `staging` and `develop` against direct pushes and
+   force pushes: changes only through pull requests with at least one required approval, `develop` included. `staging`
+   is updated only by `staging-from-main.yml`, so its rule must let GitHub Actions push. The limit: a workflow run's
+   `GITHUB_TOKEN` acts as the GitHub Actions app, whichever workflow it is, so a rule that lets `staging-from-main.yml`
+   push lets every workflow run with `contents: write` push to `staging` as well, also a workflow that a person with
+   write access adds on a branch of their own and starts with `workflow_dispatch`. GitHub offers no rule that allows
+   one workflow file only; a push to `staging` then publishes `stg`.
+6. The image publish endpoint (`https://image-published.dfxserve.com/v1/image-published`) accepts a token for the
    `latest` tag only with the claims `repository` `DFXswiss/wallet-api`, `environment` `production` and `ref`
    `refs/heads/main`; for `stg` it requires `environment` `staging` and `ref` `refs/heads/staging`, for `beta`
    `environment` `development` and `ref` `refs/heads/develop`. With an environment the token's `sub` becomes
    `repo:DFXswiss/wallet-api:environment:<environment>` instead of `repo:DFXswiss/wallet-api:ref:<ref>`: an endpoint
    that matches the old `sub` refuses the new tokens and must be changed with this setting.
-5. Required reviewers or a wait timer on `production` are optional. `main` itself only moves through the reviewed
-   release pull request (`main-from-develop.yml`, `release-pr-author.yml`).
+7. Required reviewers or a wait timer on `production` are optional. `main` itself only moves through the reviewed
+   release pull request (`main-from-develop.yml`, `release-pr-author.yml`) once step 5 is applied.
