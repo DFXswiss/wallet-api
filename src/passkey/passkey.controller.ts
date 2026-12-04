@@ -89,7 +89,11 @@ export class PasskeyController {
   @ApiBearerAuth()
   @UseGuards(PasskeyConfiguredGuard, SessionGuard)
   async beginRevocation(@Req() request: AuthenticatedRequest) {
-    const result = await this.passkeys.beginRevocation(request.walletAccountId, request.walletSessionKey);
+    const result = await this.passkeys.beginRevocation(
+      request.walletAccountId,
+      request.walletSessionKey,
+      this.clientOf(request, 'revoke/begin', 'only the per-session revocation limit applies'),
+    );
     return { ...result.options, challengeId: result.challengeId };
   }
 

@@ -29,11 +29,11 @@ export class PasskeyChallenge {
   @Column({ name: 'used_at', type: 'timestamptz', nullable: true })
   usedAt: Date | null;
 
-  /** HMAC of the client bucket that began a register or authenticate ceremony; null for revocations. */
+  /** HMAC of the client bucket that began the challenge; null when no public client address was known. */
   @Column({ name: 'client_key', type: 'text', nullable: true })
   clientKey: string | null;
 
-  /** HMAC of the network (IPv4 /24, IPv6 /48) of the client of a register or authenticate ceremony; else null. */
+  /** HMAC of the network (IPv4 /24, IPv6 /48) of the client that began the challenge; else null. */
   @Column({ name: 'client_network_key', type: 'text', nullable: true })
   clientNetworkKey: string | null;
 

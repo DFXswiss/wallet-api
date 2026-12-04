@@ -273,9 +273,9 @@ hosts `stg.app.dfx.swiss` and `dev.app.dfx.swiss` are under `app.dfx.swiss` and 
 Session tokens are HMAC-signed JWTs with issuer `wallet-api`, audience `wallet`, and a 12-hour lifetime. Revoking a
 credential locks that row before the clock is read. The same timestamp invalidates tokens issued in that second or
 earlier. A successful finish deletes the challenge. Storing a challenge deletes expired rows. A challenge lives 2
-minutes (the browser gives up on a ceremony after 60 seconds). Each limit on live register and authenticate challenges
-refuses the insert with 429 `ChallengeRateLimited` (`{ statusCode, code, message }` like every wallet error); the
-limit on revoke challenges replaces the oldest one instead:
+minutes (the browser gives up on a ceremony after 60 seconds). Each limit on live challenges refuses the insert with
+429 `ChallengeRateLimited` (`{ statusCode, code, message }` like every wallet error), except the per-session limit on
+revoke challenges, which replaces the oldest one instead:
 
 | Limit                                          | Routes                                           | Live challenges |
 | ---------------------------------------------- | ------------------------------------------------ | --------------- |
@@ -284,10 +284,13 @@ limit on revoke challenges replaces the oldest one instead:
 | Global, last guard for the table size          | `POST register/begin`                            | 10,000          |
 | Global, last guard for the table size          | `POST authenticate/begin`                        | 10,000          |
 | Per session, the oldest one is replaced        | `POST revoke/begin`                              | 5               |
+| Per client                                     | `POST revoke/begin`                              | 20              |
+| Per network of the client (IPv4 /24, IPv6 /48) | `POST revoke/begin`                              | 100             |
 
 A register or authenticate begin is checked against its client, then its network, then the global cap of its own
-route. Without a public client address (see below) a register or authenticate begin is checked against the global cap
-only.
+route. A revoke begin of a session that holds 5 live revoke challenges replaces the oldest of them; any other revoke
+begin is checked against its client, then its network (revocations count apart from register and authenticate).
+Without a public client address (see below) a begin skips its client and network limits.
 
 One login or registration needs one begin and a retry a second; 20 per client in 2 minutes leaves room for several
 people behind one NAT. The trade-off: everyone behind one IPv4 address (a carrier-grade NAT, a company NAT, a VPN or
@@ -302,12 +305,17 @@ flood of registrations never blocks the login of an existing wallet. An attacker
 example a botnet) can still fill the authenticate cap while the flood lasts and 2 minutes after; the global caps stay
 as the last guard for the table size.
 
-Revoking a credential is the only way to end a session, so a revoke begin is never refused. One revocation needs one
-challenge, and 5 per session allow retries. A revoke challenge belongs to its account and to the session that began
-it (`passkey_challenge.session_key`, the SHA-256 of the session token); a sixth begin of the same session replaces
-that session's oldest challenge. Whoever holds a session, also a stolen one, can therefore never use up the
-revocations of the owner's other session, and there is no shared revocation cap that other accounts could fill. The
-table holds at most 5 revoke challenges per live session.
+Revoking a credential is the only way to end a session. One revocation needs one challenge, and 5 per session allow
+retries. A revoke challenge belongs to its account and to the session that began it (`passkey_challenge.session_key`,
+the SHA-256 of the session token); a sixth begin of the same session replaces that session's oldest challenge and is
+never refused. Whoever holds a session, also a stolen one, can therefore never use up or replace the revocations of
+the owner's other session, and there is no shared revocation cap that other accounts could fill. The per-session limit
+alone does not bound the table: sessions are stateless tokens and every login makes a new one. A begin that adds a row
+is therefore also limited per client (20 live revoke challenges, four sessions at their limit) and per network (100).
+The table holds at most 20 revoke challenges per client and 100 per network, each of them at most 2 minutes old; the
+revoke begins of one client within one challenge lifetime cannot add more. The trade-off: one stolen session on the
+owner's own client holds at most 5 of that client's 20, so blocking the owner there needs four stolen sessions; an
+owner on another client or network is never affected.
 
 `POST register/finish` can create a wallet account, and the per-account budgets of `prepare` and `balance-history`
 multiply with the accounts one client holds. Each client (as above) may therefore send 10 finishes per hour to each
@@ -342,9 +350,9 @@ address keys a limit:
   and 2001:30::/28), 2001:db8::/32, 3fff::/20, 5f00::/16, fc00::/7, fe80::/10, fec0::/10, and ff00::/8. They are
   skipped in `X-Forwarded-For`.
 - When the address found is not public (for example front-api's own socket address because `CF-Connecting-IP` did
-  not arrive), all requests would share one bucket. Such a request then skips the per-client limits: a begin counts
-  against the global cap only, and a `register/finish` is not limited. A warning naming the route is logged at most
-  once a minute per route.
+  not arrive), all requests would share one bucket. Such a request then skips the per-client limits: a register or
+  authenticate begin counts against the global cap only, a revoke begin against its session's limit only, and a
+  `register/finish` is not limited. A warning naming the route is logged at most once a minute per route.
 
 This relies on Cloudflare Tunnel being the only way to the origin; a client that reaches the origin directly can
 choose its address. The per-client limit counts an IPv4 address on its own and an IPv6 address by its /64 prefix,

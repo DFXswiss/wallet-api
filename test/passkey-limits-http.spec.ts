@@ -21,6 +21,8 @@ import {
   MAX_LIVE_CHALLENGES_PER_CLIENT,
   MAX_LIVE_CHALLENGES_PER_NETWORK,
   MAX_LIVE_REGISTER_CHALLENGES,
+  MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT,
+  MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK,
   MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION,
   PasskeyService,
 } from '../src/passkey/passkey.service';
@@ -412,7 +414,12 @@ describe('per-session limit of POST revoke/begin', () => {
     store.rows.splice(0, store.rows.length);
   });
 
-  const session = (token: string) => ({ authorization: `Bearer ${token}`, 'cf-connecting-ip': '81.2.69.9' });
+  const session = (token: string, ip = '81.2.69.9') => ({ authorization: `Bearer ${token}`, 'cf-connecting-ip': ip });
+  const begin = async (token: string, ip?: string) => {
+    const answer = await post(app, 'revoke/begin', session(token, ip));
+    expect(answer).toMatchObject({ status: 200 });
+    return answer.body.challengeId as string;
+  };
 
   it('lets the owner revoke while a stolen session of the same account keeps beginning revocations', async () => {
     const thief = session('account-a.stolen');
@@ -434,21 +441,78 @@ describe('per-session limit of POST revoke/begin', () => {
     for (const key of keys) {
       expect(key).toMatch(/^[0-9a-f]{64}$/);
     }
-    expect(store.rows.every((row) => row.purpose === 'revoke' && row.clientKey === null)).toBe(true);
+    expect(store.rows.every((row) => row.purpose === 'revoke' && /^[0-9a-f]{64}$/.test(row.clientKey ?? ''))).toBe(
+      true,
+    );
   });
 
   it('lets an account revoke while many other accounts hold their open revocations', async () => {
-    // 200 accounts with 5 open revocations each filled the former shared cap of 1000.
+    // 200 accounts with 5 open revocations each filled the former shared cap of 1000; each account on its own client,
+    // 20 of them in one /24.
     for (let account = 0; account < 200; account += 1) {
+      const ip = `81.3.${Math.floor(account / 20)}.${(account % 20) + 1}`;
       for (let index = 0; index < MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION; index += 1) {
-        await expect(post(app, 'revoke/begin', session(`account-flood${account}`))).resolves.toMatchObject({
-          status: 200,
-        });
+        await begin(`account-flood${account}`, ip);
       }
     }
     await expect(post(app, 'revoke/begin', session('account-victim'))).resolves.toMatchObject({
       status: 200,
       body: { challengeId: expect.any(String) },
     });
+  });
+
+  it('keeps one client from growing the table with new sessions, and still serves the owner elsewhere', async () => {
+    // Each login makes a new session; one client may add revocations until it holds its limit.
+    const sessions = MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT / MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION;
+    for (let index = 0; index < sessions; index += 1) {
+      for (let begun = 0; begun < MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION; begun += 1) {
+        await begin(`account-a.login${index}`);
+      }
+    }
+    await expect(post(app, 'revoke/begin', session('account-a.login-next'))).resolves.toEqual({
+      status: 429,
+      body: limited,
+    });
+    // A session at its limit replaces its oldest challenge, so it is never refused and the table does not grow.
+    await begin('account-a.login0');
+    expect(store.rows).toHaveLength(MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT);
+    // The same /24 is held at its network limit as well.
+    for (let host = 10; store.rows.length < MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK; host += 1) {
+      for (let begun = 0; begun < MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION; begun += 1) {
+        await begin(`account-b.host${host}`, `81.2.69.${host}`);
+      }
+    }
+    await expect(post(app, 'revoke/begin', session('account-c', '81.2.69.200'))).resolves.toEqual({
+      status: 429,
+      body: limited,
+    });
+    // The owner on another network is served.
+    await begin('account-a.owner', '81.2.70.5');
+  });
+
+  it('never lets a thief with many sessions evict or block the owner', async () => {
+    const owner = '81.5.0.1';
+    // One stolen session on the owner's own client, eight more stolen sessions on clients of other networks.
+    const thieves = [{ token: 'account-a.stolen-local', ip: owner }];
+    for (let index = 0; index < 8; index += 1) {
+      thieves.push({ token: `account-a.stolen${index}`, ip: `81.6.${index}.1` });
+    }
+    for (const thief of thieves) {
+      for (let begun = 0; begun < MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION + 2; begun += 1) {
+        await begin(thief.token, thief.ip);
+      }
+    }
+    const ownerChallenge = await begin('account-a.owner', owner);
+    // The thieves go on beginning revocations in every session; none of it reaches the owner's challenge.
+    for (const thief of thieves) {
+      for (let begun = 0; begun < MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION; begun += 1) {
+        await begin(thief.token, thief.ip);
+      }
+    }
+    expect(store.rows.map((row) => row.id)).toContain(ownerChallenge);
+    await begin('account-a.owner', owner);
+    expect(store.rows.filter((row) => row.walletAccountId === 'account-a')).toHaveLength(
+      thieves.length * MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION + 2,
+    );
   });
 });

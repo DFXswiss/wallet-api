@@ -54,11 +54,22 @@ export const MAX_LIVE_CHALLENGES_PER_CLIENT = 20;
 export const MAX_LIVE_CHALLENGES_PER_NETWORK = 500;
 /**
  * Live revoke challenges per session of a wallet account; one revocation needs one. A further begin of that session
- * replaces its oldest one instead of being refused, and sessions do not share them, so whoever holds one session (also
- * a stolen one) can never keep the owner's other session from beginning a revocation. There is no global revoke cap:
- * this keeps the table at 5 rows per live session, and a shared cap could be filled by accounts of one attacker.
+ * replaces its oldest one and is never refused, and sessions do not share them, so whoever holds one session (also a
+ * stolen one) can never take the owner's other session's revocations. This alone does not bound the table: every login
+ * makes a new session, so the rows a client may add are limited below.
  */
 export const MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION = 5;
+/**
+ * Live revoke challenges per client bucket (an IPv4 address or an IPv6 /64), counted apart from register and
+ * authenticate. Checked only when a begin adds a row, that is when its session holds fewer than
+ * {@link MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION}; a session at that limit replaces its oldest one instead. 20 are four
+ * sessions at their limit, so one stolen session on the owner's client cannot use them up. There is no global revoke
+ * cap, which accounts of one attacker could fill for everyone: the table holds at most this many revoke challenges per
+ * client and {@link MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK} per network, within one challenge lifetime.
+ */
+export const MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT = 20;
+/** Live revoke challenges per network (an IPv4 /24 or an IPv6 /48), checked after the client limit. */
+export const MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK = 100;
 const GLOBAL_CAPS: Record<'register' | 'authenticate', number> = {
   register: MAX_LIVE_REGISTER_CHALLENGES,
   authenticate: MAX_LIVE_AUTHENTICATE_CHALLENGES,
@@ -269,8 +280,15 @@ export class PasskeyService {
     });
   }
 
-  /** `sessionKey` names the caller's session (`SessionGuard`); its revoke challenges count apart from other sessions. */
-  async beginRevocation(walletAccountId: string, sessionKey: string): Promise<AuthenticateBeginResult> {
+  /**
+   * `sessionKey` names the caller's session (`SessionGuard`); its revoke challenges count apart from other sessions.
+   * `client` holds the per-client keys of the caller (`ClientKeyService`); null skips the per-client limits.
+   */
+  async beginRevocation(
+    walletAccountId: string,
+    sessionKey: string,
+    client: ClientKeys | null,
+  ): Promise<AuthenticateBeginResult> {
     const rp = this.relyingParty.assertConfigured();
     const credentials = await this.credentials.findBy({ walletAccountId });
     const active = credentials.filter((credential) => !credential.revokedAt);
@@ -291,7 +309,7 @@ export class PasskeyService {
       options.challenge,
       'revoke',
       walletAccountId,
-      null,
+      client,
       randomUUID(),
       sessionKey,
     );
@@ -381,13 +399,15 @@ export class PasskeyService {
   }
 
   /**
-   * Stores a challenge under one global advisory lock after deleting expired rows. A revoke challenge is never refused:
-   * once its session holds {@link MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION} live ones, the oldest of them are deleted. A
-   * register or authenticate challenge is refused with 429 `ChallengeRateLimited` once its client has
-   * {@link MAX_LIVE_CHALLENGES_PER_CLIENT} live ones or its network {@link MAX_LIVE_CHALLENGES_PER_NETWORK}; without
-   * client keys (no public client address is known) it skips these two limits. Only then is the global cap of its
-   * purpose checked, as the last guard for the table size; register and authenticate each have their own, so filling
-   * one never blocks the other.
+   * Stores a challenge under one global advisory lock after deleting expired rows. A revoke challenge whose session
+   * holds {@link MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION} live ones replaces the oldest of them and is never refused;
+   * any other revoke challenge adds a row and is refused with 429 `ChallengeRateLimited` once its client has
+   * {@link MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT} live revoke challenges or its network
+   * {@link MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK}. A register or authenticate challenge is refused once its client has
+   * {@link MAX_LIVE_CHALLENGES_PER_CLIENT} live ones or its network {@link MAX_LIVE_CHALLENGES_PER_NETWORK}, and then
+   * once the global cap of its purpose is reached, as the last guard for the table size; register and authenticate
+   * each have their own, so filling one never blocks the other. Without client keys (no public client address is
+   * known) a challenge skips its client and network limits.
    */
   private async storeChallenge(
     challenge: string,
@@ -402,11 +422,11 @@ export class PasskeyService {
     if (revoke && (!walletAccountId || !sessionKey)) {
       throw new Error('A revoke challenge needs its wallet account and session');
     }
-    if (!revoke && client !== null && !client.key) {
+    if (client !== null && !client.key) {
       throw new Error(`A ${purpose} challenge needs a non-empty client key`);
     }
-    const clientKey = revoke ? null : (client?.key ?? null);
-    const clientNetworkKey = revoke ? null : (client?.networkKey ?? null);
+    const clientKey = client?.key ?? null;
+    const clientNetworkKey = client?.networkKey ?? null;
     return this.dataSource.transaction(async (manager) => {
       await manager.query('SELECT pg_advisory_xact_lock($1::bigint)', [CHALLENGE_ADVISORY_LOCK]);
       const now = new Date();
@@ -418,9 +438,18 @@ export class PasskeyService {
         .where('expires_at <= :now', { now })
         .execute();
       if (revoke) {
-        await this.evictOldestRevocations(challenges, now, walletAccountId as string, sessionKey as string);
+        const replaced = await this.evictOldestRevocations(
+          challenges,
+          now,
+          walletAccountId as string,
+          sessionKey as string,
+        );
+        if (!replaced) {
+          await this.checkClientLimits(challenges, now, true, clientKey, clientNetworkKey);
+        }
       } else {
-        await this.checkCeremonyLimits(challenges, now, purpose, clientKey, clientNetworkKey);
+        await this.checkClientLimits(challenges, now, false, clientKey, clientNetworkKey);
+        await this.checkGlobalCap(challenges, now, purpose);
       }
       const record = challenges.create({
         id,
@@ -437,13 +466,16 @@ export class PasskeyService {
     });
   }
 
-  /** Deletes the oldest live revoke challenges of one session so that the next one keeps it at its limit. */
+  /**
+   * Deletes the oldest live revoke challenges of one session so that the next one keeps it at its limit. True when it
+   * deleted any, that is when the next one replaces a row instead of adding one.
+   */
   private async evictOldestRevocations(
     challenges: Repository<PasskeyChallenge>,
     now: Date,
     walletAccountId: string,
     sessionKey: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const own = await challenges
       .createQueryBuilder('challenge')
       .where('challenge.expires_at > :now', { now })
@@ -454,16 +486,21 @@ export class PasskeyService {
       .addOrderBy('challenge.id', 'ASC')
       .getMany();
     const surplus = own.length - (MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION - 1);
-    if (surplus > 0) {
-      await challenges.delete(own.slice(0, surplus).map((row) => row.id));
+    if (surplus <= 0) {
+      return false;
     }
+    await challenges.delete(own.slice(0, surplus).map((row) => row.id));
+    return true;
   }
 
-  /** Refuses a register or authenticate challenge at its client, network or global limit. */
-  private async checkCeremonyLimits(
+  /**
+   * Refuses a challenge whose client or network holds its limit of live challenges: of revocations for a revoke
+   * challenge, else of register and authenticate ceremonies together.
+   */
+  private async checkClientLimits(
     challenges: Repository<PasskeyChallenge>,
     now: Date,
-    purpose: 'register' | 'authenticate',
+    revoke: boolean,
     clientKey: string | null,
     clientNetworkKey: string | null,
   ): Promise<void> {
@@ -471,19 +508,29 @@ export class PasskeyService {
       challenges
         .createQueryBuilder('challenge')
         .where('challenge.expires_at > :now', { now })
-        .andWhere('challenge.purpose <> :purpose', { purpose: 'revoke' });
+        .andWhere(revoke ? 'challenge.purpose = :purpose' : 'challenge.purpose <> :purpose', { purpose: 'revoke' });
     if (clientKey) {
       const own = live().andWhere('challenge.client_key = :clientKey', { clientKey });
-      if ((await own.getCount()) >= MAX_LIVE_CHALLENGES_PER_CLIENT) {
+      const cap = revoke ? MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT : MAX_LIVE_CHALLENGES_PER_CLIENT;
+      if ((await own.getCount()) >= cap) {
         throw walletError(429, 'ChallengeRateLimited');
       }
     }
     if (clientNetworkKey) {
       const network = live().andWhere('challenge.client_network_key = :clientNetworkKey', { clientNetworkKey });
-      if ((await network.getCount()) >= MAX_LIVE_CHALLENGES_PER_NETWORK) {
+      const cap = revoke ? MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK : MAX_LIVE_CHALLENGES_PER_NETWORK;
+      if ((await network.getCount()) >= cap) {
         throw walletError(429, 'ChallengeRateLimited');
       }
     }
+  }
+
+  /** Refuses a register or authenticate challenge once the live challenges of its purpose reach their global cap. */
+  private async checkGlobalCap(
+    challenges: Repository<PasskeyChallenge>,
+    now: Date,
+    purpose: 'register' | 'authenticate',
+  ): Promise<void> {
     const pool = challenges
       .createQueryBuilder('challenge')
       .where('challenge.expires_at > :now', { now })
