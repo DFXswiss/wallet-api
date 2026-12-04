@@ -1,8 +1,10 @@
+# Runs from the default branch only and never checks out or runs pull request code.
+# Pull request events reach it through workflow_run of "a38 pr event" (.github/workflows/a38-pr-event.yml), not through
+# pull_request_target; the guard finds the pull request of a workflow_run by its head branch and head SHA.
+
 name: dfx pr guard
 
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize, edited, ready_for_review]
   issue_comment:
     types: [created, edited, deleted]
   schedule:
@@ -16,6 +18,7 @@ on:
   workflow_run:
     workflows:
       - Wallet API CI
+      - a38 pr event
     types: [completed]
 
 permissions:
@@ -27,19 +30,19 @@ permissions:
   checks: read
 
 concurrency:
-  group: a38-guard-${{ github.repository }}-${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')) && 'sweep' || format('event-{0}', github.event.workflow_run.head_sha || github.event.pull_request.head.sha || github.event.issue.number || inputs.pr_number || github.run_id) }}
+  group: a38-guard-${{ github.repository }}-${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')) && 'sweep' || format('event-{0}', github.event.workflow_run.head_sha || github.event.issue.number || inputs.pr_number || github.run_id) }}
   cancel-in-progress: false
 
 jobs:
   guard:
     name: dfx pr guard
-    runs-on: [self-hosted, dfxci-bot]
-    timeout-minutes: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')) && 45 || 10 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')) && 45 || 4 }}
     steps:
       - name: dfx pr guard
         uses: DFXswiss/agent/.github/actions/a38-guard@3528240c62d72e8f50f8ec5ddda0c4d213f0f04a
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           repository: ${{ github.repository }}
-          pr: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+          pr: ${{ github.event.issue.number || inputs.pr_number }}
           all_open: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '') }}
