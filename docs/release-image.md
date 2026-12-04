@@ -130,14 +130,18 @@ before GitHub Actions are switched on again:
 3. Delete the same secrets at repository level (Settings > Secrets and variables > Actions > Repository secrets) and
    make sure no organization secret of the same name is available to this repository. A repository or organization
    secret would still be readable by any job, with or without an environment.
-4. Separate Docker Hub credentials per environment: a Docker Hub account or access token of its own for each of
-   `production`, `staging` and `development`, so that the `staging` and `development` credentials cannot write
-   `latest`. Docker Hub scopes an access token to repositories (read, write, delete), not to tags: in one repository
-   `dfxswiss/wallet-api`, a token that can push `beta` or `stg` can also push `latest`. Separate credentials therefore
-   protect `latest` only when `stg` and `beta` are published to other repositories than `latest` (for example
-   `dfxswiss/wallet-api-stg` and `dfxswiss/wallet-api-dev`, with the workflows and the stacks changed to match). Until
-   that is done, the residual stays: whoever can run a job in the `staging` or `development` environment (a push to
-   `staging` or `develop`) holds credentials that can overwrite `latest`.
+4. Separate credentials per environment, so that the `staging` and `development` credentials cannot write `latest`.
+   Docker Hub: for each of `production`, `staging` and `development` either a Docker Hub account of its own whose
+   rights cover only the repository that environment publishes to, or an organization access token scoped to that
+   repository. A personal access token is no option: it has one permission level for every repository its account can
+   reach. Neither kind is scoped to tags: in one repository `dfxswiss/wallet-api`, credentials that can push `beta` or
+   `stg` can also push `latest`. Separate credentials therefore protect `latest` only when `stg` and `beta` are
+   published to other repositories than `latest` (for example `dfxswiss/wallet-api-stg` and `dfxswiss/wallet-api-dev`,
+   with the workflows and the stacks changed to match). Until that is done, the residual stays: whoever can run a job in
+   the `staging` or `development` environment (a push to `staging` or `develop`) holds credentials that can overwrite
+   `latest`. `DISPATCH_TOKEN` (`production` and `development`): one per environment, each of a user of its own, and
+   the repository in `DISPATCH_REPO` accepts `image-published` for a tag only from the user of that tag's environment;
+   otherwise a `development` job can send `image-published` with the tag `latest`.
 5. Branch protection (Settings > Branches or rulesets) of `main`, `staging` and `develop` against direct pushes and
    force pushes: changes only through pull requests with at least one required approval, `develop` included. `staging`
    is updated only by `staging-from-main.yml`, so its rule must let GitHub Actions push. The limit: a workflow run's
