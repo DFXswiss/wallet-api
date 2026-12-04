@@ -545,13 +545,13 @@ describe('single-use passkey challenges', () => {
       ...extra,
     });
 
-    it('refuses the last passkey without confirmLast and changes nothing', async () => {
+    it('refuses the last passkey without confirmLast, keeps it active and uses up the challenge', async () => {
       const { service, updates, deletes, counted } = revocation({ others: 0 });
       const error = await captureError(service.finishRevocation(accountId, body()));
       expect(error.getStatus()).toBe(409);
       expect(error.getResponse()).toEqual({ statusCode: 409, code: 'LastCredential', message: 'LastCredential' });
       expect(updates).toEqual([]);
-      expect(deletes).toEqual([]);
+      expect(deletes).toEqual([challengeId]);
       expect(counted).toHaveLength(1);
       expect(counted[0].where).toMatchObject({ walletAccountId: accountId });
       expect(counted[0].where.revokedAt).toEqual(IsNull());
@@ -584,10 +584,11 @@ describe('single-use passkey challenges', () => {
     });
 
     it('answers 401 SessionInvalid when the account row is gone', async () => {
-      const { service, updates, counted } = revocation({ others: 0, owner: false });
+      const { service, updates, deletes, counted } = revocation({ others: 0, owner: false });
       const error = await captureError(service.finishRevocation(accountId, body({ confirmLast: true })));
       expect(error.getResponse()).toMatchObject({ statusCode: 401, code: 'SessionInvalid' });
       expect(counted).toEqual([]);
+      expect(deletes).toEqual([]);
       expect(updates).toEqual([]);
     });
   });

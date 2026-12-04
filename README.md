@@ -271,11 +271,12 @@ The stg and dev hosts are not under `app.dfx.swiss`, so script on them cannot cl
 hosts `stg.app.dfx.swiss` and `dev.app.dfx.swiss` are under `app.dfx.swiss` and are accepted in no environment.
 
 `POST revoke/finish` refuses to revoke the last active passkey of an account unless its body carries
-`"confirmLast": true` (only the JSON value `true` counts). Without it the answer is 409 `LastCredential`: nothing is
-changed and the challenge stays usable, so the client can show its warning and send the same assertion again with the
-confirmation. After the last passkey is revoked, nothing opens that wallet account any more; the recovery words still
-open the funds in another wallet. Revocations of one account run one after the other: the account row is locked
-before the credential, so two passkeys revoked at the same time cannot both count the other one as remaining.
+`"confirmLast": true` (only the JSON value `true` counts). Without it the answer is 409 `LastCredential`: the passkey
+stays active and the challenge is used up, so it does not hold one of the account's live revoke challenges; the client
+shows its warning and starts a new ceremony with the confirmation. After the last passkey is revoked, nothing opens that
+wallet account any more; the recovery words still open the funds in another wallet. Revocations of one account run one
+after the other: the account row is locked (`FOR NO KEY UPDATE`) before the credential, so two passkeys revoked at the
+same time cannot both count the other one as remaining.
 
 Session tokens are HMAC-signed JWTs with issuer `wallet-api`, audience `wallet`, and a 12-hour lifetime. Revoking a
 credential locks that row before the clock is read. The same timestamp invalidates tokens issued in that second or

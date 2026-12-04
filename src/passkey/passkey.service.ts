@@ -278,10 +278,10 @@ export class PasskeyService {
 
   /**
    * Revokes the passkey that signs the revoke challenge. When no other active passkey of the account would remain,
-   * the body must carry `confirmLast: true`; otherwise the answer is 409 `LastCredential`, nothing changes and the
-   * challenge stays usable, so the client may send the same assertion again with the confirmation. Revocations of
-   * one account run one after the other (the account row is locked first), so two passkeys revoked at the same time
-   * cannot both count the other one as remaining.
+   * the body must carry `confirmLast: true`; otherwise the answer is 409 `LastCredential`, the passkey stays active
+   * and the challenge is used up (the client starts a new ceremony with the confirmation). Revocations of one account
+   * run one after the other (the account row is locked first), so two passkeys revoked at the same time cannot both
+   * count the other one as remaining.
    */
   async finishRevocation(walletAccountId: string, body: unknown): Promise<{ revokedAt: string }> {
     const rp = this.relyingParty.assertConfigured();
@@ -323,7 +323,8 @@ export class PasskeyService {
     const revokedAt = await this.dataSource.transaction(async (manager) => {
       const owner = await manager
         .createQueryBuilder(WalletAccount, 'account')
-        .setLock('pessimistic_write')
+        // FOR NO KEY UPDATE: serialises the revocations of this account without blocking inserts that reference it.
+        .setLock('for_no_key_update')
         .where('account.id = :walletAccountId', { walletAccountId })
         .getOne();
       if (!owner) {
@@ -344,11 +345,12 @@ export class PasskeyService {
       const remaining = await manager.count(PasskeyCredential, {
         where: { walletAccountId, revokedAt: IsNull(), id: Not(fresh.id) },
       });
-      if (remaining === 0 && !confirmLast) {
-        throw walletError(409, 'LastCredential');
-      }
       const stampedAt = this.currentTime();
       await this.deleteUsableChallenge(manager, challenge.id, stampedAt);
+      if (remaining === 0 && !confirmLast) {
+        // The refusal commits the deleted challenge: it does not hold one of the account's live revoke challenges.
+        return null;
+      }
       await manager.update(
         PasskeyCredential,
         { id: credential.id },
@@ -363,6 +365,9 @@ export class PasskeyService {
       }
       return stampedAt;
     });
+    if (!revokedAt) {
+      throw walletError(409, 'LastCredential');
+    }
     return { revokedAt: revokedAt.toISOString() };
   }
 

@@ -7,6 +7,8 @@ module.exports = {
   testEnvironment: 'node',
   roots: ['<rootDir>/test'],
   testMatch: [
+    // Passkey revocation on Postgres (the passkey modules are covered by `npm test`, not here).
+    '<rootDir>/test/passkey/**/*.db-spec.ts',
     '<rootDir>/test/sync/**/*.spec.ts',
     '<rootDir>/test/sync/**/*.db-spec.ts',
     '<rootDir>/test/chain/**/*.spec.ts',
