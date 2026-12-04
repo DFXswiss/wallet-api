@@ -21,8 +21,17 @@ import {
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore, OutgoingRow } from '../../src/bitcoin/bitcoin-send.store';
 import { FINAL_SEQUENCE, RBF_SEQUENCE, serializeWithoutWitness } from '../../src/bitcoin/psbt-builder';
-import { parseRawTransaction } from '../../src/bitcoin/raw-transaction';
-import { isolatedConfig, p2wpkh, publicKey, walletCode, walletCodeAsync } from '../bitcoin-fixtures';
+import { p2wpkhSighashPreimage, parseRawTransaction } from '../../src/bitcoin/raw-transaction';
+import {
+  derSignature,
+  ecdsaSign,
+  isolatedConfig,
+  p2wpkh,
+  privateKey,
+  publicKey,
+  walletCode,
+  walletCodeAsync,
+} from '../bitcoin-fixtures';
 import {
   ACCOUNT,
   CHANGE,
@@ -591,6 +600,45 @@ describe('submit into the outbox', () => {
     await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex });
     for (const hex of bad) {
       expect(await code({ transactionHex: hex })).toEqual({ status: 400, code: 'TransactionNotSigned' });
+    }
+  });
+
+  it('refuses a signature that does not verify, queues nothing, and keeps the inputs only for the prepare', async () => {
+    const { service, store, payment, transactionHex } = await prepared();
+    const code = (hex: string) =>
+      walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex: hex }));
+    const psbt = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(payment.psbt, 'base64')));
+    const prevout = psbt.getInput(0).witnessUtxo as { script: Uint8Array; amount: bigint };
+    const preimage = p2wpkhSighashPreimage(
+      parseRawTransaction(Buffer.from(transactionHex, 'hex')),
+      0,
+      prevout.script,
+      prevout.amount,
+    );
+    const foreign = ecdsaSign(9, preimage);
+    const anyoneCanPay = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(payment.psbt, 'base64')));
+    anyoneCanPay.updateInput(0, { sighashType: btc.SigHash.ALL_ANYONECANPAY });
+    anyoneCanPay.signIdx(privateKey(1), 0, [btc.SigHash.ALL_ANYONECANPAY]);
+    anyoneCanPay.finalize();
+    const bad = [
+      // A DER-shaped junk signature next to the wallet's public key, which anyone can read from the chain.
+      rewitnessedHex(payment, (w) => (w[0][0] = Buffer.concat([derSignature(BigInt(1), BigInt(1)), Buffer.from([1])]))),
+      // A valid signature of the prepared payment by another key.
+      rewitnessedHex(payment, (w) => (w[0][0] = Buffer.concat([derSignature(foreign.r, foreign.s), Buffer.from([1])]))),
+      // A valid signature of the wallet's key with another sighash type.
+      Buffer.from(anyoneCanPay.extract()).toString('hex'),
+    ];
+    for (const hex of bad) {
+      expect(await code(hex)).toEqual({ status: 422, code: 'SignatureInvalid' });
+    }
+    expect(store.outbox.size).toBe(0);
+    expect(store.prepared.get(payment.prepareId)?.submittedAt).toBeNull();
+    // The prepared payment can still be submitted with the device's signature; a bad repeat stays refused.
+    await expect(
+      service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex }),
+    ).resolves.toMatchObject({ body: { status: 'broadcast', alreadySubmitted: false } });
+    for (const hex of bad) {
+      expect(await code(hex)).toEqual({ status: 422, code: 'SignatureInvalid' });
     }
   });
 

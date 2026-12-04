@@ -14,6 +14,7 @@ import {
   StoredFeeEstimates,
   WatchedStatus,
 } from '../../src/bitcoin/bitcoin-send.store';
+import { compareUtxos } from '../../src/bitcoin/coin-selection';
 import { isolatedConfig } from '../bitcoin-fixtures';
 import { PREVIOUS_TRANSACTIONS, RECEIVE, spendableUtxo } from '../bitcoin-service.fixtures';
 
@@ -31,6 +32,8 @@ export {
 } from '../bitcoin-service.fixtures';
 
 type MemoryPrepared = PreparedRow & { psbt: string; feeRate: number };
+/** An output as the sync service stores it; the size of its previous transaction is read with it. */
+type StoredOutput = Omit<SpendableOutput, 'previousBytes'>;
 type MemoryOutgoing = OutgoingRow & {
   blockchain: string;
   walletAccountId: string;
@@ -48,7 +51,7 @@ export class MemorySendStore {
   fees: StoredFeeEstimates | undefined = { estimates: { '1': 3, '6': 2, '144': 1 }, ageMs: 1_000 };
   /** Watched addresses and their status; unknown ones are added as `pending`. */
   readonly watched = new Map<string, WatchedStatus>();
-  readonly outputs: Array<SpendableOutput & { spentBy?: string }> = [];
+  readonly outputs: Array<StoredOutput & { spentBy?: string }> = [];
   readonly transactions = new Map<string, string>();
   readonly prepared = new Map<string, MemoryPrepared>();
   readonly outbox = new Map<string, MemoryOutgoing>();
@@ -62,7 +65,7 @@ export class MemorySendStore {
   };
 
   /** Funds `address` with a spendable output whose previous transaction is stored. */
-  fund(value: number, byte: string, address = RECEIVE, confirmed = true, vout = 0): SpendableOutput {
+  fund(value: number, byte: string, address = RECEIVE, confirmed = true, vout = 0): StoredOutput {
     const utxo = spendableUtxo(value, byte, address, confirmed, vout);
     const output = { txid: utxo.txid, vout, value, address, blockHeight: confirmed ? 100 : null };
     this.outputs.push(output);
@@ -72,7 +75,7 @@ export class MemorySendStore {
   }
 
   /** Adds an output of a stored previous transaction (hex) and marks its address synced. */
-  addOutput(rawHex: string, txid: string, vout: number, value: number, address: string): SpendableOutput {
+  addOutput(rawHex: string, txid: string, vout: number, value: number, address: string): StoredOutput {
     const output = { txid, vout, value, address, blockHeight: 100 };
     this.outputs.push(output);
     this.transactions.set(txid, rawHex);
@@ -172,10 +175,15 @@ class MemorySpendTransaction {
     return keys;
   }
 
-  async spendableOutputs(addresses: readonly string[]): Promise<SpendableOutput[]> {
+  async spendableOutputs(
+    addresses: readonly string[],
+    includeUnconfirmed: boolean,
+    limit: number,
+  ): Promise<SpendableOutput[]> {
     const reserved = this.reserved();
     return this.store.outputs
       .filter((output) => addresses.includes(output.address) && !output.spentBy)
+      .filter((output) => includeUnconfirmed || output.blockHeight !== null)
       .filter((output) => !reserved.has(`${output.txid}:${output.vout}`))
       .map((output) => ({
         txid: output.txid,
@@ -183,7 +191,11 @@ class MemorySpendTransaction {
         value: output.value,
         address: output.address,
         blockHeight: output.blockHeight,
-      }));
+        // As octet_length(raw_hex) / 2 of the SQL: 0 when the previous transaction is not stored.
+        previousBytes: Math.floor((this.store.transactions.get(output.txid) ?? '').length / 2),
+      }))
+      .sort((a, b) => compareUtxos({ ...a, confirmed: true }, { ...b, confirmed: true }))
+      .slice(0, limit);
   }
 
   async previousTransactions(txids: readonly string[]): Promise<Map<string, string>> {
