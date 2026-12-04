@@ -164,6 +164,23 @@ describe('selection within the bound in one pass', () => {
     expect(select(utxos, 70_000, 10_000)).toEqual({ status: 422, code: 'InsufficientFunds' });
   });
 
+  it('pays a fixed amount from light previous transactions when large outputs with heavy ones use up the bound', () => {
+    // Largest first, six 20,000-sat outputs of a 99.9 kB transaction take 599.4 kB and leave room for two light
+    // outputs only; the second pass takes the light ones first and pays with 5 heavy and 21 light outputs.
+    const heavy = Array.from({ length: 6 }, (_, vout) => ({ ...utxo('a', 20_000, 99_900), vout }));
+    const light = Array.from({ length: 100 }, (_, vout) => ({ ...utxo('b', 10_000, 225), vout }));
+    const { selection, oversized } = selectWithinPreviousBytes([...heavy, ...light], request(300_000));
+    expect(selection.inputs).toHaveLength(26);
+    expect(selection.inputs.filter((input) => input.value === 20_000)).toHaveLength(5);
+    expect(selection.amount).toBe(300_000);
+    expect(oversized).toBe(1);
+    // The 1,120,000 sats would pay 1,095,000, but the 1,100,000 sats that fit the bound cannot.
+    expect(walletCode(() => selectWithinPreviousBytes([...heavy, ...light], request(1_095_000)))).toEqual({
+      status: 422,
+      code: 'PsbtTooLarge',
+    });
+  });
+
   it('sends the maximum from the lightest previous transactions, larger value first among equals', () => {
     const utxos = [utxo('a', 30_000, 600), utxo('b', 20_000, 400), utxo('c', 10_000, 400), utxo('d', 5_000, 300)];
     expect(select(utxos, 'max')).toEqual({ inputs: ['b', 'd'], oversized: 2 });

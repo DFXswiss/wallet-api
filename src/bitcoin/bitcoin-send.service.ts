@@ -124,12 +124,14 @@ export type BudgetedUtxo = SelectableUtxo & { previousBytes: number };
 
 /**
  * Coin selection within the bound on the previous transactions the PSBT carries (`nonWitnessUtxo`, one copy per
- * input): one pass over the UTXOs keeps each one whose previous transaction fits the rest of `budget` and leaves out
+ * input): a pass over the UTXOs keeps each one whose previous transaction fits the rest of `budget` and leaves out
  * (`oversized`) each one that does not, then {@link selectCoins} runs once on the kept ones. `"max"` takes the lightest
- * previous transactions first, so it spends as many UTXOs as fit; a fixed amount goes largest value first, like the
- * selection, and counts only the UTXOs left out before its last input. UTXOs that are uneconomical at the fee rate are
- * never spent and use no budget. When the selection fails (422) after a UTXO was left out, the answer is 422
- * `PsbtTooLarge`. The work is one sort and one pass, whatever the UTXOs are.
+ * previous transactions first, so it spends as many UTXOs as fit. A fixed amount goes largest value first, like the
+ * selection; when that fails after a UTXO was left out (large UTXOs with heavy previous transactions can use up the
+ * budget), a second pass takes the lightest previous transactions first, so heavy transactions never keep light UTXOs
+ * from paying. A fixed amount counts only the UTXOs left out before its last input. UTXOs that are uneconomical at the
+ * fee rate are never spent and use no budget. When the last selection fails (422) after a UTXO was left out, the answer
+ * is 422 `PsbtTooLarge`. The work is at most two sorts, passes, and selections, whatever the UTXOs are.
  */
 export function selectWithinPreviousBytes(
   utxos: readonly BudgetedUtxo[],
@@ -137,30 +139,37 @@ export function selectWithinPreviousBytes(
   budget: number = MAX_PREVIOUS_TRANSACTIONS_BYTES,
 ): { selection: CoinSelection; oversized: number } {
   const economical = (utxo: SelectableUtxo) => utxo.value > P2WPKH_INPUT_VBYTES * request.feeRate;
+  const lightestFirst = (a: BudgetedUtxo, b: BudgetedUtxo) => a.previousBytes - b.previousBytes || compareUtxos(a, b);
   const max = request.amount === 'max';
-  const order = utxos
-    .filter(economical)
-    .sort(max ? (a, b) => a.previousBytes - b.previousBytes || compareUtxos(a, b) : compareUtxos);
-  const kept: SelectableUtxo[] = utxos.filter((utxo) => !economical(utxo));
-  const skipped: SelectableUtxo[] = [];
-  let remaining = budget;
-  for (const utxo of order) {
-    if (utxo.previousBytes <= remaining) {
-      remaining -= utxo.previousBytes;
-      kept.push(utxo);
-    } else {
-      skipped.push(utxo);
+
+  /** One pass in `compare` order and one selection; undefined when it fails (422) after a UTXO was left out. */
+  const attempt = (compare: (a: BudgetedUtxo, b: BudgetedUtxo) => number) => {
+    const kept: SelectableUtxo[] = utxos.filter((utxo) => !economical(utxo));
+    const skipped: SelectableUtxo[] = [];
+    let remaining = budget;
+    for (const utxo of utxos.filter(economical).sort(compare)) {
+      if (utxo.previousBytes <= remaining) {
+        remaining -= utxo.previousBytes;
+        kept.push(utxo);
+      } else {
+        skipped.push(utxo);
+      }
     }
-  }
-  let selection: CoinSelection;
-  try {
-    selection = selectCoins({ ...request, utxos: kept });
-  } catch (error) {
-    if (skipped.length > 0 && error instanceof HttpException && error.getStatus() === 422) {
-      throw walletError(422, 'PsbtTooLarge');
+    try {
+      return { selection: selectCoins({ ...request, utxos: kept }), skipped };
+    } catch (error) {
+      if (skipped.length > 0 && error instanceof HttpException && error.getStatus() === 422) {
+        return undefined;
+      }
+      throw error;
     }
-    throw error;
+  };
+
+  const result = (max ? undefined : attempt(compareUtxos)) ?? attempt(lightestFirst);
+  if (!result) {
+    throw walletError(422, 'PsbtTooLarge');
   }
+  const { selection, skipped } = result;
   const last = selection.inputs[selection.inputs.length - 1];
   const oversized = max ? skipped.length : skipped.filter((utxo) => compareUtxos(utxo, last) < 0).length;
   return { selection, oversized };

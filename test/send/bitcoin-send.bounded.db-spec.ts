@@ -19,7 +19,7 @@ import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 
 // Finding wallet-api:bitcoin-prepare:global-spend-lock-unbounded-work of the security audit of 2026-12-03: a wallet
 // address paid with thousands of outputs from large previous transactions made prepare re-run the selection once per
-// output it left out, under the spend lock of the blockchain. The selection is now one pass over at most
+// output it left out, under the spend lock of the blockchain. The selection is now at most two passes over at most
 // MAX_SPENDABLE_OUTPUTS_READ outputs, with the real service and store as role wallet_api.
 
 const REGTEST = 'BitcoinRegtest';
@@ -95,7 +95,7 @@ describe('prepare under the spend lock (Postgres, role wallet_api)', () => {
     );
   }
 
-  it('selects once over a bounded read when thousands of outputs come from large transactions', async () => {
+  it('selects at most twice over a bounded read when thousands of outputs come from large transactions', async () => {
     const raws = ['1', '2'].map(largeTransaction);
     expect(raws[0].length).toBeGreaterThan(90_000);
     for (const raw of raws) {
@@ -119,7 +119,8 @@ describe('prepare under the spend lock (Postgres, role wallet_api)', () => {
         { status: 422, code: 'PsbtTooLarge' },
       );
       const refusedMs = Date.now() - started;
-      expect(selections).toHaveBeenCalledTimes(1);
+      // Largest value first, then lightest previous transactions first: two selections.
+      expect(selections).toHaveBeenCalledTimes(2);
       expect(reads).toEqual([MAX_SPENDABLE_OUTPUTS_READ]);
 
       started = Date.now();
@@ -127,7 +128,7 @@ describe('prepare under the spend lock (Postgres, role wallet_api)', () => {
       const preparedMs = Date.now() - started;
       expect(prepared).toMatchObject({ amount: 50_000, oversizedUtxos: 0 });
       expect(prepared.inputs).toHaveLength(6);
-      expect(selections).toHaveBeenCalledTimes(2);
+      expect(selections).toHaveBeenCalledTimes(3);
 
       // Before the fix the refused prepare ran 5,900 selections (one per output left out) and took over 10 seconds.
       expect(refusedMs).toBeLessThan(2_000);
