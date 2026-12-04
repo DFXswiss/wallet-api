@@ -14,6 +14,7 @@ import {
   StoredFeeEstimates,
   WatchedStatus,
 } from '../../src/bitcoin/bitcoin-send.store';
+import { compareUtxos } from '../../src/bitcoin/coin-selection';
 import { isolatedConfig } from '../bitcoin-fixtures';
 import { PREVIOUS_TRANSACTIONS, RECEIVE, spendableUtxo } from '../bitcoin-service.fixtures';
 
@@ -31,6 +32,8 @@ export {
 } from '../bitcoin-service.fixtures';
 
 type MemoryPrepared = PreparedRow & { psbt: string; feeRate: number };
+/** An output as the sync service stores it; the size of its previous transaction is read with it. */
+type StoredOutput = Omit<SpendableOutput, 'previousBytes'>;
 type MemoryOutgoing = OutgoingRow & {
   blockchain: string;
   walletAccountId: string;
@@ -48,10 +51,13 @@ export class MemorySendStore {
   fees: StoredFeeEstimates | undefined = { estimates: { '1': 3, '6': 2, '144': 1 }, ageMs: 1_000 };
   /** Watched addresses and their status; unknown ones are added as `pending`. */
   readonly watched = new Map<string, WatchedStatus>();
-  readonly outputs: Array<SpendableOutput & { spentBy?: string }> = [];
+  readonly outputs: Array<StoredOutput & { spentBy?: string }> = [];
   readonly transactions = new Map<string, string>();
   readonly prepared = new Map<string, MemoryPrepared>();
+  /** Outgoing rows by an id of their own; several rows may have one txid. */
   readonly outbox = new Map<string, MemoryOutgoing>();
+  /** Addresses that belong to a wallet account (by descriptor or first request); others belong to the caller. */
+  readonly owners = new Map<string, string>();
   readonly notifications: string[] = [];
   readonly locks: Array<[string, string | null]> = [];
   sweeps = 0;
@@ -62,7 +68,7 @@ export class MemorySendStore {
   };
 
   /** Funds `address` with a spendable output whose previous transaction is stored. */
-  fund(value: number, byte: string, address = RECEIVE, confirmed = true, vout = 0): SpendableOutput {
+  fund(value: number, byte: string, address = RECEIVE, confirmed = true, vout = 0): StoredOutput {
     const utxo = spendableUtxo(value, byte, address, confirmed, vout);
     const output = { txid: utxo.txid, vout, value, address, blockHeight: confirmed ? 100 : null };
     this.outputs.push(output);
@@ -72,7 +78,7 @@ export class MemorySendStore {
   }
 
   /** Adds an output of a stored previous transaction (hex) and marks its address synced. */
-  addOutput(rawHex: string, txid: string, vout: number, value: number, address: string): SpendableOutput {
+  addOutput(rawHex: string, txid: string, vout: number, value: number, address: string): StoredOutput {
     const output = { txid, vout, value, address, blockHeight: 100 };
     this.outputs.push(output);
     this.transactions.set(txid, rawHex);
@@ -139,9 +145,22 @@ export class MemorySendStore {
     return work(new MemorySpendTransaction(this, blockchain) as unknown as SpendTransaction);
   }
 
-  async outgoing(blockchain: string, txid: string): Promise<OutgoingRow | undefined> {
-    const row = this.outbox.get(`${blockchain}:${txid}`);
-    return row ? { ...row } : undefined;
+  async foreignAddresses(_blockchain: string, walletAccountId: string, addresses: readonly string[]) {
+    return addresses.filter((address) => (this.owners.get(address) ?? walletAccountId) !== walletAccountId);
+  }
+
+  /** The outgoing row of a prepared payment, as the test sees it (not a copy). */
+  rowOf(prepareId: string): MemoryOutgoing | undefined {
+    return [...this.outbox.values()].find((row) => row.prepareId === prepareId);
+  }
+
+  async outgoingOfPrepare(
+    blockchain: string,
+    prepareId: string,
+    walletAccountId: string,
+  ): Promise<OutgoingRow | undefined> {
+    const row = this.rowOf(prepareId);
+    return row && row.blockchain === blockchain && row.walletAccountId === walletAccountId ? { ...row } : undefined;
   }
 
   async outgoingOfAccount(walletAccountId: string, blockchain: string): Promise<OutgoingRow[]> {
@@ -172,10 +191,15 @@ class MemorySpendTransaction {
     return keys;
   }
 
-  async spendableOutputs(addresses: readonly string[]): Promise<SpendableOutput[]> {
+  async spendableOutputs(
+    addresses: readonly string[],
+    includeUnconfirmed: boolean,
+    limit: number,
+  ): Promise<SpendableOutput[]> {
     const reserved = this.reserved();
     return this.store.outputs
       .filter((output) => addresses.includes(output.address) && !output.spentBy)
+      .filter((output) => includeUnconfirmed || output.blockHeight !== null)
       .filter((output) => !reserved.has(`${output.txid}:${output.vout}`))
       .map((output) => ({
         txid: output.txid,
@@ -183,7 +207,11 @@ class MemorySpendTransaction {
         value: output.value,
         address: output.address,
         blockHeight: output.blockHeight,
-      }));
+        // As octet_length(raw_hex) / 2 of the SQL: 0 when the previous transaction is not stored.
+        previousBytes: Math.floor((this.store.transactions.get(output.txid) ?? '').length / 2),
+      }))
+      .sort((a, b) => compareUtxos({ ...a, confirmed: true }, { ...b, confirmed: true }))
+      .slice(0, limit);
   }
 
   async previousTransactions(txids: readonly string[]): Promise<Map<string, string>> {
@@ -233,13 +261,13 @@ class MemorySpendTransaction {
   }
 
   async queue(outgoing: NewOutgoing): Promise<boolean> {
-    const key = `${outgoing.blockchain}:${outgoing.txid}`;
+    // Like the SQL: one row per prepared payment; another payment's row with the same txid does not count.
+    if (this.store.rowOf(outgoing.prepareId)) {
+      return false;
+    }
     const prepared = this.store.prepared.get(outgoing.prepareId) as MemoryPrepared;
     prepared.submittedAt = new Date(this.store.now());
     this.store.notifications.push(outgoing.blockchain);
-    if (this.store.outbox.has(key)) {
-      return false;
-    }
     const row: MemoryOutgoing = {
       blockchain: outgoing.blockchain,
       walletAccountId: outgoing.walletAccountId,
@@ -258,7 +286,7 @@ class MemorySpendTransaction {
       confirmedAt: null,
       blockHeight: null,
     };
-    this.store.outbox.set(key, row);
+    this.store.outbox.set(randomUUID(), row);
     this.store.onQueue(row);
     return true;
   }

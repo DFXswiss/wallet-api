@@ -8,6 +8,7 @@ import { descriptorChecksum } from '../../../src/bitcoin/chain/wallet-descriptor
 import { ElectrumClient, socketConnector } from '../../../src/sync/bitcoin/electrum-client';
 import { SyncDatabase } from '../../../src/sync/database';
 import { RunningSync, coreModule, startSync } from '../../../src/sync/sync-app';
+import { fixtureAccountKeySql } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { cli, cliJson, compose, fundedWallet, mine, send, waitFor } from './regtest-chain';
@@ -45,7 +46,8 @@ describe('Bitcoin sync against regtest (bitcoind + electrs)', () => {
     // Our checksum agrees with Bitcoin Core's.
     expect(descriptorChecksum(body)).toBe(info.checksum);
     [{ id: descriptorId }] = await source.query(
-      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor") VALUES ('BitcoinRegtest', $1) RETURNING "id"`,
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor", "account_key")
+       VALUES ('BitcoinRegtest', $1, ${fixtureAccountKeySql('$1')}) RETURNING "id"`,
       [`${body}#${info.checksum}`],
     );
     running = await startSync(
@@ -247,8 +249,14 @@ describe('Bitcoin sync against regtest (bitcoind + electrs)', () => {
       120_000,
     );
     expect(log.messages('warn')).toContain('Electrum connection lost');
-    expect(log.messages('info').filter((message) => message === 'Electrum connected').length).toBeGreaterThanOrEqual(2);
+    // Three connections (chain, addresses, probe), each connected again.
+    expect(log.messages('info').filter((message) => message === 'Electrum connected').length).toBeGreaterThanOrEqual(6);
     const health = await fetch(`http://127.0.0.1:${running.port}/metrics`);
-    expect(await health.text()).toMatch(/wallet_sync_electrum_connects_total\{blockchain="BitcoinRegtest"\} [2-9]/);
+    const text = await health.text();
+    for (const role of ['chain', 'addresses', 'probe']) {
+      expect(text).toMatch(
+        new RegExp(`wallet_sync_electrum_connects_total\\{blockchain="BitcoinRegtest",connection="${role}"\\} [2-9]`),
+      );
+    }
   });
 });

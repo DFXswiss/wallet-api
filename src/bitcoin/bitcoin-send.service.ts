@@ -8,6 +8,7 @@ import {
   MAX_LIVE_PREPARES,
   MAX_PREVIOUS_TRANSACTIONS_BYTES,
   MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+  MAX_SPENDABLE_OUTPUTS_READ,
   PREPARE_TTL_MS,
 } from './bitcoin-limits';
 import {
@@ -20,7 +21,17 @@ import {
 import { AMOUNT_PATTERN, BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } from './bitcoin-prepare.dto';
 import { BitcoinSendStore, OutgoingRow, PreparedRow, SpendTransaction, WatchedStatus } from './bitcoin-send.store';
 import { BitcoinOutgoingDto, BitcoinSubmitRequestDto, BitcoinSubmitResponseDto } from './bitcoin-submit.dto';
-import { CoinSelection, CoinSelectionRequest, MAX_MONEY_SATS, SelectableUtxo, selectCoins } from './coin-selection';
+import {
+  CoinSelection,
+  CoinSelectionRequest,
+  MAX_INPUTS,
+  MAX_MONEY_SATS,
+  P2WPKH_INPUT_VBYTES,
+  SelectableUtxo,
+  compareUtxos,
+  estimateVsize,
+  selectCoins,
+} from './coin-selection';
 import { FEE_RATE_CHOICES, FeeRates, MAX_FEE_RATE_SAT_PER_VB, feeRatesFromEstimates } from './fee-estimates';
 import { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS } from './chain/chain-account';
 import { chainNetwork } from './chain/chain-networks';
@@ -28,7 +39,9 @@ import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from './psbt-build
 import {
   MAX_PREVIOUS_TRANSACTION_BYTES,
   ParsedTransaction,
+  PreparedPrevout,
   extractFromPsbt,
+  hasValidP2wpkhSignatures,
   isSignedP2wpkh,
   outpointKey,
   parseRawTransaction,
@@ -50,6 +63,7 @@ export const RETRY_LATER_CODES: ReadonlySet<string> = new Set([
   'AccountSyncPending',
   'ChainSyncStale',
   'FeeEstimatesStale',
+  'SpendLockBusy',
 ]);
 
 /** Outgoing transactions that became final within this time stay in the account view. */
@@ -107,6 +121,128 @@ export function storedEstimates(estimates: unknown): Map<number, number> {
     }
   }
   return parsed;
+}
+
+/** A UTXO with the bytes of its stored previous transaction (without witness; 0 when it is not stored). */
+export type BudgetedUtxo = SelectableUtxo & { previousBytes: number };
+
+/**
+ * The UTXOs a fixed amount leaves out, by the rule prepare always had: select largest value first; while the previous
+ * transactions of the selected inputs exceed `budget`, leave out the selected input with the largest one (the first
+ * of equals) and select again. Selecting again only extends the selection with the next UTXOs in value order (the
+ * inputs before it could not pay without the one left out), so this keeps the selection and its byte sum and walks
+ * the UTXOs once: at most `ordered.length` additions and as many removals, each removal a scan of at most
+ * {@link MAX_INPUTS} selected inputs. `ordered` holds the economical UTXOs in the order of {@link selectCoins}. When
+ * the UTXOs run out or the selection would need more than MAX_INPUTS inputs, the UTXOs left out so far are answered
+ * and the selection gives its own answer.
+ */
+function leftOutByLargestPrevious(
+  ordered: readonly BudgetedUtxo[],
+  request: Omit<CoinSelectionRequest, 'utxos'> & { amount: number },
+  budget: number,
+): Set<SelectableUtxo> {
+  const leftOut = new Set<SelectableUtxo>();
+  if (request.amount < request.destinationDust) {
+    // The selection refuses the amount before it selects anything.
+    return leftOut;
+  }
+  const selected: BudgetedUtxo[] = [];
+  let next = 0;
+  let total = 0;
+  let bytes = 0;
+  for (;;) {
+    while (
+      total <
+      request.amount + estimateVsize(selected.length, [request.destinationScriptLength]) * request.feeRate
+    ) {
+      if (next === ordered.length || selected.length === MAX_INPUTS) {
+        return leftOut;
+      }
+      const utxo = ordered[next++];
+      selected.push(utxo);
+      total += utxo.value;
+      bytes += utxo.previousBytes;
+    }
+    if (bytes <= budget) {
+      return leftOut;
+    }
+    let heaviest = 0;
+    for (let index = 1; index < selected.length; index++) {
+      if (selected[index].previousBytes > selected[heaviest].previousBytes) {
+        heaviest = index;
+      }
+    }
+    const [removed] = selected.splice(heaviest, 1);
+    leftOut.add(removed);
+    total -= removed.value;
+    bytes -= removed.previousBytes;
+  }
+}
+
+/** The UTXOs one pass, lightest previous transaction first, leaves out because they do not fit the rest of `budget`. */
+function leftOutByLightestFirst(ordered: readonly BudgetedUtxo[], budget: number): Set<SelectableUtxo> {
+  const leftOut = new Set<SelectableUtxo>();
+  let remaining = budget;
+  for (const utxo of [...ordered].sort((a, b) => a.previousBytes - b.previousBytes || compareUtxos(a, b))) {
+    if (utxo.previousBytes <= remaining) {
+      remaining -= utxo.previousBytes;
+    } else {
+      leftOut.add(utxo);
+    }
+  }
+  return leftOut;
+}
+
+/**
+ * Coin selection within the bound on the previous transactions the PSBT carries (`nonWitnessUtxo`, one copy per
+ * input), with bounded work: {@link selectCoins} runs at most twice, on the UTXOs that are not left out (`oversized`).
+ *
+ * - A fixed amount first leaves out what prepare always left out (largest previous transaction of the selection first,
+ *   {@link leftOutByLargestPrevious}), in one walk instead of one selection per UTXO left out, so it pays whenever
+ *   that rule paid, with the same inputs. When that selection fails after a UTXO was left out, one pass that keeps the
+ *   lightest previous transactions first ({@link leftOutByLightestFirst}) gives a second chance; the inputs of a
+ *   payment then count only the UTXOs left out before its last input.
+ * - `"max"` makes the lightest-first pass only, so it spends as many UTXOs as fit.
+ *
+ * UTXOs that are uneconomical at the fee rate are never spent and use no budget. When the last selection fails (422)
+ * after a UTXO was left out, the answer is 422 `PsbtTooLarge`.
+ */
+export function selectWithinPreviousBytes(
+  utxos: readonly BudgetedUtxo[],
+  request: Omit<CoinSelectionRequest, 'utxos'>,
+  budget: number = MAX_PREVIOUS_TRANSACTIONS_BYTES,
+): { selection: CoinSelection; oversized: number } {
+  const ordered = utxos.filter((utxo) => utxo.value > P2WPKH_INPUT_VBYTES * request.feeRate).sort(compareUtxos);
+
+  /** One selection without `leftOut`; undefined when it fails (422) after a UTXO was left out. */
+  const attempt = (leftOut: Set<SelectableUtxo>) => {
+    try {
+      return selectCoins({ ...request, utxos: utxos.filter((utxo) => !leftOut.has(utxo)) });
+    } catch (error) {
+      if (leftOut.size > 0 && error instanceof HttpException && error.getStatus() === 422) {
+        return undefined;
+      }
+      throw error;
+    }
+  };
+
+  const amount = request.amount;
+  if (amount !== 'max') {
+    const largest = leftOutByLargestPrevious(ordered, { ...request, amount }, budget);
+    const selection = attempt(largest);
+    if (selection) {
+      return { selection, oversized: largest.size };
+    }
+  }
+  const lightest = leftOutByLightestFirst(ordered, budget);
+  const selection = attempt(lightest);
+  if (!selection) {
+    throw walletError(422, 'PsbtTooLarge');
+  }
+  const last = selection.inputs[selection.inputs.length - 1];
+  const oversized =
+    amount === 'max' ? lightest.size : [...lightest].filter((utxo) => compareUtxos(utxo, last) < 0).length;
+  return { selection, oversized };
 }
 
 function iso(value: Date | null): string | null {
@@ -184,22 +320,30 @@ export class BitcoinSendService {
 
     const scripts = new Map(wallet.map((decoded) => [decoded.address, decoded.script]));
     return this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
-      const utxos = (await tx.spendableOutputs([...scripts.keys()]))
-        .map((output): SelectableUtxo => ({
-          txid: output.txid,
-          vout: output.vout,
-          value: output.value,
-          address: output.address,
-          confirmed: output.blockHeight !== null,
-        }))
-        .filter((utxo) => includeUnconfirmed || utxo.confirmed);
+      const utxos = (
+        await tx.spendableOutputs([...scripts.keys()], includeUnconfirmed, MAX_SPENDABLE_OUTPUTS_READ)
+      ).map((output): BudgetedUtxo => ({
+        txid: output.txid,
+        vout: output.vout,
+        value: output.value,
+        address: output.address,
+        confirmed: output.blockHeight !== null,
+        previousBytes: output.previousBytes,
+      }));
 
-      const { selection, spent, previous, oversized } = await this.selectWithinPsbtBound(tx, utxos, scripts, {
+      const { selection, oversized } = selectWithinPreviousBytes(utxos, {
         amount,
         feeRate,
         destinationScriptLength: destination.script.length,
         destinationDust: DUST_THRESHOLD[destination.type],
       });
+      const spent: SpentInput[] = selection.inputs.map(({ txid, vout, value, address }) => ({
+        txid,
+        vout,
+        value,
+        script: scripts.get(address) as Uint8Array,
+      }));
+      const previous = await this.readPreviousTransactions(tx, spent);
 
       const outputs: Array<BitcoinPreparedOutput & { script: Uint8Array }> = [
         { address: destination.address, value: selection.amount, kind: 'destination', script: destination.script },
@@ -309,16 +453,24 @@ export class BitcoinSendService {
     // The txid commits to no witness data, so an unsigned or badly signed body has the prepared txid too. The
     // signature shape is checked before the idempotent answer: only a fully signed spend of the prepared inputs is
     // ever queued or confirmed as submitted.
-    const prevoutScripts = new Map(
+    const prevouts = new Map<string, PreparedPrevout>(
       record.inputs.map((input) => [
         outpointKey(input.txid, input.vout),
-        decodeWalletAddress(network, input.address).script,
+        { script: decodeWalletAddress(network, input.address).script, value: input.value },
       ]),
     );
+    const prevoutScripts = new Map([...prevouts].map(([key, prevout]) => [key, prevout.script]));
     if (!isSignedP2wpkh(tx, prevoutScripts)) {
       throw walletError(400, 'TransactionNotSigned');
     }
-    const known = await this.store.outgoing(blockchain, record.txid);
+    // A signature the node would refuse must not be queued: the row would keep the inputs reserved while the
+    // broadcaster tries it again for a day.
+    if (!hasValidP2wpkhSignatures(tx, prevouts)) {
+      throw walletError(422, 'SignatureInvalid');
+    }
+    // Only this prepared payment's own row answers: a row of another payment (another account's, or a final one of
+    // the same transaction) neither answers this submit nor keeps it from being queued.
+    const known = await this.store.outgoingOfPrepare(blockchain, record.id, walletAccountId);
     if (known) {
       return this.answer(blockchain, record, true);
     }
@@ -374,7 +526,7 @@ export class BitcoinSendService {
 
   /** Waits for the broadcaster's first result, then maps the row to the answer of submit. */
   private async answer(blockchain: string, record: PreparedRow, alreadySubmitted: boolean): Promise<SubmitResult> {
-    const row = await this.waitForResult(blockchain, record.txid);
+    const row = await this.waitForResult(blockchain, record);
     const status = row?.status ?? 'queued';
     if (status === 'rejected') {
       throw walletError(422, 'BroadcastRejected');
@@ -389,13 +541,13 @@ export class BitcoinSendService {
   }
 
   /**
-   * Reads the outgoing row until the broadcaster has tried it once (or it is final), at most for the wait time. The
-   * row of a transaction that is still queued after that is answered as it is.
+   * Reads the prepared payment's outgoing row until the broadcaster has tried it once (or it is final), at most for
+   * the wait time. The row of a transaction that is still queued after that is answered as it is.
    */
-  private async waitForResult(blockchain: string, txid: string): Promise<OutgoingRow | undefined> {
+  private async waitForResult(blockchain: string, record: PreparedRow): Promise<OutgoingRow | undefined> {
     const deadline = Date.now() + this.timing.waitMs;
     for (;;) {
-      const row = await this.store.outgoing(blockchain, txid);
+      const row = await this.store.outgoingOfPrepare(blockchain, record.id, record.walletAccountId);
       if (!row || row.status !== 'queued' || row.attempts > 0 || Date.now() >= deadline) {
         return row;
       }
@@ -416,8 +568,11 @@ export class BitcoinSendService {
   }
 
   /**
-   * Asks the sync service to watch the spending addresses and the change address, and answers 409
-   * `AccountSyncPending` while a spending address is not synced (new, rolled back, or failed last time).
+   * Asks the sync service to watch the spending addresses and the change address, answers 403 `AddressNotOwned` when
+   * a spending address belongs to another wallet account (`BitcoinSendStore.foreignAddresses`), and 409
+   * `AccountSyncPending` while a spending address is not synced (new, rolled back, or failed last time). The ownership
+   * is checked after the watch request, so an address no account asked for before becomes this account's and is
+   * answered as pending, like before.
    */
   private async assertAddressesSynced(
     blockchain: string,
@@ -434,6 +589,9 @@ export class BitcoinSendService {
     if (!statuses) {
       throw walletError(409, 'TooManyAddresses');
     }
+    if ((await this.store.foreignAddresses(blockchain, walletAccountId, addresses)).length > 0) {
+      throw walletError(403, 'AddressNotOwned');
+    }
     const synced = (address: string) => (statuses.get(address) as WatchedStatus) === 'synced';
     if (!addresses.every(synced)) {
       throw walletError(409, 'AccountSyncPending');
@@ -441,64 +599,16 @@ export class BitcoinSendService {
   }
 
   /**
-   * Selects the inputs and reads their previous transactions (stored by the sync service, without witness) for the
-   * PSBT's `nonWitnessUtxo`. The PSBT holds a copy of a previous transaction for every input that spends it, and these
-   * copies may add up to {@link MAX_PREVIOUS_TRANSACTIONS_BYTES}; while they add up to more, the input with the largest
-   * previous transaction is left out (`oversized`) and the selection runs again. When the remaining outputs cannot pay
-   * the request, the prepare answers 422 `PsbtTooLarge` instead of the selection's own answer.
-   */
-  private async selectWithinPsbtBound(
-    tx: SpendTransaction,
-    utxos: SelectableUtxo[],
-    scripts: Map<string, Uint8Array>,
-    request: Omit<CoinSelectionRequest, 'utxos'>,
-  ): Promise<{ selection: CoinSelection; spent: SpentInput[]; previous: PreviousTransactions; oversized: number }> {
-    const previous: PreviousTransactions = new Map();
-    const excluded = new Set<string>();
-    for (;;) {
-      let selection: CoinSelection;
-      try {
-        selection = selectCoins({
-          ...request,
-          utxos: utxos.filter((utxo) => !excluded.has(outpointKey(utxo.txid, utxo.vout))),
-        });
-      } catch (error) {
-        if (excluded.size > 0 && error instanceof HttpException && error.getStatus() === 422) {
-          throw walletError(422, 'PsbtTooLarge');
-        }
-        throw error;
-      }
-      const spent = selection.inputs.map(({ txid, vout, value, address }) => ({
-        txid,
-        vout,
-        value,
-        script: scripts.get(address) as Uint8Array,
-      }));
-      await this.readPreviousTransactions(tx, spent, previous);
-      const size = (input: SpentInput) => (previous.get(input.txid) as ParsedTransaction).withoutWitness.length;
-      const embedded = spent.reduce((sum, input) => sum + size(input), 0);
-      if (embedded <= MAX_PREVIOUS_TRANSACTIONS_BYTES) {
-        return { selection, spent, previous, oversized: excluded.size };
-      }
-      const heaviest = spent.reduce((largest, input) => (size(input) > size(largest) ? input : largest));
-      excluded.add(outpointKey(heaviest.txid, heaviest.vout));
-    }
-  }
-
-  /**
-   * Reads every previous transaction of `inputs` that is not in `previous` yet from `btc_transaction`. Each must be
-   * stored, parse with the requested txid, and pay exactly the output's value to the wallet address's script at
-   * `vout`. Anything else means the sync service is in the middle of an update (a reorg, a replaced transaction): 409
+   * Reads the previous transactions of the selected `inputs` from `btc_transaction`, each once. Each must be stored,
+   * parse with the requested txid, and pay exactly the output's value to the wallet address's script at `vout`.
+   * Anything else means the sync service is in the middle of an update (a reorg, a replaced transaction): 409
    * `AccountSyncPending`, and the client tries again.
    */
-  private async readPreviousTransactions(
-    tx: SpendTransaction,
-    inputs: SpentInput[],
-    previous: PreviousTransactions,
-  ): Promise<void> {
-    const missing = [...new Set(inputs.map((input) => input.txid))].filter((txid) => !previous.has(txid));
-    const stored = missing.length > 0 ? await tx.previousTransactions(missing) : new Map<string, string>();
-    for (const txid of missing) {
+  private async readPreviousTransactions(tx: SpendTransaction, inputs: SpentInput[]): Promise<PreviousTransactions> {
+    const previous: PreviousTransactions = new Map();
+    const txids = [...new Set(inputs.map((input) => input.txid))];
+    const stored = await tx.previousTransactions(txids);
+    for (const txid of txids) {
       const hex = stored.get(txid);
       let parsed: ParsedTransaction | undefined;
       try {
@@ -518,6 +628,7 @@ export class BitcoinSendService {
         throw walletError(409, 'AccountSyncPending');
       }
     }
+    return previous;
   }
 
   private async resolveFeeRate(network: BitcoinNetwork, dto: BitcoinPrepareRequestDto): Promise<number> {

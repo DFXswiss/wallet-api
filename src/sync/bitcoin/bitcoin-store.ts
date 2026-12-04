@@ -1,5 +1,6 @@
 import type { Queryable, SyncDatabase } from '../database';
 import { errorText } from '../job-state.store';
+import { ElectrumTimeoutError } from './electrum-client';
 
 export type StoredBlock = { height: number; hash: string; time: Date };
 
@@ -9,7 +10,23 @@ export type WatchedAddress = {
   status: 'pending' | 'synced' | 'error';
   electrumStatus: string | null;
   descriptorId: string | null;
+  syncedAt: Date | null;
 };
+
+/**
+ * The first pause of an address the server refused (`QUARANTINE_MIN_SECONDS`) or did not answer in time
+ * (`QUARANTINE_TIMEOUT_SECONDS`: a timeout costs a whole request timeout and closes the connection); it doubles with
+ * every further failure up to `QUARANTINE_MAX_SECONDS`.
+ */
+export const QUARANTINE_MIN_SECONDS = 60;
+export const QUARANTINE_TIMEOUT_SECONDS = 3_600;
+export const QUARANTINE_MAX_SECONDS = 86_400;
+
+/**
+ * A confirmed address: synced at least once, its subscription taken by the server since its last failure, and not sent
+ * back to probation. Only these are subscribed.
+ */
+const CONFIRMED = `"synced_at" IS NOT NULL AND "failed_attempts" = 0 AND "status" <> 'error'`;
 
 export type DescriptorRow = {
   id: string;
@@ -130,8 +147,9 @@ export class BitcoinStore {
 
   /**
    * Rolls back everything above `forkHeight` in one transaction: the blocks go, transactions above it are back in the
-   * mempool until the chain shows them again, and every address with such a transaction is synced again. Answers the
-   * number of addresses marked for a new sync.
+   * mempool until the chain shows them again, and every address with such a transaction is synced again (one in
+   * quarantine or back on probation keeps that state and is read by the probe). Answers the number of addresses
+   * affected.
    */
   async rollback(forkHeight: number): Promise<number> {
     return this.db.transaction(async (tx) => {
@@ -156,8 +174,11 @@ export class BitcoinStore {
         `UPDATE "btc_utxo" SET "block_height" = NULL WHERE "blockchain" = $1 AND "block_height" > $2`,
         params,
       );
+      // An address in quarantine or back on probation (`error`) keeps that state: its pause, its failures, and its
+      // probe read stay as they were; the probe reads it again in full anyway.
       await tx.query(
-        `UPDATE "btc_watched_address" SET "status" = 'pending', "electrum_status" = NULL
+        `UPDATE "btc_watched_address"
+         SET "status" = CASE WHEN "status" = 'error' THEN 'error' ELSE 'pending' END, "electrum_status" = NULL
          WHERE "blockchain" = $1 AND "address" = ANY($2::text[])`,
         [this.blockchain, affected.map((row) => row.address)],
       );
@@ -236,28 +257,43 @@ export class BitcoinStore {
     ]);
   }
 
-  private async addresses(where: string, params: readonly unknown[]): Promise<WatchedAddress[]> {
+  private async addresses(where: string, order: string, params: readonly unknown[]): Promise<WatchedAddress[]> {
     return this.db.query<WatchedAddress>(
-      `SELECT "address", "scripthash", "status", "electrum_status" AS "electrumStatus", "descriptor_id" AS "descriptorId"
-       FROM "btc_watched_address" WHERE "blockchain" = $1 AND (${where}) ORDER BY "first_requested_at", "address"`,
+      `SELECT "address", "scripthash", "status", "electrum_status" AS "electrumStatus", "descriptor_id" AS "descriptorId",
+         "synced_at" AS "syncedAt"
+       FROM "btc_watched_address" WHERE "blockchain" = $1 AND (${where}) ORDER BY ${order}`,
       [this.blockchain, ...params],
     );
   }
 
-  allAddresses(): Promise<WatchedAddress[]> {
-    return this.addresses('true', []);
+  /** Every confirmed address, the longest unsynced first. */
+  confirmedAddresses(): Promise<WatchedAddress[]> {
+    return this.addresses(CONFIRMED, `"synced_at", "address"`, []);
+  }
+
+  /** Confirmed addresses that need a sync again (rolled back), the longest unsynced first. */
+  pendingConfirmedAddresses(): Promise<WatchedAddress[]> {
+    return this.addresses(`${CONFIRMED} AND "status" <> 'synced'`, `"synced_at", "address"`, []);
+  }
+
+  /** The confirmed addresses with these scripthashes (a notification of another one is ignored). */
+  addressesByScripthash(scripthashes: readonly string[]): Promise<WatchedAddress[]> {
+    return this.addresses(`${CONFIRMED} AND "scripthash" = ANY($2::text[])`, `"synced_at", "address"`, [scripthashes]);
   }
 
   /**
-   * Addresses that need a sync: new, rolled back, or failed last time (tried again on every run). An address refused as
-   * no address of this network (`error` without scripthash) is not tried again; it stays visible as an error.
+   * Addresses on probation, at most `limit`: never synced, or failed and out of their quarantine. Derived addresses of
+   * descriptors first, then the ones that never failed, then the most recently requested. An address refused as no
+   * address of this network (`error` without scripthash) is not tried again; it stays visible as an error.
    */
-  pendingAddresses(): Promise<WatchedAddress[]> {
-    return this.addresses(`"status" <> 'synced' AND NOT ("status" = 'error' AND "scripthash" IS NULL)`, []);
-  }
-
-  addressesByScripthash(scripthashes: readonly string[]): Promise<WatchedAddress[]> {
-    return this.addresses(`"scripthash" = ANY($2::text[])`, [scripthashes]);
+  probationAddresses(limit: number): Promise<WatchedAddress[]> {
+    return this.addresses(
+      `NOT (${CONFIRMED}) AND NOT ("status" = 'error' AND "scripthash" IS NULL)
+         AND ("next_retry_at" IS NULL OR "next_retry_at" <= now())`,
+      `"descriptor_id" IS NULL, "failed_attempts", "last_requested_at" DESC NULLS LAST, "first_requested_at", "address"
+       LIMIT $2`,
+      [limit],
+    );
   }
 
   async countAddresses(): Promise<number> {
@@ -266,6 +302,55 @@ export class BitcoinStore {
       [this.blockchain],
     );
     return Number(row.count);
+  }
+
+  /**
+   * Addresses whose last sync or subscription failed (`error` with a scripthash): in quarantine until `next_retry_at`,
+   * or back on probation until a probe reads them. A row that is no address of the network (no scripthash) is not one.
+   */
+  async countFailing(): Promise<number> {
+    const [row] = await this.db.query<{ count: string }>(
+      `SELECT count(*) AS "count" FROM "btc_watched_address"
+       WHERE "blockchain" = $1 AND "status" = 'error' AND "scripthash" IS NOT NULL`,
+      [this.blockchain],
+    );
+    return Number(row.count);
+  }
+
+  /**
+   * Records a failed sync or subscription of the address with this scripthash and puts it into quarantine: it is not
+   * watched or synced again before `next_retry_at`, which starts at `QUARANTINE_TIMEOUT_SECONDS` after a timeout and
+   * at `QUARANTINE_MIN_SECONDS` otherwise, and doubles with every further failure up to `QUARANTINE_MAX_SECONDS`. A
+   * successful sync ends the pause; the failures count until the server takes the address's subscription (`confirm`).
+   */
+  async quarantine(scripthash: string, error: unknown): Promise<void> {
+    const first = error instanceof ElectrumTimeoutError ? QUARANTINE_TIMEOUT_SECONDS : QUARANTINE_MIN_SECONDS;
+    await this.db.query(
+      `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $3,
+         "failed_attempts" = "failed_attempts" + 1,
+         "next_retry_at" = now() + make_interval(secs => LEAST($4 * power(2, LEAST("failed_attempts", 20)), $5))
+       WHERE "blockchain" = $1 AND "scripthash" = $2`,
+      [this.blockchain, scripthash, errorText(error), first, QUARANTINE_MAX_SECONDS],
+    );
+  }
+
+  /**
+   * Sends a confirmed address back to probation without counting a failure: its subscription failed among others,
+   * so the failure may not be its own. The probe reads it alone and decides.
+   */
+  async demote(scripthash: string, error: unknown): Promise<void> {
+    await this.db.query(
+      `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $3 WHERE "blockchain" = $1 AND "scripthash" = $2`,
+      [this.blockchain, scripthash, errorText(error)],
+    );
+  }
+
+  /** The server took the subscription of a synced address: its failures are over. */
+  async confirm(scripthash: string): Promise<void> {
+    await this.db.query(
+      `UPDATE "btc_watched_address" SET "failed_attempts" = 0 WHERE "blockchain" = $1 AND "scripthash" = $2`,
+      [this.blockchain, scripthash],
+    );
   }
 
   async setScripthash(address: string, scripthash: string): Promise<void> {
@@ -294,47 +379,59 @@ export class BitcoinStore {
   /**
    * Writes the result of one address sync in one transaction: its transactions, its rows of
    * `btc_address_transaction` and `btc_utxo` (rows that are gone are deleted; a mempool transaction that no watched
-   * address shows any more is marked dropped), and its status and balances.
+   * address shows any more is marked dropped), and its status and balances; a quarantine pause ends. Each table is written
+   * with one statement for all rows (the txids of a sync are distinct, and so are its outpoints).
    */
   async saveAddressSync(sync: AddressSync): Promise<void> {
     const { address } = sync;
+    const transactions = sync.transactions;
     await this.db.transaction(async (tx) => {
-      for (const row of sync.transactions) {
-        await tx.query(
-          `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "block_hash", "block_time",
-             "fee", "vsize", "status", "synced_at")
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
-           ON CONFLICT ("blockchain", "txid") DO UPDATE SET "block_height" = $4, "block_hash" = $5, "block_time" = $6,
-             "fee" = COALESCE($7, "btc_transaction"."fee"), "status" = $9, "synced_at" = now()`,
-          [
-            this.blockchain,
-            row.txid,
-            row.rawHex,
-            row.blockHeight,
-            row.blockHash,
-            row.blockTime,
-            big(row.fee),
-            row.vsize,
-            row.blockHeight === null ? 'mempool' : 'confirmed',
-          ],
-        );
-      }
+      await tx.query(
+        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "block_hash", "block_time",
+           "fee", "vsize", "status", "synced_at")
+         SELECT $1, t."txid", t."raw_hex", t."block_height", t."block_hash", t."block_time", t."fee", t."vsize",
+           CASE WHEN t."block_height" IS NULL THEN 'mempool' ELSE 'confirmed' END, now()
+         FROM unnest($2::text[], $3::text[], $4::int[], $5::text[], $6::timestamptz[], $7::bigint[], $8::int[])
+           AS t("txid", "raw_hex", "block_height", "block_hash", "block_time", "fee", "vsize")
+         ON CONFLICT ("blockchain", "txid") DO UPDATE SET "block_height" = EXCLUDED."block_height",
+           "block_hash" = EXCLUDED."block_hash", "block_time" = EXCLUDED."block_time",
+           "fee" = COALESCE(EXCLUDED."fee", "btc_transaction"."fee"), "status" = EXCLUDED."status", "synced_at" = now()`,
+        [
+          this.blockchain,
+          transactions.map((row) => row.txid),
+          transactions.map((row) => row.rawHex),
+          transactions.map((row) => row.blockHeight),
+          transactions.map((row) => row.blockHash),
+          transactions.map((row) => row.blockTime),
+          transactions.map((row) => big(row.fee)),
+          transactions.map((row) => row.vsize),
+        ],
+      );
       const current = sync.addressTransactions.map((row) => row.txid);
       const removed = await tx.query<{ txid: string }>(
         `DELETE FROM "btc_address_transaction"
          WHERE "blockchain" = $1 AND "address" = $2 AND NOT ("txid" = ANY($3::text[])) RETURNING "txid"`,
         [this.blockchain, address, current],
       );
-      for (const row of sync.addressTransactions) {
-        await tx.query(
-          `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height",
-             "block_time")
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
-           ON CONFLICT ("blockchain", "address", "txid") DO UPDATE SET "received" = $4, "sent" = $5,
-             "block_height" = $6, "block_time" = $7`,
-          [this.blockchain, address, row.txid, big(row.received), big(row.sent), row.blockHeight, row.blockTime],
-        );
-      }
+      const flows = sync.addressTransactions;
+      await tx.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height",
+           "block_time")
+         SELECT $1, $2, t."txid", t."received", t."sent", t."block_height", t."block_time"
+         FROM unnest($3::text[], $4::bigint[], $5::bigint[], $6::int[], $7::timestamptz[])
+           AS t("txid", "received", "sent", "block_height", "block_time")
+         ON CONFLICT ("blockchain", "address", "txid") DO UPDATE SET "received" = EXCLUDED."received",
+           "sent" = EXCLUDED."sent", "block_height" = EXCLUDED."block_height", "block_time" = EXCLUDED."block_time"`,
+        [
+          this.blockchain,
+          address,
+          current,
+          flows.map((row) => big(row.received)),
+          flows.map((row) => big(row.sent)),
+          flows.map((row) => row.blockHeight),
+          flows.map((row) => row.blockTime),
+        ],
+      );
       if (removed.length > 0) {
         await tx.query(
           `UPDATE "btc_transaction" t SET "status" = 'dropped', "synced_at" = now()
@@ -350,19 +447,31 @@ export class BitcoinStore {
            AND NOT ("txid" || ':' || "vout" = ANY($3::text[]))`,
         [this.blockchain, address, outpoints],
       );
-      for (const row of sync.utxos) {
-        await tx.query(
-          `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height",
-             "spent_by_txid", "synced_at")
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
-           ON CONFLICT ("blockchain", "txid", "vout") DO UPDATE SET "address" = $4, "value" = $5, "script" = $6,
-             "block_height" = $7, "spent_by_txid" = $8, "synced_at" = now()`,
-          [this.blockchain, row.txid, row.vout, address, big(row.value), row.script, row.blockHeight, row.spentByTxid],
-        );
-      }
+      const utxos = sync.utxos;
+      await tx.query(
+        `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height",
+           "spent_by_txid", "synced_at")
+         SELECT $1, t."txid", t."vout", $2, t."value", t."script", t."block_height", t."spent_by_txid", now()
+         FROM unnest($3::text[], $4::int[], $5::bigint[], $6::text[], $7::int[], $8::text[])
+           AS t("txid", "vout", "value", "script", "block_height", "spent_by_txid")
+         ON CONFLICT ("blockchain", "txid", "vout") DO UPDATE SET "address" = EXCLUDED."address",
+           "value" = EXCLUDED."value", "script" = EXCLUDED."script", "block_height" = EXCLUDED."block_height",
+           "spent_by_txid" = EXCLUDED."spent_by_txid", "synced_at" = now()`,
+        [
+          this.blockchain,
+          address,
+          utxos.map((row) => row.txid),
+          utxos.map((row) => row.vout),
+          utxos.map((row) => big(row.value)),
+          utxos.map((row) => row.script),
+          utxos.map((row) => row.blockHeight),
+          utxos.map((row) => row.spentByTxid),
+        ],
+      );
       await tx.query(
         `UPDATE "btc_watched_address" SET "electrum_status" = $3, "synced_at" = now(), "synced_tip_height" = $4,
-           "confirmed_balance" = $5, "unconfirmed_balance" = $6, "status" = 'synced', "last_error" = NULL
+           "confirmed_balance" = $5, "unconfirmed_balance" = $6, "status" = 'synced', "last_error" = NULL,
+           "next_retry_at" = NULL
          WHERE "blockchain" = $1 AND "address" = $2`,
         [
           this.blockchain,

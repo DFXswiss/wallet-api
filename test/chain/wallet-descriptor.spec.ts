@@ -1,6 +1,11 @@
 import { HDKey } from '@scure/bip32';
 import { BITCOIN_NETWORKS } from '../../src/bitcoin/bitcoin-network';
-import { descriptorChecksum, deriveAddress, parseWalletDescriptor } from '../../src/bitcoin/chain/wallet-descriptor';
+import {
+  descriptorAccountKey,
+  descriptorChecksum,
+  deriveAddress,
+  parseWalletDescriptor,
+} from '../../src/bitcoin/chain/wallet-descriptor';
 import { TEST_VERSIONS, testAccount } from '../sync/support/chain-fixtures';
 
 const regtest = BITCOIN_NETWORKS.BitcoinRegtest;
@@ -91,6 +96,29 @@ describe('wallet descriptor', () => {
   it('refuses the key of another network', () => {
     expect(() => parseWalletDescriptor(`wpkh([deadbeef/84h/0h/0h]${key}/<0;1>/*)`, mainnet)).toThrow(
       'descriptor key is not an extended public key of this network',
+    );
+  });
+
+  it('identifies the account key by chain code and public key, not by its encoding', () => {
+    const parsed = parseWalletDescriptor(account.descriptor, regtest);
+    const identity = descriptorAccountKey(parsed);
+    expect(identity).toBe(
+      Buffer.concat([parsed.key.chainCode as Uint8Array, parsed.key.publicKey as Uint8Array]).toString('hex'),
+    );
+    expect(identity).toMatch(/^[0-9a-f]{130}$/);
+    const other = new HDKey({
+      versions: TEST_VERSIONS,
+      depth: 3,
+      parentFingerprint: 0x01020304,
+      index: 0x80000005,
+      chainCode: parsed.key.chainCode as Uint8Array,
+      publicKey: parsed.key.publicKey as Uint8Array,
+    }).publicExtendedKey;
+    expect(other).not.toBe(key);
+    const reencoded = parseWalletDescriptor(`wpkh([deadbeef/84h/1h/5h]${other}/<0;1>/*)`, regtest);
+    expect(descriptorAccountKey(reencoded)).toBe(identity);
+    expect(descriptorAccountKey(parseWalletDescriptor(testAccount(Buffer.alloc(32, 8)).descriptor, regtest))).not.toBe(
+      identity,
     );
   });
 

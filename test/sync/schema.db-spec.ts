@@ -87,10 +87,53 @@ describe('sync schema and database roles', () => {
     expect(await asRole(source, SYNC_ROLE, insertAddress)).toBe('ok');
     expect(await asRole(source, SYNC_ROLE, `UPDATE "btc_watched_address" SET "status" = 'synced'`)).toBe('ok');
     expect(await asRole(source, SYNC_ROLE, `DELETE FROM "btc_watched_address"`)).toContain('permission denied');
+    // The quarantine of an address is the sync service's; wallet-api only reads it.
+    const quarantine = `UPDATE "btc_watched_address" SET "failed_attempts" = 1, "next_retry_at" = now()`;
+    expect(await asRole(source, SYNC_ROLE, quarantine)).toBe('ok');
+    expect(await asRole(source, API_ROLE, quarantine)).toContain('permission denied');
+    expect(await asRole(source, API_ROLE, `SELECT "failed_attempts", "next_retry_at" FROM "btc_watched_address"`)).toBe(
+      'ok',
+    );
+    expect(
+      await asRole(
+        source,
+        API_ROLE,
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "next_retry_at") VALUES ('BitcoinRegtest', 'y', now())`,
+      ),
+    ).toContain('permission denied');
 
-    const insertDescriptor = `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor") VALUES ('Bitcoin', 'd')`;
+    const insertDescriptor = `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor", "account_key")
+      VALUES ('Bitcoin', 'd', repeat('a', 130))`;
     expect(await asRole(source, API_ROLE, insertDescriptor)).toBe('ok');
     expect(await asRole(source, SYNC_ROLE, insertDescriptor)).toContain('permission denied');
+    // The account key is required, hex of chain code and public key, and one row per blockchain and account key.
+    expect(
+      await asRole(
+        source,
+        API_ROLE,
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor") VALUES ('Bitcoin', 'd')`,
+      ),
+    ).toContain('null value in column "account_key"');
+    expect(
+      await asRole(
+        source,
+        API_ROLE,
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor", "account_key") VALUES ('Bitcoin', 'd', 'tpub')`,
+      ),
+    ).toContain('CHK_btc_wallet_descriptor_account_key');
+    expect(
+      await asRole(
+        source,
+        API_ROLE,
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor", "account_key")
+         VALUES ('Bitcoin', 'd', repeat('a', 130)), ('Bitcoin', 'e', repeat('a', 130))`,
+      ),
+    ).toContain('UQ_btc_wallet_descriptor_account_key');
+    for (const role of [API_ROLE, SYNC_ROLE]) {
+      expect(
+        await asRole(source, role, `UPDATE "btc_wallet_descriptor" SET "account_key" = repeat('b', 130)`),
+      ).toContain('permission denied');
+    }
     // wallet-api inserts only the request columns; the gap limit and the scan state are the sync service's.
     for (const column of ['gap_limit', 'next_receive_index', 'next_change_index', 'scanned_at', 'last_error']) {
       const value = column === 'scanned_at' ? 'now()' : column === 'last_error' ? `'x'` : '1000';
@@ -142,6 +185,7 @@ describe('sync schema and database roles', () => {
     expect(await source.query(`SELECT to_regclass('sync_job_state') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT to_regclass('btc_utxo') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT to_regclass('price_point') AS t`)).toEqual([{ t: null }]);
+    expect(await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'WatchedAddressQuarantine%'`)).toEqual([]);
     expect(await asRole(source, API_ROLE, 'SELECT * FROM "wallet_account"')).toContain('permission denied');
     await source.runMigrations();
     expect(await asRole(source, API_ROLE, 'SELECT * FROM "wallet_account"')).toBe('ok');

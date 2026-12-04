@@ -1,5 +1,6 @@
 import { HttpException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { HDKey } from '@scure/bip32';
 import { DataSource } from 'typeorm';
 import { REGTEST_ENVIRONMENTS, chainNetwork } from '../../src/bitcoin/chain/chain-networks';
 import {
@@ -10,8 +11,13 @@ import {
 } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../src/bitcoin/bitcoin-limits';
+import { descriptorChecksum } from '../../src/bitcoin/chain/wallet-descriptor';
 import { freshSchema } from '../sync/support/database';
-import { fundingTx, testAccount } from '../sync/support/chain-fixtures';
+import { TEST_VERSIONS, fundingTx, testAccount } from '../sync/support/chain-fixtures';
+
+/** The base58 account key of a descriptor body. */
+const descriptorAccountKeyText = (body: string): string =>
+  (/\]([1-9A-HJ-NP-Za-km-z]+)\//.exec(body) as RegExpExecArray)[1];
 import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000c1';
@@ -340,6 +346,34 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
         other.body.replace(/^wpkh\(\[([0-9a-f]{8})/, (_m, fp: string) => `wpkh([${fp.toUpperCase()}`),
       );
       expect(stored.descriptor).toBe(other.descriptor);
+    });
+
+    it('identifies a descriptor by its key material, not by the encoding of its account key', async () => {
+      // The victim's account key re-encoded with another parent fingerprint and child number: the same chain code and
+      // public key, so the same addresses, but another base58 text (and checksum).
+      const victim = HDKey.fromExtendedKey(descriptorAccountKeyText(account.body), TEST_VERSIONS);
+      const reencoded = new HDKey({
+        versions: TEST_VERSIONS,
+        depth: 3,
+        parentFingerprint: 0x01020304,
+        index: 0x80000005,
+        chainCode: victim.chainCode as Uint8Array,
+        publicKey: victim.publicKey as Uint8Array,
+      }).publicExtendedKey;
+      expect(reencoded).not.toBe(victim.publicExtendedKey);
+      const body = account.body.replace(victim.publicExtendedKey, reencoded);
+      const attacker = await service.registerDescriptor(
+        OTHER_ACCOUNT,
+        'BitcoinRegtest',
+        `${body}#${descriptorChecksum(body)}`,
+      );
+      expect(await failure(service.registerDescriptor(ACCOUNT, 'BitcoinRegtest', account.descriptor))).toBe(
+        '409 DescriptorRegisteredElsewhere',
+      );
+      expect(await service.registerDescriptor(OTHER_ACCOUNT, 'BitcoinRegtest', account.descriptor)).toEqual(attacker);
+      expect(await source.query(`SELECT count(*)::int AS "count" FROM "btc_wallet_descriptor"`)).toEqual([
+        { count: 1 },
+      ]);
     });
 
     it('refuses what is no public BIP-84 descriptor of the network', async () => {

@@ -11,7 +11,12 @@ import { FeeRates, feeRatesFromEstimates } from '../fee-estimates';
 import { ChainAccountView, buildChainAccountView } from './chain-account';
 import { chainNetwork } from './chain-networks';
 import { ChainStore } from './chain.store';
-import { descriptorAccountKey, normalizedDescriptor, parseWalletDescriptor } from './wallet-descriptor';
+import {
+  WalletDescriptor,
+  descriptorAccountKey,
+  normalizedDescriptor,
+  parseWalletDescriptor,
+} from './wallet-descriptor';
 
 /** Fee estimates older than this are answered with `stale: true` (docs/sync-migration-plan.md, 1.4). */
 export const FEE_STALE_AFTER_MS = 2 * 60 * 1000;
@@ -172,16 +177,17 @@ export class ChainService {
    * Registers the wallet's public BIP-84 account descriptor (`wpkh([fp/84h/..]xpub/<0;1>/*)`, receive and change). The
    * sync service derives the addresses and keeps the gap limit; `POST account` without addresses answers from them.
    * 400 `DescriptorInvalid`, 409 `DescriptorRegisteredElsewhere`, 409 `TooManyDescriptors`. A descriptor is identified
-   * by its account key: registering it again, also with another spelling of its origin, answers the stored
-   * registration.
+   * by the chain code and public key of its account key: registering it again, also with another spelling of its
+   * origin or another encoding of the key, answers the stored registration.
    */
   async registerDescriptor(walletAccountId: string, blockchain: string, raw: unknown): Promise<DescriptorRegistered> {
     const network = chainNetwork(this.environment, blockchain);
     if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_DESCRIPTOR_LENGTH) {
       throw walletError(400, 'DescriptorInvalid');
     }
+    let parsed: WalletDescriptor;
     try {
-      parseWalletDescriptor(raw, network);
+      parsed = parseWalletDescriptor(raw, network);
     } catch {
       throw walletError(400, 'DescriptorInvalid');
     }
@@ -189,7 +195,7 @@ export class ChainService {
       blockchain,
       walletAccountId,
       normalizedDescriptor(raw),
-      descriptorAccountKey(raw),
+      descriptorAccountKey(parsed),
       MAX_DESCRIPTORS_PER_ACCOUNT,
     );
     if (!row) {

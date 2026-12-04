@@ -54,26 +54,56 @@ export class ElectrumMock {
     });
   }
 
+  /**
+   * Answers in order per connection, like electrs: a handler may answer with a promise (a slow request), and every
+   * later request of the same connection waits for it. Other connections are not held up.
+   */
   private handle(line: string, socket: Socket): void {
     const { id, method, params } = JSON.parse(line) as { id: number; method: string; params: unknown[] };
     this.calls.push({ method, params });
     if (this.silent.has(method)) {
       return;
     }
+    const previous = this.queues.get(socket);
+    const run = () => this.answer(id, method, params, socket);
+    const next = previous ? previous.then(run) : run();
+    if (next) {
+      this.queues.set(socket, next);
+      void next.then(() => {
+        if (this.queues.get(socket) === next) {
+          this.queues.delete(socket);
+        }
+      });
+    }
+  }
+
+  private readonly queues = new Map<Socket, Promise<unknown>>();
+
+  /** Writes the answer; answers a promise while a handler's promise is still open. */
+  private answer(id: number, method: string, params: unknown[], socket: Socket): Promise<void> | undefined {
+    const write = (body: Record<string, unknown>) => {
+      if (!socket.destroyed) {
+        socket.write(`${JSON.stringify({ jsonrpc: '2.0', id, ...body })}\n`);
+      }
+    };
+    const fail = (error: unknown) => write({ error: { code: 1, message: (error as Error).message } });
     const handler = this.handlers[method];
     if (!handler) {
-      socket.write(
-        `${JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message: `unknown ${method}` } })}\n`,
-      );
-      return;
+      write({ error: { code: -32601, message: `unknown ${method}` } });
+      return undefined;
     }
+    let result: unknown;
     try {
-      socket.write(`${JSON.stringify({ jsonrpc: '2.0', id, result: handler(params, socket) })}\n`);
+      result = handler(params, socket);
     } catch (error) {
-      socket.write(
-        `${JSON.stringify({ jsonrpc: '2.0', id, error: { code: 1, message: (error as Error).message } })}\n`,
-      );
+      fail(error);
+      return undefined;
     }
+    if (result instanceof Promise) {
+      return result.then((value) => write({ result: value }), fail);
+    }
+    write({ result });
+    return undefined;
   }
 
   async listen(port = 0): Promise<number> {
