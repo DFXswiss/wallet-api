@@ -1,5 +1,6 @@
 import type { Queryable, SyncDatabase } from '../database';
 import { errorText } from '../job-state.store';
+import { ElectrumTimeoutError } from './electrum-client';
 
 export type StoredBlock = { height: number; hash: string; time: Date };
 
@@ -12,9 +13,17 @@ export type WatchedAddress = {
   syncedAt: Date | null;
 };
 
-/** The first pause of an address that failed; it doubles with every further failure up to `QUARANTINE_MAX_SECONDS`. */
+/**
+ * The first pause of an address the server refused (`QUARANTINE_MIN_SECONDS`) or did not answer in time
+ * (`QUARANTINE_TIMEOUT_SECONDS`: a timeout costs a whole request timeout and closes the connection); it doubles with
+ * every further failure up to `QUARANTINE_MAX_SECONDS`.
+ */
 export const QUARANTINE_MIN_SECONDS = 60;
+export const QUARANTINE_TIMEOUT_SECONDS = 3_600;
 export const QUARANTINE_MAX_SECONDS = 86_400;
+
+/** A confirmed address: synced at least once, and not failed since. Only these are subscribed. */
+const CONFIRMED = `"synced_at" IS NOT NULL AND "failed_attempts" = 0`;
 
 export type DescriptorRow = {
   id: string;
@@ -241,35 +250,43 @@ export class BitcoinStore {
     ]);
   }
 
-  /**
-   * Watched addresses, the longest unsynced first. An address in quarantine (`next_retry_at` in the future) is left
-   * out until its time has come.
-   */
-  private async addresses(where: string, params: readonly unknown[]): Promise<WatchedAddress[]> {
+  private async addresses(where: string, order: string, params: readonly unknown[]): Promise<WatchedAddress[]> {
     return this.db.query<WatchedAddress>(
       `SELECT "address", "scripthash", "status", "electrum_status" AS "electrumStatus", "descriptor_id" AS "descriptorId",
          "synced_at" AS "syncedAt"
-       FROM "btc_watched_address"
-       WHERE "blockchain" = $1 AND ("next_retry_at" IS NULL OR "next_retry_at" <= now()) AND (${where})
-       ORDER BY "synced_at" NULLS FIRST, "first_requested_at", "address"`,
+       FROM "btc_watched_address" WHERE "blockchain" = $1 AND (${where}) ORDER BY ${order}`,
       [this.blockchain, ...params],
     );
   }
 
-  allAddresses(): Promise<WatchedAddress[]> {
-    return this.addresses('true', []);
+  /** Every confirmed address, the longest unsynced first. */
+  confirmedAddresses(): Promise<WatchedAddress[]> {
+    return this.addresses(CONFIRMED, `"synced_at", "address"`, []);
+  }
+
+  /** Confirmed addresses that need a sync again (rolled back), the longest unsynced first. */
+  pendingConfirmedAddresses(): Promise<WatchedAddress[]> {
+    return this.addresses(`${CONFIRMED} AND "status" <> 'synced'`, `"synced_at", "address"`, []);
+  }
+
+  /** The confirmed addresses with these scripthashes (a notification of another one is ignored). */
+  addressesByScripthash(scripthashes: readonly string[]): Promise<WatchedAddress[]> {
+    return this.addresses(`${CONFIRMED} AND "scripthash" = ANY($2::text[])`, `"synced_at", "address"`, [scripthashes]);
   }
 
   /**
-   * Addresses that need a sync: new, rolled back, or failed (tried again once their quarantine ended). An address
-   * refused as no address of this network (`error` without scripthash) is not tried again; it stays visible as an error.
+   * Addresses on probation, at most `limit`: never synced, or failed and out of their quarantine. Derived addresses of
+   * descriptors first, then the ones that never failed, then the most recently requested. An address refused as no
+   * address of this network (`error` without scripthash) is not tried again; it stays visible as an error.
    */
-  pendingAddresses(): Promise<WatchedAddress[]> {
-    return this.addresses(`"status" <> 'synced' AND NOT ("status" = 'error' AND "scripthash" IS NULL)`, []);
-  }
-
-  addressesByScripthash(scripthashes: readonly string[]): Promise<WatchedAddress[]> {
-    return this.addresses(`"scripthash" = ANY($2::text[])`, [scripthashes]);
+  probationAddresses(limit: number): Promise<WatchedAddress[]> {
+    return this.addresses(
+      `NOT (${CONFIRMED}) AND NOT ("status" = 'error' AND "scripthash" IS NULL)
+         AND ("next_retry_at" IS NULL OR "next_retry_at" <= now())`,
+      `"descriptor_id" IS NULL, "failed_attempts", "last_requested_at" DESC NULLS LAST, "first_requested_at", "address"
+       LIMIT $2`,
+      [limit],
+    );
   }
 
   async countAddresses(): Promise<number> {
@@ -292,16 +309,18 @@ export class BitcoinStore {
 
   /**
    * Records a failed sync or subscription of the address with this scripthash and puts it into quarantine: it is not
-   * watched or synced again before `next_retry_at`, which starts at `QUARANTINE_MIN_SECONDS` and doubles with every
-   * further failure up to `QUARANTINE_MAX_SECONDS`. A successful sync ends it.
+   * watched or synced again before `next_retry_at`, which starts at `QUARANTINE_TIMEOUT_SECONDS` after a timeout and
+   * at `QUARANTINE_MIN_SECONDS` otherwise, and doubles with every further failure up to `QUARANTINE_MAX_SECONDS`. A
+   * successful sync ends it.
    */
   async quarantine(scripthash: string, error: unknown): Promise<void> {
+    const first = error instanceof ElectrumTimeoutError ? QUARANTINE_TIMEOUT_SECONDS : QUARANTINE_MIN_SECONDS;
     await this.db.query(
       `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $3,
          "failed_attempts" = "failed_attempts" + 1,
          "next_retry_at" = now() + make_interval(secs => LEAST($4 * power(2, LEAST("failed_attempts", 20)), $5))
        WHERE "blockchain" = $1 AND "scripthash" = $2`,
-      [this.blockchain, scripthash, errorText(error), QUARANTINE_MIN_SECONDS, QUARANTINE_MAX_SECONDS],
+      [this.blockchain, scripthash, errorText(error), first, QUARANTINE_MAX_SECONDS],
     );
   }
 

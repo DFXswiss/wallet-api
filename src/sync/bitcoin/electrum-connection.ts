@@ -22,8 +22,11 @@ export type ElectrumHandlers = {
   onSubscribeFailed(scripthash: string, error: Error): void;
 };
 
-/** What a connection carries: the tip, fees, and broadcasts (`chain`), or the watched addresses (`addresses`). */
-export type ElectrumRole = 'chain' | 'addresses';
+/**
+ * What a connection carries: the tip, fees, broadcasts, and the control request (`chain`), the confirmed addresses
+ * with their subscriptions (`addresses`), or the reads of addresses on probation, without subscriptions (`probe`).
+ */
+export type ElectrumRole = 'chain' | 'addresses' | 'probe';
 
 export type ElectrumConnectionOptions = {
   requestTimeoutMs: number;

@@ -10,8 +10,8 @@ export const QUARANTINE_COLUMNS = ['failed_attempts', 'next_retry_at'];
  * quarantine. The sync service writes both (its role has UPDATE on the whole table already, granted again here by
  * column so the grant does not depend on that); wallet-api only reads them.
  */
-export class WatchedAddressQuarantine1798300000000 implements MigrationInterface {
-  name = 'WatchedAddressQuarantine1798300000000';
+export class WatchedAddressQuarantine1798347261537 implements MigrationInterface {
+  name = 'WatchedAddressQuarantine1798347261537';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`ALTER TABLE "btc_watched_address"

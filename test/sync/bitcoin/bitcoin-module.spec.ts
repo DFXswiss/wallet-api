@@ -99,11 +99,11 @@ describe('bitcoinModule', () => {
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
       expect(triggered).toContain('bitcoin.BitcoinRegtest.tip');
-      // Two connections: one for the tip, the fees, and the broadcasts, one for the address work.
-      while (mock.openConnections < 2) {
+      // Three connections: the tip, the fees, and the broadcasts; the confirmed addresses; the addresses on probation.
+      while (mock.openConnections < 3) {
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
-      expect(mock.connections).toBe(2);
+      expect(mock.connections).toBe(3);
       mock.notify('aa', 'bb');
       // Every job reaches its part of the sync (this mock knows neither headers nor fees).
       await expect(module.jobs[0].run()).rejects.toThrow('unknown blockchain.block.headers');

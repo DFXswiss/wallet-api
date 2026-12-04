@@ -61,6 +61,14 @@ export class ElectrumDisconnectedError extends ElectrumError {
   }
 }
 
+/** A request the server did not answer within the request timeout; it closed the connection. */
+export class ElectrumTimeoutError extends ElectrumError {
+  constructor(method: string) {
+    super(`Electrum ${method} timed out`);
+    this.name = 'ElectrumTimeoutError';
+  }
+}
+
 /** Longest line the client accepts; a longer answer closes the connection. */
 export const MAX_LINE_BYTES = 64 * 1024 * 1024;
 
@@ -100,7 +108,7 @@ export class ElectrumClient extends EventEmitter {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new ElectrumError(`Electrum ${method} timed out`));
+        reject(new ElectrumTimeoutError(method));
         this.close();
       }, this.requestTimeoutMs);
       this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });

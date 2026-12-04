@@ -116,11 +116,12 @@ stored rows with their age (`syncedAt`, `ageSeconds`, `stale`, or `Last-Modified
 
 ## Bitcoin
 
-Per blockchain two Electrum connections to its one server (`src/sync/bitcoin/`) and four jobs: `bitcoin.<blockchain>.tip`,
-`.fees`, `.addresses`, and `.broadcast`. The connection `chain` carries the tip, the fees, and the broadcasts; the
-connection `addresses` carries the subscriptions and reads of the watched addresses. electrs answers the requests of a
-connection in order, and a request that times out closes its connection, so a slow address never holds up the tip, the
-fees, or a broadcast. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
+Per blockchain three Electrum connections to its one server (`src/sync/bitcoin/`) and four jobs:
+`bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, and `.broadcast`. The connection `chain` carries the tip, the fees,
+the broadcasts, and the control request of the address work; the connection `addresses` carries the subscriptions and
+reads of the confirmed addresses; the connection `probe` reads the addresses on probation, without subscriptions.
+electrs answers the requests of a connection in order, and a request that times out closes its connection, so a slow
+address never holds up the tip, the fees, a broadcast, or the confirmed addresses. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
 to Bitcoin Core, no `rpcauth` user, and no port of the node. electrs answers everything; fees, verbose transactions,
 and broadcasts it passes on to its node with its own credentials (docs/sync-migration-plan.md, 2.2). The methods used are listed in `ELECTRUM_METHODS`
 (`src/sync/bitcoin/bitcoin-chain-sync.ts`).
@@ -131,10 +132,12 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   opened again with exponential backoff; every wanted scripthash is subscribed again, and each status hash is compared
   with the stored one (`btc_watched_address.electrum_status`). Only addresses whose status changed are read again. A
   scripthash counts as subscribed only once the server confirmed it on the current connection. A subscription that the
-  server refuses or does not answer within the request timeout fails only its address, at a connect as in an address
-  run: the address goes into quarantine (below) and is not subscribed again until it ends; the connection stays (a
-  timeout closes it once, and the next connect leaves that scripthash out). The backoff starts again from its minimum
-  after every connect whose resubscription kept the connection.
+  server refuses or does not answer within the request timeout fails only its scripthash, at a connect as in an address
+  run: it is not subscribed again, and the connection stays (a timeout closes it once, and the next connect leaves that
+  scripthash out). The next address run books it as a failure of the address (quarantine, below), unless more than
+  `MAX_SUBSCRIBE_FAILURES` (3) failed at once or the control request fails: then it is the server's failure, nothing is
+  booked, and the addresses are subscribed again. The backoff starts again from its minimum after every connect whose
+  resubscription kept the connection.
 - **Tip and node height.** `btc_chain_tip` holds the tip of the index (`height`, `hash`) and the height of its node
   (`node_height`). Electrum has no method for the node's height, so it is measured through electrs: the coinbase of
   the index tip (`blockchain.transaction.id_from_pos`) is read verbose (`blockchain.transaction.get`, which electrs
@@ -164,16 +167,29 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   `nonWitnessUtxo`). One database transaction writes `btc_transaction` (without witness), `btc_address_transaction`
   (received and sent per address), `btc_utxo` (an output spent by an unconfirmed transaction stays, with
   `spent_by_txid`), and the status and balances of the address. A mempool transaction that no address shows any more is
-  marked `dropped`. Each table is written with one statement per address. The longest unsynced address goes first. The
-  reads of an address run without the chain lock; only its block lookup and its write take it, so the tip runs between
-  two addresses (a reorg after the reads changes the address's status hash, and the notification has it read again).
-- **Quarantine.** An address whose read, write, or subscription fails is marked `error` with `last_error`, counts
-  `failed_attempts`, and waits until `next_retry_at`: 1 min after the first failure, doubling up to 24 h. Meanwhile it is
-  neither subscribed nor read (also not on a notification); a successful sync ends the quarantine. A failing address is
-  no failure of the job `.addresses`: the run fails only when the Electrum connection or the database fails, so one
-  address never keeps `/health` unhealthy. `wallet_sync_bitcoin_failing_addresses` counts the addresses in this state.
-  A row that is no address of the blockchain's network is marked `error` (`not an address of <blockchain>`, no
-  scripthash), left out, and not tried again; it never stops the other addresses.
+  marked `dropped`. Each table is written with one statement per address. The reads of an address, the headers of its
+  blocks that are not cached among them, run without the chain lock; under the lock the cached blocks are read again
+  (a stored block wins over one read before), the missing ones stored, and the address written, so the tip runs
+  between two addresses (a reorg after the reads changes the address's status hash, and the notification has it read
+  again).
+- **Confirmed and on probation.** An address that synced and has not failed since is confirmed: it is subscribed on
+  `addresses`, and read again there when its status changes or a rollback asks for it, the longest unsynced first, before
+  anything else of a run. Every other address (never synced, or failed and out of quarantine) is on probation: per round
+  of a run at most `PROBE_BATCH` (20) of them are read one after the other on `probe`, derived addresses of descriptors
+  first, then those that never failed, then the most recently requested. The first timeout closes `probe` and ends the
+  round, so a run costs at most one timeout per round, whatever the number of slow addresses, and never touches the
+  confirmed addresses. An address that syncs on probation is confirmed and subscribed on `addresses`.
+- **Quarantine.** When the read or write of an address fails, the control request on `chain` decides whose failure it
+  is: the server's tip, the coinbase of its tip block from the node (`blockchain.transaction.get`), and the history of a
+  script nobody pays to. When it fails too, the server fails: the run fails and nothing is booked on the address, so
+  everything is tried again on the next run. Otherwise the address is marked `error` with `last_error`, counts
+  `failed_attempts`, and waits until `next_retry_at`: 1 h after a timeout and 1 min after any other failure, doubling with
+  every further failure up to 24 h. Meanwhile it is neither subscribed nor read (also not on a notification); a
+  successful sync ends the quarantine. A failing address is no failure of the job `.addresses`: the run fails only when
+  the Electrum connection, the server, or the database fails, so one address never keeps `/health` unhealthy.
+  `wallet_sync_bitcoin_failing_addresses` counts the addresses in this state. A row that is no address of the
+  blockchain's network is marked `error` (`not an address of <blockchain>`, no scripthash), left out, and not tried
+  again; it never stops the other addresses.
 - **Blocks and reorgs.** `btc_block` keeps hash and time per height: the newest `SYNC_BITCOIN_REORG_DEPTH` blocks
   (from `blockchain.block.headers`) and the heights of the transactions (from `blockchain.block.header`). On every tip
   run the stored hashes are compared with the server's headers from the top down; on a mismatch everything above the
@@ -263,7 +279,7 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
   `wallet_sync_bitcoin_tip_height{blockchain,source}` (`node`, `electrum`), `wallet_sync_bitcoin_index_lag_blocks`,
   `wallet_sync_bitcoin_reorgs_total`, `wallet_sync_bitcoin_watched_addresses`, `wallet_sync_bitcoin_failing_addresses`,
   `wallet_sync_bitcoin_address_syncs_total`, `wallet_sync_bitcoin_derived_addresses_total`; per connection
-  (`{blockchain,connection}`, `chain` or `addresses`) `wallet_sync_electrum_connected`,
+  (`{blockchain,connection}`, `chain`, `addresses`, or `probe`) `wallet_sync_electrum_connected`,
   `wallet_sync_electrum_connects_total`, `wallet_sync_electrum_disconnects_total`, `wallet_sync_electrum_subscriptions`;
   for the broadcaster
   `wallet_sync_bitcoin_broadcasts_total{blockchain,result}` (`broadcast`, `known`, `rejected`, `retry`, `failed`),

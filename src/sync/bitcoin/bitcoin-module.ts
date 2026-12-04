@@ -39,8 +39,9 @@ export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string
 }
 
 /**
- * The Bitcoin part of the sync service: per configured blockchain two Electrum connections to its one server (its only
- * chain source), one for the tip, fees, and broadcasts and one for the watched addresses, the jobs tip (with reorgs and the index lag), fees, addresses, and broadcast (the outbox of wallet-api), and the
+ * The Bitcoin part of the sync service: per configured blockchain three Electrum connections to its one server (its
+ * only chain source), for the tip, fees, and broadcasts, for the confirmed addresses, and for the addresses on
+ * probation, the jobs tip (with reorgs and the index lag), fees, addresses, and broadcast (the outbox of wallet-api), and the
  * index check of `/health`. One database listener wakes the broadcaster of a blockchain when wallet-api queued a
  * transaction. No blockchain configured: no jobs.
  */
@@ -62,8 +63,10 @@ export function bitcoinModule(
     );
     for (const chain of bitcoin.chains) {
       const blockchain = chain.network.blockchain;
-      // Two connections: the address work has its own, so a slow or failing address never holds up the tip, the
-      // fees, or a broadcast (a request that times out closes its connection, and electrs answers in order).
+      // Three connections: a request that times out closes its connection, and electrs answers in order. The address
+      // work has its own, so a slow address never holds up the tip, the fees, or a broadcast; the addresses on
+      // probation (never synced, or failed) are read on a third one, so they never cost the confirmed addresses their
+      // subscriptions.
       const ref: Partial<Record<ElectrumRole, ElectrumConnection>> = {};
       const electrumOf = () => ref.chain as ElectrumConnection;
       const sync = new BitcoinChainSync(
@@ -75,8 +78,9 @@ export function bitcoinModule(
         log,
         (kind) => trigger(bitcoinJobName(blockchain, kind)),
         () => ref.addresses as ElectrumConnection,
+        () => ref.probe as ElectrumConnection,
       );
-      for (const role of ['chain', 'addresses'] as const) {
+      for (const role of ['chain', 'addresses', 'probe'] as const) {
         const connection = new ElectrumConnection(
           blockchain,
           chain.electrum,
