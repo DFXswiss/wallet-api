@@ -12,6 +12,7 @@ import {
   MIN_EVICTABLE_CHALLENGE_AGE_SECONDS,
   POOL_MAKE_ROOM_SQL,
 } from '../src/passkey/passkey.service';
+import { END_ACCOUNT_SESSIONS_SQL } from '../src/auth/session.service';
 import { ClientKeys } from '../src/common/client-key.service';
 import { WalletErrors } from '../src/common/wallet-error';
 
@@ -603,6 +604,10 @@ describe('single-use passkey challenges', () => {
         updates.push(values);
         return { affected: 1 };
       },
+      query: async (sql: string, parameters: unknown[]) => {
+        events.push(sql === END_ACCOUNT_SESSIONS_SQL ? `end sessions of ${parameters[0]}` : 'other query');
+        return [[], 1];
+      },
     };
     const service = new PasskeyService(
       { findOneBy: async () => credential } as any,
@@ -632,7 +637,7 @@ describe('single-use passkey challenges', () => {
         response: { id: 'cred', response: { clientDataJSON } },
       }),
     ).resolves.toEqual({ revokedAt: stamped.toISOString() });
-    expect(events).toEqual(['lock', 'now']);
+    expect(events).toEqual(['lock', 'now', `end sessions of ${accountId}`]);
     expect(updates).toEqual([{ revokedAt: stamped }, { sessionValidAfter: stamped }]);
   });
 
@@ -672,6 +677,7 @@ describe('single-use passkey challenges', () => {
         updates.push(values);
         return { affected: 1 };
       },
+      query: async () => [[], 1],
     };
     const service = new PasskeyService(
       { findOneBy: async () => credential } as any,
