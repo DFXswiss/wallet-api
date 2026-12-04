@@ -1,7 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomUUID } from 'node:crypto';
-import { DataSource, EntityManager, Repository } from 'typeorm';
+import { DataSource, EntityManager, IsNull, Not, Repository } from 'typeorm';
 import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
@@ -276,9 +276,17 @@ export class PasskeyService {
     return { options, challengeId: stored.id };
   }
 
+  /**
+   * Revokes the passkey that signs the revoke challenge. When no other active passkey of the account would remain,
+   * the body must carry `confirmLast: true`; otherwise the answer is 409 `LastCredential`, the passkey stays active
+   * and the challenge is used up (the client starts a new ceremony with the confirmation). Revocations of one account
+   * run one after the other (the account row is locked first), so two passkeys revoked at the same time cannot both
+   * count the other one as remaining.
+   */
   async finishRevocation(walletAccountId: string, body: unknown): Promise<{ revokedAt: string }> {
     const rp = this.relyingParty.assertConfigured();
     const payload = (body ?? {}) as Record<string, unknown>;
+    const confirmLast = payload.confirmLast === true;
     const response = payload.response as (AuthenticationResponseJSON & PasskeyResponseLike) | undefined;
     if (!response || typeof response !== 'object' || typeof response.id !== 'string' || !response.response) {
       throw walletError(400, 'ChallengeInvalid');
@@ -313,6 +321,15 @@ export class PasskeyService {
       throw walletError(400, 'ChallengeInvalid');
     }
     const revokedAt = await this.dataSource.transaction(async (manager) => {
+      const owner = await manager
+        .createQueryBuilder(WalletAccount, 'account')
+        // FOR NO KEY UPDATE: serialises the revocations of this account without blocking inserts that reference it.
+        .setLock('for_no_key_update')
+        .where('account.id = :walletAccountId', { walletAccountId })
+        .getOne();
+      if (!owner) {
+        throw walletError(401, 'SessionInvalid');
+      }
       const fresh = await manager
         .createQueryBuilder(PasskeyCredential, 'credential')
         .setLock('pessimistic_write')
@@ -325,8 +342,15 @@ export class PasskeyService {
       if (fresh.revokedAt) {
         throw walletError(401, 'PasskeyCredentialRevoked');
       }
+      const remaining = await manager.count(PasskeyCredential, {
+        where: { walletAccountId, revokedAt: IsNull(), id: Not(fresh.id) },
+      });
       const stampedAt = this.currentTime();
       await this.deleteUsableChallenge(manager, challenge.id, stampedAt);
+      if (remaining === 0 && !confirmLast) {
+        // The refusal commits the deleted challenge: it does not hold one of the account's live revoke challenges.
+        return null;
+      }
       await manager.update(
         PasskeyCredential,
         { id: credential.id },
@@ -341,6 +365,9 @@ export class PasskeyService {
       }
       return stampedAt;
     });
+    if (!revokedAt) {
+      throw walletError(409, 'LastCredential');
+    }
     return { revokedAt: revokedAt.toISOString() };
   }
 

@@ -1,5 +1,6 @@
 // The tests of the sync service, of the routes that read its tables, and of sending through the database, with 100 %
-// coverage of these modules: `npm run test:sync`. The `*.db-spec.ts` tests need a Postgres database that they wipe,
+// coverage of these modules: `npm run test:sync`. It also runs the passkey database tests (`test/passkey/`), which are
+// not counted in its coverage. The `*.db-spec.ts` tests need a Postgres database that they wipe,
 // named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the `*.spec.ts` tests as well, without the
 // database.
 module.exports = {
@@ -7,6 +8,8 @@ module.exports = {
   testEnvironment: 'node',
   roots: ['<rootDir>/test'],
   testMatch: [
+    // Passkey revocation on Postgres (the passkey modules are covered by `npm test`, not here).
+    '<rootDir>/test/passkey/**/*.db-spec.ts',
     '<rootDir>/test/sync/**/*.spec.ts',
     '<rootDir>/test/sync/**/*.db-spec.ts',
     '<rootDir>/test/chain/**/*.spec.ts',
