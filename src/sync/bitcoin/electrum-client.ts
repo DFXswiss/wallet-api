@@ -72,12 +72,13 @@ export class ElectrumTimeoutError extends ElectrumError {
 /** Longest line the client accepts; a longer answer closes the connection. */
 export const MAX_LINE_BYTES = 64 * 1024 * 1024;
 
-type Pending = { resolve(value: unknown): void; reject(error: Error): void; timer: NodeJS.Timeout };
+type Pending = { method: string; resolve(value: unknown): void; reject(error: Error): void; timer?: NodeJS.Timeout };
 
 /**
  * One Electrum connection (protocol 1.4): newline-delimited JSON-RPC. Answers resolve their request; notifications
  * (`blockchain.scripthash.subscribe`, `blockchain.headers.subscribe`) are emitted as `notification`. A request that
- * times out closes the connection, since an Electrum server answers in order and a silent one is broken. On close
+ * times out closes the connection, since an Electrum server answers in order and a silent one is broken; its time is
+ * counted from its turn, when every request before it is answered. On close
  * every open request fails and `close` is emitted once.
  */
 export class ElectrumClient extends EventEmitter {
@@ -106,14 +107,27 @@ export class ElectrumClient extends EventEmitter {
     }
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new ElectrumTimeoutError(method));
-        this.close();
-      }, this.requestTimeoutMs);
-      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
+      this.pending.set(id, { method, resolve: resolve as (value: unknown) => void, reject });
       this.socket.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      this.startHeadTimer();
     });
+  }
+
+  /**
+   * An Electrum server answers a connection in order, so only the oldest open request is the one the server works on:
+   * its timer starts at its turn, and a request is never blamed for the time of the ones before it.
+   */
+  private startHeadTimer(): void {
+    const head = this.pending.entries().next();
+    if (head.done || head.value[1].timer) {
+      return;
+    }
+    const [id, pending] = head.value;
+    pending.timer = setTimeout(() => {
+      this.pending.delete(id);
+      pending.reject(new ElectrumTimeoutError(pending.method));
+      this.close();
+    }, this.requestTimeoutMs);
   }
 
   close(): void {
@@ -165,6 +179,7 @@ export class ElectrumClient extends EventEmitter {
     }
     this.pending.delete(message.id as number);
     clearTimeout(pending.timer);
+    this.startHeadTimer();
     if (message.error !== undefined && message.error !== null) {
       const error = message.error as { message?: unknown; code?: unknown };
       pending.reject(

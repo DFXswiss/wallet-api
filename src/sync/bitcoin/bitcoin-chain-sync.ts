@@ -69,10 +69,7 @@ export const FETCH_CONCURRENCY = 8;
  */
 export const PROBE_BATCH = 20;
 
-/** Failed subscriptions at one connect above which the server, not the addresses, is taken to fail. */
-export const MAX_SUBSCRIBE_FAILURES = 3;
-
-/** A script nobody pays to (OP_RETURN "wallet-sync control"): its empty history is part of the control request. */
+/** A script nobody pays to (OP_RETURN "wallet-sync control"): its subscription is part of the control request. */
 export const CONTROL_SCRIPTHASH = scripthash(
   Buffer.concat([Buffer.from([0x6a, 19]), Buffer.from('wallet-sync control', 'ascii')]),
 );
@@ -422,14 +419,15 @@ export class BitcoinChainSync {
 
   /**
    * The control request, on the chain connection: the server's tip, the coinbase of its tip block from the node, and
-   * the history of a script nobody pays to. When it fails, a failure of an address is the server's, not the address's.
+   * the subscription of a script nobody pays to. When it fails, a failure of an address is the server's, not the
+   * address's.
    */
   private async serverWorks(): Promise<boolean> {
     try {
       const { height } = await this.electrum.request<{ height: number }>('blockchain.headers.subscribe');
       const coinbase = await this.electrum.request<string>('blockchain.transaction.id_from_pos', [height, 0]);
       await this.electrum.request('blockchain.transaction.get', [coinbase, true]);
-      await this.electrum.request('blockchain.scripthash.get_history', [CONTROL_SCRIPTHASH]);
+      await this.electrum.request('blockchain.scripthash.subscribe', [CONTROL_SCRIPTHASH]);
       return true;
     } catch (error) {
       this.log.warn('Electrum control request failed', { blockchain: this.blockchain, error });
@@ -438,17 +436,17 @@ export class BitcoinChainSync {
   }
 
   /**
-   * Puts the addresses into quarantine whose subscription failed since the last run, when the failure is theirs. More
-   * than `MAX_SUBSCRIBE_FAILURES` at once, or a failing control request, is the server's failure: nothing is booked on
-   * the addresses, and every confirmed address not subscribed is subscribed again by this run and the next ones.
+   * Confirmed addresses whose subscription failed among others (at a connect, or in the batch of a run) go back to
+   * probation without a failure counted: the probe reads each alone and decides. When the control request fails, it is
+   * the server's failure: nothing is booked, and every confirmed address not subscribed is subscribed again.
    */
-  private async quarantineSubscribeFailures(): Promise<void> {
+  private async demoteSubscribeFailures(): Promise<void> {
     if (this.subscribeFailures.size === 0) {
       return;
     }
     const failures = [...this.subscribeFailures];
     this.subscribeFailures.clear();
-    if (failures.length > MAX_SUBSCRIBE_FAILURES || !(await this.serverWorks())) {
+    if (!(await this.serverWorks())) {
       this.loadedAll = false;
       this.log.warn('Electrum subscriptions failed at the server', {
         blockchain: this.blockchain,
@@ -457,12 +455,50 @@ export class BitcoinChainSync {
       return;
     }
     for (const [hash, error] of failures) {
-      await this.store.quarantine(hash, error);
-      this.metrics.inc('wallet_sync_bitcoin_address_syncs_total', 'Address syncs by result.', {
-        ...this.labels,
-        result: 'error',
-      });
+      await this.store.demote(hash, error);
     }
+    this.log.warn('Electrum subscriptions failed, addresses back on probation', {
+      blockchain: this.blockchain,
+      failed: failures.length,
+    });
+  }
+
+  /**
+   * Subscribes an address that synced on probation alone on the address connection. The server taking it confirms the
+   * address; refusing it or not answering in time is a further failure of the address (its pause doubles), unless the
+   * control request fails as well.
+   */
+  private async confirmAddress(hash: string): Promise<void> {
+    const statuses = await this.addressElectrum.subscribe([hash]);
+    const failure = this.subscribeFailures.get(hash);
+    if (failure) {
+      this.subscribeFailures.delete(hash);
+      await this.bookFailure(hash, failure);
+      return;
+    }
+    // Not connected: still wanted, subscribed at the next connect, and confirmed by a later probe.
+    for (const [subscribed, status] of statuses) {
+      this.notified.set(subscribed, status);
+      await this.store.confirm(subscribed);
+    }
+  }
+
+  /**
+   * Books a failure on the address when the control request passes; otherwise the server fails: nothing is booked, the
+   * run fails, and the confirmed addresses are subscribed again.
+   */
+  private async bookFailure(hash: string, error: Error): Promise<void> {
+    if (!(await this.serverWorks())) {
+      this.loadedAll = false;
+      throw new Error(`${this.blockchain} Electrum server failing: ${error.message}`);
+    }
+    this.log.warn('address sync failed', { blockchain: this.blockchain, error });
+    this.addressElectrum.unwatch(hash);
+    await this.store.quarantine(hash, error);
+    this.metrics.inc('wallet_sync_bitcoin_address_syncs_total', 'Address syncs by result.', {
+      ...this.labels,
+      result: 'error',
+    });
   }
 
   /**
@@ -470,7 +506,7 @@ export class BitcoinChainSync {
    * then read again where the status changed or a rollback asked for it, the longest unsynced first.
    */
   private async syncConfirmedAddresses(statuses: Map<string, string | null>): Promise<boolean> {
-    await this.quarantineSubscribeFailures();
+    await this.demoteSubscribeFailures();
     const loaded = this.loadedAll
       ? await this.store.pendingConfirmedAddresses()
       : await this.store.confirmedAddresses();
@@ -485,7 +521,7 @@ export class BitcoinChainSync {
       (await this.addressElectrum.subscribe(unsubscribed)).forEach((status, hash) => statuses.set(hash, status));
       this.loadedAll = true;
     } finally {
-      await this.quarantineSubscribeFailures();
+      await this.demoteSubscribeFailures();
     }
     const changed = rows
       .filter(
@@ -525,11 +561,13 @@ export class BitcoinChainSync {
       }
       rows.push(row);
     }
-    const confirmed: string[] = [];
-    const used = await this.syncRows(rows, this.probeElectrum, (row) => confirmed.push(row.scripthash as string));
-    // Confirmed: watched on the address connection from now on; a status that differs from the stored one is read
-    // again by the next pass.
-    (await this.addressElectrum.subscribe(confirmed)).forEach((status, hash) => this.notified.set(hash, status));
+    const synced: string[] = [];
+    const used = await this.syncRows(rows, this.probeElectrum, (row) => synced.push(row.scripthash as string));
+    // Each alone, so a failure is the address's own; a status that differs from the stored one is read again by the
+    // next pass.
+    for (const hash of synced) {
+      await this.confirmAddress(hash);
+    }
     return used;
   }
 
@@ -574,17 +612,7 @@ export class BitcoinChainSync {
       if (error instanceof ElectrumDisconnectedError) {
         throw error;
       }
-      if (!(await this.serverWorks())) {
-        throw new Error(`${this.blockchain} Electrum server failing: ${(error as Error).message}`);
-      }
-      this.log.warn('address sync failed', { blockchain: this.blockchain, error });
-      const hash = row.scripthash as string;
-      this.addressElectrum.unwatch(hash);
-      await this.store.quarantine(hash, error);
-      this.metrics.inc('wallet_sync_bitcoin_address_syncs_total', 'Address syncs by result.', {
-        ...this.labels,
-        result: 'error',
-      });
+      await this.bookFailure(row.scripthash as string, error as Error);
       return undefined;
     }
   }

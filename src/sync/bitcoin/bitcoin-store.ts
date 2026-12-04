@@ -22,8 +22,11 @@ export const QUARANTINE_MIN_SECONDS = 60;
 export const QUARANTINE_TIMEOUT_SECONDS = 3_600;
 export const QUARANTINE_MAX_SECONDS = 86_400;
 
-/** A confirmed address: synced at least once, and not failed since. Only these are subscribed. */
-const CONFIRMED = `"synced_at" IS NOT NULL AND "failed_attempts" = 0`;
+/**
+ * A confirmed address: synced at least once, its subscription taken by the server since its last failure, and not sent
+ * back to probation. Only these are subscribed.
+ */
+const CONFIRMED = `"synced_at" IS NOT NULL AND "failed_attempts" = 0 AND "status" <> 'error'`;
 
 export type DescriptorRow = {
   id: string;
@@ -311,7 +314,7 @@ export class BitcoinStore {
    * Records a failed sync or subscription of the address with this scripthash and puts it into quarantine: it is not
    * watched or synced again before `next_retry_at`, which starts at `QUARANTINE_TIMEOUT_SECONDS` after a timeout and
    * at `QUARANTINE_MIN_SECONDS` otherwise, and doubles with every further failure up to `QUARANTINE_MAX_SECONDS`. A
-   * successful sync ends it.
+   * successful sync ends the pause; the failures count until the server takes the address's subscription (`confirm`).
    */
   async quarantine(scripthash: string, error: unknown): Promise<void> {
     const first = error instanceof ElectrumTimeoutError ? QUARANTINE_TIMEOUT_SECONDS : QUARANTINE_MIN_SECONDS;
@@ -321,6 +324,25 @@ export class BitcoinStore {
          "next_retry_at" = now() + make_interval(secs => LEAST($4 * power(2, LEAST("failed_attempts", 20)), $5))
        WHERE "blockchain" = $1 AND "scripthash" = $2`,
       [this.blockchain, scripthash, errorText(error), first, QUARANTINE_MAX_SECONDS],
+    );
+  }
+
+  /**
+   * Sends a confirmed address back to probation without counting a failure: its subscription failed among others,
+   * so the failure may not be its own. The probe reads it alone and decides.
+   */
+  async demote(scripthash: string, error: unknown): Promise<void> {
+    await this.db.query(
+      `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $3 WHERE "blockchain" = $1 AND "scripthash" = $2`,
+      [this.blockchain, scripthash, errorText(error)],
+    );
+  }
+
+  /** The server took the subscription of a synced address: its failures are over. */
+  async confirm(scripthash: string): Promise<void> {
+    await this.db.query(
+      `UPDATE "btc_watched_address" SET "failed_attempts" = 0 WHERE "blockchain" = $1 AND "scripthash" = $2`,
+      [this.blockchain, scripthash],
     );
   }
 
@@ -350,7 +372,7 @@ export class BitcoinStore {
   /**
    * Writes the result of one address sync in one transaction: its transactions, its rows of
    * `btc_address_transaction` and `btc_utxo` (rows that are gone are deleted; a mempool transaction that no watched
-   * address shows any more is marked dropped), and its status and balances; a quarantine ends. Each table is written
+   * address shows any more is marked dropped), and its status and balances; a quarantine pause ends. Each table is written
    * with one statement for all rows (the txids of a sync are distinct, and so are its outpoints).
    */
   async saveAddressSync(sync: AddressSync): Promise<void> {
@@ -442,7 +464,7 @@ export class BitcoinStore {
       await tx.query(
         `UPDATE "btc_watched_address" SET "electrum_status" = $3, "synced_at" = now(), "synced_tip_height" = $4,
            "confirmed_balance" = $5, "unconfirmed_balance" = $6, "status" = 'synced', "last_error" = NULL,
-           "failed_attempts" = 0, "next_retry_at" = NULL
+           "next_retry_at" = NULL
          WHERE "blockchain" = $1 AND "address" = $2`,
         [
           this.blockchain,

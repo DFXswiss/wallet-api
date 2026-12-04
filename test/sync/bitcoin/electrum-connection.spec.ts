@@ -267,6 +267,23 @@ describe('ElectrumConnection (Electrum mock)', () => {
     expect(connection.isSubscribed('slow')).toBe(false);
   });
 
+  it('times each subscription from its turn, so a batch that takes longer than the timeout loses none', async () => {
+    connection.start();
+    await until(() => connection.connected);
+    const hashes = Array.from({ length: 12 }, (_, index) => `h${index}`);
+    await connection.subscribe(hashes);
+    // The server answers in order, each subscription in a third of the timeout: twelve take four timeouts.
+    const original = mock.handlers['blockchain.scripthash.subscribe'];
+    mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) =>
+      new Promise((resolve) => setTimeout(() => resolve(original(params, socket)), FAST.requestTimeoutMs / 3));
+    await expect(connection.subscribe(['x1', 'x2', 'x3', 'x4', 'x5'])).resolves.toHaveProperty('size', 5);
+    mock.dropAll();
+    await until(() => mock.connections === 2 && connection.connected);
+    await until(() => hashes.every((hash) => connection.isSubscribed(hash)), 12 * FAST.requestTimeoutMs);
+    expect(failures).toEqual([]);
+    expect(mock.connections).toBe(2);
+  });
+
   it('stops watching a scripthash on request', async () => {
     connection.start();
     await until(() => connection.connected);

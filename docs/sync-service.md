@@ -134,10 +134,12 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   scripthash counts as subscribed only once the server confirmed it on the current connection. A subscription that the
   server refuses or does not answer within the request timeout fails only its scripthash, at a connect as in an address
   run: it is not subscribed again, and the connection stays (a timeout closes it once, and the next connect leaves that
-  scripthash out). The next address run books it as a failure of the address (quarantine, below), unless more than
-  `MAX_SUBSCRIBE_FAILURES` (3) failed at once or the control request fails: then it is the server's failure, nothing is
-  booked, and the addresses are subscribed again. The backoff starts again from its minimum after every connect whose
-  resubscription kept the connection.
+  scripthash out). electrs answers a connection in order, so the timer of a request starts at its turn, once every
+  request before it is answered: a request is never blamed for the time of a batch. A subscription that failed among
+  others is not booked on its address: once the control request passes, the next address run sends the address back
+  to probation without counting a failure, and the probe reads it alone and decides; when the control request fails,
+  it is the server's failure, nothing is booked, and the addresses are subscribed again. The backoff starts again from
+  its minimum after every connect whose resubscription kept the connection.
 - **Tip and node height.** `btc_chain_tip` holds the tip of the index (`height`, `hash`) and the height of its node
   (`node_height`). Electrum has no method for the node's height, so it is measured through electrs: the coinbase of
   the index tip (`blockchain.transaction.id_from_pos`) is read verbose (`blockchain.transaction.get`, which electrs
@@ -178,14 +180,17 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   of a run at most `PROBE_BATCH` (20) of them are read one after the other on `probe`, derived addresses of descriptors
   first, then those that never failed, then the most recently requested. The first timeout closes `probe` and ends the
   round, so a run costs at most one timeout per round, whatever the number of slow addresses, and never touches the
-  confirmed addresses. An address that syncs on probation is confirmed and subscribed on `addresses`.
-- **Quarantine.** When the read or write of an address fails, the control request on `chain` decides whose failure it
-  is: the server's tip, the coinbase of its tip block from the node (`blockchain.transaction.get`), and the history of a
-  script nobody pays to. When it fails too, the server fails: the run fails and nothing is booked on the address, so
+  confirmed addresses. An address that syncs on probation is subscribed alone on `addresses`: the server taking it
+  confirms the address (its failures are over); refusing it or not answering in time is a further failure of the
+  address, so its pause doubles.
+- **Quarantine.** When the read or write of an address fails, or its subscription alone after a read on probation, the
+  control request on `chain` decides whose failure it
+  is: the server's tip, the coinbase of its tip block from the node (`blockchain.transaction.get`), and the subscription
+  of a script nobody pays to. When it fails too, the server fails: the run fails and nothing is booked on the address, so
   everything is tried again on the next run. Otherwise the address is marked `error` with `last_error`, counts
   `failed_attempts`, and waits until `next_retry_at`: 1 h after a timeout and 1 min after any other failure, doubling with
   every further failure up to 24 h. Meanwhile it is neither subscribed nor read (also not on a notification); a
-  successful sync ends the quarantine. A failing address is no failure of the job `.addresses`: the run fails only when
+  successful read ends the pause, and the failures count until the server takes its subscription. A failing address is no failure of the job `.addresses`: the run fails only when
   the Electrum connection, the server, or the database fails, so one address never keeps `/health` unhealthy.
   `wallet_sync_bitcoin_failing_addresses` counts the addresses in this state. A row that is no address of the
   blockchain's network is marked `error` (`not an address of <blockchain>`, no scripthash), left out, and not tried
