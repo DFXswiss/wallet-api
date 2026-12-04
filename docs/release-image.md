@@ -110,8 +110,8 @@ GitHub runs). `secrets['GITHUB_TOKEN']` counts as a stored secret (stricter than
 
 The `environment:` lines alone protect nothing. When a job names an environment that does not exist, GitHub creates it
 on the first run, without a branch policy and without secrets, and the job runs; repository and organization secrets
-stay readable by every job, with or without an environment. The protection holds only once an admin has applied all
-of the required steps 1 to 6 below. Step 3 (repository and organization secrets deleted) is the one that keeps the
+stay readable by every job, with or without an environment. The protection holds only once all of the required
+steps 1 to 6 below are applied. Step 3 (repository and organization secrets deleted) is the one that keeps the
 secrets away from runs of other branches; step 4 keeps the `development` and `staging` credentials from writing
 `latest` only once `stg` and `beta` are published to repositories of their own (until then the residual of step 4
 stays); step 5 keeps people from pushing to the release branches directly; step 6 keeps identity tokens of other
@@ -121,7 +121,8 @@ own branch whose environment lacks a secret fails: without the Docker Hub secret
 infrastructure", which fails the run, but only after the promote step has already moved the channel tag. An admin of
 this repository applies steps 1 to 5 and 7, except the check of `image-published` per tag in step 4, which the owner
 of the repository in `DISPATCH_REPO` makes there; the operator of the image publish endpoint applies step 6. All of
-this is done before GitHub Actions are switched on again:
+this is done before the release workflows run with their `environment:` lines, since every push to `main`, `staging`
+or `develop` starts one:
 
 1. Settings > Environments: create `production`, `staging` and `development`. For each, "Deployment branches and
    tags": "Selected branches and tags" with exactly one branch rule, `main` for `production`, `staging` for `staging`,

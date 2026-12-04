@@ -830,10 +830,12 @@ branch publishes the tag `stg`, and `main` publishes the tag `latest`. The `stag
 already points at the head. Every run pushes the commit SHA tag; each run points the channel tag at the image of the
 branch's current head once that image exists;
 a manual run publishes only from the channel's own branch. The publishing jobs run in the GitHub environments
-`development`, `staging` and `production`. These protect the release secrets only once an admin has applied the
-settings in [docs/release-image.md](docs/release-image.md), "GitHub settings of the release workflows" (the
+`development`, `staging` and `production`. These protect the release secrets only once the settings in
+[docs/release-image.md](docs/release-image.md), "GitHub settings of the release workflows", are applied: the
 environments with their branch policy and secrets, the repository secrets deleted, separate credentials per
-environment, branch protection, and the required claim check of the image publish endpoint); until then the
+environment and branch protection by an admin of this repository, the check of `image-published` per tag by the owner
+of the repository in `DISPATCH_REPO`, and the required claim check by the operator of the image publish endpoint;
+until then the
 `environment:` lines alone protect nothing. Separate credentials keep the `staging` and `development` jobs from
 writing `latest` only once `stg` and `beta` are published to repositories of their own; until then that residual
 stays. The image is built for
