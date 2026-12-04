@@ -406,7 +406,8 @@ when given. The origin is required and is the BIP-84 account path of the network
 `{ descriptorId, descriptor, scannedAt }`; `descriptor` is the stored form (hardened steps written `h`, the fingerprint
 in lower case, with its checksum), and `scannedAt` is null until the sync service has scanned the gap limit. The sync
 service derives the addresses and keeps 20 unused ones after the last used one per chain. A descriptor is identified
-by its account key: registering the same key again, also with another origin, answers its registration.
+by the chain code and public key of its account key: registering the same key again, also with another origin or with
+the key encoded with another parent fingerprint or child number, answers its registration.
 
 Errors: 400 `BadRequest` (no string), 400 `DescriptorInvalid`, 404 `EsploraNotConfigured`, 409
 `DescriptorRegisteredElsewhere` (another wallet account registered it), 409 `TooManyDescriptors` (5 per account and
