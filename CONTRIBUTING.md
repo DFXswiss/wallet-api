@@ -53,12 +53,18 @@ merge into `develop` under the same conditions. Nobody merges a pull request who
 failing. The branch rule of `develop` enforces this without a required approval: it requires the checks of
 `wallet-api-ci.yml` and the commit status `A38 / report (develop)` that the A38 guard (`a38-guard.yml`) sets on the
 head through GitHub Actions. That status passes only when the review comments the guard requires and a valid author
-report or its waiver cover the head; a missing second review moves the pull request back to Draft
-([docs/release-image.md](docs/release-image.md), step 5).
+report or its waiver cover the head; a missing second review keeps the pull request from Ready and moves a ready one
+back to Draft (reason `second review comment missing`,
+<https://github.com/DFXswiss/agent/blob/3528240c62d72e8f50f8ec5ddda0c4d213f0f04a/docs/a38-guard.md>). Residual: the
+branch rule accepts this status from GitHub Actions, and a `pull_request` job of a branch of this repository can
+request `statuses: write` and post a passing `A38 / report (develop)` on its own head, which stands until the guard's
+next run on that head; a fork pull request cannot, its token is read-only. The section "Reviews and checks" lists
+this with the release statuses and names the fix.
 
 Release: `develop` -> `staging` -> `main`. The Auto Release PR workflow (`auto-release-pr.yaml`) opens both release pull
 requests, as `github-actions[bot]`: a push to `develop` opens `Release: develop -> staging`, a push to `staging`
-opens `Release: staging -> main`. A person does not open them, and a person merges each of them; no workflow and no AI
+opens `Release: staging -> main`. A manual run (`workflow_dispatch`) works only on `develop` or `staging` and
+does the same as a push there; on any other branch it fails. A person does not open them, and a person merges each of them; no workflow and no AI
 agent merges a release pull request. On the next push to the head branch, the workflow closes a release pull request
 that a person opened and opens its own; a push to `develop` also closes every open pull request from `develop` into
 `main`, since `develop` is released only through `staging`. The status "Release PR from the bot" fails any other
@@ -162,12 +168,16 @@ staging" therefore does not pass the branch rule while the status of that name f
 - A pull request from a branch of this repository can give its own `pull_request` job `statuses: write` and post a
   passing status under any of these names, which stands until the next run of `release-pr-status.yml`. A fork pull
   request cannot; its token is read-only.
+- The same holds for `A38 / report (develop)`, the status the branch rule of `develop` requires instead of a human
+  approval: a `pull_request` job of a branch of this repository can post it passing on its own head, and it stands
+  until the guard's next run on that head. With no human approval on `develop`, that status and the checks of
+  `wallet-api-ci.yml` are all that hold back a merge there.
 
-Both are open as long as the branch rules accept the names from GitHub Actions, because the jobs of a pull request and
-`release-pr-status.yml` share that source. The fix is to require the names from a dedicated source the pull request
-cannot use: a GitHub App whose key is stored only in an environment that only `main` may deploy to, with the required
-checks of the branch rules of `staging` and `main` pinned to that app, and `release-pr-status.yml` posting the statuses
-with that app's token. Until then the branch rule of `staging` must require exactly "Release PR from the bot" and
+These are open as long as the branch rules accept the names from GitHub Actions, because the jobs of a pull request,
+`release-pr-status.yml` and the A38 guard share that source. The fix is to require the names from a dedicated source
+the pull request cannot use: a GitHub App whose key is stored only in an environment that only `main` may deploy to,
+with the required checks of the branch rules of `develop`, `staging` and `main` pinned to that app, and
+`release-pr-status.yml` and the A38 guard posting their statuses with that app's token. Until then the branch rule of `staging` must require exactly "Release PR from the bot" and
 "Staging only from develop", the branch rule of `main` exactly "Release PR from the bot" and "Main only from staging",
 both accepting them as commit statuses set by GitHub Actions; the signal jobs have other names, and with no status and
 no check run of a required name the merge stays blocked.
@@ -177,7 +187,9 @@ first; then the pull request that brings this setup is merged into `develop`.
 
 Before that pull request is merged into `develop`: from then on `wallet-api-stg.yml` runs on every push to `develop`
 in the environment `staging`. An admin of this repository therefore first switches the deployment branch of the
-environment `staging` from `staging` to `develop` ([docs/release-image.md](docs/release-image.md), step 1), and the
+environment `staging` from `staging` to `develop` ([docs/release-image.md](docs/release-image.md), step 1), once the
+last STG run of the earlier setup has finished (the merge of that release into `main` lets `staging-from-main.yml`
+start one on `staging`), and the
 operator of the image publish endpoint switches the claim for `stg` from `refs/heads/staging` to `refs/heads/develop`
 (step 6). Otherwise the STG run of that push is refused by the environment or by the endpoint.
 
