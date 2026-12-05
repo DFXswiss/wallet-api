@@ -152,8 +152,11 @@ this is done before the release workflows run with their `environment:` lines, s
    force pushes: changes only through pull requests, no push by GitHub Actions. `main` and `staging` change only
    through the release pull requests and need at least one required approval of a person, and their required statuses
    (CONTRIBUTING.md, "Reviews and checks"). `develop` needs no approval: an AI agent may merge into it once the A38
-   reviews cover the head and every check is green (CONTRIBUTING.md, "Branches and release"); its rule requires the
-   checks of `wallet-api-ci.yml` (Format, Lint, Build, Test, Architecture, Sync tests, Spark tests) instead.
+   reviews cover the head and every check is green (CONTRIBUTING.md, "Branches and release"). Instead of the approval
+   its rule requires what proves both: the checks of `wallet-api-ci.yml` (Format, Lint, Build, Test, Architecture, Sync
+   tests, Spark tests) and the status that the A38 guard (`a38-guard.yml`, job `dfx pr guard`) posts on the head, which
+   passes only when the review comments the guard requires cover that head. Without the guard's status nothing but
+   the agent itself would hold back a merge without reviews.
 6. Required: the image publish endpoint (`https://image-published.dfxserve.com/v1/image-published`) checks the claims
    of the identity token. For every tag it requires the claim `repository` `DFXswiss/wallet-api`, and it accepts a
    token for the `latest` tag only with `environment` `production` and `ref` `refs/heads/main`; for `stg` only with
