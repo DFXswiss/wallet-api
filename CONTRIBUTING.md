@@ -1,7 +1,8 @@
 # Contributing
 
 Changes to Wallet API come through a draft pull request against `develop`. Pull requests must not target `main` or
-`staging` directly.
+`staging` directly: those two branches change only through the release pull requests (section "Branches and
+release").
 
 ## Architecture rule
 
@@ -36,20 +37,39 @@ through this service, which answers from its database; only the sync service con
 7b of docs/sync-migration-plan.md they are switched off). A pull
 request that moves the seed or the private key into this service is incomplete.
 
-The repository starts with `main` only. The `ensure-branches.yml` workflow creates `develop` when that ref is absent.
-The `staging-from-main.yml` workflow owns `staging`, and nothing else does: it creates `staging` when absent,
-fast-forwards it to every new `main` head, and then starts the `stg` build, including when `staging` already points at
-the head. Pull requests never target `staging`. The pull request that introduces that workflow targets `develop` and
-becomes active when the bot release pull request reaches `main`. Later pull requests target `develop`.
+## Branches and release
 
-The pull request from `develop` into `main` is opened only by the Auto Release PR workflow, as `github-actions[bot]`. A
-person does not open it. On the next push to `develop`, the workflow closes a release pull request that a person opened
-and opens its own. The status "Release PR from the bot" fails any other author, and the status "Main only from develop"
-fails any other head than this repository's `develop`.
+- `develop` is the integration branch. Every pull request targets it. It deploys the test environments: every push
+  publishes the image tags `beta` (DEV, `wallet-api-dev.yml`) and `stg` (STG, `wallet-api-stg.yml`).
+- `staging` is the release candidate for production. It deploys no environment and changes only through the release
+  pull request from `develop`.
+- `main` is production: every push publishes the image tag `latest` (`wallet-api-prd.yml`). It changes only through
+  the release pull request from `staging`.
+
+Merging into `develop`: an AI agent may merge its own pull request into `develop` without a human review once the
+reviews this file and [REVIEW.md](REVIEW.md) require (both A38 review comments, or one where `.github/pr-guard.json`
+allows it) cover the head of the pull request and every check of the pull request is green on that head. A person may
+merge into `develop` under the same conditions. Nobody merges a pull request whose reviews or checks are missing or
+failing.
+
+Release: `develop` -> `staging` -> `main`. The Auto Release PR workflow (`auto-release-pr.yaml`) opens both release pull
+requests, as `github-actions[bot]`: a push to `develop` opens `Release: develop -> staging`, a push to `staging`
+opens `Release: staging -> main`. A person does not open them, and a person merges each of them; no workflow and no AI
+agent merges a release pull request. On the next push to the head branch, the workflow closes a release pull request
+that a person opened and opens its own; a push to `develop` also closes every open pull request from `develop` into
+`main`, since `develop` is released only through `staging`. The status "Release PR from the bot" fails any other
+author, the status "Staging only from develop" fails a pull request into `staging` whose head is not this repository's
+`develop`, and the status "Main only from staging" fails a pull request into `main` whose head is not this repository's
+`staging`.
+
+The repository starts with `main` only. The `ensure-branches.yml` workflow creates `develop` and `staging` from the
+`main` head when one of them is absent.
+
+## Reviews and checks
 
 A38 is the review and local CI standard. The job inventory is `.github/a38.json`. The branch scope is
-`.github/pr-guard.json`. The guard enforces A38 on pull requests into `develop`. `main` is excluded: its only
-pull request is the release pull request from `develop`, which carries changes that already passed A38 on `develop`.
+`.github/pr-guard.json`. The guard enforces A38 on pull requests into `develop`. `staging` and `main` are excluded: their
+only pull requests are the release pull requests, which carry changes that already passed A38 on `develop`.
 
 The standard is pinned at
 <https://github.com/DFXswiss/agent/blob/3528240c62d72e8f50f8ec5ddda0c4d213f0f04a/docs/a38.md>.
@@ -82,9 +102,9 @@ The time limits keep every run of a pull request or a push, waiting included, un
 
 - `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. A new commit of a pull request cancels the run of
   the older one; every push has a concurrency group of its own, so it neither waits nor is cancelled.
-- `a38-pr-event.yml`, `release-pr-author.yml`, `main-from-develop.yml`: 1 minute each. They only signal a pull request
-  event; their completion starts the guard or `main-pr-status.yml`.
-- `main-pr-status.yml`: 3 minutes. Its runs share one concurrency group, so a run waits at most 3 minutes for the one
+- `a38-pr-event.yml`, `release-pr-author.yml`, `release-source-branch.yml`: 1 minute each. They only signal a pull
+  request event; their completion starts the guard or `release-pr-status.yml`.
+- `release-pr-status.yml`: 3 minutes. Its runs share one concurrency group, so a run waits at most 3 minutes for the one
   before it and ends within 6 minutes; signal and status end within 7 minutes after GitHub starts the signal run. Its
   sweep every 10 minutes is no pull request or push run and has the same 3-minute limit.
 - `a38-guard.yml`: 4 minutes for a pull request event, a comment or a finished CI run, so an event that waits for the
@@ -92,12 +112,12 @@ The time limits keep every run of a pull request or a push, waiting included, un
   it is no pull request or push run.
 - `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml`: build 5 minutes, then promote 2 minutes. Promote
   queues behind the promote of the same tag, so build, wait and promote end within 9 minutes.
-- `staging-from-main.yml` and `auto-release-pr.yaml` queue behind their own previous run: 4 minutes each, so wait and
-  run end within 8 minutes. The other workflows have one job of 5 minutes and no queue.
+- `auto-release-pr.yaml` queues behind its own previous run of the same branch: 4 minutes, so wait and run end within 8
+  minutes. The other workflows have one job of 5 minutes and no queue.
 
 The workflows use GitHub-hosted runners only, never self-hosted ones. Pull requests from forks get no secret: the checks
 of a pull request read none, its token is read-only, and nothing is built for deployment or published from a pull
-request; images are published only on a push to `develop`, `staging` or `main` or by `workflow_dispatch`. Every action
+request; images are published only on a push to `develop` or `main` or by `workflow_dispatch`. Every action
 from outside this repository is pinned to a full commit SHA.
 
 No workflow uses `pull_request_target`; `test/workflow-triggers.spec.ts` (part of `npm test`) fails if one does. A check
@@ -107,55 +127,62 @@ runs from the default branch and never checks out or runs pull request code does
 works this way: `a38-pr-event.yml` runs on every pull request event without permissions, and `a38-guard.yml` follows
 its completion through `workflow_run` and finds the pull request by the run's head branch and head SHA.
 
-The two gates of pull requests into `main` are the commit statuses "Release PR from the bot" (the author is
-`github-actions[bot]`) and "Main only from develop" (the head is `develop` of this repository). `main-pr-status.yml`
-posts them with `statuses: write`. It runs from the default branch only, so a pull request cannot change it: on a
-`schedule` every 10 minutes, on `workflow_dispatch`, and, for speed, on `workflow_run` when a signal completes:
-`release-pr-author.yml` ("Release PR author", job "Release PR author signal"), `main-from-develop.yml` ("Main source
-branch", job "Main source branch signal") or `a38-pr-event.yml`. The signals run on `pull_request` without permissions
-and run nothing of the pull request. Every run reads all open pull requests into `main` through the API (never
-`workflow_run.pull_requests` or artifacts) and posts both statuses on each head, `failure` for every pull request whose
-author is not the bot or whose head is not `develop` of this repository, also when its signal run is missing. A pull
-request that deletes or renames its signal workflows therefore still gets a failing status within one sweep. A fork pull
-request's signal run may wait for the approval of its workflows; the sweep does not wait for it.
+The gates of the release pull requests are commit statuses. A pull request into `staging` needs "Release PR from the
+bot" (the author is `github-actions[bot]`) and "Staging only from develop" (the head is `develop` of this repository);
+a pull request into `main` needs "Release PR from the bot" and "Main only from staging" (the head is `staging` of this
+repository). `release-pr-status.yml` posts them with `statuses: write`. It runs from the default branch only, so a pull
+request cannot change it: on a `schedule` every 10 minutes, on `workflow_dispatch`, and, for speed, on `workflow_run`
+when a signal completes: `release-pr-author.yml` ("Release PR author", job "Release PR author signal"),
+`release-source-branch.yml` ("Release source branch", job "Release source branch signal") or `a38-pr-event.yml`. The
+signals run on `pull_request` without permissions and run nothing of the pull request. Every run reads all open pull
+requests into `staging` and `main` through the API (never `workflow_run.pull_requests` or artifacts) and posts on each
+head "Release PR from the bot" and the source status of its base, `failure` for every pull request whose author is not
+the bot or whose head is not the source branch of its base in this repository, also when its signal run is missing. A
+pull request that deletes or renames its signal workflows therefore still gets a failing status within one sweep. A
+fork pull request's signal run may wait for the approval of its workflows; the sweep does not wait for it.
 
-Statuses belong to a commit, not to a pull request. Every open pull request into `main` at the same head SHA is judged,
-and one failure fails the status of that SHA. So a pull request from a fork whose head is the SHA of `develop` shows the
-bot pull request's green statuses only until the next run of `main-pr-status.yml` (at most one sweep, about 10 minutes);
-then both pull requests show the failure until the fork pull request is closed.
+Statuses belong to a commit, not to a pull request. Every open pull request into `staging` or `main` at the same head
+SHA is judged, and one failure fails the status of that SHA. So a pull request from a fork whose head is the SHA of
+`develop` or `staging` shows the bot pull request's green statuses only until the next run of `release-pr-status.yml`
+(at most one sweep, about 10 minutes); then both pull requests show the failure until the fork pull request is closed.
 
 What GitHub does when a check run and a commit status share a required name: "If a check and a commit status have the
 same name, both must pass when that name is required"
 (<https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks>).
-A pull request that adds its own job named "Release PR from the bot" or "Main only from develop" therefore does not pass
-the branch rule while the status of that name fails. What remains:
+A pull request that adds its own job named "Release PR from the bot", "Staging only from develop" or "Main only from
+staging" therefore does not pass the branch rule while the status of that name fails. What remains:
 
 - Before the first status of a new head arrives (one signal run, or at most one sweep of about 10 minutes when the
   signals are removed), only such a faked check run carries the name, and nothing documented makes GitHub wait for the
   status: in that window the branch rule does not block the merge.
 - A pull request from a branch of this repository can give its own `pull_request` job `statuses: write` and post a
-  passing status under either name, which stands until the next run of `main-pr-status.yml`. A fork pull request
-  cannot; its token is read-only.
+  passing status under any of these names, which stands until the next run of `release-pr-status.yml`. A fork pull
+  request cannot; its token is read-only.
 
-Both are open as long as the branch rule accepts the names from GitHub Actions, because the jobs of a pull request and
-`main-pr-status.yml` share that source. The fix is to require both names from a dedicated source the pull request
+Both are open as long as the branch rules accept the names from GitHub Actions, because the jobs of a pull request and
+`release-pr-status.yml` share that source. The fix is to require the names from a dedicated source the pull request
 cannot use: a GitHub App whose key is stored only in an environment that only `main` may deploy to, with the required
-checks of the branch rule of `main` pinned to that app, and `main-pr-status.yml` posting the statuses with that app's
-token. Until then the branch rule of `main` must require exactly the two names, "Release PR from the bot" and "Main only
-from develop", and accept them as commit statuses set by GitHub Actions; the signal jobs have other names, and with no status
-and no check run of a required name the merge stays blocked.
+checks of the branch rules of `staging` and `main` pinned to that app, and `release-pr-status.yml` posting the statuses
+with that app's token. Until then the branch rule of `staging` must require exactly "Release PR from the bot" and
+"Staging only from develop", the branch rule of `main` exactly "Release PR from the bot" and "Main only from staging",
+both accepting them as commit statuses set by GitHub Actions; the signal jobs have other names, and with no status and
+no check run of a required name the merge stays blocked.
 
 One-time step at the release of this setup: the default branch is `main`, and GitHub runs a `workflow_run` workflow,
-`issue_comment` and `schedule` only from the default branch. So `main-pr-status.yml` and the guard's trigger on
-"a38 pr event" take effect only once the change is released to `main`. Until then the guard reacts to comments, the
-schedule, manual dispatch and finished runs of Wallet API CI, but not to "a38 pr event" (its old `pull_request_target`
-trigger on `main` fails at start), and the old checks "Release PR from the
-bot" and "Main only from develop" on `main` fail at start as well. The release pull request that carries the change can
-therefore get the two statuses from no workflow. For that one release pull request an admin checks its author
-(`github-actions[bot]`) and head (`DFXswiss/wallet-api@develop`) and either sets the two commit statuses "Release PR from
-the bot" and "Main only from develop" on its head once, or merges it with a bypass of the branch rule. At that moment the
-admin switches the branch rule of `main` to require these two names as commit statuses. From then on
-`main-pr-status.yml` provides them for every pull request into `main`.
+`issue_comment` and `schedule` only from the default branch. So `release-pr-status.yml` and the guard's trigger on
+"a38 pr event" take effect only once this setup is released to `main`. Until then the guard reacts to comments, the
+schedule, manual dispatch and finished runs of Wallet API CI, but not to "a38 pr event", and `main` keeps its earlier
+gates: the checks "Release PR from the bot" and "Main only from develop" on `pull_request_target`, which judge pull
+requests into `main` only and fail every head other than `develop`; nothing judges pull requests into `staging`. The
+first release pull requests of this setup (`develop -> staging`, then `staging -> main`) can therefore get their
+statuses from no workflow. For each of them an admin checks its author (`github-actions[bot]`) and head
+(`DFXswiss/wallet-api@develop` into `staging`, `DFXswiss/wallet-api@staging` into `main`) and either sets the two commit
+statuses its branch rule requires on its head once, or merges it with a bypass of the branch rule. When the release
+reaches `main`, the admin switches the branch rules: `staging` requires "Release PR from the bot" and "Staging only
+from develop", `main` requires "Release PR from the bot" and "Main only from staging" instead of "Main only from
+develop", all as commit statuses. From then on `release-pr-status.yml` provides them for every pull request into
+`staging` and `main`. The open release pull request from `develop` into `main` of the earlier setup is not merged: the
+next push to `develop` closes it.
 
 Reviews follow [REVIEW.md](REVIEW.md).
 
