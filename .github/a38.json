@@ -136,22 +136,22 @@
     {
       "workflow": ".github/workflows/ensure-branches.yml",
       "job": "ensure",
-      "reason": "Creates the develop ref when it is absent. It is housekeeping, not an author test."
+      "reason": "Creates the develop and staging refs when they are absent. It is housekeeping, not an author test."
     },
     {
       "workflow": ".github/workflows/auto-release-pr.yaml",
       "job": "create-release-pr",
-      "reason": "Opens a draft pull request from develop to main. It is not an author test."
+      "reason": "Opens the draft release pull requests from develop to staging and from staging to main. It is not an author test."
     },
     {
       "workflow": ".github/workflows/release-pr-author.yml",
       "job": "signal",
-      "reason": "Signals a pull request event into main so that Main pull request status judges its author. It is not an author test."
+      "reason": "Signals a pull request event into staging or main so that Release pull request status judges its author. It is not an author test."
     },
     {
-      "workflow": ".github/workflows/main-pr-status.yml",
+      "workflow": ".github/workflows/release-pr-status.yml",
       "job": "status",
-      "reason": "Posts the statuses Release PR from the bot and Main only from develop on the head of a pull request into main. It is not an author test."
+      "reason": "Posts the statuses Release PR from the bot, Staging only from develop and Main only from staging on the head of a pull request into staging or main. It is not an author test."
     },
     {
       "workflow": ".github/workflows/wallet-api-dev.yml",
@@ -166,12 +166,12 @@
     {
       "workflow": ".github/workflows/wallet-api-stg.yml",
       "job": "build-and-push",
-      "reason": "Publishes the staging container image by its commit SHA in the environment staging. It is not an author test."
+      "reason": "Publishes the develop container image for STG by its commit SHA in the environment staging. It is not an author test."
     },
     {
       "workflow": ".github/workflows/wallet-api-stg.yml",
       "job": "promote",
-      "reason": "Points the stg tag at the image of the current staging head in the environment staging. It is not an author test."
+      "reason": "Points the stg tag at the image of the current develop head in the environment staging. It is not an author test."
     },
     {
       "workflow": ".github/workflows/wallet-api-prd.yml",
@@ -184,14 +184,9 @@
       "reason": "Points the latest tag at the image of the current main head in the environment production. It is not an author test."
     },
     {
-      "workflow": ".github/workflows/main-from-develop.yml",
+      "workflow": ".github/workflows/release-source-branch.yml",
       "job": "signal",
-      "reason": "Signals a pull request event into main so that Main pull request status judges its source branch. It is not an author test."
-    },
-    {
-      "workflow": ".github/workflows/staging-from-main.yml",
-      "job": "fast-forward",
-      "reason": "Fast-forwards staging to every new main head and starts the STG build. It is housekeeping, not an author test."
+      "reason": "Signals a pull request event into staging or main so that Release pull request status judges its source branch. It is not an author test."
     }
   ]
 }

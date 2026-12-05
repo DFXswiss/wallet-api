@@ -1,5 +1,7 @@
 # Wallet API
 
+Pull requests target `develop`; the release path is `develop` -> `staging` -> `main` (section "Branch model").
+
 Wallet logic, data preparation, and calculations belong in this service.
 [DFXswiss/app](https://github.com/DFXswiss/app) stays a thin client. Device steps are named below; there is no
 exception for Spark.
@@ -824,11 +826,22 @@ itself can run as a member of the `wallet_api` role, which may not change the sc
 
 ## Branch model
 
-- `develop` is the integration branch. Pull requests target `develop` once that branch exists.
-- `staging` is the pre-production line. The `staging-from-main.yml` workflow moves it, and nothing else does: every
-  new `main` head is fast-forwarded onto `staging`, and that run then starts the `stg` build even when `staging`
-  already points at that head. Pull requests never target `staging`.
-- `main` is the release line. A push to `main` creates `develop` when it is absent.
+**Every pull request targets `develop`.** Pull requests never target `staging` or `main`; those two branches change
+only through the release pull requests below.
+
+- `develop` is the integration branch and deploys the test environments: every push publishes the image tags `beta`
+  (DEV) and `stg` (STG). AI agents may merge their own pull requests into `develop` without a human review once the
+  reviews that [CONTRIBUTING.md](CONTRIBUTING.md) and [REVIEW.md](REVIEW.md) require are done on the head and every
+  check of the pull request is green.
+- `staging` is the release candidate for production. It deploys no environment and changes only through the release
+  pull request from `develop`.
+- `main` is production: every push publishes the image tag `latest`. It changes only through the release pull request
+  from `staging`.
+
+Release path: `develop` -> `staging` -> `main`. The Auto Release PR workflow opens both release pull requests as
+`github-actions[bot]`: a push to `develop` opens `Release: develop -> staging`, a push to `staging` opens
+`Release: staging -> main`. A person merges each of them. A push to `main` creates `develop` and `staging` when they are
+absent.
 
 ## Development
 
@@ -849,10 +862,9 @@ caller sets its own `User-Agent`. Some upstreams, CoinGecko among them, refuse r
 
 ## Image
 
-The container image is `dfxswiss/wallet-api`. `develop` publishes the tag `beta`, the `staging`
-branch publishes the tag `stg`, and `main` publishes the tag `latest`. The `staging-from-main.yml` workflow keeps
-`staging` at every new `main` head as a fast-forward and starts the `stg` build for it, including when `staging`
-already points at the head. Every run pushes the commit SHA tag; each run points the channel tag at the image of the
+The container image is `dfxswiss/wallet-api`. `develop` publishes the tags `beta` (DEV) and `stg` (STG), and `main`
+publishes the tag `latest`; the `staging` branch publishes nothing. Every run pushes the commit SHA tag; each run
+points the channel tag at the image of the
 branch's current head once that image exists;
 a manual run publishes only from the channel's own branch. The publishing jobs run in the GitHub environments
 `development`, `staging` and `production`. These protect the release secrets only once the settings in

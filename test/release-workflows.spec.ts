@@ -153,7 +153,8 @@ function workflowLevelUse(text: string): string[] {
 
 const releaseWorkflows = [
   { file: 'wallet-api-dev.yml', environment: 'development', branch: 'develop' },
-  { file: 'wallet-api-stg.yml', environment: 'staging', branch: 'staging' },
+  // STG deploys from develop like DEV; the branch staging is the release candidate and deploys nothing.
+  { file: 'wallet-api-stg.yml', environment: 'staging', branch: 'develop' },
   { file: 'wallet-api-prd.yml', environment: 'production', branch: 'main' },
 ];
 

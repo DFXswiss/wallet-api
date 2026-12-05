@@ -1,8 +1,10 @@
+# Opens the two release pull requests as github-actions[bot]: a push to develop opens develop -> staging, a push to
+# staging opens staging -> main. A person merges each of them; this workflow never merges.
 name: Auto Release PR
 
 on:
   push:
-    branches: [develop]
+    branches: [develop, staging]
   workflow_dispatch:
 
 permissions:
@@ -10,7 +12,7 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: auto-release-pr
+  group: auto-release-pr-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -19,23 +21,51 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
+      - name: Choose the release step
+        id: step
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          case "${REF}" in
+            refs/heads/develop) echo "head=develop" >> "${GITHUB_OUTPUT}"; echo "base=staging" >> "${GITHUB_OUTPUT}" ;;
+            refs/heads/staging) echo "head=staging" >> "${GITHUB_OUTPUT}"; echo "base=main" >> "${GITHUB_OUTPUT}" ;;
+            *)
+              echo "::error::Release pull requests start only from refs/heads/develop or refs/heads/staging, not ${REF}"
+              exit 1
+              ;;
+          esac
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch main
-        run: git fetch origin main
+      - name: Fetch base and head
+        env:
+          BASE: ${{ steps.step.outputs.base }}
+          HEAD: ${{ steps.step.outputs.head }}
+        run: git fetch --no-tags origin "${BASE}" "${HEAD}"
 
       - name: Create draft release PR when needed
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE: ${{ steps.step.outputs.base }}
+          HEAD: ${{ steps.step.outputs.head }}
         run: |
           set -euo pipefail
           bot='github-actions[bot]'
-          close_note='Closed: the pull request from develop into main is opened only by the Auto Release PR workflow, as github-actions[bot].'
-          open_prs=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=main&head=${GITHUB_REPOSITORY_OWNER}:develop&per_page=100" --jq '.[] | "\(.number) \(.user.login)"')
+          if [ "${HEAD}" = "develop" ]; then
+            # develop is released through staging: a pull request from develop into main is never merged.
+            retired=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=main&head=${GITHUB_REPOSITORY_OWNER}:develop&per_page=100" --jq '.[] | .number')
+            for number in ${retired}; do
+              echo "Closing #${number}: develop is released into staging, not into main."
+              gh pr close "${number}" --repo "${GITHUB_REPOSITORY}" --comment 'Closed: develop is released through staging. The Auto Release PR workflow opens develop -> staging, then staging -> main.'
+            done
+          fi
+          close_note="Closed: the pull request from ${HEAD} into ${BASE} is opened only by the Auto Release PR workflow, as github-actions[bot]."
+          open_prs=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=${BASE}&head=${GITHUB_REPOSITORY_OWNER}:${HEAD}&per_page=100" --jq '.[] | "\(.number) \(.user.login)"')
           bot_pr=""
           while read -r number author; do
             [ -n "${number}" ] || continue
@@ -50,23 +80,41 @@ jobs:
             echo "Release pull request #${bot_pr} from ${bot} is already open; skipping."
             exit 0
           fi
-          ahead=$(git rev-list --count origin/main..origin/develop)
+          ahead=$(git rev-list --count "origin/${BASE}..origin/${HEAD}")
           if [ "$ahead" = "0" ]; then
-            echo "origin/main..origin/develop is empty; skipping."
+            echo "origin/${BASE}..origin/${HEAD} is empty; skipping."
             exit 0
           fi
-          body=$(printf '%s\n' \
-            'EN:' \
-            'Merging this pull request publishes the production image tag.' \
-            'That publish is a human decision.' \
-            'This draft only proposes merging develop into main.' \
-            '' \
-            '<details>' \
-            '<summary>Details</summary>' \
-            '' \
-            'The tag latest is published when this merge reaches main.' \
-            'Review the commits before merging.' \
-            'This workflow does not merge the pull request.' \
-            '' \
-            '</details>')
-          gh pr create --draft --base main --head develop --title "Release: develop -> main" --body "$body"
+          if [ "${BASE}" = "staging" ]; then
+            body=$(printf '%s\n' \
+              'EN:' \
+              'Merging this pull request moves the tested develop state to staging, the release candidate for production.' \
+              'That step is a human decision.' \
+              'This draft only proposes merging develop into staging.' \
+              '' \
+              '<details>' \
+              '<summary>Details</summary>' \
+              '' \
+              'develop deploys the test environments (tags beta and stg); staging deploys no environment.' \
+              'When this merge reaches staging, the workflow opens the release pull request from staging into main.' \
+              'Review the commits before merging.' \
+              'This workflow does not merge the pull request.' \
+              '' \
+              '</details>')
+          else
+            body=$(printf '%s\n' \
+              'EN:' \
+              'Merging this pull request publishes the production image tag.' \
+              'That publish is a human decision.' \
+              'This draft only proposes merging staging into main.' \
+              '' \
+              '<details>' \
+              '<summary>Details</summary>' \
+              '' \
+              'The tag latest is published when this merge reaches main.' \
+              'Review the commits before merging.' \
+              'This workflow does not merge the pull request.' \
+              '' \
+              '</details>')
+          fi
+          gh pr create --draft --base "${BASE}" --head "${HEAD}" --title "Release: ${HEAD} -> ${BASE}" --body "$body"
