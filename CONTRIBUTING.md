@@ -51,8 +51,10 @@ reviews this file and [REVIEW.md](REVIEW.md) require (both A38 review comments, 
 allows it) cover the head of the pull request and every check of the pull request is green on that head. A person may
 merge into `develop` under the same conditions. Nobody merges a pull request whose reviews or checks are missing or
 failing. The branch rule of `develop` enforces this without a required approval: it requires the checks of
-`wallet-api-ci.yml` and the status of the A38 guard (`a38-guard.yml`, job `dfx pr guard`), which passes only when the
-required review comments cover the head ([docs/release-image.md](docs/release-image.md), step 5).
+`wallet-api-ci.yml` and the commit status `A38 / report (develop)` that the A38 guard (`a38-guard.yml`) sets on the
+head through GitHub Actions. That status passes only when the review comments the guard requires and a valid author
+report or its waiver cover the head; a missing second review moves the pull request back to Draft
+([docs/release-image.md](docs/release-image.md), step 5).
 
 Release: `develop` -> `staging` -> `main`. The Auto Release PR workflow (`auto-release-pr.yaml`) opens both release pull
 requests, as `github-actions[bot]`: a push to `develop` opens `Release: develop -> staging`, a push to `staging`
@@ -182,15 +184,23 @@ operator of the image publish endpoint switches the claim for `stg` from `refs/h
 At the release of this setup: the default branch is `main`, and GitHub runs a `workflow_run` workflow,
 `issue_comment` and `schedule` only from the default branch. So `release-pr-status.yml` and the guard's trigger on
 "a38 pr event" take effect only once this setup is released to `main`. Until then `main` keeps the release gates of the
-earlier setup, "Release PR from the bot" and "Main only from develop", which judge pull requests into `main` only and
-fail every head other than `develop`; nothing judges pull requests into `staging`. The first release pull requests of this setup (`develop -> staging`, then `staging -> main`) can therefore get their
-statuses from no workflow. For each of them an admin checks its author (`github-actions[bot]`) and head
-(`DFXswiss/wallet-api@develop` into `staging`, `DFXswiss/wallet-api@staging` into `main`) and either sets the two commit
-statuses its branch rule requires on its head once, or merges it with a bypass of the branch rule. When the release
-reaches `main`, the admin switches the branch rules: `staging` requires "Release PR from the bot" and "Staging only
-from develop", `main` requires "Release PR from the bot" and "Main only from staging" instead of "Main only from
-develop", all as commit statuses. From then on `release-pr-status.yml` provides them for every pull request into
-`staging` and `main`.
+earlier setup: its status workflow judges pull requests into `main` only, fails "Main only from develop" for every head
+other than `develop` and posts it again at every sweep (every 10 minutes), so a status set by hand does not last.
+Nothing judges pull requests into `staging`, and the A38 guard reads `.github/pr-guard.json` from `main`, which
+excludes only `main`: it enforces A38 on a pull request into `staging` and moves it back to Draft, and a Draft cannot
+be merged. So an admin releases this setup once by hand:
+
+1. The first release pull request `develop -> staging`: the admin checks its author (`github-actions[bot]`) and head
+   (`DFXswiss/wallet-api@develop`), disables the workflow "dfx pr guard" (Actions > dfx pr guard > Disable workflow),
+   marks the pull request ready for review, merges it (with a bypass of the branch rule of `staging` when that rule
+   already requires statuses), and enables the workflow again right after the merge.
+2. The first release pull request `staging -> main`: the admin checks its author (`github-actions[bot]`) and head
+   (`DFXswiss/wallet-api@staging`) and merges it with a bypass of the branch rule of `main`; setting the statuses by
+   hand does not work here, because the earlier status workflow overwrites "Main only from develop" with a failure.
+3. Once that merge reaches `main`, the admin switches the branch rules: `staging` requires "Release PR from the bot"
+   and "Staging only from develop", `main` requires "Release PR from the bot" and "Main only from staging" instead of
+   "Main only from develop", all as commit statuses set by GitHub Actions. From then on `release-pr-status.yml`
+   provides them for every pull request into `staging` and `main`, and the guard no longer enforces A38 on `staging`.
 
 Reviews follow [REVIEW.md](REVIEW.md).
 
