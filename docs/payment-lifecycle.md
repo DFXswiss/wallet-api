@@ -9,17 +9,19 @@ client shows what this service returns and keeps no payment state of its own.
 ```text
 prepare ──> prepared ──submit──> queued ──node takes it──> broadcast ──block──> confirmed
                │                   │  │                       │  ^                 │
-               │ 10 min            │  │ 24 h without          │  └──── reorg ──────┘
-               v                   │  v the node              v rebroadcast refused
-            expired                │ failed                rejected
+               │ 10 min, or        │  │ 24 h without          │  └──── reorg ──────┘
+               │ PaymentNotSubmitted v the node              v rebroadcast refused
+               v                   │ failed                rejected
+            expired                │
                │ 24 h              v
                v               rejected
            deleted (404)
 ```
 
 - `prepared`: `POST prepare` stored the payment (`bitcoin_prepared_payment`) and reserved its inputs for 10 minutes.
-- `expired`: it was not submitted within 10 minutes. Its inputs are free again. A submit answers 410 `PrepareExpired`
-  for 24 hours, then the row is deleted and a submit answers 404 `PrepareNotFound`. Nothing was sent.
+- `expired`: it was not submitted within 10 minutes, or a submit by its prepare id alone answered 409
+  `PaymentNotSubmitted` and ended it (see "Lost answers"). Its inputs are free again. A submit answers 410
+  `PrepareExpired` for 24 hours, then the row is deleted and a submit answers 404 `PrepareNotFound`. Nothing was sent.
 - `queued`: `POST submit` stored the signed transaction in the outbox (`btc_outgoing_transaction`); the broadcaster of
   the sync service has not had it accepted by the node yet. This is the **unresolved** payment.
 - `broadcast`: the node accepted it. `confirmed`: it is in a block (back to `broadcast` after a reorg).
