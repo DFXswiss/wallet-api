@@ -502,7 +502,11 @@ export class BitcoinSendService {
     // must be answered with its row, never with 410.
     const queued = await this.store.underSpendLock(blockchain, null, async (spend) => {
       const locked = await spend.lockPrepared(record.id, walletAccountId);
-      if (!locked || locked.submittedAt) {
+      if (!locked) {
+        // Swept while this request waited for the lock: it had expired more than a day ago, and nothing was queued.
+        throw walletError(404, 'PrepareNotFound');
+      }
+      if (locked.submittedAt) {
         // A parallel submit of the same payment was first; its row is answered below.
         return false;
       }
@@ -602,10 +606,19 @@ export class BitcoinSendService {
     return rows.map(outgoingView);
   }
 
-  /** Waits for the broadcaster's first result, then maps the row to the answer of submit. */
+  /**
+   * Waits for the broadcaster's first result, then maps the row to the answer of submit. Called only for a submitted
+   * payment: one without a row was sent before the outbox existed and is answered as broadcast.
+   */
   private async answer(blockchain: string, record: PreparedRow, alreadySubmitted: boolean): Promise<SubmitResult> {
     const row = await this.waitForResult(blockchain, record);
-    const status = row?.status ?? 'queued';
+    if (!row) {
+      return {
+        httpStatus: 200,
+        body: { txid: record.txid, prepareId: record.id, status: 'broadcast', alreadySubmitted: true },
+      };
+    }
+    const status = row.status;
     if (status === 'rejected') {
       throw walletError(422, 'BroadcastRejected');
     }

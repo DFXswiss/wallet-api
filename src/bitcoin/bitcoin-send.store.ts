@@ -99,8 +99,12 @@ const OUTGOING_COLUMNS = `"txid", "prepare_id" AS "prepareId", "status", "attemp
   "amount", "fee", "destination", "created_at" AS "createdAt", "broadcast_at" AS "broadcastAt",
   "confirmed_at" AS "confirmedAt", "block_height" AS "blockHeight"`;
 
+// `live` by the time the statement runs (`clock_timestamp()`), not by the start of its transaction (`now()`): a
+// submit whose transaction began before another one ended the prepare (`endPrepared`) and that gets the lock after
+// it must see the prepare as ended.
 const PREPARED_COLUMNS = `"id", "wallet_account_id" AS "walletAccountId", "blockchain", "txid", "inputs", "outputs",
-  "amount", "fee", "submitted_at" AS "submittedAt", "expires_at" AS "expiresAt", "expires_at" > now() AS "live"`;
+  "amount", "fee", "submitted_at" AS "submittedAt", "expires_at" AS "expiresAt",
+  "expires_at" > clock_timestamp() AS "live"`;
 
 /** Anything that runs SQL: the data source or the manager of one transaction. */
 type Runner = Pick<EntityManager, 'query'>;
@@ -237,16 +241,17 @@ export class SpendTransaction {
   }
 
   /**
-   * Ends an unsubmitted prepared payment now (`expires_at` = now): its inputs are free again and a submit of it answers
-   * 410 `PrepareExpired`. Call it on a row locked by {@link lockPrepared}. Answers false, and changes nothing, when the
-   * payment is submitted or no longer live.
+   * Ends an unsubmitted prepared payment now (`expires_at` = the time of the statement, `clock_timestamp()`): its
+   * inputs are free again and a submit of it answers 410 `PrepareExpired`, also one whose transaction began earlier
+   * (`live` of {@link lockPrepared} uses the same clock). Call it on a row locked by {@link lockPrepared}. Answers false,
+   * and changes nothing, when the payment is submitted or no longer live.
    */
   async endPrepared(id: string): Promise<boolean> {
     // Counted in a SELECT: the driver answers an UPDATE with its rows and the affected count, not with the rows alone.
     const [row] = await this.runner.query(
       `WITH "ended" AS (
-         UPDATE "bitcoin_prepared_payment" SET "expires_at" = now()
-         WHERE "id" = $1 AND "submitted_at" IS NULL AND "expires_at" > now() RETURNING "id"
+         UPDATE "bitcoin_prepared_payment" SET "expires_at" = clock_timestamp()
+         WHERE "id" = $1 AND "submitted_at" IS NULL AND "expires_at" > clock_timestamp() RETURNING "id"
        )
        SELECT count(*)::int AS "count" FROM "ended"`,
       [id],

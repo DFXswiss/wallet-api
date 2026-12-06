@@ -823,6 +823,16 @@ describe('submit into the outbox', () => {
     );
   });
 
+  it('answers a signed submit 404 when its prepare was swept while it waited for the lock, and queues nothing', async () => {
+    const { service, store, payment, transactionHex } = await prepared();
+    const live = await store.findPrepared(payment.prepareId, ACCOUNT, REGTEST);
+    jest.spyOn(store, 'findPrepared').mockResolvedValueOnce(live).mockResolvedValueOnce(undefined);
+    expect(
+      await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex })),
+    ).toEqual({ status: 404, code: 'PrepareNotFound' });
+    expect(store.outbox.size).toBe(0);
+  });
+
   it('answers by the prepare id alone 410 or 404 when the payment expired or was swept before the lock', async () => {
     const { service, store, payment } = await prepared();
     const live = await store.findPrepared(payment.prepareId, ACCOUNT, REGTEST);
@@ -856,17 +866,18 @@ describe('submit into the outbox', () => {
     });
   });
 
-  it('answers 202 when the prepared payment vanished under the lock and nothing was queued', async () => {
+  it('answers a payment sent before the outbox existed as broadcast also when only the lock shows it submitted', async () => {
     const { service, store, payment, transactionHex } = await prepared({ timing: { waitMs: 20, pollMs: 5 } });
-    const live = await store.findPrepared(payment.prepareId, ACCOUNT, REGTEST);
-    store.prepared.delete(payment.prepareId);
-    jest.spyOn(store, 'findPrepared').mockResolvedValueOnce(live);
-    await expect(
-      service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex }),
-    ).resolves.toMatchObject({
-      httpStatus: 202,
-      body: { status: 'queued', alreadySubmitted: true },
-    });
+    const unsubmitted = await store.findPrepared(payment.prepareId, ACCOUNT, REGTEST);
+    (store.prepared.get(payment.prepareId) as { submittedAt: Date | null }).submittedAt = new Date();
+    for (const dto of [{ prepareId: payment.prepareId, transactionHex }, { prepareId: payment.prepareId }]) {
+      jest.spyOn(store, 'findPrepared').mockResolvedValueOnce(unsubmitted);
+      await expect(service.submit(ACCOUNT, REGTEST, dto)).resolves.toEqual({
+        httpStatus: 200,
+        body: { txid: payment.txid, prepareId: payment.prepareId, status: 'broadcast', alreadySubmitted: true },
+      });
+    }
+    expect(store.outbox.size).toBe(0);
   });
 
   it('queues its own row when another account’s row with the same txid failed, and answers only its own', async () => {

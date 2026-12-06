@@ -14,6 +14,7 @@ import {
   NewOutgoing,
   NewPrepared,
   OUTGOING_CHANNEL,
+  SpendTransaction,
 } from '../../src/bitcoin/bitcoin-send.store';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
@@ -401,6 +402,24 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     await expect(store.findPrepared(live.id, ACCOUNT, REGTEST)).resolves.toMatchObject({ live: false });
     await expect(store.findPrepared(submitted.id, ACCOUNT, REGTEST)).resolves.toMatchObject({ live: true });
     await expect(store.countLive(ACCOUNT)).resolves.toBe(0);
+  });
+
+  it('shows an ended prepare as not live to a transaction that began before it was ended', async () => {
+    const live = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared()));
+    // A submit's transaction begins first, then another request ends the prepare and commits.
+    const early = api.createQueryRunner();
+    await early.startTransaction();
+    try {
+      await early.query('SELECT now()');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await expect(store.underSpendLock(REGTEST, null, (tx) => tx.endPrepared(live.id))).resolves.toBe(true);
+      // The early transaction reads the row only now: by the clock of its statement the prepare is over.
+      const seen = await new SpendTransaction(early.manager, REGTEST).lockPrepared(live.id, ACCOUNT);
+      expect(seen).toMatchObject({ id: live.id, live: false, submittedAt: null });
+    } finally {
+      await early.rollbackTransaction();
+      await early.release();
+    }
   });
 
   it('reads the unresolved payment: the oldest queued row of the account and blockchain', async () => {
