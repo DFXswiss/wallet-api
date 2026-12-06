@@ -48,8 +48,10 @@ refused.
 
 Revoking a passkey and signing in with another passkey are not refused while a payment is queued: the outbox row holds
 the signed transaction and belongs to the wallet account, not to a session or a passkey, and the broadcaster needs no
-key to send it. The payment goes out unchanged, and every later session of the account reads it in
-`unresolvedPayment`.
+key to send it. Revoking the account's passkey ends the account's sessions (401 `SessionInvalid`), and the payment
+still goes out unchanged: the sync service moves it to `broadcast` and on. Another passkey is another wallet account
+(`register/finish` creates one account per passkey): its payments neither see nor wait for this one, and its
+sessions never see this payment.
 
 ## Lost answers
 
@@ -62,10 +64,13 @@ per prepared payment.
 
 ## Refusals
 
-Every code of `POST account`, `POST prepare` and `POST submit` answers `{ statusCode, code, message, retryable }`:
-`message` is a sentence meant for the user (`src/common/wallet-error-catalog.ts`), and `retryable` says whether the
+The codes these routes raise themselves are in a catalog (`src/common/wallet-error-catalog.ts`). A catalogued code
+answers `{ statusCode, code, message, userMessage, retryable }` on every route that raises it: `message` stays the
+code (released clients compare it), `userMessage` is a sentence meant for the user, and `retryable` says whether the
 same request can succeed when it is sent again (with `Retry-After` where the wait is known). The client shows
-`message`, offers a retry only when `retryable` is true, and never shows a code.
+`userMessage`, offers a retry only when `retryable` is true, and never shows a code. Codes of every route that the
+catalog does not hold (`BadRequest`, `PayloadTooLarge`, `SessionRequired`, `SessionInvalid`, `WalletFamilyDisabled`)
+answer without `userMessage` and `retryable`.
 
 ## Receive addresses
 

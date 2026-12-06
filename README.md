@@ -434,10 +434,12 @@ answers 503 `ChainSyncStale`. Wallet addresses must be P2WPKH on that
 network (`bc1q`, `tb1q`, `bcrt1q`); bech32 addresses are accepted in all lower or all upper case and are returned in
 lower case. All amounts are integer sats.
 
-Errors have the shape `{ statusCode, code, message }`. The codes of `account`, `prepare`, and `submit` add `retryable`
-(whether the same request can succeed when it is sent again) and carry in `message` a sentence meant for the user (the
-catalog `src/common/wallet-error-catalog.ts`; the life cycle is [docs/payment-lifecycle.md](docs/payment-lifecycle.md)).
-For every other code `message` repeats `code`. The
+Errors have the shape `{ statusCode, code, message }`, and `message` repeats `code`. The codes that `account`,
+`prepare`, and `submit` raise themselves are in the catalog `src/common/wallet-error-catalog.ts`; on every route that
+raises one of them the answer adds `userMessage` (a sentence meant for the user) and `retryable` (whether the same
+request can succeed when it is sent again). `BadRequest`, `PayloadTooLarge`, the session codes and
+`WalletFamilyDisabled` are not in the catalog. The life cycle of a payment is
+[docs/payment-lifecycle.md](docs/payment-lifecycle.md). The
 request body is checked in two steps. First, the JSON types: a missing required field, or a field of the wrong JSON
 type (for example a number for `amount`, a string for `historyLimit`, or a non-string entry in `addresses`), answers
 400 `BadRequest`, and `message` is then an array of validation messages. An optional field may be left out, but JSON

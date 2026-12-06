@@ -41,7 +41,8 @@ describe('wallet exception filter', () => {
       body: {
         statusCode: 409,
         code: 'PaymentUnresolved',
-        message: WALLET_ERROR_CATALOG.PaymentUnresolved.message,
+        message: 'PaymentUnresolved',
+        userMessage: WALLET_ERROR_CATALOG.PaymentUnresolved.userMessage,
         retryable: true,
         prepareId: 'p-1',
       },
@@ -51,7 +52,8 @@ describe('wallet exception filter', () => {
       body: {
         statusCode: 410,
         code: 'PrepareExpired',
-        message: WALLET_ERROR_CATALOG.PrepareExpired.message,
+        message: 'PrepareExpired',
+        userMessage: WALLET_ERROR_CATALOG.PrepareExpired.userMessage,
         retryable: false,
       },
     });
@@ -60,8 +62,10 @@ describe('wallet exception filter', () => {
       status: 403,
       body: { statusCode: 403, code: 'WalletFamilyDisabled', message: 'WalletFamilyDisabled' },
     });
-    // A retryable without a sentence is not passed on.
-    expect(respond(new HttpException({ code: 'Odd', retryable: true, prepareId: 7 }, 409))).toEqual({
+    // A retryable without a user sentence is not passed on, and message stays the code.
+    expect(
+      respond(new HttpException({ code: 'Odd', message: 'free text', retryable: true, prepareId: 7 }, 409)),
+    ).toEqual({
       status: 409,
       body: { statusCode: 409, code: 'Odd', message: 'Odd' },
     });

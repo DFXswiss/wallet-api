@@ -748,7 +748,8 @@ describe('submit into the outbox', () => {
     expect((refusal as HttpException).getResponse()).toEqual({
       statusCode: 409,
       code: 'PaymentUnresolved',
-      message: WALLET_ERROR_CATALOG.PaymentUnresolved.message,
+      message: 'PaymentUnresolved',
+      userMessage: WALLET_ERROR_CATALOG.PaymentUnresolved.userMessage,
       retryable: true,
     });
   });

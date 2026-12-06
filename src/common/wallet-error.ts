@@ -4,8 +4,10 @@ import { WALLET_ERROR_CATALOG } from './wallet-error-catalog';
 export type WalletErrorBody = {
   statusCode: number;
   code: string;
-  /** A sentence meant for the user for the codes of the payment routes (`WALLET_ERROR_CATALOG`), else the code. */
+  /** The code. Released clients compare it; the sentence for the user is `userMessage`. */
   message: string;
+  /** For the codes of the payment routes (`WALLET_ERROR_CATALOG`): a sentence meant for the user. */
+  userMessage?: string;
   /** For the codes of the payment routes: whether the same request can succeed when it is sent again. */
   retryable?: boolean;
   /** For `PaymentUnresolved`: the prepared payment that is still being sent. */
@@ -18,7 +20,14 @@ export type WalletErrorDetails = { prepareId?: string };
 export function walletError(status: number, code: string, details: WalletErrorDetails = {}): HttpException {
   const entry = WALLET_ERROR_CATALOG[code];
   const body: WalletErrorBody = entry
-    ? { statusCode: status, code, message: entry.message, retryable: entry.retryable, ...details }
+    ? {
+        statusCode: status,
+        code,
+        message: code,
+        userMessage: entry.userMessage,
+        retryable: entry.retryable,
+        ...details,
+      }
     : { statusCode: status, code, message: code, ...details };
   return new HttpException(body, status);
 }

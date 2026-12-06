@@ -52,7 +52,7 @@ describe('the codes of the payment routes', () => {
 
   it('writes sentences for the user, never a code', () => {
     for (const [code, entry] of Object.entries(WALLET_ERROR_CATALOG)) {
-      expect({ code, sentence: /^[A-Z].*[.]$/.test(entry.message) && !entry.message.includes(code) }).toEqual({
+      expect({ code, sentence: /^[A-Z].*[.]$/.test(entry.userMessage) && !entry.userMessage.includes(code) }).toEqual({
         code,
         sentence: true,
       });
@@ -63,7 +63,8 @@ describe('the codes of the payment routes', () => {
     expect(walletError(409, 'PaymentUnresolved', { prepareId: 'p' }).getResponse()).toEqual({
       statusCode: 409,
       code: 'PaymentUnresolved',
-      message: WALLET_ERROR_CATALOG.PaymentUnresolved.message,
+      message: 'PaymentUnresolved',
+      userMessage: WALLET_ERROR_CATALOG.PaymentUnresolved.userMessage,
       retryable: true,
       prepareId: 'p',
     });

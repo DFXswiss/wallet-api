@@ -5,22 +5,23 @@ type ExceptionBody = {
   statusCode?: number;
   code?: string;
   message?: string | string[];
+  userMessage?: unknown;
   retryable?: unknown;
   prepareId?: unknown;
 };
 
 /**
- * The answer of an error with a code. A code of the catalog (`walletError` set `retryable`) answers its user sentence
- * and `retryable`; any other answers `message` equal to the code, whatever text the exception carries. `prepareId` is
- * passed on when `walletError` set it.
+ * The answer of an error with a code: `message` is always the code, whatever text the exception carries (released
+ * clients compare it). A code of the catalog (`walletError` set both) adds its `userMessage` and `retryable`;
+ * `prepareId` is passed on when `walletError` set it.
  */
 function codedBody(status: number, body: ExceptionBody & { code: string }): Record<string, unknown> {
-  const catalogued = typeof body.retryable === 'boolean' && typeof body.message === 'string';
+  const catalogued = typeof body.retryable === 'boolean' && typeof body.userMessage === 'string';
   return {
     statusCode: status,
     code: body.code,
-    message: catalogued ? body.message : body.code,
-    ...(catalogued ? { retryable: body.retryable } : {}),
+    message: body.code,
+    ...(catalogued ? { userMessage: body.userMessage, retryable: body.retryable } : {}),
     ...(typeof body.prepareId === 'string' ? { prepareId: body.prepareId } : {}),
   };
 }

@@ -243,7 +243,9 @@ describe('payment life cycle over HTTP (Postgres)', () => {
       body: {
         statusCode: 409,
         code: 'PaymentUnresolved',
-        message: 'Another payment from this wallet is still being sent. Please wait until it is sent or has failed.',
+        message: 'PaymentUnresolved',
+        userMessage:
+          'Another payment from this wallet is still being sent. Please wait until it is sent or has failed.',
         retryable: true,
         prepareId: first.prepareId,
       },
@@ -316,7 +318,8 @@ describe('payment life cycle over HTTP (Postgres)', () => {
       body: {
         code: 'BroadcastRejected',
         retryable: false,
-        message: 'The Bitcoin network refused this payment. Nothing left your wallet. Please start a new payment.',
+        message: 'BroadcastRejected',
+        userMessage: 'The Bitcoin network refused this payment. Nothing left your wallet. Please start a new payment.',
       },
     });
     const next = await prepare();
@@ -338,7 +341,8 @@ describe('payment life cycle over HTTP (Postgres)', () => {
       body: {
         code: 'PaymentNotSubmitted',
         retryable: false,
-        message: 'This payment was not sent. Nothing left your wallet.',
+        message: 'PaymentNotSubmitted',
+        userMessage: 'This payment was not sent. Nothing left your wallet.',
       },
     });
     await owner.query(`UPDATE bitcoin_prepared_payment SET expires_at = now() - interval '1 second'`);
@@ -385,13 +389,21 @@ describe('payment life cycle over HTTP (Postgres)', () => {
       response: passkey.authenticate(begin.body.challenge),
     });
     expect(revoked.status).toBe(200);
+    // Revoking the account's passkey ends its sessions; the payment does not depend on them.
+    const ended = await call('POST', `${BITCOIN}/account`, { addresses: [RECEIVE, CHANGE] });
+    expect(ended.status).toBe(401);
     // The signed payment is with the service and needs no key: the sync service sends it after the revocation.
     await broadcast({ kind: 'broadcast', nextAttemptMs: 600_000 });
     const [row] = await owner.query(
-      `SELECT "status", "prepare_id" AS "prepareId", "wallet_account_id" AS "walletAccountId"
+      `SELECT "status", "attempts", "prepare_id" AS "prepareId", "wallet_account_id" AS "walletAccountId"
        FROM btc_outgoing_transaction`,
     );
-    expect(row).toEqual({ status: 'broadcast', prepareId: payment.prepareId, walletAccountId: accountId });
+    expect(row).toEqual({ status: 'broadcast', attempts: 1, prepareId: payment.prepareId, walletAccountId: accountId });
+    // The other wallet never saw the payment.
+    expect(
+      (await call('POST', `${BITCOIN}/account`, { addresses: [p2wpkh(11, REGTEST_PARAMS)] }, second.token)).body
+        .outgoing,
+    ).toEqual([]);
   });
 
   /** The other wallet's address, synced after its request. */

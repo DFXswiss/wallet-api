@@ -377,6 +377,11 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       prepareId: submitted.id,
     });
     await expect(store.findPrepared(submitted.id, ACCOUNT, REGTEST)).resolves.toMatchObject({ live: false });
+    // The kept submitted rows stay out of the index the sweep and the reads of live prepares use.
+    const [index] = await owner.query(
+      `SELECT "indexdef" FROM pg_indexes WHERE "indexname" = 'IDX_bitcoin_prepared_payment_unsubmitted_expires'`,
+    );
+    expect(index.indexdef).toMatch(/\(expires_at\) WHERE \(submitted_at IS NULL\)$/);
   });
 
   it('reads the unresolved payment: the oldest queued row of the account and blockchain', async () => {
