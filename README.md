@@ -434,7 +434,7 @@ answers 503 `ChainSyncStale`. Wallet addresses must be P2WPKH on that
 network (`bc1q`, `tb1q`, `bcrt1q`); bech32 addresses are accepted in all lower or all upper case and are returned in
 lower case. All amounts are integer sats.
 
-Errors have the shape `{ statusCode, code, message }`, and `message` repeats `code`. The codes that `account`,
+Errors have the shape `{ statusCode, code, message }`. For the codes listed below, `message` repeats `code`. The codes that `account`,
 `prepare`, and `submit` raise themselves are in the catalog `src/common/wallet-error-catalog.ts`; on every route that
 raises one of them the answer adds `userMessage` (a sentence meant for the user) and `retryable` (whether the same
 request can succeed when it is sent again). `BadRequest`, `PayloadTooLarge`, the session codes and
@@ -748,8 +748,10 @@ PSBT in base64, finalized or not; this service finalizes it, which needs no key)
 
 Without either, submit answers the stored outcome of the prepared payment, for a client that lost the answer or the
 signed transaction (a reload, a new login): the answers of a repeated submit below, or 409 `PaymentNotSubmitted` when
-this service never received its signed transaction (nothing was sent), 410 `PrepareExpired` when it expired so, 404
-`PrepareNotFound` when there is no such payment.
+this service never received its signed transaction, 410 `PrepareExpired` when it expired so, 404 `PrepareNotFound`
+when there is no such payment. `PaymentNotSubmitted` is answered under the spend lock and ends the prepared payment
+(`expires_at` = now), so it stays true: a signed submit of it that arrives later answers 410 and sends nothing, and its
+inputs are free again.
 
 The signed transaction must have the prepared `txid`. P2WPKH signatures sit in the witness, which the txid does not
 cover, so the txid is equal exactly when the transaction spends the prepared inputs to the prepared outputs with the

@@ -498,9 +498,8 @@ export class BitcoinSendService {
         body: { txid: record.txid, prepareId: record.id, status: 'broadcast', alreadySubmitted: true },
       };
     }
-    if (!record.live) {
-      throw walletError(410, 'PrepareExpired');
-    }
+    // Expiry is checked under the spend lock only: a parallel submit of the same payment that is still queuing it
+    // must be answered with its row, never with 410.
     const queued = await this.store.underSpendLock(blockchain, null, async (spend) => {
       const locked = await spend.lockPrepared(record.id, walletAccountId);
       if (!locked || locked.submittedAt) {
@@ -555,7 +554,28 @@ export class BitcoinSendService {
         body: { txid: record.txid, prepareId: record.id, status: 'broadcast', alreadySubmitted: true },
       };
     }
-    if (!record.live) {
+    // Not submitted so far. A signed submit of it may still be on its way (waiting for the spend lock, or in
+    // transit), so "not sent" is only true if it stays so: under the spend lock, which every queue holds, the payment
+    // is either queued meanwhile (then its outcome is answered) or ended now, so that a later signed submit of it
+    // answers 410 and can never send it after this answer.
+    const state = await this.store.underSpendLock(blockchain, null, async (spend) => {
+      const locked = await spend.lockPrepared(record.id, walletAccountId);
+      if (!locked) {
+        // Swept in between: it had expired more than a day ago.
+        return 'gone';
+      }
+      if (locked.submittedAt) {
+        return 'submitted';
+      }
+      return (await spend.endPrepared(locked.id)) ? 'ended' : 'expired';
+    });
+    if (state === 'submitted') {
+      return this.answer(blockchain, record, true);
+    }
+    if (state === 'gone') {
+      throw walletError(404, 'PrepareNotFound');
+    }
+    if (state === 'expired') {
       throw walletError(410, 'PrepareExpired');
     }
     throw walletError(409, 'PaymentNotSubmitted');

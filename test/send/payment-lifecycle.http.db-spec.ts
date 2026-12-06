@@ -334,6 +334,24 @@ describe('payment life cycle over HTTP (Postgres)', () => {
     await prepare();
   });
 
+  it('keeps the answer "not sent" true: a signed submit that arrives after it cannot send the payment', async () => {
+    const payment = await prepare();
+    // The signed submit's answer is lost, or the request is still on its way; the client asks by the id alone.
+    expect(await call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId })).toMatchObject({
+      status: 409,
+      body: { code: 'PaymentNotSubmitted', retryable: false },
+    });
+    // The signed submit arrives late: refused, nothing queued.
+    expect(
+      await call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId, transactionHex: signedHex(payment) }),
+    ).toMatchObject({ status: 410, body: { code: 'PrepareExpired', retryable: false } });
+    const [{ count }] = await owner.query(`SELECT count(*)::int AS "count" FROM btc_outgoing_transaction`);
+    expect(count).toBe(0);
+    // The payment's inputs are free again for the next payment.
+    const next = await prepare();
+    expect(next.inputs[0].txid).toBe(payment.inputs[0].txid);
+  });
+
   it('ends an unsubmitted prepare as expired, then unknown, and says that nothing was sent', async () => {
     const payment = await prepare();
     expect(await call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId })).toMatchObject({

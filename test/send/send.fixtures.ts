@@ -270,6 +270,16 @@ class MemorySpendTransaction {
     return { id, expiresAt };
   }
 
+  /** Like the SQL: ends an unsubmitted live prepared payment now. */
+  async endPrepared(id: string): Promise<boolean> {
+    const row = this.store.prepared.get(id) as MemoryPrepared;
+    if (row.submittedAt || !this.store.live(row)) {
+      return false;
+    }
+    row.expiresAt = new Date(this.store.now());
+    return true;
+  }
+
   async lockPrepared(id: string, walletAccountId: string): Promise<PreparedRow | undefined> {
     return this.store.findPrepared(id, walletAccountId, this.blockchain);
   }

@@ -236,6 +236,24 @@ export class SpendTransaction {
     return row;
   }
 
+  /**
+   * Ends an unsubmitted prepared payment now (`expires_at` = now): its inputs are free again and a submit of it answers
+   * 410 `PrepareExpired`. Call it on a row locked by {@link lockPrepared}. Answers false, and changes nothing, when the
+   * payment is submitted or no longer live.
+   */
+  async endPrepared(id: string): Promise<boolean> {
+    // Counted in a SELECT: the driver answers an UPDATE with its rows and the affected count, not with the rows alone.
+    const [row] = await this.runner.query(
+      `WITH "ended" AS (
+         UPDATE "bitcoin_prepared_payment" SET "expires_at" = now()
+         WHERE "id" = $1 AND "submitted_at" IS NULL AND "expires_at" > now() RETURNING "id"
+       )
+       SELECT count(*)::int AS "count" FROM "ended"`,
+      [id],
+    );
+    return row.count > 0;
+  }
+
   /** The account's prepared payment, locked for the submit. */
   async lockPrepared(id: string, walletAccountId: string): Promise<PreparedRow | undefined> {
     const [row] = await this.runner.query(

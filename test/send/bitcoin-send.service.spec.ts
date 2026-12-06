@@ -21,7 +21,7 @@ import {
   storedEstimates,
 } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
-import { BitcoinSendStore, OutgoingRow } from '../../src/bitcoin/bitcoin-send.store';
+import { BitcoinSendStore, OutgoingRow, PreparedRow } from '../../src/bitcoin/bitcoin-send.store';
 import { FINAL_SEQUENCE, RBF_SEQUENCE, serializeWithoutWitness } from '../../src/bitcoin/psbt-builder';
 import { p2wpkhSighashPreimage, parseRawTransaction } from '../../src/bitcoin/raw-transaction';
 import {
@@ -765,30 +765,80 @@ describe('submit into the outbox', () => {
       status: 409,
       code: 'PaymentNotSubmitted',
     });
-    await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex });
-    await expect(service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId })).resolves.toMatchObject({
+    // That answer ended the payment: its signed transaction, arriving late, can no longer send it.
+    expect(
+      await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex })),
+    ).toEqual({ status: 410, code: 'PrepareExpired' });
+    expect(store.outbox.size).toBe(0);
+    expect(await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId }))).toEqual({
+      status: 410,
+      code: 'PrepareExpired',
+    });
+    // Its inputs are free again: the next payment spends them.
+    const next = await service.prepare(ACCOUNT, REGTEST, prepareDto());
+    expect(next.inputs).toEqual(payment.inputs);
+    await service.submit(ACCOUNT, REGTEST, { prepareId: next.prepareId, transactionHex: signedHex(next) });
+    await expect(service.submit(ACCOUNT, REGTEST, { prepareId: next.prepareId })).resolves.toMatchObject({
       httpStatus: 202,
       body: { status: 'queued', alreadySubmitted: true },
     });
     await expect(service.unresolved(ACCOUNT, REGTEST)).resolves.toMatchObject({
-      prepareId: payment.prepareId,
+      prepareId: next.prepareId,
       status: 'queued',
     });
     await expect(service.unresolved(OTHER_ACCOUNT, REGTEST)).resolves.toBeNull();
     // Another account cannot read it.
-    expect(
-      await walletCodeAsync(() => service.submit(OTHER_ACCOUNT, REGTEST, { prepareId: payment.prepareId })),
-    ).toEqual({ status: 404, code: 'PrepareNotFound' });
+    expect(await walletCodeAsync(() => service.submit(OTHER_ACCOUNT, REGTEST, { prepareId: next.prepareId }))).toEqual({
+      status: 404,
+      code: 'PrepareNotFound',
+    });
     // Expired after it was submitted: still answered.
-    (store.prepared.get(payment.prepareId) as { expiresAt: Date }).expiresAt = new Date(
+    (store.prepared.get(next.prepareId) as { expiresAt: Date }).expiresAt = new Date(
       Date.now() - PREPARE_RETENTION_MS * 2,
     );
-    (store.rowOf(payment.prepareId) as OutgoingRow).status = 'confirmed';
-    await expect(service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId })).resolves.toMatchObject({
+    (store.rowOf(next.prepareId) as OutgoingRow).status = 'confirmed';
+    await expect(service.submit(ACCOUNT, REGTEST, { prepareId: next.prepareId })).resolves.toMatchObject({
       httpStatus: 200,
       body: { status: 'confirmed', alreadySubmitted: true },
     });
     await expect(service.unresolved(ACCOUNT, REGTEST)).resolves.toBeNull();
+  });
+
+  it('answers by the prepare id alone what a signed submit of the same payment queued in the meantime', async () => {
+    const { service, store, payment, transactionHex } = await prepared();
+    store.onQueue = () => undefined;
+    await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex });
+    // This lookup read no row before the signed submit queued it; under the lock it finds the payment submitted.
+    jest.spyOn(store, 'outgoingOfPrepare').mockResolvedValueOnce(undefined);
+    jest.spyOn(store, 'findPrepared').mockResolvedValueOnce({
+      ...((await store.findPrepared(payment.prepareId, ACCOUNT, REGTEST)) as PreparedRow),
+      submittedAt: null,
+    });
+    await expect(service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId })).resolves.toMatchObject({
+      httpStatus: 202,
+      body: { status: 'queued', alreadySubmitted: true },
+    });
+    expect((store.prepared.get(payment.prepareId) as { expiresAt: Date }).expiresAt.getTime()).toBeGreaterThan(
+      Date.now(),
+    );
+  });
+
+  it('answers by the prepare id alone 410 or 404 when the payment expired or was swept before the lock', async () => {
+    const { service, store, payment } = await prepared();
+    const live = await store.findPrepared(payment.prepareId, ACCOUNT, REGTEST);
+    // Read as live, expired by the time the lock is held.
+    (store.prepared.get(payment.prepareId) as { expiresAt: Date }).expiresAt = new Date(Date.now() - 1);
+    jest.spyOn(store, 'findPrepared').mockResolvedValueOnce(live);
+    expect(await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId }))).toEqual({
+      status: 410,
+      code: 'PrepareExpired',
+    });
+    // Read, then swept before the lock.
+    jest.spyOn(store, 'findPrepared').mockResolvedValueOnce(live).mockResolvedValueOnce(undefined);
+    expect(await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId }))).toEqual({
+      status: 404,
+      code: 'PrepareNotFound',
+    });
   });
 
   it('answers the row of a parallel submit that took the lock first', async () => {

@@ -48,19 +48,25 @@ refused.
 
 Revoking a passkey and signing in with another passkey are not refused while a payment is queued: the outbox row holds
 the signed transaction and belongs to the wallet account, not to a session or a passkey, and the broadcaster needs no
-key to send it. Revoking the account's passkey ends the account's sessions (401 `SessionInvalid`), and the payment
-still goes out unchanged: the sync service moves it to `broadcast` and on. Another passkey is another wallet account
-(`register/finish` creates one account per passkey): its payments neither see nor wait for this one, and its
-sessions never see this payment.
+key to send it. Revoking a passkey ends the account's sessions (401 `SessionInvalid`), and the payment still goes
+out unchanged: the sync service moves it to `broadcast` and on. Today `register/finish` creates one wallet account per
+passkey, so signing in with another passkey reaches another account, whose payments neither see nor wait for this
+one. Should an account hold several passkeys, a login with another of them is a new session of the same account and
+reads the payment in `unresolvedPayment`.
 
 ## Lost answers
 
-A client that lost the answer of its submit, or the signed transaction itself (a reload, a new login), submits the
+A client that still holds the signed transaction submits it again: the same signed transaction is never sent twice,
+because the outbox holds one row per prepared payment. A client that lost it (a reload, a new login) submits the
 prepare id alone (`{ "prepareId": … }` without `transactionHex` and `psbt`): the answer is the stored outcome
 (200 `broadcast`/`confirmed`, 202 `queued`, 422 `BroadcastRejected`, 502 `BroadcastFailed`), or 409
-`PaymentNotSubmitted` when wallet-api never received the signed transaction (nothing was sent), 410 `PrepareExpired`,
-or 404 `PrepareNotFound`. Submitting the same signed transaction again never sends it twice: the outbox holds one row
-per prepared payment.
+`PaymentNotSubmitted` when wallet-api never received the signed transaction, 410 `PrepareExpired`, or 404
+`PrepareNotFound`.
+
+409 `PaymentNotSubmitted` stays true: a signed submit of the same payment may still be on its way, so the answer is
+given under the spend lock and ends the prepared payment (`expires_at` = now). A signed submit that arrives later
+answers 410 `PrepareExpired` and sends nothing, and the payment's inputs are free for the next payment. Had the signed
+submit been queued first, the answer is its status instead.
 
 ## Refusals
 

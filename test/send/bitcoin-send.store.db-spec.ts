@@ -384,6 +384,25 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     expect(index.indexdef).toMatch(/\(expires_at\) WHERE \(submitted_at IS NULL\)$/);
   });
 
+  it('ends an unsubmitted live prepare once, and never a submitted or expired one', async () => {
+    const [live, submitted, expired] = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => [
+      await tx.insertPrepared(prepared()),
+      await tx.insertPrepared(prepared({ txid: txid('8') })),
+      await tx.insertPrepared(prepared({ txid: txid('7'), ttlMs: -1 })),
+    ]);
+    await store.underSpendLock(REGTEST, null, (tx) => tx.queue(outgoing({ prepareId: submitted.id, txid: txid('8') })));
+    const ended = await store.underSpendLock(REGTEST, null, async (tx) => [
+      await tx.endPrepared(live.id),
+      await tx.endPrepared(live.id),
+      await tx.endPrepared(submitted.id),
+      await tx.endPrepared(expired.id),
+    ]);
+    expect(ended).toEqual([true, false, false, false]);
+    await expect(store.findPrepared(live.id, ACCOUNT, REGTEST)).resolves.toMatchObject({ live: false });
+    await expect(store.findPrepared(submitted.id, ACCOUNT, REGTEST)).resolves.toMatchObject({ live: true });
+    await expect(store.countLive(ACCOUNT)).resolves.toBe(0);
+  });
+
   it('reads the unresolved payment: the oldest queued row of the account and blockchain', async () => {
     await expect(store.unresolvedOfAccount(ACCOUNT, REGTEST)).resolves.toBeUndefined();
     const [first, second, other] = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => [

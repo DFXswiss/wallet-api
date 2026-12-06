@@ -59,7 +59,11 @@ export class BitcoinOutgoingDto {
   @ApiProperty()
   txid: string;
 
-  @ApiProperty({ type: String, nullable: true, description: 'Null once the prepared payment was deleted.' })
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description: 'Null only for a payment whose prepared row was deleted before submitted prepares were kept.',
+  })
   prepareId: string | null;
 
   @ApiProperty({
