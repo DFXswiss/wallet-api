@@ -31,12 +31,14 @@ export const ALREADY_KNOWN =
 
 /**
  * Reasons of Bitcoin Core's `sendrawtransaction` for a transaction it will not take as it is: invalid, spending
- * outputs that are gone (a double spend), too low a fee, non-standard. The payment has to be prepared again; sending
+ * outputs that are gone (a double spend), too low a fee, non-standard, a script or signature that fails (named
+ * `mandatory-`, `non-mandatory-`, `mempool-` or `block-script-verify-flag` depending on the Core version and the
+ * check). The payment has to be prepared again; sending
  * the same bytes again does not help. Passing states (a full mempool, a long chain of unconfirmed parents) are not in
  * the list: they are tried again.
  */
 export const NODE_REJECTION =
-  /bad-txns|missing-?inputs|missingorspent|txn-mempool-conflict|insufficient fee|min relay fee not met|mempool min fee not met|mandatory-script-verify-flag|dust|non-final|non-bip68-final|tx-size|bad-witness|scriptsig-|scriptpubkey|absurdly-high-fee|max-fee-exceeded|replacement-adds-unconfirmed|tx decode failed|unexpected-witness/i;
+  /bad-txns|missing-?inputs|missingorspent|txn-mempool-conflict|insufficient fee|min relay fee not met|mempool min fee not met|script-verify-flag|dust|non-final|non-bip68-final|tx-size|bad-witness|scriptsig-|scriptpubkey|absurdly-high-fee|max-fee-exceeded|replacement-adds-unconfirmed|tx decode failed|unexpected-witness/i;
 
 /** Longest node reason kept in `last_error` (and shown to the account). */
 export const MAX_REASON_LENGTH = 500;

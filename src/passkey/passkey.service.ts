@@ -25,31 +25,99 @@ import {
   type PasskeyResponseLike,
 } from './webauthn.verifier';
 
-export const CHALLENGE_TTL_SECONDS = 600;
 /**
- * Last guard for the table size: live register and authenticate challenges of all clients together. Far above the
- * per-client limits, so that filling it needs many clients (500 IPv4 addresses or 20 IPv6 /48 networks); a row is a
- * few hundred bytes, so 10,000 rows stay small.
+ * Lifetime of a challenge. The WebAuthn timeout of 60 seconds is only a hint to the browser, and a platform passkey
+ * sheet may stay open longer; five minutes leave room for that and for the finish request.
  */
-export const MAX_LIVE_CHALLENGES = 10_000;
-/** Last guard for the table size: live revoke challenges of all accounts together. */
-export const MAX_LIVE_REVOKE_CHALLENGES = 1000;
+export const CHALLENGE_TTL_SECONDS = 300;
+/**
+ * A challenge younger than this is never deleted to make room in a full pool: the WebAuthn timeout of 60 seconds plus
+ * a margin. A slower ceremony, up to the challenge lifetime, can be displaced while the pool is full.
+ */
+export const MIN_EVICTABLE_CHALLENGE_AGE_SECONDS = 90;
+/**
+ * Table size of live register challenges of all clients together; a row is a few hundred bytes, so 10,000 rows stay
+ * small. At this size a further begin replaces a challenge at least {@link MIN_EVICTABLE_CHALLENGE_AGE_SECONDS} old
+ * (see `makeRoomInPool`); it is refused only when there is none. Register and authenticate have a pool each, so a
+ * registration flood never touches login.
+ */
+export const MAX_LIVE_REGISTER_CHALLENGES = 10_000;
+/** Table size of live authenticate challenges of all clients together, apart from registrations; as above. */
+export const MAX_LIVE_AUTHENTICATE_CHALLENGES = 10_000;
 /**
  * Live register and authenticate challenges per client bucket (an IPv4 address or an IPv6 /64), checked before the
- * global cap. One login or registration needs one begin, a retry a second; 20 within the 10-minute lifetime leaves room
- * for several people behind one NAT.
+ * pool of its purpose. One login or registration needs one begin, a retry a second; 20 within the 5-minute lifetime
+ * leaves room for several people behind one NAT.
  */
 export const MAX_LIVE_CHALLENGES_PER_CLIENT = 20;
 /**
- * Live register and authenticate challenges per IPv6 /48 network, checked after the client limit. A fixed-line
- * subscriber or a site often holds a whole /56 or /48 (256 or 65,536 /64 buckets); this keeps such a holder at 500
- * (25 /64 clients at their limit). A mobile carrier may hand single /64s of one /48 to many unrelated devices; they
- * then share these 500, so one of them needs 500 begins within 10 minutes to block the others of that /48.
+ * Live register and authenticate challenges per network (an IPv4 /24 or an IPv6 /48), checked after the client limit.
+ * A fixed-line subscriber or a site often holds a whole IPv6 /56 or /48 (256 or 65,536 /64 buckets), a hoster or a
+ * botnet many addresses of one IPv4 /24; this keeps such a holder at 500 (25 clients at their limit). A mobile carrier
+ * may hand addresses of one network to many unrelated devices; they then share these 500, so one of them needs 500
+ * begins within 5 minutes to block the others of that network.
  */
 export const MAX_LIVE_CHALLENGES_PER_NETWORK = 500;
-/** Live revoke challenges per wallet account; one revocation needs one. */
-export const MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT = 5;
+/**
+ * Live revoke challenges per session of a wallet account; one revocation needs one. A further begin of that session
+ * replaces its oldest one; it is refused only when it comes from another client or network than the rows it replaces
+ * and the account is at its limit there (below), so a session cannot move its rows to grow the account past those
+ * limits. Sessions do not share them, so whoever holds one session (also a stolen one) can never take the owner's other
+ * session's revocations. This alone does not bound the table: every login makes a new session, so the rows one account
+ * may add are limited below.
+ */
+export const MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION = 5;
+/**
+ * Live revoke challenges of one wallet account per client bucket (an IPv4 address or an IPv6 /64; all begins without a
+ * public client address share one bucket). Checked when a begin adds a row to a bucket: when its session holds fewer
+ * than {@link MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION}, or when it replaces rows of another client or network. Only the
+ * account's own rows count, so no other account can use up an owner's revocations, and an account without a live
+ * revoke challenge is never refused. 20 are four sessions at their limit: one stolen session holds at most 5 of them.
+ * There is no global revoke cap, which accounts of one attacker could fill for everyone, and no total: the rows of all
+ * accounts grow with the number of accounts. The `register/finish` limits only slow down how fast a client or network
+ * creates accounts (a rate per instance, not a total), and a finish without a public client address is not limited.
+ */
+export const MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT = 20;
+/** Live revoke challenges of one wallet account per network (an IPv4 /24 or an IPv6 /48), after the client limit. */
+export const MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK = 100;
+const POOL_SIZES: Record<'register' | 'authenticate', number> = {
+  register: MAX_LIVE_REGISTER_CHALLENGES,
+  authenticate: MAX_LIVE_AUTHENTICATE_CHALLENGES,
+};
 const CHALLENGE_ADVISORY_LOCK = '481201001';
+/**
+ * The bucket a ceremony counts in when its pool is full: its network, else its client, else no known client (null).
+ * Index `IDX_passkey_challenge_pool` covers (purpose, this, expires_at).
+ */
+const POOL_BUCKET = 'COALESCE("client_network_key", "client_key")';
+/**
+ * Makes room for one challenge of purpose $1 at $2 for a requester in bucket $3 and returns the id it deleted, or no
+ * row. It deletes the oldest challenge that expires at or before $4 (so is at least
+ * {@link MIN_EVICTABLE_CHALLENGE_AGE_SECONDS} old) of one bucket that has such an old challenge: another bucket before
+ * the requester's own, which is the last choice; among the others the one with the most live challenges of the
+ * purpose, and on a tie the one with the smallest key. Keys are HMACs under the service's secret, so no client can
+ * choose its place in that order. No row only when no live challenge of the purpose is that old.
+ */
+export const POOL_MAKE_ROOM_SQL = `
+WITH "live" AS (
+  SELECT "id", "expires_at", ${POOL_BUCKET} AS "bucket" FROM "passkey_challenge"
+  WHERE "purpose" = $1 AND "expires_at" > $2
+), "victim" AS (
+  SELECT "bucket" FROM "live"
+  GROUP BY "bucket"
+  HAVING min("expires_at") <= $4
+  ORDER BY ("bucket" IS NOT DISTINCT FROM $3::text) ASC, count(*) DESC, "bucket" ASC NULLS LAST
+  LIMIT 1
+), "evicted" AS (
+  DELETE FROM "passkey_challenge" WHERE "id" = (
+    SELECT "live"."id" FROM "live" JOIN "victim" ON "live"."bucket" IS NOT DISTINCT FROM "victim"."bucket"
+    WHERE "live"."expires_at" <= $4
+    ORDER BY "live"."expires_at" ASC, "live"."id" ASC
+    LIMIT 1
+  )
+  RETURNING "id"
+)
+SELECT "id" FROM "evicted"`;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function uniqueViolation(error: unknown): boolean {
@@ -97,7 +165,7 @@ export class PasskeyService {
     private readonly verifier: WebAuthnVerifier,
   ) {}
 
-  /** `client` holds the per-client keys of the caller (`ClientKeyService`); null counts against the global cap only. */
+  /** `client` holds the per-client keys of the caller (`ClientKeyService`); null counts in the pool only. */
   async beginRegistration(client: ClientKeys | null): Promise<RegisterBeginResult> {
     const rp = this.relyingParty.assertConfigured();
     const challengeId = randomUUID();
@@ -174,7 +242,7 @@ export class PasskeyService {
     }
   }
 
-  /** `client` holds the per-client keys of the caller (`ClientKeyService`); null counts against the global cap only. */
+  /** `client` holds the per-client keys of the caller (`ClientKeyService`); null counts in the pool only. */
   async beginAuthentication(credentialIdInput: unknown, client: ClientKeys | null): Promise<AuthenticateBeginResult> {
     const rp = this.relyingParty.assertConfigured();
     let allowCredentials: { id: string; type: 'public-key'; transports?: any[] }[] | undefined;
@@ -255,7 +323,16 @@ export class PasskeyService {
     });
   }
 
-  async beginRevocation(walletAccountId: string): Promise<AuthenticateBeginResult> {
+  /**
+   * `sessionKey` names the caller's session (`SessionGuard`); its revoke challenges count apart from other sessions.
+   * `client` holds the per-client keys of the caller (`ClientKeyService`); null (no public client address) counts in
+   * the account's one bucket of begins without a client.
+   */
+  async beginRevocation(
+    walletAccountId: string,
+    sessionKey: string,
+    client: ClientKeys | null,
+  ): Promise<AuthenticateBeginResult> {
     const rp = this.relyingParty.assertConfigured();
     const credentials = await this.credentials.findBy({ walletAccountId });
     const active = credentials.filter((credential) => !credential.revokedAt);
@@ -272,7 +349,14 @@ export class PasskeyService {
         transports: this.parseTransports(credential),
       })),
     });
-    const stored = await this.storeChallenge(options.challenge, 'revoke', walletAccountId, null);
+    const stored = await this.storeChallenge(
+      options.challenge,
+      'revoke',
+      walletAccountId,
+      client,
+      randomUUID(),
+      sessionKey,
+    );
     return { options, challengeId: stored.id };
   }
 
@@ -386,12 +470,18 @@ export class PasskeyService {
   }
 
   /**
-   * Stores a challenge under one global advisory lock after deleting expired rows. A revoke challenge is refused with
-   * 429 `ChallengeRateLimited` once its account has {@link MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT} live ones, a
-   * register or authenticate challenge once its client has {@link MAX_LIVE_CHALLENGES_PER_CLIENT}, or its IPv6 /48
-   * network {@link MAX_LIVE_CHALLENGES_PER_NETWORK}. A register or authenticate challenge without client keys (no
-   * public client address is known) skips these two limits. Only then are the global caps checked, as the last guard
-   * for the table size.
+   * Stores a challenge under one global advisory lock after deleting expired rows. A revoke challenge whose session
+   * holds {@link MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION} live ones replaces the oldest of them; when it comes from the
+   * client and network of the replaced rows it is never refused. Any other revoke challenge adds a row to its client
+   * and network buckets and is refused with 429 `ChallengeRateLimited` once its own account holds
+   * {@link MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT} live revoke challenges from its client (begins without a public
+   * client address share one bucket) or {@link MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK} from its network. A register or
+   * authenticate challenge is refused once its client has {@link MAX_LIVE_CHALLENGES_PER_CLIENT} live ones or its
+   * network {@link MAX_LIVE_CHALLENGES_PER_NETWORK} (without a public client address it skips both). When the pool of
+   * its purpose is full, it replaces the oldest challenge that is at least
+   * {@link MIN_EVICTABLE_CHALLENGE_AGE_SECONDS} old, of the heaviest other bucket that has one, else of its own bucket
+   * (`makeRoomInPool`), and is refused with 429 `ChallengeRateLimited` when no challenge of the pool is that old;
+   * register and authenticate each have their own pool, so filling one never touches the other.
    */
   private async storeChallenge(
     challenge: string,
@@ -399,17 +489,18 @@ export class PasskeyService {
     walletAccountId: string | null,
     client: ClientKeys | null,
     id = randomUUID(),
+    sessionKey: string | null = null,
   ): Promise<PasskeyChallenge> {
     const revoke = purpose === 'revoke';
-    // A revocation is owned by its account; an unowned one would escape the per-account limit.
-    if (revoke && !walletAccountId) {
-      throw new Error('A revoke challenge needs its wallet account');
+    // A revocation is owned by its account and session; an unowned one would escape the per-session limit.
+    if (revoke && (!walletAccountId || !sessionKey)) {
+      throw new Error('A revoke challenge needs its wallet account and session');
     }
-    if (!revoke && client !== null && !client.key) {
+    if (client !== null && !client.key) {
       throw new Error(`A ${purpose} challenge needs a non-empty client key`);
     }
-    const clientKey = revoke ? null : (client?.key ?? null);
-    const clientNetworkKey = revoke ? null : (client?.networkKey ?? null);
+    const clientKey = client?.key ?? null;
+    const clientNetworkKey = client?.networkKey ?? null;
     return this.dataSource.transaction(async (manager) => {
       await manager.query('SELECT pg_advisory_xact_lock($1::bigint)', [CHALLENGE_ADVISORY_LOCK]);
       const now = new Date();
@@ -420,30 +511,25 @@ export class PasskeyService {
         .from(PasskeyChallenge)
         .where('expires_at <= :now', { now })
         .execute();
-      const purposeClause = revoke ? 'challenge.purpose = :purpose' : 'challenge.purpose <> :purpose';
-      const live = () =>
-        challenges
-          .createQueryBuilder('challenge')
-          .where('challenge.expires_at > :now', { now })
-          .andWhere(purposeClause, { purpose: 'revoke' });
-      if (revoke || clientKey) {
-        const own = revoke
-          ? live().andWhere('challenge.wallet_account_id = :walletAccountId', { walletAccountId })
-          : live().andWhere('challenge.client_key = :clientKey', { clientKey });
-        const ownCap = revoke ? MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT : MAX_LIVE_CHALLENGES_PER_CLIENT;
-        if ((await own.getCount()) >= ownCap) {
-          throw walletError(429, 'ChallengeRateLimited');
+      if (revoke) {
+        const replaced = await this.evictOldestRevocations(
+          challenges,
+          now,
+          walletAccountId as string,
+          sessionKey as string,
+        );
+        // A replacement in the buckets of the rows it replaces adds nothing to any of them. One from another client or
+        // network adds a row there, so it is checked like any begin that adds a row (the replaced rows no longer
+        // count).
+        const sameBuckets =
+          replaced.length > 0 &&
+          replaced.every((row) => row.clientKey === clientKey && row.clientNetworkKey === clientNetworkKey);
+        if (!sameBuckets) {
+          await this.checkRevokeLimits(challenges, now, walletAccountId as string, clientKey, clientNetworkKey);
         }
-      }
-      if (clientNetworkKey) {
-        const network = live().andWhere('challenge.client_network_key = :clientNetworkKey', { clientNetworkKey });
-        if ((await network.getCount()) >= MAX_LIVE_CHALLENGES_PER_NETWORK) {
-          throw walletError(429, 'ChallengeRateLimited');
-        }
-      }
-      const cap = revoke ? MAX_LIVE_REVOKE_CHALLENGES : MAX_LIVE_CHALLENGES;
-      if ((await live().getCount()) >= cap) {
-        throw walletError(429, 'ChallengeRateLimited');
+      } else {
+        await this.checkCeremonyLimits(challenges, now, clientKey, clientNetworkKey);
+        await this.makeRoomInPool(challenges, now, purpose, clientNetworkKey ?? clientKey);
       }
       const record = challenges.create({
         id,
@@ -452,11 +538,141 @@ export class PasskeyService {
         walletAccountId,
         clientKey,
         clientNetworkKey,
+        sessionKey: revoke ? sessionKey : null,
         expiresAt: new Date(now.getTime() + CHALLENGE_TTL_SECONDS * 1000),
         usedAt: null,
       });
       return challenges.save(record);
     });
+  }
+
+  /**
+   * Deletes the oldest live revoke challenges of one session so that the next one keeps it at its limit, and answers
+   * the deleted rows: none when the next one adds a row, else the rows it replaces. The caller checks the client and
+   * network limits unless every replaced row is in the buckets of the next one.
+   */
+  private async evictOldestRevocations(
+    challenges: Repository<PasskeyChallenge>,
+    now: Date,
+    walletAccountId: string,
+    sessionKey: string,
+  ): Promise<PasskeyChallenge[]> {
+    const own = await challenges
+      .createQueryBuilder('challenge')
+      .where('challenge.expires_at > :now', { now })
+      .andWhere('challenge.purpose = :purpose', { purpose: 'revoke' })
+      .andWhere('challenge.wallet_account_id = :walletAccountId', { walletAccountId })
+      .andWhere('challenge.session_key = :sessionKey', { sessionKey })
+      .orderBy('challenge.expires_at', 'ASC')
+      .addOrderBy('challenge.id', 'ASC')
+      .getMany();
+    const surplus = own.length - (MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION - 1);
+    if (surplus <= 0) {
+      return [];
+    }
+    const replaced = own.slice(0, surplus);
+    await challenges.delete(replaced.map((row) => row.id));
+    return replaced;
+  }
+
+  /** Refuses a register or authenticate challenge whose client or network holds its limit of live ceremonies. */
+  private async checkCeremonyLimits(
+    challenges: Repository<PasskeyChallenge>,
+    now: Date,
+    clientKey: string | null,
+    clientNetworkKey: string | null,
+  ): Promise<void> {
+    const live = () =>
+      challenges
+        .createQueryBuilder('challenge')
+        .where('challenge.expires_at > :now', { now })
+        .andWhere('challenge.purpose <> :purpose', { purpose: 'revoke' });
+    if (clientKey) {
+      const own = live().andWhere('challenge.client_key = :clientKey', { clientKey });
+      if ((await own.getCount()) >= MAX_LIVE_CHALLENGES_PER_CLIENT) {
+        throw walletError(429, 'ChallengeRateLimited');
+      }
+    }
+    if (clientNetworkKey) {
+      const network = live().andWhere('challenge.client_network_key = :clientNetworkKey', { clientNetworkKey });
+      if ((await network.getCount()) >= MAX_LIVE_CHALLENGES_PER_NETWORK) {
+        throw walletError(429, 'ChallengeRateLimited');
+      }
+    }
+  }
+
+  /**
+   * Refuses a revoke challenge that would add a row once its own account holds its limit of live revoke challenges
+   * from the same client (or, without a public client address, from no known client) or the same network. Rows of
+   * other accounts never count.
+   */
+  private async checkRevokeLimits(
+    challenges: Repository<PasskeyChallenge>,
+    now: Date,
+    walletAccountId: string,
+    clientKey: string | null,
+    clientNetworkKey: string | null,
+  ): Promise<void> {
+    const live = () =>
+      challenges
+        .createQueryBuilder('challenge')
+        .where('challenge.expires_at > :now', { now })
+        .andWhere('challenge.purpose = :purpose', { purpose: 'revoke' })
+        .andWhere('challenge.wallet_account_id = :walletAccountId', { walletAccountId });
+    const own = clientKey
+      ? live().andWhere('challenge.client_key = :clientKey', { clientKey })
+      : live().andWhere('challenge.client_key IS NULL');
+    if ((await own.getCount()) >= MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT) {
+      throw walletError(429, 'ChallengeRateLimited');
+    }
+    if (clientNetworkKey) {
+      const network = live().andWhere('challenge.client_network_key = :clientNetworkKey', { clientNetworkKey });
+      if ((await network.getCount()) >= MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK) {
+        throw walletError(429, 'ChallengeRateLimited');
+      }
+    }
+  }
+
+  /**
+   * Keeps the pool of one purpose at its size. Below it only the live challenges of the purpose are counted. At it,
+   * one challenge at least {@link MIN_EVICTABLE_CHALLENGE_AGE_SECONDS} old is deleted, as {@link POOL_MAKE_ROOM_SQL}
+   * picks it: from the heaviest other bucket that has one (smallest key on a tie), else from the requester's own
+   * (`bucket`: its network key, else client key, else null for no known client). Only when no live challenge of the
+   * purpose is that old is the begin refused with 429.
+   *
+   * A challenge younger than 90 seconds is therefore never displaced; a slower ceremony, up to the 5-minute lifetime,
+   * can be displaced while the pool is full. The residual: an attacker who keeps every one of the 10,000 challenges of
+   * a pool younger than 90 seconds blocks new begins of that route while this lasts. Within the per-client and
+   * per-network limits that needs about 111 begins per second from at least 20 networks and 500 clients, and as many
+   * of its own challenges removed before they turn 90 seconds old, for example about 111 `authenticate/finish` per
+   * second with one registered passkey.
+   *
+   * Cost under the challenge lock: below a full pool only the count of the purpose's live rows (about 1 ms at 10,000
+   * rows on Postgres 16); at a full pool the statement also groups them by bucket (about 3.5 ms). The index
+   * `IDX_passkey_challenge_pool` serves both once the table is larger than the pools.
+   */
+  private async makeRoomInPool(
+    challenges: Repository<PasskeyChallenge>,
+    now: Date,
+    purpose: 'register' | 'authenticate',
+    bucket: string | null,
+  ): Promise<void> {
+    const pool = challenges
+      .createQueryBuilder('challenge')
+      .where('challenge.expires_at > :now', { now })
+      .andWhere('challenge.purpose = :purpose', { purpose });
+    if ((await pool.getCount()) < POOL_SIZES[purpose]) {
+      return;
+    }
+    const evictableUntil = new Date(
+      now.getTime() + (CHALLENGE_TTL_SECONDS - MIN_EVICTABLE_CHALLENGE_AGE_SECONDS) * 1000,
+    );
+    const evicted = (await challenges.query(POOL_MAKE_ROOM_SQL, [purpose, now, bucket, evictableUntil])) as {
+      id: string;
+    }[];
+    if (evicted.length === 0) {
+      throw walletError(429, 'ChallengeRateLimited');
+    }
   }
 
   private async findUsableChallenge(

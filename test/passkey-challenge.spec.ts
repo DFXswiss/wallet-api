@@ -2,12 +2,17 @@ import { HttpException } from '@nestjs/common';
 import { IsNull, Not } from 'typeorm';
 import { WalletAccount } from '../src/entities/wallet-account.entity';
 import {
-  MAX_LIVE_CHALLENGES,
+  CHALLENGE_TTL_SECONDS,
+  MAX_LIVE_AUTHENTICATE_CHALLENGES,
   MAX_LIVE_CHALLENGES_PER_CLIENT,
   MAX_LIVE_CHALLENGES_PER_NETWORK,
-  MAX_LIVE_REVOKE_CHALLENGES,
-  MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT,
+  MAX_LIVE_REGISTER_CHALLENGES,
+  MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT,
+  MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK,
+  MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION,
   PasskeyService,
+  MIN_EVICTABLE_CHALLENGE_AGE_SECONDS,
+  POOL_MAKE_ROOM_SQL,
 } from '../src/passkey/passkey.service';
 import { ClientKeys } from '../src/common/client-key.service';
 import { WalletErrors } from '../src/common/wallet-error';
@@ -17,6 +22,8 @@ const KEY_B = 'b'.repeat(64);
 const NETWORK = 'c'.repeat(64);
 const CLIENT_A: ClientKeys = { key: KEY_A, networkKey: null };
 const CLIENT_B: ClientKeys = { key: KEY_B, networkKey: null };
+const SESSION_A = 'e'.repeat(64);
+const SESSION_B = 'f'.repeat(64);
 
 async function captureError(operation: Promise<unknown>): Promise<HttpException> {
   try {
@@ -96,32 +103,101 @@ describe('single-use passkey challenges', () => {
     ).rejects.toMatchObject({ status: 400 });
   });
 
-  it('deletes expired challenges and refuses a new one at the live cap', async () => {
+  it('deletes expired challenges and refuses a new one at a full pool when no challenge of the route is old enough to replace', async () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
-    const service = storeService(challengeRepository(events, saved, { anonymous: MAX_LIVE_CHALLENGES }));
+    const service = storeService(challengeRepository(events, saved, { register: MAX_LIVE_REGISTER_CHALLENGES }));
     const error = await captureError((service as any).storeChallenge('abc', 'register', null, CLIENT_A, 'preset-id'));
     expect(error.getStatus()).toBe(429);
     expect(error.getResponse()).toMatchObject({ code: 'ChallengeRateLimited' });
-    expect(events).toEqual(['lock', 'sweep', 'count:client', 'count:global']);
+    expect(events).toEqual(['lock', 'sweep', 'count:client', 'count:pool', `make-room:${KEY_A}`]);
     expect(saved).toEqual([]);
 
     const accepted: string[] = [];
-    const openService = storeService(challengeRepository(accepted, saved, { anonymous: MAX_LIVE_CHALLENGES - 1 }));
+    const openService = storeService(
+      challengeRepository(accepted, saved, { register: MAX_LIVE_REGISTER_CHALLENGES - 1 }),
+    );
     await expect(
       (openService as any).storeChallenge('abc', 'register', null, CLIENT_A, 'preset-id'),
     ).resolves.toMatchObject({ id: 'preset-id', clientKey: KEY_A, clientNetworkKey: null, walletAccountId: null });
-    expect(accepted).toEqual(['lock', 'sweep', 'count:client', 'count:global', 'save']);
+    expect(accepted).toEqual(['lock', 'sweep', 'count:client', 'count:pool', 'save']);
     expect(saved).toHaveLength(1);
     expect(saved[0].id).toBe('preset-id');
+    // A challenge outlives the 60-second WebAuthn timeout hint, for passkey sheets that stay open longer.
+    expect(CHALLENGE_TTL_SECONDS).toBe(300);
+    const lifetime = (saved[0].expiresAt?.getTime() ?? 0) - Date.now();
+    expect(lifetime).toBeLessThanOrEqual(CHALLENGE_TTL_SECONDS * 1000);
+    expect(lifetime).toBeGreaterThan(CHALLENGE_TTL_SECONDS * 1000 - 5000);
   });
 
-  it('refuses a client at its own limit before the global cap and still stores another client', async () => {
+  it('stores a login while registrations fill their pool, and refuses one at its own full pool', async () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
     const service = storeService(
       challengeRepository(events, saved, {
-        anonymous: MAX_LIVE_CHALLENGES_PER_CLIENT,
+        register: MAX_LIVE_REGISTER_CHALLENGES,
+        authenticate: MAX_LIVE_AUTHENTICATE_CHALLENGES - 1,
+      }),
+    );
+    await expect(
+      (service as any).storeChallenge('abc', 'authenticate', null, CLIENT_A, 'login-id'),
+    ).resolves.toMatchObject({ id: 'login-id', purpose: 'authenticate' });
+    const register = await captureError((service as any).storeChallenge('abc', 'register', null, CLIENT_B));
+    expect(register.getStatus()).toBe(429);
+    const full = storeService(challengeRepository([], [], { authenticate: MAX_LIVE_AUTHENTICATE_CHALLENGES }));
+    const login = await captureError((full as any).storeChallenge('abc', 'authenticate', null, CLIENT_A));
+    expect(login.getResponse()).toMatchObject({ code: 'ChallengeRateLimited' });
+    expect(saved.map((record) => record.id)).toEqual(['login-id']);
+  });
+
+  it('makes room in a full pool with one statement, for challenges older than the eviction age only', async () => {
+    const events: string[] = [];
+    const saved: SavedChallenge[] = [];
+    const service = storeService(
+      challengeRepository(events, saved, { authenticate: MAX_LIVE_AUTHENTICATE_CHALLENGES, room: 'old-id' }),
+    );
+    await expect(
+      (service as any).storeChallenge('abc', 'authenticate', null, { key: KEY_A, networkKey: NETWORK }, 'login-id'),
+    ).resolves.toMatchObject({ id: 'login-id' });
+    // The requester's bucket is its network key, else its client key, else null for no known client.
+    await (service as any).storeChallenge('abc', 'authenticate', null, CLIENT_B, 'client-id');
+    await (service as any).storeChallenge('abc', 'authenticate', null, null, 'anonymous-id');
+    expect(events.filter((event) => event.startsWith('make-room'))).toEqual([
+      `make-room:${NETWORK}`,
+      `make-room:${KEY_B}`,
+      'make-room:none',
+    ]);
+    expect(events.slice(0, 7)).toEqual([
+      'lock',
+      'sweep',
+      'count:client',
+      'count:network',
+      'count:pool',
+      `make-room:${NETWORK}`,
+      'save',
+    ]);
+    expect(saved.map((record) => record.id)).toEqual(['login-id', 'client-id', 'anonymous-id']);
+    expect(MIN_EVICTABLE_CHALLENGE_AGE_SECONDS).toBe(90);
+  });
+
+  it('refuses at a full pool when no challenge of the pool, in any bucket, is old enough to replace', async () => {
+    const events: string[] = [];
+    const service = storeService(challengeRepository(events, [], { register: MAX_LIVE_REGISTER_CHALLENGES }));
+    const error = await captureError((service as any).storeChallenge('abc', 'register', null, CLIENT_A));
+    expect(error.getResponse()).toEqual({
+      statusCode: 429,
+      code: 'ChallengeRateLimited',
+      message: 'ChallengeRateLimited',
+    });
+    expect(events).toEqual(['lock', 'sweep', 'count:client', 'count:pool', `make-room:${KEY_A}`]);
+  });
+
+  it('refuses a client at its own limit before the pool is counted and still stores another client', async () => {
+    const events: string[] = [];
+    const saved: SavedChallenge[] = [];
+    const service = storeService(
+      challengeRepository(events, saved, {
+        register: MAX_LIVE_CHALLENGES_PER_CLIENT,
         perClient: { [KEY_A]: MAX_LIVE_CHALLENGES_PER_CLIENT },
       }),
     );
@@ -134,7 +210,7 @@ describe('single-use passkey challenges', () => {
         message: 'ChallengeRateLimited',
       });
     }
-    // The client limit answers before the global count is read.
+    // The client limit answers before the pool is counted.
     expect(events).toEqual(['lock', 'sweep', 'count:client', 'lock', 'sweep', 'count:client']);
     await expect(
       (service as any).storeChallenge('abc', 'authenticate', null, CLIENT_B, 'other-id'),
@@ -152,16 +228,16 @@ describe('single-use passkey challenges', () => {
     });
   });
 
-  it('refuses an IPv6 network at its limit after the client limit and before the global cap', async () => {
+  it('refuses a network at its limit after the client limit and before the pool is counted', async () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
     const service = storeService(
       challengeRepository(events, saved, {
-        anonymous: MAX_LIVE_CHALLENGES_PER_NETWORK,
+        register: MAX_LIVE_CHALLENGES_PER_NETWORK,
         perNetwork: { [NETWORK]: MAX_LIVE_CHALLENGES_PER_NETWORK },
       }),
     );
-    // A fresh /64 of a full /48: its own count is 0, the network count refuses.
+    // A fresh client of a full network: its own count is 0, the network count refuses.
     const error = await captureError(
       (service as any).storeChallenge('abc', 'register', null, { key: KEY_A, networkKey: NETWORK }),
     );
@@ -171,7 +247,7 @@ describe('single-use passkey challenges', () => {
       message: 'ChallengeRateLimited',
     });
     expect(events).toEqual(['lock', 'sweep', 'count:client', 'count:network']);
-    // Another /48 and an IPv4 client (no network key) are still served.
+    // Another network and a client without a network key are still served.
     await expect(
       (service as any).storeChallenge('abc', 'authenticate', null, { key: KEY_B, networkKey: 'd'.repeat(64) }, 'v6'),
     ).resolves.toMatchObject({ id: 'v6', clientKey: KEY_B, clientNetworkKey: 'd'.repeat(64) });
@@ -184,12 +260,12 @@ describe('single-use passkey challenges', () => {
       'sweep',
       'count:client',
       'count:network',
-      'count:global',
+      'count:pool',
       'save',
       'lock',
       'sweep',
       'count:client',
-      'count:global',
+      'count:pool',
       'save',
     ]);
   });
@@ -203,99 +279,263 @@ describe('single-use passkey challenges', () => {
     ).resolves.toMatchObject({ id: 'id', clientNetworkKey: NETWORK });
   });
 
-  it('stores a revocation when anonymous ceremonies already fill their cap', async () => {
+  it('stores a revocation when anonymous ceremonies already fill their pools', async () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
-    const service = storeService(challengeRepository(events, saved, { anonymous: MAX_LIVE_CHALLENGES }));
+    const service = storeService(
+      challengeRepository(events, saved, {
+        register: MAX_LIVE_REGISTER_CHALLENGES,
+        authenticate: MAX_LIVE_AUTHENTICATE_CHALLENGES,
+      }),
+    );
     await expect(
-      (service as any).storeChallenge('abc', 'revoke', 'account-1', null, 'preset-id'),
-    ).resolves.toMatchObject({ id: 'preset-id', purpose: 'revoke', walletAccountId: 'account-1', clientKey: null });
-    expect(events).toEqual(['lock', 'sweep', 'count:account', 'count:global', 'save']);
+      (service as any).storeChallenge('abc', 'revoke', 'account-1', null, 'preset-id', SESSION_A),
+    ).resolves.toMatchObject({
+      id: 'preset-id',
+      purpose: 'revoke',
+      walletAccountId: 'account-1',
+      clientKey: null,
+      sessionKey: SESSION_A,
+    });
+    // A revocation reads only its own session's and account's challenges: no pool count.
+    expect(events).toEqual(['lock', 'sweep', 'list:session', 'count:revoke-no-client', 'save']);
     expect(saved).toHaveLength(1);
     expect(saved[0].id).toBe('preset-id');
   });
 
-  it('refuses a revocation at the global revoke cap, still storing a registration below the other cap', async () => {
+  it('replaces the oldest revocation of a session at its limit and never touches another session', async () => {
     const events: string[] = [];
     const saved: SavedChallenge[] = [];
+    // A stolen session of account A holds its limit of open revocations.
     const service = storeService(
-      challengeRepository(events, saved, { anonymous: MAX_LIVE_CHALLENGES - 1, revoke: MAX_LIVE_REVOKE_CHALLENGES }),
+      challengeRepository(events, saved, {
+        perSession: { [`account-a/${SESSION_A}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION },
+      }),
     );
-    const error = await captureError((service as any).storeChallenge('abc', 'revoke', 'account-1', null, 'revoke-id'));
-    expect(error.getStatus()).toBe(429);
-    expect(error.getResponse()).toMatchObject({ code: 'ChallengeRateLimited' });
     await expect(
-      (service as any).storeChallenge('abc', 'register', null, CLIENT_A, 'register-id'),
-    ).resolves.toMatchObject({ id: 'register-id', purpose: 'register' });
+      (service as any).storeChallenge('abc', 'revoke', 'account-a', null, 'thief-id', SESSION_A),
+    ).resolves.toMatchObject({ id: 'thief-id', sessionKey: SESSION_A });
+    expect(events).toEqual(['lock', 'sweep', 'list:session', 'evict:old-0', 'save']);
+    // The owner's other session of the same account begins its revocation without evicting anything.
+    await expect(
+      (service as any).storeChallenge('abc', 'revoke', 'account-a', null, 'owner-id', SESSION_B),
+    ).resolves.toMatchObject({ id: 'owner-id', walletAccountId: 'account-a', sessionKey: SESSION_B });
+    expect(events.slice(5)).toEqual(['lock', 'sweep', 'list:session', 'count:revoke-no-client', 'save']);
+    expect(saved.map((record) => record.id)).toEqual(['thief-id', 'owner-id']);
+  });
+
+  it('evicts every surplus revocation of a session, oldest first', async () => {
+    const events: string[] = [];
+    const service = storeService(
+      challengeRepository(events, [], {
+        perSession: { [`account-a/${SESSION_A}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION + 1 },
+      }),
+    );
+    await (service as any).storeChallenge('abc', 'revoke', 'account-a', null, 'id', SESSION_A);
+    expect(events).toContain('evict:old-0,old-1');
+  });
+
+  it('refuses a revocation that adds a row once its account holds its limit on the client or network', async () => {
+    const events: string[] = [];
+    const service = storeService(
+      challengeRepository(events, [], {
+        revokePerClient: { [`account-a/${KEY_A}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT },
+        revokePerNetwork: { [`account-a/${NETWORK}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK },
+        // Ceremonies of the same client do not count against revocations.
+        perClient: { [KEY_B]: MAX_LIVE_CHALLENGES_PER_CLIENT },
+      }),
+    );
+    const full = await captureError(
+      (service as any).storeChallenge('abc', 'revoke', 'account-a', CLIENT_A, 'id', SESSION_A),
+    );
+    expect(full.getResponse()).toEqual({
+      statusCode: 429,
+      code: 'ChallengeRateLimited',
+      message: 'ChallengeRateLimited',
+    });
+    expect(events).toEqual(['lock', 'sweep', 'list:session', 'count:revoke-client']);
+    const network = await captureError(
+      (service as any).storeChallenge(
+        'abc',
+        'revoke',
+        'account-a',
+        { key: KEY_B, networkKey: NETWORK },
+        'id',
+        SESSION_A,
+      ),
+    );
+    expect(network.getStatus()).toBe(429);
+    expect(events.slice(4)).toEqual(['lock', 'sweep', 'list:session', 'count:revoke-client', 'count:revoke-network']);
+    // Another account on the same full client and network is served: only its own rows count.
+    await expect(
+      (service as any).storeChallenge(
+        'abc',
+        'revoke',
+        'account-b',
+        { key: KEY_A, networkKey: NETWORK },
+        'b-id',
+        SESSION_B,
+      ),
+    ).resolves.toMatchObject({ id: 'b-id', walletAccountId: 'account-b' });
+  });
+
+  it('limits revocations without a client address per account, never an account without live ones', async () => {
+    const events: string[] = [];
+    const service = storeService(
+      challengeRepository(events, [], {
+        revokePerClient: { 'account-a/none': MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT },
+      }),
+    );
+    const error = await captureError(
+      (service as any).storeChallenge('abc', 'revoke', 'account-a', null, 'a', SESSION_A),
+    );
+    expect(error.getStatus()).toBe(429);
+    expect(events).toEqual(['lock', 'sweep', 'list:session', 'count:revoke-no-client']);
+    await expect(
+      (service as any).storeChallenge('abc', 'revoke', 'account-b', null, 'b', SESSION_B),
+    ).resolves.toMatchObject({ id: 'b', clientKey: null, clientNetworkKey: null });
+  });
+
+  it('stores a revocation one below its client and network limits, with the client keys', async () => {
+    const events: string[] = [];
+    const service = storeService(
+      challengeRepository(events, [], {
+        revokePerClient: { [`account-a/${KEY_A}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT - 1 },
+        revokePerNetwork: { [`account-a/${NETWORK}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK - 1 },
+      }),
+    );
+    await expect(
+      (service as any).storeChallenge(
+        'abc',
+        'revoke',
+        'account-a',
+        { key: KEY_A, networkKey: NETWORK },
+        'id',
+        SESSION_A,
+      ),
+    ).resolves.toMatchObject({ id: 'id', clientKey: KEY_A, clientNetworkKey: NETWORK, sessionKey: SESSION_A });
+    expect(events).toEqual(['lock', 'sweep', 'list:session', 'count:revoke-client', 'count:revoke-network', 'save']);
+  });
+
+  it('lets a session at its limit replace its oldest revocation even when its client is full', async () => {
+    const events: string[] = [];
+    const service = storeService(
+      challengeRepository(events, [], {
+        perSession: { [`account-a/${SESSION_A}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION },
+        sessionClient: CLIENT_A,
+        revokePerClient: { [`account-a/${KEY_A}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT },
+      }),
+    );
+    await expect(
+      (service as any).storeChallenge('abc', 'revoke', 'account-a', CLIENT_A, 'id', SESSION_A),
+    ).resolves.toMatchObject({ id: 'id' });
+    // The replaced row was in the same client bucket, so no bucket grows and the client limit is not read.
+    expect(events).toEqual(['lock', 'sweep', 'list:session', 'evict:old-0', 'save']);
+  });
+
+  // A session at its limit must not move its rows to another client or network to grow the account there.
+  it('checks the limits of a replacement from another client and refuses it at its limit there', async () => {
+    const events: string[] = [];
+    const service = storeService(
+      challengeRepository(events, [], {
+        perSession: { [`account-a/${SESSION_A}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION },
+        sessionClient: CLIENT_A,
+        revokePerClient: { [`account-a/${KEY_B}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT },
+      }),
+    );
+    const error = await captureError(
+      (service as any).storeChallenge('abc', 'revoke', 'account-a', { key: KEY_B, networkKey: null }, 'id', SESSION_A),
+    );
+    expect(error.getStatus()).toBe(429);
+    expect(events).toEqual(['lock', 'sweep', 'list:session', 'evict:old-0', 'count:revoke-client']);
+    // Below the limit of the other client the replacement is stored there.
+    const below = storeService(
+      challengeRepository(events, [], {
+        perSession: { [`account-a/${SESSION_A}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION },
+        sessionClient: CLIENT_A,
+        revokePerClient: { [`account-a/${KEY_B}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT - 1 },
+      }),
+    );
+    await expect(
+      (below as any).storeChallenge('abc', 'revoke', 'account-a', { key: KEY_B, networkKey: null }, 'id', SESSION_A),
+    ).resolves.toMatchObject({ id: 'id', clientKey: KEY_B });
+  });
+
+  it('checks the limits of a replacement from the same client but another network and refuses it there', async () => {
+    const events: string[] = [];
+    const service = storeService(
+      challengeRepository(events, [], {
+        perSession: { [`account-a/${SESSION_A}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION },
+        sessionClient: { key: KEY_A, networkKey: 'd'.repeat(64) },
+        revokePerNetwork: { [`account-a/${NETWORK}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK },
+      }),
+    );
+    const error = await captureError(
+      (service as any).storeChallenge(
+        'abc',
+        'revoke',
+        'account-a',
+        { key: KEY_A, networkKey: NETWORK },
+        'id',
+        SESSION_A,
+      ),
+    );
+    expect(error.getStatus()).toBe(429);
     expect(events).toEqual([
       'lock',
       'sweep',
-      'count:account',
-      'count:global',
-      'lock',
-      'sweep',
-      'count:client',
-      'count:global',
-      'save',
+      'list:session',
+      'evict:old-0',
+      'count:revoke-client',
+      'count:revoke-network',
     ]);
-    expect(saved).toHaveLength(1);
-    expect(saved[0].id).toBe('register-id');
   });
 
-  it('refuses an account at its own revocation limit without blocking another account', async () => {
+  it('stores a revocation one below the session limit without evicting', async () => {
     const events: string[] = [];
-    const saved: SavedChallenge[] = [];
-    // Account A holds its limit of open revocations; they are all the live revocations there are.
     const service = storeService(
-      challengeRepository(events, saved, {
-        revoke: MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT,
-        perAccount: { 'account-a': MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT },
+      challengeRepository(events, [], {
+        perSession: { [`account-a/${SESSION_A}`]: MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION - 1 },
       }),
     );
-    const error = await captureError((service as any).storeChallenge('abc', 'revoke', 'account-a', null));
-    expect(error.getStatus()).toBe(429);
-    expect(error.getResponse()).toMatchObject({ code: 'ChallengeRateLimited' });
-    expect(events).toEqual(['lock', 'sweep', 'count:account']);
-    await expect((service as any).storeChallenge('abc', 'revoke', 'account-b', null, 'b-id')).resolves.toMatchObject({
-      id: 'b-id',
-      walletAccountId: 'account-b',
-    });
-    expect(saved.map((record) => record.id)).toEqual(['b-id']);
+    await expect(
+      (service as any).storeChallenge('abc', 'revoke', 'account-a', null, 'id', SESSION_A),
+    ).resolves.toMatchObject({ id: 'id' });
+    expect(events).toEqual(['lock', 'sweep', 'list:session', 'count:revoke-no-client', 'save']);
   });
 
-  it('stores a revocation one below the account limit', async () => {
+  it.each<[string, string | null, ClientKeys | null, string | null]>([
+    ['register', null, { key: '', networkKey: null }, null],
+    ['authenticate', null, { key: '', networkKey: null }, null],
+    ['revoke', null, CLIENT_A, SESSION_A],
+    ['revoke', '', null, SESSION_A],
+    ['revoke', 'account-a', null, null],
+    ['revoke', 'account-a', null, ''],
+  ])(
+    'refuses a %s challenge without its owner before any database access',
+    async (purpose, account, client, session) => {
+      const events: string[] = [];
+      const service = storeService(challengeRepository(events, [], {}));
+      await expect((service as any).storeChallenge('abc', purpose, account, client, 'id', session)).rejects.toThrow(
+        /needs/,
+      );
+      expect(events).toEqual([]);
+    },
+  );
+
+  it('counts a ceremony without a known client in its pool only', async () => {
+    const events: string[] = [];
     const saved: SavedChallenge[] = [];
     const service = storeService(
-      challengeRepository([], saved, { perAccount: { 'account-a': MAX_LIVE_REVOKE_CHALLENGES_PER_ACCOUNT - 1 } }),
+      challengeRepository(events, saved, { authenticate: MAX_LIVE_AUTHENTICATE_CHALLENGES - 1 }),
     );
-    await expect((service as any).storeChallenge('abc', 'revoke', 'account-a', null, 'id')).resolves.toMatchObject({
-      id: 'id',
-    });
-  });
-
-  it.each<[string, string | null, ClientKeys | null]>([
-    ['register', null, { key: '', networkKey: null }],
-    ['authenticate', null, { key: '', networkKey: null }],
-    ['revoke', null, CLIENT_A],
-    ['revoke', '', null],
-  ])('refuses a %s challenge without its owner before any database access', async (purpose, account, client) => {
-    const events: string[] = [];
-    const service = storeService(challengeRepository(events, [], {}));
-    await expect((service as any).storeChallenge('abc', purpose, account, client)).rejects.toThrow(/needs/);
-    expect(events).toEqual([]);
-  });
-
-  it('counts a ceremony without a known client against the global cap only', async () => {
-    const events: string[] = [];
-    const saved: SavedChallenge[] = [];
-    const service = storeService(challengeRepository(events, saved, { anonymous: MAX_LIVE_CHALLENGES - 1 }));
     await expect((service as any).storeChallenge('abc', 'authenticate', null, null, 'id')).resolves.toMatchObject({
       id: 'id',
       clientKey: null,
       clientNetworkKey: null,
     });
-    expect(events).toEqual(['lock', 'sweep', 'count:global', 'save']);
-    const full = storeService(challengeRepository([], [], { anonymous: MAX_LIVE_CHALLENGES }));
+    expect(events).toEqual(['lock', 'sweep', 'count:pool', 'save']);
+    const full = storeService(challengeRepository([], [], { register: MAX_LIVE_REGISTER_CHALLENGES }));
     const error = await captureError((full as any).storeChallenge('abc', 'register', null, null));
     expect(error.getStatus()).toBe(429);
   });
@@ -745,14 +985,24 @@ type SavedChallenge = {
   walletAccountId?: string | null;
   clientKey?: string | null;
   clientNetworkKey?: string | null;
+  expiresAt?: Date;
 };
 
 type LiveCounts = {
-  anonymous?: number;
-  revoke?: number;
+  register?: number;
+  authenticate?: number;
   perClient?: Record<string, number>;
-  perAccount?: Record<string, number>;
   perNetwork?: Record<string, number>;
+  /** Live revocations per `<account>/<session key>`. */
+  perSession?: Record<string, number>;
+  /** The client of the listed revocations of a session (default: no client address). */
+  sessionClient?: ClientKeys | null;
+  /** Live revocations of one account per `<account>/<client key>`, or `<account>/none` without a client. */
+  revokePerClient?: Record<string, number>;
+  /** Live revocations of one account per `<account>/<network key>`. */
+  revokePerNetwork?: Record<string, number>;
+  /** The id the full-pool statement deletes; absent when it finds nothing to replace. */
+  room?: string;
 };
 
 function storeService(challenges: ReturnType<typeof challengeRepository>): PasskeyService {
@@ -767,9 +1017,12 @@ function storeService(challenges: ReturnType<typeof challengeRepository>): Passk
 }
 
 /**
- * A challenge repository whose live counts come from `counts`. Each count must select unexpired rows and either the
- * revocations or the other ceremonies; a count filtered by `client_key` or `wallet_account_id` answers the entry of
- * that key in `perClient` or `perAccount` (0 when absent), an unfiltered one the global count.
+ * A challenge repository whose live counts come from `counts`. Each count must select unexpired rows. A count of the
+ * register and authenticate ceremonies of one client or network answers `perClient`/`perNetwork`; a count of the
+ * revocations of the caller's account answers `revokePerClient` under `<account>/<client key>` (`<account>/none`
+ * without a client) or `revokePerNetwork` under `<account>/<network key>` (0 when absent). An unfiltered count must
+ * select one ceremony and answers the count of its pool. The list of one session's revocations has as many rows as
+ * `perSession` names; `delete` records the evicted ids.
  */
 function challengeRepository(events: string[], saved: SavedChallenge[], counts: LiveCounts) {
   const repository = {
@@ -777,6 +1030,7 @@ function challengeRepository(events: string[], saved: SavedChallenge[], counts: 
       if (alias) {
         let clause = '';
         const params: Record<string, unknown> = {};
+        const order: string[] = [];
         const counter = {
           where: (sql: string, values: Record<string, unknown> = {}) => {
             clause = sql;
@@ -788,31 +1042,68 @@ function challengeRepository(events: string[], saved: SavedChallenge[], counts: 
             Object.assign(params, values);
             return counter;
           },
+          orderBy: (column: string, direction: string) => {
+            order.push(`${column} ${direction}`);
+            return counter;
+          },
+          addOrderBy: (column: string, direction: string) => {
+            order.push(`${column} ${direction}`);
+            return counter;
+          },
+          getMany: async () => {
+            // Only the revocations of one session of one account are listed, oldest first.
+            expect(clause).toBe(
+              'challenge.expires_at > :now challenge.purpose = :purpose ' +
+                'challenge.wallet_account_id = :walletAccountId challenge.session_key = :sessionKey',
+            );
+            expect(params.purpose).toBe('revoke');
+            expect(order).toEqual(['challenge.expires_at ASC', 'challenge.id ASC']);
+            events.push('list:session');
+            const live = counts.perSession?.[`${params.walletAccountId}/${params.sessionKey}`] ?? 0;
+            return Array.from({ length: live }, (_, index) => ({
+              id: `old-${index}`,
+              clientKey: counts.sessionClient?.key ?? null,
+              clientNetworkKey: counts.sessionClient?.networkKey ?? null,
+            }));
+          },
           getCount: async () => {
             expect(clause).toContain('challenge.expires_at > :now');
+            const filtered = ['client_key = ', 'client_key IS NULL', 'client_network_key = '].some((filter) =>
+              clause.includes(`challenge.${filter}`),
+            );
+            if (!filtered) {
+              // A pool counts the live challenges of one ceremony only; revocations have none.
+              expect(clause).toBe('challenge.expires_at > :now challenge.purpose = :purpose');
+              expect(['register', 'authenticate']).toContain(params.purpose);
+              events.push('count:pool');
+              return counts[params.purpose as 'register' | 'authenticate'] ?? 0;
+            }
             expect(params.purpose).toBe('revoke');
             const revocations = clause.includes('challenge.purpose = :purpose');
-            const ceremonies = clause.includes('challenge.purpose <> :purpose');
-            if (revocations === ceremonies) {
-              throw new Error('live count must select either revocations or anonymous ceremonies');
-            }
-            if (clause.includes('challenge.client_key = :clientKey')) {
-              expect(ceremonies).toBe(true);
-              events.push('count:client');
-              return counts.perClient?.[params.clientKey as string] ?? 0;
-            }
-            if (clause.includes('challenge.wallet_account_id = :walletAccountId')) {
-              expect(revocations).toBe(true);
-              events.push('count:account');
-              return counts.perAccount?.[params.walletAccountId as string] ?? 0;
-            }
-            if (clause.includes('challenge.client_network_key = :clientNetworkKey')) {
-              expect(ceremonies).toBe(true);
+            expect(clause.includes('challenge.purpose <> :purpose')).toBe(!revocations);
+            // Revocations count the caller's own account only; ceremonies count every account.
+            expect(clause.includes('challenge.wallet_account_id = :walletAccountId')).toBe(revocations);
+            if (!revocations) {
+              if (clause.includes('challenge.client_key = :clientKey')) {
+                events.push('count:client');
+                return counts.perClient?.[params.clientKey as string] ?? 0;
+              }
+              expect(clause).toContain('challenge.client_network_key = :clientNetworkKey');
               events.push('count:network');
               return counts.perNetwork?.[params.clientNetworkKey as string] ?? 0;
             }
-            events.push('count:global');
-            return (revocations ? counts.revoke : counts.anonymous) ?? 0;
+            const account = params.walletAccountId as string;
+            if (clause.includes('challenge.client_key = :clientKey')) {
+              events.push('count:revoke-client');
+              return counts.revokePerClient?.[`${account}/${params.clientKey}`] ?? 0;
+            }
+            if (clause.includes('challenge.client_key IS NULL')) {
+              events.push('count:revoke-no-client');
+              return counts.revokePerClient?.[`${account}/none`] ?? 0;
+            }
+            expect(clause).toContain('challenge.client_network_key = :clientNetworkKey');
+            events.push('count:revoke-network');
+            return counts.revokePerNetwork?.[`${account}/${params.clientNetworkKey}`] ?? 0;
           },
         };
         return counter;
@@ -826,7 +1117,23 @@ function challengeRepository(events: string[], saved: SavedChallenge[], counts: 
       };
       return deleted;
     },
+    // The statement of a full register or authenticate pool; which row it picks is tested on Postgres
+    // (test/passkey/challenge-pool.db-spec.ts).
+    query: async (sql: string, [purpose, now, bucket, evictableUntil]: [string, Date, string | null, Date]) => {
+      expect(sql).toBe(POOL_MAKE_ROOM_SQL);
+      expect(['register', 'authenticate']).toContain(purpose);
+      // Only challenges at least MIN_EVICTABLE_CHALLENGE_AGE_SECONDS old: they expire within the rest of the lifetime.
+      expect(evictableUntil.getTime() - now.getTime()).toBe(
+        (CHALLENGE_TTL_SECONDS - MIN_EVICTABLE_CHALLENGE_AGE_SECONDS) * 1000,
+      );
+      events.push(`make-room:${bucket ?? 'none'}`);
+      return counts.room ? [{ id: counts.room }] : [];
+    },
     create: (data: { id?: string }) => data,
+    delete: async (ids: string[]) => {
+      events.push(`evict:${ids.join(',')}`);
+      return { affected: ids.length };
+    },
     save: async (record: { id?: string }) => {
       events.push('save');
       saved.push(record);

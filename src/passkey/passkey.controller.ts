@@ -43,7 +43,7 @@ export class PasskeyController {
   @UseGuards(PasskeyConfiguredGuard)
   async beginRegistration(@Req() request: Request) {
     const result = await this.passkeys.beginRegistration(
-      this.clientOf(request, 'register/begin', 'only the global challenge cap applies'),
+      this.clientOf(request, 'register/begin', 'only the challenge pool of the route applies'),
     );
     return {
       ...result.options,
@@ -72,7 +72,7 @@ export class PasskeyController {
   async beginAuthentication(@Req() request: Request, @Body() body: { credentialId?: unknown } | undefined) {
     const result = await this.passkeys.beginAuthentication(
       body?.credentialId,
-      this.clientOf(request, 'authenticate/begin', 'only the global challenge cap applies'),
+      this.clientOf(request, 'authenticate/begin', 'only the challenge pool of the route applies'),
     );
     return { ...result.options, challengeId: result.challengeId };
   }
@@ -89,7 +89,11 @@ export class PasskeyController {
   @ApiBearerAuth()
   @UseGuards(PasskeyConfiguredGuard, SessionGuard)
   async beginRevocation(@Req() request: AuthenticatedRequest) {
-    const result = await this.passkeys.beginRevocation(request.walletAccountId);
+    const result = await this.passkeys.beginRevocation(
+      request.walletAccountId,
+      request.walletSessionKey,
+      this.clientOf(request, 'revoke/begin', 'the account shares one revocation limit for such begins'),
+    );
     return { ...result.options, challengeId: result.challengeId };
   }
 

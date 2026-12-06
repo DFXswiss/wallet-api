@@ -11,7 +11,12 @@ import { FeeRates, feeRatesFromEstimates } from '../fee-estimates';
 import { ChainAccountView, buildChainAccountView } from './chain-account';
 import { chainNetwork } from './chain-networks';
 import { ChainStore } from './chain.store';
-import { descriptorAccountKey, normalizedDescriptor, parseWalletDescriptor } from './wallet-descriptor';
+import {
+  WalletDescriptor,
+  descriptorAccountKey,
+  normalizedDescriptor,
+  parseWalletDescriptor,
+} from './wallet-descriptor';
 
 /** Fee estimates older than this are answered with `stale: true` (docs/sync-migration-plan.md, 1.4). */
 export const FEE_STALE_AFTER_MS = 2 * 60 * 1000;
@@ -74,9 +79,10 @@ export class ChainService {
       throw walletError(400, 'HistoryLimitInvalid');
     }
     let given: string[] | null = null;
+    let fresh = new Set<string>();
     if (request.addresses !== undefined && request.addresses !== null) {
       given = decodeWalletAddresses(network, request.addresses).map((decoded) => decoded.address);
-      await this.requestAddresses(blockchain, walletAccountId, given);
+      fresh = await this.requestAddresses(blockchain, walletAccountId, given);
     }
     return this.store.snapshot(async (chain, db) => {
       let addresses: string[];
@@ -87,23 +93,37 @@ export class ChainService {
       } else {
         addresses = await chain.descriptorAddresses(blockchain, walletAccountId);
       }
+      // An address not synced since the account first asked for it is answered as not synced, whatever its rows hold.
+      const read = addresses.filter((address) => !fresh.has(address));
       const tip = await chain.tip(blockchain);
-      const rows = await chain.addresses(blockchain, addresses);
-      const utxos = await chain.utxos(blockchain, addresses);
-      const history = await chain.history(blockchain, addresses, historyLimit + 1);
+      const rows = await chain.addresses(blockchain, read);
+      const utxos = await chain.utxos(blockchain, read);
+      const history = await chain.history(blockchain, read, historyLimit + 1);
       const extra = alongside ? await alongside(db) : undefined;
       const view = buildChainAccountView({ blockchain, addresses, tip, rows, utxos, history, historyLimit, now });
       return { ...view, alongside: extra };
     });
   }
 
-  /** Asks the sync service to watch the addresses; 409 `TooManyAddresses` beyond the cap of the wallet account. */
-  async requestAddresses(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<void> {
-    if (
-      !(await this.store.requestAddresses(blockchain, walletAccountId, addresses, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT))
-    ) {
+  /**
+   * Asks the sync service to watch the addresses and answers the ones not synced since the account first asked for them; 409
+   * `TooManyAddresses` beyond the cap of the wallet account.
+   */
+  async requestAddresses(
+    blockchain: string,
+    walletAccountId: string,
+    addresses: readonly string[],
+  ): Promise<Set<string>> {
+    const fresh = await this.store.requestAddresses(
+      blockchain,
+      walletAccountId,
+      addresses,
+      MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+    );
+    if (!fresh) {
       throw walletError(409, 'TooManyAddresses');
     }
+    return fresh;
   }
 
   /**
@@ -172,16 +192,17 @@ export class ChainService {
    * Registers the wallet's public BIP-84 account descriptor (`wpkh([fp/84h/..]xpub/<0;1>/*)`, receive and change). The
    * sync service derives the addresses and keeps the gap limit; `POST account` without addresses answers from them.
    * 400 `DescriptorInvalid`, 409 `DescriptorRegisteredElsewhere`, 409 `TooManyDescriptors`. A descriptor is identified
-   * by its account key: registering it again, also with another spelling of its origin, answers the stored
-   * registration.
+   * by the chain code and public key of its account key: registering it again, also with another spelling of its
+   * origin or another encoding of the key, answers the stored registration.
    */
   async registerDescriptor(walletAccountId: string, blockchain: string, raw: unknown): Promise<DescriptorRegistered> {
     const network = chainNetwork(this.environment, blockchain);
     if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_DESCRIPTOR_LENGTH) {
       throw walletError(400, 'DescriptorInvalid');
     }
+    let parsed: WalletDescriptor;
     try {
-      parseWalletDescriptor(raw, network);
+      parsed = parseWalletDescriptor(raw, network);
     } catch {
       throw walletError(400, 'DescriptorInvalid');
     }
@@ -189,7 +210,7 @@ export class ChainService {
       blockchain,
       walletAccountId,
       normalizedDescriptor(raw),
-      descriptorAccountKey(raw),
+      descriptorAccountKey(parsed),
       MAX_DESCRIPTORS_PER_ACCOUNT,
     );
     if (!row) {

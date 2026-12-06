@@ -1,5 +1,6 @@
 import { HttpException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { HDKey } from '@scure/bip32';
 import { DataSource } from 'typeorm';
 import { REGTEST_ENVIRONMENTS, chainNetwork } from '../../src/bitcoin/chain/chain-networks';
 import {
@@ -8,10 +9,23 @@ import {
   MAX_DESCRIPTORS_PER_ACCOUNT,
   MAX_DESCRIPTOR_LENGTH,
 } from '../../src/bitcoin/chain/chain.service';
-import { ChainStore } from '../../src/bitcoin/chain/chain.store';
-import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../src/bitcoin/bitcoin-limits';
-import { freshSchema } from '../sync/support/database';
-import { fundingTx, testAccount } from '../sync/support/chain-fixtures';
+import { HISTORY_TOO_LONG } from '../../src/bitcoin/chain/address-request';
+import { ChainStore, requestWatchedAddresses } from '../../src/bitcoin/chain/chain.store';
+import {
+  MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+  REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
+  REQUESTED_ADDRESSES_WINDOW_DAYS,
+} from '../../src/bitcoin/bitcoin-limits';
+import { descriptorChecksum } from '../../src/bitcoin/chain/wallet-descriptor';
+import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
+import { SyncDatabase } from '../../src/sync/database';
+import { freshSchema, testDatabaseUrl } from '../sync/support/database';
+import { MemoryLogger } from '../sync/support/fakes';
+import { TEST_VERSIONS, fundingTx, testAccount } from '../sync/support/chain-fixtures';
+
+/** The base58 account key of a descriptor body. */
+const descriptorAccountKeyText = (body: string): string =>
+  (/\]([1-9A-HJ-NP-Za-km-z]+)\//.exec(body) as RegExpExecArray)[1];
 import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000c1';
@@ -56,11 +70,23 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
   beforeEach(async () => {
     await source.query(
       'TRUNCATE "btc_utxo", "btc_address_transaction", "btc_transaction", "btc_watched_address", ' +
-        '"btc_wallet_descriptor", "btc_chain_tip", "btc_fee_estimate", "btc_outgoing_transaction"',
+        '"btc_wallet_descriptor", "btc_chain_tip", "btc_fee_estimate", "btc_outgoing_transaction", ' +
+        '"btc_address_request"',
     );
     environment = 'loc';
     service = build();
   });
+
+  /** The account asked for the address before its last sync (an hour ago). */
+  const requested = (address: string, walletAccountId = ACCOUNT) =>
+    source.query(
+      `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at")
+       VALUES ('BitcoinRegtest', $1, $2, now() - interval '1 hour')`,
+      [walletAccountId, address],
+    );
+  /** What one pass of the sync service does to the rows that matter here: synced now. */
+  const syncPass = () =>
+    source.query(`UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now(), "scripthash" = 'x'`);
 
   const tip = (height: number, nodeHeight: number | null) =>
     source.query(
@@ -137,6 +163,20 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
                 ('BitcoinRegtest', $3, 0, $2, 7, '00', 101, $1, now())`,
         [funding.txid, A, 'ef'.repeat(32)],
       );
+      // Another account watches A; this account asks for it the first time: answered as if nobody watched it.
+      const first = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A], historyLimit: 10 });
+      expect(first).toMatchObject({
+        balance: { confirmed: 0, unconfirmed: 0, total: 0 },
+        addresses: [{ address: A, syncing: true, txCount: 0 }],
+        utxos: [],
+        history: [],
+        complete: false,
+        syncedAt: null,
+      });
+      // Asked again before the sync service synced A since: still the same answer.
+      const again = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A], historyLimit: 10 });
+      expect(again).toMatchObject({ balance: { total: 0 }, addresses: [{ syncing: true }], utxos: [], history: [] });
+      await syncPass();
       const view = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A], historyLimit: 10 });
       expect(view).toMatchObject({
         balance: { confirmed: 5_000, unconfirmed: 0, total: 5_000 },
@@ -163,6 +203,7 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
          VALUES ('BitcoinRegtest', $1, $2, 'synced', now(), 101, 6000, 'x')`,
         [A, ACCOUNT],
       );
+      await requested(A);
       const [queued, broadcast, rejected, free] = ['a1', 'b2', 'c3', 'd4'].map((byte) => byte.repeat(32));
       await source.query(
         `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height",
@@ -342,6 +383,34 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       expect(stored.descriptor).toBe(other.descriptor);
     });
 
+    it('identifies a descriptor by its key material, not by the encoding of its account key', async () => {
+      // The victim's account key re-encoded with another parent fingerprint and child number: the same chain code and
+      // public key, so the same addresses, but another base58 text (and checksum).
+      const victim = HDKey.fromExtendedKey(descriptorAccountKeyText(account.body), TEST_VERSIONS);
+      const reencoded = new HDKey({
+        versions: TEST_VERSIONS,
+        depth: 3,
+        parentFingerprint: 0x01020304,
+        index: 0x80000005,
+        chainCode: victim.chainCode as Uint8Array,
+        publicKey: victim.publicKey as Uint8Array,
+      }).publicExtendedKey;
+      expect(reencoded).not.toBe(victim.publicExtendedKey);
+      const body = account.body.replace(victim.publicExtendedKey, reencoded);
+      const attacker = await service.registerDescriptor(
+        OTHER_ACCOUNT,
+        'BitcoinRegtest',
+        `${body}#${descriptorChecksum(body)}`,
+      );
+      expect(await failure(service.registerDescriptor(ACCOUNT, 'BitcoinRegtest', account.descriptor))).toBe(
+        '409 DescriptorRegisteredElsewhere',
+      );
+      expect(await service.registerDescriptor(OTHER_ACCOUNT, 'BitcoinRegtest', account.descriptor)).toEqual(attacker);
+      expect(await source.query(`SELECT count(*)::int AS "count" FROM "btc_wallet_descriptor"`)).toEqual([
+        { count: 1 },
+      ]);
+    });
+
     it('refuses what is no public BIP-84 descriptor of the network', async () => {
       const bare = account.body.replace(/\[[^\]]*\]/, '');
       const legacyPath = account.body.replace('/84h/', '/44h/');
@@ -403,12 +472,18 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
 
   describe('requested addresses', () => {
     /** Fills the account up to `count` requested addresses of BitcoinRegtest (placeholders, never synced). */
-    const fill = (count: number) =>
+    const fill = (count: number, walletAccountId = ACCOUNT) =>
       source.query(
-        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id")
+        `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id")
          SELECT 'BitcoinRegtest', 'placeholder-' || n, $1 FROM generate_series(1, $2::int) AS n`,
-        [ACCOUNT, count],
+        [walletAccountId, count],
       );
+    const requests = async (walletAccountId = ACCOUNT) =>
+      (
+        await source.query(`SELECT count(*)::int AS "n" FROM "btc_address_request" WHERE "wallet_account_id" = $1`, [
+          walletAccountId,
+        ])
+      )[0].n;
 
     it(`caps the addresses an account may request at ${MAX_REQUESTED_ADDRESSES_PER_ACCOUNT}`, async () => {
       await tip(100, 100);
@@ -417,17 +492,62 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A, B] }))).toBe(
         '409 TooManyAddresses',
       );
-      expect(await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address"`)).toEqual([
-        { n: MAX_REQUESTED_ADDRESSES_PER_ACCOUNT - 1 },
-      ]);
-      // One more fits, and a known address is always answered.
+      expect(await requests()).toBe(MAX_REQUESTED_ADDRESSES_PER_ACCOUNT - 1);
+      expect(await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address"`)).toEqual([{ n: 0 }]);
+      // One more fits, and an address the account asked for is always answered.
       await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A] });
       await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A] });
-      // Another account is not limited by it; an address another account requested counts for that one only.
+      expect(await requests()).toBe(MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+      // Another account is not limited by it; its requests count for it alone.
       await service.account(OTHER_ACCOUNT, 'BitcoinRegtest', { addresses: [A, B] });
-      expect(await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address"`)).toEqual([
-        { n: MAX_REQUESTED_ADDRESSES_PER_ACCOUNT + 1 },
-      ]);
+      expect(await requests(OTHER_ACCOUNT)).toBe(2);
+      expect(await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address"`)).toEqual([{ n: 2 }]);
+    });
+
+    it('answers the same for an address someone else watches as for one nobody watches', async () => {
+      await tip(100, 100);
+      // A is watched for another account (synced), B for nobody.
+      await service.account(OTHER_ACCOUNT, 'BitcoinRegtest', { addresses: [A] });
+      await source.query(`UPDATE "btc_watched_address" SET "status" = 'synced', "scripthash" = 'x'`);
+      // Below the cap: both are new to this account and answered alike, as syncing.
+      const below = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A, B] });
+      expect(below.addresses.map((entry) => entry.syncing)).toEqual([true, true]);
+      // An immediate second request answers the same: both wait for a pass of the sync service.
+      const again = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A, B] });
+      expect(again.addresses).toEqual(below.addresses);
+      expect(again).toMatchObject({ complete: false, syncedAt: null });
+      // After it, both answer their rows.
+      await syncPass();
+      const synced = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A, B] });
+      expect(synced.addresses.map((entry) => entry.syncing)).toEqual([false, false]);
+      // At the cap: both are refused alike, every time, and nothing is written.
+      await source.query(`TRUNCATE "btc_address_request"`);
+      await fill(MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+      for (const address of [A, B, A]) {
+        expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [address] }))).toBe(
+          '409 TooManyAddresses',
+        );
+      }
+      expect(await requests()).toBe(MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+    });
+
+    it("does not count the addresses of the account's own descriptors", async () => {
+      await tip(100, 100);
+      const registered = await service.registerDescriptor(ACCOUNT, 'BitcoinRegtest', account.descriptor);
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index",
+           "status", "scripthash")
+         VALUES ('BitcoinRegtest', $1, $2, 0, 0, 'synced', 'x')`,
+        [A, registered.descriptorId],
+      );
+      await fill(MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+      const view = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A] });
+      expect(view.addresses).toEqual([expect.objectContaining({ address: A, syncing: false })]);
+      expect(await requests()).toBe(MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+      // For another account it is an address like any other: counted, and new to it.
+      const other = await service.account(OTHER_ACCOUNT, 'BitcoinRegtest', { addresses: [A] });
+      expect(other.addresses[0].syncing).toBe(true);
+      expect(await requests(OTHER_ACCOUNT)).toBe(1);
     });
 
     it(`counts an address for ${REQUESTED_ADDRESSES_WINDOW_DAYS} days from its last request`, async () => {
@@ -439,7 +559,7 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       // One address the wallet stopped asking for leaves the count after the window (its last request decides, also
       // when it was first requested recently): the account is not locked out.
       await source.query(
-        `UPDATE "btc_watched_address" SET "last_requested_at" = now() - make_interval(days => $1::int + 1)
+        `UPDATE "btc_address_request" SET "last_requested_at" = now() - make_interval(days => $1::int + 1)
          WHERE "address" = 'placeholder-1'`,
         [REQUESTED_ADDRESSES_WINDOW_DAYS],
       );
@@ -451,22 +571,177 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [B] }))).toBe(
         '409 TooManyAddresses',
       );
-      // Without a last request, the first request counts.
+      // An expired request of its own is new again: asking for it renews it once there is room.
       await source.query(
-        `UPDATE "btc_watched_address" SET "first_requested_at" = now() - make_interval(days => $1::int + 1)
-         WHERE "address" = 'placeholder-2'`,
-        [REQUESTED_ADDRESSES_WINDOW_DAYS],
+        `UPDATE "btc_address_request" SET "last_requested_at" = now() - make_interval(days => $1::int + 1)
+         WHERE "address" IN ('placeholder-2', $2)`,
+        [REQUESTED_ADDRESSES_WINDOW_DAYS, A],
       );
-      await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [B] });
+      const view = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A] });
+      expect(view.addresses[0].syncing).toBe(true);
+      expect(await requests()).toBe(MAX_REQUESTED_ADDRESSES_PER_ACCOUNT + 1);
+    });
+
+    it('starts an expired request again, also when someone else keeps the address watched', async () => {
+      await tip(100, 100);
+      const [C, D] = [account.address(0, 2), account.address(0, 3)];
+      const ago = (days: number) => `now() - make_interval(days => ${days})`;
+      // A, C, and D are watched and synced for another account, which keeps asking for them; C and D had a payment.
+      for (const address of [A, C, D]) {
+        await source.query(
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status", "scripthash",
+             "synced_at", "last_requested_at", "confirmed_balance")
+           VALUES ('BitcoinRegtest', $1, $2, 'synced', 'x', ${ago(35)}, now(), 1000)`,
+          [address, OTHER_ACCOUNT],
+        );
+        await requested(address, OTHER_ACCOUNT);
+      }
+      for (const address of [C, D]) {
+        await source.query(
+          `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+           VALUES ('BitcoinRegtest', $1, $2, 1000, 0, 90)`,
+          [address, 'ab'.repeat(32)],
+        );
+      }
+      // This account asked for A just past its window (no activity), for C within and D past the longer window of an
+      // address with activity; all first 200 days ago. B is watched by nobody any more.
+      const request = (address: string, lastDaysAgo: number) =>
+        source.query(
+          `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+             "last_requested_at")
+           VALUES ('BitcoinRegtest', $1, $2, ${ago(200)}, ${ago(lastDaysAgo)})`,
+          [ACCOUNT, address],
+        );
+      await request(A, REQUESTED_ADDRESSES_WINDOW_DAYS + 1);
+      await request(C, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS - 1);
+      await request(D, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS + 1);
+      const answer = async (addresses: string[]) =>
+        (await service.account(ACCOUNT, 'BitcoinRegtest', { addresses })).addresses.map((entry) => [
+          entry.address,
+          entry.syncing,
+          entry.total,
+        ]);
+      // The returning account: A and D answer like B, a request of its own within its window answers at once.
+      const expected = [
+        [A, true, 0],
+        [B, true, 0],
+        [C, false, 1000],
+        [D, true, 0],
+      ];
+      expect(await answer([A, B, C, D])).toEqual(expected);
+      expect(await answer([A, B, C, D])).toEqual(expected);
+    });
+
+    it('counts an address refused for its long history as without activity, also with rows from before', async () => {
+      await tip(100, 100);
+      // A is watched for another account and was refused for its long history; rows from before the refusal remain.
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status", "last_error",
+           "scripthash", "synced_at", "last_requested_at", "confirmed_balance")
+         VALUES ('BitcoinRegtest', $1, $2, 'error', $3, 'x', now() - interval '35 days', now(), 1000)`,
+        [A, OTHER_ACCOUNT, HISTORY_TOO_LONG],
+      );
+      await requested(A, OTHER_ACCOUNT);
+      await source.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+         VALUES ('BitcoinRegtest', $1, $2, 1000, 0, 90)`,
+        [A, 'ab'.repeat(32)],
+      );
+      // This account asked for A just past the window of an address without activity.
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+           "last_requested_at")
+         VALUES ('BitcoinRegtest', $1, $2, now() - interval '200 days', now() - make_interval(days => $3::int + 1))`,
+        [ACCOUNT, A, REQUESTED_ADDRESSES_WINDOW_DAYS],
+      );
+      // It answers like B, which nobody watches.
+      const view = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A, B] });
+      expect(view.addresses.map((entry) => [entry.address, entry.syncing, entry.total])).toEqual([
+        [A, true, 0],
+        [B, true, 0],
+      ]);
+    });
+
+    it('lets a request and the expiry of the sync service run at the same time', async () => {
+      const url = new URL(testDatabaseUrl());
+      url.searchParams.set('options', '-c role=wallet_sync');
+      const syncDb = SyncDatabase.connect(url.toString(), new MemoryLogger());
+      try {
+        // A and this account's request of it are due for the expiry.
+        const old = `now() - make_interval(days => ${REQUESTED_ADDRESSES_WINDOW_DAYS + 1})`;
+        await source.query(
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "first_requested_at",
+             "last_requested_at")
+           VALUES ('BitcoinRegtest', $1, $2, ${old}, ${old})`,
+          [A, ACCOUNT],
+        );
+        await source.query(
+          `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+             "last_requested_at")
+           VALUES ('BitcoinRegtest', $1, $2, ${old}, ${old})`,
+          [ACCOUNT, A],
+        );
+        // The wallet comes back while the expiry runs: the expiry starts between the request's two writes and waits.
+        let expiry: Promise<string[]> | undefined;
+        const waiting = async () => {
+          for (let attempt = 0; attempt < 500; attempt++) {
+            const [row] = await source.query(
+              `SELECT count(*)::int AS "n" FROM pg_stat_activity WHERE "wait_event_type" = 'Lock'`,
+            );
+            if (row.n > 0) {
+              return;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          throw new Error('the expiry did not wait for the request');
+        };
+        const answer = await source.transaction((manager) =>
+          requestWatchedAddresses(
+            {
+              query: async (sql: string, params?: unknown[]) => {
+                if (!expiry && sql.includes('INSERT INTO "btc_address_request"')) {
+                  expiry = new BitcoinStore(syncDb, 'BitcoinRegtest').expireRequested(
+                    REQUESTED_ADDRESSES_WINDOW_DAYS,
+                    REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
+                  );
+                  await waiting();
+                }
+                return manager.query(sql, params);
+              },
+            },
+            'BitcoinRegtest',
+            ACCOUNT,
+            [A],
+            MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+          ),
+        );
+        // Both finish; the renewed address and request stay, the request as a new first request.
+        expect(await expiry).toEqual([]);
+        expect(answer).toEqual([{ address: A, status: 'pending', fresh: true, visible: false }]);
+        expect(
+          await source.query(
+            `SELECT "first_requested_at" > now() - interval '1 minute' AS "renewed" FROM "btc_address_request"
+             WHERE "wallet_account_id" = $1 AND "address" = $2`,
+            [ACCOUNT, A],
+          ),
+        ).toEqual([{ renewed: true }]);
+        expect(
+          await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address" WHERE "address" = $1`, [A]),
+        ).toEqual([{ n: 1 }]);
+      } finally {
+        await syncDb.close();
+      }
     });
 
     it('reads only the newest transactions up to the history limit', async () => {
       await tip(110, 110);
       await source.query(
-        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status", "scripthash")
-         VALUES ('BitcoinRegtest', $1, $2, 'synced', 'x')`,
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status", "scripthash",
+           "synced_at")
+         VALUES ('BitcoinRegtest', $1, $2, 'synced', 'x', now())`,
         [A, ACCOUNT],
       );
+      await requested(A);
       const txids = ['a1', 'b2', 'c3'].map((byte) => byte.repeat(32));
       for (const [index, txid] of txids.entries()) {
         await source.query(

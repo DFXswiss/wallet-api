@@ -72,10 +72,10 @@ export class ChainBalanceHistoryService {
         : decodeWalletAddresses(network, request.addresses).map((decoded) => decoded.address);
     const currency = parseCurrency(request.currency);
     const period = parsePeriod(request.period);
-    if (
-      given &&
-      !(await this.store.requestAddresses(blockchain, walletAccountId, given, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT))
-    ) {
+    const fresh = given
+      ? await this.store.requestAddresses(blockchain, walletAccountId, given, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT)
+      : new Set<string>();
+    if (!fresh) {
       throw walletError(409, 'TooManyAddresses');
     }
 
@@ -94,9 +94,11 @@ export class ChainBalanceHistoryService {
       if (!series) {
         throw walletError(503, 'PricesNotSynced');
       }
+      // As in `account`: an address not synced since the account first asked for it is answered as not synced.
+      const read = addresses.filter((address) => !fresh.has(address));
       const tip = await chain.tip(blockchain);
-      const rows = await chain.addresses(blockchain, addresses);
-      const nets = await chain.confirmedNets(blockchain, addresses);
+      const rows = await chain.addresses(blockchain, read);
+      const nets = await chain.confirmedNets(blockchain, read);
 
       const timed = nets.filter((row) => row.time !== null).map((row) => ({ time: row.time as number, net: row.net }));
       const confirmed = rows.reduce((sum, row) => sum + row.confirmedBalance, 0);

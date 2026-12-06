@@ -73,4 +73,15 @@ describe('BitcoinSendController', () => {
     expect(response.statusCode).toBe(202);
     expect(submit).toHaveBeenCalledWith('acc', 'BitcoinRegtest', { prepareId: 'p' });
   });
+
+  it.each<[unknown, Record<string, string>]>([
+    [walletError(503, 'SpendLockBusy'), { 'Retry-After': '5' }],
+    [walletError(404, 'PrepareNotFound'), {}],
+  ])('adds Retry-After to a submit only when it may be tried again (%#)', async (error, expected) => {
+    const { controller, request, response, headers } = setup({ submit: jest.fn(async () => Promise.reject(error)) });
+    await expect(
+      controller.submit(request, 'BitcoinRegtest', { prepareId: 'p' }, response as unknown as Response),
+    ).rejects.toBe(error);
+    expect(headers).toEqual(expected);
+  });
 });

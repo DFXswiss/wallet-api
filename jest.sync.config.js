@@ -8,8 +8,6 @@ module.exports = {
   testEnvironment: 'node',
   roots: ['<rootDir>/test'],
   testMatch: [
-    // Passkey revocation on Postgres (the passkey modules are covered by `npm test`, not here).
-    '<rootDir>/test/passkey/**/*.db-spec.ts',
     '<rootDir>/test/sync/**/*.spec.ts',
     '<rootDir>/test/sync/**/*.db-spec.ts',
     '<rootDir>/test/chain/**/*.spec.ts',
@@ -19,6 +17,9 @@ module.exports = {
     '<rootDir>/test/price-history.spec.ts',
     '<rootDir>/test/price-history-http.spec.ts',
     '<rootDir>/test/wallet-lookups.spec.ts',
+    // The passkey database tests: full challenge pools and revocation on Postgres (the passkey modules are covered by
+    // `npm test`, not here).
+    '<rootDir>/test/passkey/**/*.db-spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
@@ -33,6 +34,10 @@ module.exports = {
     'src/migrations/1797000600000-BitcoinOutgoing.ts',
     'src/migrations/1798000000000-PriceSync.ts',
     'src/migrations/1798100000000-DescriptorRequestColumns.ts',
+    'src/migrations/1798300000000-DescriptorAccountKey.ts',
+    'src/migrations/1798305800000-OutgoingPerPrepare.ts',
+    'src/migrations/1798347261537-WatchedAddressQuarantine.ts',
+    'src/migrations/1798450000000-BtcAddressRequest.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',

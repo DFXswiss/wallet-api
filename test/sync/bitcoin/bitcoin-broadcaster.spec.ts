@@ -90,6 +90,10 @@ describe('classifyBroadcastError', () => {
     'min relay fee not met, 100 < 141',
     'mempool min fee not met',
     'non-mandatory-script-verify-flag (Signature must be zero for failed CHECK(MULTI)SIG operation)',
+    // The wording of Bitcoin Core 30 and later for a signature that fails.
+    'mempool-script-verify-flag-failed (Signature must be zero for failed CHECK(MULTI)SIG operation)',
+    'block-script-verify-flag-failed (Script failed an OP_EQUALVERIFY operation)',
+    'mandatory-script-verify-flag-failed (Witness program hash mismatch)',
     'dust',
     'non-final',
     'non-BIP68-final',

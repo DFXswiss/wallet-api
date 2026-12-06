@@ -31,8 +31,10 @@ export type SparkSyncConfig =
       packageLifetimeMs: number;
       /** A receive or send request that finds no live session for this long fails with `no-session`. */
       requestTimeoutMs: number;
-      /** How many wallets may open at the same time. */
+      /** How many wallets may open at the same time (building the SDK instance; the device's login waits outside). */
       maxParallelOpens: number;
+      /** How many SDK instances (wallets opening, open or closing) may exist at the same time. */
+      maxOpenWallets: number;
     };
 
 /** Host, port and database name of a Postgres URL: two URLs with the same key name the same database. */
@@ -90,5 +92,6 @@ export function readSparkSyncConfig(
     packageLifetimeMs: integerVariable(env, 'SPARK_PACKAGE_LIFETIME_SECONDS', 300, 30, 3600) * 1000,
     requestTimeoutMs: integerVariable(env, 'SPARK_REQUEST_TIMEOUT_SECONDS', 600, 60, 86400) * 1000,
     maxParallelOpens: integerVariable(env, 'SPARK_MAX_PARALLEL_OPENS', 4, 1, 32),
+    maxOpenWallets: integerVariable(env, 'SPARK_MAX_OPEN_WALLETS', 200, 1, 10000),
   };
 }

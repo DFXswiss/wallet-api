@@ -1,6 +1,7 @@
 import * as btc from '@scure/btc-signer';
+import { createHash, createPublicKey, verify } from 'node:crypto';
 import { walletError } from '../common/wallet-error';
-import { txidFromSerialization } from './psbt-builder';
+import { encodeVarInt, txidFromSerialization } from './psbt-builder';
 
 /** Upper bound for a submitted transaction: standard transactions are at most 400,000 weight units. */
 export const MAX_RAW_TRANSACTION_BYTES = 400_000;
@@ -253,8 +254,8 @@ function p2wpkhScript(publicKey: Buffer): Buffer | undefined {
  * True when every input is a complete P2WPKH spend of the prepared previous output: an empty script signature and a
  * two-item witness of a non-empty signature of at most {@link MAX_SIGNATURE_LENGTH} bytes and a compressed public
  * key whose P2WPKH script is the script of the spent output in `prevoutScripts` (keyed by {@link outpointKey}). An
- * input whose outpoint is not in `prevoutScripts` fails. Whether the signature is valid is decided by the node on
- * broadcast.
+ * input whose outpoint is not in `prevoutScripts` fails. Whether the signature is valid is checked by
+ * {@link hasValidP2wpkhSignatures}.
  */
 export function isSignedP2wpkh(tx: ParsedTransaction, prevoutScripts: ReadonlyMap<string, Uint8Array>): boolean {
   if (!tx.segwit || tx.inputs.length === 0 || tx.inputs.length !== prevoutScripts.size) {
@@ -271,5 +272,153 @@ export function isSignedP2wpkh(tx: ParsedTransaction, prevoutScripts: ReadonlyMa
     }
     const script = p2wpkhScript(publicKey);
     return script !== undefined && script.equals(Buffer.from(expected));
+  });
+}
+
+/** The only sighash type of the prepared payments: the device signs every input and every output. */
+export const SIGHASH_ALL = 0x01;
+
+/** The previous output an input spends, as stored with the prepared payment. */
+export type PreparedPrevout = {
+  /** The P2WPKH output script (`0014<20-byte key hash>`). */
+  script: Uint8Array;
+  /** Integer sats. */
+  value: number;
+};
+
+const SECP256K1_ORDER = BigInt('0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141');
+const SECP256K1_HALF_ORDER = SECP256K1_ORDER >> BigInt(1);
+
+/** DER prefix of a SubjectPublicKeyInfo of a compressed secp256k1 key (id-ecPublicKey, secp256k1, 33-byte point). */
+const SECP256K1_COMPRESSED_SPKI_PREFIX = Buffer.from('3036301006072a8648ce3d020106052b8104000a032200', 'hex');
+
+function sha256(data: Buffer): Buffer {
+  return createHash('sha256').update(data).digest();
+}
+
+function u32le(value: number): Buffer {
+  const buffer = Buffer.alloc(4);
+  buffer.writeUInt32LE(value);
+  return buffer;
+}
+
+function u64le(value: bigint): Buffer {
+  const buffer = Buffer.alloc(8);
+  buffer.writeBigUInt64LE(value);
+  return buffer;
+}
+
+function outpoint(input: ParsedInput): Buffer {
+  return Buffer.concat([Buffer.from(input.txid, 'hex').reverse(), u32le(input.vout)]);
+}
+
+/**
+ * The BIP-143 signature preimage of input `index` spending a P2WPKH output of `value` sats to `script`, with
+ * SIGHASH_ALL. Bitcoin signs the double SHA-256 of it.
+ */
+export function p2wpkhSighashPreimage(tx: ParsedTransaction, index: number, script: Uint8Array, value: bigint): Buffer {
+  const input = tx.inputs[index];
+  const hashPrevouts = sha256(sha256(Buffer.concat(tx.inputs.map(outpoint))));
+  const hashSequence = sha256(sha256(Buffer.concat(tx.inputs.map((each) => u32le(each.sequence)))));
+  const hashOutputs = sha256(
+    sha256(
+      Buffer.concat(
+        tx.outputs.map((output) =>
+          Buffer.concat([u64le(output.value), encodeVarInt(output.script.length), output.script]),
+        ),
+      ),
+    ),
+  );
+  // The script code of P2WPKH is the P2PKH script of the key hash: OP_DUP OP_HASH160 <20> OP_EQUALVERIFY OP_CHECKSIG.
+  const scriptCode = Buffer.concat([
+    Buffer.from('1976a914', 'hex'),
+    Buffer.from(script).subarray(2),
+    Buffer.from('88ac', 'hex'),
+  ]);
+  return Buffer.concat([
+    u32le(tx.version),
+    hashPrevouts,
+    hashSequence,
+    outpoint(input),
+    scriptCode,
+    u64le(value),
+    u32le(input.sequence),
+    hashOutputs,
+    u32le(tx.locktime),
+    u32le(SIGHASH_ALL),
+  ]);
+}
+
+/**
+ * r and s of a DER signature in the strict encoding of BIP-66 (`IsValidSignatureEncoding` of Bitcoin Core, here
+ * without the sighash byte), as 64 bytes r | s; undefined for any other encoding, for r or s outside 1..n-1, and for a
+ * high s (Bitcoin Core relays only low-s signatures).
+ */
+export function strictLowSSignature(der: Buffer): Buffer | undefined {
+  const length = der.length;
+  if (length < 8 || length > 72 || der[0] !== 0x30 || der[1] !== length - 2 || der[2] !== 0x02) {
+    return undefined;
+  }
+  const lengthR = der[3];
+  if (lengthR === 0 || 5 + lengthR >= length || der[4 + lengthR] !== 0x02) {
+    return undefined;
+  }
+  const lengthS = der[5 + lengthR];
+  if (lengthS === 0 || lengthR + lengthS + 6 !== length) {
+    return undefined;
+  }
+  const r = der.subarray(4, 4 + lengthR);
+  const s = der.subarray(6 + lengthR);
+  const minimalPositive = (integer: Buffer) =>
+    (integer[0] & 0x80) === 0 && !(integer.length > 1 && integer[0] === 0 && (integer[1] & 0x80) === 0);
+  if (!minimalPositive(r) || !minimalPositive(s)) {
+    return undefined;
+  }
+  const rValue = BigInt(`0x${r.toString('hex')}`);
+  const sValue = BigInt(`0x${s.toString('hex')}`);
+  if (rValue === BigInt(0) || rValue >= SECP256K1_ORDER || sValue === BigInt(0) || sValue > SECP256K1_HALF_ORDER) {
+    return undefined;
+  }
+  const fixed = (value: bigint) => Buffer.from(value.toString(16).padStart(64, '0'), 'hex');
+  return Buffer.concat([fixed(rValue), fixed(sValue)]);
+}
+
+function verifiesP2wpkhInput(tx: ParsedTransaction, index: number, prevout: PreparedPrevout): boolean {
+  const [signature, publicKey] = tx.inputs[index].witness;
+  if (signature[signature.length - 1] !== SIGHASH_ALL) {
+    return false;
+  }
+  const compact = strictLowSSignature(signature.subarray(0, signature.length - 1));
+  if (!compact) {
+    return false;
+  }
+  try {
+    const key = createPublicKey({
+      key: Buffer.concat([SECP256K1_COMPRESSED_SPKI_PREFIX, publicKey]),
+      format: 'der',
+      type: 'spki',
+    });
+    // `verify` hashes once more with SHA-256, so it checks the signature over the double SHA-256 of the preimage.
+    const digest = sha256(p2wpkhSighashPreimage(tx, index, prevout.script, BigInt(prevout.value)));
+    return verify('sha256', digest, { key, dsaEncoding: 'ieee-p1363' }, compact);
+  } catch {
+    // A public key that is no point of the curve.
+    return false;
+  }
+}
+
+/**
+ * True when every input of a transaction that passed {@link isSignedP2wpkh} carries a valid BIP-143 ECDSA signature
+ * of its public key over the transaction, with SIGHASH_ALL (the only sighash type of the prepared payments), in strict
+ * DER with a low s, for the prepared previous output in `prevouts` (keyed by {@link outpointKey}). An input whose
+ * outpoint is not in `prevouts`, or whose witness is not a signature and a key, fails.
+ */
+export function hasValidP2wpkhSignatures(
+  tx: ParsedTransaction,
+  prevouts: ReadonlyMap<string, PreparedPrevout>,
+): boolean {
+  return tx.inputs.every((input, index) => {
+    const prevout = prevouts.get(outpointKey(input.txid, input.vout));
+    return prevout !== undefined && input.witness.length === 2 && verifiesP2wpkhInput(tx, index, prevout);
   });
 }

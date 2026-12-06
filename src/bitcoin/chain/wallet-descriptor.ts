@@ -109,8 +109,8 @@ export function parseWalletDescriptor(descriptor: string, network: BitcoinNetwor
 /**
  * The stored form of a valid descriptor: hardened steps written `h`, the fingerprint in lower case, with its checksum.
  * Call it after {@link parseWalletDescriptor}. Two descriptors of one account key may still differ in their origin
- * (fingerprint, account number); registration therefore identifies a descriptor by its account key
- * ({@link descriptorAccountKey}).
+ * (fingerprint, account number) and in the encoding of the key; registration therefore identifies a descriptor by the
+ * key material of its account key ({@link descriptorAccountKey}).
  */
 export function normalizedDescriptor(descriptor: string): string {
   const body = descriptor
@@ -122,11 +122,15 @@ export function normalizedDescriptor(descriptor: string): string {
 }
 
 /**
- * The account key (`xpub` or `tpub`, base58) of a valid descriptor: what one registration stands for, whatever the
- * spelling of its origin. Call it after {@link parseWalletDescriptor}.
+ * The identity of a descriptor's account key: chain code and public key, hex (130 characters). They alone decide the
+ * derived addresses; depth, parent fingerprint, and child number of the extended key do not, so a key re-encoded with
+ * other values there is the same account key. What one registration stands for, whatever the spelling of the
+ * descriptor.
  */
-export function descriptorAccountKey(descriptor: string): string {
-  return (PATTERN.exec(descriptor.trim().split('#')[0]) as RegExpExecArray)[4];
+export function descriptorAccountKey(descriptor: WalletDescriptor): string {
+  return Buffer.concat([descriptor.key.chainCode as Uint8Array, descriptor.key.publicKey as Uint8Array]).toString(
+    'hex',
+  );
 }
 
 export type DerivedAddress = { chain: AddressChain; index: number; address: string; script: Buffer };

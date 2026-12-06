@@ -1,14 +1,30 @@
 /**
  * The SQL of the Spark endpoints (docs/spark-spike.md, step S1). Every statement reads or writes only the Spark tables
- * of migration 1798200000000-SparkWallet and the account's stored Spark address; nothing here reaches Spark, Breez or
- * the SSP. Writes name only the columns the `wallet_api` role may write.
+ * of migrations 1798200000000-SparkWallet and 1798360000000-SparkIdentityProof and the account's stored Spark address;
+ * nothing here reaches Spark, Breez or the SSP. Writes name only the columns the `wallet_api` role may write.
  */
 import { SPARK_OPEN_INVOICE_PREDICATE } from '../migrations/1798200000000-SparkWallet';
+import { SPARK_OPEN_IDENTITY_INDEX } from '../migrations/1798360000000-SparkIdentityProof';
+import type { SparkIdentityPurpose } from './spark-identity-proof';
+
+/** True for the error of a session on an identity that another account's open session holds already. */
+export function isOpenIdentityConflict(error: unknown): boolean {
+  const failure = error as { code?: unknown; constraint?: unknown } | null;
+  return failure?.code === '23505' && failure.constraint === SPARK_OPEN_IDENTITY_INDEX;
+}
 
 /** Anything that runs SQL: the TypeORM DataSource in the service, a recording fake in the tests. */
 export interface SparkDb {
   query(sql: string, params?: unknown[]): Promise<any[]>;
+  /** Runs `work` in one transaction (TypeORM's `DataSource.transaction`). */
+  transaction<T>(work: (tx: Pick<SparkDb, 'query'>) => Promise<T>): Promise<T>;
 }
+
+/**
+ * Class key of the advisory lock that serializes the open-request cap of one account (`createReceive`, `createSend`);
+ * the second key is the account. One key for both kinds: they are rare, and a send never waits long for a receive.
+ */
+export const SPARK_REQUEST_ADVISORY_LOCK = 481201020;
 
 /** Postgres notification channels the sync service listens on (it also polls, so a lost notification only delays). */
 export const SPARK_CHANNELS = {
@@ -159,7 +175,77 @@ export class SparkStore {
     return row?.address;
   }
 
-  /** Starts or renews the device session; a new identity or an ended session starts afresh. */
+  /** Stores the account's challenge for `purpose`, replacing the one before; answers when it expires. */
+  async issueIdentityChallenge(
+    accountId: string,
+    purpose: SparkIdentityPurpose,
+    identityPublicKey: string,
+    challenge: string,
+    lifetimeSeconds: number,
+  ): Promise<{ expiresAt: Date }> {
+    const [row] = await this.db.query(
+      `WITH issued AS (
+         INSERT INTO "spark_identity_challenge"
+           ("wallet_account_id", "purpose", "identity_public_key", "challenge", "expires_at")
+         VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))
+         ON CONFLICT ("wallet_account_id", "purpose") DO UPDATE SET
+           "identity_public_key" = EXCLUDED."identity_public_key",
+           "challenge" = EXCLUDED."challenge",
+           "created_at" = now(),
+           "expires_at" = EXCLUDED."expires_at"
+         RETURNING "expires_at"
+       )
+       SELECT "expires_at" FROM issued`,
+      [accountId, purpose, identityPublicKey, challenge, lifetimeSeconds],
+    );
+    return { expiresAt: row.expires_at };
+  }
+
+  /**
+   * Takes (deletes) the account's challenge for `purpose` with the value `challenge`, and answers whether it was issued
+   * for `identityPublicKey` and has not expired. A challenge is taken by the first proof that names it, whether that
+   * proof holds or not.
+   */
+  async takeIdentityChallenge(
+    accountId: string,
+    purpose: SparkIdentityPurpose,
+    identityPublicKey: string,
+    challenge: string,
+  ): Promise<boolean> {
+    const [row] = await this.db.query(
+      `WITH taken AS (
+         DELETE FROM "spark_identity_challenge"
+         WHERE "wallet_account_id" = $1 AND "purpose" = $2 AND "challenge" = $3
+         RETURNING "identity_public_key", "expires_at"
+       )
+       SELECT ("identity_public_key" = $4 AND "expires_at" > now()) AS "valid" FROM taken`,
+      [accountId, purpose, challenge, identityPublicKey],
+    );
+    return row?.valid === true;
+  }
+
+  /**
+   * Ends the sessions of other accounts on `identityPublicKey` that are no longer live (not seen within `liveSeconds`),
+   * so a device that left without ending its session does not keep the identity from a new one; notifies the sync
+   * service for each.
+   */
+  async endStaleSessions(accountId: string, identityPublicKey: string, liveSeconds: number): Promise<void> {
+    await this.db.query(
+      `WITH ended AS (
+         UPDATE "spark_session" SET "ended_at" = now()
+         WHERE "identity_public_key" = $1 AND "wallet_account_id" <> $2 AND "ended_at" IS NULL
+           AND "last_seen_at" <= now() - make_interval(secs => $3)
+         RETURNING "wallet_account_id"
+       )
+       SELECT pg_notify($4, "wallet_account_id"::text) FROM ended`,
+      [identityPublicKey, accountId, liveSeconds, SPARK_CHANNELS.session],
+    );
+  }
+
+  /**
+   * Starts or renews the device session; a new identity or an ended session starts afresh. Throws a unique violation of
+   * `SPARK_OPEN_IDENTITY_INDEX` (see `isOpenIdentityConflict`) when another account holds a session on the identity.
+   */
   async upsertSession(accountId: string, identityPublicKey: string): Promise<SessionRow> {
     const [row] = await this.db.query(
       `WITH upserted AS (
@@ -318,22 +404,39 @@ export class SparkStore {
     }));
   }
 
+  /**
+   * Runs `insert` in one transaction under the account's request lock. The insert counts the open requests itself; the
+   * lock makes that count see every request committed before, so requests that arrive at the same time cannot pass the
+   * cap together (a single statement counts from its own snapshot, taken before it waits).
+   */
+  private underRequestLock<T>(accountId: string, insert: (tx: Pick<SparkDb, 'query'>) => Promise<T>): Promise<T> {
+    return this.db.transaction(async (tx) => {
+      await tx.query('SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text))', [
+        SPARK_REQUEST_ADVISORY_LOCK,
+        accountId,
+      ]);
+      return insert(tx);
+    });
+  }
+
   /** Inserts a receive request unless the account already has `maxOpen` open ones; undefined when refused. */
   async createReceive(
     accountId: string,
     request: { method: string; amountSats: number | null; description: string | null },
     maxOpen: number,
   ): Promise<ReceiveRow | undefined> {
-    const [row] = await this.db.query(
-      `WITH created AS (
-         INSERT INTO "spark_receive_request" ("wallet_account_id", "method", "amount_sats", "description")
-         SELECT $1::uuid, $2::text, $3::bigint, $4::text
-         WHERE (SELECT count(*) FROM "spark_receive_request"
-                WHERE "wallet_account_id" = $1 AND "status" = 'requested') < $5
-         RETURNING ${RECEIVE_COLUMNS}
-       )
-       SELECT created.*, pg_notify($6, created."id"::text) IS NULL AS "notified" FROM created`,
-      [accountId, request.method, request.amountSats, request.description, maxOpen, SPARK_CHANNELS.receive],
+    const [row] = await this.underRequestLock(accountId, (tx) =>
+      tx.query(
+        `WITH created AS (
+           INSERT INTO "spark_receive_request" ("wallet_account_id", "method", "amount_sats", "description")
+           SELECT $1::uuid, $2::text, $3::bigint, $4::text
+           WHERE (SELECT count(*) FROM "spark_receive_request"
+                  WHERE "wallet_account_id" = $1 AND "status" = 'requested') < $5
+           RETURNING ${RECEIVE_COLUMNS}
+         )
+         SELECT created.*, pg_notify($6, created."id"::text) IS NULL AS "notified" FROM created`,
+        [accountId, request.method, request.amountSats, request.description, maxOpen, SPARK_CHANNELS.receive],
+      ),
     );
     return row ? toReceive(row) : undefined;
   }
@@ -356,17 +459,19 @@ export class SparkStore {
     request: { destination: string; amountSats: number | null },
     maxOpen: number,
   ): Promise<SendRow | undefined> {
-    const [row] = await this.db.query(
-      `WITH created AS (
-         INSERT INTO "spark_send_request" ("wallet_account_id", "destination", "amount_sats")
-         SELECT $1::uuid, $2::text, $3::bigint
-         WHERE (SELECT count(*) FROM "spark_send_request"
-                WHERE "wallet_account_id" = $1 AND "status" IN ('requested', 'prepared', 'signed', 'publishing')) < $4
-         ON CONFLICT ("wallet_account_id", "destination") WHERE ${SPARK_OPEN_INVOICE_PREDICATE} DO NOTHING
-         RETURNING ${SEND_COLUMNS}
-       )
-       SELECT created.*, pg_notify($5, created."id"::text) IS NULL AS "notified" FROM created`,
-      [accountId, request.destination, request.amountSats, maxOpen, SPARK_CHANNELS.send],
+    const [row] = await this.underRequestLock(accountId, (tx) =>
+      tx.query(
+        `WITH created AS (
+           INSERT INTO "spark_send_request" ("wallet_account_id", "destination", "amount_sats")
+           SELECT $1::uuid, $2::text, $3::bigint
+           WHERE (SELECT count(*) FROM "spark_send_request"
+                  WHERE "wallet_account_id" = $1 AND "status" IN ('requested', 'prepared', 'signed', 'publishing')) < $4
+           ON CONFLICT ("wallet_account_id", "destination") WHERE ${SPARK_OPEN_INVOICE_PREDICATE} DO NOTHING
+           RETURNING ${SEND_COLUMNS}
+         )
+         SELECT created.*, pg_notify($5, created."id"::text) IS NULL AS "notified" FROM created`,
+        [accountId, request.destination, request.amountSats, maxOpen, SPARK_CHANNELS.send],
+      ),
     );
     return row ? toSend(row) : undefined;
   }

@@ -1,12 +1,15 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Queryable, readSnapshot } from '../../database/read-snapshot';
-import { REQUESTED_ADDRESSES_WINDOW_DAYS } from '../bitcoin-limits';
+import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../bitcoin-limits';
+import { LOCK_ACCOUNT_REQUESTS, requestExpired } from './address-request';
 
-/** First keys of the advisory locks of the read routes' writes (the second key is a hash of blockchain and account). */
-export const CHAIN_REQUEST_ADVISORY_LOCK = 481201007;
+/**
+ * First keys of the advisory locks of the read routes' writes (the second key is a hash of blockchain and account);
+ * the one of the address requests is `CHAIN_REQUEST_ADVISORY_LOCK` (./address-request), shared with the sync service.
+ */
 export const CHAIN_DESCRIPTOR_ADVISORY_LOCK = 481201008;
-/** Advisory lock of one account key (xpub or tpub) of a blockchain while it is registered. */
+/** Advisory lock of one account key (chain code and public key) of a blockchain while it is registered. */
 export const CHAIN_DESCRIPTOR_KEY_ADVISORY_LOCK = 481201009;
 
 /** `btc_chain_tip`: the tip of the Electrum index and the height of its node. */
@@ -48,13 +51,37 @@ const number = (value: unknown): number => Number(value);
 const nullableNumber = (value: unknown): number | null => (value === null ? null : Number(value));
 
 /**
+ * The answer of a request for one address; `fresh` when the account had no current request of it before (it counts
+ * toward the cap), `visible` once the sync service synced the address after the account's first request of it (or it
+ * is an address of the account's own descriptor). An address that is not visible is answered `pending`.
+ */
+export type RequestedAddress = { address: string; status: AddressRow['status']; fresh: boolean; visible: boolean };
+
+/**
+ * SQL: `address` (a column) is an address of the account's own registered descriptors, derived by the sync service;
+ * `$1` is the blockchain, `$2` the wallet account.
+ */
+const ownDescriptorAddress = (address: string) => `EXISTS (
+  SELECT 1 FROM "btc_watched_address" w JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
+  WHERE w."blockchain" = $1 AND w."address" = ${address} AND d."wallet_account_id" = $2)`;
+
+/**
  * Asks the sync service to watch the addresses, inside the caller's transaction: a new address is added as `pending`
  * for the wallet account, a known one is marked requested again; answers the status of each. Answers `undefined` and
- * writes nothing when the new addresses would take the account over `cap` addresses of the blockchain requested within
- * the last `REQUESTED_ADDRESSES_WINDOW_DAYS` (counted from the last request; addresses of registered descriptors are not counted). The count
- * runs under a lock of the account, and the rows are
- * written in address order, so overlapping requests cannot deadlock. `account`, `balance-history`, and `prepare` share
- * it.
+ * writes nothing when the account's new requests would take it over `cap` addresses of the blockchain requested within
+ * the last `REQUESTED_ADDRESSES_WINDOW_DAYS` (counted from the last request). The count is the account's own
+ * (`btc_address_request`): every address it asks for counts, whether or not another account or a descriptor has it
+ * watched already; only the addresses of its own registered descriptors do not count. So neither the refusal nor the
+ * status that `account` and `balance-history` answer tells whether someone else watches an address (prepare answers
+ * 403 `AddressNotOwned` for an address another account owns, see `BitcoinSendStore.foreignAddresses`): an address is
+ * answered `pending`, whatever its row holds,
+ * until the sync service synced it after the account's first request of it (`synced_at` of the address not before
+ * `first_requested_at` of the account's request; the sync service syncs every address with a newer request again).
+ * A watched and an unwatched address thereby both need one pass of the sync service before they answer. A renewed
+ * request keeps its first request time while it has not expired ({@link requestExpired}), so a returning wallet sees
+ * its addresses at once; an expired one starts again, also when someone else kept the address watched. The count runs
+ * under a lock of the account, and the rows are written in one table order and in address order, so overlapping
+ * requests and the sync service's expiry cannot deadlock. `account`, `balance-history`, and `prepare` share it.
  */
 export async function requestWatchedAddresses(
   runner: Queryable,
@@ -62,34 +89,76 @@ export async function requestWatchedAddresses(
   walletAccountId: string,
   addresses: readonly string[],
   cap: number,
-): Promise<{ address: string; status: AddressRow['status'] }[] | undefined> {
+): Promise<RequestedAddress[] | undefined> {
   const sorted = [...addresses].sort();
-  await runner.query(`SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text || ':' || $3::text))`, [
-    CHAIN_REQUEST_ADVISORY_LOCK,
-    blockchain,
-    walletAccountId,
-  ]);
-  const [counts] = await runner.query(
-    `SELECT
-       (SELECT count(*) FROM "btc_watched_address"
-        WHERE "blockchain" = $1 AND "wallet_account_id" = $2 AND "descriptor_id" IS NULL
-          AND COALESCE("last_requested_at", "first_requested_at") > now() - make_interval(days => $4::int)) AS "requested",
-       (SELECT count(*) FROM unnest($3::text[]) AS a(address)
-        WHERE NOT EXISTS (SELECT 1 FROM "btc_watched_address" w
-                          WHERE w."blockchain" = $1 AND w."address" = a.address)) AS "unknown"`,
+  await runner.query(LOCK_ACCOUNT_REQUESTS, [blockchain, walletAccountId]);
+  /** SQL: `r` is a current request of the account; `days` names the parameter of the window. */
+  const current = (days: string) => `r."blockchain" = $1 AND r."wallet_account_id" = $2
+    AND r."last_requested_at" > now() - make_interval(days => ${days}::int)`;
+  const fresh: { address: string }[] = await runner.query(
+    `SELECT a."address" FROM unnest($3::text[]) AS a("address")
+     WHERE NOT ${ownDescriptorAddress('a."address"')}
+       AND NOT EXISTS (SELECT 1 FROM "btc_address_request" r WHERE ${current('$4')} AND r."address" = a."address")`,
     [blockchain, walletAccountId, sorted, REQUESTED_ADDRESSES_WINDOW_DAYS],
   );
-  if (number(counts.unknown) > 0 && number(counts.requested) + number(counts.unknown) > cap) {
-    return undefined;
+  if (fresh.length > 0) {
+    const [counts] = await runner.query(
+      `SELECT count(*) AS "requested" FROM "btc_address_request" r
+       WHERE ${current('$3')} AND NOT ${ownDescriptorAddress('r."address"')}`,
+      [blockchain, walletAccountId, REQUESTED_ADDRESSES_WINDOW_DAYS],
+    );
+    if (number(counts.requested) + fresh.length > cap) {
+      return undefined;
+    }
   }
-  return runner.query(
+  // `btc_watched_address` first, then `btc_address_owner`, then `btc_address_request`, each in address order: the
+  // order of the sync service's expiry (`BitcoinStore.expireRequested`, which deletes watch rows, then requests, and
+  // never touches `btc_address_owner`), so the two never wait on each other in a circle.
+  await runner.query(
     `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "first_requested_at",
        "last_requested_at")
      SELECT $1, address, $2, now(), now() FROM unnest($3::text[]) AS address ORDER BY address
-     ON CONFLICT ("blockchain", "address") DO UPDATE SET "last_requested_at" = now()
-     RETURNING "address", "status"`,
+     ON CONFLICT ("blockchain", "address") DO UPDATE SET "last_requested_at" = now()`,
     [blockchain, walletAccountId, sorted],
   );
+  // The first account to ask for an address owns it for good (`btc_address_owner`): the row is never replaced, and
+  // the sync service's expiry of the watch row leaves it.
+  await runner.query(
+    `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id")
+     SELECT $1, address, $2 FROM unnest($3::text[]) AS address ORDER BY address
+     ON CONFLICT ("blockchain", "address") DO NOTHING`,
+    [blockchain, walletAccountId, sorted],
+  );
+  // A request that expired (by its own last request: `REQUESTED_ADDRESSES_WINDOW_DAYS`, or
+  // `REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS` for an address with activity) starts again as a first request, whether or
+  // not the address stayed watched for someone else.
+  await runner.query(
+    `INSERT INTO "btc_address_request" AS r ("blockchain", "wallet_account_id", "address", "first_requested_at",
+       "last_requested_at")
+     SELECT $1, $2, a."address", now(), now() FROM unnest($3::text[]) AS a("address")
+     WHERE NOT ${ownDescriptorAddress('a."address"')}
+     ORDER BY a."address"
+     ON CONFLICT ("blockchain", "wallet_account_id", "address") DO UPDATE SET "last_requested_at" = now(),
+       "first_requested_at" = CASE WHEN ${requestExpired('r', '$4', '$5')} THEN now() ELSE r."first_requested_at" END`,
+    [blockchain, walletAccountId, sorted, REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS],
+  );
+  const rows: { address: string; status: AddressRow['status']; visible: boolean }[] = await runner.query(
+    `SELECT w."address", w."status",
+       (${ownDescriptorAddress('w."address"')} OR COALESCE(w."synced_at" >= r."first_requested_at", false)) AS "visible"
+     FROM "btc_watched_address" w
+     LEFT JOIN "btc_address_request" r
+       ON r."blockchain" = w."blockchain" AND r."wallet_account_id" = $2 AND r."address" = w."address"
+     WHERE w."blockchain" = $1 AND w."address" = ANY($3::text[])
+     ORDER BY w."address"`,
+    [blockchain, walletAccountId, sorted],
+  );
+  const isFresh = new Set(fresh.map((row) => row.address));
+  return rows.map((row) => ({
+    address: row.address,
+    status: row.visible ? row.status : 'pending',
+    fresh: isFresh.has(row.address),
+    visible: row.visible,
+  }));
 }
 
 /** The wallet's net change through one confirmed transaction; `time` is its block time, null while it is unknown. */
@@ -134,20 +203,22 @@ export class ChainStore {
 
   /**
    * Asks the sync service to watch the addresses: a new one is added as `pending` for the wallet account; a known one is
-   * marked requested again. Answers false and writes nothing when the new addresses would take the wallet account
-   * over `cap` requested addresses of the blockchain. The only write of the account and balance-history routes. The
-   * rows are written in address order, so two requests with the same addresses never wait on each other in a circle.
+   * marked requested again. Answers the addresses the sync service has not synced since the account first asked for
+   * them (answered as not synced yet whatever their rows hold), or `undefined` and writes nothing when the new requests would take the wallet
+   * account over `cap` requested addresses of the blockchain. The only write of the account and balance-history routes.
+   * The rows are written in address order, so two requests with the same addresses never wait on each other in a
+   * circle.
    */
   async requestAddresses(
     blockchain: string,
     walletAccountId: string,
     addresses: readonly string[],
     cap: number,
-  ): Promise<boolean> {
+  ): Promise<Set<string> | undefined> {
     const rows = await this.dataSource().transaction((manager) =>
       requestWatchedAddresses(manager, blockchain, walletAccountId, addresses, cap),
     );
-    return rows !== undefined;
+    return rows && new Set(rows.filter((row) => !row.visible).map((row) => row.address));
   }
 
   /** The addresses of the wallet account's registered descriptors, in derivation order. */
@@ -264,8 +335,9 @@ export class ChainStore {
 
   /**
    * Registers a descriptor for the wallet account; the sync service derives its addresses. A descriptor is identified
-   * by its account key (`accountKey`, the xpub or tpub), so another spelling of a registered one (with or without its
-   * origin) answers the registered row (`walletAccountId` tells whose it is). A new one is inserted only while the
+   * by its account key (`accountKey`, chain code and public key in hex, `descriptorAccountKey`), so another spelling of
+   * a registered one (another origin, another encoding of the key) answers the registered row (`walletAccountId` tells
+   * whose it is); the database keeps one row per blockchain and account key. A new one is inserted only while the
    * account has fewer than `max` descriptors of the blockchain, else the answer is `undefined`. The lookup, the count,
    * and the insert run under a lock of the account key and then of the account, so parallel registrations can neither
    * store one key twice nor pass the limit together.
@@ -290,18 +362,19 @@ export class ChainStore {
         return undefined;
       }
       await manager.query(
-        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor") VALUES ($1, $2, $3)`,
-        [blockchain, walletAccountId, descriptor],
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+         VALUES ($1, $2, $3, $4)`,
+        [blockchain, walletAccountId, descriptor, accountKey],
       );
       return (await store.findDescriptor(blockchain, accountKey)) as DescriptorRegistration;
     });
   }
 
-  /** The registered descriptor of the blockchain with this account key (xpub or tpub), whatever its spelling. */
+  /** The registered descriptor of the blockchain with this account key (`descriptorAccountKey`), whatever its spelling. */
   async findDescriptor(blockchain: string, accountKey: string): Promise<DescriptorRegistration | undefined> {
     const [row] = await this.db.query(
       `SELECT "id", "wallet_account_id", "descriptor", "scanned_at" FROM "btc_wallet_descriptor"
-       WHERE "blockchain" = $1 AND strpos("descriptor", $2 || '/<0;1>/*)') > 0`,
+       WHERE "blockchain" = $1 AND "account_key" = $2`,
       [blockchain, accountKey],
     );
     return row

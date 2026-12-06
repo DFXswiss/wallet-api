@@ -217,13 +217,17 @@ describe('client buckets', () => {
   it('counts an IPv4-mapped address as its IPv4 address, in both spellings', () => {
     expect(clientBucket(`::ffff:${V4}`)).toBe(V4);
     expect(clientBucket('::ffff:5102:45a0')).toBe(V4);
-    expect(networkBucket(`::ffff:${V4}`)).toBeUndefined();
+    expect(networkBucket(`::ffff:${V4}`)).toBe('81.2.69.0/24');
+    expect(networkBucket('::ffff:5102:45a0')).toBe('81.2.69.0/24');
   });
 
-  it('puts an IPv6 client into its /48 network and an IPv4 client into none', () => {
+  it('puts an IPv6 client into its /48 network and an IPv4 client into its /24', () => {
     expect(networkBucket('2a01:4f8:1:2::1')).toBe('2a01:4f8:1::/48');
     expect(networkBucket('2a01:4f8:1:ffff::1')).toBe('2a01:4f8:1::/48');
-    expect(networkBucket(V4)).toBeUndefined();
+    expect(networkBucket(V4)).toBe('81.2.69.0/24');
+    expect(networkBucket('81.2.69.0')).toBe('81.2.69.0/24');
+    expect(networkBucket(`${V4}:443`)).toBe('81.2.69.0/24');
+    expect(networkBucket('81.2.70.160')).toBe('81.2.70.0/24');
     expect(networkBucket('unknown')).toBeUndefined();
   });
 });
@@ -234,10 +238,14 @@ describe('ClientKeyService', () => {
   it('derives one stable key per bucket and never the address itself', () => {
     const keys = service.keysOf(request({ 'cf-connecting-ip': V4 }));
     expect(keys?.key).toMatch(/^[0-9a-f]{64}$/);
-    expect(keys?.networkKey).toBeNull();
+    expect(keys?.networkKey).toMatch(/^[0-9a-f]{64}$/);
+    expect(keys?.networkKey).not.toBe(keys?.key);
     expect(keys).toEqual(service.keysOfIp(V4));
     expect(keys).toEqual(service.keysOfIp(`::ffff:${V4}`));
     expect(keys?.key).not.toBe(service.keysOfIp(V4_OTHER).key);
+    expect(service.keysOfIp(V4_OTHER).networkKey).toBe(keys?.networkKey);
+    expect(service.keysOfIp('81.2.70.160').networkKey).not.toBe(keys?.networkKey);
+    expect(service.keysOfIp('unknown')).toEqual({ key: expect.stringMatching(/^[0-9a-f]{64}$/), networkKey: null });
     const v6 = service.keysOfIp('2a01:4f8:1:2::1');
     expect(v6).toEqual(service.keysOfIp('2a01:4f8:1:2:ffff::9'));
     expect(v6.networkKey).toMatch(/^[0-9a-f]{64}$/);

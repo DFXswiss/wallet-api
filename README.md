@@ -108,10 +108,10 @@ lookups, database access, and outbound requests. `PUT /v1/wallet/addresses` chec
 session it answers 401. After the session check, the refusal comes before body validation, lookups, database access,
 and outbound requests. The `/v1/wallet/bitcoin/:blockchain/*` routes check the family first: while `bitcoin` is off
 they answer 403 even without a session or with an invalid one, and no session lookup happens. The
-`/v1/wallet/spark/*` routes do the same while `spark` is off. The body parsers run before any of these checks. On every route, a JSON (`application/json`) or form
-(`application/x-www-form-urlencoded`) body that cannot be parsed is answered with 400, and one larger than 1 MB with 413
-`PayloadTooLarge`. A body of any other content type, or without a content type, is not read by these parsers and gets
-neither answer, whatever its size.
+`/v1/wallet/spark/*` routes do the same while `spark` is off. The JSON body parser runs before any of these checks. On every route, a JSON (`application/json`) body
+that cannot be parsed is answered with 400, and one larger than 1 MB with 413 `PayloadTooLarge`. JSON is the only body
+format: there is no form parser, so a form (`application/x-www-form-urlencoded`) body, a body of any other content type,
+or one without a content type is not read and gets neither answer, whatever its size; the route sees an empty body.
 The routes per family:
 
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
@@ -146,8 +146,13 @@ stay in the database and are listed again when their family is switched on. `GET
 ## Spark
 
 The Breez SDK runs in the sync service; the device only signs ([docs/spark-spike.md](docs/spark-spike.md)). These
-routes connect the two through the database of wallet-api only: they read and write the Spark tables of migration
-`1798200000000-SparkWallet` and reach nothing else.
+routes connect the two through the database of wallet-api only: they read and write the Spark tables of migrations
+`1798200000000-SparkWallet` and `1798360000000-SparkIdentityProof` and reach nothing else.
+
+A Spark identity is bound to an account only when the device proves that it holds the identity key: storing the Spark
+address (`PUT /v1/wallet/addresses`) and starting a session each need a signature of a challenge of
+`POST /v1/wallet/spark/identity-challenge` (the client contract is section 9 of
+[docs/spark-spike.md](docs/spark-spike.md)). An identity has at most one open session, across all accounts.
 
 A send goes to a mainnet Spark address (with an amount) or a mainnet BOLT11 invoice only; a Lightning address, an
 LNURL or anything else is refused before a request is stored, because the SDK would have to ask a third-party server
@@ -159,21 +164,22 @@ certain outcome; the sync service then settles it from the wallet's payments and
 **Guard order:** the spark family first (403 `WalletFamilyDisabled` while it is off, before the token check and any
 lookup), then the session (401 without a valid session), then body and parameter validation (400), then the route.
 
-| Route                                             | Does                                                                                                   |
-| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `PUT /v1/wallet/spark/session`                    | starts or renews the device session; `identityPublicKey` must be that of the account's Spark address   |
-| `DELETE /v1/wallet/spark/session`                 | ends the session (204)                                                                                 |
-| `GET /v1/wallet/spark/state`                      | session (live or not), wallet status, balance, sync time                                               |
-| `GET /v1/wallet/spark/sign-requests`              | the pending sign requests; `waitSeconds` 0–25 waits on the database; every call marks the session seen |
-| `POST /v1/wallet/spark/sign-requests/:id/answer`  | stores the device's answer (204)                                                                       |
-| `POST /v1/wallet/spark/sign-requests/:id/refusal` | stores the device's refusal, a short code only (204)                                                   |
-| `GET /v1/wallet/spark/payments`                   | the payment history, `offset` 0–10000, `limit` 1–100                                                   |
-| `POST /v1/wallet/spark/receive`                   | a receive request (`bolt11` or `sparkAddress`)                                                         |
-| `GET /v1/wallet/spark/receive/:id`                | its status and, once ready, the invoice or address                                                     |
-| `POST /v1/wallet/spark/send`                      | a send request (Spark address with amount, or BOLT11 invoice)                                          |
-| `GET /v1/wallet/spark/send/:id`                   | its status and, once prepared, the package the device checks and signs                                 |
-| `POST /v1/wallet/spark/send/:id/signature`        | stores the device's signature of a prepared, unexpired package                                         |
-| `POST /v1/wallet/spark/send/:id/refusal`          | closes a prepared send the device will not sign, a short code only                                     |
+| Route                                             | Does                                                                                                     |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `POST /v1/wallet/spark/identity-challenge`        | a challenge for `identityPublicKey` and `purpose` (`address` or `session`), valid 120 s, single use      |
+| `PUT /v1/wallet/spark/session`                    | starts the device session for the identity of the account's Spark address, with `challenge`, `signature` |
+| `DELETE /v1/wallet/spark/session`                 | ends the session (204)                                                                                   |
+| `GET /v1/wallet/spark/state`                      | session (live or not), wallet status, balance, sync time                                                 |
+| `GET /v1/wallet/spark/sign-requests`              | the pending sign requests; `waitSeconds` 0–25 waits on the database; every call marks the session seen   |
+| `POST /v1/wallet/spark/sign-requests/:id/answer`  | stores the device's answer (204)                                                                         |
+| `POST /v1/wallet/spark/sign-requests/:id/refusal` | stores the device's refusal, a short code only (204)                                                     |
+| `GET /v1/wallet/spark/payments`                   | the payment history, `offset` 0–10000, `limit` 1–100                                                     |
+| `POST /v1/wallet/spark/receive`                   | a receive request (`bolt11` or `sparkAddress`)                                                           |
+| `GET /v1/wallet/spark/receive/:id`                | its status and, once ready, the invoice or address                                                       |
+| `POST /v1/wallet/spark/send`                      | a send request (Spark address with amount, or BOLT11 invoice)                                            |
+| `GET /v1/wallet/spark/send/:id`                   | its status and, once prepared, the package the device checks and signs                                   |
+| `POST /v1/wallet/spark/send/:id/signature`        | stores the device's signature of a prepared, unexpired package                                           |
+| `POST /v1/wallet/spark/send/:id/refusal`          | closes a prepared send the device will not sign, a short code only                                       |
 
 Error codes of these routes, besides `WalletFamilyDisabled`, `SessionRequired`, and validation errors:
 
@@ -181,6 +187,9 @@ Error codes of these routes, besides `WalletFamilyDisabled`, `SessionRequired`, 
 | ----------------------------- | ------ | --------------------------------------------------------------------------------------- |
 | `SparkAddressMissing`         | 409    | the account has no stored Spark address, so no session can be started                   |
 | `SparkIdentityMismatch`       | 409    | the session's identity is not that of the stored Spark address                          |
+| `SparkIdentityProofRequired`  | 400    | a Spark address or session without `challenge` or without `signature`                   |
+| `SparkIdentityProofInvalid`   | 403    | the challenge is unknown, used, expired or for another purpose, or the signature fails  |
+| `SparkIdentityInUse`          | 409    | another account holds a live session on this identity                                   |
 | `SparkSessionRequired`        | 409    | sign requests are polled without a live device session                                  |
 | `SparkRequestNotFound`        | 404    | no sign, receive, or send request of this id for the account                            |
 | `SparkRequestClosed`          | 409    | the request was already answered, refused, signed, or is not in the state for this step |
@@ -280,44 +289,85 @@ same time cannot both count the other one as remaining.
 
 Session tokens are HMAC-signed JWTs with issuer `wallet-api`, audience `wallet`, and a 12-hour lifetime. Revoking a
 credential locks that row before the clock is read. The same timestamp invalidates tokens issued in that second or
-earlier. A successful finish deletes the challenge. Storing a challenge deletes expired rows. A challenge lives 10
-minutes. Each limit on live challenges refuses the insert with 429 `ChallengeRateLimited` (`{ statusCode, code,
-message }` like every wallet error):
+earlier. A successful finish deletes the challenge. Storing a challenge deletes expired rows. A challenge lives 5
+minutes: the WebAuthn timeout of 60 seconds is only a hint to the browser, and a platform passkey sheet may stay open
+longer. Each limit on live challenges refuses the insert with 429 `ChallengeRateLimited` (`{ statusCode, code,
+message }` like every wallet error), except the per-session limit on revoke challenges and the pool sizes, which make
+room as described below:
 
-| Limit                                   | Routes                                           | Live challenges |
-| --------------------------------------- | ------------------------------------------------ | --------------- |
-| Per client (see "Client address" below) | `POST register/begin`, `POST authenticate/begin` | 20              |
-| Per IPv6 /48 network of the client      | `POST register/begin`, `POST authenticate/begin` | 500             |
-| Per wallet account                      | `POST revoke/begin`                              | 5               |
-| Global, last guard for the table size   | register and authenticate together               | 10,000          |
-| Global, last guard for the table size   | `POST revoke/begin`                              | 1000            |
+| Limit                                          | Routes                                           | Live challenges |
+| ---------------------------------------------- | ------------------------------------------------ | --------------- |
+| Per client (see "Client address" below)        | `POST register/begin`, `POST authenticate/begin` | 20              |
+| Per network of the client (IPv4 /24, IPv6 /48) | `POST register/begin`, `POST authenticate/begin` | 500             |
+| Pool size, makes room from an old challenge    | `POST register/begin`                            | 10,000          |
+| Pool size, makes room from an old challenge    | `POST authenticate/begin`                        | 10,000          |
+| Per session, the oldest one is replaced        | `POST revoke/begin`                              | 5               |
+| Per account and client                         | `POST revoke/begin`                              | 20              |
+| Per account and network of the client          | `POST revoke/begin`                              | 100             |
 
-A register or authenticate begin is checked against its client, then (IPv6 only) its /48 network, then the global
-cap of 10,000; a revoke begin against its account, then the global revoke cap of 1000. Without a public client
-address (see below) a register or authenticate begin is checked against the global cap only.
+A register or authenticate begin is checked against its client, then its network (without a public client address,
+see below, against neither), then the pool of its own route. A revoke begin of a session that holds 5 live revoke
+challenges replaces the oldest of them. Every revoke begin is checked against the live revoke challenges of its own
+account from its client, then from its network, except a replacing one whose replaced challenges all have its client
+key and its network key: that one adds no row to any bucket and is never refused. Revocations count apart from
+register and authenticate, and the revocations of other accounts never count.
 
-One login or registration needs one begin and a retry a second; 20 per client in 10 minutes leaves room for several
+One login or registration needs one begin and a retry a second; 20 per client in 5 minutes leaves room for several
 people behind one NAT. The trade-off: everyone behind one IPv4 address (a carrier-grade NAT, a company NAT, a VPN or
 iCloud Private Relay exit) shares these 20, so one of them can block register and login for the others behind that
-address with 20 begins every 10 minutes. A fixed-line subscriber or a site often holds a whole IPv6 /56 or /48 (256
-or 65,536 /64 prefixes), so a /48 is held at 500 (25 /64 clients at their limit). The trade-off: a mobile carrier may
-hand single /64s of one /48 to many unrelated devices, which then share these 500; one of them needs 500 begins within
-10 minutes to block the others of that /48. Filling the global cap of 10,000 needs at least 500 IPv4 addresses or 20
-IPv6 /48 networks; before these limits, one client could fill the former cap of 1000 at 1.7 requests per second. An
-attacker who controls that many addresses (for example a botnet) can still fill it for 10 minutes; the global cap
-stays as the last guard for the table size.
+address with 20 begins every 5 minutes. A fixed-line subscriber or a site often holds a whole IPv6 /56 or /48 (256
+or 65,536 /64 prefixes), and a hoster or a botnet often many addresses of one IPv4 /24, so a network is held at 500
+(25 clients at their limit). The trade-off: a mobile carrier may hand addresses of one network to many unrelated
+devices, which then share these 500; one of them needs 500 begins within 5 minutes to block the others of that
+network.
 
-One revocation needs one challenge, so 5 per account allow retries, and one account can no longer fill the global
-revocation cap: that needs 200 accounts, each with its own passkey. Anonymous ceremonies cannot fill the revocation
-cap.
+Register and authenticate each have a pool of 10,000 live challenges, so a flood of registrations never touches login.
+A begin at a full pool makes room by deleting the oldest challenge of its route that is at least 90 seconds old (the
+WebAuthn timeout of 60 seconds plus a margin) from one bucket that has such a challenge: the bucket with the most live
+challenges of the route, also when it holds fewer than the requester's own; on a tie the one with the smallest key,
+and the requests without a client address after all keys; the requester's own bucket only when no other has one. A
+bucket is the network key, else the client key, else all requests without a client address together; the
+keys are HMACs under the service's secret, so no client can choose its place in that order. The begin answers 429
+only when no live challenge of the route is 90 seconds old. A challenge younger than 90 seconds is never displaced; a
+slower ceremony, up to the 5-minute lifetime, can be displaced while the pool is full. The pool sizes bound the
+register and authenticate challenges of the table; revoke challenges have no total (see below).
+
+The residual: an attacker who keeps all 10,000 challenges of a pool younger than 90 seconds blocks new begins of that
+route while this lasts, and a slower ceremony of a user can lose its challenge while the pool is full. Within the
+per-client and per-network limits, keeping the pool young needs about 111 begins per second from at least 20 networks
+and 500 clients, and as many of the attacker's own challenges removed before they turn 90 seconds old, for example
+about 111 `authenticate/finish` per second with one registered passkey.
+The cost under the challenge lock: below a full pool a begin only counts the live challenges of its route (about 1 ms
+at 10,000 rows on Postgres 16); at a full pool one statement also groups them by bucket (about 3.5 ms). The index
+`IDX_passkey_challenge_pool` on purpose, bucket and expiry serves both once the table is larger than the pools.
+
+Revoking a credential is the only way to end a session. One revocation needs one challenge, and 5 per session allow
+retries. A revoke challenge belongs to its account and to the session that began it (`passkey_challenge.session_key`,
+the SHA-256 of the session token); a sixth begin of the same session replaces that session's oldest challenge. From
+the client and network of the replaced challenge it is never refused; from another client or network it adds a row
+there and is checked against the limits below, so a session cannot grow its account by moving its challenges. Whoever
+holds a session, also a stolen one, can therefore never use up or replace the revocations of the owner's other
+session. The per-session limit alone does not bound the table: sessions are stateless tokens and every login makes a
+new one. A begin that adds a row to a client or network is therefore also limited per account and client (20 live
+revoke challenges, four sessions at their limit) and per account and network (100). All begins of an account without
+a public client address share one such client bucket of 20. These limits count only the caller's own account, so no
+other account, wherever it sends from, can fill them for the owner, and an account without a live revoke challenge
+is never refused; there is no shared revocation cap. One account holds at most 20 revoke challenges per client and
+100 per network, each at most 5 minutes old. There is no total over all accounts: the revoke challenges of all
+accounts grow with the number of accounts. The `register/finish` limits below only slow down how fast one client or
+network creates accounts (a rate per instance, not a total), and a finish without a public client address is not
+limited.
+The trade-off: the thief of one session of the owner's account holds at most 5 of the account's 20 on the owner's
+client; blocking the owner there needs four stolen sessions of that account, and an owner on another client or
+network is not affected.
 
 `POST register/finish` can create a wallet account, and the per-account budgets of `prepare` and `balance-history`
 multiply with the accounts one client holds. Each client (as above) may therefore send 10 finishes per hour to each
-running instance, and all clients of one IPv6 /48 together 100 (sliding windows in memory); the next one answers 429
-`RegistrationRateLimited` before the challenge is checked. Every finish of a client with a public address uses these
-budgets, also one that then fails; a finish refused per client uses no /48 budget. A finish without a public client
-address is not limited. Each window tracks at most 100,000 clients or networks per instance; beyond that the least
-recently used one is dropped and starts again with a full budget.
+running instance, and all clients of one network (IPv4 /24, IPv6 /48) together 100 (sliding windows in memory); the
+next one answers 429 `RegistrationRateLimited` before the challenge is checked. Every finish of a client with a public
+address uses these budgets, also one that then fails; a finish refused per client uses no network budget. A finish
+without a public client address is not limited. Each window tracks at most 100,000 clients or networks per instance;
+beyond that the least recently used one is dropped and starts again with a full budget.
 
 Diagnostics accept a missing session. Rows older than 24 hours are deleted, and a further row is refused with 429
 `DiagnosticRateLimited` once 500 remain.
@@ -344,13 +394,15 @@ address keys a limit:
   and 2001:30::/28), 2001:db8::/32, 3fff::/20, 5f00::/16, fc00::/7, fe80::/10, fec0::/10, and ff00::/8. They are
   skipped in `X-Forwarded-For`.
 - When the address found is not public (for example front-api's own socket address because `CF-Connecting-IP` did
-  not arrive), all requests would share one bucket. Such a request then skips the per-client limits: a begin counts
-  against the global cap only, and a `register/finish` is not limited. A warning naming the route is logged at most
-  once a minute per route.
+  not arrive), all requests would share one bucket. Such a request then skips the per-client limits: a register or
+  authenticate begin counts in the pool of its route only, a revoke begin against its session's limit and the one
+  bucket of 20 its account has for begins without a client address, and a `register/finish` is not limited. A warning
+  naming the route is logged at most once a minute per route.
 
 This relies on Cloudflare Tunnel being the only way to the origin; a client that reaches the origin directly can
 choose its address. The per-client limit counts an IPv4 address on its own and an IPv6 address by its /64 prefix,
-since one subscriber usually holds a whole /64; an IPv6 client is also counted in its /48 network. The database stores
+since one subscriber usually holds a whole /64; a client is also counted in its network, the /24 of an IPv4 address
+or the /48 of an IPv6 address. The database stores
 only an HMAC-SHA256 of each bucket (`passkey_challenge.client_key` and `client_network_key`), under a key derived from
 `WALLET_SESSION_SECRET` (the service does not start without one of at least 32 characters), and deletes them with the
 expired challenge.
@@ -381,8 +433,8 @@ them with each request, signs the returned PSBT with the key of each input's add
 Seeds and private keys never reach this service.
 
 Every route is `/v1/wallet/bitcoin/:blockchain/...` and belongs to the `bitcoin` wallet family: while it is off, after the
-body parser (a JSON or form body that cannot be parsed answers 400, one over 1 MB answers 413 `PayloadTooLarge`;
-a body of another content type is not read by the parser and is not checked for size), every route answers 403 `WalletFamilyDisabled` before the session check, validation, the blockchain lookup, database access,
+JSON body parser (a JSON body that cannot be parsed answers 400, one over 1 MB answers 413 `PayloadTooLarge`;
+a body of any other content type, form bodies included, is not read and is not checked for size), every route answers 403 `WalletFamilyDisabled` before the session check, validation, the blockchain lookup, database access,
 and any other work. While it is on, every route requires a wallet session (`Authorization: Bearer <token>`).
 `:blockchain` is `Bitcoin`, `BitcoinTestnet4`, or `BitcoinRegtest`, `BitcoinRegtest` only on `stg`, `dev`, and `loc`;
 any other id answers 404 `EsploraNotConfigured`. For `prepare` and `submit` a known id the sync service does not sync
@@ -396,9 +448,9 @@ type (for example a number for `amount`, a string for `historyLimit`, or a non-s
 400 `BadRequest`, and `message` is then an array of validation messages. An optional field may be left out, but JSON
 `null` is a wrong JSON type on every field, optional ones included: `null` never means "not given" or "use the
 default" and also answers 400 `BadRequest`. Second, the service checks count, format, and
-range and answers the documented codes below, also over HTTP. Unknown fields are dropped. A JSON or form request body larger
+range and answers the documented codes below, also over HTTP. Unknown fields are dropped. A JSON request body larger
 than 1 MB is refused before both steps with 413 `PayloadTooLarge`; every size limit documented below fits within 1 MB.
-A body of another content type, or without a content type, is not read and gets no 413; the route then sees an empty
+A body of another content type (form bodies included), or without a content type, is not read and gets no 413; the route then sees an empty
 body and answers 400 `BadRequest` for the missing required fields.
 
 `account`, `fees`, and `descriptor` (step 3 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)),
@@ -414,7 +466,8 @@ when given. The origin is required and is the BIP-84 account path of the network
 `{ descriptorId, descriptor, scannedAt }`; `descriptor` is the stored form (hardened steps written `h`, the fingerprint
 in lower case, with its checksum), and `scannedAt` is null until the sync service has scanned the gap limit. The sync
 service derives the addresses and keeps 20 unused ones after the last used one per chain. A descriptor is identified
-by its account key: registering the same key again, also with another origin, answers its registration.
+by the chain code and public key of its account key: registering the same key again, also with another origin or with
+the key encoded with another parent fingerprint or child number, answers its registration.
 
 Errors: 400 `BadRequest` (no string), 400 `DescriptorInvalid`, 404 `EsploraNotConfigured`, 409
 `DescriptorRegisteredElsewhere` (another wallet account registered it), 409 `TooManyDescriptors` (5 per account and
@@ -425,10 +478,19 @@ blockchain).
 Request: `{ "addresses"?: string[1..50], "historyLimit"?: 1..100 }` (default 50). Without `addresses` the account
 answers from the addresses of the registered descriptors (`POST descriptor`). Duplicate addresses (also the same
 bech32 address in upper and lower case) are merged. Given addresses the sync service does not watch yet are added
-for it and answered as `syncing` with no balance; their data follows within seconds. A wallet account may have at
-most 1000 such addresses per blockchain requested within the last 30 days (counted from each address's last request;
-addresses of registered descriptors are not counted); new ones beyond answer 409 `TooManyAddresses` and are not
-added. An address the wallet no longer asks for leaves the count after 30 days. Everything of the answer, `outgoing` included, is read in one
+for it. An address the wallet account asks for the first time (or again after its request expired: 30 days after
+its last request, 180 for an address with transactions) is answered as `syncing` with no balance, whether or not
+the service already watches it for someone else, until the sync service has synced it after that first request (one
+pass, normally within seconds); a client shows `syncing` and asks again. A wallet account may have at most 1000 such
+addresses per blockchain requested within the last 30 days (counted from each address's last request by this account,
+whoever else watches it; the addresses of its own registered descriptors are not counted); new ones beyond answer 409
+`TooManyAddresses` and are not added. An address the wallet no longer asks for leaves the count after 30 days; the sync
+service stops watching an address without descriptor that no account asked for within 30 days if it never had any
+transaction, and within 180 days if it had (so a wallet that comes back within half a year finds its balance at once;
+one that comes back later sees its addresses as `syncing` for one pass). An address without
+descriptor with more than 5000
+transactions is not followed (it stays `syncing`); the addresses of registered descriptors always are. Everything of
+the answer, `outgoing` included, is read in one
 read-only snapshot of the database, so balances, outputs, history, and tip are of one moment. Response 200:
 
 - `balance`: `{ confirmed, unconfirmed, total }`. `unconfirmed` is negative while a spend is in the mempool.
@@ -465,8 +527,8 @@ Errors:
 - 400 `HistoryLimitInvalid`: `historyLimit` not an integer from 1 to 100 (for example `0`, `101`, `1.5`).
 - 404 `DescriptorNotRegistered`: no `addresses` and no registered descriptor.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
-- 409 `TooManyAddresses`: the new addresses would take the wallet account over 1000 addresses of the blockchain
-  requested within the last 30 days.
+- 409 `TooManyAddresses`: the addresses new to the wallet account would take it over 1000 addresses of the
+  blockchain it requested within the last 30 days.
 - 429 `AccountRateLimited`: the account sent 60 requests in the last minute to this instance. Every request that
   passes the session check and the JSON type check uses this budget (a sliding window kept in the memory of each
   running instance), also one that is then refused.
@@ -559,7 +621,8 @@ Errors: 404 `EsploraNotConfigured` (unknown `:blockchain`, or `BitcoinRegtest` o
 
 Request:
 
-- `addresses`: the wallet addresses whose UTXOs may be spent, 1 to 50; duplicates are merged.
+- `addresses`: the wallet addresses whose UTXOs may be spent, 1 to 50; duplicates are merged. Each must belong to the
+  wallet account (see below).
 - `changeAddress`: a P2WPKH address on the network.
 - `destination`: a P2PKH, P2SH, P2WPKH, P2WSH, or P2TR address on the network.
 - `amount`: integer sats as a decimal string, or `"max"`.
@@ -584,20 +647,39 @@ txid nor the outputs depend on it.
 
 Prepare reads only the database, which the sync service fills (docs/sync-migration-plan.md, 1.5): the unspent outputs
 of the addresses (`btc_utxo`), their previous transactions (`btc_transaction`), and, for `feeRate`, the fee estimates
-(`btc_fee_estimate`). It adds every address and `changeAddress` to the addresses the sync service watches. It answers
-409 `AccountSyncPending` while one of `addresses` is not synced yet (new, being synced again after a reorg, or failed
-last time), and 503 `ChainSyncStale` while the sync service has no chain tip of the last 60 seconds or its Electrum
+(`btc_fee_estimate`). It adds every address and `changeAddress` to the addresses the sync service watches. Then each
+of `addresses` must belong to the wallet account, else 403 `AddressNotOwned` and nothing is reserved: an address
+derived from a registered descriptor (`POST descriptor`) belongs to the account of that descriptor, whoever asked for
+it first; any other address belongs to the account that first asked the sync service to watch it (`account`,
+`balance-history`, or `prepare`). An address nobody asked for before therefore becomes the requesting account's. This
+ownership is durable: it survives the sync service's expiry of the address, so an account that asks for it later does
+not become its owner. The 403 tells the caller that another account owns the address; `account` and
+`balance-history` do not tell it. The passkey app registers no descriptor yet and sends its receive addresses, which
+it asks `account` about before it shows or spends them. It answers
+409 `AccountSyncPending` while one of `addresses` is not synced yet (new, not synced since the wallet account first
+asked for it, being synced again after a reorg, or failed last time), and 503 `ChainSyncStale` while the sync service has no chain tip of the last 60 seconds or its Electrum
 index is more than 2 blocks behind its node; both carry `Retry-After: 5`. Outputs that an unconfirmed transaction
 spends are not used, and neither are the inputs of an unexpired, unsubmitted prepared payment or of a submitted
 transaction that is `queued` or `broadcast`: reading the free outputs and storing the prepared payment happen in one
-database transaction under a lock per blockchain, so two prepares never spend the same output.
+database transaction under a lock per blockchain, so two prepares never spend the same output. Since every prepare and
+submit of the blockchain waits for that lock, the work under it is bounded: prepare reads at most the 1,000 free
+outputs of largest value (of the requested confirmation state), selects at most twice over them, and reads only the
+previous transactions of the selected inputs. A wallet with more outputs prepares from its 1,000 largest, `"max"`
+included, and `uneconomicalUtxos` counts among them. A prepare or submit that does not get the lock within 5 seconds
+answers 503 `SpendLockBusy` with `Retry-After: 5` and stores nothing.
 
 Each previous transaction must be stored, have the requested txid, and for every input spending it, output `vout` must
 pay exactly the output's value to the wallet address's script; else 409 `AccountSyncPending` (the sync service is in
 the middle of an update). The PSBT carries a copy of a previous transaction, without witness data, for every input
 that spends it. These copies may add up to 600,000 bytes, which keeps a signed PSBT of up to 200 inputs within the
-`psbt` limit of `submit` (1,000,000 base64 characters). While the selected inputs exceed this, the input with the
-largest previous transaction is left out and the selection runs again, `oversizedUtxos` counting the inputs left out.
+`psbt` limit of `submit` (1,000,000 base64 characters). The size of each previous transaction is read with its
+output. For a fixed amount, while the selected inputs exceed this, the input with the largest previous transaction is
+left out and the selection goes on with the next outputs by value; this walks the outputs once, so it costs one
+selection however many outputs it leaves out. When the outputs kept that way cannot pay the amount, one more pass keeps
+outputs from the smallest previous transaction up as long as they fit, and the selection runs once more on them.
+`"max"` makes only that pass (among equal previous transactions, the larger value first), so it spends as many outputs
+as fit. Prepare selects at most twice. `oversizedUtxos` counts the outputs left out (after the second pass for a fixed
+amount, those left out before its last input).
 
 So anyone who pays a wallet from large transactions cannot block it: `"max"` spends every UTXO that can be used, and a
 fixed amount uses others when they suffice. When the UTXOs that can be used cannot pay the amount, the answer is 422
@@ -629,6 +711,7 @@ Errors:
 - 400 `FeeRateChoiceInvalid`: none or both of `feeRate` and `feeRateSatPerVb`, a `feeRate` other than `fast`,
   `normal`, `slow` (for example `"instant"`), or a `feeRateSatPerVb` that is not an integer from 1 to 1000 (for
   example `0`, `1001`, `1.5`).
+- 403 `AddressNotOwned`: one of `addresses` belongs to another wallet account (or to none).
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet, or a stored previous transaction
   does not match its output.
@@ -642,6 +725,7 @@ Errors:
   than 2 blocks behind its node.
 - 503 `FeeEstimatesStale` (with `Retry-After`): `feeRate` was chosen and the stored estimates are missing or older than
   2 minutes.
+- 503 `SpendLockBusy` (with `Retry-After`): the spend lock of the blockchain was not free within 5 seconds.
 - 503 `FeeEstimatesUnavailable`: `feeRate` was chosen and the stored estimates have none; `BitcoinTestnet4` and
   `BitcoinRegtest` use the fallback rates of `GET fees` outside `prd`.
 
@@ -672,8 +756,11 @@ electrs to its node. The request then waits up to 5 seconds on the database for 
 - 502 `BroadcastFailed`: the transaction could not be sent within 24 hours.
 
 A repeated submit of the same payment queues nothing again: it answers the status of the queued transaction with
-`alreadySubmitted: true`, also after the prepared payment expired. A repeat with the unsigned transaction or an
-incomplete witness answers 400 `TransactionNotSigned`, never `alreadySubmitted: true`.
+`alreadySubmitted: true`, also after the prepared payment expired. The outbox holds one row per prepared payment, and
+submit reads only the row of its own payment: a row of another payment with the same txid (of another wallet account,
+or a rejected or failed earlier one) neither answers it nor keeps it from being queued. A repeat with the unsigned transaction or an
+incomplete witness answers 400 `TransactionNotSigned`, and one with an invalid signature 422 `SignatureInvalid`, never
+`alreadySubmitted: true`.
 
 Prepared payments are deleted once they expired more than 24 hours ago. The delete runs in every prepare and once an
 hour in each running instance, so a payment is gone at the latest about 25 hours after it expired even without further
@@ -692,9 +779,15 @@ Errors:
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id.
 - 410 `PrepareExpired`: the prepared payment expired before it was submitted.
-- 413 `PayloadTooLarge`: JSON or form request body larger than 1 MB.
+- 413 `PayloadTooLarge`: JSON request body larger than 1 MB.
 - 422 `TransactionMismatch`: the transaction's txid differs from the prepared one.
+- 422 `SignatureInvalid`: a signature is not a valid BIP-143 signature of the input's public key over the prepared
+  payment with `SIGHASH_ALL`, in strict DER with a low `s` (for example signed by another key, over other amounts, or
+  with another sighash type), also on a repeat after a successful submit. Nothing is queued and the inputs stay
+  reserved only by the prepared payment.
 - 422 `BroadcastRejected`, 502 `BroadcastFailed`: see above.
+- 503 `SpendLockBusy` (with `Retry-After: 5`): the spend lock of the blockchain was not free within 5 seconds; nothing
+  was queued.
 
 ## Spark addresses
 
@@ -710,6 +803,11 @@ Anything else answers 400 `AddressInvalid` before any database access, including
 (BIP-173) checksum, a wrong checksum, the prefixes `sparkt`, `sparkrt`, `sparks`, `sparkl` and the legacy `sp1`, and a
 key that is not a compressed curve point. A body without an `address` string of 1 to 512 characters answers 400
 `BadRequest`. While the `spark` family is off, the route answers 403 `WalletFamilyDisabled` before this check.
+
+A valid address is stored only with a proof that the device holds its identity key: `challenge` and `signature` of a
+challenge with purpose `address` (section 9 of [docs/spark-spike.md](docs/spark-spike.md)); without them the route
+answers 400 `SparkIdentityProofRequired`, with a proof that does not hold 403 `SparkIdentityProofInvalid`. Every
+request takes its challenge, also a refused one.
 
 ## Database
 
@@ -764,7 +862,17 @@ branch publishes the tag `stg`, and `main` publishes the tag `latest`. The `stag
 `staging` at every new `main` head as a fast-forward and starts the `stg` build for it, including when `staging`
 already points at the head. Every run pushes the commit SHA tag; each run points the channel tag at the image of the
 branch's current head once that image exists;
-a manual run publishes only from the channel's own branch. The image is built for linux/arm64 only.
+a manual run publishes only from the channel's own branch. The publishing jobs run in the GitHub environments
+`development`, `staging` and `production`. These protect the release secrets only once the settings in
+[docs/release-image.md](docs/release-image.md), "GitHub settings of the release workflows", are applied: the
+environments with their branch policy and secrets, the repository secrets deleted, separate credentials per
+environment and branch protection by an admin of this repository, the check of `image-published` per tag by the owner
+of the repository in `DISPATCH_REPO`, and the required claim check by the operator of the image publish endpoint;
+until then the
+`environment:` lines alone protect nothing. Separate credentials keep the `staging` and `development` jobs from
+writing `latest` only once `stg` and `beta` are published to repositories of their own; until then that residual
+stays. The image is built for
+linux/arm64 only.
 The container runs the application's own configuration check before the migrations, then listens. A
 failed check or migration does not listen. Started with the command `sync`, the same image runs the sync service
 instead ([docs/sync-service.md](docs/sync-service.md)): no migrations, no API, health and metrics on port 3001.
