@@ -3,3 +3,74 @@
 wallet-api owns the life cycle of a passkey wallet payment: it stores every prepared, signed and submitted payment
 with its status, and that status is the single source of truth for whether a payment of a wallet is unresolved. The
 client shows what this service returns and keeps no payment state of its own.
+
+## States
+
+```text
+prepare ──> prepared ──submit──> queued ──node takes it──> broadcast ──block──> confirmed
+               │                   │  │                       │  ^                 │
+               │ 10 min            │  │ 24 h without          │  └──── reorg ──────┘
+               v                   │  v the node              v rebroadcast refused
+            expired                │ failed                rejected
+               │ 24 h              v
+               v               rejected
+           deleted (404)
+```
+
+- `prepared`: `POST prepare` stored the payment (`bitcoin_prepared_payment`) and reserved its inputs for 10 minutes.
+- `expired`: it was not submitted within 10 minutes. Its inputs are free again. A submit answers 410 `PrepareExpired`
+  for 24 hours, then the row is deleted and a submit answers 404 `PrepareNotFound`. Nothing was sent.
+- `queued`: `POST submit` stored the signed transaction in the outbox (`btc_outgoing_transaction`); the broadcaster of
+  the sync service has not had it accepted by the node yet. This is the **unresolved** payment.
+- `broadcast`: the node accepted it. `confirmed`: it is in a block (back to `broadcast` after a reorg).
+- `rejected`: the node refused it (for example because its inputs were spent elsewhere). `failed`: the node did not
+  accept it within 24 hours. Both free its inputs; nothing was sent. Should the chain sync still see the transaction,
+  the status follows the chain (`broadcast`, `confirmed`).
+
+`prepared` and `expired` come from the prepare row; every later status is the outbox row's `status`, moved only by
+the sync service from what the node and the chain show. A submitted prepare is never deleted, so its outbox row keeps
+its `prepare_id` and its outcome can be read by the prepare id at any time.
+
+## Unresolved payments
+
+Only wallet-api broadcasts, so a payment wallet-api never received cannot be on chain, and every status but `queued`
+is known to the service. While an account has a `queued` payment on a blockchain:
+
+- `POST prepare` answers 409 `PaymentUnresolved` with the queued payment's `prepareId` (and `Retry-After: 5`); the bank
+  sale of the app prepares through the same route.
+- `POST submit` of another prepared payment answers the same. A repeat submit of the queued payment itself answers its
+  status.
+- `POST account` names it in `unresolvedPayment`.
+
+Both checks run under the spend lock of the blockchain, which every submit holds while it queues, so two requests can
+never both pass. Once the node accepted the payment, a further payment is a legitimate second payment and is not
+refused.
+
+Revoking a passkey and signing in with another passkey are not refused while a payment is queued: the outbox row holds
+the signed transaction and belongs to the wallet account, not to a session or a passkey, and the broadcaster needs no
+key to send it. The payment goes out unchanged, and every later session of the account reads it in
+`unresolvedPayment`.
+
+## Lost answers
+
+A client that lost the answer of its submit, or the signed transaction itself (a reload, a new login), submits the
+prepare id alone (`{ "prepareId": … }` without `transactionHex` and `psbt`): the answer is the stored outcome
+(200 `broadcast`/`confirmed`, 202 `queued`, 422 `BroadcastRejected`, 502 `BroadcastFailed`), or 409
+`PaymentNotSubmitted` when wallet-api never received the signed transaction (nothing was sent), 410 `PrepareExpired`,
+or 404 `PrepareNotFound`. Submitting the same signed transaction again never sends it twice: the outbox holds one row
+per prepared payment.
+
+## Refusals
+
+Every code of `POST account`, `POST prepare` and `POST submit` answers `{ statusCode, code, message, retryable }`:
+`message` is a sentence meant for the user (`src/common/wallet-error-catalog.ts`), and `retryable` says whether the
+same request can succeed when it is sent again (with `Retry-After` where the wait is known). The client shows
+`message`, offers a retry only when `retryable` is true, and never shows a code.
+
+## Receive addresses
+
+`POST account` with `receiveAddresses` (the device's BIP-84 receive addresses from index 0) runs the gap-limit scan
+the device ran: the service watches only the addresses up to 5 unused ones after the last used one the account sees,
+answers their account, and names `receiveIndex`, `receiveAddress` and `receiveAddressReused`. Addresses beyond that
+window are not stored, not watched and not counted, so the sync service watches as many addresses as before; the
+service never receives an account key and cannot derive further addresses.

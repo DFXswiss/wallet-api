@@ -5,7 +5,25 @@ type ExceptionBody = {
   statusCode?: number;
   code?: string;
   message?: string | string[];
+  retryable?: unknown;
+  prepareId?: unknown;
 };
+
+/**
+ * The answer of an error with a code. A code of the catalog (`walletError` set `retryable`) answers its user sentence
+ * and `retryable`; any other answers `message` equal to the code, whatever text the exception carries. `prepareId` is
+ * passed on when `walletError` set it.
+ */
+function codedBody(status: number, body: ExceptionBody & { code: string }): Record<string, unknown> {
+  const catalogued = typeof body.retryable === 'boolean' && typeof body.message === 'string';
+  return {
+    statusCode: status,
+    code: body.code,
+    message: catalogued ? body.message : body.code,
+    ...(catalogued ? { retryable: body.retryable } : {}),
+    ...(typeof body.prepareId === 'string' ? { prepareId: body.prepareId } : {}),
+  };
+}
 
 type ReportedError = {
   type?: unknown;
@@ -59,7 +77,7 @@ export class WalletExceptionFilter implements ExceptionFilter {
       if (typeof original === 'object' && original !== null) {
         const body = original as ExceptionBody;
         if (body.code) {
-          response.status(status).json({ statusCode: status, code: body.code, message: body.code });
+          response.status(status).json(codedBody(status, { ...body, code: body.code }));
           return;
         }
         if (body.message && status === HttpStatus.BAD_REQUEST) {

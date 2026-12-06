@@ -13,6 +13,7 @@ import { WalletFamilies } from '../src/config/wallet-families';
 import { walletCode } from './bitcoin-fixtures';
 import { CHANGE, DESTINATION, RECEIVE } from './bitcoin-service.fixtures';
 import { allFamiliesOn } from './wallet-families.fixtures';
+import { errorBody } from './wallet-error.fixtures';
 
 // POST /v1/wallet/bitcoin/:blockchain/prepare: the per-account budget applies after the guards and the
 // ValidationPipe and before the service, so a refused request reads nothing from the database.
@@ -69,7 +70,7 @@ describe('POST /v1/wallet/bitcoin/:blockchain/prepare per-account limit', () => 
     }
     await expect(prepare('account-a')).resolves.toEqual({
       status: 429,
-      body: { statusCode: 429, code: 'PrepareRateLimited', message: 'PrepareRateLimited' },
+      body: errorBody(429, 'PrepareRateLimited'),
     });
     expect(service.prepare).toHaveBeenCalledTimes(PREPARE_REQUESTS_PER_WINDOW);
     await expect(prepare('account-b')).resolves.toMatchObject({ status: 201 });

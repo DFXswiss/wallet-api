@@ -168,6 +168,15 @@ export class MemorySendStore {
       .filter((row) => row.walletAccountId === walletAccountId && row.blockchain === blockchain)
       .reverse();
   }
+
+  /** Like the SQL: the account's oldest `queued` row of the blockchain. */
+  async unresolvedOfAccount(walletAccountId: string, blockchain: string): Promise<OutgoingRow | undefined> {
+    const row = [...this.outbox.values()].find(
+      (entry) =>
+        entry.walletAccountId === walletAccountId && entry.blockchain === blockchain && entry.status === 'queued',
+    );
+    return row && { ...row };
+  }
 }
 
 class MemorySpendTransaction {
@@ -226,10 +235,15 @@ class MemorySpendTransaction {
     return this.store.countLive(walletAccountId);
   }
 
+  unresolved(walletAccountId: string): Promise<OutgoingRow | undefined> {
+    return this.store.unresolvedOfAccount(walletAccountId, this.blockchain);
+  }
+
   async sweepExpired(): Promise<void> {
     this.store.sweeps++;
     for (const [id, row] of this.store.prepared) {
-      if (row.expiresAt.getTime() <= this.store.now() - PREPARE_RETENTION_MS) {
+      // Like the SQL: a submitted prepared payment stays.
+      if (!row.submittedAt && row.expiresAt.getTime() <= this.store.now() - PREPARE_RETENTION_MS) {
         this.store.prepared.delete(id);
       }
     }

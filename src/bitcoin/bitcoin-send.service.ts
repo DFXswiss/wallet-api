@@ -64,7 +64,13 @@ export const RETRY_LATER_CODES: ReadonlySet<string> = new Set([
   'ChainSyncStale',
   'FeeEstimatesStale',
   'SpendLockBusy',
+  'PaymentUnresolved',
 ]);
+
+/** 409 `PaymentUnresolved` naming the account's queued payment. */
+function paymentUnresolved(row: OutgoingRow) {
+  return walletError(409, 'PaymentUnresolved', { prepareId: row.prepareId ?? undefined });
+}
 
 /** Outgoing transactions that became final within this time stay in the account view. */
 export const OUTGOING_RECENT_MS = 7 * 24 * 60 * 60 * 1000;
@@ -320,6 +326,12 @@ export class BitcoinSendService {
 
     const scripts = new Map(wallet.map((decoded) => [decoded.address, decoded.script]));
     return this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
+      // Under the spend lock, which every submit of the blockchain holds while it queues: no payment can be queued
+      // between this look and the stored prepare.
+      const unresolved = await tx.unresolved(walletAccountId);
+      if (unresolved) {
+        throw paymentUnresolved(unresolved);
+      }
       const utxos = (
         await tx.spendableOutputs([...scripts.keys()], includeUnconfirmed, MAX_SPENDABLE_OUTPUTS_READ)
       ).map((output): BudgetedUtxo => ({
@@ -428,7 +440,9 @@ export class BitcoinSendService {
    * Checks the signed transaction against the prepared payment and queues it for the broadcaster (one database
    * transaction, under the spend lock). Then waits up to {@link DEFAULT_SUBMIT_TIMING} on the database for the
    * broadcaster's first result: 200 `broadcast` (or `confirmed`), 202 `queued`, 422 `BroadcastRejected`, 502
-   * `BroadcastFailed`. A repeated submit of the same payment answers the status of the queued row.
+   * `BroadcastFailed`. A repeated submit of the same payment answers the status of the queued row. Without a signed
+   * transaction ({@link outcome}) it answers the stored outcome of the prepared payment. Another queued payment of the
+   * account answers 409 `PaymentUnresolved`.
    */
   async submit(walletAccountId: string, blockchain: string, dto: BitcoinSubmitRequestDto): Promise<SubmitResult> {
     const network = chainNetwork(this.environment, blockchain);
@@ -438,8 +452,11 @@ export class BitcoinSendService {
     }
     const hasHex = dto.transactionHex !== undefined && dto.transactionHex !== null;
     const hasPsbt = dto.psbt !== undefined && dto.psbt !== null;
-    if (hasHex === hasPsbt) {
+    if (hasHex && hasPsbt) {
       throw walletError(400, 'SubmitPayloadInvalid');
+    }
+    if (!hasHex && !hasPsbt) {
+      return this.outcome(walletAccountId, blockchain, dto.prepareId);
     }
     const raw = hasHex ? parseTransactionHex(dto.transactionHex) : extractFromPsbt(dto.psbt);
     const tx = parseRawTransaction(raw);
@@ -493,6 +510,13 @@ export class BitcoinSendService {
       if (!locked.live) {
         throw walletError(410, 'PrepareExpired');
       }
+      // A second payment while one is queued: its outcome is not known yet, and paying again could pay twice. Read
+      // under the spend lock of the blockchain, which every queue of it holds, so two submits cannot both pass.
+      // The payment's own row (queued by a parallel submit of it) is answered below, never refused.
+      const unresolved = await spend.unresolved(walletAccountId);
+      if (unresolved && unresolved.prepareId !== locked.id) {
+        throw paymentUnresolved(unresolved);
+      }
       const destination = locked.outputs.find((output) => output.kind === 'destination') as BitcoinPreparedOutput;
       return spend.queue({
         blockchain,
@@ -507,6 +531,40 @@ export class BitcoinSendService {
       });
     });
     return this.answer(blockchain, record, !queued);
+  }
+
+  /**
+   * The outcome of a prepared payment by its id alone (submit without a signed transaction), for a client that lost the
+   * answer of its submit or the signed transaction (a reload, another login, another passkey): the status of its outbox
+   * row, as a repeat submit answers it; 409 `PaymentNotSubmitted` when this service never received its signed
+   * transaction (then nothing was sent: only this service broadcasts), 410 `PrepareExpired` when it expired so, 404
+   * `PrepareNotFound` when there is no such payment.
+   */
+  private async outcome(walletAccountId: string, blockchain: string, prepareId: string): Promise<SubmitResult> {
+    const record = await this.store.findPrepared(prepareId, walletAccountId, blockchain);
+    if (!record) {
+      throw walletError(404, 'PrepareNotFound');
+    }
+    if (await this.store.outgoingOfPrepare(blockchain, record.id, walletAccountId)) {
+      return this.answer(blockchain, record, true);
+    }
+    if (record.submittedAt) {
+      // Sent before the outbox existed; there is no row to follow.
+      return {
+        httpStatus: 200,
+        body: { txid: record.txid, prepareId: record.id, status: 'broadcast', alreadySubmitted: true },
+      };
+    }
+    if (!record.live) {
+      throw walletError(410, 'PrepareExpired');
+    }
+    throw walletError(409, 'PaymentNotSubmitted');
+  }
+
+  /** The account's unresolved payment of the blockchain (its oldest `queued` outbox row), on `db` when given. */
+  async unresolved(walletAccountId: string, blockchain: string, db?: Queryable): Promise<BitcoinOutgoingDto | null> {
+    const row = await this.store.unresolvedOfAccount(walletAccountId, blockchain, db);
+    return row ? outgoingView(row) : null;
   }
 
   /**

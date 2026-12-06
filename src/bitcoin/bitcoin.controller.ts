@@ -48,10 +48,20 @@ export class BitcoinController {
     const walletAccountId = request.walletAccountId as string;
     // After the guards and the ValidationPipe, before any service check: every such request uses the budget.
     this.accounts.take(walletAccountId);
-    const { alongside, ...view } = await this.chain.account(walletAccountId, blockchain, dto, (db) =>
-      this.send.outgoing(walletAccountId, blockchain, db),
-    );
-    return { ...view, outgoing: alongside };
+    const { alongside, receive, ...view } = await this.chain.account(walletAccountId, blockchain, dto, async (db) => ({
+      outgoing: await this.send.outgoing(walletAccountId, blockchain, db),
+      unresolvedPayment: await this.send.unresolved(walletAccountId, blockchain, db),
+    }));
+    const answer = { ...view, ...(alongside as NonNullable<typeof alongside>) };
+    if (!receive) {
+      return answer;
+    }
+    return {
+      ...answer,
+      receiveIndex: receive.receiveIndex,
+      receiveAddress: receive.receiveAddress,
+      receiveAddressReused: receive.receiveAddressReused,
+    };
   }
 
   /** From the database, with the time of the estimates. */

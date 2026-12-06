@@ -434,7 +434,10 @@ answers 503 `ChainSyncStale`. Wallet addresses must be P2WPKH on that
 network (`bc1q`, `tb1q`, `bcrt1q`); bech32 addresses are accepted in all lower or all upper case and are returned in
 lower case. All amounts are integer sats.
 
-Errors have the shape `{ statusCode, code, message }`. For the codes listed below, `message` repeats `code`. The
+Errors have the shape `{ statusCode, code, message }`. The codes of `account`, `prepare`, and `submit` add `retryable`
+(whether the same request can succeed when it is sent again) and carry in `message` a sentence meant for the user (the
+catalog `src/common/wallet-error-catalog.ts`; the life cycle is [docs/payment-lifecycle.md](docs/payment-lifecycle.md)).
+For every other code `message` repeats `code`. The
 request body is checked in two steps. First, the JSON types: a missing required field, or a field of the wrong JSON
 type (for example a number for `amount`, a string for `historyLimit`, or a non-string entry in `addresses`), answers
 400 `BadRequest`, and `message` is then an array of validation messages. An optional field may be left out, but JSON
@@ -467,8 +470,19 @@ blockchain).
 
 ### `POST account`
 
-Request: `{ "addresses"?: string[1..50], "historyLimit"?: 1..100 }` (default 50). Without `addresses` the account
-answers from the addresses of the registered descriptors (`POST descriptor`). Duplicate addresses (also the same
+Request: `{ "addresses"?: string[1..50], "receiveAddresses"?: string[1..50], "historyLimit"?: 1..100 }` (default 50),
+at most one of `addresses` and `receiveAddresses` (both answer 400 `AddressInvalid`). Without either the account
+answers from the addresses of the registered descriptors (`POST descriptor`).
+
+`receiveAddresses` are the device's BIP-84 receive addresses in derivation order from index 0. The service then runs
+the gap-limit scan: it reads which of them the account already sees as used (only addresses the account requested and
+the sync service synced after that, as below), and treats only the first `max(5, last used index + 1 + 5)` of them
+like given `addresses`; the others are not stored, not watched, and not counted. The answer is the account of those
+addresses plus `receiveIndex` (the first index after the last used one, at most the last address sent),
+`receiveAddress`, and `receiveAddressReused` (every address sent is used). `complete` stays false while an address of
+the window syncs or a used address at its end needs a wider window on the next request.
+
+Duplicate addresses (also the same
 bech32 address in upper and lower case) are merged. Given addresses the sync service does not watch yet are added
 for it. An address the wallet account asks for the first time (or again after its request expired: 30 days after
 its last request, 180 for an address with transactions) is answered as `syncing` with no balance, whether or not
@@ -510,6 +524,8 @@ fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, re
   reorg removes the block), `rejected` (the node refused it, for example because its inputs were spent elsewhere), or
   `failed` (not sent within 24 hours); `reason` is the node's reason for `rejected` and `failed`. Show a `queued` or
   `broadcast` transaction as pending until `history` has it: its inputs are reserved, and prepare does not spend them.
+- `unresolvedPayment`: the account's oldest `queued` transaction of this blockchain, in the shape of `outgoing[]`, or
+  null. While there is one, `prepare` (and `submit` of another prepared payment) answers 409 `PaymentUnresolved`.
 
 Errors:
 
@@ -707,6 +723,8 @@ Errors:
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet, or a stored previous transaction
   does not match its output.
+- 409 `PaymentUnresolved` (with `Retry-After` and `prepareId`): the account has a `queued` payment on this blockchain
+  (`unresolvedPayment` of `account`); its outcome is not known yet. Checked under the spend lock.
 - 409 `TooManyAddresses`: as for `account` (prepare asks the sync service to watch its addresses as well).
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`, `PsbtTooLarge` (the
@@ -723,8 +741,13 @@ Errors:
 
 ### `POST submit`
 
-Request: `{ "prepareId": uuid }` and exactly one of `transactionHex` (the signed transaction) and `psbt` (the signed
+Request: `{ "prepareId": uuid }` and at most one of `transactionHex` (the signed transaction) and `psbt` (the signed
 PSBT in base64, finalized or not; this service finalizes it, which needs no key).
+
+Without either, submit answers the stored outcome of the prepared payment, for a client that lost the answer or the
+signed transaction (a reload, a new login): the answers of a repeated submit below, or 409 `PaymentNotSubmitted` when
+this service never received its signed transaction (nothing was sent), 410 `PrepareExpired` when it expired so, 404
+`PrepareNotFound` when there is no such payment.
 
 The signed transaction must have the prepared `txid`. P2WPKH signatures sit in the witness, which the txid does not
 cover, so the txid is equal exactly when the transaction spends the prepared inputs to the prepared outputs with the
@@ -754,15 +777,19 @@ or a rejected or failed earlier one) neither answers it nor keeps it from being 
 incomplete witness answers 400 `TransactionNotSigned`, and one with an invalid signature 422 `SignatureInvalid`, never
 `alreadySubmitted: true`.
 
-Prepared payments are deleted once they expired more than 24 hours ago. The delete runs in every prepare and once an
-hour in each running instance, so a payment is gone at the latest about 25 hours after it expired even without further
-requests. After that, its `prepareId` answers 404 `PrepareNotFound`; its transaction stays in `outgoing`.
+While the account has a `queued` payment of this blockchain other than this one, submit answers 409
+`PaymentUnresolved` (with `prepareId` of the queued one) and queues nothing; the check runs under the spend lock.
+
+Unsubmitted prepared payments are deleted once they expired more than 24 hours ago. The delete runs in every prepare
+and once an hour in each running instance, so such a payment is gone at the latest about 25 hours after it expired even
+without further requests; after that, its `prepareId` answers 404 `PrepareNotFound`. A submitted prepared payment is
+kept, so its outcome is answered by its `prepareId` at any time.
 
 Errors:
 
 - 400 `BadRequest`: `prepareId` missing or not a string; `transactionHex` or `psbt` present but not a string
   (including `null`).
-- 400 `SubmitPayloadInvalid`: none or both of `transactionHex` and `psbt`.
+- 400 `SubmitPayloadInvalid`: both `transactionHex` and `psbt`.
 - 400 `TransactionInvalid`: the hex or PSBT cannot be decoded, is too large (`transactionHex` over 800,000
   characters, `psbt` over 1,000,000 characters, or a transaction over 400,000 bytes), or is no valid transaction.
 - 400 `TransactionNotSigned`: an input is no complete P2WPKH spend of the prepared input (no witness, a witness not of
@@ -770,6 +797,8 @@ Errors:
   prepared input's address), also on a repeat after a successful submit; or the PSBT cannot be finalized.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id.
+- 409 `PaymentNotSubmitted`: without a signed transaction, for a payment whose signed transaction never arrived.
+- 409 `PaymentUnresolved` (with `Retry-After` and `prepareId`): another payment of the account is `queued`.
 - 410 `PrepareExpired`: the prepared payment expired before it was submitted.
 - 413 `PayloadTooLarge`: JSON request body larger than 1 MB.
 - 422 `TransactionMismatch`: the transaction's txid differs from the prepared one.

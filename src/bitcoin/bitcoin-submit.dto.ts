@@ -9,7 +9,11 @@ export class BitcoinSubmitRequestDto {
   @IsString()
   prepareId: string;
 
-  @ApiPropertyOptional({ description: 'Signed transaction, hex. Exactly one of `transactionHex` and `psbt`.' })
+  @ApiPropertyOptional({
+    description:
+      'Signed transaction, hex. At most one of `transactionHex` and `psbt`; without either, submit answers the ' +
+      'stored outcome of the prepared payment (409 `PaymentNotSubmitted` when its signed transaction never arrived).',
+  })
   @IsAbsentOr()
   @IsString()
   transactionHex?: string;

@@ -1,4 +1,6 @@
 import { HttpException } from '@nestjs/common';
+import { walletError } from '../src/common/wallet-error';
+import { WALLET_ERROR_CATALOG } from '../src/common/wallet-error-catalog';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/common/wallet-exception.filter';
 
 function respond(exception: unknown): { status: number; body: unknown } {
@@ -30,6 +32,38 @@ describe('wallet exception filter', () => {
     expect(respond(new HttpException({ code: 'AddressConflict', message: 'taken' }, 409))).toEqual({
       status: 409,
       body: { statusCode: 409, code: 'AddressConflict', message: 'AddressConflict' },
+    });
+  });
+
+  it('answers the user sentence, retryable, and the payment of a code of the catalog', () => {
+    expect(respond(walletError(409, 'PaymentUnresolved', { prepareId: 'p-1' }))).toEqual({
+      status: 409,
+      body: {
+        statusCode: 409,
+        code: 'PaymentUnresolved',
+        message: WALLET_ERROR_CATALOG.PaymentUnresolved.message,
+        retryable: true,
+        prepareId: 'p-1',
+      },
+    });
+    expect(respond(walletError(410, 'PrepareExpired'))).toEqual({
+      status: 410,
+      body: {
+        statusCode: 410,
+        code: 'PrepareExpired',
+        message: WALLET_ERROR_CATALOG.PrepareExpired.message,
+        retryable: false,
+      },
+    });
+    // A code outside the catalog keeps message equal to the code and has no retryable.
+    expect(respond(walletError(403, 'WalletFamilyDisabled'))).toEqual({
+      status: 403,
+      body: { statusCode: 403, code: 'WalletFamilyDisabled', message: 'WalletFamilyDisabled' },
+    });
+    // A retryable without a sentence is not passed on.
+    expect(respond(new HttpException({ code: 'Odd', retryable: true, prepareId: 7 }, 409))).toEqual({
+      status: 409,
+      body: { statusCode: 409, code: 'Odd', message: 'Odd' },
     });
   });
 

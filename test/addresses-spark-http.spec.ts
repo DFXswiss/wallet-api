@@ -19,8 +19,9 @@ import {
 } from './spark-address.fixtures';
 import { ANY_SPARK_PROOF, acceptingSparkProofs } from './spark-identity-proof.fixtures';
 import { allFamiliesOn } from './wallet-families.fixtures';
+import { errorBody } from './wallet-error.fixtures';
 
-const ADDRESS_INVALID = { statusCode: 400, code: 'AddressInvalid', message: 'AddressInvalid' };
+const ADDRESS_INVALID = errorBody(400, 'AddressInvalid');
 
 // PUT /v1/wallet/addresses with chain `spark` over HTTP while the spark family is on, with the same global
 // ValidationPipe and filter as src/main.ts.

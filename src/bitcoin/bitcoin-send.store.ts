@@ -105,13 +105,35 @@ const PREPARED_COLUMNS = `"id", "wallet_account_id" AS "walletAccountId", "block
 /** Anything that runs SQL: the data source or the manager of one transaction. */
 type Runner = Pick<EntityManager, 'query'>;
 
-/** Deletes every prepared payment (of any account) that expired more than {@link PREPARE_RETENTION_MS} ago. */
+/**
+ * Deletes every unsubmitted prepared payment (of any account) that expired more than {@link PREPARE_RETENTION_MS} ago.
+ * A submitted one stays: its outbox row keeps pointing at it (`prepare_id`), so a submit by its `prepareId` answers its
+ * outcome at any time.
+ */
 async function deleteExpiredPrepares(runner: Runner): Promise<void> {
   await runner.query(
     `DELETE FROM "bitcoin_prepared_payment"
-     WHERE "expires_at" <= now() - make_interval(secs => $1::double precision / 1000)`,
+     WHERE "submitted_at" IS NULL AND "expires_at" <= now() - make_interval(secs => $1::double precision / 1000)`,
     [PREPARE_RETENTION_MS],
   );
+}
+
+/**
+ * The account's oldest `queued` outbox row of the blockchain, the payment that is unresolved: wallet-api holds its
+ * signed transaction and the node has not accepted it yet.
+ */
+async function oldestQueued(
+  runner: Runner,
+  walletAccountId: string,
+  blockchain: string,
+): Promise<OutgoingRow | undefined> {
+  const [row] = await runner.query(
+    `SELECT ${OUTGOING_COLUMNS} FROM "btc_outgoing_transaction"
+     WHERE "wallet_account_id" = $1 AND "blockchain" = $2 AND "status" = 'queued'
+     ORDER BY "created_at", "id" LIMIT 1`,
+    [walletAccountId, blockchain],
+  );
+  return row;
 }
 
 async function countLivePrepares(runner: Runner, walletAccountId: string): Promise<number> {
@@ -185,6 +207,11 @@ export class SpendTransaction {
 
   sweepExpired(): Promise<void> {
     return deleteExpiredPrepares(this.runner);
+  }
+
+  /** The account's unresolved payment of this blockchain (its oldest `queued` outbox row), read under the lock. */
+  unresolved(walletAccountId: string): Promise<OutgoingRow | undefined> {
+    return oldestQueued(this.runner, walletAccountId, this.blockchain);
   }
 
   async insertPrepared(payment: NewPrepared): Promise<PreparedRecord> {
@@ -413,6 +440,15 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
       [blockchain, prepareId, walletAccountId],
     );
     return row;
+  }
+
+  /** The account's unresolved payment of the blockchain (its oldest `queued` outbox row), read on `runner` when given. */
+  unresolvedOfAccount(
+    walletAccountId: string,
+    blockchain: string,
+    runner: Runner = this.dataSource,
+  ): Promise<OutgoingRow | undefined> {
+    return oldestQueued(runner, walletAccountId, blockchain);
   }
 
   /**
