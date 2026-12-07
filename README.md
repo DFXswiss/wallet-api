@@ -642,9 +642,9 @@ of the addresses (`btc_utxo`), their previous transactions (`btc_transaction`), 
 (`btc_fee_estimate`). It adds every address and `changeAddress` to the addresses the sync service watches. Then the
 wallet account must be allowed to spend from each of `addresses`:
 
-- An address with an owner (`btc_address_owner`) is its owner's only. The owner is the account that proved control of
-  the address key: the first account whose `submit` of a payment with an input of that address passed the signature
-  check. Asking for an address (`account`, `balance-history`, or `prepare`), naming it as `changeAddress`, and a
+- An address with an owner (`btc_address_owner`) is its owner's only. The owner is the first account whose `submit` of
+  a payment with an input of that address passed the signature check: it presented a transaction validly signed by
+  the address key (which is not always a proof that it holds the key, see "What remains"). Asking for an address (`account`, `balance-history`, or `prepare`), naming it as `changeAddress`, and a
   prepare (refused or not) make no account its owner. Ownership is durable: it survives the sync service's expiry of
   the address. The owner decides also when a descriptor of another account derives the address, since a descriptor
   proves no control of its keys: such an address is no address of that descriptor for prepare, nor for `account` and
@@ -670,8 +670,15 @@ prepared before still claims it on submit; from then on the address is the key h
 routes, although its row stays linked to that descriptor), and once the sync service has
 synced it for the caller, prepare goes on to the coin selection (201, or 422 `InsufficientFunds` without outputs)
 where an owned address stays refused with 409, so a caller that waits for one sync pass can still tell an owned
-address from an unclaimed one. Closing these needs a proof of key possession before the first spend (a signature over
-a challenge of this service by the address or descriptor key), which needs support of the device. The passkey app
+address from an unclaimed one. A valid signature in a submit also does not always come from the submitting account:
+prepare is deterministic (version 2, lock time 0; the caller picks the addresses, the change address, the amount, an
+integer fee rate, and RBF), so another account can make prepare build the txid of a transaction the key holder signed
+outside this service (the same seed in another wallet), while that transaction is publicly visible and its inputs
+still count as unspent here, and then submit the holder's signed transaction. It becomes the owner of the input
+addresses for good and the key holder's prepare is refused. This needs the exact shape to match; a payment sent through
+wallet-api is not affected, since the holder's own submit claims first. Closing these needs a proof of key possession
+before the first spend (a signature over a challenge of this service by the address or descriptor key), which needs
+support of the device. The passkey app
 registers no descriptor yet and sends its receive addresses, which it asks `account` about before it shows or spends
 them; its first payment from an address claims it. It answers 409
 `AccountSyncPending` while one of `addresses` is not synced yet (new, not synced since the wallet account first
@@ -760,8 +767,8 @@ signature of at most 73 bytes and a compressed public key whose P2WPKH script is
 `address`. This is checked right after the txid, before the repeat and expiry checks.
 
 The service does not send the transaction itself (docs/architecture-rule.md). In one database transaction it makes the
-wallet account the owner of every input address that has no owner yet (the valid signatures prove that it controls
-their keys; see `POST prepare`), writes the signed transaction to the outbox `btc_outgoing_transaction` (status
+wallet account the owner of every input address that has no owner yet (the account presented a transaction validly
+signed by their keys; that this is not always a proof of holding them is in `POST prepare`, "What remains"), writes the signed transaction to the outbox `btc_outgoing_transaction` (status
 `queued`), marks the prepared payment submitted, and notifies the sync service, which sends it with Electrum `blockchain.transaction.broadcast` through DFX's own
 electrs to its node. The request then waits up to 5 seconds on the database for the first result:
 

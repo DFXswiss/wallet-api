@@ -1,7 +1,8 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
 /**
- * Keeps only the owners of addresses (`btc_address_owner`) that proved control of the address key, and settles the
+ * Keeps only the owners of addresses (`btc_address_owner`) whose transaction, signed by the address key, the network
+ * accepted, and settles the
  * watched addresses whose owner and descriptor name different wallet accounts.
  *
  * Until now the first account that asked for an address became its owner, without any proof; such a claim let another
@@ -13,7 +14,7 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  * the address is nobody's until its key holder's next submit.
  *
  * The sync service used to link an address to any descriptor that derived it, whoever owned it. An owner that stays
- * has proved control of the key, a descriptor has not, and the owner decides: such an address is unlinked from a
+ * submitted a transaction signed by the address key, a descriptor proves nothing, and the owner decides: such an address is unlinked from a
  * descriptor of another account, so the derived addresses of that descriptor no longer list it.
  *
  * Deploy condition: every API container of an earlier image is stopped before this runs, since such a container

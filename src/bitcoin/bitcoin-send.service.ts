@@ -493,8 +493,10 @@ export class BitcoinSendService {
       if (!locked.live) {
         throw walletError(410, 'PrepareExpired');
       }
-      // The signatures of the inputs were verified above: they prove that the account controls the key of each input
-      // address, so the addresses without owner become its own. Nothing else claims an address.
+      // The signatures of the inputs were verified above: the account presented a transaction validly signed by the key
+      // of each input address, so the addresses without owner become its own. Nothing else claims an address. This is
+      // not a proof that the account holds the key: a copy of a transaction the key holder signed outside this service
+      // passes too when prepare builds the same txid (README, `POST prepare`, "What remains").
       await spend.claimOwnership(
         walletAccountId,
         locked.inputs.map((input) => input.address),

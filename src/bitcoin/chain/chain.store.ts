@@ -58,8 +58,8 @@ const nullableNumber = (value: unknown): number | null => (value === null ? null
 export type RequestedAddress = { address: string; status: AddressRow['status']; fresh: boolean; visible: boolean };
 
 /**
- * SQL: the watched address `w` has no owner (`btc_address_owner`) other than the wallet account `$2`. An owner proved
- * control of the address key with a signed spend, a descriptor proves nothing: a descriptor of one account may still be
+ * SQL: the watched address `w` has no owner (`btc_address_owner`) other than the wallet account `$2`. An owner
+ * submitted a transaction validly signed by the address key, a descriptor proves nothing: a descriptor of one account may still be
  * linked to an address another account owns (when the owner's signed submit came after the link), and that address is
  * not the descriptor account's.
  */

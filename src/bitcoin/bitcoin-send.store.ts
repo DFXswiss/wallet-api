@@ -125,7 +125,7 @@ async function countLivePrepares(runner: Runner, walletAccountId: string): Promi
 
 /**
  * The addresses of `addresses` the wallet account may not spend from, read on `runner`. An address with an owner
- * (`btc_address_owner`, proven by a signed spend) belongs to that account only, whatever descriptor derives it: a
+ * (`btc_address_owner`, backed by a validly signed spend it submitted) belongs to that account only, whatever descriptor derives it: a
  * descriptor proves no control of its keys. An address without owner that a registered descriptor derives belongs to
  * the account of that descriptor only. An address with neither belongs to no account yet: an account that asked the
  * sync service to watch it (`btc_address_request`) may prepare from it, and its first submit with a valid signature of
@@ -225,8 +225,10 @@ export class SpendTransaction {
   /**
    * Makes the wallet account the owner of the addresses that have none (`btc_address_owner`), in address order; an
    * owner is never replaced. Submit calls it for the input addresses of a payment whose signatures it verified, in the
-   * transaction that queues the payment: a valid signature of an input proves that the account controls the key of its
-   * address, so only a proof claims an address.
+   * transaction that queues the payment: the account presented a transaction validly signed by the key of each input
+   * address, and only that claims an address. It does not prove that the account holds the key: a copy of a
+   * transaction the key holder signed outside this service passes as well when prepare builds the same txid (README,
+   * `POST prepare`, "What remains").
    */
   async claimOwnership(walletAccountId: string, addresses: readonly string[]): Promise<void> {
     await this.runner.query(
