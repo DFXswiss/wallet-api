@@ -533,7 +533,7 @@ fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, re
 Errors:
 
 - 400 `BadRequest`: `addresses` not an array of strings (including `null`); `historyLimit` not a number (including
-  `null`).
+  `null`); `importId` or `scriptType` not a string (including `null`).
 - 400 `AddressInvalid`: no address, more than 50, or one that is not P2WPKH on the network (including a wrong length).
 - 400 `HistoryLimitInvalid`: `historyLimit` not an integer from 1 to 100 (for example `0`, `101`, `1.5`).
 - 400 `ImportIdInvalid`: `importId` not a lower-case UUID.
@@ -600,14 +600,15 @@ with several instances an account can get up to 10 per minute from each, and it 
 request that passes the session check and the JSON type check uses the budget, also one that is then refused with 400
 or 404.
 
-The checks run in this order: the per-account budget, blockchain, `addresses`, `currency`, `period`; then the
+The checks run in this order: the per-account budget, blockchain, `importId` and `scriptType`, `addresses`, `currency`,
+`period`; then the
 database: the registered descriptors when no `addresses` are given, the stored price series. A failure answers an
 error and no points.
 
 Errors:
 
 - 400 `BadRequest`: `addresses` not an array of strings (including `null`); `currency` or `period` missing or not a
-  string (including `null`).
+  string (including `null`); `importId` or `scriptType` not a string (including `null`).
 - 400 `AddressInvalid`: as for `account`.
 - 400 `CurrencyInvalid`: `currency` is not exactly `chf`, `eur`, or `usd`.
 - 400 `PeriodInvalid`: `period` is not exactly `1d`, `1w`, `1m`, `1y`, or `all`.

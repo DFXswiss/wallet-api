@@ -3,7 +3,7 @@ import { DataSource } from 'typeorm';
 import { Queryable, readSnapshot } from '../../database/read-snapshot';
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../bitcoin-limits';
 import { LOCK_ACCOUNT_REQUESTS, requestExpired } from './address-request';
-import type { DescriptorScriptType } from './wallet-descriptor';
+import { DescriptorScriptType, descriptorScriptType } from './wallet-descriptor';
 
 /**
  * First keys of the advisory locks of the read routes' writes (the second key is a hash of blockchain and account);
@@ -406,6 +406,10 @@ export class ChainStore {
       const store = new ChainStore(manager);
       const existing = await store.findDescriptor(blockchain, accountKey);
       if (existing) {
+        // The same account key under the same import as another script type (an origin no real seed gives).
+        if (importId !== null && existing.importId === importId && descriptorScriptType(existing.descriptor) !== scriptType) {
+          return 'type-registered';
+        }
         return existing;
       }
       // An imported seed has one account of each script type; the `scriptType` selector relies on it.

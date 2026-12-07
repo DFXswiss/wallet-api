@@ -487,6 +487,13 @@ describe('imported seeds in the database (M-03 part B)', () => {
     expect(await failure(chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', tr(1), uuid('a', 1)))).toBe(
       '409 DescriptorTypeRegistered',
     );
+    // The same account key once more as another type of the same import.
+    const sameKey = `wpkh([${fingerprint}/84h/1h/0h]${master.derive("m/86'/1'/0'").publicExtendedKey}/<0;1>/*)`;
+    expect(await failure(chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', sameKey, uuid('a', 1)))).toBe(
+      '409 DescriptorTypeRegistered',
+    );
+    // Again as the same type it answers the stored registration.
+    await expect(chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', tr(0), uuid('a', 1))).resolves.toBeDefined();
   });
 
   it('stores an import while a revocation of the same account runs, without a deadlock', async () => {
