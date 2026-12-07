@@ -924,6 +924,47 @@ describe('SparkWallets instance leases', () => {
     expect(wallets.openAccounts).toEqual([victim]);
   });
 
+  // Third review of #82: the lease was checked only when a prepare was queued, so prepares queued just before the end of
+  // the lease ran one after another and held the wallet far past it.
+  it('starts no prepare queued before the end of the lease once the lease is over', async () => {
+    const context = pool(2, 1);
+    const { wallets, sessions, store, sdks, clock, run } = context;
+    const [holder, victim] = sessions.map((session) => session.accountId);
+    const sends = sendTable(context);
+    store.openReceives.mockImplementation(async (accounts: string[]) =>
+      accounts
+        .filter((accountId) => accountId === holder)
+        .map((accountId) => ({
+          id: `${accountId}-${clock.now}`,
+          accountId,
+          method: 'sparkAddress',
+          amountSats: null,
+          description: null,
+        })),
+    );
+    await run();
+    for (let index = 1; index < LEASE_RUNS - 4; index++) {
+      await run();
+    }
+    // At 295 s three sends are requested; each prepare takes 30 s, so the second would start after the lease.
+    sdks.get(identity(0))?.prepareSendPayment.mockImplementation(async () => {
+      clock.now += 30_000;
+      return { prepared: true };
+    });
+    sends.open.push(sends.request('s1', holder), sends.request('s2', holder), sends.request('s3', holder));
+    await run();
+    expect(store.prepareSend.mock.calls.map((call) => call[0])).toEqual(['s1']);
+    expect(sends.open.map((request) => request.id)).toEqual(['s2', 's3']);
+    // Only the package of s1 holds the wallet; once it expires, the waiting account gets the instance.
+    let runs = 0;
+    while (!wallets.openAccounts.includes(victim) && runs < 720) {
+      await run();
+      runs++;
+    }
+    expect(runs).toBeLessThanOrEqual(PACKAGE_RUNS + 2);
+    expect(store.prepareSend).toHaveBeenCalledTimes(1);
+  });
+
   it('stores no package when the session ended while the prepare ran; the send stays requested', async () => {
     const context = pool(1, 1);
     const { wallets, sessions, store, sdks, clock, run } = context;

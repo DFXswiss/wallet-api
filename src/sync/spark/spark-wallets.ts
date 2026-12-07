@@ -190,8 +190,8 @@ export type SparkWalletsDependencies = {
  *
  * An instance is a lease, not held for the life of a session: while accounts wait for one, the wallets whose lease is
  * over are closed (see `endLeases`) and their accounts wait again, behind those that waited before them. So live
- * sessions of other accounts cannot keep a wallet closed for longer than about SPARK_WALLET_LEASE_MS (plus one package
- * lifetime while a prepared package is pending).
+ * sessions of other accounts cannot keep a wallet closed for longer than about SPARK_WALLET_LEASE_MS (plus one prepare
+ * and one package lifetime when a prepare runs at the end of the lease).
  */
 export class SparkWallets {
   private readonly wallets = new Map<string, Wallet>();
@@ -324,8 +324,8 @@ export class SparkWallets {
    * had no work queued or running since `heldUntil` (a sync does not extend `heldUntil`, but one that is queued or
    * running postpones the close), or once it has been open for the longest lease, then also with work going on. Never
    * while a prepare runs or a package the wallet prepared is unpublished and unexpired: the device may still sign it,
-   * and only the open wallet publishes it (`requests` starts no prepare once the lease is over while others wait, so
-   * this holds a wallet at most a package lifetime past its lease, plus the prepare that runs). A prepare whose wallet
+   * and only the open wallet publishes it (`prepare` does not start once the lease is over while others wait, so this
+   * holds a wallet past its lease at most for the one prepare that ran at its end and that package's lifetime). A prepare whose wallet
    * is no longer open stores no package (`prepare`). The close waits for the work that runs; queued work does not run and
    * stays in its table for the next open. The account is due again in the next run and waits behind the accounts that
    * waited before it.
@@ -594,8 +594,8 @@ export class SparkWallets {
   /**
    * Queues the open receive and send requests of the open wallets. Each holds its wallet for the idle time; a package
    * that was prepared holds it until it is published or expires (`endLeases`), so the wallet is still open to publish
-   * it once the device has signed. While accounts wait for an instance, a wallet whose lease is over starts no prepare:
-   * the send stays requested for the next open.
+   * it once the device has signed. While accounts wait for an instance, a wallet whose lease is over starts no prepare
+   * (`prepare`): the send stays requested.
    */
   async requests(): Promise<void> {
     const wallets = new Map(this.openWallets().map((wallet) => [wallet.accountId, wallet]));
@@ -603,8 +603,6 @@ export class SparkWallets {
     if (accounts.length === 0) {
       return;
     }
-    const now = this.now();
-    const leaseOver = (wallet: Wallet) => this.waitingSince.size > 0 && now - wallet.openedAt >= this.leaseMs;
     for (const request of await this.deps.store.openReceives(accounts)) {
       this.enqueue(
         wallets.get(request.accountId) as Wallet,
@@ -617,9 +615,6 @@ export class SparkWallets {
     for (const request of await this.deps.store.openSends(accounts)) {
       const wallet = wallets.get(request.accountId) as Wallet;
       const prepare = request.status === 'requested';
-      if (prepare && leaseOver(wallet)) {
-        continue;
-      }
       this.enqueue(
         wallet,
         `send:${request.id}:${request.status}`,
@@ -653,9 +648,14 @@ export class SparkWallets {
   /**
    * Prepares a send package and stores it for the device to sign. While it runs, the wallet is held (`preparing`); a
    * wallet that is no longer open by the time the package is built (its session ended) stores nothing: no open wallet
-   * would publish it, and the send stays requested for the next open.
+   * would publish it, and the send stays requested. While accounts wait for an instance, a prepare does not start once
+   * the wallet's lease is over, checked when the prepare starts (not when it was queued), so prepares queued one after
+   * another cannot hold the wallet past its lease: the send stays requested.
    */
   private async prepare(wallet: Wallet, request: SendRequest, sdk: SdkInstance): Promise<void> {
+    if (this.waitingSince.size > 0 && this.now() - wallet.openedAt >= this.leaseMs) {
+      return;
+    }
     wallet.preparing++;
     try {
       const prepareResponse = await sdk.prepareSendPayment({

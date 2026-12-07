@@ -273,12 +273,16 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
   close), and in any case after 5 minutes open, then also with work going on: the close waits for the work that runs,
   and queued requests stay in their tables for the next open. A prepare that runs, and a package the wallet prepared,
   hold it until the package is published or expires, also past the 5 minutes, so a send the device signs in time is
-  published; once the lease is over and accounts wait, the wallet starts no further prepare (the send stays requested
-  for the next open). A prepare whose wallet closed meanwhile (its session ended) stores no package. An account
-  that starts to wait gets an instance once the accounts that waited before it have theirs: while no more accounts wait
-  than `SPARK_MAX_OPEN_WALLETS`, within about 5 minutes plus two runs of `spark.sessions`, or up to one package lifetime
-  (`SPARK_PACKAGE_LIFETIME_SECONDS`) longer while a prepared package is pending, however long the other sessions stay
-  live. Without accounts waiting, nothing is closed early.
+  published; once the lease is over and accounts wait, no further prepare starts, also none queued before (the send
+  stays requested for the next open). A prepare whose wallet closed meanwhile (its session ended) stores no package. An
+  account that starts to wait gets an instance once the accounts that waited before it have theirs: while no more
+  accounts wait than `SPARK_MAX_OPEN_WALLETS`, within about 5 minutes plus two runs of `spark.sessions`, or up to one
+  prepare and one package lifetime (`SPARK_PACKAGE_LIFETIME_SECONDS`) longer when a prepare runs at the end of a lease,
+  however long the other sessions stay live. Without accounts waiting, nothing is closed early. A request that waits
+  for an instance still counts against `SPARK_REQUEST_TIMEOUT_SECONDS`: a receive or send request that is not taken up
+  within it fails with `no-session`, also while its session is live and its wallet waits; with more accounts waiting
+  than `SPARK_MAX_OPEN_WALLETS`, or with a pending package at the end of a lease, the wait can exceed the default
+  600 s.
 - **One instance per identity.** A session on an identity whose wallet another account holds (opening, open or
   closing), or that an earlier session of the same run took, is not opened (wallet state `failed`, `identity-in-use`);
   wallet-api already allows only one open session per identity and binds it with a proof of the identity key. Such a
@@ -327,19 +331,19 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
 - **Wire format** of SDK values in the tables: a `Uint8Array` is `{"$bytes":"<hex>"}`, a `bigint` is
   `{"$bigint":"<decimal>"}` (`src/sync/spark/spark-codec.ts`; the device uses the same).
 
-| Variable                           | Required         | Meaning                                                                |
-| ---------------------------------- | ---------------- | ---------------------------------------------------------------------- |
-| `SPARK_BREEZ_API_KEY`              | when spark is on | Breez API key; only the sync service reads it                          |
-| `SPARK_STORAGE`                    | when spark is on | `postgres://` URL of the SDK's own database, or a directory            |
-| `SPARK_MAX_PARALLEL_OPENS`         | no               | wallets that may build their instance at the same time, 4 (1 to 32)    |
-| `SPARK_MAX_OPEN_WALLETS`           | no               | SDK instances that may exist at the same time, 200 (1 to 10000)        |
-| `SPARK_SESSION_INTERVAL_SECONDS`   | no               | interval of `spark.sessions`, 5                                        |
-| `SPARK_SYNC_INTERVAL_SECONDS`      | no               | interval of `spark.sync`, 30                                           |
-| `SPARK_REQUEST_INTERVAL_SECONDS`   | no               | interval of `spark.requests`, 2                                        |
-| `SPARK_SIGN_TIMEOUT_SECONDS`       | no               | wait for the device's answer to a sign request, 60                     |
-| `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` | no               | the same for the operator login, 30 (at most 50)                       |
-| `SPARK_PACKAGE_LIFETIME_SECONDS`   | no               | how long a prepared send package may be signed and published, 300      |
-| `SPARK_REQUEST_TIMEOUT_SECONDS`    | no               | a receive or send request without a live session fails after this, 600 |
+| Variable                           | Required         | Meaning                                                                                                                                                            |
+| ---------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `SPARK_BREEZ_API_KEY`              | when spark is on | Breez API key; only the sync service reads it                                                                                                                      |
+| `SPARK_STORAGE`                    | when spark is on | `postgres://` URL of the SDK's own database, or a directory                                                                                                        |
+| `SPARK_MAX_PARALLEL_OPENS`         | no               | wallets that may build their instance at the same time, 4 (1 to 32)                                                                                                |
+| `SPARK_MAX_OPEN_WALLETS`           | no               | SDK instances that may exist at the same time, 200 (1 to 10000)                                                                                                    |
+| `SPARK_SESSION_INTERVAL_SECONDS`   | no               | interval of `spark.sessions`, 5                                                                                                                                    |
+| `SPARK_SYNC_INTERVAL_SECONDS`      | no               | interval of `spark.sync`, 30                                                                                                                                       |
+| `SPARK_REQUEST_INTERVAL_SECONDS`   | no               | interval of `spark.requests`, 2                                                                                                                                    |
+| `SPARK_SIGN_TIMEOUT_SECONDS`       | no               | wait for the device's answer to a sign request, 60                                                                                                                 |
+| `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` | no               | the same for the operator login, 30 (at most 50)                                                                                                                   |
+| `SPARK_PACKAGE_LIFETIME_SECONDS`   | no               | how long a prepared send package may be signed and published, 300                                                                                                  |
+| `SPARK_REQUEST_TIMEOUT_SECONDS`    | no               | a receive or send request not taken up by an open wallet fails after this (`no-session`), also while its session is live and its wallet waits for an instance, 600 |
 
 ## Health and metrics
 
