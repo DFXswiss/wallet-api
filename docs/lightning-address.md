@@ -84,6 +84,7 @@ public address domain as `Host`.**
   sent to (`routes.rs:1412-1423`).
 - **What the internal route requires.** The address the SDK calls may differ from the public one in scheme and in how
   its name resolves, never in its host:
+
   1. The sync service sets `lnurlDomain` to `http://<address domain>` (for production `http://dfx.swiss`). The SDK then
      calls `http://dfx.swiss/lnurlpay/…` and signs `dfx.swiss`: the parse drops the scheme's default port
      (`breez-sdk/core/src/lnurl.rs:551`, `http://localhost:80` gives `localhost`).
