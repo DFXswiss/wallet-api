@@ -13,8 +13,10 @@ import { HISTORY_TOO_LONG } from '../../src/bitcoin/chain/address-request';
 import { ChainStore, requestWatchedAddresses } from '../../src/bitcoin/chain/chain.store';
 import {
   MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+  MAX_WAITING_REQUESTS,
   REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
   REQUESTED_ADDRESSES_WINDOW_DAYS,
+  WAITING_REQUESTS_WINDOW_HOURS,
 } from '../../src/bitcoin/bitcoin-limits';
 import { descriptorChecksum } from '../../src/bitcoin/chain/wallet-descriptor';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
@@ -502,6 +504,61 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       await service.account(OTHER_ACCOUNT, 'BitcoinRegtest', { addresses: [A, B] });
       expect(await requests(OTHER_ACCOUNT)).toBe(2);
       expect(await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address"`)).toEqual([{ n: 2 }]);
+    });
+
+    it(`refuses new addresses to an account with a waiting first sync while ${MAX_WAITING_REQUESTS} requests wait`, async () => {
+      await tip(100, 100);
+      const [C, D] = [account.address(0, 2), account.address(0, 3)];
+      // Requests of another account that wait for their first sync, one below the backlog cap.
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id")
+         SELECT 'BitcoinRegtest', 'waiting-' || n, $1 FROM generate_series(1, $2::int) AS n`,
+        [OTHER_ACCOUNT, MAX_WAITING_REQUESTS - 1],
+      );
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id")
+         SELECT 'BitcoinRegtest', 'waiting-' || n, $1 FROM generate_series(1, $2::int) AS n`,
+        [OTHER_ACCOUNT, MAX_WAITING_REQUESTS - 1],
+      );
+      // B is watched and synced for the other account, C for nobody.
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status", "scripthash",
+           "synced_at")
+         VALUES ('BitcoinRegtest', $1, $2, 'synced', 'x', now())`,
+        [B, OTHER_ACCOUNT],
+      );
+      // An account with nothing waiting is never refused for the backlog: A is added and waits, the cap is reached.
+      const first = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A] });
+      expect(first.addresses[0].syncing).toBe(true);
+      // Now it waits itself: a new address is refused, alike for one someone else watches and one nobody watches.
+      for (const address of [B, C]) {
+        expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [address] }))).toBe(
+          '409 TooManyAddresses',
+        );
+      }
+      expect(await requests()).toBe(1);
+      // The address it asked for is still answered.
+      expect((await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A] })).addresses[0].syncing).toBe(true);
+      // Once A synced after its request, nothing of the account waits: it gets new addresses again.
+      await source.query(
+        `UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now(), "scripthash" = 'x'
+         WHERE "address" = $1`,
+        [A],
+      );
+      await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [B] });
+      expect(await requests()).toBe(2);
+      // B waits for its pass for this account. Requests older than the window and addresses in error do not count.
+      expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [C] }))).toBe(
+        '409 TooManyAddresses',
+      );
+      await source.query(
+        `UPDATE "btc_address_request" SET "first_requested_at" = now() - make_interval(hours => $1::int + 1)
+         WHERE "address" LIKE 'waiting-%' AND "address" <= 'waiting-5'`,
+        [WAITING_REQUESTS_WINDOW_HOURS],
+      );
+      await source.query(`UPDATE "btc_watched_address" SET "status" = 'error' WHERE "address" > 'waiting-5'`);
+      await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [C, D] });
+      expect(await requests()).toBe(4);
     });
 
     it('answers the same for an address someone else watches as for one nobody watches', async () => {

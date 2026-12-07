@@ -1,7 +1,12 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Queryable, readSnapshot } from '../../database/read-snapshot';
-import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../bitcoin-limits';
+import {
+  MAX_WAITING_REQUESTS,
+  REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
+  REQUESTED_ADDRESSES_WINDOW_DAYS,
+  WAITING_REQUESTS_WINDOW_HOURS,
+} from '../bitcoin-limits';
 import { LOCK_ACCOUNT_REQUESTS, requestExpired } from './address-request';
 
 /**
@@ -71,7 +76,9 @@ const ownDescriptorAddress = (address: string) => `EXISTS (
  * writes nothing when the account's new requests would take it over `cap` addresses of the blockchain requested within
  * the last `REQUESTED_ADDRESSES_WINDOW_DAYS` (counted from the last request). The count is the account's own
  * (`btc_address_request`): every address it asks for counts, whether or not another account or a descriptor has it
- * watched already; only the addresses of its own registered descriptors do not count. So neither the refusal nor the
+ * watched already; only the addresses of its own registered descriptors do not count. It also answers `undefined` for
+ * new requests while `MAX_WAITING_REQUESTS` requests of all accounts wait for their first sync and the account has one
+ * of them. So neither the refusal nor the
  * status that `account` and `balance-history` answer tells whether someone else watches an address (prepare answers
  * 403 `AddressNotOwned` for an address another account owns, see `BitcoinSendStore.foreignAddresses`): an address is
  * answered `pending`, whatever its row holds,
@@ -108,6 +115,19 @@ export async function requestWatchedAddresses(
       [blockchain, walletAccountId, REQUESTED_ADDRESSES_WINDOW_DAYS],
     );
     if (number(counts.requested) + fresh.length > cap) {
+      return undefined;
+    }
+    // The backlog of first syncs of all accounts (`MAX_WAITING_REQUESTS`); an account with nothing waiting is not
+    // refused, so a flood of other accounts cannot lock it out.
+    const [waiting] = await runner.query(
+      `SELECT count(*) AS "total", count(*) FILTER (WHERE r."wallet_account_id" = $2) AS "own"
+       FROM "btc_address_request" r
+       JOIN "btc_watched_address" w ON w."blockchain" = r."blockchain" AND w."address" = r."address"
+       WHERE r."blockchain" = $1 AND r."first_requested_at" > now() - make_interval(hours => $3::int)
+         AND w."status" <> 'error' AND NOT COALESCE(w."synced_at" >= r."first_requested_at", false)`,
+      [blockchain, walletAccountId, WAITING_REQUESTS_WINDOW_HOURS],
+    );
+    if (number(waiting.own) > 0 && number(waiting.total) + fresh.length > MAX_WAITING_REQUESTS) {
       return undefined;
     }
   }

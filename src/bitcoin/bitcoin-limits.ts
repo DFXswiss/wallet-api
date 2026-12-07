@@ -61,6 +61,19 @@ export const MAX_REQUESTED_ADDRESSES_PER_ACCOUNT = 1_000;
 export const REQUESTED_ADDRESSES_WINDOW_DAYS = 30;
 
 /**
+ * Requests of all accounts of a blockchain that wait for their first sync (made within the last
+ * {@link WAITING_REQUESTS_WINDOW_HOURS} hours, not answered to their account yet, the address not in error). Accounts
+ * can be registered freely, so the cap per account alone does not bound this backlog. While it is reached, an account
+ * that has a waiting request of its own gets no new address watched (409 `TooManyAddresses`); an account without one
+ * still gets its addresses, which the sync service reads in turn with every other account's (one address per account
+ * and turn, `BitcoinStore.probationAddresses`). A request counts whether or not someone else watches the address, so
+ * the refusal does not tell. The sync service reads 20 addresses on probation per pass, so the backlog drains in about
+ * 50 passes.
+ */
+export const MAX_WAITING_REQUESTS = 1_000;
+export const WAITING_REQUESTS_WINDOW_HOURS = 24;
+
+/**
  * Days an address without descriptor that had activity (transactions or outputs) stays watched after its last request.
  * Longer than {@link REQUESTED_ADDRESSES_WINDOW_DAYS}, so a wallet that comes back after a month still finds its
  * balance at once; still bounded, so requested addresses with history cannot fill the watch set for good. A wallet

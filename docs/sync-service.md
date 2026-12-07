@@ -185,7 +185,10 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   `addresses`, and read again there when its status changes or a rollback asks for it, the longest unsynced first, before
   anything else of a run. Every other address (never synced, or failed and out of quarantine) is on probation: per round
   of a run at most `PROBE_BATCH` (20) of them are read one after the other on `probe`, derived addresses of descriptors
-  first, then those that never failed, then the most recently requested. The first timeout closes `probe` and ends the
+  first, then those that never failed, then the requested ones in turns of the accounts that asked for them (every
+  account's oldest request first, then every account's second, and so on; within a turn the oldest first request
+  first), so asking again moves nothing ahead and an account's first address waits for at most one address of every
+  other account, however many they asked for. The first timeout closes `probe` and ends the
   round, so a run costs at most one timeout per round, whatever the number of slow addresses, and a slow read on
   probation never closes `addresses`. An address that syncs on probation is subscribed alone on `addresses`: the server
   taking it confirms the address (its failures are over); refusing it or not answering in time is a further failure of
@@ -231,7 +234,11 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   for one pass. The addresses are deleted in a transaction of their own, locked in address order, and the requests of
   each account under its advisory lock, so the expiry never deadlocks with a request of wallet-api. The expiry never
   touches `btc_address_owner`: the account that asked for an address first stays its owner for prepare, also when
-  another account asks for the address after its watch row was deleted.
+  another account asks for the address after its watch row was deleted. Accounts can be registered freely, so wallet-api
+  also bounds the first syncs waiting for all accounts together: while `MAX_WAITING_REQUESTS` (1000) requests made
+  within 24 hours are not answered to their account yet (the address not in error), an account that has such a request
+  of its own gets no new address watched (409 `TooManyAddresses`); an account without one still does, and its addresses
+  take their turns on probation.
 - **Requests after the last sync.** wallet-api answers an address as not synced to an account until the address was
   synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so the
   answers of `account` and `balance-history` never tell whether someone else watches it. Prepare is the exception: it

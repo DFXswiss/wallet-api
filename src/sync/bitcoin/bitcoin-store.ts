@@ -394,16 +394,37 @@ export class BitcoinStore {
 
   /**
    * Addresses on probation, at most `limit`: never synced, or failed and out of their quarantine. Derived addresses of
-   * descriptors first, then the ones that never failed, then the most recently requested. An address refused as no
-   * address of this network (`error` without scripthash) is not tried again; it stays visible as an error.
+   * descriptors first, then the ones that never failed, then the requested ones in turns of the accounts that asked for
+   * them: every account's oldest request first, then every account's second, and so on, each turn the oldest request
+   * first (`first_requested_at`, which a renewed request keeps). So asking again moves nothing ahead, and an account's
+   * first address waits at most for one address of every other account, however many addresses they asked for. An
+   * address several accounts asked for takes its earliest turn; one without a request is a turn of its own. An address
+   * refused as no address of this network (`error` without scripthash) is not tried again; it stays visible as an error.
    */
   probationAddresses(limit: number): Promise<WatchedAddress[]> {
-    return this.addresses(
-      `NOT (${CONFIRMED}) AND NOT ("status" = 'error' AND "scripthash" IS NULL)
-         AND ("next_retry_at" IS NULL OR "next_retry_at" <= now())`,
-      `"descriptor_id" IS NULL, "failed_attempts", "last_requested_at" DESC NULLS LAST, "first_requested_at", "address"
+    return this.db.query<WatchedAddress>(
+      `WITH "probation" AS (
+         SELECT w."address", w."scripthash", w."status", w."electrum_status", w."descriptor_id", w."synced_at",
+           w."failed_attempts", w."first_requested_at"
+         FROM "btc_watched_address" w
+         WHERE w."blockchain" = $1 AND NOT (${CONFIRMED_ROW('w')}) AND NOT (w."status" = 'error' AND w."scripthash" IS NULL)
+           AND (w."next_retry_at" IS NULL OR w."next_retry_at" <= now()) AND NOT ${refused('w')}
+       ), "turns" AS (
+         SELECT t."address", min(t."turn") AS "turn", min(t."first_requested_at") AS "first_requested_at"
+         FROM (SELECT r."address", r."first_requested_at",
+                 row_number() OVER (PARTITION BY r."wallet_account_id", p."failed_attempts"
+                                    ORDER BY r."first_requested_at", r."address") AS "turn"
+               FROM "btc_address_request" r JOIN "probation" p ON p."address" = r."address"
+               WHERE r."blockchain" = $1 AND p."descriptor_id" IS NULL) t
+         GROUP BY t."address"
+       )
+       SELECT p."address", p."scripthash", p."status", p."electrum_status" AS "electrumStatus",
+         p."descriptor_id" AS "descriptorId", p."synced_at" AS "syncedAt"
+       FROM "probation" p LEFT JOIN "turns" t ON t."address" = p."address"
+       ORDER BY p."descriptor_id" IS NULL, p."failed_attempts", COALESCE(t."turn", 1),
+         COALESCE(t."first_requested_at", p."first_requested_at"), p."address"
        LIMIT $2`,
-      [limit],
+      [this.blockchain, limit],
     );
   }
 
