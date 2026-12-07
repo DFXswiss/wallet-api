@@ -163,3 +163,68 @@ Commits must be signed.
 
 Keep changes scoped to this service. Wallet API owns its database and its session tokens; it does not implement customer
 identity verification, purchasing, selling, or account linking for another service.
+
+## Development and release workflow
+
+The DFX development and release workflow of the DFX team rule set applies to this repository (skill
+`entwicklungs-und-freigabeworkflow` of the team plugin `dfx`, "DFX – Verbindlicher Entwicklungs- und
+Freigabeworkflow"). Its binding core:
+
+- Development, deployment, and switching a feature on are separate steps.
+- A new feature is defined explicitly in the versioned configuration files named below: on for Develop, off for Staging
+  and Production. A missing configuration is not allowed. Staging and Production have the same feature configuration;
+  they differ only for a while during a release a person ordered explicitly, to test the coming change on Staging.
+- A feature can be merged and deployed safely while it is off, in the frontend, the backend, the API, and background
+  processes; existing behaviour does not change by accident.
+- An AI agent develops and tests locally, merges its feature pull request into Develop and tests the feature there,
+  then merges into Staging and tests there that the feature is really off and has no unintended effect, together with
+  regression tests of the existing functions. Then it reports to a person that the change is ready for Production. A
+  failed test stops it: it goes on to no further stage and reports no successful release.
+- Switching an existing feature on or off is a pull request of its own that changes only the configuration files
+  needed for it: no code change, bug fix, refactoring, or unrelated configuration change. An agent prepares and opens
+  it only after an explicit order of a person and never decides on its own to switch a feature on or off. To switch a
+  feature on, the agent changes the configuration of Staging and Production, merges into Develop (no new functional
+  test there), merges into Staging, tests the feature and runs regression tests there, and reports to a person that
+  it is ready for Production; after a failure it recommends no release.
+- Only a person merges into Production.
+
+The feature configuration of this repository is in `src/config/environments/`: `dev.ts`, `stg.ts`, `prd.ts`, and
+`loc.ts` (local development and the test suite), one per value of `ENVIRONMENT`, of the type `EnvironmentConfig`
+(`environment-config.ts`) and listed in `index.ts`. Today it has two sections: `walletFamilies` (`bitcoin`, `spark`,
+`evm`, each `true` or `false`) and `walletLookups` (`lnurl`, `ens`, each only `false` until step 7b of
+[docs/sync-migration-plan.md](docs/sync-migration-plan.md)). The deployment sets only `ENVIRONMENT`; no environment
+variable switches a feature (README.md, "Wallet families"). A new switch is a key of `EnvironmentConfig` that all four
+files set. A missing configuration does not pass:
+
+- an environment without its file, or a file without a key of `EnvironmentConfig`, does not compile (`npm run build`,
+  `npm test`);
+- a missing, unknown, or non-boolean switch of `walletFamilies`, and a missing, unknown, or other than `false` switch
+  of `walletLookups`, stops boot;
+- `test/environment-configs.spec.ts` (part of `npm test`) fails for an optional key of `EnvironmentConfig` or of one of
+  its sections, for a section that a file does not set, and for a value that is `undefined` or `null` or whose key or
+  type differs from `prd.ts`.
+
+Which branch deploys which environment today (`.github/workflows/`):
+
+| Environment | Branch    | Workflow                                                 | Image tag | Environment file |
+| ----------- | --------- | -------------------------------------------------------- | --------- | ---------------- |
+| Develop     | `develop` | `wallet-api-dev.yml`, on every push to `develop`         | `beta`    | `dev.ts`         |
+| Staging     | `staging` | `wallet-api-stg.yml`, started by `staging-from-main.yml` | `stg`     | `stg.ts`         |
+| Production  | `main`    | `wallet-api-prd.yml`, on every push to `main`            | `latest`  | `prd.ts`         |
+
+The workflows publish the image tags; which server runs a tag, and with which `ENVIRONMENT`, is set outside this
+repository, so the last column names the file meant for that environment. Where this differs from the workflow:
+
+- Staging does not come before Production. Changes go from `develop` to `main` through the release pull request; only
+  after that merge does `staging-from-main.yml` fast-forward `staging` to the new `main` head and build `stg`. There is
+  no merge from `develop` into `staging`, so Staging runs what Production already runs.
+- Today's values are the same in every environment: `bitcoin` on, `spark` and `evm` off, both lookups off. So `spark`
+  and `evm` are off in Develop as well, by the owner decision named in the environment files, and the lookups cannot be
+  switched on before their sync exists. The section "Where the logic lives" and REVIEW.md keep Spark off until its
+  traffic runs through this service and the sync service.
+
+Until the owner decides otherwise, the rules of this file and of REVIEW.md stay in force where they differ from the
+workflow (among them: `staging` is moved only by `staging-from-main.yml`, pull requests never target `staging`, the
+release pull request into `main` is opened only by the Auto Release PR workflow, and the architecture rule comes before
+every other section): a step they do not allow is not taken, the agent stops and reports, and a person decides and
+merges.
