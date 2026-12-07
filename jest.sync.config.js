@@ -1,7 +1,8 @@
-// The tests of the sync service, of the routes that read its tables, and of sending through the database, with 100 %
-// coverage of these modules: `npm run test:sync`. The `*.db-spec.ts` tests need a Postgres database that they wipe,
-// named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the `*.spec.ts` tests as well, without the
-// database.
+// The tests of the sync service, of the routes that read its tables, of sending through the database, of the
+// pre-computed portfolio (sync job, routes, migration `1798800000000-PortfolioHistory`), and of the feature switches
+// and their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. The
+// `*.db-spec.ts` tests need a Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL
+// (docs/sync-service.md). `npm test` runs the `*.spec.ts` tests as well, without the database.
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
