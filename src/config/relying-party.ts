@@ -86,3 +86,45 @@ export function evaluateRelyingParty(
     ? { configured: true, rpId: rpIdInput, origin: originInput }
     : { configured: false };
 }
+
+const LOCAL_RP_ID = 'localhost';
+
+export type LocalRelyingPartyStatus =
+  { state: 'absent' } | { state: 'invalid' } | { state: 'configured'; relyingParty: RelyingParty };
+
+/**
+ * The optional second relying party `PASSKEY_LOCAL_ORIGIN`: an app run on a developer's machine at
+ * `http://localhost:<port>` against the hosted STG or DEV wallet-api. Its RP ID is `localhost`, so its passkeys and
+ * the wallets derived from them are its own; it never reaches a passkey of the environment's app host.
+ *
+ * Only `stg` and `dev` accept it. A value on `prd` or `loc`, or a value that is not exactly `http://localhost` with an
+ * optional port, is `invalid`: the service then treats the whole passkey configuration as unconfigured (503), so a
+ * wrong setting is visible at once instead of being dropped.
+ */
+export function evaluateLocalRelyingParty(
+  environmentInput: string | undefined,
+  originInput: string | undefined,
+): LocalRelyingPartyStatus {
+  if (originInput === undefined || originInput === '') {
+    return { state: 'absent' };
+  }
+  if (environmentInput !== 'stg' && environmentInput !== 'dev') {
+    return { state: 'invalid' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(originInput);
+  } catch {
+    return { state: 'invalid' };
+  }
+  if (
+    parsed.protocol !== 'http:' ||
+    parsed.hostname !== LOCAL_RP_ID ||
+    parsed.username ||
+    parsed.password ||
+    parsed.origin !== originInput
+  ) {
+    return { state: 'invalid' };
+  }
+  return { state: 'configured', relyingParty: { rpId: LOCAL_RP_ID, origin: originInput } };
+}

@@ -188,6 +188,23 @@ export type AuthenticateBeginResult = {
   challengeId: string;
 };
 
+/**
+ * The `origin` of a ceremony response's client data, or undefined when it cannot be read. It only selects the relying
+ * party to verify against (`RelyingPartyService.assertConfigured`); the verifier then checks it again with the
+ * signature, so an unreadable or forged value selects nothing it could pass.
+ */
+export function clientDataOrigin(clientDataJSON: unknown): string | undefined {
+  if (typeof clientDataJSON !== 'string') {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(clientDataJSON, 'base64url').toString('utf8')) as { origin?: unknown };
+    return typeof parsed.origin === 'string' ? parsed.origin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 @Injectable()
 export class PasskeyService {
   constructor(
@@ -203,8 +220,8 @@ export class PasskeyService {
   ) {}
 
   /** `client` holds the per-client keys of the caller (`ClientKeyService`); null counts in the pool only. */
-  async beginRegistration(client: ClientKeys | null): Promise<RegisterBeginResult> {
-    const rp = this.relyingParty.assertConfigured();
+  async beginRegistration(client: ClientKeys | null, origin?: string): Promise<RegisterBeginResult> {
+    const rp = this.relyingParty.assertConfigured(origin);
     const challengeId = randomUUID();
     const userHandle = Buffer.from(challengeId, 'utf8').toString('base64url');
     const options = await generateRegistrationOptions({
@@ -237,9 +254,9 @@ export class PasskeyService {
     body: unknown,
     beforeCreate: () => void = () => undefined,
   ): Promise<{ token: string; accountId: string }> {
-    const rp = this.relyingParty.assertConfigured();
     const payload = (body ?? {}) as Record<string, unknown>;
     const response = payload.response as (RegistrationResponseJSON & PasskeyResponseLike) | undefined;
+    const rp = this.relyingParty.assertConfigured(clientDataOrigin(response?.response?.clientDataJSON));
     const challengeId = payload.challengeId;
     if (!response || typeof response !== 'object' || !response.response) {
       throw walletError(400, 'ChallengeInvalid');
@@ -292,8 +309,12 @@ export class PasskeyService {
   }
 
   /** `client` holds the per-client keys of the caller (`ClientKeyService`); null counts in the pool only. */
-  async beginAuthentication(credentialIdInput: unknown, client: ClientKeys | null): Promise<AuthenticateBeginResult> {
-    const rp = this.relyingParty.assertConfigured();
+  async beginAuthentication(
+    credentialIdInput: unknown,
+    client: ClientKeys | null,
+    origin?: string,
+  ): Promise<AuthenticateBeginResult> {
+    const rp = this.relyingParty.assertConfigured(origin);
     let allowCredentials: { id: string; type: 'public-key'; transports?: any[] }[] | undefined;
     if (credentialIdInput !== undefined) {
       if (typeof credentialIdInput !== 'string' || credentialIdInput.length === 0) {
@@ -321,9 +342,9 @@ export class PasskeyService {
   }
 
   async finishAuthentication(body: unknown): Promise<{ token: string; accountId: string }> {
-    const rp = this.relyingParty.assertConfigured();
     const payload = (body ?? {}) as Record<string, unknown>;
     const response = payload.response as (AuthenticationResponseJSON & PasskeyResponseLike) | undefined;
+    const rp = this.relyingParty.assertConfigured(clientDataOrigin(response?.response?.clientDataJSON));
     const challengeId = payload.challengeId;
     if (!response || typeof response !== 'object' || typeof response.id !== 'string' || !response.response) {
       throw walletError(400, 'ChallengeInvalid');
@@ -381,8 +402,9 @@ export class PasskeyService {
     walletAccountId: string,
     sessionKey: string,
     client: ClientKeys | null,
+    origin?: string,
   ): Promise<AuthenticateBeginResult> {
-    const rp = this.relyingParty.assertConfigured();
+    const rp = this.relyingParty.assertConfigured(origin);
     const credentials = await this.credentials.findBy({ walletAccountId });
     const active = credentials.filter((credential) => !credential.revokedAt);
     if (active.length === 0) {
@@ -410,9 +432,9 @@ export class PasskeyService {
   }
 
   async finishRevocation(walletAccountId: string, body: unknown): Promise<{ revokedAt: string }> {
-    const rp = this.relyingParty.assertConfigured();
     const payload = (body ?? {}) as Record<string, unknown>;
     const response = payload.response as (AuthenticationResponseJSON & PasskeyResponseLike) | undefined;
+    const rp = this.relyingParty.assertConfigured(clientDataOrigin(response?.response?.clientDataJSON));
     if (!response || typeof response !== 'object' || typeof response.id !== 'string' || !response.response) {
       throw walletError(400, 'ChallengeInvalid');
     }

@@ -57,6 +57,7 @@ export class PasskeyController {
     const result = await retryWhenBusy(response, () =>
       this.passkeys.beginRegistration(
         this.clientOf(request, 'register/begin', 'only the challenge pool of the route applies'),
+        request.headers.origin,
       ),
     );
     return {
@@ -94,6 +95,7 @@ export class PasskeyController {
       this.passkeys.beginAuthentication(
         body?.credentialId,
         this.clientOf(request, 'authenticate/begin', 'only the challenge pool of the route applies'),
+        request.headers.origin,
       ),
     );
     return { ...result.options, challengeId: result.challengeId };
@@ -116,6 +118,7 @@ export class PasskeyController {
         request.walletAccountId,
         request.walletSessionKey,
         this.clientOf(request, 'revoke/begin', 'the account shares one revocation limit for such begins'),
+        request.headers.origin,
       ),
     );
     return { ...result.options, challengeId: result.challengeId };

@@ -1,6 +1,7 @@
 import type { INestApplication } from '@nestjs/common';
 import type { CorsOptions } from '@nestjs/common/interfaces/external/cors-options.interface';
 import { WalletEnvironment } from './environment';
+import { evaluateLocalRelyingParty } from './relying-party';
 
 export const CORS_ORIGINS: Readonly<Record<Exclude<WalletEnvironment, 'loc'>, readonly string[]>> = Object.freeze({
   prd: ['https://app.dfx.swiss'],
@@ -32,11 +33,17 @@ function bareOrigin(value: string | undefined): string | undefined {
 
 /**
  * The browser origins allowed to call this API: the environment's app origin only. `loc` allows
- * `http://localhost:3000` and the configured `PASSKEY_ORIGIN` when it is a bare origin.
+ * `http://localhost:3000` and the configured `PASSKEY_ORIGIN` when it is a bare origin. `stg` and `dev` also allow
+ * `PASSKEY_LOCAL_ORIGIN` when it is valid there (see `evaluateLocalRelyingParty`).
  */
-export function corsOrigins(environment: WalletEnvironment, passkeyOrigin?: string): string[] {
+export function corsOrigins(environment: WalletEnvironment, passkeyOrigin?: string, localOrigin?: string): string[] {
   if (environment !== 'loc') {
-    return [...CORS_ORIGINS[environment]];
+    const origins = [...CORS_ORIGINS[environment]];
+    const local = evaluateLocalRelyingParty(environment, localOrigin);
+    if (local.state === 'configured') {
+      origins.push(local.relyingParty.origin);
+    }
+    return origins;
   }
   const origins = [LOCAL_CORS_ORIGIN];
   const configured = bareOrigin(passkeyOrigin);
@@ -50,9 +57,9 @@ export function corsOrigins(environment: WalletEnvironment, passkeyOrigin?: stri
  * Exact-match origin list. A request from any other origin gets no `Access-Control-Allow-Origin` header, so the
  * browser refuses the response. No credentials: the wallet session travels in the `Authorization` header.
  */
-export function corsOptions(environment: WalletEnvironment, passkeyOrigin?: string): CorsOptions {
+export function corsOptions(environment: WalletEnvironment, passkeyOrigin?: string, localOrigin?: string): CorsOptions {
   return {
-    origin: corsOrigins(environment, passkeyOrigin),
+    origin: corsOrigins(environment, passkeyOrigin, localOrigin),
     methods: CORS_METHODS,
     allowedHeaders: CORS_ALLOWED_HEADERS,
     credentials: false,
@@ -61,6 +68,11 @@ export function corsOptions(environment: WalletEnvironment, passkeyOrigin?: stri
   };
 }
 
-export function configureCors(app: INestApplication, environment: WalletEnvironment, passkeyOrigin?: string): void {
-  app.enableCors(corsOptions(environment, passkeyOrigin));
+export function configureCors(
+  app: INestApplication,
+  environment: WalletEnvironment,
+  passkeyOrigin?: string,
+  localOrigin?: string,
+): void {
+  app.enableCors(corsOptions(environment, passkeyOrigin, localOrigin));
 }

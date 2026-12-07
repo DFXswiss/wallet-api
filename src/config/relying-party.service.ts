@@ -1,15 +1,20 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { walletError } from '../common/wallet-error';
-import { RelyingParty, evaluateRelyingParty } from './relying-party';
+import { RelyingParty, evaluateLocalRelyingParty, evaluateRelyingParty } from './relying-party';
 
 @Injectable()
 export class RelyingPartyService {
   constructor(private readonly config: ConfigService) {}
 
   get status() {
+    const environment = this.config.get<string>('ENVIRONMENT');
+    const local = evaluateLocalRelyingParty(environment, this.config.get<string>('PASSKEY_LOCAL_ORIGIN'));
+    if (local.state === 'invalid') {
+      return { configured: false as const };
+    }
     return evaluateRelyingParty(
-      this.config.get<string>('ENVIRONMENT'),
+      environment,
       this.config.get<string>('PASSKEY_RP_ID'),
       this.config.get<string>('PASSKEY_ORIGIN'),
     );
@@ -19,8 +24,23 @@ export class RelyingPartyService {
     return this.status.configured;
   }
 
-  assertConfigured(): RelyingParty {
-    return this.relyingParty;
+  /**
+   * The relying party of a ceremony. `origin` is the browser origin of the ceremony (the `Origin` header of a begin,
+   * the `origin` of the client data of a finish): it selects the local relying party (`PASSKEY_LOCAL_ORIGIN`) only
+   * when it is exactly that origin; every other value, and none, selects the environment's relying party.
+   */
+  assertConfigured(origin?: string): RelyingParty {
+    const main = this.relyingParty;
+    if (origin !== undefined) {
+      const local = evaluateLocalRelyingParty(
+        this.config.get<string>('ENVIRONMENT'),
+        this.config.get<string>('PASSKEY_LOCAL_ORIGIN'),
+      );
+      if (local.state === 'configured' && local.relyingParty.origin === origin) {
+        return local.relyingParty;
+      }
+    }
+    return main;
   }
 
   get relyingParty(): RelyingParty {
