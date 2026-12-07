@@ -1,5 +1,5 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
-import { API_ROLE } from '../database/database-roles';
+import { API_ROLE, requireRoleSql } from '../database/database-roles';
 
 /**
  * The register and authenticate begins of each client and network that stored a challenge, kept until that challenge
@@ -34,6 +34,7 @@ export class PasskeyCeremonyBegin1798720000000 implements MigrationInterface {
        SELECT "client_key", "client_network_key", "expires_at" FROM "passkey_challenge"
        WHERE "purpose" <> 'revoke' AND "client_key" IS NOT NULL AND "expires_at" > now()`,
     );
+    await queryRunner.query(requireRoleSql(API_ROLE));
     await queryRunner.query(`GRANT SELECT, INSERT, DELETE ON "passkey_ceremony_begin" TO "${API_ROLE}"`);
   }
 
