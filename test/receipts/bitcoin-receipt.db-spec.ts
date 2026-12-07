@@ -200,7 +200,24 @@ describe('the receipt of a chain transaction from the database', () => {
     });
   });
 
-  it('chooses the nearest point of a series, the earlier one of two as near', () => {
+  it('reads the nearest point of each series, the earlier one of two as near', async () => {
+    await outgoing();
+    await price('1w', at(-1800), 1);
+    await price('1w', at(900), 2);
+    await price('1w', at(-600), 3); // as near as the next one, and earlier
+    await price('1w', at(600), 4);
+    await price('1w', at(2400), 5);
+    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf')).resolves.toMatchObject({
+      prices: { stored: true, price: { price: 3, time: at(-600), resolution: '1w' } },
+    });
+    await price('1w', at(300), 6); // nearer than both
+    await price('1m', at(0), 7); // a coarser series, nearer still: the finest series that has one wins
+    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf')).resolves.toMatchObject({
+      prices: { stored: true, price: { price: 6, time: at(300), resolution: '1w' } },
+    });
+  });
+
+  it('prefers the finest series with a point within its tolerance over a nearer point of a coarser one', () => {
     expect(
       selectStoredPrice([
         { resolution: '1y', time: at(0), price: 1, distance: PRICE_TOLERANCE_SECONDS['1y'] },

@@ -129,10 +129,11 @@ export function buildChainReceipt(input: ChainReceiptInput): ReceiptDocument {
     { label: 'field.type', value: { kind: 'label', key: `type.${direction}` } },
     {
       label: 'field.transactionTime',
-      value:
-        confirmed && transaction.blockTime
+      value: !confirmed
+        ? { kind: 'label', key: 'value.notInBlock' }
+        : transaction.blockTime
           ? { kind: 'time', time: transaction.blockTime }
-          : { kind: 'label', key: 'value.notInBlock' },
+          : { kind: 'label', key: 'value.blockTimeUnknown' },
     },
   ];
 

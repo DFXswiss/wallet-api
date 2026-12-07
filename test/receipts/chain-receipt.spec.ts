@@ -137,7 +137,9 @@ describe('the receipt of a chain transaction', () => {
   it('states no fiat value for a confirmed transaction whose block time is not known yet', () => {
     const document = buildChainReceipt(sampleInput({ transaction: { ...sampleInput().transaction, blockTime: null } }));
     expect(document.valuation).toEqual({ state: 'missing', currency: 'chf', reason: 'noTransactionTime' });
-    expect(document.overview[4].value).toEqual({ kind: 'label', key: 'value.notInBlock' });
+    // Confirmed, so in a block: the receipt says that only the time of the block is not known yet.
+    expect(document.status).toBe('status.confirmed');
+    expect(document.overview[4].value).toEqual({ kind: 'label', key: 'value.blockTimeUnknown' });
   });
 
   it('states no fiat value on a test network and says why', () => {

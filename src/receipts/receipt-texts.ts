@@ -30,6 +30,7 @@ const EN = {
   'type.self': 'Transfer between own addresses',
 
   'value.notInBlock': 'Not in a block yet',
+  'value.blockTimeUnknown': 'Block time not known yet',
 
   'section.amounts': 'Amounts',
   'section.valuation': 'Valuation',
@@ -99,6 +100,7 @@ const DE: Catalog = {
   'type.self': 'Übertrag zwischen eigenen Adressen',
 
   'value.notInBlock': 'Noch in keinem Block',
+  'value.blockTimeUnknown': 'Blockzeit noch nicht bekannt',
 
   'section.amounts': 'Beträge',
   'section.valuation': 'Bewertung',
@@ -165,6 +167,7 @@ const FR: Catalog = {
   'type.self': 'Transfert entre ses propres adresses',
 
   'value.notInBlock': 'Pas encore dans un bloc',
+  'value.blockTimeUnknown': 'Heure du bloc pas encore connue',
 
   'section.amounts': 'Montants',
   'section.valuation': 'Évaluation',
@@ -230,6 +233,7 @@ const IT: Catalog = {
   'type.self': 'Trasferimento tra indirizzi propri',
 
   'value.notInBlock': 'Non ancora in un blocco',
+  'value.blockTimeUnknown': 'Ora del blocco non ancora nota',
 
   'section.amounts': 'Importi',
   'section.valuation': 'Valutazione',
