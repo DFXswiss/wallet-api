@@ -11,10 +11,11 @@ import { walletError } from '../common/wallet-error';
  */
 export const REGISTRATIONS_PER_WINDOW = 10;
 /**
- * Valid `register/finish` requests per network (an IPv4 /24 or an IPv6 /48) and hour, in each running instance, on top
- * of the client limit: one holder of a /48 has 65,536 /64 buckets, one of a /24 256 addresses. 100 are ten clients at
- * their limit. Only a finish whose challenge and attestation are valid counts, so failing finishes of some clients never
- * use up the budget the other clients of their network share.
+ * `register/finish` requests that create an account, per network (an IPv4 /24 or an IPv6 /48) and hour, in each running
+ * instance, on top of the client limit: one holder of a /48 has 65,536 /64 buckets, one of a /24 256 addresses. 100 are
+ * ten clients at their limit. Only a finish that creates an account counts (also a 409 for a known credential or the
+ * loser of two finishes of one challenge does not), so failing finishes of some clients never use up the budget the
+ * other clients of their network share.
  */
 export const REGISTRATIONS_PER_NETWORK_WINDOW = 100;
 export const REGISTRATION_WINDOW_MS = 60 * 60 * 1000;
@@ -47,8 +48,8 @@ export class RegistrationLimiter {
 
   /**
    * Throws 429 `RegistrationRateLimited` once the network of the client (IPv4 /24, IPv6 /48) used its budget of the
-   * current window. Charged only once the challenge and the attestation of the finish are valid, before the account is
-   * created.
+   * current window. Charged only in the transaction that creates the account, after its challenge is used and its
+   * credential saved; a refusal rolls that transaction back.
    */
   takeNetwork(client: ClientKeys): void {
     if (client.networkKey !== null && !this.networks.take(client.networkKey)) {

@@ -793,7 +793,7 @@ describe('single-use passkey challenges', () => {
     expect(saved.map((row) => row.id)).toEqual(['id-1', 'id-2', 'id-3', 'id-4']);
   });
 
-  it('runs the hook of a registration once its challenge and attestation are valid, before the account is created', async () => {
+  it('runs the hook of a registration once, in its transaction after the account and credential are saved', async () => {
     const events: string[] = [];
     const { service, body } = registrationFinishService(async (value) => {
       events.push('save');
@@ -803,8 +803,8 @@ describe('single-use passkey challenges', () => {
       events.push('hook');
     };
     await expect(service.finishRegistration(body, hook)).resolves.toMatchObject({ token: 'token' });
-    // Once, before the account and its credential are saved.
-    expect(events).toEqual(['hook', 'save', 'save']);
+    // Once, after the account and its credential are saved in the transaction.
+    expect(events).toEqual(['save', 'save', 'hook']);
   });
 
   it('never runs the hook of a registration whose body, challenge or attestation is invalid', async () => {
@@ -825,18 +825,47 @@ describe('single-use passkey challenges', () => {
     expect(hook).not.toHaveBeenCalled();
   });
 
-  it('creates no account and keeps the challenge when the hook of a registration refuses it', async () => {
-    const save = jest.fn();
-    const { service, body } = registrationFinishService(save);
-    const transaction = jest.spyOn((service as any).dataSource, 'transaction');
+  it('passes a refusal of the hook on from inside the transaction, so the transaction rolls back', async () => {
+    const events: string[] = [];
+    const { service, body } = registrationFinishService(async (value) => {
+      events.push('save');
+      return value;
+    });
+    let inTransaction = false;
+    const run = (service as any).dataSource.transaction;
+    (service as any).dataSource.transaction = async (work: (manager: unknown) => Promise<unknown>) =>
+      run(async (manager: unknown) => {
+        inTransaction = true;
+        try {
+          return await work(manager);
+        } finally {
+          inTransaction = false;
+        }
+      });
     const error = await captureError(
       service.finishRegistration(body, () => {
+        events.push(`hook in transaction: ${inTransaction}`);
         throw walletError(429, 'RegistrationRateLimited');
       }),
     );
+    // Not mapped to 409; on Postgres the account and the used challenge are rolled back
+    // (test/passkey/registration-finish.db-spec.ts).
     expect(error.getStatus()).toBe(429);
-    expect(transaction).not.toHaveBeenCalled();
-    expect(save).not.toHaveBeenCalled();
+    expect(events).toEqual(['save', 'save', 'hook in transaction: true']);
+  });
+
+  it('never runs the hook of a registration whose credential is already registered', async () => {
+    const hook = jest.fn();
+    let saves = 0;
+    const { service, body } = registrationFinishService(async (value) => {
+      saves += 1;
+      if (saves === 2) {
+        throw Object.assign(new Error('duplicate key'), { code: '23505' });
+      }
+      return value;
+    });
+    await expect(service.finishRegistration(body, hook)).rejects.toMatchObject({ status: 409 });
+    expect(hook).not.toHaveBeenCalled();
   });
 
   it('maps a duplicate credential id to 409', async () => {

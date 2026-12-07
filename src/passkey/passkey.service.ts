@@ -211,8 +211,10 @@ export class PasskeyService {
   }
 
   /**
-   * `beforeCreate` runs once the challenge and the attestation are valid, before the account is created; an error it
-   * throws ends the finish and leaves the challenge usable. The controller charges the network budget there.
+   * `beforeCreate` runs in the account transaction once the challenge is used and the account and its credential are
+   * saved, so only for a finish that creates an account: not for one that loses its challenge to a simultaneous finish
+   * (400) or registers a known credential (409). An error it throws rolls the transaction back, so no account is
+   * created and the challenge stays usable. The controller charges the network budget there.
    */
   async finishRegistration(
     body: unknown,
@@ -242,7 +244,6 @@ export class PasskeyService {
     if (!verified.verified || !verified.credentialId || !verified.publicKey) {
       throw walletError(400, 'ChallengeInvalid');
     }
-    beforeCreate();
     try {
       return await this.dataSource.transaction(async (manager) => {
         await this.deleteUsableChallenge(manager, challenge.id, new Date());
@@ -260,6 +261,9 @@ export class PasskeyService {
           revokedAt: null,
         });
         await manager.save(credential);
+        // Last, so a finish that loses its challenge to a simultaneous one or registers a known credential throws
+        // before it; an error of the hook rolls back the account and the deleted challenge.
+        beforeCreate();
         return { token: this.sessions.issue(account.id), accountId: account.id };
       });
     } catch (error) {
@@ -663,9 +667,11 @@ export class PasskeyService {
    * keep the pool young for at most its begins per 5 minutes divided by 33,333 of the time, in stretches of 90 seconds
    * (525 clients in 21 networks: about 31 %, when all their begins come at once).
    *
-   * Cost under the challenge lock: below a full pool only the count of the purpose's live rows (about 1 ms at 10,000
-   * rows on Postgres 16); at a full pool the statement also groups them by bucket (about 3.5 ms). The index
-   * `IDX_passkey_challenge_pool` serves both once the table is larger than the pools.
+   * Cost under the challenge lock: below a full pool the two indexed counts of begin records and the record of the
+   * begin with the deletion of expired ones (about 0.01 ms each) and the count of the purpose's live rows (about 0.7 ms
+   * at 9,000 rows on Postgres 16); a whole begin then takes about 3.1 ms on average, 0.6 ms more than without the begin
+   * records. At a full pool the statement also groups the live rows by bucket (about 3.5 ms). The index
+   * `IDX_passkey_challenge_pool` serves the pool statements once the table is larger than the pools.
    */
   private async makeRoomInPool(
     challenges: Repository<PasskeyChallenge>,

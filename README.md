@@ -336,9 +336,13 @@ over 5 minutes, used or displaced challenges included, keeping it up needs at le
 attacker with fewer can keep the pool young for at most its begins per 5 minutes divided by 33,333 of the time, in
 stretches of 90 seconds: 525 clients in 21 networks (10,500 begins) about 31 % of the time, when all their begins come
 at once; spread evenly, they leave old challenges to displace at all times.
-The cost under the challenge lock: below a full pool a begin only counts the live challenges of its route (about 1 ms
-at 10,000 rows on Postgres 16); at a full pool one statement also groups them by bucket (about 3.5 ms). The index
-`IDX_passkey_challenge_pool` on purpose, bucket and expiry serves both once the table is larger than the pools.
+The cost under the challenge lock: below a full pool a begin counts its client's and its network's begin records
+(indexed, about 0.01 ms each), counts the live challenges of its route (about 0.7 ms at 9,000 rows on Postgres 16) and
+writes its record together with the deletion of expired ones (about 0.01 ms). Measured end to end on Postgres 16 with
+9,000 live challenges and records, a begin below a full pool takes 3.1 ms on average (2.6 ms median), 0.6 ms more
+than without the begin records, mostly for the one statement more. At a full pool one statement also groups the
+challenges by bucket (about 3.5 ms). The index `IDX_passkey_challenge_pool` on purpose, bucket and expiry serves the
+pool statements once the table is larger than the pools.
 
 Revoking a credential is the only way to end a session. One revocation needs one challenge, and 5 per session allow
 retries. A revoke challenge belongs to its account and to the session that began it (`passkey_challenge.session_key`,
@@ -364,10 +368,12 @@ network is not affected.
 multiply with the accounts one client holds. Each client (as above) may therefore send 10 finishes per hour to each
 running instance (a sliding window in memory); the next one answers 429 `RegistrationRateLimited` before the
 challenge is checked. Every finish of a client with a public address uses this budget, also one that then fails. All
-clients of one network (IPv4 /24, IPv6 /48) together may make 100 valid finishes per hour to each running instance: a
-finish uses this network budget only once its challenge and its attestation are valid, just before the account is
-created, and the next one answers 429 `RegistrationRateLimited` and leaves its challenge usable until it expires.
-Failing finishes of some clients therefore never use up the budget of the other clients of their network. The
+clients of one network (IPv4 /24, IPv6 /48) together may create 100 accounts per hour on each running instance: a
+finish uses this network budget only in the transaction that creates its account, after its challenge is used and its
+credential is saved. A finish that fails, also one with a valid attestation that answers 409 for a known credential
+or loses its challenge to a simultaneous finish, uses none. Once the budget is used up, the next finish answers 429
+`RegistrationRateLimited`, creates no account and leaves its challenge usable until it expires. Failing finishes of
+some clients therefore never use up the budget of the other clients of their network. The
 trade-off: ten clients of one network that each create 10 accounts per hour block further registrations from that
 network on that instance for the rest of the hour. A finish without a public client address is not limited. Each
 window tracks at most 100,000 clients or networks per instance; beyond that the least recently used one is dropped

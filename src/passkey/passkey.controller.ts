@@ -59,7 +59,7 @@ export class PasskeyController {
   @UseGuards(PasskeyConfiguredGuard)
   finishRegistration(@Req() request: Request, @Body() body: unknown) {
     // Before the service: every finish of a known client uses its client budget, also one that then fails. The budget
-    // its network shares is charged only once the challenge and the attestation are valid.
+    // its network shares is charged only by a finish that creates an account.
     const client = this.clientOf(request, 'register/finish', 'no registration limit applies');
     if (!client) {
       return this.passkeys.finishRegistration(body);
