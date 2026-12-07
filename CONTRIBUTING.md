@@ -256,8 +256,9 @@ and connection settings stay in environment variables. A new switch is a key of 
 sections, and all four files set it.
 
 Equal feature configuration does not make Staging equal to Production in every respect: networks and connections
-differ outside these files, for example the test networks: the sync service syncs `BitcoinTestnet4` and
-`BitcoinRegtest` on every environment but `prd` (`src/sync/bitcoin/bitcoin-config.ts`), and wallet-api answers
+differ outside these files, for example the test networks: the sync service may sync `BitcoinTestnet4` and
+`BitcoinRegtest` on every environment but `prd` (the list `ALLOWED` in `src/sync/bitcoin/bitcoin-config.ts`; which
+blockchains it syncs is set by `SYNC_BITCOIN_BLOCKCHAINS`), and wallet-api answers
 `BitcoinRegtest` only on `stg`, `dev`, and `loc` (`src/bitcoin/chain/chain-networks.ts`, README.md "Optional
 variables"). A test on Staging covers the feature configuration of Production, not its networks.
 
