@@ -158,6 +158,36 @@ describe('ElectrumConnection (Electrum mock)', () => {
     expect(headers).toEqual([100]);
   });
 
+  it('sends no further batch once the stop check answers true, and keeps the rest consistent', async () => {
+    connection.start();
+    await until(() => connection.connected);
+    const many = Array.from({ length: RESUBSCRIBE_BATCH + 5 }, (_, index) => `hash${index}`);
+    const sent = (method: string) => mock.calls.filter((call) => call.method === method).length;
+    let batches = 0;
+    const answer = await connection.subscribe(many, () => batches++ > 0);
+    expect(answer.size).toBe(RESUBSCRIBE_BATCH);
+    expect(sent('blockchain.scripthash.subscribe')).toBe(RESUBSCRIBE_BATCH);
+    expect(connection.subscribed).toBe(RESUBSCRIBE_BATCH);
+    expect(connection.isSubscribed(many[RESUBSCRIBE_BATCH])).toBe(false);
+    // The rest is still wanted: the next connect subscribes it.
+    await connection.stop();
+    connection.start();
+    await until(() => connection.connected && connection.subscribed === many.length);
+
+    mock.handlers['blockchain.scripthash.unsubscribe'] = () => true;
+    batches = 0;
+    await connection.unsubscribe(many, () => batches++ > 0);
+    expect(sent('blockchain.scripthash.unsubscribe')).toBe(RESUBSCRIBE_BATCH);
+    // The rest is no longer watched all the same, also after a reconnect.
+    expect(connection.subscribed).toBe(0);
+    await connection.stop();
+    const subscribed = sent('blockchain.scripthash.subscribe');
+    connection.start();
+    await until(() => connection.connected);
+    await connection.request('server.ping');
+    expect(sent('blockchain.scripthash.subscribe')).toBe(subscribed);
+  });
+
   it('only keeps subscriptions while disconnected, and subscribes them on connect', async () => {
     await expect(connection.subscribe(['aa'])).resolves.toEqual(new Map());
     await expect(connection.request('server.ping')).rejects.toThrow('BitcoinRegtest Electrum not connected');

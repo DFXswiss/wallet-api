@@ -15,7 +15,9 @@ import {
   REGISTRATIONS_PER_WINDOW,
   RegistrationLimiter,
 } from '../src/passkey/registration-limiter';
+import { QueryFailedError } from 'typeorm';
 import {
+  CHALLENGE_RETRY_AFTER_SECONDS,
   CHALLENGE_TTL_SECONDS,
   MAX_LIVE_AUTHENTICATE_CHALLENGES,
   MAX_LIVE_CHALLENGES_PER_CLIENT,
@@ -143,7 +145,10 @@ function memoryChallenges() {
   return {
     rows,
     evicted,
-    dataSource: { transaction: async (run: (m: typeof manager) => Promise<unknown>) => run(manager) },
+    repository,
+    dataSource: {
+      transaction: async (run: (m: typeof manager) => Promise<unknown>): Promise<unknown> => run(manager),
+    },
   };
 }
 
@@ -174,7 +179,7 @@ async function launch(store: ReturnType<typeof memoryChallenges>): Promise<INest
         useFactory: () =>
           new PasskeyService(
             credentials as any,
-            {} as any,
+            store.repository as any,
             relyingParty as any,
             {} as any,
             store.dataSource as any,
@@ -683,5 +688,65 @@ describe('per-session limit of POST revoke/begin', () => {
     expect(store.rows.filter((row) => row.walletAccountId === 'account-a')).toHaveLength(
       thieves.length * MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION + 2,
     );
+  });
+});
+
+describe('a busy challenge lock on the begin routes', () => {
+  let app: INestApplication;
+  const store = memoryChallenges();
+  const free = store.dataSource.transaction;
+  // Every transaction runs past its lock timeout, as Postgres answers it.
+  const busy = async (): Promise<unknown> => {
+    throw new QueryFailedError('SELECT pg_advisory_xact_lock($1::bigint)', [], { code: '55P03' } as any);
+  };
+
+  beforeAll(async () => {
+    app = await launch(store);
+  });
+
+  afterEach(() => {
+    store.dataSource.transaction = free;
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  async function begin(path: string, headers: Record<string, string>) {
+    const baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
+    const response = await fetch(`${baseUrl}/v1/wallet/${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: '{}',
+    });
+    return { status: response.status, retryAfter: response.headers.get('retry-after'), body: await response.json() };
+  }
+
+  it.each([
+    ['register/begin', { 'cf-connecting-ip': '81.2.69.30' }],
+    ['authenticate/begin', { 'cf-connecting-ip': '81.2.69.31' }],
+    ['revoke/begin', { authorization: 'Bearer account-busy', 'cf-connecting-ip': '81.2.69.32' }],
+  ])('answers 503 ChallengeLockBusy with Retry-After on %s', async (path, headers) => {
+    store.dataSource.transaction = busy;
+    await expect(begin(path, headers)).resolves.toEqual({
+      status: 503,
+      retryAfter: String(CHALLENGE_RETRY_AFTER_SECONDS),
+      body: { statusCode: 503, code: 'ChallengeLockBusy', message: 'ChallengeLockBusy' },
+    });
+  });
+
+  it('answers 429 without Retry-After to a client at its limit, before any lock is waited for', async () => {
+    const client = { 'cf-connecting-ip': '81.2.69.33' };
+    for (let index = 0; index < MAX_LIVE_CHALLENGES_PER_CLIENT; index += 1) {
+      await expect(begin('authenticate/begin', client)).resolves.toMatchObject({ status: 200 });
+    }
+    // Were the transaction reached, it would answer 503; the client limit answers first.
+    store.dataSource.transaction = busy;
+    await expect(begin('register/begin', client)).resolves.toEqual({ status: 429, retryAfter: null, body: limited });
+    await expect(begin('authenticate/begin', client)).resolves.toEqual({
+      status: 429,
+      retryAfter: null,
+      body: limited,
+    });
   });
 });

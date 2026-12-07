@@ -121,6 +121,15 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
     ]);
   });
 
+  it('answers which packages may still be signed or published', async () => {
+    const db = new RecordingDb(() => [{ id: 's1' }]);
+    await expect(new SparkSyncStore(db).pendingPackages(['s1', 's2'])).resolves.toEqual(new Set(['s1']));
+    expect(db.calls[0]).toEqual({
+      sql: expect.stringContaining(`"status" IN ('prepared', 'signed') AND "expires_at" > now()`),
+      params: [['s1', 's2']],
+    });
+  });
+
   it('claims a signed send for its publish only once', async () => {
     let claimed = false;
     const db = new RecordingDb(() => {

@@ -29,7 +29,10 @@ export type SparkSyncConfig =
       loginSignTimeoutMs: number;
       /** How long a prepared send package may be signed and published. */
       packageLifetimeMs: number;
-      /** A receive or send request that finds no live session for this long fails with `no-session`. */
+      /**
+       * A receive or send request that no open wallet takes up for this long fails with `no-session`, also while its
+       * session is live and its wallet waits for an instance (`maxOpenWallets`).
+       */
       requestTimeoutMs: number;
       /** How many wallets may open at the same time (building the SDK instance; the device's login waits outside). */
       maxParallelOpens: number;
