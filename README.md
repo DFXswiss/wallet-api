@@ -149,6 +149,24 @@ the sync service resolves them through `external_lookup` (step 7b). Until then e
 stay in the database and are listed again when their family is switched on. `GET /v1/wallet/prices`,
 `GET /v1/wallet/prices/btc/history`, and `GET /v1/wallet/lists/:id` do not belong to a family.
 
+### Features
+
+A feature that is deployed before it is released has a switch of its own in each environment file,
+`walletFeatures` (src/config/wallet-features.ts). Every file must set every feature to `true` or `false`; a missing
+switch, another value, or an unknown feature stops boot. While a feature is off, its routes answer 403
+`WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
+else behaves as without the feature. `GET /v1/wallet/config` does not list the features.
+
+| Environment (`ENVIRONMENT`) | `portfolioHistory` |
+| --------------------------- | ------------------ |
+| `prd`                       | `false`            |
+| `stg`                       | `false`            |
+| `dev`                       | `true`             |
+| `loc`                       | `true`             |
+
+- `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history` (section "Portfolio"), and
+  the portfolio job of the sync service, which does not run while the switch is off.
+
 ## Spark
 
 The Breez SDK runs in the sync service; the device only signs ([docs/spark-spike.md](docs/spark-spike.md)). These
@@ -868,6 +886,125 @@ Errors:
 - 422 `BroadcastRejected`, 502 `BroadcastFailed`: see above.
 - 503 `SpendLockBusy` (with `Retry-After: 5`): the spend lock of the blockchain was not free within 5 seconds; nothing
   was queued.
+
+## Portfolio
+
+The total value of all wallets and assets of the account, and its history for the chart, ready when the wallet opens.
+The sync service computes the series in advance and keeps them current in the background (docs/sync-service.md,
+"Portfolio"); these routes answer the stored rows of the session's account from one read-only snapshot. Opening the
+view or changing the period asks nothing outside the database and computes no series. Both routes need a session and
+belong to the feature `portfolioHistory` (section "Features"): while it is off they answer 403
+`WalletFeatureDisabled` before any other work.
+
+What is covered today: BTC on every Bitcoin blockchain on which the account registered a descriptor or asked for an
+address (`account`, `balance-history`, `prepare`): the addresses of its descriptors (without the addresses another
+account owns, as in `account`) and the addresses it asked for that have not expired, each address once. A transaction
+between two of these addresses counts once, with its fee. Each asset of each source is one holding (`assetId`, the key
+of the asset registry, and `source`, `chain` today); a further asset or source adds holdings, never a second count of
+the same wallet.
+
+### `GET portfolio`
+
+`GET /v1/wallet/portfolio?currency=chf|eur|usd`. Response 200:
+
+```json
+{
+  "currency": "chf",
+  "state": "synced",
+  "syncedAt": "2026-12-07T12:00:00.000Z",
+  "pricesSyncedAt": "2026-12-07T11:59:40.000Z",
+  "pricesStale": false,
+  "testValue": false,
+  "total": 1234.56,
+  "assets": [
+    {
+      "assetId": "Bitcoin:BTC",
+      "source": "chain",
+      "balance": "150000",
+      "value": 1234.56,
+      "state": "synced",
+      "testValue": false
+    }
+  ]
+}
+```
+
+- `balance` is in the smallest unit of the asset (sats for BTC) as a decimal string: confirmed plus unconfirmed, like
+  `balance.total` of `account`. `value` is that balance at the current price of `currency`, rounded to 2 decimals.
+- `total` is the sum of the values of all assets. It is `null` while the value of one of them is not known (a wallet
+  that syncs, an asset without price), never a sum that leaves an asset out. An account without any wallet answers
+  `total` 0 and no assets.
+- `pricesSyncedAt` is when the sync service wrote the current price of `currency`; `pricesStale` is `true` once it is
+  older than 60 seconds (as `GET prices`). The values are still answered.
+- `testValue` (per asset, and at the top when any asset has it) marks a test network (`BitcoinTestnet4`,
+  `BitcoinRegtest`): its coins are valued with the BTC mainnet price, as in `balance-history`.
+
+### `GET portfolio/history`
+
+`GET /v1/wallet/portfolio/history?currency=chf|eur|usd&period=1d|1w|1m|1y|all`. Response 200:
+
+```json
+{
+  "currency": "chf",
+  "period": "1w",
+  "state": "synced",
+  "syncedAt": "2026-12-07T12:00:00.000Z",
+  "pricesSyncedAt": "2026-12-07T11:55:00.000Z",
+  "pricesStale": false,
+  "testValue": false,
+  "points": [{ "time": 1765065600, "value": 1100.5 }]
+}
+```
+
+- `points[]`: at most 120, oldest first. `time` is Unix seconds, `value` the total of all assets at that time, valued
+  at the price of that time from the price series of the same currency and period (as `balance-history`), rounded to 2
+  decimals, or `null` while it is not known. The points lie on a fixed grid: every 15 minutes for `1d`, 2 hours for
+  `1w`, 8 hours for `1m`, 4 days for `1y`, and for `all` from the oldest transaction of the account on, every day or a
+  power of two days so that at most 119 steps fit. The last point is the time of the last computation, with the current
+  balance (unconfirmed included); the step points before it have the confirmed balance at their time.
+- `pricesSyncedAt` and `pricesStale` are of the price series of `currency` and `period`, with the limits of "BTC price
+  history".
+- An account without any wallet answers no points.
+
+### States and the initial synchronization
+
+`state` of the answer and of each asset:
+
+| `state`   | When                                                                                                                                                                                                                                                                                                       | What the routes answer                                                                                                                                         |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `syncing` | The initial synchronization of a wallet is not finished: a descriptor not yet scanned to its gap limit, an address not synced, an address the account asked for that was not synced since its first request (also after an expired request starts again), or a wallet the sync service has not computed yet | The asset's `balance` and `value` are `null`; `total` is `null` and every point's `value` is `null`. The other assets keep their values. Never a confirmed 0. |
+| `stale`   | The data is known, but the sync service is behind: it has not looked at the account within 2 minutes, the chain tip was not confirmed within the last minute or the index is more than 2 blocks behind its node, or a confirmed transaction has no block time yet                                          | The last computed values, with `syncedAt`.                                                                                                                     |
+| `synced`  | Otherwise                                                                                                                                                                                                                                                                                                  | The values.                                                                                                                                                    |
+
+The answer is `syncing` when any asset syncs, else `stale` when any asset is stale or the account was not looked at in
+time, else `synced`. `syncedAt` is when the sync service last found the stored portfolio current, `null` before its
+first computation of the account.
+
+- **A new wallet.** Registering a descriptor or asking for an address writes only the request rows, as before; the
+  routes never wait for the sync. The sync service syncs the addresses (their order on probation, docs/sync-service.md),
+  then computes the portfolio in its next run. Until then the routes see that the account's wallets differ from the
+  wallets the stored data was computed from, and answer `syncing` with `total` and all point values `null`.
+- **A late transaction.** A transaction that the sync service learns of after its block (its address is read again) is
+  counted from its block time: the stored points from that time on are written again, the earlier ones stay.
+- **A reorg.** The sync service rolls the chain data back to the fork point (the transactions above it become
+  unconfirmed) and reads the affected addresses again. A new tip changes the inputs of every account, so the next
+  portfolio run (by default within 30 seconds) computes the account again and writes the points from the first changed
+  block time on; until then the routes answer the last computation. An address that is not synced again yet makes its
+  asset `syncing`.
+
+Each wallet account may send 60 requests per minute to the two routes together (a sliding window per instance, as for
+`account`); the next one answers 429 `PortfolioRateLimited`. The checks run in this order: the feature switch, the
+session, the budget, `currency`, `period`, then the stored price. Errors:
+
+- 401 `SessionRequired`, `SessionInvalid`: as for every route with a session.
+- 400 `CurrencyInvalid`: `currency` is not exactly `chf`, `eur`, or `usd`.
+- 400 `PeriodInvalid` (history): `period` is not exactly `1d`, `1w`, `1m`, `1y`, or `all`.
+- 403 `WalletFeatureDisabled`: the feature `portfolioHistory` is off in this environment.
+- 429 `PortfolioRateLimited`: the account sent 60 requests in the last minute to this instance.
+- 503 `PricesNotSynced`: the current price (`portfolio`) or the price series of the currency and period (`history`)
+  is not in the database yet.
+
+`POST balance-history` and `POST account` are unchanged.
 
 ## Spark addresses
 

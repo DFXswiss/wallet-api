@@ -1,0 +1,219 @@
+import { MAX_PORTFOLIO_POINTS, PORTFOLIO_PERIODS, isPortfolioPeriod } from '../../src/portfolio/portfolio-model';
+import {
+  HoldingInput,
+  PortfolioPrices,
+  computePortfolio,
+  fiatValue,
+  periodTimes,
+  quoteKey,
+  seriesKey,
+} from '../../src/sync/portfolio/portfolio-series';
+
+const DAY = 24 * 60 * 60;
+// A time on no step boundary, so the current point is a point of its own.
+const NOW = 1_800_000_123;
+
+const btc = (data: HoldingInput['data'], overrides: Partial<HoldingInput> = {}): HoldingInput => ({
+  assetId: 'Bitcoin:BTC',
+  source: 'chain',
+  decimals: 8,
+  testValue: false,
+  priceAsset: 'btc',
+  data,
+  ...overrides,
+});
+
+/** One price per currency and period, and a current price, all of `price`, except `missing`. */
+function prices(price: number, missing: string[] = []): PortfolioPrices {
+  const quotes = new Map<string, number>();
+  const series = new Map<string, { time: number; price: number }[]>();
+  for (const currency of ['chf', 'eur', 'usd'] as const) {
+    if (!missing.includes(quoteKey('btc', currency))) {
+      quotes.set(quoteKey('btc', currency), price);
+    }
+    for (const period of PORTFOLIO_PERIODS) {
+      if (!missing.includes(seriesKey('btc', currency, period))) {
+        series.set(seriesKey('btc', currency, period), [{ time: NOW - 400 * DAY, price }]);
+      }
+    }
+  }
+  return { quotes, series };
+}
+
+describe('periodTimes', () => {
+  it.each([
+    ['1d', 96, 900],
+    ['1w', 84, 7200],
+    ['1m', 90, 28_800],
+    ['1y', 92, 4 * DAY],
+  ] as const)('stores the steps of %s within the period and the current point', (period, steps, step) => {
+    const times = periodTimes(period, NOW, null);
+    expect(times).toHaveLength(steps + 1);
+    expect(times[times.length - 1]).toBe(NOW);
+    expect(times.slice(0, -1).every((time) => time % step === 0)).toBe(true);
+    expect(times[0]).toBeGreaterThan(NOW - ({ '1d': 1, '1w': 7, '1m': 30, '1y': 365 }[period] as number) * DAY);
+    expect(times.length).toBeLessThanOrEqual(MAX_PORTFOLIO_POINTS);
+  });
+
+  it('has no step point at now itself', () => {
+    const now = 1_800_000_000; // a multiple of 900
+    const times = periodTimes('1d', now, null);
+    expect(times.filter((time) => time === now)).toHaveLength(1);
+    expect(times).toHaveLength(96);
+  });
+
+  it('answers only the current point of all without any transaction or with one in the future', () => {
+    expect(periodTimes('all', NOW, null)).toEqual([NOW]);
+    expect(periodTimes('all', NOW, NOW + 10)).toEqual([NOW]);
+  });
+
+  it('doubles the step of all until the whole history fits', () => {
+    const short = periodTimes('all', NOW, NOW - 10 * DAY);
+    expect(short[0] % DAY).toBe(0);
+    expect(short[0]).toBeLessThanOrEqual(NOW - 10 * DAY);
+    expect(short).toHaveLength(12);
+    const long = periodTimes('all', NOW, NOW - 3000 * DAY);
+    expect(long.length).toBeLessThanOrEqual(MAX_PORTFOLIO_POINTS);
+    expect(long[1] - long[0]).toBe(32 * DAY);
+    expect(long[0]).toBeLessThanOrEqual(NOW - 3000 * DAY);
+  });
+});
+
+describe('fiatValue', () => {
+  it('values smallest units at a price, rounded to 2 decimals', () => {
+    expect(fiatValue(150_000_000n, 8, 60_000)).toBe(90_000);
+    expect(fiatValue(1n, 8, 60_000)).toBe(0);
+    expect(fiatValue(12_345n, 2, 1)).toBe(123.45);
+  });
+});
+
+describe('isPortfolioPeriod', () => {
+  it('knows the chart periods only', () => {
+    expect(isPortfolioPeriod('1w')).toBe(true);
+    expect(isPortfolioPeriod('2w')).toBe(false);
+    expect(isPortfolioPeriod(1)).toBe(false);
+  });
+});
+
+describe('computePortfolio', () => {
+  it('reconstructs the balance over time from the ledger and values it with the stored prices', () => {
+    const ledger = [
+      { time: NOW - 3 * DAY, amount: 200_000_000n },
+      { time: NOW - DAY / 2, amount: -50_000_000n },
+    ];
+    const portfolio = computePortfolio(
+      [btc({ balance: 160_000_000n, ledger, complete: true })],
+      prices(50_000),
+      NOW,
+    );
+    const [holding] = portfolio.holdings;
+    expect(holding).toMatchObject({ assetId: 'Bitcoin:BTC', source: 'chain', state: 'synced', balance: 160_000_000n });
+    expect(holding.values).toEqual({ chf: 80_000, eur: 80_000, usd: 80_000 });
+    expect(portfolio.totals).toEqual({ chf: 80_000, eur: 80_000, usd: 80_000 });
+
+    const week = holding.points['1w'];
+    // Before the first transaction 0, between the two 2 BTC, after the spend 1.5 BTC, now the current balance with the
+    // unconfirmed part.
+    expect(week[0].balance).toBe(0n);
+    expect(week.find((point) => point.time > NOW - 3 * DAY)?.balance).toBe(200_000_000n);
+    expect(week[week.length - 2].balance).toBe(150_000_000n);
+    expect(week[week.length - 1]).toEqual({
+      time: NOW,
+      balance: 160_000_000n,
+      values: { chf: 80_000, eur: 80_000, usd: 80_000 },
+    });
+    expect(portfolio.totalPoints['1w'].map((point) => point.time)).toEqual(week.map((point) => point.time));
+    expect(portfolio.totalPoints['1w'][week.length - 2].values.chf).toBe(75_000);
+    // `all` starts at the first transaction.
+    expect(holding.points.all[0].time).toBeLessThanOrEqual(NOW - 3 * DAY);
+    expect(holding.points.all[0].balance).toBe(0n);
+  });
+
+  it('shows a spend dated before its funding as 0, never negative', () => {
+    const portfolio = computePortfolio(
+      [
+        btc({
+          balance: 0n,
+          ledger: [
+            { time: NOW - 2 * DAY, amount: -100n },
+            { time: NOW - DAY, amount: 100n },
+          ],
+          complete: true,
+        }),
+      ],
+      prices(1),
+      NOW,
+    );
+    expect(portfolio.holdings[0].points['1w'].every((point) => point.balance >= 0n)).toBe(true);
+    expect(computePortfolio([btc({ balance: -5n, ledger: [], complete: true })], prices(1), NOW).holdings[0].points['1d'].at(-1)?.balance).toBe(0n);
+  });
+
+  it('never answers a holding that syncs as 0: its balance, values, and every total are null', () => {
+    const portfolio = computePortfolio(
+      [btc({ balance: 100_000_000n, ledger: [{ time: NOW - DAY, amount: 100_000_000n }], complete: true }), btc(null, { assetId: 'BitcoinTestnet4:BTC', testValue: true })],
+      prices(10),
+      NOW,
+    );
+    const syncing = portfolio.holdings[1];
+    expect(syncing).toMatchObject({ state: 'syncing', balance: null, testValue: true });
+    expect(syncing.values).toEqual({ chf: null, eur: null, usd: null });
+    expect(Object.values(syncing.points).every((points) => points.length === 0)).toBe(true);
+    expect(portfolio.totals).toEqual({ chf: null, eur: null, usd: null });
+    for (const period of PORTFOLIO_PERIODS) {
+      expect(portfolio.totalPoints[period].every((point) => point.values.chf === null)).toBe(true);
+    }
+    // The synced holding keeps its own values.
+    expect(portfolio.holdings[0].values.chf).toBe(10);
+  });
+
+  it('marks a holding whose source is behind as stale and still values it', () => {
+    const [holding] = computePortfolio([btc({ balance: 1n, ledger: [], complete: false })], prices(1), NOW).holdings;
+    expect(holding.state).toBe('stale');
+    expect(holding.balance).toBe(1n);
+  });
+
+  it('leaves a value null where its price is not stored, and so the total', () => {
+    const portfolio = computePortfolio(
+      [btc({ balance: 100_000_000n, ledger: [], complete: true })],
+      prices(7, [quoteKey('btc', 'eur'), seriesKey('btc', 'usd', '1d')]),
+      NOW,
+    );
+    expect(portfolio.holdings[0].values).toEqual({ chf: 7, eur: null, usd: 7 });
+    expect(portfolio.totals).toEqual({ chf: 7, eur: null, usd: 7 });
+    expect(portfolio.totalPoints['1d'].at(-1)?.values).toEqual({ chf: 7, eur: 7, usd: null });
+    expect(portfolio.totalPoints['1w'].at(-1)?.values).toEqual({ chf: 7, eur: 7, usd: 7 });
+  });
+
+  it('leaves an asset without price unvalued', () => {
+    const portfolio = computePortfolio(
+      [btc({ balance: 5n, ledger: [], complete: true }, { priceAsset: null })],
+      prices(7),
+      NOW,
+    );
+    expect(portfolio.holdings[0].values).toEqual({ chf: null, eur: null, usd: null });
+    expect(portfolio.holdings[0].points['1d'].at(-1)?.values.chf).toBeNull();
+  });
+
+  it('sums the holdings at the same times and is 0 without any holding', () => {
+    const portfolio = computePortfolio(
+      [
+        btc({ balance: 100_000_000n, ledger: [{ time: NOW - 2 * DAY, amount: 100_000_000n }], complete: true }),
+        btc(
+          { balance: 50_000_000n, ledger: [{ time: NOW - 20 * DAY, amount: 50_000_000n }], complete: true },
+          { assetId: 'BitcoinTestnet4:BTC', testValue: true },
+        ),
+      ],
+      prices(0.06),
+      NOW,
+    );
+    expect(portfolio.totals.chf).toBe(0.09);
+    // Both holdings share the times of `all`, which start at the older transaction.
+    expect(portfolio.holdings[0].points.all.map((point) => point.time)).toEqual(
+      portfolio.holdings[1].points.all.map((point) => point.time),
+    );
+    expect(portfolio.holdings[0].points.all[0].time).toBeLessThanOrEqual(NOW - 20 * DAY);
+    const empty = computePortfolio([], prices(1), NOW);
+    expect(empty.totals).toEqual({ chf: 0, eur: 0, usd: 0 });
+    expect(empty.totalPoints.all).toEqual([{ time: NOW, values: { chf: 0, eur: 0, usd: 0 } }]);
+  });
+});
