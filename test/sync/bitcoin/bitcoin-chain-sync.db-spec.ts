@@ -1890,13 +1890,14 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         const timedOut = mock.calls.findIndex(
           (call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === hashOf(0, 0),
         );
-        expect(mock.calls.slice(timedOut + 1).filter((call) => call.method.startsWith('blockchain.scripthash'))).toEqual(
-          [],
-        );
         expect(
-          await source.query(`SELECT "address" FROM "btc_watched_address" WHERE "status" = 'error' AND "address" <> $1`, [
-            account.address(0, 0),
-          ]),
+          mock.calls.slice(timedOut + 1).filter((call) => call.method.startsWith('blockchain.scripthash')),
+        ).toEqual([]);
+        expect(
+          await source.query(
+            `SELECT "address" FROM "btc_watched_address" WHERE "status" = 'error' AND "address" <> $1`,
+            [account.address(0, 0)],
+          ),
         ).toEqual([]);
         expect(await watched(account.address(1, 2))).not.toMatchObject({ status: 'error' });
         // No further gap round in this run: the used address triggered the next run, which extends the gap and reads the
@@ -1906,9 +1907,10 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         await idle();
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         expect(
-          await source.query(`SELECT "address" FROM "btc_watched_address" WHERE "status" = 'error' AND "address" <> $1`, [
-            account.address(0, 0),
-          ]),
+          await source.query(
+            `SELECT "address" FROM "btc_watched_address" WHERE "status" = 'error' AND "address" <> $1`,
+            [account.address(0, 0)],
+          ),
         ).toEqual([]);
         expect(await watched(account.address(1, 2))).toMatchObject({ status: 'synced', failed_attempts: 0 });
         expect(await watched(account.address(0, GAP))).toBeDefined();
