@@ -273,8 +273,11 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
   close), and in any case after 5 minutes open, then also with work going on: the close waits for the work that runs,
   and queued requests stay in their tables for the next open. A prepare that runs, and a package the wallet prepared,
   hold it until the package is published or expires, also past the 5 minutes, so a send the device signs in time is
-  published; once the lease is over and accounts wait, no further prepare starts, also none queued before (the send
-  stays requested for the next open). A prepare whose wallet closed meanwhile (its session ended) stores no package. An
+  published. When too few wallets can close for the accounts that wait, wallets past their lease that a prepare or
+  package holds are picked as well, those open longest first; a picked wallet starts no further prepare, also none
+  queued before (the send stays requested for the next open), and closes once its package is published or expired.
+  Wallets that no waiting account needs go on preparing, also past their lease. A prepare whose wallet closed
+  meanwhile (its session ended) stores no package. An
   account that starts to wait gets an instance once the accounts that waited before it have theirs: while no more
   accounts wait than `SPARK_MAX_OPEN_WALLETS`, within about 5 minutes plus two runs of `spark.sessions`, or up to one
   prepare and one package lifetime (`SPARK_PACKAGE_LIFETIME_SECONDS`) longer when a prepare runs at the end of a lease,

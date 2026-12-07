@@ -189,9 +189,9 @@ export type SparkWalletsDependencies = {
  * account is due, never its place among the waiting.
  *
  * An instance is a lease, not held for the life of a session: while accounts wait for one, the wallets whose lease is
- * over are closed (see `endLeases`) and their accounts wait again, behind those that waited before them. So live
- * sessions of other accounts cannot keep a wallet closed for longer than about SPARK_WALLET_LEASE_MS (plus one prepare
- * and one package lifetime when a prepare runs at the end of the lease).
+ * over are closed (see `leaseEnds`), as many as the waiting accounts need, and their accounts wait again, behind those
+ * that waited before them. So live sessions of other accounts cannot keep a wallet closed for longer than about
+ * SPARK_WALLET_LEASE_MS (plus one prepare and one package lifetime when a prepare runs at the end of the lease).
  */
 export class SparkWallets {
   private readonly wallets = new Map<string, Wallet>();
@@ -298,7 +298,7 @@ export class SparkWallets {
     for (const [index, session] of due.entries()) {
       if (this.wallets.size >= this.deps.config.maxOpenWallets) {
         this.deps.log.warn('spark wallet limit reached', { waiting: due.length - index });
-        this.endLeases(due.length - index, now);
+        this.endLeases(now);
         return;
       }
       this.waitingSince.delete(session.accountId);
@@ -319,28 +319,38 @@ export class SparkWallets {
   }
 
   /**
-   * Frees instances for `waiting` accounts that found none: closes as many open wallets whose lease is over as are
-   * needed beyond the wallets that are closing already, those open longest first. A lease is over once the wallet has
-   * had no work queued or running since `heldUntil` (a sync does not extend `heldUntil`, but one that is queued or
-   * running postpones the close), or once it has been open for the longest lease, then also with work going on. Never
-   * while a prepare runs or a package the wallet prepared is unpublished and unexpired: the device may still sign it,
-   * and only the open wallet publishes it (`prepare` does not start once the lease is over while others wait, so this
-   * holds a wallet past its lease at most for the one prepare that ran at its end and that package's lifetime). A prepare whose wallet
-   * is no longer open stores no package (`prepare`). The close waits for the work that runs; queued work does not run and
-   * stays in its table for the next open. The account is due again in the next run and waits behind the accounts that
-   * waited before it.
+   * The open wallets whose lease ends for the accounts that wait for an instance (`waitingSince`): as many as they need
+   * beyond the wallets that are closing already, those open longest first. First the wallets that can close (`close`):
+   * no work queued or running since `heldUntil` (a sync does not extend `heldUntil`, but one that is queued or running
+   * postpones the close), or open for the longest lease, then also with work going on. A wallet is never closed while
+   * a prepare runs or a package it prepared is unpublished and unexpired: the device may still sign it, and only the
+   * open wallet publishes it. If those are not enough, wallets past their lease that such a package holds are picked as
+   * well (`held`): they start no further prepare (`prepare`) and close once the package is published or expired. Every
+   * other open wallet, also past its lease, goes on as before.
    */
-  private endLeases(waiting: number, now: number): void {
+  private leaseEnds(now: number): { close: Wallet[]; held: Wallet[] } {
     const closing = [...this.wallets.values()].filter((wallet) => wallet.state === 'closing').length;
-    const over = this.openWallets()
+    const needed = Math.max(0, this.waitingSince.size - closing);
+    const open = this.openWallets().sort((a, b) => a.openedAt - b.openedAt);
+    const leaseOver = (wallet: Wallet) => now - wallet.openedAt >= this.leaseMs;
+    const holds = (wallet: Wallet) =>
+      wallet.preparing > 0 || [...wallet.packages.values()].some((expiresAt) => expiresAt > now);
+    const close = open
       .filter(
-        (wallet) =>
-          wallet.preparing === 0 &&
-          ![...wallet.packages.values()].some((expiresAt) => expiresAt > now) &&
-          (now - wallet.openedAt >= this.leaseMs || (wallet.queued.size === 0 && now >= wallet.heldUntil)),
+        (wallet) => !holds(wallet) && (leaseOver(wallet) || (wallet.queued.size === 0 && now >= wallet.heldUntil)),
       )
-      .sort((a, b) => a.openedAt - b.openedAt);
-    for (const wallet of over.slice(0, Math.max(0, waiting - closing))) {
+      .slice(0, needed);
+    const held = open.filter((wallet) => holds(wallet) && leaseOver(wallet)).slice(0, needed - close.length);
+    return { close, held };
+  }
+
+  /**
+   * Frees instances for the accounts that found none (`leaseEnds`). The close waits for the work that runs; queued work
+   * does not run and stays in its table for the next open. The account is due again in the next run and waits behind
+   * the accounts that waited before it.
+   */
+  private endLeases(now: number): void {
+    for (const wallet of this.leaseEnds(now).close) {
       this.deps.log.info('spark wallet lease ended', { account: wallet.accountId });
       this.close(wallet);
     }
@@ -648,12 +658,14 @@ export class SparkWallets {
   /**
    * Prepares a send package and stores it for the device to sign. While it runs, the wallet is held (`preparing`); a
    * wallet that is no longer open by the time the package is built (its session ended) stores nothing: no open wallet
-   * would publish it, and the send stays requested. While accounts wait for an instance, a prepare does not start once
-   * the wallet's lease is over, checked when the prepare starts (not when it was queued), so prepares queued one after
-   * another cannot hold the wallet past its lease: the send stays requested.
+   * would publish it, and the send stays requested. A prepare does not start on a wallet whose lease ends for a waiting
+   * account (`leaseEnds`), checked when the prepare starts (not when it was queued), so prepares queued one after
+   * another cannot hold such a wallet past its lease: the send stays requested. Other wallets past their lease, which
+   * no waiting account needs, go on preparing.
    */
   private async prepare(wallet: Wallet, request: SendRequest, sdk: SdkInstance): Promise<void> {
-    if (this.waitingSince.size > 0 && this.now() - wallet.openedAt >= this.leaseMs) {
+    const ends = this.leaseEnds(this.now());
+    if (ends.close.includes(wallet) || ends.held.includes(wallet)) {
       return;
     }
     wallet.preparing++;

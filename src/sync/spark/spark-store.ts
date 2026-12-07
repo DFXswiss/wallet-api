@@ -298,8 +298,9 @@ export class SparkSyncStore {
 
   /**
    * Closes what can no longer go on: prepared or signed packages past their lifetime (`expired`; a signed one was not
-   * claimed for its publish in time), and receive and send requests that found no live session within
-   * `requestTimeoutMs` (`failed`, `no-session`).
+   * claimed for its publish in time), and receive and send requests that no open wallet took up within
+   * `requestTimeoutMs` (`failed`, `no-session`), also while their session is live and the wallet waits for an instance
+   * (`maxOpenWallets`).
    */
   async expireRequests(requestTimeoutMs: number): Promise<void> {
     await this.db.query(

@@ -965,6 +965,69 @@ describe('SparkWallets instance leases', () => {
     expect(store.prepareSend).toHaveBeenCalledTimes(1);
   });
 
+  it('starts no prepare queued on a wallet picked to close, also when the prepare before it failed', async () => {
+    const context = pool(2, 1);
+    const { sessions, store, sdks, clock, run } = context;
+    const holder = sessions[0].accountId;
+    const sends = sendTable(context);
+    store.openReceives.mockImplementation(async (accounts: string[]) =>
+      accounts
+        .filter((accountId) => accountId === holder)
+        .map((accountId) => ({
+          id: `${accountId}-${clock.now}`,
+          accountId,
+          method: 'sparkAddress',
+          amountSats: null,
+          description: null,
+        })),
+    );
+    await run();
+    for (let index = 1; index < LEASE_RUNS - 4; index++) {
+      await run();
+    }
+    // At 295 s two sends are requested; the first prepare fails after 30 s and leaves no package behind.
+    sdks.get(identity(0))?.prepareSendPayment.mockImplementationOnce(async () => {
+      clock.now += 30_000;
+      throw new Error('Insufficient funds');
+    });
+    store.failSend.mockImplementation(async (id: string) =>
+      sends.open.splice(0, sends.open.length, ...sends.open.filter((request) => request.id !== id)),
+    );
+    sends.open.push(sends.request('s1', holder), sends.request('s2', holder));
+    await run();
+    expect(store.failSend).toHaveBeenCalledWith('s1', 'insufficient-funds');
+    expect(sdks.get(identity(0))?.prepareSendPayment).toHaveBeenCalledTimes(1);
+    expect(sends.open.map((request) => request.id)).toEqual(['s2']);
+  });
+
+  // Fourth review of #82: a prepare was skipped on every wallet past its lease while any account waited, though only
+  // as many wallets close as the waiting accounts need; the others kept their instance and their sends expired.
+  it('lets wallets past their lease that no waiting account needs go on preparing', async () => {
+    const context = pool(4, 3);
+    const { wallets, sessions, store, run } = context;
+    const [first, second, third, victim] = sessions.map((session) => session.accountId);
+    const sends = sendTable(context);
+    await run();
+    expect(wallets.openAccounts).toEqual([first, second, third]);
+    // Each holder prepares a send after 50 s and never signs it: the packages hold all three wallets past their lease.
+    for (let index = 1; index < 10; index++) {
+      await run();
+    }
+    sends.open.push(sends.request('p1', first), sends.request('p2', second), sends.request('p3', third));
+    await run();
+    while (context.clock.now - NOW < 320_000) {
+      await run();
+    }
+    // Past the lease, one account waits: only the wallet open longest is picked; the others still prepare.
+    sends.open.push(sends.request('s1', first), sends.request('s3', third));
+    await run();
+    expect(store.prepareSend.mock.calls.map((call) => call[0])).toEqual(['p1', 'p2', 'p3', 's3']);
+    expect(sends.open.map((request) => request.id)).toEqual(['s1']);
+    // The packages still hold all three wallets, so the account still waits.
+    expect(wallets.openAccounts).toEqual([first, second, third]);
+    expect(wallets.openAccounts).not.toContain(victim);
+  });
+
   it('stores no package when the session ended while the prepare ran; the send stays requested', async () => {
     const context = pool(1, 1);
     const { wallets, sessions, store, sdks, clock, run } = context;
