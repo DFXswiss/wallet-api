@@ -295,42 +295,100 @@ describe('the central asset registry', () => {
         ("id", "network_id", "symbol", "name", "decimals", "type", "contract_address", "send", "receive", "sort_order")
         VALUES ${values}`);
 
+    // Each row breaks exactly one rule, and the test names the constraint that must refuse it.
     it.each([
       [
         'an id that is not <network>:<symbol>',
         `('Bitcoin:XBT', 'Bitcoin', 'BTC2', 'X', 8, 'token', '0x1', true, true, 1)`,
+        'wallet_asset_id_is_network_and_symbol',
       ],
-      ['a token without contract address', `('Ethereum:TST', 'Ethereum', 'TST', 'T', 6, 'token', NULL, true, true, 1)`],
       [
-        'a native coin with contract address',
-        `('Ethereum:ET2', 'Ethereum', 'ET2', 'T', 18, 'native', '0x1', true, true, 1)`,
+        'a token without contract address',
+        `('Ethereum:TST', 'Ethereum', 'TST', 'T', 6, 'token', NULL, true, true, 1)`,
+        'wallet_asset_contract_only_for_tokens',
       ],
-      ['a second native coin', `('Bitcoin:SAT', 'Bitcoin', 'SAT', 'Sat', 0, 'native', NULL, true, true, 1)`],
-      ['an unknown network', `('Litecoin:LTC', 'Litecoin', 'LTC', 'Litecoin', 8, 'native', NULL, true, true, 1)`],
-      ['a symbol with a colon', `('Ethereum:A:B', 'Ethereum', 'A:B', 'T', 6, 'token', '0x2', true, true, 1)`],
-      ['an unknown type', `('Ethereum:NFT', 'Ethereum', 'NFT', 'T', 0, 'nft', '0x3', true, true, 1)`],
-      ['negative decimals', `('Ethereum:NEG', 'Ethereum', 'NEG', 'T', -1, 'token', '0x4', true, true, 1)`],
+      [
+        'a second native coin',
+        `('Bitcoin:SAT', 'Bitcoin', 'SAT', 'Sat', 0, 'native', NULL, true, true, 1)`,
+        'wallet_asset_one_native_per_network',
+      ],
+      [
+        'an unknown network',
+        `('Litecoin:LTC', 'Litecoin', 'LTC', 'Litecoin', 8, 'native', NULL, true, true, 1)`,
+        'wallet_asset_network_id_fkey',
+      ],
+      [
+        'a symbol with a colon',
+        `('Ethereum:A:B', 'Ethereum', 'A:B', 'T', 6, 'token', '0x2', true, true, 1)`,
+        'wallet_asset_symbol_check',
+      ],
+      [
+        'an unknown type',
+        `('Ethereum:NFT', 'Ethereum', 'NFT', 'T', 0, 'nft', NULL, true, true, 1)`,
+        'wallet_asset_type_check',
+      ],
+      [
+        'negative decimals',
+        `('Ethereum:NEG', 'Ethereum', 'NEG', 'T', -1, 'token', '0x4', true, true, 1)`,
+        'wallet_asset_decimals_check',
+      ],
       [
         'a contract listed twice',
         `('Ethereum:AAA', 'Ethereum', 'AAA', 'A', 6, 'token', '0x5', true, true, 1),
          ('Ethereum:BBB', 'Ethereum', 'BBB', 'B', 6, 'token', '0x5', true, true, 2)`,
+        'wallet_asset_contract_unique',
       ],
       [
         'a contract listed twice in another case',
         `('Ethereum:CCC', 'Ethereum', 'CCC', 'C', 6, 'token', '0xaBcD', true, true, 1),
          ('Ethereum:DDD', 'Ethereum', 'DDD', 'D', 6, 'token', '0xAbCd', true, true, 2)`,
+        'wallet_asset_contract_unique',
       ],
-    ])('refuses %s', async (_case, values) => {
-      await expect(insertAsset(values)).rejects.toThrow();
+    ])('refuses %s', async (_case, values, constraint) => {
+      await expect(insertAsset(values)).rejects.toThrow(`"${constraint}"`);
+    });
+
+    it('refuses a native coin with contract address', async () => {
+      // On a network without a native coin, so that only the contract rule applies.
+      await source.query(`INSERT INTO "wallet_network" ("id", "name", "family", "testnet", "sort_order")
+        VALUES ('Testchain', 'Testchain', 'evm', true, 99)`);
+      try {
+        await expect(
+          insertAsset(`('Testchain:TC', 'Testchain', 'TC', 'T', 18, 'native', '0x1', true, true, 1)`),
+        ).rejects.toThrow('"wallet_asset_contract_only_for_tokens"');
+        await insertAsset(`('Testchain:TC', 'Testchain', 'TC', 'T', 18, 'native', NULL, true, true, 1)`);
+      } finally {
+        await source.query(`DELETE FROM "wallet_asset" WHERE "network_id" = 'Testchain'`);
+        await source.query(`DELETE FROM "wallet_network" WHERE "id" = 'Testchain'`);
+      }
     });
 
     it.each([
-      ['an unknown family', `('Solana', 'Solana', 'solana', false, 1)`],
-      ['an id with a colon', `('Bit:coin', 'Bitcoin', 'bitcoin', false, 1)`],
-    ])('refuses a network with %s', async (_case, values) => {
+      ['an unknown family', `('Solana', 'Solana', 'solana', false, 1)`, 'wallet_network_family_check'],
+      ['an id with a colon', `('Bit:coin', 'Bitcoin', 'bitcoin', false, 1)`, 'wallet_network_id_check'],
+    ])('refuses a network with %s', async (_case, values, constraint) => {
       await expect(
         source.query(`INSERT INTO "wallet_network" ("id", "name", "family", "testnet", "sort_order") VALUES ${values}`),
-      ).rejects.toThrow();
+      ).rejects.toThrow(`"${constraint}"`);
+    });
+
+    it.each([
+      ['deleted', `DELETE FROM "wallet_registry_state"`],
+      ['truncated', `TRUNCATE "wallet_registry_state"`],
+    ])('keeps the one row of wallet_registry_state: it cannot be %s', async (_case, sql) => {
+      await expect(source.query(sql)).rejects.toThrow('wallet_registry_state keeps its one row');
+      await expect(source.query(`SELECT count(*)::int AS "n" FROM "wallet_registry_state"`)).resolves.toEqual([
+        { n: 1 },
+      ]);
+    });
+
+    it('holds at most one row in wallet_registry_state', async () => {
+      await expect(source.query(`INSERT INTO "wallet_registry_state" ("id") VALUES (false)`)).rejects.toThrow(
+        '"wallet_registry_state_id_check"',
+      );
+      await expect(source.query(`INSERT INTO "wallet_registry_state" DEFAULT VALUES`)).rejects.toThrow(
+        '"wallet_registry_state_pkey"',
+      );
     });
 
     it('lets wallet-api only read the registry and gives the sync service no right', async () => {

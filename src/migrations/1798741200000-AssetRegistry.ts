@@ -17,7 +17,7 @@ import { API_ROLE, requireRoleSql } from '../database/database-roles';
  *
  * `updated_at` of a row follows every update of it (row trigger). `wallet_registry_state` holds one row whose
  * `changed_at` moves forward with every insert, update, delete, or truncate of either table (statement trigger), so the
- * route can say when the registry last changed, removals included.
+ * route can say when the registry last changed, removals included; that row can be neither deleted nor truncated.
  *
  * Seed: what the service supports today, Bitcoin on Bitcoin, BitcoinTestnet4 and BitcoinRegtest (send and receive),
  * and the native coins of the families that exist but are switched off (Ethereum for `evm`, Spark for `spark`), stored
@@ -66,6 +66,16 @@ export class AssetRegistry1798741200000 implements MigrationInterface {
       "changed_at" timestamptz NOT NULL DEFAULT now()
     )`);
     await queryRunner.query(`INSERT INTO "wallet_registry_state" DEFAULT VALUES`);
+    // The route reads this row; it can be neither deleted nor truncated, so it always exists.
+    await queryRunner.query(`CREATE FUNCTION "wallet_registry_keep"() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        RAISE EXCEPTION 'wallet_registry_state keeps its one row';
+      END
+    $$`);
+    await queryRunner.query(
+      `CREATE TRIGGER "wallet_registry_state_keep" BEFORE DELETE OR TRUNCATE ON "wallet_registry_state"
+       FOR EACH STATEMENT EXECUTE FUNCTION "wallet_registry_keep"()`,
+    );
     await queryRunner.query(`CREATE FUNCTION "wallet_registry_touch"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
         NEW."updated_at" := now();
@@ -112,6 +122,7 @@ export class AssetRegistry1798741200000 implements MigrationInterface {
     await queryRunner.query(`DROP TABLE IF EXISTS "wallet_asset"`);
     await queryRunner.query(`DROP TABLE IF EXISTS "wallet_network"`);
     await queryRunner.query(`DROP TABLE IF EXISTS "wallet_registry_state"`);
+    await queryRunner.query(`DROP FUNCTION IF EXISTS "wallet_registry_keep"()`);
     await queryRunner.query(`DROP FUNCTION IF EXISTS "wallet_registry_changed"()`);
     await queryRunner.query(`DROP FUNCTION IF EXISTS "wallet_registry_touch"()`);
   }
