@@ -152,7 +152,7 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
 - **Network.** Only the sync container may reach the outside. The wallet-api container gets a network with no route
   out except to its database (infrastructure, DFXServer/server).
 - **Database.** The same Postgres database. Two roles: `wallet_api` and `wallet_sync`. `wallet_sync` writes the synced
-  rows and the status columns; `wallet_api` writes requests (watched addresses, lookups, outgoing transactions) and
+  rows, the status columns and its own `btc_probe_turn`; `wallet_api` writes requests (watched addresses, lookups, outgoing transactions) and
   reads everything except the sync service's own `btc_probe_turn`. The grants make a write of the wrong side fail.
 - **Wake-up.** Endpoints send `NOTIFY` on new requests; jobs also poll, so a lost notification only delays.
 - **Chain source.** One Electrum client against DFX's own Electrum index, for everything: tip and headers,
