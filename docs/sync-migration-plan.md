@@ -428,7 +428,9 @@ and accepted (2.2) and the sync service at the tip.
   (the `spark` family is `false` in every environment). A task of its own completes it with low priority and makes it
   rule-conforming: its traffic runs through wallet-api and the sync service (requests and answers as rows; interactive
   signing rounds need a transport hook in the SDK) instead of from the device to the Spark operators and Breez. Until
-  then the loader is known violation C7 in DFXswiss/packages; that task removes it and only then switches Spark on.
+  then the loader is known violation C7 in DFXswiss/packages; that task removes it. Only after that is Spark switched
+  on, by a configuration pull request of its own on a person's explicit order (CONTRIBUTING.md, "Development and
+  release workflow").
 - **D5 Customer-data rule for the Electrum queries (decided 2026-12-01, final version of the day).** dfxnode is DFX's
   internal, secured infrastructure; addresses (scripthashes) may go there, with no further customer-data rule for that
   path. On `prd`, nodes and indexes run only on dfxnode; the customer-data host runs no node and no index, and on the
