@@ -55,6 +55,18 @@ describe('sync schema and database roles', () => {
     expect(await asRole(source, API_ROLE, `DELETE FROM "passkey_challenge"`)).toBe('ok');
   });
 
+  it('lets only wallet-api record and count the passkey begins of its clients', async () => {
+    const record = `INSERT INTO "passkey_ceremony_begin" ("client_key", "expires_at") VALUES ('k', now())`;
+    expect(await asRole(source, API_ROLE, record)).toBe('ok');
+    expect(await asRole(source, API_ROLE, `SELECT count(*) FROM "passkey_ceremony_begin"`)).toBe('ok');
+    expect(await asRole(source, API_ROLE, `DELETE FROM "passkey_ceremony_begin"`)).toBe('ok');
+    expect(await asRole(source, API_ROLE, `UPDATE "passkey_ceremony_begin" SET "expires_at" = now()`)).toContain(
+      'permission denied',
+    );
+    expect(await asRole(source, SYNC_ROLE, record)).toContain('permission denied');
+    expect(await asRole(source, SYNC_ROLE, `SELECT * FROM "passkey_ceremony_begin"`)).toContain('permission denied');
+  });
+
   it('lets the sync service write the synced Bitcoin rows and wallet-api only read them', async () => {
     for (const table of ['btc_chain_tip', 'btc_fee_estimate', 'btc_block', 'btc_transaction', 'btc_utxo']) {
       expect(await asRole(source, SYNC_ROLE, `DELETE FROM "${table}"`)).toBe('ok');
@@ -224,7 +236,11 @@ describe('sync schema and database roles', () => {
   });
 
   it('keeps only the owners that spent from their address, and unlinks their addresses from other descriptors', async () => {
-    await source.undoLastMigration();
+    // BtcProbeTurn and every later migration are undone by name, then ProvenAddressOwner.
+    while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'BtcProbeTurn%'`)).length > 0) {
+      await source.undoLastMigration();
+    }
+    expect(await source.query(`SELECT to_regclass('passkey_ceremony_begin') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT to_regclass('btc_probe_turn') AS t`)).toEqual([{ t: null }]);
     await source.undoLastMigration();
     expect(await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'ProvenAddressOwner%'`)).toEqual([]);
@@ -314,7 +330,11 @@ describe('sync schema and database roles', () => {
   });
 
   it('carries the requests of the addresses watched before over to btc_address_request', async () => {
-    await source.undoLastMigration();
+    // Back to the state before that migration: it and every later one are undone, the later ones by name.
+    while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'BtcProbeTurn%'`)).length > 0) {
+      await source.undoLastMigration();
+    }
+    expect(await source.query(`SELECT to_regclass('passkey_ceremony_begin') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT to_regclass('btc_probe_turn') AS t`)).toEqual([{ t: null }]);
     await source.undoLastMigration();
     expect(await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'ProvenAddressOwner%'`)).toEqual([]);
@@ -420,6 +440,7 @@ describe('sync schema and database roles', () => {
     expect(await source.query(`SELECT to_regclass('btc_address_request') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT to_regclass('btc_address_owner') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT to_regclass('btc_probe_turn') AS t`)).toEqual([{ t: null }]);
+    expect(await source.query(`SELECT to_regclass('passkey_ceremony_begin') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'WatchedAddressQuarantine%'`)).toEqual([]);
     expect(await asRole(source, API_ROLE, 'SELECT * FROM "wallet_account"')).toContain('permission denied');
     await source.runMigrations();

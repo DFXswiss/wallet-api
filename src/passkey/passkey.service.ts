@@ -45,13 +45,19 @@ export const MAX_LIVE_REGISTER_CHALLENGES = 10_000;
 /** Table size of live authenticate challenges of all clients together, apart from registrations; as above. */
 export const MAX_LIVE_AUTHENTICATE_CHALLENGES = 10_000;
 /**
- * Live register and authenticate challenges per client bucket (an IPv4 address or an IPv6 /64), checked before the
- * pool of its purpose. One login or registration needs one begin, a retry a second; 20 within the 5-minute lifetime
- * leaves room for several people behind one NAT.
+ * Register and authenticate begins per client bucket (an IPv4 address or an IPv6 /64) within the challenge lifetime,
+ * checked before the pool of its purpose. One login or registration needs one begin, a retry a second. A begin counts
+ * until its challenge would expire, also when a finish used the challenge or a full pool displaced it: removing a
+ * challenge does not give the budget back, so a client cannot renew its budget as fast as the pool turns over
+ * (`passkey_ceremony_begin`). The trade-off: everyone behind one IPv4 address (a carrier-grade NAT, a company NAT, a VPN
+ * or relay exit) shares these 20 begins in 5 minutes, also for completed logins and registrations, so with no abuser at
+ * all the 21st begin from that address within 5 minutes gets 429. The size of 20 per IPv4 address is a decision for
+ * the owner.
  */
 export const MAX_LIVE_CHALLENGES_PER_CLIENT = 20;
 /**
- * Live register and authenticate challenges per network (an IPv4 /24 or an IPv6 /48), checked after the client limit.
+ * Register and authenticate begins per network (an IPv4 /24 or an IPv6 /48) within the challenge lifetime, counted
+ * like the client limit and checked after it.
  * A fixed-line subscriber or a site often holds a whole IPv6 /56 or /48 (256 or 65,536 /64 buckets), a hoster or a
  * botnet many addresses of one IPv4 /24; this keeps such a holder at 500 (25 clients at their limit). A mobile carrier
  * may hand addresses of one network to many unrelated devices; they then share these 500, so one of them needs 500
@@ -128,6 +134,23 @@ WITH "live" AS (
   RETURNING "id"
 )
 SELECT "id" FROM "evicted"`;
+/**
+ * Register and authenticate begins of one client key ($1) that stored a challenge within the challenge lifetime, so
+ * whose record expires after $2: also those whose challenge a finish used or a full pool displaced since.
+ */
+export const CLIENT_BEGINS_SQL = `SELECT count(*)::int AS "n" FROM "passkey_ceremony_begin"
+WHERE "client_key" = $1 AND "expires_at" > $2`;
+/** As {@link CLIENT_BEGINS_SQL}, for one network key ($1). */
+export const NETWORK_BEGINS_SQL = `SELECT count(*)::int AS "n" FROM "passkey_ceremony_begin"
+WHERE "client_network_key" = $1 AND "expires_at" > $2`;
+/**
+ * Deletes the begin records that expired at or before $1 and records one begin of client key $2 and network key $3
+ * that counts until $4, the expiry of its challenge.
+ */
+export const RECORD_BEGIN_SQL = `WITH "expired" AS (
+  DELETE FROM "passkey_ceremony_begin" WHERE "expires_at" <= $1
+)
+INSERT INTO "passkey_ceremony_begin" ("client_key", "client_network_key", "expires_at") VALUES ($2, $3, $4)`;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function uniqueViolation(error: unknown): boolean {
@@ -204,7 +227,16 @@ export class PasskeyService {
     return { options, challengeId: stored.id, userHandle, rpId: rp.rpId, rpName: 'DFX' };
   }
 
-  async finishRegistration(body: unknown): Promise<{ token: string; accountId: string }> {
+  /**
+   * `beforeCreate` runs in the account transaction once the challenge is used and the account and its credential are
+   * saved, so only for a finish that creates an account: not for one that loses its challenge to a simultaneous finish
+   * (400) or registers a known credential (409). An error it throws rolls the transaction back, so no account is
+   * created and the challenge stays usable. The controller charges the network budget there.
+   */
+  async finishRegistration(
+    body: unknown,
+    beforeCreate: () => void = () => undefined,
+  ): Promise<{ token: string; accountId: string }> {
     const rp = this.relyingParty.assertConfigured();
     const payload = (body ?? {}) as Record<string, unknown>;
     const response = payload.response as (RegistrationResponseJSON & PasskeyResponseLike) | undefined;
@@ -246,6 +278,9 @@ export class PasskeyService {
           revokedAt: null,
         });
         await manager.save(credential);
+        // Last, so a finish that loses its challenge to a simultaneous one or registers a known credential throws
+        // before it; an error of the hook rolls back the account and the deleted challenge.
+        beforeCreate();
         return { token: this.sessions.issue(account.id), accountId: account.id };
       });
     } catch (error) {
@@ -463,8 +498,9 @@ export class PasskeyService {
    * and network buckets and is refused with 429 `ChallengeRateLimited` once its own account holds
    * {@link MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT} live revoke challenges from its client (begins without a public
    * client address share one bucket) or {@link MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK} from its network. A register or
-   * authenticate challenge is refused once its client has {@link MAX_LIVE_CHALLENGES_PER_CLIENT} live ones or its
-   * network {@link MAX_LIVE_CHALLENGES_PER_NETWORK} (without a public client address it skips both). When the pool of
+   * authenticate challenge is refused once its client made {@link MAX_LIVE_CHALLENGES_PER_CLIENT} begins within the
+   * lifetime or its network {@link MAX_LIVE_CHALLENGES_PER_NETWORK} (without a public client address it skips both,
+   * and is not recorded; `recordBegin`). When the pool of
    * its purpose is full, it replaces the oldest challenge that is at least
    * {@link MIN_EVICTABLE_CHALLENGE_AGE_SECONDS} old, of the heaviest other bucket that has one, else of its own bucket
    * (`makeRoomInPool`), and is refused with 429 `ChallengeRateLimited` when no challenge of the pool is that old;
@@ -494,7 +530,8 @@ export class PasskeyService {
     const clientNetworkKey = client?.networkKey ?? null;
     if (!revoke) {
       // Before the lock, so a client or network at its limit is refused without waiting in the lock queue on a pooled
-      // connection. Live rows only, so the sweep does not change the answer; the check under the lock stays authoritative.
+      // connection. Unexpired begin records only, so a sweep does not change the answer; the check under the lock stays
+      // authoritative, and the begin is recorded only under the lock.
       await this.checkCeremonyLimits(this.challenges, new Date(), clientKey, clientNetworkKey);
     }
     try {
@@ -548,6 +585,7 @@ export class PasskeyService {
       } else {
         await this.checkCeremonyLimits(challenges, now, clientKey, clientNetworkKey);
         await this.makeRoomInPool(challenges, now, purpose, clientNetworkKey ?? clientKey);
+        await this.recordBegin(challenges, now, clientKey, clientNetworkKey);
       }
       const record = challenges.create({
         id,
@@ -593,30 +631,42 @@ export class PasskeyService {
     return replaced;
   }
 
-  /** Refuses a register or authenticate challenge whose client or network holds its limit of live ceremonies. */
+  /**
+   * Refuses a register or authenticate challenge whose client or network made its limit of begins within the
+   * challenge lifetime ({@link CLIENT_BEGINS_SQL}); a used or displaced challenge still counts until it would expire.
+   */
   private async checkCeremonyLimits(
     challenges: Repository<PasskeyChallenge>,
     now: Date,
     clientKey: string | null,
     clientNetworkKey: string | null,
   ): Promise<void> {
-    const live = () =>
-      challenges
-        .createQueryBuilder('challenge')
-        .where('challenge.expires_at > :now', { now })
-        .andWhere('challenge.purpose <> :purpose', { purpose: 'revoke' });
-    if (clientKey) {
-      const own = live().andWhere('challenge.client_key = :clientKey', { clientKey });
-      if ((await own.getCount()) >= MAX_LIVE_CHALLENGES_PER_CLIENT) {
-        throw walletError(429, 'ChallengeRateLimited');
-      }
+    const begins = async (sql: string, key: string) =>
+      ((await challenges.query(sql, [key, now])) as { n: number }[])[0].n;
+    if (clientKey && (await begins(CLIENT_BEGINS_SQL, clientKey)) >= MAX_LIVE_CHALLENGES_PER_CLIENT) {
+      throw walletError(429, 'ChallengeRateLimited');
     }
-    if (clientNetworkKey) {
-      const network = live().andWhere('challenge.client_network_key = :clientNetworkKey', { clientNetworkKey });
-      if ((await network.getCount()) >= MAX_LIVE_CHALLENGES_PER_NETWORK) {
-        throw walletError(429, 'ChallengeRateLimited');
-      }
+    if (clientNetworkKey && (await begins(NETWORK_BEGINS_SQL, clientNetworkKey)) >= MAX_LIVE_CHALLENGES_PER_NETWORK) {
+      throw walletError(429, 'ChallengeRateLimited');
     }
+  }
+
+  /**
+   * Records a stored register or authenticate challenge of a known client for its limits, until the challenge would
+   * expire, and deletes the expired records. Without a public client address nothing is recorded: such a begin skips
+   * the client and network limits.
+   */
+  private async recordBegin(
+    challenges: Repository<PasskeyChallenge>,
+    now: Date,
+    clientKey: string | null,
+    clientNetworkKey: string | null,
+  ): Promise<void> {
+    if (!clientKey) {
+      return;
+    }
+    const expiresAt = new Date(now.getTime() + CHALLENGE_TTL_SECONDS * 1000);
+    await challenges.query(RECORD_BEGIN_SQL, [now, clientKey, clientNetworkKey, expiresAt]);
   }
 
   /**
@@ -660,14 +710,17 @@ export class PasskeyService {
    *
    * A challenge younger than 90 seconds is therefore never displaced; a slower ceremony, up to the 5-minute lifetime,
    * can be displaced while the pool is full. The residual: an attacker who keeps every one of the 10,000 challenges of
-   * a pool younger than 90 seconds blocks new begins of that route while this lasts. Within the per-client and
-   * per-network limits that needs about 111 begins per second from at least 20 networks and 500 clients, and as many
-   * of its own challenges removed before they turn 90 seconds old, for example about 111 `authenticate/finish` per
-   * second with one registered passkey.
+   * a pool younger than 90 seconds blocks new begins of that route while this lasts. That needs about 111 begins per
+   * second, and the client and network limits count begins over the 5-minute lifetime whether or not their challenges
+   * were used or displaced since: keeping it up needs at least 1,667 clients in 67 networks. An attacker with fewer can
+   * keep the pool young for at most its begins per 5 minutes divided by 33,333 of the time, in stretches of 90 seconds
+   * (525 clients in 21 networks: about 31 %, when all their begins come at once).
    *
-   * Cost under the challenge lock: below a full pool only the count of the purpose's live rows (about 1 ms at 10,000
-   * rows on Postgres 16); at a full pool the statement also groups them by bucket (about 3.5 ms). The index
-   * `IDX_passkey_challenge_pool` serves both once the table is larger than the pools.
+   * Cost under the challenge lock: below a full pool the two indexed counts of begin records and the record of the
+   * begin with the deletion of expired ones (about 0.01 ms each) and the count of the purpose's live rows (about 0.7 ms
+   * at 9,000 rows on Postgres 16); a whole begin then takes about 3.1 ms on average, 0.6 ms more than without the begin
+   * records. At a full pool the statement also groups the live rows by bucket (about 3.5 ms). The index
+   * `IDX_passkey_challenge_pool` serves the pool statements once the table is larger than the pools.
    */
   private async makeRoomInPool(
     challenges: Repository<PasskeyChallenge>,

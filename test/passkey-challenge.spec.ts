@@ -3,6 +3,7 @@ import { QueryFailedError } from 'typeorm';
 import {
   CHALLENGE_LOCK_TIMEOUT_MS,
   CHALLENGE_TTL_SECONDS,
+  CLIENT_BEGINS_SQL,
   MAX_LIVE_AUTHENTICATE_CHALLENGES,
   MAX_LIVE_CHALLENGES_PER_CLIENT,
   MAX_LIVE_CHALLENGES_PER_NETWORK,
@@ -10,12 +11,14 @@ import {
   MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT,
   MAX_LIVE_REVOKE_CHALLENGES_PER_NETWORK,
   MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION,
+  NETWORK_BEGINS_SQL,
   PasskeyService,
   MIN_EVICTABLE_CHALLENGE_AGE_SECONDS,
   POOL_MAKE_ROOM_SQL,
+  RECORD_BEGIN_SQL,
 } from '../src/passkey/passkey.service';
 import { ClientKeys } from '../src/common/client-key.service';
-import { WalletErrors } from '../src/common/wallet-error';
+import { WalletErrors, walletError } from '../src/common/wallet-error';
 
 const KEY_A = 'a'.repeat(64);
 const KEY_B = 'b'.repeat(64);
@@ -824,6 +827,111 @@ describe('single-use passkey challenges', () => {
     expect(updates).toEqual([{ backedUp: true }]);
   });
 
+  it('records a stored ceremony of a known client until its challenge expires, and nothing else', async () => {
+    const recorded: unknown[][] = [];
+    const saved: SavedChallenge[] = [];
+    const client: ClientKeys = { key: KEY_A, networkKey: NETWORK };
+    const service = storeService(challengeRepository([], saved, { recorded }));
+    await (service as any).storeChallenge('abc', 'authenticate', null, client, 'id-1');
+    expect(recorded).toHaveLength(1);
+    const [now, key, network, expiresAt] = recorded[0] as [Date, string, string, Date];
+    expect([key, network]).toEqual([KEY_A, NETWORK]);
+    // The record counts as long as the challenge would live, also once a finish used it or a full pool displaced it.
+    expect(expiresAt.getTime() - now.getTime()).toBe(CHALLENGE_TTL_SECONDS * 1000);
+    expect(expiresAt).toEqual(saved[0].expiresAt);
+    // A client without a network key is recorded with its client key only.
+    await (service as any).storeChallenge('abc', 'register', null, CLIENT_A, 'id-2');
+    expect(recorded[1].slice(1, 3)).toEqual([KEY_A, null]);
+    // Without a public client address, for a revocation, and for a begin that a limit or a full pool refuses, nothing.
+    await (service as any).storeChallenge('abc', 'register', null, null, 'id-3');
+    await (service as any).storeChallenge('abc', 'revoke', 'account-a', client, 'id-4', SESSION_A);
+    const full = storeService(challengeRepository([], [], { register: MAX_LIVE_REGISTER_CHALLENGES, recorded }));
+    await expect((full as any).storeChallenge('abc', 'register', null, client)).rejects.toMatchObject({ status: 429 });
+    const atLimit = storeService(
+      challengeRepository([], [], { perNetwork: { [NETWORK]: MAX_LIVE_CHALLENGES_PER_NETWORK }, recorded }),
+    );
+    await expect((atLimit as any).storeChallenge('abc', 'register', null, client)).rejects.toMatchObject({
+      status: 429,
+    });
+    expect(recorded).toHaveLength(2);
+    expect(saved.map((row) => row.id)).toEqual(['id-1', 'id-2', 'id-3', 'id-4']);
+  });
+
+  it('runs the hook of a registration once, in its transaction after the account and credential are saved', async () => {
+    const events: string[] = [];
+    const { service, body } = registrationFinishService(async (value) => {
+      events.push('save');
+      return value;
+    });
+    const hook = () => {
+      events.push('hook');
+    };
+    await expect(service.finishRegistration(body, hook)).resolves.toMatchObject({ token: 'token' });
+    // Once, after the account and its credential are saved in the transaction.
+    expect(events).toEqual(['save', 'save', 'hook']);
+  });
+
+  it('never runs the hook of a registration whose body, challenge or attestation is invalid', async () => {
+    const hook = jest.fn();
+    const { service, body } = registrationFinishService(async (value) => value);
+    await expect(service.finishRegistration({}, hook)).rejects.toMatchObject({ status: 400 });
+    await expect(service.finishRegistration(undefined, hook)).rejects.toMatchObject({ status: 400 });
+    (service as any).verifier = { verifyRegistration: async () => ({ verified: false }) };
+    await expect(service.finishRegistration(body, hook)).rejects.toMatchObject({
+      status: 400,
+      response: { code: 'ChallengeInvalid' },
+    });
+    (service as any).challenges = { findOneBy: async () => null };
+    await expect(service.finishRegistration(body, hook)).rejects.toMatchObject({
+      status: 400,
+      response: { code: 'ChallengeInvalid' },
+    });
+    expect(hook).not.toHaveBeenCalled();
+  });
+
+  it('passes a refusal of the hook on from inside the transaction, so the transaction rolls back', async () => {
+    const events: string[] = [];
+    const { service, body } = registrationFinishService(async (value) => {
+      events.push('save');
+      return value;
+    });
+    let inTransaction = false;
+    const run = (service as any).dataSource.transaction;
+    (service as any).dataSource.transaction = async (work: (manager: unknown) => Promise<unknown>) =>
+      run(async (manager: unknown) => {
+        inTransaction = true;
+        try {
+          return await work(manager);
+        } finally {
+          inTransaction = false;
+        }
+      });
+    const error = await captureError(
+      service.finishRegistration(body, () => {
+        events.push(`hook in transaction: ${inTransaction}`);
+        throw walletError(429, 'RegistrationRateLimited');
+      }),
+    );
+    // Not mapped to 409; on Postgres the account and the used challenge are rolled back
+    // (test/passkey/registration-finish.db-spec.ts).
+    expect(error.getStatus()).toBe(429);
+    expect(events).toEqual(['save', 'save', 'hook in transaction: true']);
+  });
+
+  it('never runs the hook of a registration whose credential is already registered', async () => {
+    const hook = jest.fn();
+    let saves = 0;
+    const { service, body } = registrationFinishService(async (value) => {
+      saves += 1;
+      if (saves === 2) {
+        throw Object.assign(new Error('duplicate key'), { code: '23505' });
+      }
+      return value;
+    });
+    await expect(service.finishRegistration(body, hook)).rejects.toMatchObject({ status: 409 });
+    expect(hook).not.toHaveBeenCalled();
+  });
+
   it('maps a duplicate credential id to 409', async () => {
     let saves = 0;
     const { service, body } = registrationFinishService(async (value) => {
@@ -919,8 +1027,11 @@ type SavedChallenge = {
 type LiveCounts = {
   register?: number;
   authenticate?: number;
+  /** Register and authenticate begins within the challenge lifetime per client key and per network key. */
   perClient?: Record<string, number>;
   perNetwork?: Record<string, number>;
+  /** Receives the parameters of every recorded begin (`RECORD_BEGIN_SQL`) when given. */
+  recorded?: unknown[][];
   /** Live revocations per `<account>/<session key>`. */
   perSession?: Record<string, number>;
   /** The client of the listed revocations of a session (default: no client address). */
@@ -948,7 +1059,7 @@ function storeService(challenges: ReturnType<typeof challengeRepository>): Passk
 
 /**
  * A challenge repository whose live counts come from `counts`. Each count must select unexpired rows. A count of the
- * register and authenticate ceremonies of one client or network answers `perClient`/`perNetwork`; a count of the
+ * register and authenticate begins of one client or network answers `perClient`/`perNetwork`; a count of the
  * revocations of the caller's account answers `revokePerClient` under `<account>/<client key>` (`<account>/none`
  * without a client) or `revokePerNetwork` under `<account>/<network key>` (0 when absent). An unfiltered count must
  * select one ceremony and answers the count of its pool. The list of one session's revocations has as many rows as
@@ -1050,8 +1161,21 @@ function challengeRepository(events: string[], saved: SavedChallenge[], counts: 
       return deleted;
     },
     // The statement of a full register or authenticate pool; which row it picks is tested on Postgres
-    // (test/passkey/challenge-pool.db-spec.ts).
-    query: async (sql: string, [purpose, now, bucket, evictableUntil]: [string, Date, string | null, Date]) => {
+    // (test/passkey/challenge-pool.db-spec.ts). The begins of one client or network and the record of a begin run on
+    // Postgres in test/passkey/ceremony-begins.db-spec.ts.
+    query: async (sql: string, params: unknown[], prefix = '') => {
+      if (sql === CLIENT_BEGINS_SQL || sql === NETWORK_BEGINS_SQL) {
+        const [key, now] = params as [string, Date];
+        expect(now).toBeInstanceOf(Date);
+        const client = sql === CLIENT_BEGINS_SQL;
+        events.push(`${prefix}${client ? 'count:client' : 'count:network'}`);
+        return [{ n: (client ? counts.perClient : counts.perNetwork)?.[key] ?? 0 }];
+      }
+      if (sql === RECORD_BEGIN_SQL) {
+        counts.recorded?.push(params);
+        return [];
+      }
+      const [purpose, now, bucket, evictableUntil] = params as [string, Date, string | null, Date];
       expect(sql).toBe(POOL_MAKE_ROOM_SQL);
       expect(['register', 'authenticate']).toContain(purpose);
       // Only challenges at least MIN_EVICTABLE_CHALLENGE_AGE_SECONDS old: they expire within the rest of the lifetime.
@@ -1074,7 +1198,14 @@ function challengeRepository(events: string[], saved: SavedChallenge[], counts: 
   };
   return {
     // The repository the service holds: the check before the lock reads through it.
-    precheck: { createQueryBuilder: (alias: string) => repository.createQueryBuilder(alias, 'pre-') },
+    precheck: {
+      createQueryBuilder: (alias: string) => repository.createQueryBuilder(alias, 'pre-'),
+      // The check before the lock counts begin records only; it never records, sweeps or makes room.
+      query: (sql: string, params: unknown[]) => {
+        expect([CLIENT_BEGINS_SQL, NETWORK_BEGINS_SQL]).toContain(sql);
+        return repository.query(sql, params, 'pre-');
+      },
+    },
     manager: {
       query: async (sql: string, params: unknown[]) => {
         if (sql.includes('set_config')) {
