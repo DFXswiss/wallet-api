@@ -456,7 +456,8 @@ service fills it and sends the transactions. They depend on no Esplora upstream.
 
 ### `POST descriptor`
 
-Request: `{ "descriptor": string }`, the wallet's public BIP-84 account descriptor for receive and change:
+Request: `{ "descriptor": string, "importId"?: string }`. Without `importId` it is the passkey wallet's public BIP-84
+account descriptor for receive and change (with `importId` see the paragraph on imported seeds below):
 `wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)` (`tpub` on testnet and regtest), checksum optional and checked
 when given. The origin is required and is the BIP-84 account path of the network (coin type 0 on `Bitcoin`, 1 on
 `BitcoinTestnet4` and `BitcoinRegtest`), and the key is at its depth (3). Never a private key. Response 201:
