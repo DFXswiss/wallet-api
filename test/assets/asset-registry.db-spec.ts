@@ -73,7 +73,11 @@ describe('the central asset registry', () => {
         { provide: DataSource, useValue: source },
         { provide: WalletFamilies, useValue: new WalletFamilies(families) },
         { provide: WalletFeatures, useValue: new WalletFeatures({ assetList }) },
-        { provide: ConfigService, useValue: new ConfigService(environment ? { ENVIRONMENT: environment } : {}) },
+        // A stub, not `new ConfigService(...)`: ConfigService prefers process.env, where CI may set ENVIRONMENT.
+        {
+          provide: ConfigService,
+          useValue: { get: (key: string) => (key === 'ENVIRONMENT' && environment ? environment : undefined) },
+        },
       ],
     }).compile();
     app = moduleRef.createNestApplication({ logger: false });

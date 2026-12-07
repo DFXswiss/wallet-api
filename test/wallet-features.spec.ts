@@ -39,7 +39,9 @@ describe('wallet feature configuration', () => {
   it.each(WALLET_ENVIRONMENTS)('sets every feature in %s', (environment) => {
     expect(ENVIRONMENT_CONFIGS[environment].walletFeatures).toEqual(EXPECTED[environment]);
     expect(readWalletFeatures(environment)).toEqual(EXPECTED[environment]);
-    const features = createWalletFeatures(new ConfigService({ ENVIRONMENT: environment }));
+    // A stub, not `new ConfigService(...)`: ConfigService prefers process.env, where CI sets ENVIRONMENT=loc.
+    const config = { get: (key: string) => (key === 'ENVIRONMENT' ? environment : undefined) } as ConfigService;
+    const features = createWalletFeatures(config);
     expect(features.isEnabled('assetList')).toBe(EXPECTED[environment].assetList);
   });
 
