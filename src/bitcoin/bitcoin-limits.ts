@@ -68,15 +68,11 @@ export const REQUESTED_ADDRESSES_WINDOW_DAYS = 30;
  * this number. An account with no waiting request is not refused by it, so a flood cannot lock it out: it can add one
  * more request (up to `MAX_WALLET_ADDRESSES` addresses) at the cap. The check refuses only new addresses: requests
  * admitted before stay waiting, up to `MAX_REQUESTED_ADDRESSES_PER_ACCOUNT` per account. Accounts can be registered
- * freely, so the total is not bounded. The order on probation (`BitcoinStore.probationAddresses`) decides the wait of
- * an account's first address: the derived addresses of descriptors on probation are read first, and they are not
- * bounded across accounts (each account may register descriptors, each with its gap limit); then the requested
- * addresses that never failed, one per account and turn (an address takes the turn and the time of one and the same
- * request), so the address waits for at most one address of every other account whose first waiting request is older,
- * however many addresses they asked for, and for every older address without a request. With 20 reads per pass and no
- * read timing out (a timeout ends the pass), that is about ceil((D + A + 1) / 20) passes, D being the derived
- * addresses on probation and A the accounts whose first waiting request is older (addresses without a request
- * counted with them). A
+ * freely, so the total is not bounded. The order on probation (`BitcoinStore.probationAddresses`) decides the wait: an
+ * account's never-failed first address waits, after the derived addresses of descriptors on probation (read first, not
+ * bounded across accounts) and older addresses without a request, for at most one never-failed address of every other
+ * account whose oldest never-failed address on probation was requested earlier, however many addresses they asked for;
+ * failed addresses come after, in turns per failure count. A
  * request counts by its own time and the address's last sync only, never by the current state of the address's row (in
  * error, for example), whether or not someone else watches the address, so the refusal does not tell. An address that
  * keeps failing counts until its request is older than the window.
