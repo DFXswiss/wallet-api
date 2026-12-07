@@ -187,9 +187,12 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   of a run at most `PROBE_BATCH` (20) of them are read one after the other on `probe`, derived addresses of descriptors
   first (not bounded across accounts), then the requested ones: those that never failed before those that did, and
   within each in turns of the accounts that asked for them (every account's oldest request first, then every account's
-  second, and so on; within a turn the oldest first request first). So asking again moves nothing ahead, and after the
-  derived addresses an account's first address waits for at most one address of every other account with an older
-  first request, however many they asked for. The first timeout closes `probe` and ends the
+  second, and so on; within a turn the oldest first request first). An address several accounts asked for takes its
+  earliest turn with the time of that same request, so an account that asks later cannot lend an address an older
+  time; an address without a request is a turn of its own. So asking again moves nothing ahead, and after the derived
+  addresses an account's first address waits for at most one address of every other account whose first request is
+  older (and every older address without a request), however many they asked for. The first timeout closes `probe` and
+  ends the
   round, so a run costs at most one timeout per round, whatever the number of slow addresses, and a slow read on
   probation never closes `addresses`. An address that syncs on probation is subscribed alone on `addresses`: the server
   taking it confirms the address (its failures are over); refusing it or not answering in time is a further failure of
@@ -245,7 +248,7 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   addresses of descriptors, which are read first and are not bounded across accounts (descriptors per account, each
   with its gap limit). Then they take one address per account and turn, so with 20 reads per pass and no read timing
   out an account's first address waits about ceil((D + A + 1) / 20) passes, D being the derived addresses on probation
-  and A the accounts with an older request waiting.
+  and A the accounts whose first waiting request is older.
 - **Requests after the last sync.** wallet-api answers an address as not synced to an account until the address was
   synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so the
   answers of `account` and `balance-history` never tell whether someone else watches it. Prepare is the exception: it

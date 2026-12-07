@@ -399,7 +399,9 @@ export class BitcoinStore {
    * every account's second, and so on, each turn the oldest request first (`first_requested_at`, which a renewed request
    * keeps). So asking again moves nothing ahead, and after the derived addresses an account's first address waits for at
    * most one address of every other account with an older first request, however many addresses they asked for. An
-   * address several accounts asked for takes its earliest turn; one without a request is a turn of its own. An address
+   * address several accounts asked for takes its earliest turn, with the time of the request of that turn (on a tie the
+   * older request), so an account that asks later for an address cannot lend it an older time; one without a request is
+   * a turn of its own, with the time the address was added. An address
    * refused as no address of this network (`error` without scripthash) is not tried again; it stays visible as an error.
    */
   probationAddresses(limit: number): Promise<WatchedAddress[]> {
@@ -411,13 +413,14 @@ export class BitcoinStore {
          WHERE w."blockchain" = $1 AND NOT (${CONFIRMED_ROW('w')}) AND NOT (w."status" = 'error' AND w."scripthash" IS NULL)
            AND (w."next_retry_at" IS NULL OR w."next_retry_at" <= now()) AND NOT ${refused('w')}
        ), "turns" AS (
-         SELECT t."address", min(t."turn") AS "turn", min(t."first_requested_at") AS "first_requested_at"
+         -- Turn and time of one and the same request: the address's earliest turn, the older request on a tie.
+         SELECT DISTINCT ON (t."address") t."address", t."turn", t."first_requested_at"
          FROM (SELECT r."address", r."first_requested_at",
                  row_number() OVER (PARTITION BY r."wallet_account_id", p."failed_attempts"
                                     ORDER BY r."first_requested_at", r."address") AS "turn"
                FROM "btc_address_request" r JOIN "probation" p ON p."address" = r."address"
                WHERE r."blockchain" = $1 AND p."descriptor_id" IS NULL) t
-         GROUP BY t."address"
+         ORDER BY t."address", t."turn", t."first_requested_at"
        )
        SELECT p."address", p."scripthash", p."status", p."electrum_status" AS "electrumStatus",
          p."descriptor_id" AS "descriptorId", p."synced_at" AS "syncedAt"

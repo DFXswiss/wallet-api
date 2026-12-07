@@ -958,6 +958,17 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         );
         expect(await probation()).toEqual([x2, y2, loose, shared, x3, x1, y1]);
       });
+
+      it('takes the turn and the time of one request, so an account asking later cannot lend an older time', async () => {
+        const [x1, b1, v1] = [0, 1, 2].map((index) => account.address(0, index));
+        // X asked for x1, then b1 (its second turn); the victim asked for v1; a new account B asks for b1 last (its
+        // first turn). b1 takes B's turn with B's time, not X's older time.
+        await askedFor(FLOODERS[0], x1, 60);
+        await askedFor(FLOODERS[0], b1, 50);
+        await askedFor(VICTIM, v1, 30);
+        await askedFor(FLOODERS[1], b1, 10);
+        expect(await probation()).toEqual([x1, v1, b1]);
+      });
     });
 
     it('books nothing on the addresses while the server fails, and syncs them once it recovers', async () => {
