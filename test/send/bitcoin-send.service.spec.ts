@@ -570,9 +570,10 @@ describe('submit into the outbox', () => {
       body: { txid: payment.txid, prepareId: payment.prepareId, status: 'broadcast', alreadySubmitted: false },
     });
     expect(store.notifications).toEqual([REGTEST]);
+    // Submit takes the account's lock as prepare does: a delete of the payment's import waits for it (M-03 part B).
     expect(store.locks).toEqual([
       [REGTEST, ACCOUNT],
-      [REGTEST, null],
+      [REGTEST, ACCOUNT],
     ]);
     const row = store.rowOf(payment.prepareId);
     expect(row).toMatchObject({

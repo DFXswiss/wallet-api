@@ -99,8 +99,11 @@ const OUTGOING_COLUMNS = `"txid", "prepare_id" AS "prepareId", "status", "attemp
   "amount", "fee", "destination", "created_at" AS "createdAt", "broadcast_at" AS "broadcastAt",
   "confirmed_at" AS "confirmedAt", "block_height" AS "blockHeight"`;
 
+// `live` at the moment of the read (`clock_timestamp()`), not at the start of the transaction (`now()`): a submit that
+// waited for its locks must not queue a payment that expired meanwhile (a delete of its import may have run then).
 const PREPARED_COLUMNS = `"id", "wallet_account_id" AS "walletAccountId", "blockchain", "txid", "inputs", "outputs",
-  "amount", "fee", "submitted_at" AS "submittedAt", "expires_at" AS "expiresAt", "expires_at" > now() AS "live"`;
+  "amount", "fee", "submitted_at" AS "submittedAt", "expires_at" AS "expiresAt",
+  "expires_at" > clock_timestamp() AS "live"`;
 
 /** Anything that runs SQL: the data source or the manager of one transaction. */
 type Runner = Pick<EntityManager, 'query'>;

@@ -963,7 +963,8 @@ wrappedKey }] }`, 1 to 10 slots with distinct ids and passkeys. Answers 201 with
   sync service derives its addresses makes one round of the sync fail on the foreign key; the next round goes on.
   Refused with 409 `ImportedSeedPaymentPending` while a payment of the import is live (prepared, not submitted and
   not expired, or submitted and still `queued` or `broadcast`): its status follows the import's watched addresses.
-  The delete takes the account's prepare lock, so no payment of the import starts meanwhile.
+  The delete takes the account's lock that prepare and submit take as well, so no payment of the import is prepared
+  or queued meanwhile; submit judges its prepare live by the time it holds the locks.
 - `POST /v1/wallet/imported-seeds/:id/slots/:slotId/delete`: 204. The last slot of an import cannot be deleted (delete
   the import).
 

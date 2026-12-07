@@ -484,7 +484,11 @@ export class BitcoinSendService {
     if (!record.live) {
       throw walletError(410, 'PrepareExpired');
     }
-    const queued = await this.store.underSpendLock(blockchain, null, async (spend) => {
+    // Under the account's lock too, in the order prepare takes them (account, then blockchain): deleting an imported seed
+    // holds that lock while it checks for live payments, so this submit is either queued before that check, or it runs
+    // after the delete and judges its prepare by the time it got the lock (`live` reads `clock_timestamp()`): the delete
+    // passed only for an expired prepare, which stays expired.
+    const queued = await this.store.underSpendLock(blockchain, walletAccountId, async (spend) => {
       const locked = await spend.lockPrepared(record.id, walletAccountId);
       if (!locked || locked.submittedAt) {
         // A parallel submit of the same payment was first; its row is answered below.

@@ -416,6 +416,17 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     }
   });
 
+  it('judges a prepared payment live at the time of the read, not at the start of the transaction', async () => {
+    const record = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared({ ttlMs: 2_000 })));
+    // A submit that waited for its locks past the expiry: its transaction began while the payment was live.
+    const live = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+      const before = (await tx.lockPrepared(record.id, ACCOUNT))?.live;
+      await new Promise((resolve) => setTimeout(resolve, 2_200));
+      return [before, (await tx.lockPrepared(record.id, ACCOUNT))?.live];
+    });
+    expect(live).toEqual([true, false]);
+  });
+
   it('queues a payment whose txid has a final row of another account, and answers each payment its own row', async () => {
     const victim = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared()));
     const attacker = await store.underSpendLock(REGTEST, OTHER, (tx) =>
