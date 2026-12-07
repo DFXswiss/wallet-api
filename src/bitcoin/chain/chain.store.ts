@@ -1,7 +1,12 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Queryable, readSnapshot } from '../../database/read-snapshot';
-import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../bitcoin-limits';
+import {
+  MAX_WAITING_REQUESTS,
+  REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
+  REQUESTED_ADDRESSES_WINDOW_DAYS,
+  WAITING_REQUESTS_WINDOW_HOURS,
+} from '../bitcoin-limits';
 import { LOCK_ACCOUNT_REQUESTS, requestExpired } from './address-request';
 
 /**
@@ -88,14 +93,15 @@ const ownDescriptorAddress = (address: string) => `EXISTS (
  * writes nothing when the account's new requests would take it over `cap` addresses of the blockchain requested within
  * the last `REQUESTED_ADDRESSES_WINDOW_DAYS` (counted from the last request). The count is the account's own
  * (`btc_address_request`): every address it asks for counts, whether or not another account or a descriptor has it
- * watched already; only the addresses of its own registered descriptors do not count. So, for an address no descriptor
- * of the account derives, neither the refusal nor the status that `account` and `balance-history` answer tells whether
- * someone else watches it (prepare answers an address another account owns like one that is not synced yet, see
- * `BitcoinSendStore.foreignAddresses`, so its first answer does not tell; after one sync pass it does). An address of
- * the account's own descriptor is visible at once unless another account owns it, so for such an address all of them
- * tell at once (README, `POST prepare`, "What remains"). Otherwise an address
- * is answered `pending`, whatever its row holds,
- * until the sync service synced it after the account's first request of it (`synced_at` of the address not before
+ * watched already; only the addresses of its own registered descriptors do not count. It also answers `undefined` and
+ * writes nothing when the new requests would take the requests of all accounts waiting for their first sync over
+ * `MAX_WAITING_REQUESTS` and one of them is the account's; that count reads requests and sync times only, never an
+ * owner (`btc_address_owner`). So, for an address no descriptor of the account derives, neither the refusal nor the
+ * status that `account` and `balance-history` answer tells whether someone else watches it (prepare answers an address
+ * another account owns like one that is not synced yet, see `BitcoinSendStore.foreignAddresses`, so its first answer
+ * does not tell; after one sync pass it does). An address of the account's own descriptor is visible at once unless
+ * another account owns it, so for such an address all of them tell at once (README, `POST prepare`, "What remains").
+ * Otherwise an address is answered `pending`, whatever its row holds, until the sync service synced it after the account's first request of it (`synced_at` of the address not before
  * `first_requested_at` of the account's request; the sync service syncs every address with a newer request again).
  * A watched and an unwatched address thereby both need one pass of the sync service before they answer. A renewed
  * request keeps its first request time while it has not expired ({@link requestExpired}), so a returning wallet sees
@@ -128,6 +134,21 @@ export async function requestWatchedAddresses(
       [blockchain, walletAccountId, REQUESTED_ADDRESSES_WINDOW_DAYS],
     );
     if (number(counts.requested) + fresh.length > cap) {
+      return undefined;
+    }
+    // The backlog of first syncs of all accounts (`MAX_WAITING_REQUESTS`); an account with nothing waiting is not
+    // refused, so a flood of other accounts cannot lock it out. A request waits while its address was not synced after
+    // it (the rule of the answers), within the window: never by the current state of the address's row (in error, for
+    // example), which another account's watch could decide.
+    const [waiting] = await runner.query(
+      `SELECT count(*) AS "total", count(*) FILTER (WHERE r."wallet_account_id" = $2) AS "own"
+       FROM "btc_address_request" r
+       JOIN "btc_watched_address" w ON w."blockchain" = r."blockchain" AND w."address" = r."address"
+       WHERE r."blockchain" = $1 AND r."first_requested_at" > now() - make_interval(hours => $3::int)
+         AND NOT COALESCE(w."synced_at" >= r."first_requested_at", false)`,
+      [blockchain, walletAccountId, WAITING_REQUESTS_WINDOW_HOURS],
+    );
+    if (number(waiting.own) > 0 && number(waiting.total) + fresh.length > MAX_WAITING_REQUESTS) {
       return undefined;
     }
   }
@@ -218,7 +239,8 @@ export class ChainStore {
    * Asks the sync service to watch the addresses: a new one is added as `pending` for the wallet account; a known one is
    * marked requested again. Answers the addresses the sync service has not synced since the account first asked for
    * them (answered as not synced yet whatever their rows hold), or `undefined` and writes nothing when the new requests would take the wallet
-   * account over `cap` requested addresses of the blockchain. The only write of the account and balance-history routes.
+   * account over `cap` requested addresses of the blockchain or beyond the waiting-request cap (`MAX_WAITING_REQUESTS`;
+   * see `requestWatchedAddresses`). The only write of the account and balance-history routes.
    * The rows are written in address order, so two requests with the same addresses never wait on each other in a
    * circle.
    */

@@ -481,7 +481,18 @@ the service already watches it for someone else, until the sync service has sync
 pass, normally within seconds); a client shows `syncing` and asks again. A wallet account may have at most 1000 such
 addresses per blockchain requested within the last 30 days (counted from each address's last request by this account,
 whoever else watches it; the addresses of its own registered descriptors are not counted); new ones beyond answer 409
-`TooManyAddresses` and are not added. An address the wallet no longer asks for leaves the count after 30 days; the sync
+`TooManyAddresses` and are not added. The same answer comes when the new addresses would take the requests of all
+accounts of the blockchain waiting for their first sync (made within 24 hours, `syncing` to their account) over 1000,
+and one of them is this wallet account's; a wallet account with no address `syncing` is not refused for it, and
+addresses it was given before stay. That count reads requests and sync times only, never who owns an address, so this
+answer tells nothing about an owner. The sync service reads the addresses on probation (never synced, or failed and
+out of quarantine) of all accounts in turns, one per account and turn, after those of registered descriptors
+(addresses that failed before come after those that never did). Within a turn the account that has waited longest
+comes first: since its request, or since its last address was read if that was later. So a wallet account's oldest
+address on probation that never failed waits, from the first round of the sync service that starts after it is due,
+after the addresses of registered descriptors and older addresses without a request, for at most one address of each
+account that waited before it, also when many accounts asked for many addresses earlier. A round already underway
+first finishes the up to 20 addresses it took at its start, possibly several of one account. An address the wallet no longer asks for leaves the count after 30 days; the sync
 service stops watching an address without descriptor that no account asked for within 30 days if it never had any
 transaction, and within 180 days if it had (so a wallet that comes back within half a year finds its balance at once;
 one that comes back later sees its addresses as `syncing` for one pass). An address without
@@ -525,7 +536,8 @@ Errors:
 - 404 `DescriptorNotRegistered`: no `addresses` and no registered descriptor.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 409 `TooManyAddresses`: the addresses new to the wallet account would take it over 1000 addresses of the
-  blockchain it requested within the last 30 days.
+  blockchain it requested within the last 30 days, or would take the requests of all accounts waiting for their first
+  sync over 1000 and one of them is the wallet account's (ask again once its addresses stopped `syncing`, or 24 hours after their request at the latest).
 - 429 `AccountRateLimited`: the account sent 60 requests in the last minute to this instance. Every request that
   passes the session check and the JSON type check uses this budget (a sliding window kept in the memory of each
   running instance), also one that is then refused.

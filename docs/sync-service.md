@@ -32,10 +32,10 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads               | Writes                                                                                              |
-| ------------- | ------------------- | --------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | everything          | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows            |
-| `wallet_sync` | the tables it syncs | `sync_job_state` and the synced rows (Bitcoin, `price_quote`, `price_point`); nothing of the others |
+| Role          | Reads                                                     | Writes                                                                                                                        |
+| ------------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | everything except the sync service's own `btc_probe_turn` | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows                                      |
+| `wallet_sync` | the tables it syncs                                       | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`) and its own `btc_probe_turn`; nothing of the others |
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`); wallet-api inserts requests and renews their times only (an expired request
@@ -52,7 +52,8 @@ txid of a transaction the key holder sent elsewhere, is kept as well (the same l
 descriptor of another account that derives the address: prepare, `account`, and `balance-history` treat such an
 address as no address of that descriptor, also while its row stays linked (an owner whose signed submit came after the
 gap extension linked the address; wallet-api may update only `last_requested_at` of `btc_watched_address`, so it
-cannot unlink a row).
+cannot unlink a row). The last turn of each account on probation (`btc_probe_turn`, below) is the sync service's alone;
+wallet-api has no access to it.
 
 **Deploy condition of `ProvenAddressOwner1798480000000`.** The migration runs once, when the first container of the new
 image starts (`docker/entrypoint.sh`, before the API listens). Every API container of an earlier image must be stopped
@@ -221,9 +222,27 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   `addresses`, and read again there when its status changes or a rollback asks for it, the longest unsynced first, before
   anything else of a run. Every other address (never synced, or failed and out of quarantine) is on probation: per round
   of a run at most `PROBE_BATCH` (20) of them are read one after the other on `probe`, derived addresses of descriptors
-  first, then those that never failed, then the most recently requested. The first timeout closes `probe` and ends the
-  round, so a run costs at most one timeout per round, whatever the number of slow addresses, and a slow read on
-  probation never closes `addresses`. An address that syncs on probation is subscribed alone on `addresses`, right after
+  first (not bounded across accounts, descriptors per account each with its gap limit), then the requested ones by
+  failure count (never failed first), and within each failure count in turns of the accounts that asked for them
+  (every account's oldest request first, then every account's second, and so on, by first request). Within a turn the
+  accounts come in the order their turn came due: the time of the request, or the account's last read on probation
+  if that was later. Every address the probe reads (synced, failed, timed out, or refused) takes the turn of the
+  account it was read for at once (`btc_probe_turn`), so that account goes behind every account that waits from
+  before in the lists of the next rounds. An address several accounts asked for takes the earliest turn among their
+  requests, with the account and the time of that same request, so an account that asks later cannot lend an address
+  an older time; an address without a request is a turn of its own, due when it was added. So asking again moves
+  nothing ahead, and an account's never-failed first address (its oldest never-failed address on probation) waits,
+  counted from the first round that starts after it is due, after the derived addresses and the addresses without a
+  request that were due before, for at most one read of every other account whose first turn was not due later,
+  however many addresses they asked for and over any number of rounds; failed addresses come after, in turns per
+  failure count. A round reads the list it took at its start, so a round already underway when the address comes due
+  first finishes that list: up to `PROBE_BATCH` reads, possibly several of one account (when fewer accounts wait than
+  the list holds), and at most one timeout. The first timeout closes `probe` and ends the round, so a run costs at most
+  one timeout per round, whatever the number of slow addresses, and a slow read on probation never closes `addresses`.
+  The turn is taken when the read was sent and ended, before the address's confirming subscription: a read that timed
+  out takes it whether or not its timeout is booked (see "Quarantine"); an address the round did not reach (after a
+  timeout of the run, or the connection is gone), a read held while a connection resubscribes, and a read that a lost
+  connection or a failing database ended take none. An address that syncs on probation is subscribed alone on `addresses`, right after
   its read and before the next address is read: the server taking it confirms the address (its failures are over);
   refusing it or not answering in time is a further failure of the address, so its pause doubles, and a timeout ends
   the round as well. That one subscription is the only request of probation on `addresses`: when the server does not
@@ -316,7 +335,15 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   for one pass. The addresses are deleted in a transaction of their own, locked in address order, and the requests of
   each account under its advisory lock, so the expiry never deadlocks with a request of wallet-api. The expiry never
   touches `btc_address_owner`: the account whose signed spend of an address was submitted first stays its owner, also
-  when another account asks for the address after its watch row was deleted.
+  when another account asks for the address after its watch row was deleted. A request waits for its first sync while it
+  was made within 24 hours and its address was not synced after it, whatever state the address's row is in, so the
+  refusal below never depends on another account's watch. wallet-api refuses new addresses (409 `TooManyAddresses`,
+  nothing written) when they would take the waiting requests of all accounts over `MAX_WAITING_REQUESTS` (1000) and
+  one of them is the account's. An account with no waiting request is not refused by it: at the cap it can add one more
+  request (up to 50 addresses). Requests admitted before stay waiting, up to the cap of 1000 per account, and accounts
+  can be registered freely, so the total is not bounded. What an account's new address waits for is the order on
+  probation (above). The waiting count reads requests and sync times only, never an owner (`btc_address_owner`), so
+  this refusal tells nothing about who owns an address.
 - **Requests after the last sync.** wallet-api answers an address as not synced to an account until the address was
   synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so, for an
   address that no descriptor of that account derives, the answers of `account` and `balance-history` do not tell

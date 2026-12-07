@@ -1,6 +1,7 @@
 import { DataSource } from 'typeorm';
 import { BITCOIN_NETWORKS } from '../../../src/bitcoin/bitcoin-network';
 import {
+  MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
   REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
   REQUESTED_ADDRESSES_WINDOW_DAYS,
 } from '../../../src/bitcoin/bitcoin-limits';
@@ -12,9 +13,11 @@ import {
   MAX_GAP_ROUNDS,
   MAX_REQUESTED_ADDRESS_HISTORY,
   Mutex,
+  PROBE_BATCH,
   REQUEST_CURSOR_MARGIN_MS,
 } from '../../../src/sync/bitcoin/bitcoin-chain-sync';
 import { HISTORY_TOO_LONG } from '../../../src/bitcoin/chain/address-request';
+import { requestWatchedAddresses } from '../../../src/bitcoin/chain/chain.store';
 import {
   BitcoinStore,
   QUARANTINE_MAX_SECONDS,
@@ -144,7 +147,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
     await source.query(
       'TRUNCATE "btc_utxo", "btc_address_transaction", "btc_transaction", "btc_watched_address", ' +
         '"btc_wallet_descriptor", "btc_block", "btc_chain_tip", "btc_fee_estimate", "btc_address_request", ' +
-        '"btc_address_owner"',
+        '"btc_address_owner", "btc_probe_turn"',
     );
     histories.clear();
     unspent.clear();
@@ -901,6 +904,179 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect(order).toEqual([hashOf(0, 1), hashOf(0, 0), hashOf(0, 2)]);
     });
 
+    describe('requested addresses of many accounts', () => {
+      const FLOODERS = [1, 2, 3].map((n) => `00000000-0000-4000-8000-0000000000f${n}`);
+      const VICTIM = '00000000-0000-4000-8000-0000000000fa';
+      /** The account asked for the address `minutesAgo` minutes ago, as wallet-api records it. */
+      const askedFor = async (walletAccountId: string, address: string, minutesAgo: number) => {
+        const at = `now() - make_interval(mins => $3::int)`;
+        await source.query(
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "first_requested_at",
+             "last_requested_at")
+           VALUES ('BitcoinRegtest', $1, $2, ${at}, ${at}) ON CONFLICT DO NOTHING`,
+          [address, walletAccountId, minutesAgo],
+        );
+        await source.query(
+          `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id", "first_requested_at",
+             "last_requested_at")
+           VALUES ('BitcoinRegtest', $1, $2, ${at}, ${at})`,
+          [address, walletAccountId, minutesAgo],
+        );
+      };
+      const probation = async () =>
+        (await new BitcoinStore(db, 'BitcoinRegtest').probationAddresses(100)).map((row) => row.address);
+
+      beforeEach(async () => {
+        for (const id of [...FLOODERS, VICTIM]) {
+          await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1) ON CONFLICT DO NOTHING`, [id]);
+        }
+      });
+
+      it("reads an account's first address within one pass while other accounts keep asking for theirs", async () => {
+        await connect();
+        // Each flooding account asked for 30 addresses an hour ago: 90 in all, more than four passes of the probe.
+        const flooded = FLOODERS.map((_, n) => Array.from({ length: 30 }, (__, i) => account.address(0, n * 30 + i)));
+        for (const [n, addresses] of flooded.entries()) {
+          for (const address of addresses) {
+            await askedFor(FLOODERS[n], address, 60);
+          }
+        }
+        // The victim asks for one new address, through the same path as account, balance-history, and prepare.
+        const victim = account.address(1, 0);
+        await requestWatchedAddresses(source, 'BitcoinRegtest', VICTIM, [victim], MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+        // Then the flooding accounts ask for all their addresses again, which put them first before this change.
+        for (const [n, addresses] of flooded.entries()) {
+          await requestWatchedAddresses(
+            source,
+            'BitcoinRegtest',
+            FLOODERS[n],
+            addresses,
+            MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+          );
+        }
+        await sync.syncAddresses();
+        // Here (no descriptors, no failed addresses, no timeouts) the first turn holds one address of each of the four
+        // accounts, which fits in one probe batch: the victim's first address is read in the first pass, however many
+        // addresses the others asked for, or how often.
+        expect(FLOODERS.length + 1).toBeLessThanOrEqual(PROBE_BATCH);
+        expect(await watched(victim)).toMatchObject({ status: 'synced' });
+        const synced = await source.query(
+          `SELECT "wallet_account_id" AS "account", count(*)::int AS "n" FROM "btc_watched_address"
+           WHERE "synced_at" IS NOT NULL GROUP BY "wallet_account_id" ORDER BY "wallet_account_id"`,
+        );
+        // The pass read PROBE_BATCH addresses in turns: the victim's one, and the rest shared by the flooding accounts.
+        expect(synced).toEqual([
+          { account: FLOODERS[0], n: 7 },
+          { account: FLOODERS[1], n: 6 },
+          { account: FLOODERS[2], n: 6 },
+          { account: VICTIM, n: 1 },
+        ]);
+      });
+
+      it('takes the requested addresses in turns of their accounts, oldest first request first', async () => {
+        const [x1, x2, x3, y1, y2, shared, loose] = [0, 1, 2, 3, 4, 5, 6].map((index) => account.address(0, index));
+        // X asked for three addresses long ago and asks for them again now; Y asked later for two.
+        await askedFor(FLOODERS[0], x1, 60);
+        await askedFor(FLOODERS[0], x2, 59);
+        await askedFor(FLOODERS[0], x3, 58);
+        await askedFor(FLOODERS[1], y1, 30);
+        await askedFor(FLOODERS[1], y2, 29);
+        await source.query(`UPDATE "btc_watched_address" SET "last_requested_at" = now()`);
+        await source.query(`UPDATE "btc_address_request" SET "last_requested_at" = now()`);
+        // An address the victim asked for first (its first turn) and X last: it takes its earliest turn.
+        await askedFor(VICTIM, shared, 10);
+        await askedFor(FLOODERS[0], shared, 5);
+        // An address without any request is a turn of its own.
+        await source.query(
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "first_requested_at")
+           VALUES ('BitcoinRegtest', $1, now() - interval '20 minutes')`,
+          [loose],
+        );
+        expect(await probation()).toEqual([x1, y1, loose, shared, x2, y2, x3]);
+        // An address that failed before comes after those that never did, in turns of its own.
+        await source.query(
+          `UPDATE "btc_watched_address" SET "failed_attempts" = 1, "status" = 'error', "last_error" = 'busy', "scripthash" = 'x'
+           WHERE "address" = ANY($1::text[])`,
+          [[x1, y1]],
+        );
+        expect(await probation()).toEqual([x2, y2, loose, shared, x3, x1, y1]);
+      });
+
+      it('takes the turn and the time of one request, so an account asking later cannot lend an older time', async () => {
+        const [x1, b1, v1] = [0, 1, 2].map((index) => account.address(0, index));
+        // X asked for x1, then b1 (its second turn); the victim asked for v1; a new account B asks for b1 last (its
+        // first turn). b1 takes B's turn with B's time, not X's older time.
+        await askedFor(FLOODERS[0], x1, 60);
+        await askedFor(FLOODERS[0], b1, 50);
+        await askedFor(VICTIM, v1, 30);
+        await askedFor(FLOODERS[1], b1, 10);
+        expect(await probation()).toEqual([x1, v1, b1]);
+      });
+
+      it('reads a first address after at most one read of each account that waited before it, across passes', async () => {
+        await connect();
+        // More accounts than one probe batch asked for four addresses each an hour ago: their backlog takes five passes.
+        const many = Array.from(
+          { length: PROBE_BATCH + 1 },
+          (_, n) => `00000000-0000-4000-8000-0000000001${n.toString(16).padStart(2, '0')}`,
+        );
+        const backlog = many.map((_, n) => Array.from({ length: 4 }, (__, i) => account.address(0, n * 4 + i)));
+        for (const [n, id] of many.entries()) {
+          await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1) ON CONFLICT DO NOTHING`, [id]);
+          for (const address of backlog[n]) {
+            await askedFor(id, address, 60);
+          }
+        }
+        // The victim asks for one new address; then the others ask for all of theirs again.
+        const victim = account.address(1, 0);
+        await requestWatchedAddresses(source, 'BitcoinRegtest', VICTIM, [victim], MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+        for (const [n, id] of many.entries()) {
+          await requestWatchedAddresses(source, 'BitcoinRegtest', id, backlog[n], MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+        }
+        const syncedPerAccount = async () =>
+          (
+            await source.query(
+              `SELECT "wallet_account_id" AS "account", count(*)::int AS "n" FROM "btc_watched_address"
+               WHERE "synced_at" IS NOT NULL GROUP BY "wallet_account_id"`,
+            )
+          ).map((row: { n: number }) => row.n);
+        // Pass 1: the first turn of the PROBE_BATCH + 1 accounts that asked earlier fills the batch.
+        await sync.syncAddresses();
+        expect(await watched(victim)).toMatchObject({ status: 'pending' });
+        expect(await syncedPerAccount()).toEqual(Array(PROBE_BATCH).fill(1));
+        // Pass 2: the accounts that were read are due from their read on, after the victim; the one account that was
+        // not read yet and then the victim come first. Here (no descriptors, no failed addresses, no timeouts) at most
+        // one address of each of the PROBE_BATCH + 1 accounts is read before the victim's: within two passes.
+        await sync.syncAddresses();
+        expect(await watched(victim)).toMatchObject({ status: 'synced' });
+        const counts = await syncedPerAccount();
+        expect(counts.reduce((sum: number, n: number) => sum + n, 0)).toBe(2 * PROBE_BATCH);
+        expect(Math.max(...counts)).toBeLessThanOrEqual(2);
+        // The others keep taking turns: pass 3 reads a further address of each account in the order they were read.
+        await sync.syncAddresses();
+        expect(Math.max(...(await syncedPerAccount()))).toBeLessThanOrEqual(3);
+      });
+
+      it('takes the turn of an account also when the read of its address fails', async () => {
+        await connect();
+        const [x1, x2, v1] = [0, 1, 2].map((index) => account.address(0, index));
+        // The server refuses x1.
+        mock.handlers['blockchain.scripthash.get_history'] = ([hash]) => {
+          if (hash === hashOf(0, 0)) {
+            throw new Error('busy');
+          }
+          return histories.get(hash as string) ?? [];
+        };
+        await askedFor(FLOODERS[0], x1, 60);
+        await sync.syncAddresses();
+        expect(await watched(x1)).toMatchObject({ status: 'error', failed_attempts: 1 });
+        // X asked for x2 before the victim asked for v1, but X's turn was taken by the failed read after both.
+        await askedFor(FLOODERS[0], x2, 59);
+        await askedFor(VICTIM, v1, 30);
+        expect(await probation()).toEqual([v1, x2]);
+      });
+    });
+
     it('books nothing on the addresses while the server fails, and syncs them once it recovers', async () => {
       await connect();
       const [first, second] = [0, 1].map((index) => account.address(0, index));
@@ -1459,6 +1635,25 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
     };
     const disconnects = (role: string) =>
       metrics.get('wallet_sync_electrum_disconnects_total', { blockchain: 'BitcoinRegtest', connection: role });
+    /** Makes the watched address a request of the account, made `minutesAgo` minutes ago, as wallet-api records it. */
+    const requestedBy = async (walletAccountId: string, address: string, minutesAgo: number) => {
+      await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1) ON CONFLICT DO NOTHING`, [walletAccountId]);
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id", "first_requested_at",
+           "last_requested_at")
+         VALUES ('BitcoinRegtest', $1, $2, now() - make_interval(mins => $3::int), now() - make_interval(mins => $3::int))`,
+        [address, walletAccountId, minutesAgo],
+      );
+    };
+    /** The accounts whose turn on probation was taken (`btc_probe_turn`). */
+    const turns = async () =>
+      (
+        await source.query(
+          `SELECT "wallet_account_id" FROM "btc_probe_turn" WHERE "blockchain" = 'BitcoinRegtest'
+           ORDER BY "wallet_account_id"`,
+        )
+      ).map((row: { wallet_account_id: string }) => row.wallet_account_id);
+    const TURN_ACCOUNTS = ['00000000-0000-4000-8000-0000000000fb', '00000000-0000-4000-8000-0000000000fc'];
 
     it('costs at most one timeout per run however many slow addresses wait, and never the confirmed ones', async () => {
       await connectAll();
@@ -1466,12 +1661,11 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       await insertAddresses(good);
       await split.syncAddresses();
       expect(addressConnection.isSubscribed(hashOf(0, 0))).toBe(true);
-      // Eight slow addresses are requested, then a good new one, requested most recently.
-      const slowHashes = Array.from({ length: 8 }, (_, index) => hashOf(0, index + 1));
-      await insertAddresses(...slowHashes.map((_, index) => account.address(0, index + 1)));
+      // A good new address is requested, then eight slow ones (the oldest request is read first).
       const fresh = account.address(1, 0);
       await insertAddresses(fresh);
-      await source.query(`UPDATE "btc_watched_address" SET "last_requested_at" = now() WHERE "address" = $1`, [fresh]);
+      const slowHashes = Array.from({ length: 8 }, (_, index) => hashOf(0, index + 1));
+      await insertAddresses(...slowHashes.map((_, index) => account.address(0, index + 1)));
       slow(...slowHashes);
       // A payment to the confirmed address.
       const funding = fundingTx([
@@ -2149,6 +2343,33 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(await watched(address)).toMatchObject({ status: 'synced', failed_attempts: 0 });
         expect(disconnects('probe')).toBeUndefined();
       }, 15_000);
+
+      it('takes no turn for a read held while a reconnect resubscribes, and the turn once the address is read', async () => {
+        await connectAll();
+        const wanted = Array.from({ length: RESUBSCRIBE_BATCH }, (_, index) => hashOf(1, index));
+        await addressConnection.subscribe(wanted);
+        const subscribe = mock.handlers['blockchain.scripthash.subscribe'];
+        mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) =>
+          wanted.includes(params[0] as string)
+            ? new Promise((resolve) => setTimeout(() => resolve(subscribe(params, socket)), 10))
+            : subscribe(params, socket);
+        const address = account.address(0, 0);
+        await insertAddresses(address);
+        await requestedBy(TURN_ACCOUNTS[0], address, 1);
+        mock.serial = true;
+        await addressConnection.stop();
+        addressConnection.start();
+        await until(() => subscriptionsOf(wanted[1]) === 2);
+
+        // Held: not read, so the account keeps its place in the order on probation.
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(historyReads(hashOf(0, 0))).toBe(0);
+        expect(await turns()).toEqual([]);
+        await until(() => !mock.busy && wanted.every((hash) => addressConnection.isSubscribed(hash)));
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(await watched(address)).toMatchObject({ status: 'synced', failed_attempts: 0 });
+        expect(await turns()).toEqual([TURN_ACCOUNTS[0]]);
+      }, 15_000);
     });
 
     describe('a timeout reported by another connection during the control request', () => {
@@ -2425,6 +2646,23 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(sent(hashOf(0, 0))).toEqual(['blockchain.scripthash.get_history']);
         expect(sent(hashOf(0, 1))).toEqual([]);
         expect(await watched(first)).toMatchObject({ synced_at: null, failed_attempts: 0, next_retry_at: null });
+      });
+
+      it('takes the turn of the read that was sent, even with nothing booked, and none for an address not reached', async () => {
+        await connectAll();
+        const [first, second] = [account.address(0, 0), account.address(0, 1)];
+        await insertAddresses(first, second);
+        await requestedBy(TURN_ACCOUNTS[0], first, 2);
+        await requestedBy(TURN_ACCOUNTS[1], second, 1);
+        const spy = timeoutDuringHistory(hashOf(0, 0));
+        try {
+          await expect(split.syncAddresses()).resolves.toBeUndefined();
+        } finally {
+          spy.mockRestore();
+        }
+        expect(historyReads(hashOf(0, 1))).toBe(0);
+        expect(await watched(first)).toMatchObject({ synced_at: null, failed_attempts: 0, next_retry_at: null });
+        expect(await turns()).toEqual([TURN_ACCOUNTS[0]]);
       });
 
       it('does not unsubscribe a requested address over the history bound, but stops watching it', async () => {

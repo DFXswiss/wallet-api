@@ -2,7 +2,14 @@ import type { JobResult } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
 import type { BitcoinChainConfig } from './bitcoin-config';
-import { AddressSync, BitcoinStore, DescriptorRow, StoredBlock, WatchedAddress } from './bitcoin-store';
+import {
+  AddressSync,
+  BitcoinStore,
+  DescriptorRow,
+  ProbationAddress,
+  StoredBlock,
+  WatchedAddress,
+} from './bitcoin-store';
 import {
   AnalysedTransaction,
   HistoryItem,
@@ -79,6 +86,12 @@ class SentNothingAfterTimeout extends Error {}
  * is booked, so the pass ends on the timeout itself.
  */
 const TIMED_OUT = Symbol('timed out');
+
+/**
+ * An address read held while a connection resubscribes (`WaitForResubscription`): nothing booked, no timeout of the
+ * run, and no turn taken on probation (`BitcoinStore.takeTurn`); the pass ends, and the address waits for a later run.
+ */
+const HELD = Symbol('held');
 
 export type ChainSyncSettings = { gapLimit: number; reorgDepth: number; maxIndexLag: number };
 
@@ -955,10 +968,14 @@ export class BitcoinChainSync {
    * on the probe connection; a timeout closes it and ends the pass, also when it reconnects meanwhile. An address that
    * syncs is confirmed and subscribed on the address connection right after its read, before the next one is read; a
    * timeout of that subscription ends the pass as well. An address that is no address of this network is marked as an
-   * error and left out; it never stops the others. Answers whether a descriptor address is used.
+   * error and left out; it never stops the others. Every address read (or refused) takes the turn of the account it was
+   * read for (`BitcoinStore.takeTurn`) at once, before its confirmation, so that account's next address is due behind
+   * the accounts that wait, also when the pass ends early: a read that timed out took its turn whether or not its
+   * timeout was booked. An address the pass did not reach (after a timeout of this run, or the connection is gone) and
+   * a read held while a connection resubscribes take nothing. Answers whether a descriptor address is used.
    */
   private async probeAddresses(): Promise<boolean> {
-    const rows: WatchedAddress[] = [];
+    const rows: ProbationAddress[] = [];
     for (const row of await this.store.probationAddresses(PROBE_BATCH)) {
       if (row.scripthash === null) {
         let hash: string;
@@ -971,6 +988,7 @@ export class BitcoinChainSync {
             result: 'invalid',
           });
           await this.store.markAddressError(row.address, new Error(`not an address of ${this.blockchain}`));
+          await this.store.takeTurn(row.turnAccountId);
           continue;
         }
         row.scripthash = hash;
@@ -978,21 +996,28 @@ export class BitcoinChainSync {
       }
       rows.push(row);
     }
-    const { used } = await this.syncRows(rows, this.probeElectrum, 'probation');
+    const { used } = await this.syncRows(rows, this.probeElectrum, 'probation', (row) =>
+      this.store.takeTurn(row.turnAccountId),
+    );
     return used;
   }
 
   /**
    * Syncs the rows one after the other until a read times out or the connection is gone; answers whether a descriptor
-   * address is used, and whether rows were left for the next run (`cut`: a timeout, which also sets `runTimedOut`, or
-   * the connection is gone). `pass` says whose a timeout is: on `probation` (each address alone after its read is
-   * confirmed by its subscription, `confirmAddress`) and in a `verdict` (`judgeSuspects`) it is the address's own and
-   * puts it into quarantine; among the `confirmed` addresses it makes the address a suspect, decided on a later run.
+   * address is used, and whether rows were left for the next run (`cut`: a timeout, which also sets `runTimedOut`, a read
+   * held while a connection resubscribes, or the connection is gone). `pass` says whose a timeout is: on `probation`
+   * (each address alone after its read is confirmed by its subscription, `confirmAddress`) and in a `verdict`
+   * (`judgeSuspects`) it is the address's own and puts it into quarantine; among the `confirmed` addresses it makes the
+   * address a suspect, decided on a later run. `read` follows every row whose read was sent and ended (synced, failed,
+   * timed out, or refused for its long history), before its confirmation and before the next one starts; not a row the
+   * pass did not reach, nor a read held while a connection resubscribes (`HELD`), nor one that a lost connection or a
+   * failing database ended.
    */
-  private async syncRows(
-    rows: readonly WatchedAddress[],
+  private async syncRows<T extends WatchedAddress>(
+    rows: readonly T[],
     electrum: ElectrumApi,
     pass: 'confirmed' | 'probation' | 'verdict',
+    read: (row: T) => Promise<void> = async () => undefined,
   ): Promise<{ used: boolean; cut: boolean }> {
     let ok = 0;
     let descriptorUsed = false;
@@ -1004,6 +1029,12 @@ export class BitcoinChainSync {
         break;
       }
       const used = await this.syncAddressOrQuarantine(row, electrum, pass !== 'confirmed');
+      if (used === HELD) {
+        // Not read: nothing booked, no turn taken; the address waits for a later run.
+        cut = true;
+        break;
+      }
+      await read(row);
       if (used === TIMED_OUT) {
         // The timeout closed the connection, which may have reconnected while the failure was booked; one timeout per
         // run, the rest waits for the next run.
@@ -1039,15 +1070,15 @@ export class BitcoinChainSync {
    * quarantine (it is no longer watched until then), or it is a requested address whose history is too long (marked,
    * unsubscribed, and left out until a descriptor derives it; no failure of the run or of the address). A timeout
    * answers `TIMED_OUT`, without a control request: with `timeoutIsOwn` it is the address's failure; otherwise the
-   * address becomes a suspect and nothing is booked on it yet. A lost Electrum connection, a failing server (an error
-   * answer, and the control request fails too), and a failing database (`AddressStoreError`) are no failure of the
-   * address: they end the run and book nothing on it.
+   * address becomes a suspect and nothing is booked on it yet. A read held while a connection resubscribes answers
+   * `HELD`. A lost Electrum connection, a failing server (an error answer, and the control request fails too), and a
+   * failing database (`AddressStoreError`) are no failure of the address: they end the run and book nothing on it.
    */
   private async syncAddressOrQuarantine(
     row: WatchedAddress,
     electrum: ElectrumReads,
     timeoutIsOwn: boolean,
-  ): Promise<boolean | undefined | typeof TIMED_OUT> {
+  ): Promise<boolean | undefined | typeof TIMED_OUT | typeof HELD> {
     const sent = new Set<string>();
     try {
       return await this.syncAddress(row, this.guarded(electrum, sent, timeoutIsOwn));
@@ -1056,7 +1087,7 @@ export class BitcoinChainSync {
         // Nothing booked and no timeout of the run: the pass ends, and the address (on probation, or still a suspect)
         // waits for a later run; the end of the resubscription triggers one (`onStatus`, `onSubscribeFailed`).
         this.log.info('address read waits until a reconnect has resubscribed', { blockchain: this.blockchain });
-        return TIMED_OUT;
+        return HELD;
       }
       if (error instanceof HistoryTooLong) {
         this.log.warn('address refused', { blockchain: this.blockchain, reason: 'history too long' });
