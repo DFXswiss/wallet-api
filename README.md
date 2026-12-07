@@ -68,6 +68,12 @@ Optional variables:
 
 - `PORT`: listening port, default `3000`.
 - `PASSKEY_RP_ID` and `PASSKEY_ORIGIN`: the WebAuthn relying party pair. Passkey routes return 503 until it is valid.
+- `PASSKEY_LOCAL_ORIGIN` (`stg` and `dev` only): a second relying party for the app run on a developer's machine
+  against this hosted environment, exactly `http://localhost` with an optional port (the app's default is
+  `http://localhost:3001`). Its RP ID is `localhost`: a ceremony whose `Origin` header (begin) or client data origin
+  (finish) is exactly this value runs against `localhost`, every other ceremony against `PASSKEY_RP_ID`. Passkeys made
+  on localhost are separate passkeys with their own wallets; they never reach a passkey of the environment's app host.
+  The origin is also allowed by CORS. Any value on `prd` or `loc`, and any other value, turns passkeys off (503).
 - `ESPLORA_BASE_URLS` and `ESPLORA_REGTEST_URL` are no longer read: no route forwards to Esplora (steps 3, 5, and 6
   of docs/sync-migration-plan.md). `BitcoinRegtest` is answered on `stg`, `dev`, and `loc` and answers 404
   `EsploraNotConfigured` on `prd`; the sync service reads the chain over Electrum (docs/sync-service.md).
@@ -429,11 +435,11 @@ at least 32 characters), and deletes them with the expired challenge and the exp
 ## Browser access (CORS)
 
 Browsers on the app origin call this API through the DFX API host. CORS allows only the environment's app origin (on
-`loc`, also `PASSKEY_ORIGIN`) and no other:
+`loc`, also `PASSKEY_ORIGIN`; on `stg` and `dev`, also a valid `PASSKEY_LOCAL_ORIGIN`) and no other:
 
 - `prd`: `https://app.dfx.swiss`
-- `stg`: `https://stg-app.dfx.swiss`
-- `dev`: `https://dev-app.dfx.swiss`
+- `stg`: `https://stg-app.dfx.swiss` and `PASSKEY_LOCAL_ORIGIN` when set
+- `dev`: `https://dev-app.dfx.swiss` and `PASSKEY_LOCAL_ORIGIN` when set
 - `loc`: `http://localhost:3000` and `PASSKEY_ORIGIN` when it is a bare origin
 
 Allowed methods are `GET`, `POST`, and `PUT`; allowed request headers are `Authorization` and `Content-Type`.
