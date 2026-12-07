@@ -829,18 +829,22 @@ itself can run as a member of the `wallet_api` role, which may not change the sc
 **Every pull request targets `develop`.** Pull requests never target `staging` or `main`; those two branches change
 only through the release pull requests below.
 
-- `develop` is the integration branch and deploys the test environments: every push publishes the image tags `beta`
-  (DEV) and `stg` (STG). AI agents may merge their own pull requests into `develop` without a human review once the
-  reviews that [CONTRIBUTING.md](CONTRIBUTING.md) and [REVIEW.md](REVIEW.md) require are done on the head and every
-  check of the pull request is green.
-- `staging` is the release candidate for production. It deploys no environment and changes only through the release
-  pull request from `develop`.
+- `develop` is the integration branch and deploys DEV only (host `dfxcoredev`): every push publishes the image tag
+  `beta`.
+- `staging` is the release candidate for production and deploys STG only (host `dfxcorestg`): every push publishes the
+  image tag `stg`. It changes only through the release pull request from `develop`.
 - `main` is production: every push publishes the image tag `latest`. It changes only through the release pull request
   from `staging`.
 
-Release path: `develop` -> `staging` -> `main`. The Auto Release PR workflow opens both release pull requests as
+Every deployment runs by itself after the merge, with no manual step or approval before the rollout.
+
+Release path: `develop` -> `staging` -> `main`. Only the Auto Release PR workflow opens the release pull requests, as
 `github-actions[bot]`: a push to `develop` opens `Release: develop -> staging`, a push to `staging` opens
-`Release: staging -> main`. A person merges each of them. A push to `main` creates `develop` and `staging` when they are
+`Release: staging -> main`. No person and no AI agent opens one. An AI agent may merge a pull request into `develop`
+and the release pull request into `staging` once every merge condition of [CONTRIBUTING.md](CONTRIBUTING.md)
+("Branches and release") is met on its current head: the required reviews passed with no blocking finding, the A38
+report where required, all required checks green, mergeable, signed commits, no unanswered review comment. Only the
+owner merges the release pull request into `main`. A push to `main` creates `develop` and `staging` when they are
 absent.
 
 ## Development
@@ -862,8 +866,8 @@ caller sets its own `User-Agent`. Some upstreams, CoinGecko among them, refuse r
 
 ## Image
 
-The container image is `dfxswiss/wallet-api`. `develop` publishes the tags `beta` (DEV) and `stg` (STG), and `main`
-publishes the tag `latest`; the `staging` branch publishes nothing. Every run pushes the commit SHA tag; each run
+The container image is `dfxswiss/wallet-api`. `develop` publishes the tag `beta` (DEV), `staging` the tag `stg` (STG),
+and `main` the tag `latest` (PRD). Every run pushes the commit SHA tag; each run
 points the channel tag at the image of the
 branch's current head once that image exists;
 a manual run publishes only from the channel's own branch. The publishing jobs run in the GitHub environments

@@ -39,18 +39,37 @@ request that moves the seed or the private key into this service is incomplete.
 
 ## Branches and release
 
-- `develop` is the integration branch. Every pull request targets it. It deploys the test environments: every push
-  publishes the image tags `beta` (DEV, `wallet-api-dev.yml`) and `stg` (STG, `wallet-api-stg.yml`).
-- `staging` is the release candidate for production. It deploys no environment and changes only through the release
-  pull request from `develop`.
+The branch flow is feature branch -> `develop` -> `staging` -> `main`. Each of the three branches deploys exactly one
+environment, fully automatically: a push builds and publishes its image tag and rolls it out, with no manual step and no
+approval between the merge and the rollout.
+
+- `develop` is the integration branch. Every pull request targets it. It deploys DEV only (host `dfxcoredev`): every
+  push publishes the image tag `beta` (`wallet-api-dev.yml`).
+- `staging` is the release candidate for production. It deploys STG only (host `dfxcorestg`): every push publishes the
+  image tag `stg` (`wallet-api-stg.yml`). It changes only through the release pull request from `develop`.
 - `main` is production: every push publishes the image tag `latest` (`wallet-api-prd.yml`). It changes only through
   the release pull request from `staging`.
 
-Merging into `develop`: an AI agent may merge its own pull request into `develop` without a human review once the
-reviews this file and [REVIEW.md](REVIEW.md) require (both A38 review comments, or one where `.github/pr-guard.json`
-allows it) cover the head of the pull request and every check of the pull request is green on that head. A person may
-merge into `develop` under the same conditions. Nobody merges a pull request whose reviews or checks are missing or
-failing. The branch rule of `develop` enforces this without a required approval: it requires the checks of
+Merging: an AI agent may merge a pull request into `develop`, and the release pull request from `develop` into
+`staging`, once every condition of this repository is met on the current head of that pull request:
+
+- the reviews this file and [REVIEW.md](REVIEW.md) require (both A38 review comments, or one where
+  `.github/pr-guard.json` allows it) name exactly that head and report no blocking finding, and the A38 report or its
+  waiver covers that head, wherever the guard requires them (pull requests into `develop`; the release pull requests
+  into `staging` and `main` are excluded, section "Reviews and checks");
+- every required check and status is green on that head (a failed, cancelled, skipped or missing one is not green): the
+  checks of `wallet-api-ci.yml` and `A38 / report (develop)` into `develop`, "Release PR from the bot" and "Staging only
+  from develop" into `staging`;
+- the pull request is out of draft and GitHub reports it mergeable, without a conflict with its base;
+- every commit of the pull request is signed and verified by GitHub;
+- no review comment of the pull request is left unanswered.
+
+It merges with one explicit merge of exactly that head, never with auto-merge, and then checks that the pull request is
+merged. If a condition cannot be met, it does not merge and reports what is missing. A person may merge into `develop`
+and `staging` under the same conditions; nobody merges a pull request whose reviews or checks are missing or failing.
+Only the owner merges the release pull request from `staging` into `main`; no AI agent merges into `main`.
+
+The branch rule of `develop` enforces these conditions without a required approval: it requires the checks of
 `wallet-api-ci.yml` and the commit status `A38 / report (develop)` that the A38 guard (`a38-guard.yml`) sets on the
 head through GitHub Actions. That status passes only when the review comments the guard requires and a valid author
 report or its waiver cover the head; a missing second review keeps the pull request from Ready and moves a ready one
@@ -61,12 +80,14 @@ request `statuses: write` and post a passing `A38 / report (develop)` on its own
 next run on that head; a fork pull request cannot, its token is read-only. The section "Reviews and checks" lists
 this with the release statuses and names the fix.
 
-Release: `develop` -> `staging` -> `main`. The Auto Release PR workflow (`auto-release-pr.yaml`) opens both release pull
-requests, as `github-actions[bot]`: a push to `develop` opens `Release: develop -> staging`, a push to `staging`
-opens `Release: staging -> main`. A manual run (`workflow_dispatch`) works only on `develop` or `staging` and
-does the same as a push there; on any other branch it fails. A person does not open them, and a person merges each of them; no workflow and no AI
-agent merges a release pull request. On the next push to the head branch, the workflow closes a release pull request
-that a person opened and opens its own; a push to `develop` also closes every open pull request from `develop` into
+Release: `develop` -> `staging` -> `main`. Only the release automation opens the release pull requests: the Auto
+Release PR workflow (`auto-release-pr.yaml`), as `github-actions[bot]`. A push to `develop` opens `Release: develop ->
+staging`, a push to `staging` opens `Release: staging -> main`. A rerun of that workflow (`workflow_dispatch`) works
+only on `develop` or `staging` and does the same as a push there; on any other branch it fails. No person and no AI
+agent opens a release pull request, by hand or through the API (`gh pr create`, an agent's create-pull-request
+operation), and no workflow merges one: the paragraph "Merging" above says who merges them. On the next push to the head
+branch, the workflow closes a release pull request that someone else opened and opens its own; a push to `develop`
+also closes every open pull request from `develop` into
 `main`, since `develop` is released only through `staging`. The status "Release PR from the bot" fails any other
 author, the status "Staging only from develop" fails a pull request into `staging` whose head is not this repository's
 `develop`, and the status "Main only from staging" fails a pull request into `main` whose head is not this repository's
@@ -127,7 +148,7 @@ The time limits keep every run of a pull request or a push, waiting included, un
 
 The workflows use GitHub-hosted runners only, never self-hosted ones. Pull requests from forks get no secret: the checks
 of a pull request read none, its token is read-only, and nothing is built for deployment or published from a pull
-request; images are published only on a push to `develop` or `main` or by `workflow_dispatch`. Every action
+request; images are published only on a push to `develop`, `staging` or `main` or by `workflow_dispatch`. Every action
 from outside this repository is pinned to a full commit SHA.
 
 No workflow uses `pull_request_target`; `test/workflow-triggers.spec.ts` (part of `npm test`) fails if one does. A check
@@ -183,15 +204,10 @@ both accepting them as commit statuses set by GitHub Actions; the signal jobs ha
 no check run of a required name the merge stays blocked.
 
 One-time steps of this setup. Order: the release pull request from `develop` into `main` of the earlier setup is merged
-first; then the pull request that brings this setup is merged into `develop`.
-
-Before that pull request is merged into `develop`: from then on `wallet-api-stg.yml` runs on every push to `develop`
-in the environment `staging`. An admin of this repository therefore first switches the deployment branch of the
-environment `staging` from `staging` to `develop` ([docs/release-image.md](docs/release-image.md), step 1), once the
-last STG run of the earlier setup has finished (the merge of that release into `main` lets `staging-from-main.yml`
-start one on `staging`), and the
-operator of the image publish endpoint switches the claim for `stg` from `refs/heads/staging` to `refs/heads/develop`
-(step 6). Otherwise the STG run of that push is refused by the environment or by the endpoint.
+first; then the pull request that brings this setup is merged into `develop`. The environment `staging` keeps the
+deployment branch `staging` and the image publish endpoint keeps the claim `refs/heads/staging` for `stg`
+([docs/release-image.md](docs/release-image.md), steps 1 and 6): STG deploys `staging` in the earlier setup and in this
+one. No step below opens a release pull request; the Auto Release PR workflow opens each of them.
 
 At the release of this setup: the default branch is `main`, and GitHub runs a `workflow_run` workflow,
 `issue_comment` and `schedule` only from the default branch. So `release-pr-status.yml` and the guard's trigger on
@@ -200,18 +216,22 @@ earlier setup: its status workflow judges pull requests into `main` only, fails 
 other than `develop` and posts it again at every sweep (every 10 minutes), so a status set by hand does not last.
 Nothing judges pull requests into `staging`, and the A38 guard reads `.github/pr-guard.json` from `main`, which
 excludes only `main`: it enforces A38 on a pull request into `staging` and moves it back to Draft, and a Draft cannot
-be merged. So an admin releases this setup once by hand:
+be merged. The conditions of the paragraph "Merging" therefore cannot all be met for the first two release pull
+requests, so no AI agent merges them; the owner merges them once, as an admin of this repository:
 
-1. The first release pull request `develop -> staging`: the admin checks its author (`github-actions[bot]`) and head
-   (`DFXswiss/wallet-api@develop`), disables the workflow "dfx pr guard" (Actions > dfx pr guard > Disable workflow),
-   marks the pull request ready for review, merges it (with a bypass of the branch rule of `staging` when that rule
-   already requires statuses), and enables the workflow again right after the merge.
-2. The first release pull request `staging -> main`: the admin checks its author (`github-actions[bot]`) and head
-   (`DFXswiss/wallet-api@staging`) and merges it with a bypass of the branch rule of `main`; setting the statuses by
-   hand does not work here, because the earlier status workflow overwrites "Main only from develop" with a failure.
-3. Once that merge reaches `main`, the admin switches the branch rules: `staging` requires "Release PR from the bot"
+1. The first release pull request `develop -> staging`, opened by the Auto Release PR workflow: the owner checks its
+   author (`github-actions[bot]`) and head (`DFXswiss/wallet-api@develop`), disables the workflow "dfx pr guard"
+   (Actions > dfx pr guard > Disable workflow), marks the pull request ready for review, merges it (with a bypass of
+   the branch rule of `staging` when that rule already requires statuses), and enables the workflow again right after
+   the merge. The merge deploys STG without a further step.
+2. The first release pull request `staging -> main`, opened by the Auto Release PR workflow: the owner checks its author
+   (`github-actions[bot]`) and head (`DFXswiss/wallet-api@staging`) and merges it with a bypass of the branch rule of
+   `main`; setting the statuses by hand does not work here, because the earlier status workflow overwrites "Main only
+   from develop" with a failure.
+3. Once that merge reaches `main`, an admin switches the branch rules: `staging` requires "Release PR from the bot"
    and "Staging only from develop", `main` requires "Release PR from the bot" and "Main only from staging" instead of
-   "Main only from develop", all as commit statuses set by GitHub Actions. From then on `release-pr-status.yml`
+   "Main only from develop", all as commit statuses set by GitHub Actions; the rule of `staging` requires no approval
+   of a person ([docs/release-image.md](docs/release-image.md), step 5). From then on `release-pr-status.yml`
    provides them for every pull request into `staging` and `main`, and the guard no longer enforces A38 on `staging`.
 
 Reviews follow [REVIEW.md](REVIEW.md).

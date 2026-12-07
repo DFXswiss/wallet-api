@@ -1,5 +1,7 @@
 # Opens the two release pull requests as github-actions[bot]: a push to develop opens develop -> staging, a push to
-# staging opens staging -> main. A person merges each of them; this workflow never merges.
+# staging opens staging -> main. Nobody else opens them, no person and no AI agent. develop -> staging is merged by an
+# AI agent or a person once every merge condition of CONTRIBUTING.md is met; staging -> main only by the owner. This
+# workflow never merges.
 name: Auto Release PR
 
 on:
@@ -88,16 +90,15 @@ jobs:
           if [ "${BASE}" = "staging" ]; then
             body=$(printf '%s\n' \
               'EN:' \
-              'Merging this pull request moves the tested develop state to staging, the release candidate for production.' \
-              'That step is a human decision.' \
+              'Merging this pull request deploys the tested develop state to STG, the release candidate for production.' \
+              'An AI agent or a person merges it once every merge condition of CONTRIBUTING.md is met on its head.' \
               'This draft only proposes merging develop into staging.' \
               '' \
               '<details>' \
               '<summary>Details</summary>' \
               '' \
-              'develop deploys the test environments (tags beta and stg); staging deploys no environment.' \
+              'develop deploys DEV (tag beta); the merge into staging deploys STG (tag stg) without a manual step.' \
               'When this merge reaches staging, the workflow opens the release pull request from staging into main.' \
-              'Review the commits before merging.' \
               'This workflow does not merge the pull request.' \
               '' \
               '</details>')
@@ -105,14 +106,14 @@ jobs:
             body=$(printf '%s\n' \
               'EN:' \
               'Merging this pull request publishes the production image tag.' \
-              'That publish is a human decision.' \
+              'Only the owner merges it; no AI agent merges into main.' \
               'This draft only proposes merging staging into main.' \
               '' \
               '<details>' \
               '<summary>Details</summary>' \
               '' \
-              'The tag latest is published when this merge reaches main.' \
-              'Review the commits before merging.' \
+              'The tag latest is published and rolled out without a manual step when this merge reaches main.' \
+              'Check the staging head on STG before merging.' \
               'This workflow does not merge the pull request.' \
               '' \
               '</details>')

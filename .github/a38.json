@@ -166,12 +166,12 @@
     {
       "workflow": ".github/workflows/wallet-api-stg.yml",
       "job": "build-and-push",
-      "reason": "Publishes the develop container image for STG by its commit SHA in the environment staging. It is not an author test."
+      "reason": "Publishes the staging container image for STG by its commit SHA in the environment staging. It is not an author test."
     },
     {
       "workflow": ".github/workflows/wallet-api-stg.yml",
       "job": "promote",
-      "reason": "Points the stg tag at the image of the current develop head in the environment staging. It is not an author test."
+      "reason": "Points the stg tag at the image of the current staging head in the environment staging. It is not an author test."
     },
     {
       "workflow": ".github/workflows/wallet-api-prd.yml",

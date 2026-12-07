@@ -1,13 +1,14 @@
-# The STG environment deploys from develop, like DEV: the branch staging is the release candidate and deploys nothing.
+# STG deploys the branch staging (host dfxcorestg), DEV deploys develop (host dfxcoredev, wallet-api-dev.yml): every
+# merge of the release pull request develop -> staging publishes the stg tag and rolls it out without a manual step.
 # Every job that reads a secret or requests an identity token runs in the environment `staging`. Its deployment
-# branch policy (develop only) and its secrets are GitHub settings; the claims the image publish endpoint requires are
+# branch policy (staging only) and its secrets are GitHub settings; the claims the image publish endpoint requires are
 # settings of that endpoint. Neither is in this file: docs/release-image.md, "GitHub settings of the release
 # workflows". The branch check below stays as a second guard.
 name: wallet-api STG
 
 on:
   push:
-    branches: [develop]
+    branches: [staging]
   workflow_dispatch:
 
 env:
@@ -28,8 +29,8 @@ jobs:
         env:
           REF: ${{ github.ref }}
         run: |
-          if [ "${REF}" != "refs/heads/develop" ]; then
-            echo "::error::The stg tag publishes only from refs/heads/develop"
+          if [ "${REF}" != "refs/heads/staging" ]; then
+            echo "::error::The stg tag publishes only from refs/heads/staging"
             exit 1
           fi
 
@@ -74,7 +75,7 @@ jobs:
       - name: Resolve branch head
         id: head
         env:
-          BRANCH: develop
+          BRANCH: staging
         run: |
           set -euo pipefail
           HEAD_SHA="$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" "refs/heads/${BRANCH}" | awk '{print $1}')"
