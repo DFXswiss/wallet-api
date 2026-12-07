@@ -334,9 +334,9 @@ describe('sync schema and database roles', () => {
     while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'BtcProbeTurn%'`)).length > 0) {
       await source.undoLastMigration();
     }
-    expect(
-      await source.query(`SELECT to_regclass('"IDX_bitcoin_prepared_payment_unsubmitted_expires"') AS t`),
-    ).toEqual([{ t: null }]);
+    expect(await source.query(`SELECT to_regclass('"IDX_bitcoin_prepared_payment_unsubmitted_expires"') AS t`)).toEqual(
+      [{ t: null }],
+    );
     expect(await source.query(`SELECT to_regclass('passkey_ceremony_begin') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT to_regclass('btc_probe_turn') AS t`)).toEqual([{ t: null }]);
     await source.undoLastMigration();
