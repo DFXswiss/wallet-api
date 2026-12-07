@@ -58,12 +58,14 @@ export class PasskeyController {
   @HttpCode(200)
   @UseGuards(PasskeyConfiguredGuard)
   finishRegistration(@Req() request: Request, @Body() body: unknown) {
-    // Before the service: every finish of a known client uses its budget, also one that then fails.
+    // Before the service: every finish of a known client uses its client budget, also one that then fails. The budget
+    // its network shares is charged only once the challenge and the attestation are valid.
     const client = this.clientOf(request, 'register/finish', 'no registration limit applies');
-    if (client) {
-      this.registrations.take(client);
+    if (!client) {
+      return this.passkeys.finishRegistration(body);
     }
-    return this.passkeys.finishRegistration(body);
+    this.registrations.takeClient(client);
+    return this.passkeys.finishRegistration(body, () => this.registrations.takeNetwork(client));
   }
 
   @Post('authenticate/begin')

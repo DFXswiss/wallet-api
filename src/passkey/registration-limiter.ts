@@ -11,9 +11,10 @@ import { walletError } from '../common/wallet-error';
  */
 export const REGISTRATIONS_PER_WINDOW = 10;
 /**
- * `register/finish` requests per network (an IPv4 /24 or an IPv6 /48) and hour, in each running instance, on top of
- * the client limit: one holder of a /48 has 65,536 /64 buckets, one of a /24 256 addresses. 100 are ten clients at
- * their limit.
+ * Valid `register/finish` requests per network (an IPv4 /24 or an IPv6 /48) and hour, in each running instance, on top
+ * of the client limit: one holder of a /48 has 65,536 /64 buckets, one of a /24 256 addresses. 100 are ten clients at
+ * their limit. Only a finish whose challenge and attestation are valid counts, so failing finishes of some clients never
+ * use up the budget the other clients of their network share.
  */
 export const REGISTRATIONS_PER_NETWORK_WINDOW = 100;
 export const REGISTRATION_WINDOW_MS = 60 * 60 * 1000;
@@ -35,13 +36,21 @@ export class RegistrationLimiter {
   );
 
   /**
-   * Throws 429 `RegistrationRateLimited` once the client, or its network (IPv4 /24, IPv6 /48), used its budget of the
-   * current window. The client budget is checked first; a finish it refuses uses no network budget.
+   * Throws 429 `RegistrationRateLimited` once the client used its budget of the current window. Charged before the
+   * finish is checked, so every finish of the client counts, also one that then fails.
    */
-  take(client: ClientKeys): void {
+  takeClient(client: ClientKeys): void {
     if (!this.clients.take(client.key)) {
       throw walletError(429, 'RegistrationRateLimited');
     }
+  }
+
+  /**
+   * Throws 429 `RegistrationRateLimited` once the network of the client (IPv4 /24, IPv6 /48) used its budget of the
+   * current window. Charged only once the challenge and the attestation of the finish are valid, before the account is
+   * created.
+   */
+  takeNetwork(client: ClientKeys): void {
     if (client.networkKey !== null && !this.networks.take(client.networkKey)) {
       throw walletError(429, 'RegistrationRateLimited');
     }
