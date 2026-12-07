@@ -241,7 +241,8 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
 - **Requests after the last sync.** wallet-api answers an address as not synced to an account until the address was
   synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so the
   answers of `account` and `balance-history` never tell whether someone else watches it, and prepare answers an
-  address another account owns like one that is not synced yet (README, `POST prepare`). Every address run also reads
+  address another account owns like one that is not synced yet, so its first answer does not tell either; after one
+  sync pass it does (README, `POST prepare`, "What remains"). Every address run also reads
   again the addresses with such a
   newer request, even when Electrum reports no change; a watched and an unwatched address thereby both take one pass.
 - **Blocks and reorgs.** `btc_block` keeps hash and time per height: the newest `SYNC_BITCOIN_REORG_DEPTH` blocks

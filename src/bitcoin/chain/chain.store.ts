@@ -83,7 +83,8 @@ const ownDescriptorAddress = (address: string) => `EXISTS (
  * (`btc_address_request`): every address it asks for counts, whether or not another account or a descriptor has it
  * watched already; only the addresses of its own registered descriptors do not count. So neither the refusal nor the
  * status that `account` and `balance-history` answer tells whether someone else watches an address (prepare answers an
- * address another account owns like one that is not synced yet, see `BitcoinSendStore.foreignAddresses`): an address
+ * address another account owns like one that is not synced yet, see `BitcoinSendStore.foreignAddresses`, so its first
+ * answer does not tell; after one sync pass it does, see README, `POST prepare`, "What remains"): an address
  * is answered `pending`, whatever its row holds,
  * until the sync service synced it after the account's first request of it (`synced_at` of the address not before
  * `first_requested_at` of the account's request; the sync service syncs every address with a newer request again).

@@ -656,8 +656,8 @@ wallet account must be allowed to spend from each of `addresses`:
 - An address with neither may be prepared from by every account that asked for it.
 
 An address the account may not spend from is answered exactly like an address that is not synced yet: 409
-`AccountSyncPending` with `Retry-After`, after the same reads, and nothing is reserved. So prepare does not tell
-whether another wallet account owns an address on the first request, just as `account` and `balance-history` do not.
+`AccountSyncPending` with `Retry-After`, after the same reads, and nothing is reserved. So the first answer of prepare
+does not tell whether another wallet account owns an address; after one sync pass it does (see "What remains" below).
 
 What remains: a descriptor proves nothing yet, and an address is claimed only once its key holder has submitted a
 payment from it. Until then any account that asked for an unclaimed address may prepare from it and so reserve its
