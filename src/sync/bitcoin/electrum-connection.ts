@@ -71,6 +71,7 @@ export const PROTOCOL_VERSION = '1.4';
 export class ElectrumConnection {
   private client: ElectrumClient | undefined;
   private connecting = false;
+  private resubscribingNow = false;
   private stopped = true;
   private backoffMs: number;
   private reconnectTimer: NodeJS.Timeout | undefined;
@@ -99,6 +100,15 @@ export class ElectrumConnection {
 
   get connected(): boolean {
     return this.client !== undefined;
+  }
+
+  /**
+   * Whether a connect is still subscribing every wanted scripthash again (in batches of 100). electrs serves all its
+   * connections in one queue, so a request of another connection sent now may wait behind these subscriptions while its
+   * timer already runs.
+   */
+  get resubscribing(): boolean {
+    return this.resubscribingNow;
   }
 
   get subscribed(): number {
@@ -259,7 +269,13 @@ export class ElectrumConnection {
         this.options.pingIntervalMs,
       ).unref();
       // A failed subscription fails its scripthash; a refusal keeps the connection, a timeout closes it (see below).
-      const { statuses } = await this.subscribeOn(opened, [...this.wanted]);
+      this.resubscribingNow = true;
+      let statuses: Map<string, string | null>;
+      try {
+        ({ statuses } = await this.subscribeOn(opened, [...this.wanted]));
+      } finally {
+        this.resubscribingNow = false;
+      }
       statuses.forEach((status, scripthash) => this.handlers.onStatus(scripthash, status));
       if (this.client === opened) {
         // Lost during the resubscription (a timeout closes it), the backoff keeps growing: `closed` reconnects.

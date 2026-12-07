@@ -213,7 +213,8 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   handshake of a connect, the control request, the tip, the fees, a broadcast), after a subscription that timed out
   before the run, and while a suspect is still undecided (see "Quarantine"), the run sends no further request to the
   server: no expiry of requested addresses, no control request (so a refusal of the same batch is not booked in that
-  run), no decision, no subscription, no unsubscribe, no read, no probe and no further gap round. The batch subscription
+  run; each of its four requests is sent only while no timeout is known, so a timeout reported during one of them stops
+  the rest), no decision, no subscription, no unsubscribe, no read, no probe and no further gap round. The batch subscription
   of the confirmed addresses and the unsubscribe of expired addresses go out in batches of 100 and stop before the next
   batch; a batch already sent cannot be withdrawn. The addresses of a stopped subscription stay unsubscribed until the
   next run subscribes them; those of a stopped unsubscribe are no longer watched all the same. The resubscription of a
@@ -229,8 +230,14 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   request at once. Where a timeout is booked depends on the address:
   - On probation, a timed-out read or confirming subscription is the address's failure at once when it is the first
     timeout of the run. The address is not confirmed, the read is its own, and nothing of the same run waits ahead of
-    it; a lookup an earlier run abandoned can still be ahead of it, which then costs it one pause. After another
-    timeout of the same run (also of a reconnect, an unsubscribe or a ping) nothing is booked on it.
+    it. While a connection resubscribes after a reconnect (in batches of 100, whose timers start only at their turn on
+    their own connection, so none of them times out), no read on probation and no read of a decision is sent, also not
+    the later requests of a read already begun: the pass ends, nothing is booked, and the address waits for a later
+    run. The confirming subscription goes on `addresses`, the only connection with subscriptions, so its timer starts
+    only after that connection's own resubscriptions. What is not this run's can still be ahead of a read and then
+    costs it one pause: a lookup an earlier run abandoned, or resubscriptions that reached the server before a request
+    already on its way. After another timeout of the same run (also of a reconnect, an unsubscribe or a ping) nothing
+    is booked on it.
   - A confirmed address whose read or subscription times out on `addresses` is not booked: it may have waited behind
     another address's slow lookup (for example a requested address on probation). It becomes a suspect (kept in
     memory, so a restart forgets it and the address is simply read again), the round ends (addresses an account asked
