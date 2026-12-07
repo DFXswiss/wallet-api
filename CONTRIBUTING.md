@@ -256,9 +256,10 @@ and connection settings stay in environment variables. A new switch is a key of 
 sections, and all four files set it.
 
 Equal feature configuration does not make Staging equal to Production in every respect: networks and connections
-differ outside these files, for example the test networks `BitcoinRegtest` and `BitcoinTestnet4`, which are allowed on
-every environment but `prd` (`src/sync/bitcoin/bitcoin-config.ts`, README.md "Optional variables"). A test on Staging
-covers the feature configuration of Production, not its networks.
+differ outside these files, for example the test networks: the sync service syncs `BitcoinTestnet4` and
+`BitcoinRegtest` on every environment but `prd` (`src/sync/bitcoin/bitcoin-config.ts`), and wallet-api answers
+`BitcoinRegtest` only on `stg`, `dev`, and `loc` (`src/bitcoin/chain/chain-networks.ts`, README.md "Optional
+variables"). A test on Staging covers the feature configuration of Production, not its networks.
 
 The DFX feature configuration model of the DFX team rule set, and where this repository stands:
 
