@@ -300,7 +300,9 @@ describe('sending through the database against regtest (wallet-api, sync service
     const row = await outgoing(prepared.txid);
     expect(row).toMatchObject({ status: 'rejected', attempts: 1 });
     expect(row.last_error).toMatch(/missingorspent|missing-inputs|bad-txns/);
-    expect((await service.outgoing(ACCOUNT, REGTEST, null)).find((entry) => entry.txid === prepared.txid)).toMatchObject({
+    expect(
+      (await service.outgoing(ACCOUNT, REGTEST, null)).find((entry) => entry.txid === prepared.txid),
+    ).toMatchObject({
       status: 'rejected',
       reason: row.last_error,
     });
