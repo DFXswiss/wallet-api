@@ -2,7 +2,14 @@ import type { JobResult } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncMetrics } from '../metrics';
 import type { BitcoinChainConfig } from './bitcoin-config';
-import { AddressSync, BitcoinStore, DescriptorRow, StoredBlock, WatchedAddress } from './bitcoin-store';
+import {
+  AddressSync,
+  BitcoinStore,
+  DescriptorRow,
+  ProbationAddress,
+  StoredBlock,
+  WatchedAddress,
+} from './bitcoin-store';
 import {
   AnalysedTransaction,
   HistoryItem,
@@ -647,10 +654,12 @@ export class BitcoinChainSync {
    * Addresses on probation (never synced, or failed and out of quarantine), at most `PROBE_BATCH`, one after the other
    * on the probe connection; a timeout closes it and ends the pass, also when it reconnects meanwhile. An address that
    * syncs is confirmed and subscribed on the address connection. An address that is no address of this network is
-   * marked as an error and left out; it never stops the others.
+   * marked as an error and left out; it never stops the others. Every address read (or refused) takes the turn of the
+   * account it was read for (`BitcoinStore.takeTurn`) at once, so that account's next address is due behind the
+   * accounts that wait, also when the pass ends early; an address the pass did not reach takes nothing.
    */
   private async probeAddresses(): Promise<boolean> {
-    const rows: WatchedAddress[] = [];
+    const rows: ProbationAddress[] = [];
     for (const row of await this.store.probationAddresses(PROBE_BATCH)) {
       if (row.scripthash === null) {
         let hash: string;
@@ -663,6 +672,7 @@ export class BitcoinChainSync {
             result: 'invalid',
           });
           await this.store.markAddressError(row.address, new Error(`not an address of ${this.blockchain}`));
+          await this.store.takeTurn(row.turnAccountId);
           continue;
         }
         row.scripthash = hash;
@@ -671,7 +681,12 @@ export class BitcoinChainSync {
       rows.push(row);
     }
     const synced: string[] = [];
-    const { used } = await this.syncRows(rows, this.probeElectrum, (row) => synced.push(row.scripthash as string));
+    const { used } = await this.syncRows(
+      rows,
+      this.probeElectrum,
+      (row) => synced.push(row.scripthash as string),
+      (row) => this.store.takeTurn(row.turnAccountId),
+    );
     // Each alone, so a failure is the address's own; a status that differs from the stored one is read again by the
     // next pass.
     for (const hash of synced) {
@@ -682,12 +697,14 @@ export class BitcoinChainSync {
 
   /**
    * Syncs the rows one after the other until a read times out or the connection is gone; answers whether a descriptor
-   * address is used, and whether rows were left for the next run (`cut`).
+   * address is used, and whether rows were left for the next run (`cut`). `read` follows every row whose read ended
+   * (synced, failed, timed out, or refused for its long history), before the next one starts.
    */
-  private async syncRows(
-    rows: readonly WatchedAddress[],
+  private async syncRows<T extends WatchedAddress>(
+    rows: readonly T[],
     electrum: ElectrumApi,
-    synced: (row: WatchedAddress) => void = () => undefined,
+    synced: (row: T) => void = () => undefined,
+    read: (row: T) => Promise<void> = async () => undefined,
   ): Promise<{ used: boolean; cut: boolean }> {
     let ok = 0;
     let descriptorUsed = false;
@@ -699,6 +716,7 @@ export class BitcoinChainSync {
         break;
       }
       const used = await this.syncAddressOrQuarantine(row, electrum);
+      await read(row);
       if (used === TIMED_OUT) {
         // The timeout closed the connection, which may have reconnected while the failure was booked; one timeout per
         // pass, the rest waits for the next run.

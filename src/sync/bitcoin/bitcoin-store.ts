@@ -19,6 +19,9 @@ export type WatchedAddress = {
   syncedAt: Date | null;
 };
 
+/** An address on probation, with the account whose turn it is (null: a derived address, or one without a request). */
+export type ProbationAddress = WatchedAddress & { turnAccountId: string | null };
+
 /**
  * The first pause of an address the server refused (`QUARANTINE_MIN_SECONDS`) or did not answer in time
  * (`QUARANTINE_TIMEOUT_SECONDS`: a timeout costs a whole request timeout and closes the connection); it doubles with
@@ -396,18 +399,22 @@ export class BitcoinStore {
    * Addresses on probation, at most `limit`: never synced, or failed and out of their quarantine. Derived addresses of
    * descriptors first (not bounded across accounts), then the requested ones by failure count (never failed first), and
    * within each failure count in turns of the accounts that asked for them: every account's oldest request first, then
-   * every account's second, and so on, each turn the oldest request first (`first_requested_at`, which a renewed request
-   * keeps). An address several accounts asked for takes its earliest turn, with the time of the request of that turn (on
-   * a tie the older request), so an account that asks later for an address cannot lend it an older time; one without a
-   * request is a turn of its own, with the time the address was added. So asking again moves nothing ahead, and an
-   * account's never-failed first address waits, after the derived addresses and older addresses without a request, for
-   * at most one never-failed address of every other account whose oldest never-failed address on probation was
-   * requested earlier, however many addresses they asked for; failed addresses come after, in turns per failure count.
-   * An address
-   * refused as no address of this network (`error` without scripthash) is not tried again; it stays visible as an error.
+   * every account's second, and so on (by `first_requested_at`, which a renewed request keeps). Within a turn the
+   * accounts come in the order their turn came due: the time of the request, or the account's last read on probation
+   * (`btc_probe_turn`, see `takeTurn`) if that was later. So an account whose address was just read goes behind every
+   * account that waits from before, also in the next passes, and asking again moves nothing ahead. An address several
+   * accounts asked for takes the earliest turn among their requests, with the account and the time of that same
+   * request, so an account that asks later for an address cannot lend it an older time; one without a request is a turn
+   * of its own, due at the time the address was added. What this guarantees: from the time an account's never-failed
+   * first address (its oldest never-failed address on probation) is due, it waits, after the derived addresses and the
+   * addresses without a request that were due before, for at most one read of every other account whose first turn was
+   * not due later, however many addresses they asked for and over any number of passes; failed addresses come after, in
+   * turns per failure count. `turnAccountId` names the account whose turn the address is (null for a derived address or
+   * one without a request). An address refused as no address of this network (`error` without scripthash) is not tried
+   * again; it stays visible as an error.
    */
-  probationAddresses(limit: number): Promise<WatchedAddress[]> {
-    return this.db.query<WatchedAddress>(
+  probationAddresses(limit: number): Promise<ProbationAddress[]> {
+    return this.db.query<ProbationAddress>(
       `WITH "probation" AS (
          SELECT w."address", w."scripthash", w."status", w."electrum_status", w."descriptor_id", w."synced_at",
            w."failed_attempts", w."first_requested_at"
@@ -415,22 +422,42 @@ export class BitcoinStore {
          WHERE w."blockchain" = $1 AND NOT (${CONFIRMED_ROW('w')}) AND NOT (w."status" = 'error' AND w."scripthash" IS NULL)
            AND (w."next_retry_at" IS NULL OR w."next_retry_at" <= now()) AND NOT ${refused('w')}
        ), "turns" AS (
-         -- Turn and time of one and the same request: the address's earliest turn, the older request on a tie.
-         SELECT DISTINCT ON (t."address") t."address", t."turn", t."first_requested_at"
-         FROM (SELECT r."address", r."first_requested_at",
+         -- Turn, due time, and account of one and the same request: the address's earliest turn, the earlier due on a
+         -- tie. A request is due at its time, or at its account's last read on probation if that was later.
+         SELECT DISTINCT ON (t."address") t."address", t."turn", t."due", t."wallet_account_id"
+         FROM (SELECT r."address", r."wallet_account_id", r."first_requested_at",
+                 GREATEST(r."first_requested_at", a."taken_at") AS "due",
                  row_number() OVER (PARTITION BY r."wallet_account_id", p."failed_attempts"
                                     ORDER BY r."first_requested_at", r."address") AS "turn"
                FROM "btc_address_request" r JOIN "probation" p ON p."address" = r."address"
+               LEFT JOIN "btc_probe_turn" a
+                 ON a."blockchain" = r."blockchain" AND a."wallet_account_id" = r."wallet_account_id"
                WHERE r."blockchain" = $1 AND p."descriptor_id" IS NULL) t
-         ORDER BY t."address", t."turn", t."first_requested_at"
+         ORDER BY t."address", t."turn", t."due", t."first_requested_at", t."wallet_account_id"
        )
        SELECT p."address", p."scripthash", p."status", p."electrum_status" AS "electrumStatus",
-         p."descriptor_id" AS "descriptorId", p."synced_at" AS "syncedAt"
+         p."descriptor_id" AS "descriptorId", p."synced_at" AS "syncedAt", t."wallet_account_id" AS "turnAccountId"
        FROM "probation" p LEFT JOIN "turns" t ON t."address" = p."address"
        ORDER BY p."descriptor_id" IS NULL, p."failed_attempts", COALESCE(t."turn", 1),
-         COALESCE(t."first_requested_at", p."first_requested_at"), p."address"
+         COALESCE(t."due", p."first_requested_at"), p."address"
        LIMIT $2`,
       [this.blockchain, limit],
+    );
+  }
+
+  /**
+   * The probe read an address on probation on this account's turn (whatever the result: synced, failed, timed out, or
+   * refused): its next turns are due from now on (`probationAddresses`). Nothing for a derived address or one without a
+   * request.
+   */
+  async takeTurn(walletAccountId: string | null): Promise<void> {
+    if (walletAccountId === null) {
+      return;
+    }
+    await this.db.query(
+      `INSERT INTO "btc_probe_turn" ("blockchain", "wallet_account_id", "taken_at") VALUES ($1, $2, now())
+       ON CONFLICT ("blockchain", "wallet_account_id") DO UPDATE SET "taken_at" = now()`,
+      [this.blockchain, walletAccountId],
     );
   }
 

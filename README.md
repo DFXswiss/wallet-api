@@ -480,9 +480,12 @@ whoever else watches it; the addresses of its own registered descriptors are not
 accounts of the blockchain waiting for their first sync (made within 24 hours, `syncing` to their account) over 1000,
 and one of them is this wallet account's; a wallet account with no address `syncing` is not refused for it, and
 addresses it was given before stay. The sync service reads the addresses on probation (never synced, or failed and
-out of quarantine) of all accounts in turns, one per account and turn, oldest first request first, after the addresses
-on probation (never synced, or failed and out of quarantine) of registered descriptors (addresses that
-failed before come after those that never did). An address the wallet no longer asks for leaves the count after 30 days; the sync
+out of quarantine) of all accounts in turns, one per account and turn, after those of registered descriptors
+(addresses that failed before come after those that never did). Within a turn the account that has waited longest
+comes first: since its request, or since its last address was read if that was later. So a wallet account's oldest
+address on probation that never failed waits, after the addresses of registered descriptors and older addresses
+without a request, for at most one address of each account that waited before it, also when many accounts asked for
+many addresses earlier. An address the wallet no longer asks for leaves the count after 30 days; the sync
 service stops watching an address without descriptor that no account asked for within 30 days if it never had any
 transaction, and within 180 days if it had (so a wallet that comes back within half a year finds its balance at once;
 one that comes back later sees its addresses as `syncing` for one pass). An address without

@@ -135,6 +135,16 @@ describe('sync schema and database roles', () => {
     expect(await asRole(source, SYNC_ROLE, insertOwner)).toContain('permission denied');
     expect(await asRole(source, SYNC_ROLE, 'SELECT * FROM "btc_address_owner"')).toBe('ok');
 
+    // The last turn of each account on probation is the sync service's alone.
+    const insertTurn = `INSERT INTO "btc_probe_turn" ("blockchain", "wallet_account_id")
+      VALUES ('BitcoinRegtest', '00000000-0000-4000-8000-0000000000e1')`;
+    expect(await asRole(source, SYNC_ROLE, insertTurn)).toBe('ok');
+    expect(await asRole(source, SYNC_ROLE, `UPDATE "btc_probe_turn" SET "taken_at" = now()`)).toBe('ok');
+    expect(await asRole(source, SYNC_ROLE, 'SELECT * FROM "btc_probe_turn"')).toBe('ok');
+    expect(await asRole(source, SYNC_ROLE, `DELETE FROM "btc_probe_turn"`)).toContain('permission denied');
+    expect(await asRole(source, API_ROLE, insertTurn)).toContain('permission denied');
+    expect(await asRole(source, API_ROLE, 'SELECT * FROM "btc_probe_turn"')).toContain('permission denied');
+
     const insertDescriptor = `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor", "account_key")
       VALUES ('Bitcoin', 'd', repeat('a', 130))`;
     expect(await asRole(source, API_ROLE, insertDescriptor)).toBe('ok');
@@ -212,6 +222,8 @@ describe('sync schema and database roles', () => {
   });
 
   it('carries the requests of the addresses watched before over to btc_address_request', async () => {
+    await source.undoLastMigration();
+    expect(await source.query(`SELECT to_regclass('btc_probe_turn') AS t`)).toEqual([{ t: null }]);
     await source.undoLastMigration();
     expect(await source.query(`SELECT to_regclass('btc_address_request') AS t`)).toEqual([{ t: null }]);
     const account = '00000000-0000-4000-8000-0000000000e2';
@@ -299,6 +311,7 @@ describe('sync schema and database roles', () => {
     expect(await source.query(`SELECT to_regclass('price_point') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT to_regclass('btc_address_request') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT to_regclass('btc_address_owner') AS t`)).toEqual([{ t: null }]);
+    expect(await source.query(`SELECT to_regclass('btc_probe_turn') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'WatchedAddressQuarantine%'`)).toEqual([]);
     expect(await asRole(source, API_ROLE, 'SELECT * FROM "wallet_account"')).toContain('permission denied');
     await source.runMigrations();

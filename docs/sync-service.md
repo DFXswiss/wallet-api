@@ -40,7 +40,8 @@ CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`); wallet-api inserts requests and renews their times only (an expired request
 starts again with a new `first_requested_at`). wallet-api records the first requester of an address once
-(`btc_address_owner`); the sync service only reads it, and nobody changes or deletes it.
+(`btc_address_owner`); the sync service only reads it, and nobody changes or deletes it. The last turn of each account
+on probation (`btc_probe_turn`, below) is the sync service's alone; wallet-api has no access to it.
 
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the
@@ -187,13 +188,18 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   of a run at most `PROBE_BATCH` (20) of them are read one after the other on `probe`, derived addresses of descriptors
   first (not bounded across accounts, descriptors per account each with its gap limit), then the requested ones by
   failure count (never failed first), and within each failure count in turns of the accounts that asked for them
-  (every account's oldest request first, then every account's second, and so on; within a turn the oldest first
-  request first). An address several accounts asked for takes its earliest turn with the time of that same request, so
-  an account that asks later cannot lend an address an older time; an address without a request is a turn of its own.
-  So asking again moves nothing ahead, and an account's never-failed first address waits, after the derived addresses
-  and older addresses without a request, for at most one never-failed address of every other account whose oldest
-  never-failed address on probation was requested earlier, however many they asked for. The first timeout closes
-  `probe` and ends the
+  (every account's oldest request first, then every account's second, and so on, by first request). Within a turn the
+  accounts come in the order their turn came due: the time of the request, or the account's last read on probation
+  if that was later. Every address the probe reads (synced, failed, timed out, or refused) takes the turn of the
+  account it was read for at once (`btc_probe_turn`), so that account goes behind every account that waits from
+  before, also in the next rounds. An address several accounts asked for takes the earliest turn among their requests,
+  with the account and the time of that same request, so an account that asks later cannot lend an address an older
+  time; an address without a request is a turn of its own, due when it was added. So asking again moves nothing
+  ahead, and from the time an account's never-failed first address (its oldest never-failed address on probation) is
+  due, it waits, after the derived addresses and the addresses without a request that were due before, for at most one
+  read of every other account whose first turn was not due later, however many addresses they asked for and over any
+  number of rounds; failed addresses come after, in turns per failure count. The first timeout closes `probe` and ends
+  the
   round, so a run costs at most one timeout per round, whatever the number of slow addresses, and a slow read on
   probation never closes `addresses`. An address that syncs on probation is subscribed alone on `addresses`: the server
   taking it confirms the address (its failures are over); refusing it or not answering in time is a further failure of
