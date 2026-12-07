@@ -150,6 +150,15 @@ describe('the passkey challenge lock on Postgres', () => {
     );
   }
 
+  /** The begin records of one client of {@link begin}. */
+  async function begins(client: string): Promise<number> {
+    const [{ n }] = await source.query(
+      `SELECT count(*)::int AS "n" FROM "passkey_ceremony_begin" WHERE "client_key" = $1`,
+      [`${client}-key`],
+    );
+    return n;
+  }
+
   it('answers 429 to a client at its limit at once while another session holds the lock', async () => {
     await fill('over', MAX_LIVE_CHALLENGES_PER_CLIENT);
     await holdLock();
@@ -161,6 +170,8 @@ describe('the passkey challenge lock on Postgres', () => {
     });
     expect(register.ms).toBeLessThan(MARGIN_MS);
     expect(login.ms).toBeLessThan(MARGIN_MS);
+    // A begin refused before the lock records nothing.
+    expect(await begins('over')).toBe(MAX_LIVE_CHALLENGES_PER_CLIENT);
   }, 30_000);
 
   it('answers 503 ChallengeLockBusy within the lock timeout while another session holds the lock', async () => {
@@ -170,6 +181,8 @@ describe('the passkey challenge lock on Postgres', () => {
     expect(outcome.ms).toBeGreaterThanOrEqual(LOCK_BOUND_MS - 100);
     // Nothing was written, and the timeout ended with the transaction: the connection waits without a bound again.
     expect(await source.query('SELECT count(*)::int AS "n" FROM "passkey_challenge"')).toEqual([{ n: 0 }]);
+    // No begin record either, so a timed-out begin does not count against the client and network limits.
+    expect(await begins('fresh')).toBe(0);
     expect(await source.query('SHOW lock_timeout')).toEqual([{ lock_timeout: '0' }]);
   }, 30_000);
 
@@ -201,5 +214,6 @@ describe('the passkey challenge lock on Postgres', () => {
 
   it('stores a challenge once the lock is free again', async () => {
     await expect(begin('register', 'after')).resolves.toMatchObject({ purpose: 'register', clientKey: 'after-key' });
+    expect(await begins('after')).toBe(1);
   });
 });
