@@ -407,7 +407,11 @@ export class ChainStore {
       const existing = await store.findDescriptor(blockchain, accountKey);
       if (existing) {
         // The same account key under the same import as another script type (an origin no real seed gives).
-        if (importId !== null && existing.importId === importId && descriptorScriptType(existing.descriptor) !== scriptType) {
+        if (
+          importId !== null &&
+          existing.importId === importId &&
+          descriptorScriptType(existing.descriptor) !== scriptType
+        ) {
           return 'type-registered';
         }
         return existing;
