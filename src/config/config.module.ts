@@ -4,6 +4,7 @@ import { parseEnvironment } from './environment';
 import { RelyingPartyService } from './relying-party.service';
 import { WalletConfigController } from './wallet-config.controller';
 import { WalletFamilies, readWalletFamilies } from './wallet-families';
+import { WalletFeatures, readWalletFeatures } from './wallet-features';
 import { WalletLookups, readWalletLookups } from './wallet-lookups';
 
 // Read once at boot. A missing or unknown ENVIRONMENT or an invalid switch stops the application.
@@ -15,13 +16,18 @@ export function createWalletLookups(config: ConfigService): WalletLookups {
   return new WalletLookups(readWalletLookups(parseEnvironment(config.get<string>('ENVIRONMENT'))));
 }
 
+export function createWalletFeatures(config: ConfigService): WalletFeatures {
+  return new WalletFeatures(readWalletFeatures(parseEnvironment(config.get<string>('ENVIRONMENT'))));
+}
+
 @Module({
   controllers: [WalletConfigController],
   providers: [
     RelyingPartyService,
     { provide: WalletFamilies, inject: [ConfigService], useFactory: createWalletFamilies },
     { provide: WalletLookups, inject: [ConfigService], useFactory: createWalletLookups },
+    { provide: WalletFeatures, inject: [ConfigService], useFactory: createWalletFeatures },
   ],
-  exports: [RelyingPartyService, WalletFamilies, WalletLookups],
+  exports: [RelyingPartyService, WalletFamilies, WalletLookups, WalletFeatures],
 })
 export class WalletConfigModule {}

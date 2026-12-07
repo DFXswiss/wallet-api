@@ -18,6 +18,10 @@ module.exports = {
     '<rootDir>/test/wallet-lookups.spec.ts',
     // The full passkey challenge pools on Postgres (the passkey modules are covered by `npm test`, not here).
     '<rootDir>/test/passkey/**/*.db-spec.ts',
+    // The feature switches and the pre-computed portfolio (sync job and routes).
+    '<rootDir>/test/wallet-features.spec.ts',
+    '<rootDir>/test/portfolio/**/*.spec.ts',
+    '<rootDir>/test/portfolio/**/*.db-spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
@@ -48,6 +52,11 @@ module.exports = {
     'src/config/wallet-lookups.ts',
     'src/lnurl/lnurl.service.ts',
     'src/ens/ens.service.ts',
+    // The feature switches and the pre-computed portfolio (endpoint side; the sync job is under src/sync/).
+    'src/config/wallet-features.ts',
+    'src/config/wallet-feature.guard.ts',
+    'src/portfolio/**/*.ts',
+    'src/migrations/1798800000000-PortfolioHistory.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

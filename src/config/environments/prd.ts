@@ -13,4 +13,8 @@ export const PrdEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
+  // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
+  walletFeatures: {
+    portfolioHistory: false, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
+  },
 };

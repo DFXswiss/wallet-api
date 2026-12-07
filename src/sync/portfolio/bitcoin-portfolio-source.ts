@@ -1,0 +1,157 @@
+import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
+import { bitcoinNetwork } from '../../bitcoin/bitcoin-network';
+import { requestExpired } from '../../bitcoin/chain/address-request';
+import { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS } from '../../bitcoin/chain/chain-account';
+import { CHAIN_SOURCE } from '../../portfolio/portfolio-model';
+import { PRICE_ASSET } from '../../prices/price-periods';
+import type { Queryable } from '../database';
+import type { HoldingInput, LedgerEntry } from './portfolio-series';
+
+/** The main network: its coins have a market value; every other one is valued with its price and flagged. */
+const MAINNET_BLOCKCHAIN = 'Bitcoin';
+
+/** Decimal places of a satoshi. */
+export const BITCOIN_DECIMALS = 8;
+
+/** The asset key of the registry for BTC on a Bitcoin blockchain, for example `Bitcoin:BTC`. */
+export const bitcoinAssetId = (blockchain: string) => `${blockchain}:BTC`;
+
+/** What the portfolio needs of `btc_chain_tip`: whether the chain data of the blockchain is current. */
+export type TipState = { height: number; hash: string; current: boolean };
+
+/**
+ * The tips of every blockchain; a tip is current while the sync service confirmed it within the last minute and the
+ * index is at most 2 blocks behind its node: the rule of `account` and `balance-history` (`syncState`).
+ */
+export async function readTips(db: Queryable, now: number): Promise<Map<string, TipState>> {
+  const rows = await db.query<{ blockchain: string; height: number; hash: string; node_height: number | null; synced_at: Date }>(
+    `SELECT "blockchain", "height", "hash", "node_height", "synced_at" FROM "btc_chain_tip" ORDER BY "blockchain"`,
+  );
+  return new Map(
+    rows.map((row) => [
+      row.blockchain,
+      {
+        height: row.height,
+        hash: row.hash,
+        current:
+          now - new Date(row.synced_at).getTime() <= MAX_TIP_AGE_MS &&
+          row.node_height !== null &&
+          row.node_height - row.height <= MAX_INDEX_LAG_BLOCKS,
+      },
+    ]),
+  );
+}
+
+/**
+ * SQL: the request `r` (an alias of `btc_address_request`) has not expired (`requestExpired`); the arguments name the
+ * parameters of the two windows.
+ */
+const currentRequest = (windowDays: string, activeWindowDays: string) =>
+  `NOT ${requestExpired('r', windowDays, activeWindowDays)}`;
+
+/**
+ * The on-chain holdings of an account (source `chain`): per Bitcoin blockchain on which it registered a descriptor or
+ * asked for an address, one holding of BTC over the addresses of its descriptors (without those another account owns,
+ * as `account` and `balance-history` do) and the addresses it asked for that are not expired, each address once. A
+ * transaction between two of these addresses counts once, with its fee.
+ *
+ * The holding is not known (`data` null) while a descriptor has not been scanned to its gap limit, an address is not
+ * synced, or a requested address was not synced since the account first asked for it: the rule by which `account`
+ * answers an address as syncing.
+ */
+export async function bitcoinHoldings(
+  db: Queryable,
+  walletAccountId: string,
+  tips: ReadonlyMap<string, TipState>,
+): Promise<HoldingInput[]> {
+  const windows = [REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS];
+  const blockchains = await db.query<{ blockchain: string }>(
+    `SELECT DISTINCT b."blockchain" FROM (
+       SELECT d."blockchain" FROM "btc_wallet_descriptor" d WHERE d."wallet_account_id" = $1
+       UNION
+       SELECT r."blockchain" FROM "btc_address_request" r
+       WHERE r."wallet_account_id" = $1 AND ${currentRequest('$2', '$3')}
+     ) b ORDER BY b."blockchain"`,
+    [walletAccountId, ...windows],
+  );
+  const holdings: HoldingInput[] = [];
+  for (const { blockchain } of blockchains) {
+    if (!bitcoinNetwork(blockchain)) {
+      continue;
+    }
+    holdings.push(await bitcoinHolding(db, walletAccountId, blockchain, tips.get(blockchain), windows));
+  }
+  return holdings;
+}
+
+async function bitcoinHolding(
+  db: Queryable,
+  walletAccountId: string,
+  blockchain: string,
+  tip: TipState | undefined,
+  windows: number[],
+): Promise<HoldingInput> {
+  const holding = {
+    assetId: bitcoinAssetId(blockchain),
+    source: CHAIN_SOURCE,
+    decimals: BITCOIN_DECIMALS,
+    testValue: blockchain !== MAINNET_BLOCKCHAIN,
+    priceAsset: PRICE_ASSET,
+  };
+  const [descriptors] = await db.query<{ unscanned: string }>(
+    `SELECT count(*) FILTER (WHERE "scanned_at" IS NULL) AS "unscanned" FROM "btc_wallet_descriptor"
+     WHERE "blockchain" = $1 AND "wallet_account_id" = $2`,
+    [blockchain, walletAccountId],
+  );
+  const addresses = await db.query<{
+    address: string;
+    status: string | null;
+    confirmed_balance: string | null;
+    unconfirmed_balance: string | null;
+    visible: boolean;
+  }>(
+    `WITH "own" AS (
+       SELECT w."address" FROM "btc_watched_address" w
+       JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
+       WHERE d."blockchain" = $1 AND d."wallet_account_id" = $2
+         AND NOT EXISTS (SELECT 1 FROM "btc_address_owner" o
+                         WHERE o."blockchain" = w."blockchain" AND o."address" = w."address"
+                           AND o."wallet_account_id" <> $2)
+     ), "requested" AS (
+       SELECT r."address", r."first_requested_at" FROM "btc_address_request" r
+       WHERE r."blockchain" = $1 AND r."wallet_account_id" = $2 AND ${currentRequest('$3', '$4')}
+     )
+     SELECT a."address", w."status", w."confirmed_balance", w."unconfirmed_balance",
+       (EXISTS (SELECT 1 FROM "own" o WHERE o."address" = a."address")
+        OR COALESCE(w."synced_at" >= q."first_requested_at", false)) AS "visible"
+     FROM (SELECT "address" FROM "own" UNION SELECT "address" FROM "requested") a
+     LEFT JOIN "btc_watched_address" w ON w."blockchain" = $1 AND w."address" = a."address"
+     LEFT JOIN "requested" q ON q."address" = a."address"
+     ORDER BY a."address"`,
+    [blockchain, walletAccountId, ...windows],
+  );
+  const syncing =
+    Number(descriptors.unscanned) > 0 ||
+    addresses.some((row) => !row.visible || row.status !== 'synced');
+  if (syncing) {
+    return { ...holding, data: null };
+  }
+  const nets = await db.query<{ net: string; time: string | null }>(
+    `SELECT sum("received" - "sent")::text AS "net", min(extract(epoch FROM "block_time"))::bigint AS "time"
+     FROM "btc_address_transaction"
+     WHERE "blockchain" = $1 AND "address" = ANY($2::text[]) AND "block_height" IS NOT NULL
+     GROUP BY "txid"`,
+    [blockchain, addresses.map((row) => row.address)],
+  );
+  const ledger: LedgerEntry[] = nets
+    .filter((row) => row.time !== null)
+    .map((row) => ({ time: Number(row.time), amount: BigInt(row.net) }));
+  const balance = addresses.reduce(
+    (sum, row) => sum + BigInt(row.confirmed_balance as string) + BigInt(row.unconfirmed_balance as string),
+    0n,
+  );
+  return {
+    ...holding,
+    data: { balance, ledger, complete: tip?.current === true && ledger.length === nets.length },
+  };
+}

@@ -457,6 +457,24 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: `/v1/wallet/ens/name?address=0x${'ab'.repeat(20)}`,
     },
+
+    // The pre-computed portfolio (feature portfolioHistory, on in loc), answered from the stored series.
+    {
+      route: 'GET /v1/wallet/portfolio',
+      label: 'portfolio',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/portfolio?currency=chf',
+      session: true,
+    },
+    {
+      route: 'GET /v1/wallet/portfolio/history',
+      label: 'portfolio history',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/portfolio/history?currency=chf&period=1w',
+      session: true,
+    },
   ];
 }
 
