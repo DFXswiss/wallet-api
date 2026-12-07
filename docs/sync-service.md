@@ -203,8 +203,9 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   answer it in time, `addresses` closes like after any timeout and subscribes the confirmed addresses again when it
   reconnects. A run that fails after an address synced on probation but before its subscription leaves it confirmed in
   the database; the next run loads every confirmed address and subscribes the ones that are not. When a request on
-  `addresses` timed out in a run, or a suspect is still undecided (see "Quarantine"), the probe waits for the next
-  run: electrs finishes the lookup that timed out, and a read on probation behind it would time out as well.
+  `addresses` timed out in a run, or a suspect is still undecided (see "Quarantine"), the probe and any further gap
+  round wait for the next run: electrs finishes the lookup that timed out, and a read on probation or a control request
+  behind it would time out as well.
 - **Quarantine.** electrs serves its connections one request after the other, so a control request sent after a
   timeout waits behind the same slow lookup and times out as well; a timeout is therefore never followed by a control
   request at once. Where a timeout is booked depends on the address:
@@ -214,7 +215,8 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   - A confirmed address whose read or subscription times out on `addresses` is not booked: it may have waited behind
     another address's slow lookup (for example a requested address on probation). It becomes a suspect (kept in
     memory, so a restart forgets it and the address is simply read again), the round ends (addresses an account asked
-    for after their last sync are looked at again on the next run), and the probe waits for the next run. Before the
+    for after their last sync are looked at again on the next run), and the probe and further gap rounds wait for the
+    next run (a used descriptor address found before the timeout triggers that run, which extends its gap). Before the
     next run reads any confirmed address it sends the control request: when that fails or times out, the server is
     still busy or fails, the run fails and nothing is booked. When it passes, every lookup ahead of it is done, and
     each suspect is subscribed (when it is not) and read alone; a timeout now is its own failure. A suspect whose read

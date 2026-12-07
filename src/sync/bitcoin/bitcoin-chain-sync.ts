@@ -437,7 +437,8 @@ export class BitcoinChainSync {
    * answers the control request, is quarantined and counted, not a failure of the run. A confirmed address whose read or
    * subscription times out on the address connection becomes a suspect instead, with nothing booked: electrs serves its
    * connections one request after the other, so the timeout may belong to another address's slow lookup. The probe
-   * then waits for the next run, which first decides on the suspects (`judgeSuspects`). The run fails, and books nothing
+   * then waits for the next run, which first decides on the suspects (`judgeSuspects`), and so do the further gap rounds
+   * of this run (a used descriptor address triggers the next run to extend its gap). The run fails, and books nothing
    * on the address it was at, when the address connection is not connected at its start, when a connection is lost
    * during a read or a subscription (the batch of the confirmed addresses, or the subscription that confirms an address
    * after its read on probation), when the server fails the control request after the read or the confirming
@@ -509,8 +510,13 @@ export class BitcoinChainSync {
       if (confirmed.timedOut || this.suspects.size > 0) {
         // A request on the address connection timed out in this pass, or a timeout there is still undecided: the server
         // may still be busy with that lookup (electrs finishes it), and a probe read behind it would time out and put a
-        // good address into quarantine. The probe waits for the next run.
-        return confirmed.used;
+        // good address into quarantine. The probe waits for the next run, and so does a further gap round of this run,
+        // which would decide on the suspects with a control request that waits behind the same lookup; a used
+        // descriptor address has the next run extend its gap.
+        if (confirmed.used) {
+          this.trigger('addresses');
+        }
+        return false;
       }
       const probedUsed = await this.probeAddresses();
       return confirmed.used || probedUsed;

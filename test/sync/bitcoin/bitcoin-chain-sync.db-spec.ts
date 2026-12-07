@@ -1829,6 +1829,45 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         expect(subscriptionsOf(hashOf(0, 0))).toBe(3);
       }, 20_000);
+
+      it('ends the gap rounds of a run after a timeout, also when a descriptor address was used before it', async () => {
+        await addDescriptor();
+        await connectAll();
+        await split.syncAddresses();
+        expect(addressConnection.isSubscribed(hashOf(0, 0)) && addressConnection.isSubscribed(hashOf(0, 1))).toBe(true);
+        mock.serial = true;
+        // A payment to the first receive address, read first; the read of the second one outlasts the timeout.
+        await source.query(
+          `UPDATE "btc_watched_address" SET "synced_at" = now() - interval '1 minute' WHERE "address" = $1`,
+          [account.address(0, 0)],
+        );
+        const funding = fundingTx([[account.address(0, 0), 7_000n]]);
+        addTx(funding);
+        histories.set(hashOf(0, 0), [{ tx_hash: funding.txid, height: 0 }]);
+        const history = mock.handlers['blockchain.scripthash.get_history'];
+        slowFor('blockchain.scripthash.get_history', hashOf(0, 1));
+        const before = triggers.length;
+        mock.notify(hashOf(0, 0), electrumStatus(histories.get(hashOf(0, 0)) as HistoryItem[]));
+        mock.notify(hashOf(0, 1), 'changed');
+        await until(() => triggers.length === before + 2);
+
+        // No further gap round, whose control request would wait behind the lookup and fail the run.
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(await watched(account.address(0, 0))).toMatchObject({ status: 'synced', unconfirmed_balance: '7000' });
+        expect(await watched(account.address(0, 1))).toMatchObject({ status: 'synced', failed_attempts: 0 });
+        expect(controlRequests()).toBe(0);
+        expect(disconnects('chain')).toBeUndefined();
+        // The gap is extended by the next run, which the used address triggered.
+        expect(triggers.length).toBe(before + 3);
+        expect(await watched(account.address(0, GAP))).toBeUndefined();
+        // The second address answers in time now: the decision reads it and finds it good.
+        await idle();
+        mock.handlers['blockchain.scripthash.get_history'] = history;
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(await watched(account.address(0, GAP))).toBeDefined();
+        expect(await watched(account.address(0, 1))).toMatchObject({ status: 'synced', failed_attempts: 0 });
+        expect(disconnects('chain')).toBeUndefined();
+      }, 15_000);
     });
 
     describe('a confirmed address whose request timed out on the address connection', () => {
