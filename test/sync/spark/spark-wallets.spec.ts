@@ -558,13 +558,13 @@ describe('SparkWallets sessions', () => {
     expect(await attempt(SPARK_REOPEN_AFTER_MS)).toBe(1);
   });
 
-  it('keeps at most maxOpenWallets instances, also while one closes, and opens accounts without failures first', async () => {
+  it('keeps at most maxOpenWallets instances, also while one closes, and opens the account that waited first', async () => {
     const sessions = [
       { accountId: A, identityPublicKey: ID_A },
       { accountId: B, identityPublicKey: ID_B },
     ];
     const { wallets, store, loader, clock, identities, log } = setup({ sessions, maxOpenWallets: 1 });
-    identities.push(ID_B, ID_B);
+    identities.push(ID_B, ID_A);
     const limited = () =>
       log.entries.filter((entry) => entry.message === 'spark wallet limit reached').map((entry) => entry.fields);
 
@@ -588,10 +588,10 @@ describe('SparkWallets sessions', () => {
     expect(wallets.openAccounts).toEqual([]);
     expect(limited()).toHaveLength(2);
 
-    // Both due: B (no failure) goes before A (one failure), though A comes first.
+    // Both due: A has waited since the last run, B only now, so A goes first, though it failed once.
     await wallets.reconcile();
     await wallets.idle();
-    expect(wallets.openAccounts).toEqual([B]);
+    expect(wallets.openAccounts).toEqual([A]);
     expect(limited()).toEqual([{ waiting: 1 }, { waiting: 1 }, { waiting: 1 }]);
   });
 
@@ -685,6 +685,182 @@ describe('SparkWallets sessions', () => {
     await wallets.idle();
     expect(wallets.openAccounts).toEqual([A]);
     expect(log.messages('warn')).not.toContain('spark wallet did not open');
+  });
+});
+
+// Regression (wallet-api:spark-sync:open-wallet-cap-held-by-other-accounts-sessions): the live sessions of other
+// accounts held every instance of maxOpenWallets for as long as their devices kept polling, so a further account's
+// wallet never opened; and a waiting account with one failed open lost every freed instance to an account that
+// restarted its session, for as long as its failure was remembered.
+describe('SparkWallets instance leases', () => {
+  /** Runs of `spark.sessions` (every 5 s) within the idle time of a wallet (2 min), plus the closing and the open run. */
+  const IDLE_RUNS = 24 + 2;
+  /** The same for the longest lease of a wallet that keeps working (5 min). */
+  const LEASE_RUNS = 60 + 2;
+
+  const account = (n: number) => `00000000-0000-4000-8000-0000000001${n.toString(16).padStart(2, '0')}`;
+  const identity = (n: number) => `02${(0x40 + n).toString(16).repeat(32)}`;
+
+  /** `count` accounts with live sessions and an SDK that answers the identity of the session it was built for. */
+  function pool(count: number, maxOpenWallets: number) {
+    const sessions = Array.from({ length: count }, (_, n) => ({
+      accountId: account(n),
+      identityPublicKey: identity(n),
+    }));
+    const context = setup({ sessions, maxOpenWallets });
+    const { builder, sdks } = context;
+    builder.build.mockImplementation(async () => {
+      const signers = builder.signers.at(-1) as Signers;
+      const { bytes } = (await signers.spark.getIdentityPublicKey()) as { bytes: Uint8Array };
+      const key = Buffer.from(bytes).toString('hex');
+      const sdk = fakeSdk(key);
+      sdk.signers = signers;
+      sdks.set(key, sdk);
+      return sdk;
+    });
+    /** One run of every job, 5 s after the last one, with the sessions of `live` (all by default). */
+    const run = async (live = sessions) => {
+      context.clock.now += 5000;
+      context.store.liveSessions.mockResolvedValueOnce(live);
+      await context.wallets.reconcile();
+      await context.wallets.syncAll();
+      await context.wallets.requests();
+      await context.wallets.idle();
+    };
+    return { ...context, sessions, run };
+  }
+
+  it('gives every account with a live session an instance within the idle time while others hold all of them', async () => {
+    const { wallets, sessions, run, log } = pool(4, 3);
+    const holders = sessions.slice(0, 3);
+    const victim = sessions[3].accountId;
+    // The holders take every instance; then the victim's session starts. Nobody asks for anything but the syncs.
+    await run(holders);
+    expect(wallets.openAccounts).toEqual(holders.map((session) => session.accountId));
+    const waited = new Map(sessions.map((session) => [session.accountId, 0]));
+    const longest = new Map(waited);
+    let victimOpenedAfter: number | null = null;
+    for (let index = 1; index <= 300; index++) {
+      await run();
+      for (const { accountId } of sessions) {
+        waited.set(accountId, wallets.openAccounts.includes(accountId) ? 0 : (waited.get(accountId) as number) + 1);
+        longest.set(accountId, Math.max(longest.get(accountId) as number, waited.get(accountId) as number));
+      }
+      if (victimOpenedAfter === null && wallets.openAccounts.includes(victim)) {
+        victimOpenedAfter = index;
+      }
+    }
+    expect(victimOpenedAfter).not.toBeNull();
+    expect(victimOpenedAfter as number).toBeLessThanOrEqual(IDLE_RUNS);
+    // Fair in turn: no account, the holders included, waits longer than the idle time of the others.
+    expect(Math.max(...longest.values())).toBeLessThanOrEqual(IDLE_RUNS);
+    expect(log.messages('info')).toContain('spark wallet lease ended');
+  });
+
+  it('ends the lease of wallets that keep working once others have waited for the longest lease', async () => {
+    const { wallets, sessions, store, clock, run } = pool(4, 3);
+    const holders = sessions.slice(0, 3).map((session) => session.accountId);
+    const victim = sessions[3].accountId;
+    // Every open holder asks for a new address in every run, so none of them is ever idle.
+    store.openReceives.mockImplementation(async (accounts: string[]) =>
+      accounts
+        .filter((accountId) => holders.includes(accountId))
+        .map((accountId) => ({
+          id: `${accountId}-${clock.now}`,
+          accountId,
+          method: 'sparkAddress',
+          amountSats: null,
+          description: null,
+        })),
+    );
+    await run(sessions.slice(0, 3));
+    let runs = 0;
+    while (!wallets.openAccounts.includes(victim) && runs < 720) {
+      await run();
+      runs++;
+    }
+    expect(runs).toBeGreaterThan(IDLE_RUNS);
+    expect(runs).toBeLessThanOrEqual(LEASE_RUNS);
+  });
+
+  it('keeps a wallet whose prepared send waits for its signature past the idle time, at most for the lease', async () => {
+    const { wallets, sessions, store, run } = pool(2, 1);
+    const [holder, victim] = sessions.map((session) => session.accountId);
+    await run();
+    expect(wallets.openAccounts).toEqual([holder]);
+    let runs = 0;
+    while (!wallets.openAccounts.includes(victim) && runs < 720) {
+      runs++;
+      // After 100 s the holder prepares a send: the device has the package lifetime (5 min) to sign it.
+      if (runs === 20) {
+        store.openSends.mockResolvedValueOnce([
+          {
+            id: 's1',
+            accountId: holder,
+            destination: 'spark1x',
+            amountSats: 1000,
+            status: 'requested',
+            package: null,
+            signature: null,
+          },
+        ]);
+      }
+      await run();
+    }
+    expect(store.prepareSend).toHaveBeenCalledTimes(1);
+    expect(runs).toBeGreaterThan(IDLE_RUNS);
+    expect(runs).toBeLessThanOrEqual(LEASE_RUNS);
+  });
+
+  it('closes a wallet whose work does not end at the end of its lease, once the running work is done', async () => {
+    const { wallets, sessions, sdks, clock, store } = pool(2, 1);
+    const [holder, victim] = sessions.map((session) => session.accountId);
+    const flush = async () => {
+      for (let turn = 0; turn < 10; turn++) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    };
+    await wallets.reconcile();
+    await wallets.idle();
+    const hang = deferred<unknown>();
+    sdks.get(identity(0))?.syncWallet.mockImplementation(() => hang.promise);
+    await wallets.syncAll();
+    let runs = 0;
+    while (wallets.openAccounts.includes(holder) && runs < 720) {
+      clock.now += 5000;
+      await wallets.reconcile();
+      await flush();
+      runs++;
+    }
+    expect(runs).toBeGreaterThan(IDLE_RUNS);
+    expect(runs).toBeLessThanOrEqual(LEASE_RUNS);
+    // Closing waits for the sync that runs; then the waiting account gets the instance.
+    expect(wallets.openAccounts).toEqual([]);
+    hang.resolve({});
+    await wallets.idle();
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([victim]);
+    expect(store.setWalletState).toHaveBeenCalledWith(holder, { status: 'closed' });
+  });
+
+  it('gives a freed instance to the account that has waited longest, also when it failed once before', async () => {
+    const { wallets, sessions, loader, run } = pool(2, 1);
+    const [victim, restarting] = sessions;
+    // The victim's first open fails; the other account takes the instance during the victim's backoff.
+    loader.load.mockRejectedValueOnce(new Error('down'));
+    await run([victim]);
+    await run([restarting, victim]);
+    expect(wallets.openAccounts).toEqual([restarting.accountId]);
+    // The other account ends its session and starts a new one, over and over.
+    let rounds = 0;
+    while (!wallets.openAccounts.includes(victim.accountId) && rounds < 400) {
+      await run([victim]);
+      await run([restarting, victim]);
+      rounds++;
+    }
+    // The backoff (1 min) gates the victim; from then on its wait counts, not its failure.
+    expect(rounds).toBeLessThanOrEqual(8);
   });
 });
 
