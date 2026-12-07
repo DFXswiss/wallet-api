@@ -159,8 +159,8 @@ or `develop` starts one:
    write access adds on a branch of their own and starts with `workflow_dispatch`. GitHub offers no rule that allows
    one workflow file only. A push made with a run's `GITHUB_TOKEN` starts no `push` workflow, so such a push publishes
    `stg` only when a run with `actions: write` or a person with write access then dispatches `wallet-api-stg.yml` on
-   `staging` (as `staging-from-main.yml` does with `gh workflow run wallet-api-stg.yml --ref staging`; a person can do
-   the same by hand on the web or through the API). A `GITHUB_TOKEN` cannot push
+   `staging` (as `staging-from-main.yml` does with `gh workflow run wallet-api-stg.yml --ref staging`; a dispatch by a
+   person would be a manual step, which the rule of automatic deployments excludes). A `GITHUB_TOKEN` cannot push
    changes to workflow files (that needs the `workflows` permission, which it never has), so such a push cannot change
    the workflows that `staging` runs.
 6. Required: the image publish endpoint (`https://image-published.dfxserve.com/v1/image-published`) checks the claims

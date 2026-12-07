@@ -275,12 +275,13 @@ change as ready for Production.
 
 Follow-up work, not part of this file:
 
-- The workflows of the branch flow: `staging-from-main.yml` removed; `auto-release-pr.yaml` opens `develop` ->
-  `staging` on a push to `develop` and `staging` -> `main` on a push to `staging`; the status workflows of the release
-  pull requests accept only `develop` as the head of a pull request into `staging` and only `staging` as the head of a
-  pull request into `main`; `ensure-branches.yml` also creates `staging`; the A38 guard scope (`.github/pr-guard.json`)
-  leaves out the release pull request into `staging`, which carries changes that already passed A38 on `develop`.
-  `wallet-api-stg.yml` keeps publishing `stg` from `staging` only, as the table above says.
+- The workflows of the branch flow, in pull request #75 (merged after this section, which it then updates):
+  `staging-from-main.yml` removed; `auto-release-pr.yaml` opens `develop` -> `staging` on a push to `develop` and
+  `staging` -> `main` on a push to `staging`; the status workflows of the release pull requests accept only `develop`
+  as the head of a pull request into `staging` and only `staging` as the head of a pull request into `main`;
+  `ensure-branches.yml` also creates `staging`; the A38 guard scope (`.github/pr-guard.json`) leaves out the release
+  pull request into `staging`, which carries changes that already passed A38 on `develop`. `wallet-api-stg.yml` keeps
+  publishing `stg` from `staging` only, as the table above says.
 - Settings outside the files of this repository: the release workflows switched on again, the branch rules of
   `staging` and `main` for the new statuses, no required reviewers and no wait timer on the environments, and the
   rollout of each tag to its host without a manual step.
