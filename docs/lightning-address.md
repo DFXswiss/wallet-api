@@ -464,13 +464,14 @@ until the owner switches it on per environment.
 | ---- | ------------------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------- |
 | L0   | wallet-api (sync)        | no LNURL server while off; the proxy forwards only the expected register signature | `syncWallet` writes no sign request and calls no LNURL server |
 | L1   | wallet-api               | table, job `address`, `GET /v1/wallet/spark/lightning-address`                     | `test:spark` and `check:architecture`                         |
-| L2   | wallet-api (sync)        | job `spark.address`, proxy register check, derivation                              | register against a local LNURL server on regtest              |
+| L2   | wallet-api (sync)        | after F6 is decided: job `spark.address`, proxy register check, derivation         | register against a local LNURL server on regtest              |
 | L3   | DFXswiss/packages        | device rule of section 4, derivation, `WalletApi` route                            | unit tests of every message of section 4                      |
 | L4   | deployment configuration | after F6 is decided: LNURL server, internal route, edge rules                      | the public surface of section 9, checked from outside on DEV  |
 | L5   | DFXswiss/app             | Receive shows the address and its states                                           | UI tests of `pending`, `registered`, `failed`                 |
 | L6   | wallet-api               | switch on for DEV, then STG; production after the owner's decision                 | live test on DEV, described below the table                   |
 
-L0 can come first and on its own; L1 before L2 and L3; L4 before L6; L5 after L3. In detail:
+L0 can come first and on its own; L1 before L2 and L3; L4 before L6; L5 after L3. L2 and L4 start the LNURL server, so
+both wait for the owner's decision on F6. In detail:
 
 - **L0.** While the address is off, the sync service overwrites the default with `lnurlDomain = undefined`, so the
   SDK builds no LNURL server client (`resolve_lnurl_server_client`, `breez-sdk/core/src/sdk_builder.rs:1044`; F4); the
@@ -484,7 +485,8 @@ L0 can come first and on its own; L1 before L2 and L3; L4 before L6; L5 after L3
   `GET /v1/wallet/spark/lightning-address`, database only, behind `families.spark` and an environment switch for the
   address, added to the README's list of Spark routes. Accepted when `npm run test:spark` (route, table, grants, 100 % coverage) and `npm run check:architecture`
   (the route reaches nothing outside the database) pass.
-- **L2.** The job `spark.address` of section 7, the proxy's register check bound to the row, and the derivation of
+- **L2.** Starts only after the owner has decided F6, like L4: its test runs the LNURL server, which connects to the
+  SSP at start. The job `spark.address` of section 7, the proxy's register check bound to the row, and the derivation of
   section 5 with fixed test vectors. Accepted when, in `npm run test:sync`, a wallet with scripted device answers
   gets `registered` with the derived name from an LNURL server of the sync service's pin with its own Postgres on
   regtest, reached through a host entry with `Host` = the address domain; a refusal, a timeout, 409 and 429 give the
@@ -532,7 +534,8 @@ Findings, where the decided setup does not work exactly as stated:
   which the device refuses today (section 7, step 6). Spark is off everywhere, so nothing happens yet; L0 fixes it
   before Spark is switched on. Not confirmed by a run.
 - **F5, the LNURL server's version.** The decision reads the server at the wallet's pin `0.27.2`, but the sync
-  service, which is the server's only client, runs `0.28.3`. In `0.28.3` the description of a register is optional on
+  service, the only client of the server's signed `/lnurlpay` API (the edge calls only the public GET paths), runs
+  `0.28.3`. In `0.28.3` the description of a register is optional on
   the wire (`0.28.3` `breez-sdk/lnurl-models/src/lib.rs:34-41`) and the server has domain aliases; a `0.27.2` server
   requires the description. With the description always sent (section 7) both versions verify the same bytes, but
   the server should run at the sync service's pin and move with it.
@@ -563,10 +566,11 @@ Open points for the owner or for a run:
   `comment` until the wallet shows comments.
 - **O5, not in the first build.** Giving up an address (no account deletion exists; the device refuses `unregister`),
   and the bech32 LNURL form `/lnurlp/<name>` (needed only if the app shows an LNURL QR code instead of the address).
-- **O6, to be measured or checked** (acceptance of L2 and L4): a register through the proxy signers and a device with
-  the delays of [spark-spike.md](spark-spike.md), section 4; that the SDK's Node build reaches the internal route
-  through the container's host entry (its HTTP goes through the runtime's `fetch`); a payment to the address while
-  the device is offline and its claim at the next session; whether the server removes old rows of `invoices`.
+- **O6, to be measured or checked**, all after F6 is decided. Acceptance of L2: a register through the proxy signers
+  and a device with the delays of [spark-spike.md](spark-spike.md), section 4; that the SDK's Node build reaches the
+  internal route through the container's host entry (its HTTP goes through the runtime's `fetch`). Acceptance of L4
+  and L6: a payment to the address while the device is offline and its claim at the next session; whether the server
+  removes old rows of `invoices`.
 - **O7, the Breez API key.** On mainnet the server does not start without a default API key, to which it attributes
   the receives (`main.rs:138-141`, 304-318; `breez-sdk/lnurl/README.md:148-154`). Which key each environment's server
   uses is the owner's decision; only that server reads it.
