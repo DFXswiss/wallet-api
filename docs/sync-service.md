@@ -276,7 +276,8 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
   the next open (within the request timeout below). A prepare that runs, and a package the wallet prepared while it
   may still be signed or published (prepared or signed, not expired; one the device refused, or that failed or was
   published, no longer holds it), keep the lease from ending, also past the lease, so a send the device signs in time
-  is published. When too few wallets can close for the accounts that wait, wallets past their lease that a prepare or
+  is published. A publish attempt that ends with an error before its claim (a database error, for example) leaves the
+  package held, and the next run of `spark.requests` tries again. When too few wallets can close for the accounts that wait, wallets past their lease that a prepare or
   package holds are picked as well, those open longest first; a picked wallet starts no further prepare, also none
   queued before (the send stays requested for the next open), and closes once nothing holds it any more. Wallets that
   no waiting account needs go on preparing, also past their lease. A prepare whose wallet closed meanwhile (its session

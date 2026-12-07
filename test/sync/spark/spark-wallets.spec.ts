@@ -1111,6 +1111,37 @@ describe('SparkWallets instance leases', () => {
     expect(store.pendingPackages).toHaveBeenLastCalledWith(['s0', 's1']);
   });
 
+  // Review 2 of #82: a publish that threw before its claim (a database error) still dropped the package, so the wallet,
+  // past its lease, was closed and the signed send was never published.
+  it('keeps a signed package held when its publish throws, and publishes it on the next run', async () => {
+    const context = pool(2, 1);
+    const { wallets, sessions, store, run } = context;
+    const [holder, victim] = sessions.map((session) => session.accountId);
+    const sends = sendTable(context);
+    await run();
+    let runs = 0;
+    let holderOpenAtRetry = false;
+    while (!wallets.openAccounts.includes(victim) && runs < 720) {
+      runs++;
+      // Prepared at 100 s (expires at 400 s), signed at 325 s, past the lease; the first claim fails on the database.
+      if (runs === 20) {
+        sends.open.push(sends.request('s1', holder));
+      }
+      if (runs === 65) {
+        store.claimPublish.mockRejectedValueOnce(new Error('connection terminated'));
+        sends.open.push(sends.signed('s1', holder));
+      }
+      if (runs === 66) {
+        holderOpenAtRetry = wallets.openAccounts.includes(holder);
+      }
+      await run();
+    }
+    expect(store.publishedSend).toHaveBeenCalledWith('s1', 'sent');
+    expect(holderOpenAtRetry).toBe(true);
+    expect(store.claimPublish).toHaveBeenCalledTimes(2);
+    expect(runs).toBeLessThanOrEqual(66 + 2);
+  });
+
   it('holds a wallet whose prepare failed only for the idle time', async () => {
     const context = pool(2, 1);
     const { wallets, sessions, store, sdks, run } = context;

@@ -164,7 +164,8 @@ type Wallet = {
   heldUntil: number;
   /**
    * The packages this open prepared that may still be signed or published (send id -> when the package expires);
-   * removed once published, or once the store no longer has them prepared or signed (`requests`).
+   * removed once a publish attempt has run to its end (the send is then published, unknown, failed or no longer
+   * claimable; an attempt that threw keeps it), or once the store no longer has it prepared or signed (`requests`).
    */
   packages: Map<string, number>;
   /** Prepares running now: each may still store a package, so it holds the wallet like one (`leaseEnds`). */
@@ -654,7 +655,11 @@ export class SparkWallets {
         (sdk) =>
           prepare
             ? this.prepare(wallet, request, sdk)
-            : this.publish(request, sdk).finally(() => wallet.packages.delete(request.id)),
+            : // Dropped only once the publish attempt has run to its end; one that threw before (a database error
+              // while claiming) keeps the package held, so the next run tries again while the package is pending.
+              this.publish(request, sdk).then(() => {
+                wallet.packages.delete(request.id);
+              }),
       );
     }
   }
