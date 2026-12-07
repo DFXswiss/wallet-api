@@ -125,13 +125,12 @@ async function countLivePrepares(runner: Runner, walletAccountId: string): Promi
 
 /**
  * The addresses of `addresses` the wallet account may not spend from, read on `runner`. An address with an owner
- * (`btc_address_owner`) belongs to that account only; an address derived from a registered descriptor belongs to the
- * account of that descriptor only. When both name an account, they must name the same one: a descriptor of one account
- * that derives an address another account owns makes the address nobody's (neither may spend from it). An address with
- * neither belongs to no account yet: an account that asked the sync service to watch it (`btc_address_request`) may
- * prepare from it, and its first submit with a valid signature of an input of the address makes it the owner
- * ({@link SpendTransaction.claimOwnership}). An address nobody asked for and nobody owns belongs to none. Ownership is
- * durable: it survives the sync service's expiry of the watch row.
+ * (`btc_address_owner`, proven by a signed spend) belongs to that account only, whatever descriptor derives it: a
+ * descriptor proves no control of its keys. An address without owner that a registered descriptor derives belongs to
+ * the account of that descriptor only. An address with neither belongs to no account yet: an account that asked the
+ * sync service to watch it (`btc_address_request`) may prepare from it, and its first submit with a valid signature of
+ * an input of the address makes it the owner ({@link SpendTransaction.claimOwnership}). An address nobody asked for and
+ * nobody owns belongs to none. Ownership is durable: it survives the sync service's expiry of the watch row.
  */
 async function foreignAddressesOn(
   runner: Runner,
@@ -145,11 +144,13 @@ async function foreignAddressesOn(
      LEFT JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
      LEFT JOIN "btc_address_owner" o ON o."blockchain" = $1 AND o."address" = a."address"
      WHERE NOT COALESCE(
-       (o."wallet_account_id" IS NULL OR o."wallet_account_id" = $3::uuid)
-       AND (w."descriptor_id" IS NULL OR d."wallet_account_id" = $3::uuid)
-       AND (o."wallet_account_id" = $3::uuid OR w."descriptor_id" IS NOT NULL OR EXISTS (
-         SELECT 1 FROM "btc_address_request" r
-         WHERE r."blockchain" = $1 AND r."wallet_account_id" = $3::uuid AND r."address" = a."address")),
+       CASE
+         WHEN o."wallet_account_id" IS NOT NULL THEN o."wallet_account_id" = $3::uuid
+         WHEN w."descriptor_id" IS NOT NULL THEN d."wallet_account_id" = $3::uuid
+         ELSE EXISTS (
+           SELECT 1 FROM "btc_address_request" r
+           WHERE r."blockchain" = $1 AND r."wallet_account_id" = $3::uuid AND r."address" = a."address")
+       END,
        false)
      ORDER BY a."address"`,
     [blockchain, addresses, walletAccountId],

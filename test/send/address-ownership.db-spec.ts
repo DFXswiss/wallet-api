@@ -199,6 +199,56 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
     await expect(holderPrepare()).resolves.toMatchObject({ amount: 50_000 });
   });
 
+  // The holder prepares from an unclaimed address; while the payment is live, another account's descriptor links the
+  // address; the holder's signed submit then makes it the owner. The owner decides over the descriptor.
+  it('lets the owner spend an address that another account’s descriptor linked before the owner’s submit', async () => {
+    expect(await refusal(holderPrepare)).toEqual(PENDING);
+    await fundReceive();
+    await syncPass();
+    const prepared = await holderPrepare();
+    const [{ id }] = await owner.query(
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+       VALUES ($1, $2, $3, ${fixtureAccountKeySql('$3')}) RETURNING "id"`,
+      [REGTEST, INTRUDER, 'wpkh([00000000/84h/1h/0h]tpubholder/<0;1>/*)'],
+    );
+    await new BitcoinStore(syncDb, REGTEST).addDerived(
+      id,
+      [
+        {
+          address: RECEIVE,
+          scripthash: 'aa'.repeat(32),
+          walletAccountId: INTRUDER,
+          descriptorId: id,
+          chain: 0,
+          index: 0,
+        },
+      ],
+      [1, 0],
+    );
+    expect(
+      await owner.query(`SELECT "descriptor_id" FROM "btc_watched_address" WHERE "address" = $1`, [RECEIVE]),
+    ).toEqual([{ descriptor_id: id }]);
+    await expect(
+      service.submit(HOLDER, REGTEST, { prepareId: prepared.prepareId, transactionHex: signedHex(prepared) }),
+    ).resolves.toMatchObject({ httpStatus: 202 });
+    expect(await owners()).toEqual([{ address: RECEIVE, account: HOLDER }]);
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'failed'`);
+    await owner.query('DELETE FROM "bitcoin_prepared_payment"');
+
+    await expect(holderPrepare()).resolves.toMatchObject({ amount: 50_000, inputs: [{ address: RECEIVE }] });
+    await owner.query('DELETE FROM "bitcoin_prepared_payment"');
+    const intruder = () =>
+      service.prepare(
+        INTRUDER,
+        REGTEST,
+        prepareDto({ addresses: [RECEIVE], changeAddress: INTRUDER_ADDRESS, amount: 'max' }),
+      );
+    expect(await refusal(intruder)).toEqual(PENDING);
+    await syncPass();
+    expect(await refusal(intruder)).toEqual(PENDING);
+    expect(await intruderPrepares()).toBe(0);
+  });
+
   // An account that named an address first (as the change address of a prepare that fails, as a spending address of a
   // prepare that fails, or through the account route) became its owner for good, and the key holder got 403 forever.
   it('lets no account claim an address without a signature of its key', async () => {

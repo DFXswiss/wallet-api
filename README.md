@@ -646,11 +646,11 @@ wallet account must be allowed to spend from each of `addresses`:
   the address key: the first account whose `submit` of a payment with an input of that address passed the signature
   check. Asking for an address (`account`, `balance-history`, or `prepare`), naming it as `changeAddress`, and a
   prepare (refused or not) make no account its owner. Ownership is durable: it survives the sync service's expiry of
-  the address.
-- An address derived from a registered descriptor (`POST descriptor`) is the descriptor's account's only. The sync
-  service does not derive or link an address that another account owns into a descriptor, so registering another
-  wallet's public descriptor does not take over the addresses that wallet has spent from; if owner and descriptor ever
-  name different accounts, neither may spend from the address.
+  the address. The owner decides also when a descriptor of another account derives the address, since a descriptor
+  proves no control of its keys.
+- An address without owner that a registered descriptor (`POST descriptor`) derives is the descriptor's account's
+  only. The sync service does not derive or link an address that another account owns into a descriptor, so
+  registering another wallet's public descriptor does not take over the addresses that wallet has spent from.
 - An address with neither may be prepared from by every account that asked for it.
 
 An address the account may not spend from is answered exactly like an address that is not synced yet: 409
@@ -660,7 +660,8 @@ whether another wallet account owns an address on the first request, just as `ac
 What remains: a descriptor proves nothing yet, and an address is claimed only once its key holder has submitted a
 payment from it. Until then any account that asked for an unclaimed address may prepare from it and so reserve its
 outputs for the life of the prepared payment (10 minutes, again and again; it cannot sign them), a descriptor
-registered by another account takes it (its key holder's prepare is then refused), and once the sync service has
+registered by another account takes it (its key holder's next prepare is then refused; a payment the key holder
+prepared before still claims it on submit, and from then on the key holder decides), and once the sync service has
 synced it for the caller, prepare goes on to the coin selection (201, or 422 `InsufficientFunds` without outputs)
 where an owned address stays refused with 409, so a caller that waits for one sync pass can still tell an owned
 address from an unclaimed one. Closing these needs a proof of key possession before the first spend (a signature over

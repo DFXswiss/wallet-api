@@ -521,11 +521,13 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       )[0].id as string;
     const own = await descriptor(ACCOUNT, 'tpubown');
     const orphan = await descriptor(null, 'tpuborphan');
+    const others = await descriptor(OTHER, 'tpubothers');
     // Derived from ACCOUNT's descriptor, without owner or with ACCOUNT as owner: ACCOUNT's.
     await watch('bcrt1qderived', null, own);
     await watch('bcrt1qagreed', ACCOUNT, own);
-    // Derived from ACCOUNT's descriptor, but owned by OTHER: owner and descriptor disagree, so nobody's.
+    // Owner and descriptor disagree: the owner (proven by a signed spend) decides, the descriptor proves nothing.
     await watch('bcrt1qdisputed', OTHER, own);
+    await watch('bcrt1qproven', ACCOUNT, others);
     // No descriptor: the owner decides, also against a request of another account.
     await watch('bcrt1qowned', ACCOUNT);
     await request(OTHER, 'bcrt1qowned');
@@ -533,7 +535,8 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     await watch('bcrt1qasked', null);
     await request(ACCOUNT, 'bcrt1qasked');
     await watch('bcrt1qnobody', null);
-    await watch('bcrt1qorphan', ACCOUNT, orphan);
+    // Derived from a descriptor without account, and no owner: nobody's.
+    await watch('bcrt1qorphan', null, orphan);
     // The watch row names an account that neither owns nor asked for it (the row was added after an expiry).
     await owner.query(
       `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status")
@@ -548,6 +551,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       'bcrt1qnobody',
       'bcrt1qorphan',
       'bcrt1qowned',
+      'bcrt1qproven',
       'bcrt1qunknown',
       'bcrt1qwatchonly',
     ];
@@ -558,7 +562,9 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       'bcrt1qunknown',
       'bcrt1qwatchonly',
     ]);
-    await expect(store.foreignAddresses(REGTEST, OTHER, all)).resolves.toEqual(all);
+    await expect(store.foreignAddresses(REGTEST, OTHER, all)).resolves.toEqual(
+      all.filter((address) => address !== 'bcrt1qdisputed'),
+    );
     await expect(store.foreignAddresses('BitcoinTestnet4', ACCOUNT, ['bcrt1qowned'])).resolves.toEqual(['bcrt1qowned']);
     await expect(
       store.foreignAddresses(REGTEST, ACCOUNT, ['bcrt1qderived', 'bcrt1qowned', 'bcrt1qasked']),

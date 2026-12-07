@@ -240,6 +240,12 @@ describe('sync schema and database roles', () => {
       ['requested', null, first],
       // `second` spent from an address `first` asked for first: `first`'s owner row goes as well.
       ['spent-by-other', null, first],
+      // `first` spent from it and the network took the transaction (`broadcast`): stays `first`'s.
+      ['broadcast', null, first],
+      // `first`'s transactions from these were never accepted by the network (`rejected`, `queued`): rows from before
+      // submit verified signatures may carry a junk signature, so they prove nothing and the owner rows go.
+      ['rejected', null, first],
+      ['queued', null, first],
     ];
     for (const [index, [address, descriptorId, ownerAccount]] of rows.entries()) {
       await source.query(
@@ -253,7 +259,7 @@ describe('sync schema and database roles', () => {
         [address, ownerAccount],
       );
     }
-    // The signed transactions submit queued (whatever became of them since).
+    // The transactions submit queued, with what became of them since.
     const outgoing = (byte: string, account: string, inputs: string[], status: string) =>
       source.query(
         `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs",
@@ -267,7 +273,10 @@ describe('sync schema and database roles', () => {
         ],
       );
     await outgoing('a', first, ['spent', 'agreed'], 'confirmed');
-    await outgoing('b', second, ['spent-by-other'], 'rejected');
+    await outgoing('b', second, ['spent-by-other'], 'confirmed');
+    await outgoing('c', first, ['broadcast'], 'broadcast');
+    await outgoing('d', first, ['rejected'], 'rejected');
+    await outgoing('e', first, ['queued'], 'queued');
     await source.runMigrations();
     expect(
       await source.query(
@@ -279,6 +288,9 @@ describe('sync schema and database roles', () => {
     ).toEqual([
       { address: 'agreed', descriptor_id: own, chain: 0, derivation_index: 1, owner: first },
       { address: 'asked', descriptor_id: own, chain: 0, derivation_index: 2, owner: null },
+      { address: 'broadcast', descriptor_id: null, chain: null, derivation_index: null, owner: first },
+      { address: 'queued', descriptor_id: null, chain: null, derivation_index: null, owner: null },
+      { address: 'rejected', descriptor_id: null, chain: null, derivation_index: null, owner: null },
       { address: 'requested', descriptor_id: null, chain: null, derivation_index: null, owner: null },
       { address: 'spent', descriptor_id: null, chain: null, derivation_index: null, owner: first },
       { address: 'spent-by-other', descriptor_id: null, chain: null, derivation_index: null, owner: null },
@@ -321,11 +333,11 @@ describe('sync schema and database roles', () => {
         ]),
       ],
     );
-    // `account` sent a signed transaction from both, so the owners carried over stay (ProvenAddressOwner).
+    // The network took a transaction of `account` from both, so the owners carried over stay (ProvenAddressOwner).
     await source.query(
       `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
-         "fee", "destination")
-       VALUES ('BitcoinRegtest', $1, $2, '00', $3, 1, 1, 'x')`,
+         "fee", "destination", "status")
+       VALUES ('BitcoinRegtest', $1, $2, '00', $3, 1, 1, 'x', 'broadcast')`,
       [
         'ef'.repeat(32),
         account,

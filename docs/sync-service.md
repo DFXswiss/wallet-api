@@ -42,7 +42,9 @@ expired requests (`btc_address_request`); wallet-api inserts requests and renews
 starts again with a new `first_requested_at`). wallet-api records the owner of an address once, the account whose
 submit of a signed spend of it passed the signature check first (`btc_address_owner`); the sync service only reads it,
 and nobody changes or deletes it. The one-time migration `ProvenAddressOwner1798480000000` deleted the owner rows of
-the earlier rule (the first account that asked) that no signed spend of their account backs.
+the earlier rule (the first account that asked) unless the network accepted a transaction of their account that spends
+from the address (`btc_outgoing_transaction` with status `broadcast` or `confirmed`). The owner decides over a
+descriptor of another account that derives the address.
 
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the

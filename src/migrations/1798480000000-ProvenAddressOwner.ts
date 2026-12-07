@@ -6,13 +6,15 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  *
  * Until now the first account that asked for an address became its owner, without any proof; such a claim let another
  * account lock the key holder out for good. From now on only a submit with valid signatures claims the addresses of
- * its inputs. An owner row stays when the owner's account queued a signed transaction that spends from the address
- * (`btc_outgoing_transaction`: submit verified its signatures); every other owner row is deleted, and the address is
- * nobody's until its key holder's next submit.
+ * its inputs. An owner row stays when a transaction of the owner's account that spends from the address was accepted
+ * by the network (`btc_outgoing_transaction` with status `broadcast` or `confirmed`): the node checked its signatures.
+ * Other rows of the outbox prove nothing, since submit checked only the shape of the signatures before it verified
+ * them, so a `queued`, `rejected`, or `failed` row may carry a junk signature. Every other owner row is deleted, and
+ * the address is nobody's until its key holder's next submit.
  *
  * The sync service used to link an address to any descriptor that derived it, whoever owned it. An owner that stays
- * has proved control of the key, a descriptor has not: such an address is unlinked from a descriptor of another
- * account and stays the owner's.
+ * has proved control of the key, a descriptor has not, and the owner decides: such an address is unlinked from a
+ * descriptor of another account, so the derived addresses of that descriptor no longer list it.
  *
  * There is nothing to restore on the way down.
  */
@@ -25,7 +27,7 @@ export class ProvenAddressOwner1798480000000 implements MigrationInterface {
        WHERE NOT EXISTS (
          SELECT 1 FROM "btc_outgoing_transaction" t, jsonb_array_elements(t."inputs") i
          WHERE t."blockchain" = o."blockchain" AND t."wallet_account_id" = o."wallet_account_id"
-           AND i->>'address' = o."address")`,
+           AND t."status" IN ('broadcast', 'confirmed') AND i->>'address' = o."address")`,
     );
     await queryRunner.query(
       `UPDATE "btc_watched_address" w SET "descriptor_id" = NULL, "chain" = NULL, "derivation_index" = NULL
