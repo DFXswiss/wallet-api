@@ -125,8 +125,14 @@ Per blockchain three Electrum connections to its one server (`src/sync/bitcoin/`
 `bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, and `.broadcast`. The connection `chain` carries the tip, the fees,
 the broadcasts, and the control request of the address work; the connection `addresses` carries the subscriptions and
 reads of the confirmed addresses; the connection `probe` reads the addresses on probation, without subscriptions.
-electrs answers the requests of a connection in order, and a request that times out closes its connection, so a slow
-address never holds up the tip, the fees, a broadcast, or the confirmed addresses. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
+electrs answers the requests of a connection in order, and a request that times out closes its connection, so a
+timed-out address read never closes the connection of the tip, the fees, and the broadcasts, or that of the confirmed
+addresses. The connections do not isolate the server's work: electrs 0.12 serves all its connections one request
+after the other, so a slow lookup of an address delays the requests of every other connection and can make them time
+out. Each address read therefore costs the server one lookup before the history bound decides (see "Requested
+addresses are bounded"), and a timed-out read puts its address into quarantine at once (see "Quarantine"). Full
+isolation needs a separate Electrum server for the addresses on probation; that is infrastructure outside this
+repository and not in place. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
 to Bitcoin Core, no `rpcauth` user, and no port of the node. electrs answers everything; fees, verbose transactions,
 and broadcasts it passes on to its node with its own credentials (docs/sync-migration-plan.md, 2.2). The methods used are listed in `ELECTRUM_METHODS`
 (`src/sync/bitcoin/bitcoin-chain-sync.ts`).
@@ -171,7 +177,8 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
      see is sent again every 10 min.
      The sync service writes only the status columns of the outbox; wallet-api only inserts (`test/send/` checks the
      grants).
-- **Addresses.** A new or changed address is read with `blockchain.scripthash.get_history` and `.listunspent`; missing
+- **Addresses.** A new or changed address is read with `blockchain.scripthash.get_history`, then, once the history
+  bound passed, with `.listunspent`; missing
   transactions with `blockchain.transaction.get` (they are also the previous transactions of the PSBT's
   `nonWitnessUtxo`). One database transaction writes `btc_transaction` (without witness), `btc_address_transaction`
   (received and sent per address), `btc_utxo` (an output spent by an unconfirmed transaction stays, with
@@ -193,18 +200,21 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   server does not answer it in time, `addresses` closes like after any timeout and subscribes the confirmed addresses
   again when it reconnects. A run that fails after an address synced on probation but before its subscription leaves
   it confirmed in the database; the next run loads every confirmed address and subscribes the ones that are not.
-- **Quarantine.** When the read of an address fails (an error answer or a timeout of the server; a lost connection and
-  a failing database end the run instead, see below), or its subscription alone after a read on probation, the
-  control request on `chain` decides whose failure it
+- **Quarantine.** When the read of an address times out, that is the address's failure, without a control request:
+  electrs serves its connections one request after the other, so a control request would wait behind the slow lookup,
+  time out as well, and the address would be read again on every run. When the read fails otherwise (an error answer of
+  the server; a lost connection and a failing database end the run instead, see below), or its subscription alone after
+  a read on probation, the control request on `chain` decides whose failure it
   is: the server's tip, the coinbase of its tip block from the node (`blockchain.transaction.get`), and the subscription
   of a script nobody pays to. When it fails too, the server fails: the run fails and nothing is booked on the address, so
-  everything is tried again on the next run. Otherwise the address is marked `error` with `last_error`, counts
+  everything is tried again on the next run. Otherwise, and after every timed-out read, the address is marked `error`
+  with `last_error`, counts
   `failed_attempts`, and waits until `next_retry_at`: 1 h after a timeout and 1 min after any other failure, doubling with
   every further failure up to 24 h. Meanwhile it is neither subscribed nor read (also not on a notification); a
   successful read ends the pause, and the failures count until the server takes its subscription. A failing address is no failure of the job `.addresses`: the run fails, and books nothing on the address it was at, only when
   `addresses` is not connected at its start, a connection is lost during a read or a subscription (the batch of the
   confirmed addresses, or the subscription that confirms an address after its read on probation), the server fails the
-  control request after the read or the confirming subscription of an address failed (not when it fails while failed
+  control request after the read (other than by a timeout) or the confirming subscription of an address failed (not when it fails while failed
   batch subscriptions are handled: then nothing is booked and the run goes on), or the database fails (also while an
   address is read or written: that is no failure of the address). A timeout closes its connection and is the failure of the address that caused it. After a timed-out read
   the other addresses of that connection wait for the next run, and the run does not fail; a timed-out subscription
@@ -217,7 +227,7 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   again; it never stops the other addresses.
 - **Requested addresses are bounded.** Anyone can ask wallet-api to watch any address, so an address without
   descriptor whose history has more than 5000 entries (`MAX_REQUESTED_ADDRESS_HISTORY`) is marked `error`
-  (`history too long`) before any of its transactions is read, its rows of `btc_address_transaction` and `btc_utxo`
+  (`history too long`) before its unspent outputs or any of its transactions are read (one lookup at the server), its rows of `btc_address_transaction` and `btc_utxo`
   from before are deleted (no stale balance; it counts as an address without activity for every expiry), it is
   unsubscribed (`blockchain.scripthash.unsubscribe`), and
   left out (also after a restart); it does not fail the run. A descriptor that derives it syncs it again. At most once
@@ -390,7 +400,8 @@ SYNC_TEST_DATABASE_URL=postgres://wallet:wallet@127.0.0.1:55432/wallet_sync_test
 
 The Bitcoin tests of `test:sync` run against an Electrum mock (`test/sync/support/electrum-mock.ts`, a TCP server) and
 the real database, as the role `wallet_sync`: tip, node height and lag (`degraded`), the network check, fees,
-subscriptions, history, unspent outputs, spends, dropped transactions, the gap limit, reorgs, and reconnects.
+subscriptions, history, unspent outputs, spends, dropped transactions, the gap limit, reorgs, and reconnects. The mock
+answers each connection in order; with `serial` it serves all connections in one queue, as electrs 0.12 does.
 
 - `npm run test:sync:regtest` is the integration test against the regtest chain (`npm run regtest:up` first, the same
   `SYNC_TEST_DATABASE_URL`): the tip and the node height through electrs, `/health` ok, fees, payments in the mempool

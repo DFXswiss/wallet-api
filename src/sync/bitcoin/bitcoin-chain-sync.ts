@@ -138,8 +138,12 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, work: (item: T
  * index behind its node, fees, every watched address (subscription, history, unspent outputs, raw transactions), block
  * headers per height for times and reorg detection, and the gap limit of the registered descriptors. The tip and an
  * address write never run at the same time, so a rollback never interleaves with an address write; the tip runs between
- * two addresses. Address work goes over its own Electrum connection, so a slow address never holds up the tip, the fees,
- * or a broadcast. An address that fails is put into quarantine and does not fail the run.
+ * two addresses. Address work goes over Electrum connections of its own, so a timeout of an address never closes the
+ * connection of the tip, the fees, and the broadcasts, and their requests never queue behind it in this client. That
+ * does not isolate the server's work: electrs 0.12 serves all its connections one request after the other, so a slow
+ * address lookup delays the requests of the other connections as well and can make them time out. Only a separate
+ * Electrum server for the addresses on probation would isolate it. An address that fails is put into quarantine and
+ * does not fail the run.
  */
 export class BitcoinChainSync {
   private readonly notified = new Map<string, string | null>();
@@ -420,12 +424,13 @@ export class BitcoinChainSync {
 
   /**
    * One run of the address work: first the confirmed addresses (synced before, not failed since) on the address
-   * connection, then at most `PROBE_BATCH` addresses on probation per round on the probe connection. An address that
-   * fails while the server answers the control request is quarantined and counted, not a failure of the run. The run
-   * fails, and books nothing on the address it was at, when the address connection is not connected at its start, when
-   * a connection is lost during a read or a subscription (the batch of the confirmed addresses, or the subscription that
-   * confirms an address after its read on probation), when the server fails the control request after the read or the
-   * confirming subscription of an address failed, or when the database fails. A failed control request while failed
+   * connection, then at most `PROBE_BATCH` addresses on probation per round on the probe connection. An address whose
+   * read times out, or that fails otherwise while the server answers the control request, is quarantined and counted,
+   * not a failure of the run. The run fails, and books nothing on the address it was at, when the address connection is
+   * not connected at its start, when a connection is lost during a read or a subscription (the batch of the confirmed
+   * addresses, or the subscription that confirms an address after its read on probation), when the server fails the
+   * control request after the read (other than by a timeout) or the confirming subscription of an address failed, or
+   * when the database fails. A failed control request while failed
    * batch subscriptions are handled fails nothing: nothing is booked, every confirmed address is loaded again, and the
    * run goes on. A timeout closes its connection and is the failure of the address that caused it. After a timed-out read the
    * remaining addresses of that connection wait for the next run, and the run does not fail; a timed-out subscription
@@ -581,6 +586,11 @@ export class BitcoinChainSync {
       this.loadedAll = false;
       throw new Error(`${this.blockchain} Electrum server failing: ${error.message}`);
     }
+    await this.quarantine(hash, error);
+  }
+
+  /** Puts the address into quarantine: no longer watched until its pause ends, and counted as a failed sync. */
+  private async quarantine(hash: string, error: Error): Promise<void> {
     this.log.warn('address sync failed', { blockchain: this.blockchain, error });
     this.addressElectrum.unwatch(hash);
     await this.store.quarantine(hash, error);
@@ -723,9 +733,10 @@ export class BitcoinChainSync {
   /**
    * Syncs one address; answers whether it is used, or `undefined` when it was not synced: it failed and was put into
    * quarantine (it is no longer watched until then), or it is a requested address whose history is too long (marked,
-   * unsubscribed, and left out until a descriptor derives it; no failure of the run or of the address). A lost Electrum
-   * connection, a failing server (the control request fails too), and a failing database (`AddressStoreError`) are no
-   * failure of the address: they end the run and book nothing on it.
+   * unsubscribed, and left out until a descriptor derives it; no failure of the run or of the address). A timeout is the
+   * address's failure without a control request. A lost Electrum connection, a failing server (an error answer, and the
+   * control request fails too), and a failing database (`AddressStoreError`) are no failure of the address: they end the
+   * run and book nothing on it.
    */
   private async syncAddressOrQuarantine(
     row: WatchedAddress,
@@ -747,23 +758,32 @@ export class BitcoinChainSync {
       if (error instanceof ElectrumDisconnectedError || error instanceof AddressStoreError) {
         throw error;
       }
+      if (error instanceof ElectrumTimeoutError) {
+        // electrs serves all its connections one request after the other: a control request would wait behind the
+        // lookup that timed out and time out as well, so the address would never be booked and would be read again on
+        // every run. The read timed out on its own connection; that is the address's failure.
+        await this.quarantine(row.scripthash as string, error);
+        return TIMED_OUT;
+      }
       await this.bookFailure(row.scripthash as string, error as Error);
-      return error instanceof ElectrumTimeoutError ? TIMED_OUT : undefined;
+      return undefined;
     }
   }
 
-  /** Reads history, unspent outputs, and transactions of one address and stores them; answers whether it is used. */
+  /**
+   * Reads history, unspent outputs, and transactions of one address and stores them; answers whether it is used. The
+   * history comes first and alone: a requested address over {@link MAX_REQUESTED_ADDRESS_HISTORY} costs the server one
+   * lookup, not a second one for its unspent outputs.
+   */
   private async syncAddress(row: WatchedAddress, electrum: ElectrumApi): Promise<boolean> {
     const hash = row.scripthash as string;
     const script = addressScript(row.address, this.chain.network);
-    const [history, unspent] = await Promise.all([
-      electrum.request<HistoryItem[]>('blockchain.scripthash.get_history', [hash]),
-      electrum.request<Unspent[]>('blockchain.scripthash.listunspent', [hash]),
-    ]);
+    const history = await electrum.request<HistoryItem[]>('blockchain.scripthash.get_history', [hash]);
     if (row.descriptorId === null && history.length > MAX_REQUESTED_ADDRESS_HISTORY) {
-      // Before any transaction is read or written.
+      // Before its unspent outputs or any transaction is read or written.
       throw new HistoryTooLong();
     }
+    const unspent = await electrum.request<Unspent[]>('blockchain.scripthash.listunspent', [hash]);
     // Connected, so the server's tip is known.
     const tipHeight = (electrum.tip as { height: number }).height;
     const txids = [...new Set(history.map((item) => item.tx_hash))];
