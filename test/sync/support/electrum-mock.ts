@@ -86,6 +86,11 @@ export class ElectrumMock {
 
   private readonly queues = new Map<Socket | ElectrumMock, Promise<unknown>>();
 
+  /** Whether a slow answer is still open, also one whose connection is gone. */
+  get busy(): boolean {
+    return this.queues.size > 0;
+  }
+
   /** Writes the answer; answers a promise while a handler's promise is still open. */
   private answer(id: number, method: string, params: unknown[], socket: Socket): Promise<void> | undefined {
     const write = (body: Record<string, unknown>) => {

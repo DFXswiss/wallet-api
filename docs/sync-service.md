@@ -130,7 +130,8 @@ timed-out address read never closes the connection of the tip, the fees, and the
 addresses. The connections do not isolate the server's work: electrs 0.12 serves all its connections one request
 after the other, so a slow lookup of an address delays the requests of every other connection and can make them time
 out. Each address read therefore costs the server one lookup before the history bound decides (see "Requested
-addresses are bounded"), and a timed-out read puts its address into quarantine at once (see "Quarantine"). Full
+addresses are bounded"); a timed-out request on probation puts its address into quarantine at once, and one of a
+confirmed address waits for a decision once the server is idle again (see "Quarantine"). Full
 isolation needs a separate Electrum server for the addresses on probation; that is infrastructure outside this
 repository and not in place. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
 to Bitcoin Core, no `rpcauth` user, and no port of the node. electrs answers everything; fees, verbose transactions,
@@ -148,10 +149,11 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   it are lost (in an address run that fails the run), and the next connect subscribes every wanted scripthash again,
   without the one that timed out. electrs answers a connection in order, so the timer of a request starts at its turn, once every
   request before it is answered: a request is never blamed for the time of a batch. A subscription that failed among
-  others is not booked on its address: once the control request passes, the address goes back to probation without
-  counting a failure (in the same address run when it failed in that run's batch, in the next address run when it
-  failed at a connect), and the probe reads it alone and decides; when the control request fails, it is the server's
-  failure, nothing is booked, the addresses are subscribed again, and the run goes on. The backoff starts again from
+  others is not booked on its address. One the server refused goes back to probation without counting a failure once
+  the control request passes (in the same address run when it failed in that run's batch, in the next address run when
+  it failed at a connect), and the probe reads it alone and decides; when the control request fails, it is the server's
+  failure, nothing is booked, the addresses are subscribed again, and the run goes on. One that timed out makes its
+  address a suspect, without a control request (see "Quarantine"). The backoff starts again from
   its minimum after every connect whose resubscription kept the connection.
 - **Tip and node height.** `btc_chain_tip` holds the tip of the index (`height`, `hash`) and the height of its node
   (`node_height`). Electrum has no method for the node's height, so it is measured through electrs: the coinbase of
@@ -194,37 +196,55 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   of a run at most `PROBE_BATCH` (20) of them are read one after the other on `probe`, derived addresses of descriptors
   first, then those that never failed, then the most recently requested. The first timeout closes `probe` and ends the
   round, so a run costs at most one timeout per round, whatever the number of slow addresses, and a slow read on
-  probation never closes `addresses`. An address that syncs on probation is subscribed alone on `addresses`: the server
-  taking it confirms the address (its failures are over); refusing it or not answering in time is a further failure of
-  the address, so its pause doubles. That one subscription is the only request of probation on `addresses`: when the
-  server does not answer it in time, `addresses` closes like after any timeout and subscribes the confirmed addresses
-  again when it reconnects. A run that fails after an address synced on probation but before its subscription leaves
-  it confirmed in the database; the next run loads every confirmed address and subscribes the ones that are not.
-- **Quarantine.** When the read of an address times out, that is the address's failure, without a control request:
-  electrs serves its connections one request after the other, so a control request would wait behind the slow lookup,
-  time out as well, and the address would be read again on every run. When the read fails otherwise (an error answer of
-  the server; a lost connection and a failing database end the run instead, see below), or its subscription alone after
-  a read on probation, the control request on `chain` decides whose failure it
-  is: the server's tip, the coinbase of its tip block from the node (`blockchain.transaction.get`), and the subscription
-  of a script nobody pays to. When it fails too, the server fails: the run fails and nothing is booked on the address, so
-  everything is tried again on the next run. Otherwise, and after every timed-out read, the address is marked `error`
-  with `last_error`, counts
+  probation never closes `addresses`. An address that syncs on probation is subscribed alone on `addresses`, right after
+  its read and before the next address is read: the server taking it confirms the address (its failures are over);
+  refusing it or not answering in time is a further failure of the address, so its pause doubles, and a timeout ends
+  the round as well. That one subscription is the only request of probation on `addresses`: when the server does not
+  answer it in time, `addresses` closes like after any timeout and subscribes the confirmed addresses again when it
+  reconnects. A run that fails after an address synced on probation but before its subscription leaves it confirmed in
+  the database; the next run loads every confirmed address and subscribes the ones that are not. When a request on
+  `addresses` timed out in a run, or a suspect is still undecided (see "Quarantine"), the probe waits for the next
+  run: electrs finishes the lookup that timed out, and a read on probation behind it would time out as well.
+- **Quarantine.** electrs serves its connections one request after the other, so a control request sent after a
+  timeout waits behind the same slow lookup and times out as well; a timeout is therefore never followed by a control
+  request at once. Where a timeout is booked depends on the address:
+  - On probation, a timed-out read or confirming subscription is the address's failure at once. The address is not
+    confirmed, the read is its own, and nothing of the same run waits ahead of it; a lookup an earlier run abandoned
+    can still be ahead of it, which then costs it one pause.
+  - A confirmed address whose read or subscription times out on `addresses` is not booked: it may have waited behind
+    another address's slow lookup (for example a requested address on probation). It becomes a suspect (kept in
+    memory, so a restart forgets it and the address is simply read again), the round ends (addresses an account asked
+    for after their last sync are looked at again on the next run), and the probe waits for the next run. Before the
+    next run reads any confirmed address it sends the control request: when that fails or times out, the server is
+    still busy or fails, the run fails and nothing is booked. When it passes, every lookup ahead of it is done, and
+    each suspect is subscribed (when it is not) and read alone; a timeout now is its own failure. A suspect whose read
+    timed out keeps its subscription; it is not read again until the decision.
+
+  When the read fails otherwise (an error answer of the server; a lost connection and a failing database end the run
+  instead, see below), or its subscription alone (after a read on probation, or in a decision on a suspect) is
+  refused, the control request on `chain` decides whose failure it is: the server's tip, the coinbase of its tip block
+  from the node (`blockchain.transaction.get`), and the subscription of a script nobody pays to. When it fails too, the
+  server fails: the run fails and nothing is booked on the address, so everything is tried again on the next run.
+  Otherwise, and after every timeout booked as above, the address is marked `error` with `last_error`, counts
   `failed_attempts`, and waits until `next_retry_at`: 1 h after a timeout and 1 min after any other failure, doubling with
   every further failure up to 24 h. Meanwhile it is neither subscribed nor read (also not on a notification); a
-  successful read ends the pause, and the failures count until the server takes its subscription. A failing address is no failure of the job `.addresses`: the run fails, and books nothing on the address it was at, only when
-  `addresses` is not connected at its start, a connection is lost during a read or a subscription (the batch of the
-  confirmed addresses, or the subscription that confirms an address after its read on probation), the server fails the
-  control request after the read (other than by a timeout) or the confirming subscription of an address failed (not when it fails while failed
-  batch subscriptions are handled: then nothing is booked and the run goes on), or the database fails (also while an
-  address is read or written: that is no failure of the address). A timeout closes its connection and is the failure of the address that caused it. After a timed-out read
-  the other addresses of that connection wait for the next run, and the run does not fail; a timed-out subscription
-  fails its scripthash, and the other subscriptions still open on that connection are lost, which fails the run. So one
-  address never keeps `/health` unhealthy for longer than a run. A rollback keeps an
-  address in quarantine or back on probation in that state.
+  successful read ends the pause, and the failures count until the server takes its subscription. A failing address is
+  no failure of the job `.addresses`: the run fails, and books nothing on the address it was at, only when `addresses`
+  is not connected at its start, a connection is lost during a read or a subscription (the batch of the confirmed
+  addresses, or the subscription that confirms an address after its read on probation), the server fails the control
+  request after the read or the confirming subscription of an address failed other than by a timeout (not when it
+  fails while refused batch subscriptions are handled: then nothing is booked and the run goes on), the server fails
+  the control request before the suspects are decided, or the database fails (also while an address is read or
+  written: that is no failure of the address). A timeout closes its connection. After a timed-out read or decision the
+  other addresses of that connection wait for the next run, and the run does not fail; a timed-out subscription fails
+  its scripthash, and the other subscriptions still open on that connection are lost, which fails the run. So one
+  address never keeps `/health` unhealthy for longer than a run, except while the server stays too busy to answer the
+  control request in time. A rollback keeps an address in quarantine or back on probation in that state.
   `wallet_sync_bitcoin_failing_addresses` counts the addresses whose last sync or subscription failed: in quarantine,
   or back on probation until a probe reads them (`error` with a scripthash). A row that is no address of the
   blockchain's network is marked `error` (`not an address of <blockchain>`, no scripthash), left out, and not tried
   again; it never stops the other addresses.
+
 - **Requested addresses are bounded.** Anyone can ask wallet-api to watch any address, so an address without
   descriptor whose history has more than 5000 entries (`MAX_REQUESTED_ADDRESS_HISTORY`) is marked `error`
   (`history too long`) before its unspent outputs or any of its transactions are read (one lookup at the server), its rows of `btc_address_transaction` and `btc_utxo`
