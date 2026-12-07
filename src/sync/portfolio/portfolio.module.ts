@@ -7,7 +7,7 @@ import type { SyncLogger } from '../logger';
 import type { TransactionalDb } from '../prices/price-writer';
 import type { SyncModuleFactory } from '../sync-app';
 import { TipState, bitcoinHoldings, readTips } from './bitcoin-portfolio-source';
-import { HoldingInput, computePortfolio } from './portfolio-series';
+import { HoldingInput, computePortfolio, seriesVersions } from './portfolio-series';
 import { PortfolioStore } from './portfolio-store';
 
 export const PORTFOLIO_JOB = 'portfolio';
@@ -44,10 +44,12 @@ const sha256 = (parts: readonly string[]) => createHash('sha256').update(parts.j
 
 /**
  * The portfolio job (docs/sync-service.md, "Portfolio"). Each run reads the prices and the chain tips once, then the
- * key of every account's inputs in one query. An account whose key (with the prices, the tips, and the current
- * 15-minute step of the grid) is the one stored is only marked as checked; the others are computed again, those never
- * computed first, then the ones checked longest ago, at most `batch` per run, each in a database transaction of its
- * own that sees one snapshot of its rows. A portfolio whose account has no wallet any more is deleted.
+ * key of every account's inputs in one query. An account whose key (with the series prices at the grid times, the
+ * tips, and the current 15-minute step of the grid) is the one stored is only marked as checked; the others are
+ * computed again, those never computed first, then the ones checked longest ago, at most `batch` per run, each in a
+ * database transaction of its own that sees one snapshot of its rows. A portfolio whose account has no wallet any more
+ * is deleted. The current prices are not part of the key: when they change, the run revalues the current values of all
+ * accounts in SQL (`PortfolioStore.revalue`) and recomputes no series.
  */
 export function portfolioJob(
   db: TransactionalDb,
@@ -58,6 +60,8 @@ export function portfolioJob(
   now: () => number = Date.now,
 ): SyncJob {
   const store = new PortfolioStore(db);
+  // The current prices the stored current values were last revalued with; unknown after a start.
+  let revalued: string | undefined;
   return {
     name: PORTFOLIO_JOB,
     intervalMs: config.intervalMs,
@@ -65,9 +69,10 @@ export function portfolioJob(
       const started = now();
       const prices = await store.prices();
       const tips = await readTips(db, started);
-      // A new price, a new block or a tip that turns stale, and the next step of the grid change every account.
+      // A series price at a grid time, a new block or a tip that turns stale, and the next step of the grid change
+      // every account.
       const globalKey = sha256([
-        ...prices.versions,
+        ...seriesVersions(prices.series, Math.floor(started / 1000)),
         ...[...tips].map(([chain, tip]) => `tip:${chain}:${tip.height}:${tip.hash}:${tip.current}`),
         `step:${Math.floor(started / 1000 / 900)}`,
       ]);
@@ -95,9 +100,29 @@ export function portfolioJob(
             return;
           }
           const at = now();
-          const portfolio = computePortfolio(await readHoldings(tx, account, tips), prices, Math.floor(at / 1000));
-          await store.save(tx, account, portfolio, { ...keys, inputsKey: sha256([globalKey, keys.inputsKey]) }, at);
+          const inputsKey = sha256([globalKey, keys.inputsKey]);
+          const inputs = await readHoldings(tx, account, tips);
+          // With the same wallets as stored, a holding computed before that syncs again (a reorg, an address back to
+          // pending or in error, a descriptor scanned again after its gap grew) is no initial synchronization: its
+          // stored points stay, marked stale, until its wallets are synced again. A new wallet syncs from the start.
+          const states = await store.holdingStates(tx, account, keys.walletsKey);
+          const resyncing = inputs.filter(
+            (input) =>
+              input.data === null && (states.get(`${input.assetId}|${input.source}`) ?? 'syncing') !== 'syncing',
+          );
+          if (resyncing.length > 0) {
+            await store.keepResyncing(tx, account, resyncing, inputsKey, at);
+            return;
+          }
+          const time = Math.floor(at / 1000);
+          await store.save(tx, account, computePortfolio(inputs, prices, time), { ...keys, inputsKey }, time, at);
         });
+      }
+      // The current prices alone revalue the current values of every account, once per change of a price.
+      const quotes = JSON.stringify(prices.quoteRows);
+      if (quotes !== revalued) {
+        await store.revalue(prices.quoteRows);
+        revalued = quotes;
       }
       if (due.length > config.batch) {
         log.info('portfolio backlog', { due: due.length, batch: config.batch });

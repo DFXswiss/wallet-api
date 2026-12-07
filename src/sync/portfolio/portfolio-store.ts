@@ -5,6 +5,7 @@ import {
   PORTFOLIO_PERIODS,
   PortfolioCurrency,
   PortfolioPeriod,
+  PortfolioState,
   walletPartsSql,
 } from '../../portfolio/portfolio-model';
 import type { PricePoint } from '../../prices/price-history';
@@ -18,8 +19,11 @@ export type AccountKeys = { walletsKey: string; inputsKey: string };
 
 export type StoredAccount = { inputsKey: string; checkedAt: Date };
 
-/** The prices with the time each was written, so a new price changes the key of the global inputs. */
-export type StoredPrices = PortfolioPrices & { versions: string[] };
+/** One current price as stored in `price_quote`. */
+export type QuoteRow = { asset: string; currency: PortfolioCurrency; price: number };
+
+/** The prices, with the current ones also as rows for `revalue`. */
+export type StoredPrices = PortfolioPrices & { quoteRows: QuoteRow[] };
 
 /**
  * SQL: per account (`filter` selects them: `IS NOT NULL` for all, `= $3` for one) the md5 of its wallets and the md5
@@ -71,7 +75,6 @@ type PricePointRow = {
 };
 
 type KeysRow = { wallets_key: string; inputs_key: string };
-
 /** One stored point, keyed by holding (`asset|source`, or `` for the total), period, and time. */
 type StoredPoint = { balance: string | null; values: CurrencyValues };
 
@@ -95,19 +98,17 @@ const valuesOf = (row: Record<string, unknown>): CurrencyValues => ({
 export class PortfolioStore {
   constructor(private readonly db: TransactionalDb) {}
 
-  /** The current prices and the price series of every asset, currency, and period, with the time each was written. */
+  /**
+   * The current prices and the price series of every asset, currency, and period. When a price was written does not
+   * matter: the job keys on the prices themselves, so the price jobs that rewrite unchanged prices make no account due.
+   */
   async prices(): Promise<StoredPrices> {
-    const quotes = await this.db.query<{ asset: string; currency: PortfolioCurrency; price: number; synced_at: Date }>(
-      `SELECT "asset", "currency", "price", "synced_at" FROM "price_quote" ORDER BY "asset", "currency"`,
+    const quotes = await this.db.query<QuoteRow>(
+      `SELECT "asset", "currency", "price" FROM "price_quote" ORDER BY "asset", "currency"`,
     );
     const points = await this.db.query<PricePointRow>(
       `SELECT "asset", "currency", "resolution", extract(epoch FROM "time")::bigint AS "time", "price"
        FROM "price_point" ORDER BY "asset", "currency", "resolution", "time"`,
-    );
-    const versions = await this.db.query<{ key: string; synced: string }>(
-      `SELECT concat_ws(':', "asset", "currency", "resolution") AS "key",
-         concat_ws(',', count(*), extract(epoch FROM min("synced_at")), extract(epoch FROM max("synced_at"))) AS "synced"
-       FROM "price_point" GROUP BY "asset", "currency", "resolution" ORDER BY 1`,
     );
     const series = new Map<string, PricePoint[]>();
     for (const row of points) {
@@ -116,14 +117,109 @@ export class PortfolioStore {
       list.push({ time: Number(row.time), price: Number(row.price) });
       series.set(key, list);
     }
+    const quoteRows = quotes.map((row) => ({ ...row, price: Number(row.price) }));
     return {
-      quotes: new Map(quotes.map((row) => [quoteKey(row.asset, row.currency), Number(row.price)])),
+      quotes: new Map(quoteRows.map((row) => [quoteKey(row.asset, row.currency), row.price])),
       series,
-      versions: [
-        ...quotes.map((row) => `quote:${row.asset}:${row.currency}:${new Date(row.synced_at).getTime()}`),
-        ...versions.map((row) => `series:${row.key}:${row.synced}`),
-      ],
+      quoteRows,
     };
+  }
+
+  /**
+   * Revalues, for every account at once and in one transaction, what depends on the current prices alone: the value
+   * of each holding (its balance at the price of its `price_asset`, null without a price or balance), the totals, and
+   * the current points (those at `computed_at`) of the holdings and of the totals. The arithmetic is that of
+   * `fiatValue` and `roundCents` in double precision, so the values equal those a computation stores. Only rows whose
+   * values change are written; every other point stays as it is.
+   */
+  async revalue(quotes: readonly QuoteRow[]): Promise<void> {
+    const value = (currency: PortfolioCurrency) =>
+      `floor(h."balance"::float8 / power(10::float8, h."decimals"::float8)
+         * (SELECT q."price" FROM "q" WHERE q."asset" = h."price_asset" AND q."currency" = '${currency}')
+         * 100 + 0.5) / 100 AS "${currency}"`;
+    const total = (currency: PortfolioCurrency) =>
+      `CASE WHEN bool_or(h."value_${currency}" IS NULL) THEN NULL
+         ELSE floor(sum(h."value_${currency}" ORDER BY h."asset_id", h."source") * 100 + 0.5) / 100 END AS "${currency}"`;
+    // `"<target>_<currency>" = <alias>."<prefix><currency>"` per currency, and the row of `<alias>."<prefix><currency>"`.
+    const assign = (target: string, alias: string, prefix: string) =>
+      PORTFOLIO_CURRENCIES.map((currency) => `"${target}_${currency}" = ${alias}."${prefix}${currency}"`).join(', ');
+    const row = (alias: string, prefix: string) =>
+      `(${PORTFOLIO_CURRENCIES.map((currency) => `${alias}."${prefix}${currency}"`).join(', ')})`;
+    await this.db.transaction(async (tx) => {
+      await tx.query(
+        `WITH "q" AS (SELECT * FROM unnest($1::text[], $2::text[], $3::float8[]) AS q("asset", "currency", "price")),
+         "v" AS (SELECT h."wallet_account_id", h."asset_id", h."source", ${PORTFOLIO_CURRENCIES.map(value).join(', ')}
+                 FROM "portfolio_holding" h)
+         UPDATE "portfolio_holding" h SET ${assign('value', 'v', '')}
+         FROM "v" WHERE h."wallet_account_id" = v."wallet_account_id" AND h."asset_id" = v."asset_id"
+           AND h."source" = v."source" AND ${row('h', 'value_')} IS DISTINCT FROM ${row('v', '')}`,
+        [quotes.map((quote) => quote.asset), quotes.map((quote) => quote.currency), quotes.map((quote) => quote.price)],
+      );
+      await tx.query(
+        `UPDATE "portfolio_account" a SET ${assign('total', 't', '')}
+         FROM (SELECT h."wallet_account_id", ${PORTFOLIO_CURRENCIES.map(total).join(', ')}
+               FROM "portfolio_holding" h GROUP BY h."wallet_account_id") t
+         WHERE a."wallet_account_id" = t."wallet_account_id" AND ${row('a', 'total_')} IS DISTINCT FROM ${row('t', '')}`,
+      );
+      await tx.query(
+        `UPDATE "portfolio_point" p SET ${assign('value', 'h', 'value_')}
+         FROM "portfolio_holding" h JOIN "portfolio_account" a ON a."wallet_account_id" = h."wallet_account_id"
+         WHERE p."wallet_account_id" = h."wallet_account_id" AND p."asset_id" = h."asset_id"
+           AND p."source" = h."source" AND p."time" = a."computed_at"
+           AND ${row('p', 'value_')} IS DISTINCT FROM ${row('h', 'value_')}`,
+      );
+      await tx.query(
+        `UPDATE "portfolio_total_point" p SET ${assign('value', 'a', 'total_')}
+         FROM "portfolio_account" a
+         WHERE p."wallet_account_id" = a."wallet_account_id" AND p."time" = a."computed_at"
+           AND ${row('p', 'value_')} IS DISTINCT FROM ${row('a', 'total_')}`,
+      );
+    });
+  }
+
+  /**
+   * The stored state of each holding of the account (key `asset_id|source`) that was computed with the wallets
+   * `walletsKey`, inside the transaction `db`; empty when the stored portfolio has other wallets or there is none.
+   */
+  async holdingStates(
+    db: Queryable,
+    walletAccountId: string,
+    walletsKey: string,
+  ): Promise<Map<string, PortfolioState>> {
+    const rows = await db.query<{ asset_id: string; source: string; state: PortfolioState }>(
+      `SELECT h."asset_id", h."source", h."state" FROM "portfolio_holding" h
+       JOIN "portfolio_account" a ON a."wallet_account_id" = h."wallet_account_id"
+       WHERE h."wallet_account_id" = $1 AND a."wallets_key" = $2`,
+      [walletAccountId, walletsKey],
+    );
+    return new Map(rows.map((row) => [`${row.asset_id}|${row.source}`, row.state]));
+  }
+
+  /**
+   * Keeps the stored portfolio of an account while holdings it computed before sync again (a reorg, or an address
+   * back to `pending` or `error`): their balance, values, and points stay as they are and they are marked `stale`;
+   * only the key of the inputs and `checked_at` move. Nothing is deleted, nothing becomes 0 or null. Once the addresses
+   * are synced again their key changes and the account is computed again, from the first changed point on.
+   */
+  async keepResyncing(
+    db: Queryable,
+    walletAccountId: string,
+    holdings: readonly { assetId: string; source: string }[],
+    inputsKey: string,
+    now: number,
+  ): Promise<void> {
+    await db.query(
+      `UPDATE "portfolio_holding" h SET "state" = 'stale'
+       FROM unnest($2::text[], $3::text[]) AS k("asset_id", "source")
+       WHERE h."wallet_account_id" = $1 AND h."asset_id" = k."asset_id" AND h."source" = k."source"
+         AND h."state" <> 'stale'`,
+      [walletAccountId, holdings.map((h) => h.assetId), holdings.map((h) => h.source)],
+    );
+    await db.query(
+      `UPDATE "portfolio_account" SET "inputs_key" = $2, "checked_at" = to_timestamp($3::double precision / 1000)
+       WHERE "wallet_account_id" = $1`,
+      [walletAccountId, inputsKey, now],
+    );
   }
 
   /** The keys of every account that has a wallet. */
@@ -175,25 +271,34 @@ export class PortfolioStore {
    * Stores the computed portfolio of one account inside the transaction `db`: the account row with its totals and
    * keys, its holdings, and only the points that changed. Points that are gone (a holding left, or a time that fell out
    * of its period) are deleted, and a point is written only where its balance or a value differs, so a late
-   * transaction rewrites the points from its block time on and a new price only the points it moves.
+   * transaction rewrites the points from its block time on and a new price series only the points it moves.
+   * `computed_at` is `time`, the time of the current points (Unix seconds), so `revalue` finds them; `checked_at` is
+   * `now` (Unix milliseconds).
    */
   async save(
     db: Queryable,
     walletAccountId: string,
     portfolio: ComputedPortfolio,
     keys: AccountKeys,
+    time: number,
     now: number,
   ): Promise<void> {
-    const at = now / 1000;
     await db.query(
       `INSERT INTO "portfolio_account" ("wallet_account_id", "wallets_key", "inputs_key", "computed_at", "checked_at",
          "total_chf", "total_eur", "total_usd")
-       VALUES ($1, $2, $3, to_timestamp($4), to_timestamp($4), $5, $6, $7)
+       VALUES ($1, $2, $3, to_timestamp($4), to_timestamp($5::double precision / 1000), $6, $7, $8)
        ON CONFLICT ("wallet_account_id") DO UPDATE SET "wallets_key" = EXCLUDED."wallets_key",
          "inputs_key" = EXCLUDED."inputs_key", "computed_at" = EXCLUDED."computed_at",
          "checked_at" = EXCLUDED."checked_at", "total_chf" = EXCLUDED."total_chf",
          "total_eur" = EXCLUDED."total_eur", "total_usd" = EXCLUDED."total_usd"`,
-      [walletAccountId, keys.walletsKey, keys.inputsKey, at, ...PORTFOLIO_CURRENCIES.map((c) => portfolio.totals[c])],
+      [
+        walletAccountId,
+        keys.walletsKey,
+        keys.inputsKey,
+        time,
+        now,
+        ...PORTFOLIO_CURRENCIES.map((c) => portfolio.totals[c]),
+      ],
     );
 
     const holdings = portfolio.holdings;
@@ -205,13 +310,16 @@ export class PortfolioStore {
     );
     await db.query(
       `INSERT INTO "portfolio_holding" ("wallet_account_id", "asset_id", "source", "state", "balance", "test_value",
-         "value_chf", "value_eur", "value_usd")
-       SELECT $1, h."asset_id", h."source", h."state", h."balance"::numeric, h."test_value", h."chf", h."eur", h."usd"
+         "value_chf", "value_eur", "value_usd", "decimals", "price_asset")
+       SELECT $1, h."asset_id", h."source", h."state", h."balance"::numeric, h."test_value", h."chf", h."eur", h."usd",
+         h."decimals", h."price_asset"
        FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::boolean[], $7::float8[], $8::float8[],
-         $9::float8[]) AS h("asset_id", "source", "state", "balance", "test_value", "chf", "eur", "usd")
+         $9::float8[], $10::smallint[], $11::text[])
+         AS h("asset_id", "source", "state", "balance", "test_value", "chf", "eur", "usd", "decimals", "price_asset")
        ON CONFLICT ("wallet_account_id", "asset_id", "source") DO UPDATE SET "state" = EXCLUDED."state",
          "balance" = EXCLUDED."balance", "test_value" = EXCLUDED."test_value", "value_chf" = EXCLUDED."value_chf",
-         "value_eur" = EXCLUDED."value_eur", "value_usd" = EXCLUDED."value_usd"`,
+         "value_eur" = EXCLUDED."value_eur", "value_usd" = EXCLUDED."value_usd", "decimals" = EXCLUDED."decimals",
+         "price_asset" = EXCLUDED."price_asset"`,
       [
         walletAccountId,
         holdings.map((h) => h.assetId),
@@ -220,6 +328,8 @@ export class PortfolioStore {
         holdings.map((h) => (h.balance === null ? null : h.balance.toString())),
         holdings.map((h) => h.testValue),
         ...PORTFOLIO_CURRENCIES.map((currency) => holdings.map((h) => h.values[currency])),
+        holdings.map((h) => h.decimals),
+        holdings.map((h) => h.priceAsset),
       ],
     );
 

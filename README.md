@@ -961,7 +961,8 @@ the same wallet.
   decimals, or `null` while it is not known. The points lie on a fixed grid: every 15 minutes for `1d`, 2 hours for
   `1w`, 8 hours for `1m`, 4 days for `1y`, and for `all` from the oldest transaction of the account on, every day or a
   power of two days so that at most 119 steps fit. The last point is the time of the last computation, with the current
-  balance (unconfirmed included); the step points before it have the confirmed balance at their time.
+  balance (unconfirmed included) at the current price, so its value is `total` of `GET portfolio`; the step points
+  before it have the confirmed balance at their time.
 - `pricesSyncedAt` and `pricesStale` are of the price series of `currency` and `period`, with the limits of "BTC price
   history".
 - An account without any wallet answers no points.
@@ -973,11 +974,13 @@ the same wallet.
 - `syncing`: the initial synchronization of a wallet is not finished: a descriptor not yet scanned to its gap limit,
   an address not synced, an address the account asked for that was not synced since its first request (also after an
   expired request starts again), or a wallet the sync service has not computed yet. The asset's `balance` and `value`
-  are `null`; `total` is `null` and every point's `value` is `null`; the other assets keep their values. Never a
-  confirmed 0.
+  are `null`; `total` is `null`; `points` has every stored point with `value` `null`, and is empty while nothing of
+  the account is computed yet; the other assets keep their values. Never a confirmed 0.
 - `stale`: the data is known, but the sync service is behind: it has not looked at the account within 2 minutes, the
-  chain tip was not confirmed within the last minute or the index is more than 2 blocks behind its node, or a
-  confirmed transaction has no block time yet. The routes answer the last computed values, with `syncedAt`.
+  chain tip was not confirmed within the last minute or the index is more than 2 blocks behind its node, a confirmed
+  transaction has no block time yet, or a wallet computed before is being synced again (after a reorg, an address
+  read again or paused after errors, a descriptor scanned again after its gap grew). The routes answer the last
+  computed values and points, with `syncedAt`.
 - `synced`: otherwise; the routes answer the values.
 
 The answer is `syncing` when any asset syncs, else `stale` when any asset is stale or the account was not looked at in
@@ -991,10 +994,12 @@ first computation of the account.
 - **A late transaction.** A transaction that the sync service learns of after its block (its address is read again) is
   counted from its block time: the stored points from that time on are written again, the earlier ones stay.
 - **A reorg.** The sync service rolls the chain data back to the fork point (the transactions above it become
-  unconfirmed) and reads the affected addresses again. A new tip changes the inputs of every account, so the next
+  unconfirmed) and reads the affected addresses again. While they are synced again, the asset is `stale`: its last
+  computed balance, value, and points stay as they are (never 0, never removed). Once they are synced, the next
   portfolio run (by default within 30 seconds) computes the account again and writes the points from the first changed
-  block time on; until then the routes answer the last computation. An address that is not synced again yet makes its
-  asset `syncing`.
+  block time on; the earlier points stay.
+- **A new price.** A new current price changes `value`, `total`, and the last point of every period at the next run;
+  the step points change only when the price series moves a price at their time.
 
 Each wallet account may send 60 requests per minute to the two routes together (a sliding window per instance, as for
 `account`); the next one answers 429 `PortfolioRateLimited`. The checks run in this order: the feature switch, the

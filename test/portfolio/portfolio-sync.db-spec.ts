@@ -1,5 +1,6 @@
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
 import { SyncMetrics } from '../../src/sync/metrics';
 import { bitcoinHoldings } from '../../src/sync/portfolio/bitcoin-portfolio-source';
@@ -145,13 +146,13 @@ describe('portfolio job (sync service)', () => {
       [blockchain, account, address, hoursAgo],
     );
 
-  /** A confirmed transaction of the address at `time` (null: the block time is not known yet). */
-  const moved = (address: string, txid: string, received: number, sent: number, time: number | null) =>
+  /** A confirmed transaction of the address at `time` (null: the block time is not known yet) in block `height`. */
+  const moved = (address: string, txid: string, received: number, sent: number, time: number | null, height = 150) =>
     source.query(
       `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height",
          "block_time")
-       VALUES ($1, $2, $3, $4, $5, 150, $6)`,
-      [CHAIN, address, txid, received, sent, time === null ? null : at(time)],
+       VALUES ($1, $2, $3, $4, $5, $7, $6)`,
+      [CHAIN, address, txid, received, sent, time === null ? null : at(time), height],
     );
 
   const holdings = (account: string) =>
@@ -247,7 +248,7 @@ describe('portfolio job (sync service)', () => {
     expect(await account(A)).toMatchObject({ checked: String(NOW + 60), computed: String(NOW) });
   });
 
-  it('recomputes from the first changed point when a late transaction arrives, and again after a reorg', async () => {
+  it('recomputes from the first changed point when a late transaction arrives', async () => {
     const id = await descriptor(A);
     await watched('a1', id, 100_000_000);
     await moved('a1', 'tx1', 100_000_000, 0, NOW - 6 * DAY);
@@ -265,15 +266,114 @@ describe('portfolio job (sync service)', () => {
     expect(after.filter(unchanged)).toEqual(before.filter(unchanged));
     const changed = after.filter((row: { time: string }) => !unchanged(row));
     expect(changed.every((row: { balance: string }) => row.balance === '120000000')).toBe(true);
+  });
 
-    // A reorg takes the transaction out again: the points from its time on go back to the balance before it.
-    await source.query(`DELETE FROM "btc_address_transaction" WHERE "txid" = 'tx-late'`);
-    await watched('a1', id, 100_000_000);
+  it('keeps the stored portfolio, stale, while a reorg re-syncs an address, then rewrites it from the fork on', async () => {
+    const id = await descriptor(A);
+    await watched('a1', id, 120_000_000);
+    await moved('a1', 'tx1', 100_000_000, 0, NOW - 6 * DAY, 100);
+    const fork = NOW - 3 * DAY;
+    await moved('a1', 'tx2', 20_000_000, 0, fork, 160);
+    await run();
+    const before = { week: await points(A, '1w'), total: await totals(A, '1w'), account: await account(A) };
+    expect(before.week.at(-1)).toMatchObject({ balance: '120000000', value_chf: 60_000 });
+
+    // The chain sync rolls back above height 150: tx2 is back in the mempool, a1 is pending until it is read again.
+    expect(await new BitcoinStore(db, CHAIN).rollback(150)).toBe(1);
+    const [address] = await source.query(`SELECT "status" FROM "btc_watched_address" WHERE "address" = 'a1'`);
+    expect(address.status).toBe('pending');
+    await run(NOW + 60);
+    // No 0, no null, nothing deleted: the stored values and every point stay as they were, marked stale.
+    expect(await holdings(A)).toEqual([
+      expect.objectContaining({ state: 'stale', balance: '120000000', value_chf: 60_000 }),
+    ]);
+    expect(await points(A, '1w')).toEqual(before.week);
+    expect(await totals(A, '1w')).toEqual(before.total);
+    expect(await account(A)).toMatchObject({ ...before.account, checked: String(NOW + 60) });
+
+    // An address in error (quarantine), and a descriptor scanned again after its gap grew, are the same: still stale,
+    // still the stored points.
+    await source.query(`UPDATE "btc_watched_address" SET "status" = 'error' WHERE "address" = 'a1'`);
+    await source.query(`UPDATE "btc_wallet_descriptor" SET "scanned_at" = NULL`);
+    await run(NOW + 90);
+    expect((await holdings(A))[0]).toMatchObject({ state: 'stale', balance: '120000000' });
+    expect(await points(A, '1w')).toEqual(before.week);
+    await source.query(`UPDATE "btc_wallet_descriptor" SET "scanned_at" = now()`);
+
+    // Read again: tx2 is in the new chain one day later. The points before the fork are the same rows (same xmin);
+    // those from the fork on are written again.
+    await source.query(
+      `UPDATE "btc_address_transaction" SET "block_height" = 151, "block_time" = $1 WHERE "txid" = 'tx2'`,
+      [at(NOW - 2 * DAY)],
+    );
+    await watched('a1', id, 120_000_000);
     await run(NOW + 120);
-    const reorged = await points(A, '1w');
-    expect(reorged.filter(unchanged)).toEqual(before.filter(unchanged));
-    const later = reorged.filter((row: { time: string }) => !unchanged(row));
-    expect(later.every((row: { balance: string }) => row.balance === '100000000')).toBe(true);
+    expect((await holdings(A))[0]).toMatchObject({ state: 'synced', balance: '120000000' });
+    const after = await points(A, '1w');
+    const beforeFork = (row: { time: string }) => Number(row.time) < fork;
+    expect(after.filter(beforeFork)).toEqual(before.week.filter(beforeFork));
+    expect(after.filter(beforeFork).length).toBeGreaterThan(0);
+    const fromFork = after.filter((row: { time: string }) => !beforeFork(row));
+    const balanceAt = (row: { time: string }) => (Number(row.time) < NOW - 2 * DAY ? '100000000' : '120000000');
+    expect(fromFork.every((row: { time: string; balance: string }) => row.balance === balanceAt(row))).toBe(true);
+    const rewritten = fromFork.filter((row: { time: string }) => Number(row.time) < NOW - 2 * DAY);
+    expect(rewritten.length).toBeGreaterThan(0);
+  });
+
+  it('revalues only the current values when the current price alone changes', async () => {
+    const id = await descriptor(A);
+    await watched('a1', id, 100_000_000);
+    await moved('a1', 'tx1', 100_000_000, 0, NOW - 2 * DAY);
+    // One job across the runs, as in the sync service: it remembers the prices it revalued with.
+    let clock = NOW;
+    const job = portfolioJob(
+      db,
+      { intervalMs: 30_000, batch: PORTFOLIO_BATCH },
+      countTrigger,
+      log,
+      bitcoinHoldings,
+      () => clock * 1000,
+    );
+    const runAt = async (now: number) => {
+      clock = now;
+      await job.run();
+    };
+    await runAt(NOW);
+    const snapshot = async () => ({
+      week: await points(A, '1w'),
+      all: await points(A, 'all'),
+      total: await totals(A, '1w'),
+      account: await account(A),
+    });
+    const before = await snapshot();
+
+    // The price job writes the same price again: nothing is computed or written, the account is only checked.
+    await source.query(`UPDATE "price_quote" SET "synced_at" = now() + interval '30 seconds'`);
+    await runAt(NOW + 30);
+    expect(await snapshot()).toEqual({ ...before, account: { ...before.account, checked: String(NOW + 30) } });
+
+    // A new current price: the holding, the totals, and the current points move; no other point is written.
+    await source.query(`UPDATE "price_quote" SET "price" = 61234.5678, "synced_at" = now() + interval '60 seconds'`);
+    await runAt(NOW + 60);
+    const after = await snapshot();
+    expect((await holdings(A))[0].value_chf).toBe(61_234.57);
+    expect(after.account).toMatchObject({
+      total_chf: 61_234.57,
+      total_eur: 61_234.57,
+      total_usd: 61_234.57,
+      computed: String(NOW),
+      checked: String(NOW + 60),
+    });
+    for (const key of ['week', 'all', 'total'] as const) {
+      const rows = after[key] as { time: string; value_chf: number; version: string }[];
+      expect(rows.slice(0, -1)).toEqual(before[key].slice(0, -1));
+      expect(rows.at(-1)).toMatchObject({ time: String(NOW), value_chf: 61_234.57 });
+      expect(rows.at(-1)?.version).not.toBe(before[key].at(-1).version);
+    }
+
+    // A full computation at the next step gives the same current values: the SQL rounds as the job does.
+    await runAt(NOW + 900);
+    expect(await account(A)).toMatchObject({ total_chf: 61_234.57, computed: String(NOW + 900) });
   });
 
   it('revalues the points when the prices change, and moves the grid with the time', async () => {
@@ -453,7 +553,8 @@ describe('portfolio job (sync service)', () => {
       asRole(
         source,
         SYNC_ROLE,
-        `INSERT INTO "portfolio_holding" VALUES ('${A}', '${asset}', 'chain', '${state}', ${balance}, false, 1, 1, 1)`,
+        `INSERT INTO "portfolio_holding" VALUES ('${A}', '${asset}', 'chain', '${state}', ${balance}, false, 1, 1, 1,
+           8, 'btc')`,
       );
     expect(await holding('Bitcoin:BTC', 'syncing', '1')).toContain('check constraint');
     expect(await holding('Bitcoin:BTC', 'synced', 'NULL')).toContain('check constraint');

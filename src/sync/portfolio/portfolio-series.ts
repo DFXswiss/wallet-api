@@ -25,8 +25,9 @@ export type HoldingInput = {
   /** The asset of the price rows (`price_quote`, `price_point`), or null when the asset has no price. */
   priceAsset: string | null;
   /**
-   * Null while the initial synchronization of at least one wallet of the holding is not finished: its balance is not
-   * known and is never answered as 0.
+   * Null while at least one wallet of the holding is not synced: its balance is not known and is never answered as 0.
+   * The job tells the initial synchronization (`syncing`) from a holding it computed before that syncs again, whose
+   * stored data it keeps as `stale`.
    */
   data: HoldingData | null;
 };
@@ -62,6 +63,9 @@ export type ComputedHolding = {
   source: string;
   state: PortfolioState;
   testValue: boolean;
+  /** As in {@link HoldingInput}: stored with the holding, so a new current price revalues it in SQL. */
+  decimals: number;
+  priceAsset: string | null;
   /** Null exactly while the state is `syncing`. */
   balance: bigint | null;
   values: CurrencyValues;
@@ -107,9 +111,43 @@ export function periodTimes(period: PortfolioPeriod, now: number, firstActivity:
   return times;
 }
 
+/**
+ * Rounds to 2 decimals, half up: `floor(x * 100 + 0.5) / 100`, the same steps in double precision as the SQL of
+ * `PortfolioStore.revalue`, so both give the same value.
+ */
+export function roundCents(value: number): number {
+  return Math.floor(value * 100 + 0.5) / 100;
+}
+
 /** The value of `amount` smallest units at `price`, rounded to 2 decimals. */
 export function fiatValue(amount: bigint, decimals: number, price: number): number {
-  return Math.round((Number(amount) / 10 ** decimals) * price * 100) / 100;
+  return roundCents((Number(amount) / 10 ** decimals) * price);
+}
+
+/**
+ * What the stored points of all accounts depend on in the price series: per series its first price and its price at
+ * every time of the grid before `now` (Unix seconds) - the step times of the fixed periods, and every multiple of
+ * {@link ALL_MIN_STEP_SECONDS} from the series' start for `all`, whose steps are such multiples. The current point is
+ * valued with the current price, not with a series. A rewritten series that moves no stored point gives the same
+ * versions, so it makes no account due.
+ */
+export function seriesVersions(series: PortfolioPrices['series'], now: number): string[] {
+  const versions: string[] = [];
+  for (const [key, points] of series) {
+    const period = key.slice(key.lastIndexOf(':') + 1) as PortfolioPeriod;
+    let times: number[];
+    if (period === 'all') {
+      times = [];
+      const first = Math.ceil(points[0].time / ALL_MIN_STEP_SECONDS) * ALL_MIN_STEP_SECONDS;
+      for (let time = first; time < now; time += ALL_MIN_STEP_SECONDS) {
+        times.push(time);
+      }
+    } else {
+      times = periodTimes(period, now, null).slice(0, -1);
+    }
+    versions.push(`${key}:${points[0].price}:${times.map((time) => priceAt(points, time)).join(',')}`);
+  }
+  return versions;
 }
 
 const noValues = (): CurrencyValues => ({ chf: null, eur: null, usd: null });
@@ -155,16 +193,16 @@ function computeHolding(
 ): ComputedHolding {
   const state = holdingState(input);
   const { data, priceAsset } = input;
+  const holding = {
+    assetId: input.assetId,
+    source: input.source,
+    state,
+    testValue: input.testValue,
+    decimals: input.decimals,
+    priceAsset,
+  };
   if (data === null) {
-    return {
-      assetId: input.assetId,
-      source: input.source,
-      state,
-      testValue: input.testValue,
-      balance: null,
-      values: noValues(),
-      points: perPeriod(() => []),
-    };
+    return { ...holding, balance: null, values: noValues(), points: perPeriod(() => []) };
   }
   const values = noValues();
   for (const currency of PORTFOLIO_CURRENCIES) {
@@ -173,7 +211,12 @@ function computeHolding(
   }
   const points = perPeriod((period) => {
     const balances = balancesAt(times[period], data.ledger, data.balance);
+    const last = times[period].length - 1;
     return times[period].map((time, index): HoldingPoint => {
+      // The current point is the current balance at the current price: the holding's value.
+      if (index === last) {
+        return { time, balance: balances[index], values: { ...values } };
+      }
       const pointValues = noValues();
       for (const currency of PORTFOLIO_CURRENCIES) {
         const series = priceAsset === null ? undefined : prices.series.get(seriesKey(priceAsset, currency, period));
@@ -183,15 +226,7 @@ function computeHolding(
       return { time, balance: balances[index], values: pointValues };
     });
   });
-  return {
-    assetId: input.assetId,
-    source: input.source,
-    state,
-    testValue: input.testValue,
-    balance: data.balance,
-    values,
-    points,
-  };
+  return { ...holding, balance: data.balance, values, points };
 }
 
 /** The sum of the values, rounded to 2 decimals, or null when one of them is not known. */
@@ -203,7 +238,7 @@ function sumValues(values: readonly (number | null)[]): number | null {
     }
     sum += value;
   }
-  return Math.round(sum * 100) / 100;
+  return roundCents(sum);
 }
 
 /**

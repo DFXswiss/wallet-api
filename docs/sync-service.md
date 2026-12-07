@@ -381,9 +381,11 @@ the pause between two runs of the job `portfolio`.
 Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes them, wallet-api reads them):
 
 - `portfolio_account`, one row per wallet account: the total value per currency, the md5 of the wallets it was
-  computed from (`wallets_key`), the key of all its inputs (`inputs_key`), `computed_at`, and `checked_at`.
+  computed from (`wallets_key`), the key of all its inputs (`inputs_key`), `computed_at` (the time of the current
+  points), and `checked_at`.
 - `portfolio_holding`, per account, `asset_id`, and `source`: `state`, the current `balance` (smallest unit,
-  `numeric`; null exactly while `syncing`), `test_value`, and the value per currency.
+  `numeric`; null exactly while `syncing`), `test_value`, the value per currency, and the `decimals` and `price_asset`
+  that value it.
 - `portfolio_point`, per holding, `resolution` (the period), and `time`: the balance and its value per currency at
   each time of the grid of the period; none while the holding syncs.
 - `portfolio_total_point`, per account, `resolution`, and `time`: the total value per currency at the same times; null
@@ -412,23 +414,31 @@ them counts once, with its fee) at its block time. Test networks are valued with
    expired). A new transaction, a reorg, or a late block time makes the chain sync read the address again, which changes
    its sync time and so the key.
 3. Deletes the portfolio of every account without a wallet.
-4. An account whose stored `inputs_key` equals the hash of its key with the prices, the tips, and the current
-   15-minute step is current: only its `checked_at` moves. Every other account is computed again, those never computed
-   first, then those checked longest ago, at most 100 per run; with more due, the job runs again right after.
+4. An account whose stored `inputs_key` equals the hash of its key with the series prices, the tips, and the current
+   15-minute step is current: only its `checked_at` moves. The series prices are the prices each series gives at the
+   times of the grid before now (`seriesVersions`), not the time a series or a current price was written: the price
+   jobs write the current price every 30 seconds and the `1d` series every 2 minutes, mostly unchanged, and that makes
+   no account due. Every other account is computed again, those never computed first, then those checked longest ago,
+   at most 100 per run; with more due, the job runs again right after.
 5. Computes each due account in a database transaction of its own (repeatable read, so it sees one snapshot of the
    chain rows): its holdings, the points of every period, the totals; then writes the account and holdings rows and,
    of the points, only those that are new, changed, or gone. So a late transaction or a reorg rewrites the points from
-   its block time on, a new price only the points it moves, and the passing time only the points that enter or leave a
-   period.
+   its block time on, a new series price only the points at its times, and the passing time only the points that enter
+   or leave a period. A holding computed before whose wallets sync again is kept instead (below).
+6. When a current price differs from the one of the last revaluation (or after a start), revalues in one transaction
+   and in SQL, for all accounts at once, what depends on the current price alone: each holding's value, the totals, and
+   the current points (those at `computed_at`) of the holdings and totals. It writes only the rows whose values change;
+   no series is computed and no other point is written. The arithmetic is that of the computation (double precision,
+   half a cent rounded up), so the next computation of the account gives the same values.
 
 **The grid.** Every period has fixed times aligned to Unix time 0: every 15 minutes for `1d` (96 points), 2 hours for
 `1w` (84), 8 hours for `1m` (90), 4 days for `1y` (91 or 92), each followed by the current point at the time of the
 computation; `all` starts at the step before the account's oldest transaction, with a step of 1 day doubled until at
 most 119 steps fit. All holdings of an account share these times, so a total point is the sum of the holdings' points
 at the same time. A step point has the confirmed balance at its time (a dip below 0 from block times out of order is
-0); the current point has the confirmed plus unconfirmed balance. A point is valued with the last price at or before its
-time of the series of its currency and period (the first price when it is older), the current balance with the current
-price.
+0); the current point has the confirmed plus unconfirmed balance. A step point is valued with the last price at or
+before its time of the series of its currency and period (the first price when it is older); the current balance and
+the current point with the current price, so the current point of the total is the total.
 
 **States and the initial synchronization.** A holding is `syncing` while one of its wallets has not finished its
 initial synchronization: a descriptor not scanned to its gap limit (`scanned_at` null), an address not `synced`, or a
@@ -440,15 +450,27 @@ not computed yet) is `syncing`, and one whose `checked_at` is older than 2 minut
 synchronization never blocks a route: registering a wallet writes request rows only, as before, and the routes answer
 `syncing` until the job has computed it.
 
+**Synchronized again is not the initial synchronization.** An address of a holding the job computed before can leave
+`synced` again: a reorg sets it back to `pending` (or keeps it in `error`), the probe pauses it after errors, and a
+descriptor whose gap grew is scanned again (`scanned_at` null). When the account still has the wallets it was computed
+with (`wallets_key`) and a holding stored as `synced` or `stale` has such a wallet, the job keeps the stored portfolio
+of the account as it is (balance, values, points, totals; nothing is deleted, nothing becomes 0 or null), marks those
+holdings `stale`, and moves only `inputs_key` and `checked_at`; a new current price still revalues its current values.
+Once the wallets are synced again, their key changes and the account is computed again. A new wallet (other
+`wallets_key`) is an initial synchronization: `syncing` as above.
+
 **Reorgs and late transactions.** The chain sync rolls back above the fork point and reads the affected addresses
-again (section "Bitcoin"); the new tip changes the key of every account, and the address reads change the key of the
-affected ones, so they are computed again in the next run, and only the points from the first changed block time on
-are written. A transaction learned of late is the same: it is counted from its block time, the earlier points stay.
+again (section "Bitcoin"). While they are not synced again, the affected holdings keep their stored points, `stale`
+(above). Once they are synced, their key changes, the account is computed again in the next run, and only the points
+from the first changed block time on are written; the points before the fork stay the same rows. A transaction
+learned of late is the same: it is counted from its block time, the earlier points stay.
 
 Scale: a run reads the keys of all accounts with one query over the descriptors, requests, and watched addresses, and
-computes only the due accounts. A new price series (every 2 minutes for `1d`) and the next 15-minute step make every
-account due, so each account is computed at least every 15 minutes; its writes stay small because only changed points
-are written. An instance with many accounts works through them in batches of 100 per run.
+computes only the due accounts. A rewritten price that changes nothing makes no account due. A new current price
+revalues the current values of all accounts in four set-based statements, without computing a series. A series price
+that moves at a grid time and the next 15-minute step make every account due, so each account is computed about every
+15 minutes; its writes stay small because only changed points are written. An instance with many accounts works through
+them in batches of 100 per run, the job running again at once while accounts are due.
 
 ## Spark
 
@@ -604,8 +626,11 @@ every merge (CONTRIBUTING.md).
 - `npm run test:sync` runs them together with the database tests (`*.db-spec.ts`, the proof of the grants) and
   requires 100 % coverage of `src/sync/`, `src/database/`, the sync migrations, the endpoint side of sending
   (`src/bitcoin/bitcoin-send.*`, tests in `test/send/`, as the role `wallet_api`), the database read routes
-  (`src/bitcoin/chain/`, tests in `test/chain/`), the price routes (`src/prices/`), and the portfolio routes and
-  feature switches (`src/portfolio/`, `src/config/wallet-features.ts`, tests in `test/portfolio/`). It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
+  (`src/bitcoin/chain/`, tests in `test/chain/`), the price routes (`src/prices/`), the pre-computed portfolio (its
+  sync job in `src/sync/portfolio/`, its routes in `src/portfolio/`, the migration `1798800000000-PortfolioHistory`,
+  tests in `test/portfolio/`), and the feature switches (`src/config/wallet-features.ts` and the guard
+  `src/config/wallet-feature.guard.ts`, tests in `test/wallet-features.spec.ts`). It needs a Postgres server of its
+  own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
   superuser:
 

@@ -6,7 +6,9 @@ import {
   fiatValue,
   periodTimes,
   quoteKey,
+  roundCents,
   seriesKey,
+  seriesVersions,
 } from '../../src/sync/portfolio/portfolio-series';
 
 const DAY = 24 * 60 * 60;
@@ -86,6 +88,56 @@ describe('fiatValue', () => {
     expect(fiatValue(150_000_000n, 8, 60_000)).toBe(90_000);
     expect(fiatValue(1n, 8, 60_000)).toBe(0);
     expect(fiatValue(12_345n, 2, 1)).toBe(123.45);
+  });
+
+  it('rounds half a cent up', () => {
+    expect(roundCents(0.125)).toBe(0.13);
+    expect(roundCents(2.5)).toBe(2.5);
+    expect(roundCents(0.004)).toBe(0);
+  });
+});
+
+describe('seriesVersions', () => {
+  const series = (points: [number, number][]) =>
+    new Map([
+      [seriesKey('btc', 'chf', '1d'), points.map(([time, price]) => ({ time, price }))],
+      [seriesKey('btc', 'chf', 'all'), points.map(([time, price]) => ({ time, price }))],
+    ]);
+
+  it('changes only when a price at a stored grid time changes', () => {
+    const base = seriesVersions(series([[NOW - 2 * DAY, 10]]), NOW);
+    expect(base).toHaveLength(2);
+    // A rewritten series with a new point after the last grid time moves no stored point.
+    expect(
+      seriesVersions(
+        series([
+          [NOW - 2 * DAY, 10],
+          [NOW - 10, 11],
+        ]),
+        NOW,
+      ),
+    ).toEqual(base);
+    // A price that a step point of 1d reads changes the version of 1d, not that of all.
+    const moved = seriesVersions(
+      series([
+        [NOW - 2 * DAY, 10],
+        [NOW - 3600, 11],
+      ]),
+      NOW,
+    );
+    expect(moved[0]).not.toBe(base[0]);
+    expect(moved[1]).toBe(base[1]);
+    // A new day of all, and an older first price, change the version of all.
+    expect(seriesVersions(series([[NOW - 2 * DAY, 10]]), NOW + DAY)[1]).not.toBe(base[1]);
+    expect(
+      seriesVersions(
+        series([
+          [NOW - 3 * DAY, 9],
+          [NOW - 2 * DAY, 10],
+        ]),
+        NOW,
+      )[1],
+    ).not.toBe(base[1]);
   });
 });
 
@@ -177,8 +229,26 @@ describe('computePortfolio', () => {
     );
     expect(portfolio.holdings[0].values).toEqual({ chf: 7, eur: null, usd: 7 });
     expect(portfolio.totals).toEqual({ chf: 7, eur: null, usd: 7 });
-    expect(portfolio.totalPoints['1d'].at(-1)?.values).toEqual({ chf: 7, eur: 7, usd: null });
-    expect(portfolio.totalPoints['1w'].at(-1)?.values).toEqual({ chf: 7, eur: 7, usd: 7 });
+    // A step point (no transaction yet: 0) is valued with the series of its period, the current point with the current
+    // price.
+    expect(portfolio.totalPoints['1d'].at(-2)?.values).toEqual({ chf: 0, eur: 0, usd: null });
+    expect(portfolio.totalPoints['1w'].at(-2)?.values).toEqual({ chf: 0, eur: 0, usd: 0 });
+    for (const period of PORTFOLIO_PERIODS) {
+      expect(portfolio.totalPoints[period].at(-1)?.values).toEqual(portfolio.totals);
+    }
+  });
+
+  it('values the current point with the current price and the step points with the series', () => {
+    const quotes = prices(20);
+    const portfolio = computePortfolio(
+      [btc({ balance: 100_000_000n, ledger: [{ time: NOW - 2 * DAY, amount: 100_000_000n }], complete: true })],
+      { quotes: quotes.quotes, series: prices(10).series },
+      NOW,
+    );
+    const [holding] = portfolio.holdings;
+    expect(holding).toMatchObject({ decimals: 8, priceAsset: 'btc', values: { chf: 20, eur: 20, usd: 20 } });
+    expect(holding.points['1w'].at(-1)?.values.chf).toBe(20);
+    expect(holding.points['1w'].at(-2)?.values.chf).toBe(10);
   });
 
   it('leaves an asset without price unvalued', () => {

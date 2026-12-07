@@ -8,7 +8,8 @@ import { PRICE_CURRENCIES, PRICE_PERIODS, PriceCurrency, PricePeriod } from '../
  * - `synced`: every wallet of the holding is synced and the sync service is current;
  * - `syncing`: the initial synchronization of at least one wallet is not finished; its balance and value are unknown;
  * - `stale`: the data is known but the sync service is behind (no recent run, the chain index behind its node or not
- *   confirmed within the last minute, or a confirmed transaction without its block time).
+ *   confirmed within the last minute, a confirmed transaction without its block time, or a wallet computed before that
+ *   is being synced again, whose last computed data is kept).
  */
 export const PORTFOLIO_STATES = ['synced', 'syncing', 'stale'] as const;
 export type PortfolioState = (typeof PORTFOLIO_STATES)[number];
