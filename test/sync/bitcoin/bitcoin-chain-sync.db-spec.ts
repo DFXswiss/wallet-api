@@ -416,14 +416,42 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect(log.messages('info')).toContain('addresses without row unsubscribed');
 
       // A new descriptor of the same key is derived and followed again; a notification of one of its addresses after
-      // the next deletion ends that subscription in the next run.
+      // the next deletion finds no row and books nothing, and the next hourly pass ends the subscriptions.
       const again = await addDescriptor();
       await settle();
       await source.query(`DELETE FROM "btc_wallet_descriptor" WHERE "id" = $1`, [again]);
       await setAddress(hashOf(0, 0), [], []);
       await sync.syncAddresses();
-      expect(connection.isSubscribed(hashOf(0, 0))).toBe(false);
-      expect(connection.isSubscribed(hashOf(1, 0))).toBe(true);
+      expect(connection.isSubscribed(hashOf(0, 0))).toBe(true);
+      expect(await source.query(`SELECT 1 FROM "btc_watched_address"`)).toEqual([]);
+      (sync as unknown as { nextExpiry: number }).nextExpiry = 0;
+      await sync.syncAddresses();
+      expect(connection.watched()).toEqual([]);
+    });
+
+    it('sends no unsubscribe of addresses without row after a timeout of the run or while a reconnect resubscribes', async () => {
+      const id = await addDescriptor();
+      await connect();
+      await sync.syncAddresses();
+      await source.query(`DELETE FROM "btc_wallet_descriptor" WHERE "id" = $1`, [id]);
+      const state = sync as unknown as { nextExpiry: number; runTimedOut: boolean };
+      const resubscribing = jest.spyOn(connection, 'resubscribing', 'get').mockReturnValue(true);
+      try {
+        state.nextExpiry = 0;
+        await sync.syncAddresses();
+        expect(connection.watched()).toHaveLength(2 * GAP);
+      } finally {
+        resubscribing.mockRestore();
+      }
+      const orphans = (
+        sync as unknown as { unsubscribeOrphans(hashes: readonly string[]): Promise<void> }
+      ).unsubscribeOrphans.bind(sync);
+      state.runTimedOut = true;
+      await orphans(connection.watched());
+      expect(connection.watched()).toHaveLength(2 * GAP);
+      state.runTimedOut = false;
+      await orphans(connection.watched());
+      expect(connection.watched()).toEqual([]);
     });
 
     it('follows a payment from the mempool into a block, then a spend, and extends the gap', async () => {
