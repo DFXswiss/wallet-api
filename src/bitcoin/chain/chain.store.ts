@@ -58,12 +58,22 @@ const nullableNumber = (value: unknown): number | null => (value === null ? null
 export type RequestedAddress = { address: string; status: AddressRow['status']; fresh: boolean; visible: boolean };
 
 /**
- * SQL: `address` (a column) is an address of the account's own registered descriptors, derived by the sync service;
- * `$1` is the blockchain, `$2` the wallet account.
+ * SQL: the watched address `w` has no owner (`btc_address_owner`) other than the wallet account `$2`. An owner proved
+ * control of the address key with a signed spend, a descriptor proves nothing: a descriptor of one account may still be
+ * linked to an address another account owns (when the owner's signed submit came after the link), and that address is
+ * not the descriptor account's.
+ */
+const notOwnedByOther = `NOT EXISTS (
+  SELECT 1 FROM "btc_address_owner" o
+  WHERE o."blockchain" = w."blockchain" AND o."address" = w."address" AND o."wallet_account_id" <> $2)`;
+
+/**
+ * SQL: `address` (a column) is an address of the account's own registered descriptors, derived by the sync service,
+ * that no other account owns; `$1` is the blockchain, `$2` the wallet account.
  */
 const ownDescriptorAddress = (address: string) => `EXISTS (
   SELECT 1 FROM "btc_watched_address" w JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
-  WHERE w."blockchain" = $1 AND w."address" = ${address} AND d."wallet_account_id" = $2)`;
+  WHERE w."blockchain" = $1 AND w."address" = ${address} AND d."wallet_account_id" = $2 AND ${notOwnedByOther})`;
 
 /**
  * Asks the sync service to watch the addresses, inside the caller's transaction: a new address is added as `pending`
@@ -214,12 +224,15 @@ export class ChainStore {
     return rows && new Set(rows.filter((row) => !row.visible).map((row) => row.address));
   }
 
-  /** The addresses of the wallet account's registered descriptors, in derivation order. */
+  /**
+   * The addresses of the wallet account's registered descriptors, in derivation order, without the addresses another
+   * account owns (see {@link notOwnedByOther}).
+   */
   async descriptorAddresses(blockchain: string, walletAccountId: string): Promise<string[]> {
     const rows = await this.db.query(
       `SELECT w."address" FROM "btc_watched_address" w
        JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
-       WHERE d."blockchain" = $1 AND d."wallet_account_id" = $2
+       WHERE d."blockchain" = $1 AND d."wallet_account_id" = $2 AND ${notOwnedByOther}
        ORDER BY w."chain", w."derivation_index"`,
       [blockchain, walletAccountId],
     );

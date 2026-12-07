@@ -3,6 +3,8 @@ import { DataSource } from 'typeorm';
 import { BITCOIN_NETWORKS, REGTEST_PARAMS, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balance-history.service';
+import { ChainService } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
@@ -21,6 +23,7 @@ import {
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
+import { allFamiliesOn } from '../wallet-families.fixtures';
 
 // Findings of the security audit of 2026-12-07 on the ownership of addresses that prepare spends from, with the real
 // service and store as role wallet_api and the sync service's store as role wallet_sync:
@@ -199,9 +202,12 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
     await expect(holderPrepare()).resolves.toMatchObject({ amount: 50_000 });
   });
 
-  // The holder prepares from an unclaimed address; while the payment is live, another account's descriptor links the
-  // address; the holder's signed submit then makes it the owner. The owner decides over the descriptor.
-  it('lets the owner spend an address that another account’s descriptor linked before the owner’s submit', async () => {
+  /**
+   * The holder prepares from an unclaimed RECEIVE; while the payment is live, the gap extension of another account's
+   * descriptor links RECEIVE; the holder's signed submit then makes the holder its owner. RECEIVE stays linked to the
+   * other account's descriptor (wallet-api cannot unlink it).
+   */
+  async function linkedBeforeHolderSubmit(): Promise<void> {
     expect(await refusal(holderPrepare)).toEqual(PENDING);
     await fundReceive();
     await syncPass();
@@ -228,13 +234,20 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
     expect(
       await owner.query(`SELECT "descriptor_id" FROM "btc_watched_address" WHERE "address" = $1`, [RECEIVE]),
     ).toEqual([{ descriptor_id: id }]);
+    // Before the holder's submit, RECEIVE is an unclaimed address of the other account's descriptor.
+    await expect(new ChainStore(api).descriptorAddresses(REGTEST, INTRUDER)).resolves.toEqual([RECEIVE]);
     await expect(
       service.submit(HOLDER, REGTEST, { prepareId: prepared.prepareId, transactionHex: signedHex(prepared) }),
     ).resolves.toMatchObject({ httpStatus: 202 });
     expect(await owners()).toEqual([{ address: RECEIVE, account: HOLDER }]);
     await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'failed'`);
     await owner.query('DELETE FROM "bitcoin_prepared_payment"');
+  }
 
+  // The owner decides over the descriptor: the holder spends, the other account is refused.
+  it('lets the owner spend an address that another account’s descriptor linked before the owner’s submit', async () => {
+    await linkedBeforeHolderSubmit();
+    await expect(new ChainStore(api).descriptorAddresses(REGTEST, INTRUDER)).resolves.toEqual([]);
     await expect(holderPrepare()).resolves.toMatchObject({ amount: 50_000, inputs: [{ address: RECEIVE }] });
     await owner.query('DELETE FROM "bitcoin_prepared_payment"');
     const intruder = () =>
@@ -247,6 +260,35 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
     await syncPass();
     expect(await refusal(intruder)).toEqual(PENDING);
     expect(await intruderPrepares()).toBe(0);
+  });
+
+  // The read routes of the other account must not show the holder's address as one of its own descriptor (balance,
+  // outputs, history), and an explicit request of it is masked like any address the account asks for first.
+  it('shows the other account nothing of an owned address its descriptor still links', async () => {
+    await linkedBeforeHolderSubmit();
+    await owner.query(`UPDATE "btc_watched_address" SET "confirmed_balance" = 100000 WHERE "address" = $1`, [RECEIVE]);
+    await owner.query(
+      `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
+       VALUES ('btc', 'chf', '1w', now() - interval '1 hour', 50000, now())`,
+    );
+    const config = isolatedConfig({ ENVIRONMENT: 'stg' });
+    const chain = new ChainService(config, new ChainStore(api), allFamiliesOn());
+    const view = await chain.account(INTRUDER, REGTEST, {});
+    expect(view.addresses).toEqual([]);
+    expect(JSON.stringify(view)).not.toContain(RECEIVE);
+    const history = await new ChainBalanceHistoryService(config, new ChainStore(api)).balanceHistory(
+      INTRUDER,
+      REGTEST,
+      { currency: 'chf', period: '1w' },
+    );
+    expect(history.points.length).toBeGreaterThan(0);
+    expect(history.points.every((point) => point.btc === '0')).toBe(true);
+    // Asked for explicitly, it is new to the account and answered as not synced, like any other address.
+    await expect(new ChainStore(api).requestAddresses(REGTEST, INTRUDER, [RECEIVE], 1_000)).resolves.toEqual(
+      new Set([RECEIVE]),
+    );
+    // The holder's own view is unchanged.
+    await expect(new ChainStore(api).requestAddresses(REGTEST, HOLDER, [RECEIVE], 1_000)).resolves.toEqual(new Set());
   });
 
   // An account that named an address first (as the change address of a prepare that fails, as a spending address of a

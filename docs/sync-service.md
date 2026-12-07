@@ -44,7 +44,9 @@ submit of a signed spend of it passed the signature check first (`btc_address_ow
 and nobody changes or deletes it. The one-time migration `ProvenAddressOwner1798480000000` deleted the owner rows of
 the earlier rule (the first account that asked) unless the network accepted a transaction of their account that spends
 from the address (`btc_outgoing_transaction` with status `broadcast` or `confirmed`). The owner decides over a
-descriptor of another account that derives the address.
+descriptor of another account that derives the address: prepare, `account`, and `balance-history` treat such an
+address as no address of that descriptor, also while its row stays linked (an owner whose signed submit came after the
+gap extension linked the address; wallet-api cannot unlink a row).
 
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the
