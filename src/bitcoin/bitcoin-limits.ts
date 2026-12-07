@@ -63,14 +63,16 @@ export const REQUESTED_ADDRESSES_WINDOW_DAYS = 30;
 /**
  * Requests of all accounts of a blockchain that wait for their first sync (made within the last
  * {@link WAITING_REQUESTS_WINDOW_HOURS} hours, the address not synced after the request: the rule by which wallet-api
- * answers it as not synced to its account). Accounts can be registered freely, so the cap per account alone does not
- * bound this backlog. While it is reached, an account that has a waiting request of its own gets no new address watched
- * (409 `TooManyAddresses`); an account without one still gets its addresses, which the sync service reads in turn with
- * every other account's (one address per account and turn, `BitcoinStore.probationAddresses`). A request counts by its
- * own time and the address's last sync only, never by the current state of the address's row (in error, for example),
- * whether or not someone else watches the address, so the refusal does not tell. An address that keeps failing counts
- * until its request is older than the window. The sync service reads 20 addresses on probation per pass, so a backlog
- * of healthy addresses drains in about 50 passes.
+ * answers it as not synced to its account). While this many wait, an account that has a waiting request of its own
+ * gets no new address watched (409 `TooManyAddresses`): each account may then have at most one batch waiting (up to
+ * `MAX_WALLET_ADDRESSES` addresses of one request). An account without a waiting request still gets its addresses, so
+ * a flood cannot lock it out; accounts can be registered freely, so the total is not bounded (about 1000 plus one batch
+ * per account with nothing waiting at the cap). What bounds an account's wait is the order on probation: one address
+ * per account and turn (`BitcoinStore.probationAddresses`), so its first address waits about ceil((A + 1) / 20) passes
+ * of the sync service, A being the accounts with an older request waiting, however many addresses they asked for. A
+ * request counts by its own time and the address's last sync only, never by the current state of the address's row (in
+ * error, for example), whether or not someone else watches the address, so the refusal does not tell. An address that
+ * keeps failing counts until its request is older than the window.
  */
 export const MAX_WAITING_REQUESTS = 1_000;
 export const WAITING_REQUESTS_WINDOW_HOURS = 24;
