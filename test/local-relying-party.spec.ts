@@ -10,6 +10,25 @@ const DEV = { rpId: 'dev-app.dfx.swiss', origin: 'https://dev-app.dfx.swiss' };
 const LOCAL_ORIGIN = 'http://localhost:3001';
 const LOCAL = { rpId: 'localhost', origin: LOCAL_ORIGIN };
 
+// ConfigService prefers process.env over the values passed in, and CI runs the tests with ENVIRONMENT=loc: every
+// setting the relying party reads is taken out of process.env for these tests and put back afterwards.
+const READ_KEYS = ['ENVIRONMENT', 'PASSKEY_RP_ID', 'PASSKEY_ORIGIN', 'PASSKEY_LOCAL_ORIGIN'];
+const saved: Record<string, string | undefined> = {};
+
+beforeEach(() => {
+  for (const key of READ_KEYS) {
+    saved[key] = process.env[key];
+    delete process.env[key];
+  }
+});
+
+afterEach(() => {
+  for (const key of READ_KEYS) {
+    if (saved[key] === undefined) delete process.env[key];
+    else process.env[key] = saved[key];
+  }
+});
+
 function service(values: Record<string, string | undefined>): RelyingPartyService {
   return new RelyingPartyService(new ConfigService(values));
 }
