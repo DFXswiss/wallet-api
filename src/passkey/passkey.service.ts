@@ -1,7 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomUUID } from 'node:crypto';
-import { DataSource, EntityManager, Repository } from 'typeorm';
+import { DataSource, EntityManager, QueryFailedError, Repository } from 'typeorm';
 import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
@@ -86,6 +86,16 @@ const POOL_SIZES: Record<'register' | 'authenticate', number> = {
 };
 const CHALLENGE_ADVISORY_LOCK = '481201001';
 /**
+ * How long a begin waits for the challenge lock (and any row lock in its transaction) before it answers 503
+ * `ChallengeLockBusy`. The work under the lock takes a few milliseconds; without a bound, a held or slow lock would keep
+ * every waiting begin on a pooled database connection and so block the other routes of the instance.
+ */
+export const CHALLENGE_LOCK_TIMEOUT_MS = 2_000;
+/** `Retry-After` of 503 `ChallengeLockBusy`, in seconds. */
+export const CHALLENGE_RETRY_AFTER_SECONDS = 2;
+/** SQLSTATE of a lock wait that ran past `lock_timeout`. */
+const LOCK_NOT_AVAILABLE = '55P03';
+/**
  * The bucket a ceremony counts in when its pool is full: its network, else its client, else no known client (null).
  * Index `IDX_passkey_challenge_pool` covers (purpose, this, expires_at).
  */
@@ -126,6 +136,10 @@ function uniqueViolation(error: unknown): boolean {
   }
   const record = error as { code?: unknown; driverError?: { code?: unknown } };
   return record.code === '23505' || record.driverError?.code === '23505';
+}
+
+function lockNotAvailable(error: unknown): boolean {
+  return error instanceof QueryFailedError && (error.driverError as { code?: unknown }).code === LOCK_NOT_AVAILABLE;
 }
 
 function changedBackup(
@@ -455,6 +469,10 @@ export class PasskeyService {
    * {@link MIN_EVICTABLE_CHALLENGE_AGE_SECONDS} old, of the heaviest other bucket that has one, else of its own bucket
    * (`makeRoomInPool`), and is refused with 429 `ChallengeRateLimited` when no challenge of the pool is that old;
    * register and authenticate each have their own pool, so filling one never touches the other.
+   *
+   * The client and network limits of a register or authenticate challenge are checked once more before the lock, so
+   * a client at its limit answers 429 without taking a place in the lock queue. A lock that is not free within
+   * {@link CHALLENGE_LOCK_TIMEOUT_MS} answers 503 `ChallengeLockBusy`, and nothing is written.
    */
   private async storeChallenge(
     challenge: string,
@@ -474,7 +492,34 @@ export class PasskeyService {
     }
     const clientKey = client?.key ?? null;
     const clientNetworkKey = client?.networkKey ?? null;
+    if (!revoke) {
+      // Before the lock, so a client or network at its limit is refused without waiting in the lock queue on a pooled
+      // connection. Live rows only, so the sweep does not change the answer; the check under the lock stays authoritative.
+      await this.checkCeremonyLimits(this.challenges, new Date(), clientKey, clientNetworkKey);
+    }
+    try {
+      return await this.lockedStore(challenge, purpose, walletAccountId, clientKey, clientNetworkKey, id, sessionKey);
+    } catch (error) {
+      if (lockNotAvailable(error)) {
+        throw walletError(503, 'ChallengeLockBusy');
+      }
+      throw error;
+    }
+  }
+
+  /** The transaction of {@link storeChallenge}: waits at most {@link CHALLENGE_LOCK_TIMEOUT_MS} for a lock. */
+  private lockedStore(
+    challenge: string,
+    purpose: 'register' | 'authenticate' | 'revoke',
+    walletAccountId: string | null,
+    clientKey: string | null,
+    clientNetworkKey: string | null,
+    id: string,
+    sessionKey: string | null,
+  ): Promise<PasskeyChallenge> {
+    const revoke = purpose === 'revoke';
     return this.dataSource.transaction(async (manager) => {
+      await manager.query(`SELECT set_config('lock_timeout', $1, true)`, [`${CHALLENGE_LOCK_TIMEOUT_MS}ms`]);
       await manager.query('SELECT pg_advisory_xact_lock($1::bigint)', [CHALLENGE_ADVISORY_LOCK]);
       const now = new Date();
       const challenges = manager.withRepository(this.challenges);

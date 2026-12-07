@@ -459,6 +459,8 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
   it('keeps the owner of an address through the expiry of its watch row', async () => {
     const address = 'bcrt1qexpired';
     await expect(store.watch(REGTEST, ACCOUNT, [address], 1000)).resolves.toBeDefined();
+    // A submit of the account with valid signatures spent from it.
+    await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.claimOwnership(ACCOUNT, [address]));
     const old = `now() - make_interval(days => ${REQUESTED_ADDRESSES_WINDOW_DAYS + 10})`;
     await owner.query(
       `UPDATE "btc_watched_address" SET "first_requested_at" = ${old}, "last_requested_at" = ${old} WHERE "address" = $1`,
@@ -489,8 +491,8 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     ]);
   });
 
-  it('answers the spending addresses an account does not own', async () => {
-    // A watched address, and its owner as wallet-api records the account that asks for it first.
+  it('answers the spending addresses an account may not spend from', async () => {
+    // A watched address with its owner (the account whose signed spend of it submit verified first), if any.
     const watch = async (address: string, account: string | null, descriptor: string | null = null) => {
       await owner.query(
         `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "status")
@@ -504,6 +506,11 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
         );
       }
     };
+    const request = (account: string, address: string) =>
+      owner.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address") VALUES ($1, $2, $3)`,
+        [REGTEST, account, address],
+      );
     const descriptor = async (account: string | null, key: string) =>
       (
         await owner.query(
@@ -514,37 +521,77 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       )[0].id as string;
     const own = await descriptor(ACCOUNT, 'tpubown');
     const orphan = await descriptor(null, 'tpuborphan');
-    // Derived from ACCOUNT's descriptor, but OTHER asked for it first: the descriptor decides.
-    await watch('bcrt1qderived', OTHER, own);
-    // No descriptor: the first requester decides.
-    await watch('bcrt1qrequested', ACCOUNT);
+    const others = await descriptor(OTHER, 'tpubothers');
+    // Derived from ACCOUNT's descriptor, without owner or with ACCOUNT as owner: ACCOUNT's.
+    await watch('bcrt1qderived', null, own);
+    await watch('bcrt1qagreed', ACCOUNT, own);
+    // Owner and descriptor disagree: the owner (proven by a signed spend) decides, the descriptor proves nothing.
+    await watch('bcrt1qdisputed', OTHER, own);
+    await watch('bcrt1qproven', ACCOUNT, others);
+    // No descriptor: the owner decides, also against a request of another account.
+    await watch('bcrt1qowned', ACCOUNT);
+    await request(OTHER, 'bcrt1qowned');
+    // No owner and no descriptor: the account that asked for it may spend from it (and claims it when it does).
+    await watch('bcrt1qasked', null);
+    await request(ACCOUNT, 'bcrt1qasked');
     await watch('bcrt1qnobody', null);
-    await watch('bcrt1qorphan', ACCOUNT, orphan);
-    // The watch row names an account that is not the owner (the row was added again after an expiry): the owner decides.
+    // Derived from a descriptor without account, and no owner: nobody's.
+    await watch('bcrt1qorphan', null, orphan);
+    // The watch row names an account that neither owns nor asked for it (the row was added after an expiry).
     await owner.query(
       `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status")
        VALUES ($1, 'bcrt1qwatchonly', $2, 'synced')`,
       [REGTEST, ACCOUNT],
     );
     const all = [
+      'bcrt1qagreed',
+      'bcrt1qasked',
       'bcrt1qderived',
-      'bcrt1qrequested',
+      'bcrt1qdisputed',
       'bcrt1qnobody',
       'bcrt1qorphan',
+      'bcrt1qowned',
+      'bcrt1qproven',
       'bcrt1qunknown',
       'bcrt1qwatchonly',
     ];
     await expect(store.foreignAddresses(REGTEST, ACCOUNT, all)).resolves.toEqual([
+      'bcrt1qdisputed',
       'bcrt1qnobody',
       'bcrt1qorphan',
       'bcrt1qunknown',
       'bcrt1qwatchonly',
     ]);
-    await expect(store.foreignAddresses(REGTEST, OTHER, all)).resolves.toEqual(all.slice().sort());
-    await expect(store.foreignAddresses('BitcoinTestnet4', ACCOUNT, ['bcrt1qrequested'])).resolves.toEqual([
-      'bcrt1qrequested',
+    await expect(store.foreignAddresses(REGTEST, OTHER, all)).resolves.toEqual(
+      all.filter((address) => address !== 'bcrt1qdisputed'),
+    );
+    await expect(store.foreignAddresses('BitcoinTestnet4', ACCOUNT, ['bcrt1qowned'])).resolves.toEqual(['bcrt1qowned']);
+    await expect(
+      store.foreignAddresses(REGTEST, ACCOUNT, ['bcrt1qderived', 'bcrt1qowned', 'bcrt1qasked']),
+    ).resolves.toEqual([]);
+  });
+
+  it('claims only addresses without owner and never replaces an owner', async () => {
+    await store.underSpendLock(REGTEST, OTHER, (tx) => tx.claimOwnership(OTHER, ['bcrt1qtaken']));
+    // A claim rolls back with the transaction it ran in.
+    await expect(
+      store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+        await tx.claimOwnership(ACCOUNT, ['bcrt1qfree']);
+        throw new Error('refused');
+      }),
+    ).rejects.toThrow('refused');
+    expect(await owner.query(`SELECT "address" FROM "btc_address_owner" ORDER BY "address"`)).toEqual([
+      { address: 'bcrt1qtaken' },
     ]);
-    await expect(store.foreignAddresses(REGTEST, ACCOUNT, ['bcrt1qderived', 'bcrt1qrequested'])).resolves.toEqual([]);
+    await store.underSpendLock(REGTEST, ACCOUNT, (tx) =>
+      tx.claimOwnership(ACCOUNT, ['bcrt1qtaken', 'bcrt1qfree', 'bcrt1qfree']),
+    );
+    expect(
+      await owner.query(`SELECT "address", "wallet_account_id" FROM "btc_address_owner" ORDER BY "address"`),
+    ).toEqual([
+      { address: 'bcrt1qfree', wallet_account_id: ACCOUNT },
+      { address: 'bcrt1qtaken', wallet_account_id: OTHER },
+    ]);
   });
 
   it('lists the account’s outgoing transactions that are open or became final recently', async () => {

@@ -1,5 +1,7 @@
 import { HttpException } from '@nestjs/common';
+import { QueryFailedError } from 'typeorm';
 import {
+  CHALLENGE_LOCK_TIMEOUT_MS,
   CHALLENGE_TTL_SECONDS,
   MAX_LIVE_AUTHENTICATE_CHALLENGES,
   MAX_LIVE_CHALLENGES_PER_CLIENT,
@@ -108,7 +110,7 @@ describe('single-use passkey challenges', () => {
     const error = await captureError((service as any).storeChallenge('abc', 'register', null, CLIENT_A, 'preset-id'));
     expect(error.getStatus()).toBe(429);
     expect(error.getResponse()).toMatchObject({ code: 'ChallengeRateLimited' });
-    expect(events).toEqual(['lock', 'sweep', 'count:client', 'count:pool', `make-room:${KEY_A}`]);
+    expect(events).toEqual(['pre-count:client', 'lock', 'sweep', 'count:client', 'count:pool', `make-room:${KEY_A}`]);
     expect(saved).toEqual([]);
 
     const accepted: string[] = [];
@@ -118,7 +120,7 @@ describe('single-use passkey challenges', () => {
     await expect(
       (openService as any).storeChallenge('abc', 'register', null, CLIENT_A, 'preset-id'),
     ).resolves.toMatchObject({ id: 'preset-id', clientKey: KEY_A, clientNetworkKey: null, walletAccountId: null });
-    expect(accepted).toEqual(['lock', 'sweep', 'count:client', 'count:pool', 'save']);
+    expect(accepted).toEqual(['pre-count:client', 'lock', 'sweep', 'count:client', 'count:pool', 'save']);
     expect(saved).toHaveLength(1);
     expect(saved[0].id).toBe('preset-id');
     // A challenge outlives the 60-second WebAuthn timeout hint, for passkey sheets that stay open longer.
@@ -165,7 +167,9 @@ describe('single-use passkey challenges', () => {
       `make-room:${KEY_B}`,
       'make-room:none',
     ]);
-    expect(events.slice(0, 7)).toEqual([
+    expect(events.slice(0, 9)).toEqual([
+      'pre-count:client',
+      'pre-count:network',
       'lock',
       'sweep',
       'count:client',
@@ -187,7 +191,7 @@ describe('single-use passkey challenges', () => {
       code: 'ChallengeRateLimited',
       message: 'ChallengeRateLimited',
     });
-    expect(events).toEqual(['lock', 'sweep', 'count:client', 'count:pool', `make-room:${KEY_A}`]);
+    expect(events).toEqual(['pre-count:client', 'lock', 'sweep', 'count:client', 'count:pool', `make-room:${KEY_A}`]);
   });
 
   it('refuses a client at its own limit before the pool is counted and still stores another client', async () => {
@@ -208,8 +212,8 @@ describe('single-use passkey challenges', () => {
         message: 'ChallengeRateLimited',
       });
     }
-    // The client limit answers before the pool is counted.
-    expect(events).toEqual(['lock', 'sweep', 'count:client', 'lock', 'sweep', 'count:client']);
+    // The client limit answers before the challenge lock is taken, so before the pool is counted.
+    expect(events).toEqual(['pre-count:client', 'pre-count:client']);
     await expect(
       (service as any).storeChallenge('abc', 'authenticate', null, CLIENT_B, 'other-id'),
     ).resolves.toMatchObject({ id: 'other-id', purpose: 'authenticate', clientKey: KEY_B });
@@ -224,6 +228,63 @@ describe('single-use passkey challenges', () => {
     await expect((service as any).storeChallenge('abc', 'register', null, CLIENT_A, 'id')).resolves.toMatchObject({
       id: 'id',
     });
+  });
+
+  it('checks the client limit again under the lock, so a begin that lost the race for the last place is refused', async () => {
+    const events: string[] = [];
+    const saved: SavedChallenge[] = [];
+    const counts: LiveCounts = { perClient: { [KEY_A]: MAX_LIVE_CHALLENGES_PER_CLIENT - 1 } };
+    // Another begin of the same client stores its challenge while this one waits for the lock.
+    counts.onLock = () => {
+      counts.perClient = { [KEY_A]: MAX_LIVE_CHALLENGES_PER_CLIENT };
+    };
+    const service = storeService(challengeRepository(events, saved, counts));
+    const error = await captureError((service as any).storeChallenge('abc', 'register', null, CLIENT_A));
+    expect(error.getResponse()).toMatchObject({ code: 'ChallengeRateLimited' });
+    expect(events).toEqual(['pre-count:client', 'lock', 'sweep', 'count:client']);
+    expect(saved).toEqual([]);
+  });
+
+  it.each(['register', 'authenticate', 'revoke'])(
+    'answers 503 ChallengeLockBusy when the %s transaction runs past its lock timeout',
+    async (purpose) => {
+      const timeout = new QueryFailedError('SELECT pg_advisory_xact_lock($1::bigint)', [], {
+        code: '55P03',
+      } as any);
+      const service = new PasskeyService(
+        {} as any,
+        challengeRepository([], [], {}).precheck as any,
+        {} as any,
+        {} as any,
+        { transaction: async () => Promise.reject(timeout) } as any,
+        {} as any,
+      );
+      const error = await captureError(
+        (service as any).storeChallenge('abc', purpose, 'account-a', CLIENT_A, 'id', SESSION_A),
+      );
+      expect(error.getStatus()).toBe(503);
+      expect(error.getResponse()).toEqual({
+        statusCode: 503,
+        code: 'ChallengeLockBusy',
+        message: 'ChallengeLockBusy',
+      });
+    },
+  );
+
+  it('passes any other database error of the challenge transaction on unchanged', async () => {
+    const other = new QueryFailedError('INSERT', [], { code: '23505' } as any);
+    const plain = new Error('connection lost');
+    for (const failure of [other, plain]) {
+      const service = new PasskeyService(
+        {} as any,
+        challengeRepository([], [], {}).precheck as any,
+        {} as any,
+        {} as any,
+        { transaction: async () => Promise.reject(failure) } as any,
+        {} as any,
+      );
+      await expect((service as any).storeChallenge('abc', 'register', null, CLIENT_A, 'id')).rejects.toBe(failure);
+    }
   });
 
   it('refuses a network at its limit after the client limit and before the pool is counted', async () => {
@@ -244,7 +305,7 @@ describe('single-use passkey challenges', () => {
       code: 'ChallengeRateLimited',
       message: 'ChallengeRateLimited',
     });
-    expect(events).toEqual(['lock', 'sweep', 'count:client', 'count:network']);
+    expect(events).toEqual(['pre-count:client', 'pre-count:network']);
     // Another network and a client without a network key are still served.
     await expect(
       (service as any).storeChallenge('abc', 'authenticate', null, { key: KEY_B, networkKey: 'd'.repeat(64) }, 'v6'),
@@ -253,13 +314,16 @@ describe('single-use passkey challenges', () => {
       id: 'v4',
       clientNetworkKey: null,
     });
-    expect(events.slice(4)).toEqual([
+    expect(events.slice(2)).toEqual([
+      'pre-count:client',
+      'pre-count:network',
       'lock',
       'sweep',
       'count:client',
       'count:network',
       'count:pool',
       'save',
+      'pre-count:client',
       'lock',
       'sweep',
       'count:client',
@@ -867,12 +931,14 @@ type LiveCounts = {
   revokePerNetwork?: Record<string, number>;
   /** The id the full-pool statement deletes; absent when it finds nothing to replace. */
   room?: string;
+  /** Runs when the challenge lock is taken, for example to let another begin win the race to a client's last place. */
+  onLock?: () => void;
 };
 
 function storeService(challenges: ReturnType<typeof challengeRepository>): PasskeyService {
   return new PasskeyService(
     {} as any,
-    {} as any,
+    challenges.precheck as any,
     { assertConfigured: () => ({ rpId: 'localhost', origin: 'https://localhost' }) } as any,
     {} as any,
     { transaction: async (run: (manager: unknown) => Promise<unknown>) => run(challenges.manager) } as any,
@@ -889,8 +955,10 @@ function storeService(challenges: ReturnType<typeof challengeRepository>): Passk
  * `perSession` names; `delete` records the evicted ids.
  */
 function challengeRepository(events: string[], saved: SavedChallenge[], counts: LiveCounts) {
+  let timeoutSet = false;
   const repository = {
-    createQueryBuilder: (alias?: string) => {
+    // `prefix` marks the counts of the check before the lock (`pre-`).
+    createQueryBuilder: (alias?: string, prefix = '') => {
       if (alias) {
         let clause = '';
         const params: Record<string, unknown> = {};
@@ -949,11 +1017,11 @@ function challengeRepository(events: string[], saved: SavedChallenge[], counts: 
             expect(clause.includes('challenge.wallet_account_id = :walletAccountId')).toBe(revocations);
             if (!revocations) {
               if (clause.includes('challenge.client_key = :clientKey')) {
-                events.push('count:client');
+                events.push(`${prefix}count:client`);
                 return counts.perClient?.[params.clientKey as string] ?? 0;
               }
               expect(clause).toContain('challenge.client_network_key = :clientNetworkKey');
-              events.push('count:network');
+              events.push(`${prefix}count:network`);
               return counts.perNetwork?.[params.clientNetworkKey as string] ?? 0;
             }
             const account = params.walletAccountId as string;
@@ -1005,10 +1073,22 @@ function challengeRepository(events: string[], saved: SavedChallenge[], counts: 
     },
   };
   return {
+    // The repository the service holds: the check before the lock reads through it.
+    precheck: { createQueryBuilder: (alias: string) => repository.createQueryBuilder(alias, 'pre-') },
     manager: {
-      query: async (sql: string) => {
+      query: async (sql: string, params: unknown[]) => {
+        if (sql.includes('set_config')) {
+          expect(sql).toBe(`SELECT set_config('lock_timeout', $1, true)`);
+          expect(params).toEqual([`${CHALLENGE_LOCK_TIMEOUT_MS}ms`]);
+          timeoutSet = true;
+          return;
+        }
         expect(sql).toContain('pg_advisory_xact_lock');
+        // The wait for the lock is bounded in the same transaction.
+        expect(timeoutSet).toBe(true);
+        timeoutSet = false;
         events.push('lock');
+        counts.onLock?.();
       },
       withRepository: () => repository,
     },

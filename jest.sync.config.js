@@ -37,6 +37,7 @@ module.exports = {
     'src/migrations/1798347261537-WatchedAddressQuarantine.ts',
     'src/migrations/1798450000000-BtcAddressRequest.ts',
     'src/migrations/1798470000000-BtcProbeTurn.ts',
+    'src/migrations/1798480000000-ProvenAddressOwner.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
