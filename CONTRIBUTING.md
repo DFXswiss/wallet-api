@@ -192,14 +192,14 @@ The feature configuration of this repository is in `src/config/environments/`: `
 `loc.ts` (local development and the test suite), one per value of `ENVIRONMENT`, of the type `EnvironmentConfig`
 (`environment-config.ts`) and listed in `index.ts`. Today it has two sections: `walletFamilies` (`bitcoin`, `spark`,
 `evm`, each `true` or `false`) and `walletLookups` (`lnurl`, `ens`, each only `false` until step 7b of
-[docs/sync-migration-plan.md](docs/sync-migration-plan.md)). The deployment sets only `ENVIRONMENT`; no environment
-variable switches a feature (README.md, "Wallet families"). A new switch is a key of `EnvironmentConfig` that all four
-files set. A missing configuration does not pass:
+[docs/sync-migration-plan.md](docs/sync-migration-plan.md)). For the switches, the deployment sets only `ENVIRONMENT`;
+no environment variable switches a feature (README.md, "Wallet families"). A new switch is a key of `EnvironmentConfig`
+that all four files set. A missing configuration does not pass:
 
 - an environment without its file, or a file without a key of `EnvironmentConfig`, does not compile (`npm run build`,
   `npm test`);
-- a missing, unknown, or non-boolean switch of `walletFamilies`, and a missing, unknown, or other than `false` switch
-  of `walletLookups`, stops boot;
+- a missing, unknown, or non-boolean switch of `walletFamilies`, and a missing or unknown switch of `walletLookups` or
+  one that is not `false`, stops boot;
 - `test/environment-configs.spec.ts` (part of `npm test`) fails for an optional key of `EnvironmentConfig` or of one of
   its sections, for a section that a file does not set, and for a value that is `undefined` or `null` or whose key or
   type differs from `prd.ts`.
@@ -220,8 +220,11 @@ repository, so the last column names the file meant for that environment. Where 
   no merge from `develop` into `staging`, so Staging runs what Production already runs.
 - Today's values are the same in every environment: `bitcoin` on, `spark` and `evm` off, both lookups off. So `spark`
   and `evm` are off in Develop as well, by the owner decision named in the environment files, and the lookups cannot be
-  switched on before their sync exists. The section "Where the logic lives" and REVIEW.md keep Spark off until its
-  traffic runs through this service and the sync service.
+  switched on before their sync exists. [docs/architecture-rule.md](docs/architecture-rule.md), the section "Where the
+  logic lives", and REVIEW.md keep Spark off in every environment until its traffic runs through this service and the
+  sync service.
+- `loc.ts` is meant to match Production, not Develop ("a local run shows what the app shows in production"), so a new
+  feature that is on only in Develop would be off in a local run and in the test suite.
 
 Until the owner decides otherwise, the rules of this file and of REVIEW.md stay in force where they differ from the
 workflow (among them: `staging` is moved only by `staging-from-main.yml`, pull requests never target `staging`, the
