@@ -38,8 +38,7 @@ CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 | `wallet_sync` | the tables it syncs                                       | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`) and its own `btc_probe_turn`; nothing of the others |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_registry_state`, README.md "Assets") is written
-by migrations only:
-`wallet_api` may only read it, and `wallet_sync` has no right on it.
+by migrations only: `wallet_api` may only read it, and `wallet_sync` has no right on it.
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`); wallet-api inserts requests and renews their times only (an expired request
@@ -528,9 +527,9 @@ every merge (CONTRIBUTING.md).
   (`src/bitcoin/bitcoin-send.*`, tests in `test/send/`, as the role `wallet_api`), the database read routes
   (`src/bitcoin/chain/`, tests in `test/chain/`), the price routes (`src/prices/`), and the central asset registry
   with the feature switches (`src/assets/`, `src/config/wallet-features.ts`, `src/config/wallet-feature.guard.ts`, the
-  migration `1798741200000-AssetRegistry`, tests in `test/assets/` and `test/wallet-features.spec.ts`). It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
-  drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
-  superuser:
+  migration `1798741200000-AssetRegistry`, tests in `test/assets/` and `test/wallet-features.spec.ts`). It needs a
+  Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and drop and recreate the roles
+  `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a superuser:
 
 ```sh
 docker run -d --name wallet-sync-test -e POSTGRES_USER=wallet -e POSTGRES_PASSWORD=wallet \

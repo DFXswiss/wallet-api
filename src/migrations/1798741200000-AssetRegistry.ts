@@ -82,10 +82,12 @@ export class AssetRegistry1798741200000 implements MigrationInterface {
         RETURN NEW;
       END
     $$`);
-    // Every insert, update, delete, or truncate of the registry moves `changed_at` forward, also when the clock does not.
+    // Every insert, update, delete, or truncate of the registry moves `changed_at` forward, also when the clock does
+    // not, by at least one millisecond: the route answers it in milliseconds (ISO), so a smaller step would not show.
     await queryRunner.query(`CREATE FUNCTION "wallet_registry_changed"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
-        UPDATE "wallet_registry_state" SET "changed_at" = greatest(now(), "changed_at" + interval '1 microsecond');
+        UPDATE "wallet_registry_state"
+        SET "changed_at" = date_trunc('milliseconds', greatest(now(), "changed_at" + interval '1 millisecond'));
         RETURN NULL;
       END
     $$`);

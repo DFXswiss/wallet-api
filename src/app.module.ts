@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AddressesModule } from './addresses/addresses.module';
+import { AssetsModule } from './assets/assets.module';
 import { AuthModule } from './auth/auth.module';
 import { BitcoinModule } from './bitcoin/bitcoin.module';
 import { WalletConfigModule } from './config/config.module';
@@ -22,7 +23,6 @@ import { PricesModule } from './prices/prices.module';
 import { ProxyModule } from './proxy/proxy.module';
 import { SparkModule } from './spark/spark.module';
 import { WalletModule } from './wallet/wallet.module';
-import { AssetsModule } from './assets/assets.module';
 
 @Module({
   imports: [

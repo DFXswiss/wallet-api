@@ -5,8 +5,9 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // The features of wallet-api that are deployed switched off until they are released, one boolean switch each:
 // - `assetList`: `GET /v1/wallet/assets`, the central registry of networks and assets (README.md, "Assets").
 //
-// Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key stops
-// boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work (WalletFeatureGuard).
+// Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
+// stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
+// (WalletFeatureGuard).
 export const WALLET_FEATURES = ['assetList'] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];

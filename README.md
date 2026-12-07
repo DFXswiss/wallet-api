@@ -169,10 +169,11 @@ else behaves as without the feature. `GET /v1/wallet/config` does not list the f
 ## Assets
 
 The wallet supports a fixed list of networks and assets, kept centrally in the database of this service
-(`wallet_network`, `wallet_asset`, and the time of their last change in `wallet_registry_state`). The list is binding: the app shows exactly what `GET /v1/wallet/assets` returns.
-An asset cannot be added at run time, neither by a user (no own tokens by contract address) nor by a route or a sync:
-only a reviewed migration of this repository changes the list, and the database role `wallet_api` may only read it.
-Anything that is not in the list does not exist for the wallet.
+(`wallet_network`, `wallet_asset`, and the time of their last change in `wallet_registry_state`). The list is binding:
+the app shows exactly what `GET /v1/wallet/assets` returns. An asset cannot be added at run time, neither by a user
+(no own tokens by contract address) nor by a route or a sync: only a reviewed migration of this repository changes the
+list, and the database role `wallet_api` may only read it. Anything that is not in the list does not exist for the
+wallet.
 
 `GET /v1/wallet/assets` needs no session and reads only the database. Response 200:
 

@@ -274,15 +274,15 @@ describe('the central asset registry', () => {
       expect(await updatedAt()).toBeGreaterThan(added);
     });
 
-    it('moves updatedAt forward even when the clock does not', async () => {
-      const future = `'2999-01-01T00:00:00Z'::timestamptz`;
-      await source.query(`UPDATE "wallet_registry_state" SET "changed_at" = ${future}`);
+    it('moves updatedAt of the route forward with every change, even when the clock does not', async () => {
+      await start();
+      await source.query(`UPDATE "wallet_registry_state" SET "changed_at" = '2999-01-01T00:00:00Z'`);
       try {
+        expect((await request()).body.updatedAt).toBe('2999-01-01T00:00:00.000Z');
         await source.query(`DELETE FROM "wallet_asset" WHERE false`);
-        const [{ moved }] = await source.query(
-          `SELECT "changed_at" > ${future} AS "moved" FROM "wallet_registry_state"`,
-        );
-        expect(moved).toBe(true);
+        expect((await request()).body.updatedAt).toBe('2999-01-01T00:00:00.001Z');
+        await source.query(`UPDATE "wallet_network" SET "sort_order" = "sort_order" WHERE "id" = 'Spark'`);
+        expect((await request()).body.updatedAt).toBe('2999-01-01T00:00:00.002Z');
       } finally {
         await source.query(`UPDATE "wallet_registry_state" SET "changed_at" = now()`);
       }
