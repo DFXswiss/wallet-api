@@ -46,10 +46,13 @@ export const MAX_LIVE_REGISTER_CHALLENGES = 10_000;
 export const MAX_LIVE_AUTHENTICATE_CHALLENGES = 10_000;
 /**
  * Register and authenticate begins per client bucket (an IPv4 address or an IPv6 /64) within the challenge lifetime,
- * checked before the pool of its purpose. One login or registration needs one begin, a retry a second; 20 within the
- * 5-minute lifetime leaves room for several people behind one NAT. A begin counts until its challenge would expire,
- * also when a finish used the challenge or a full pool displaced it: removing a challenge does not give the budget
- * back, so a client cannot renew its budget as fast as the pool turns over (`passkey_ceremony_begin`).
+ * checked before the pool of its purpose. One login or registration needs one begin, a retry a second. A begin counts
+ * until its challenge would expire, also when a finish used the challenge or a full pool displaced it: removing a
+ * challenge does not give the budget back, so a client cannot renew its budget as fast as the pool turns over
+ * (`passkey_ceremony_begin`). The trade-off: everyone behind one IPv4 address (a carrier-grade NAT, a company NAT, a VPN
+ * or relay exit) shares these 20 begins in 5 minutes, also for completed logins and registrations, so with no abuser at
+ * all the 21st begin from that address within 5 minutes gets 429. The size of 20 per IPv4 address is a decision for
+ * the owner.
  */
 export const MAX_LIVE_CHALLENGES_PER_CLIENT = 20;
 /**

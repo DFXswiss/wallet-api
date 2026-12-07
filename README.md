@@ -309,14 +309,16 @@ account from its client, then from its network, except a replacing one whose rep
 key and its network key: that one adds no row to any bucket and is never refused. Revocations count apart from
 register and authenticate, and the revocations of other accounts never count.
 
-One login or registration needs one begin and a retry a second; 20 per client in 5 minutes leaves room for several
-people behind one NAT. The trade-off: everyone behind one IPv4 address (a carrier-grade NAT, a company NAT, a VPN or
-iCloud Private Relay exit) shares these 20, so one of them can block register and login for the others behind that
-address with 20 begins every 5 minutes. A fixed-line subscriber or a site often holds a whole IPv6 /56 or /48 (256
-or 65,536 /64 prefixes), and a hoster or a botnet often many addresses of one IPv4 /24, so a network is held at 500
-(25 clients at their limit). The trade-off: a mobile carrier may hand addresses of one network to many unrelated
-devices, which then share these 500; one of them needs 500 begins within 5 minutes to block the others of that
-network.
+One login or registration needs one begin and a retry a second. The trade-off: everyone behind one IPv4 address (a
+carrier-grade NAT, a company NAT, a VPN or iCloud Private Relay exit) shares these 20 begins in 5 minutes, and since a
+completed login or registration does not give its begin back, ordinary use alone uses them up: with no abuser at all,
+the 21st login or registration begun from that address within 5 minutes gets 429 until the oldest begin is 5 minutes
+old. One person behind that address can also block register and login for the others with 20 begins every 5 minutes.
+The size of 20 per IPv4 address is a decision for the owner. A fixed-line subscriber or a site often holds a whole
+IPv6 /56 or /48 (256 or 65,536 /64 prefixes), and a hoster or a botnet often many addresses of one IPv4 /24, so a
+network is held at 500 (25 clients at their limit). The trade-off: a mobile carrier may hand addresses of one network
+to many unrelated devices, which then share these 500 begins in 5 minutes, completed ones included; one of them needs
+500 begins within 5 minutes to block the others of that network.
 
 Register and authenticate each have a pool of 10,000 live challenges, so a flood of registrations never touches login.
 A begin at a full pool makes room by deleting the oldest challenge of its route that is at least 90 seconds old (the
