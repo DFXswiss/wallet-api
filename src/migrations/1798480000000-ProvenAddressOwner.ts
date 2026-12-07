@@ -18,7 +18,10 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  *
  * Deploy condition: every API container of an earlier image is stopped before this runs, since such a container
  * still writes owner rows of the old rule, and the new code keeps them for good (docs/sync-service.md). After an
- * overlap, the first statement below is run once more; it removes only unproven rows.
+ * overlap, the first statement below is run once more. It deletes every owner row that no `broadcast` or `confirmed`
+ * transaction of its account backs, also a signature-verified claim of the new code whose payment is still queued or
+ * was refused; such an address is claimed again by its holder's next submit (meanwhile a descriptor of another account
+ * can take it).
  *
  * There is nothing to restore on the way down.
  */

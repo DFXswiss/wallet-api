@@ -56,7 +56,10 @@ instance. An old container still writes an owner row for every address that `acc
 window locks the key holder out of prepare until the row is removed by hand, and an address an account only asked for
 in that window is that account's. If old and new containers did overlap, run the first statement of the migration (the
 `DELETE` of the owner rows that no `broadcast` or `confirmed` transaction of their account backs) once more after the
-last old container stopped; it removes only unproven rows, so running it again is safe.
+last old container stopped. It deletes every owner row that no `broadcast` or `confirmed` transaction of its account
+backs, also a signature-verified claim of the new code whose payment is still queued or was refused (`rejected`,
+`failed`); such an address is claimed again by its holder's next submit, and meanwhile a descriptor of another account
+can take it.
 
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the
