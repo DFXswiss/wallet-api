@@ -329,7 +329,9 @@ describe('sync schema and database roles', () => {
       [
         'ef'.repeat(32),
         account,
-        JSON.stringify(['requested', 'first-only'].map((address) => ({ txid: 'cd'.repeat(32), vout: 0, value: 2, address }))),
+        JSON.stringify(
+          ['requested', 'first-only'].map((address) => ({ txid: 'cd'.repeat(32), vout: 0, value: 2, address })),
+        ),
       ],
     );
     await source.runMigrations();
