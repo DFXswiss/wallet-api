@@ -21,6 +21,15 @@ Owner decisions, stated as given:
   1 and 6).
 - Zap receipts and the payment webhook are out of scope (section 11).
 
+**Where the LNURL server stands under the rule.** The LNURL server is a separate public LNURL-pay program outside the
+wallet's data path, like the Electrum index behind the sync service. It talks to the SSP and to Breez itself: it asks
+the SSP for invoices for the wallets' identities, under its own Spark identity and the Breez API key (sections 8 and
+10). It holds no wallet key and no wallet data from wallet-api. No wallet-api endpoint and no device talks to it, and
+it reaches neither: only the sync service calls it, as its only registrar (sections 3 and 7). So rules 1 to 3 of
+[architecture-rule.md](architecture-rule.md) hold as written, for wallet-api and the passkey wallet. The sentence of
+[spark-spike.md](spark-spike.md), section 1, that only the sync service talks to the Spark operators, the SSP and
+Breez, is about the wallet's own traffic; this server's traffic is its own.
+
 Two points of this list do not work exactly as stated; they are written down in section 13 (F1 and F2) and are not
 designed around.
 
@@ -74,7 +83,9 @@ public address domain as `Host`.**
      calls `http://dfx.swiss/lnurlpay/…` and signs `dfx.swiss`: the parse drops the scheme's default port
      (`breez-sdk/core/src/lnurl.rs:551`, `http://localhost:80` gives `localhost`).
   2. Only inside the sync service's container the address domain resolves to the LNURL server's private address (a
-     host entry of that container; nothing else in it uses the address domain), on a private network. The server
+     host entry of that container; nothing else in it uses the address domain), on a private network. The sync
+     service checks before each register that the address domain resolves to that private address, and registers
+     nothing otherwise, so a missing entry cannot send a register over the public network. The server
      listens on plain HTTP and leaves TLS to a proxy (`main.rs:100-103`); on the internal route there is none, or one
      with a certificate for the address domain.
   3. Nothing on the internal route rewrites `Host`; it arrives as the address domain.
@@ -133,12 +144,13 @@ wanted: the name belongs to the identity, and handing it over would send its pay
 availability check is not needed: the name is derived, and the register answer says whether it is taken.
 
 **The device's rule for `signMessage`**, in the style of [spark-spike.md](spark-spike.md), section 6.2. A sign request
-of the job `address` names in `jobRef` the id of the account's Lightning-address row in state `requested`, which the
-device reads from `GET /v1/wallet/spark/lightning-address` (section 7):
+of the job `address` names in `jobRef` the id of the account's Lightning-address row. The device reads that row from
+`GET /v1/wallet/spark/lightning-address`, which answers a row in the table state `requested` as `pending` with its
+`id` (section 7):
 
 | `signMessage` bytes                                 | Allowed when                                                                                                         |
 | --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `breez-lnurl:v2` `register`                         | job `address`, bound to the account's row in state `requested`, and the bytes pass all checks listed below the table |
+| `breez-lnurl:v2` `register`                         | job `address`, bound to the row answered `pending` with its `id`; the bytes pass all of the checks listed below this |
 | `breez-lnurl:v2` `unregister`                       | never at first; a deletion flow brings its own job and rule, bound to a confirmation on this device                  |
 | `breez-lnurl:v2` `recover`, `available`, `metadata` | never; the proxy signer refuses them before they become sign requests (`metadata`: every `syncWallet`, section 7)    |
 | `breez-lnurl:v2` `transfer-from`, `transfer-to`     | never                                                                                                                |
@@ -154,9 +166,10 @@ The checks of a register, all on the bytes of the sign request:
 5. The description hash is the SHA-256 hex of `Pay to <name>@<domain>`.
 6. The timestamp is digits only and within 600 seconds of the device clock.
 
-The sync service's proxy signer applies the same rule to the bytes it forwards: a `signMessage` whose bytes start with
-`breez-lnurl:` and are not the register message of the row its current `address` job works on is refused with its own
-code and writes no sign request. Today the device refuses every `signMessage`
+The sync service's proxy signer applies the same exact allow-list to the bytes it forwards: it forwards a
+`signMessage` only when the current job is `address` and the bytes pass the six checks above for that job's row. Every
+other `signMessage`, the forms from before `v2` and texts without the `breez-lnurl:` prefix included, is refused with
+its own code and writes no sign request. Today the device refuses every `signMessage`
 (`packages/wallet/src/spark/device/spark-sign-policy.ts:150-154` of `DFXswiss/packages`), and the proxy forwards every
 one without the identity-proof title (`src/sync/spark/sign-bridge.ts:327-333`, 427-441).
 
@@ -269,10 +282,11 @@ service talks to the LNURL server.**
 - New `spark_lightning_address`: `id` (uuid), `wallet_account_id`, `identity_public_key` (compressed, lower-case hex),
   `domain`, `name` (`^[0-9a-f]{16}$`), `status` (`requested`, `registered`, `failed`), `error_code`, `attempts`,
   `next_attempt_at`, `registered_at`, `updated_at`. Unique `(domain, identity_public_key)` and `(domain, name)`. Grants:
-  the sync role reads and writes it; the API role only reads it. The row is the sync service's decision at a session;
+  `wallet_sync` reads and writes it; `wallet_api` only reads it (`src/database/database-roles.ts`). The row is the sync service's decision at a session;
   the device has nothing to choose, so no endpoint writes it.
-- `spark_sign_request`: the check of `job` (`src/migrations/1798200000000-SparkWallet.ts:136`) gains `address`;
-  `job_ref` is the id of the row.
+- `spark_sign_request`: the check of `job` (`src/migrations/1798200000000-SparkWallet.ts:136`) gains `address` in a
+  new migration, which leaves that migration as it is; `job_ref` is the id of the row. With it `SparkJob`
+  (`src/sync/spark/sign-bridge.ts:18`) and the Spark job lists of [sync-service.md](sync-service.md) gain `address`.
 - The LNURL server's database is its own. Neither wallet-api nor the sync service has access to it; the sync service
   talks to the server over HTTP only.
 
@@ -280,15 +294,17 @@ service talks to the LNURL server.**
 
 - New `GET /v1/wallet/spark/lightning-address` (spark family, session, database only):
   `{ status: "off" | "pending" | "registered" | "failed", id?, address?, errorCode? }`; `off` while the environment's
-  switch for the address is off.
+  switch for the address is off, `pending` before a row exists and, with `id`, for a row in the table state `requested`.
+  It reads the row of the identity of the account's current Spark address.
 - As today: `GET /v1/wallet/spark/sign-requests` (now also job `address`), `POST /v1/wallet/spark/sign-requests/:id/answer`
   and `POST /v1/wallet/spark/sign-requests/:id/refusal`.
 
 **The sync service's job `spark.address`**, in the style of [spark-spike.md](spark-spike.md), section 7:
 
-1. For each wallet whose SDK instance is open for a live session and whose identity has no `registered` row for the
-   environment's address domain, once its `next_attempt_at` is due: insert the row or take the existing one,
-   `requested`, with the name of section 5.
+1. For each wallet whose SDK instance is open for a live session, read the row of the session's identity for the
+   environment's address domain. If it is `registered` under another account, move it to the session's account and
+   stop: nothing is registered again. If it is `registered` under this account, stop. Otherwise, once its
+   `next_attempt_at` is due: insert the row or take the existing one, `requested`, with the name of section 5.
 2. Label the wallet's current job `address` with `job_ref` = the row and call
    `registerLightningAddress({ username: <name>, description: "Pay to <name>@<domain>" })`.
 3. The SDK asks the proxy signer for `signMessage`. The proxy checks the bytes against the row (section 4) and writes
@@ -376,7 +392,8 @@ renderable as a page.**
   `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; sandbox`,
   `Referrer-Policy: no-referrer`, `Access-Control-Allow-Origin: *` without credentials (web wallets read these paths;
   the server allows any origin as well, `main.rs:583-588`). Every other header of the server, `Set-Cookie` included,
-  is dropped. A body that does not parse as JSON is replaced by 502 with a JSON error.
+  is dropped. A body that does not parse as JSON is replaced by 502 with a JSON error; the server's 404 for an
+  unknown name has the body `""`, which is JSON, so it stays a 404.
 - `Cache-Control: no-store` on all public paths, and no cache in front may keep them: every invoice is new and can be
   paid once, so a cached invoice would fail for the second payer; the verify status changes; and the lookup's metadata
   must match the description hash of the invoice and disappear when a name is given up. The server sets no cache
@@ -430,7 +447,7 @@ until the owner switches it on per environment.
 
 | Step | Repository               | Content                                                                            | Acceptance test                                               |
 | ---- | ------------------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| L0   | wallet-api (sync)        | `lnurlDomain` set explicitly; the proxy refuses unexpected `breez-lnurl:` messages | `syncWallet` writes no sign request and calls no LNURL server |
+| L0   | wallet-api (sync)        | no LNURL server while off; the proxy forwards only the expected register signature | `syncWallet` writes no sign request and calls no LNURL server |
 | L1   | wallet-api               | table, job `address`, `GET /v1/wallet/spark/lightning-address`                     | `test:spark` and `check:architecture`                         |
 | L2   | wallet-api (sync)        | job `spark.address`, proxy register check, derivation                              | register against a local LNURL server on regtest              |
 | L3   | DFXswiss/packages        | device rule of section 4, derivation, `WalletApi` route                            | unit tests of every message of section 4                      |
@@ -440,14 +457,17 @@ until the owner switches it on per environment.
 
 L0 can come first and on its own; L1 before L2 and L3; L4 before L6; L5 after L3. In detail:
 
-- **L0.** `lnurlDomain` is set explicitly and left unset while the address is off (F4); the proxy signer refuses every
-  `breez-lnurl:` message that no `address` job expects, without a sign request. Accepted when `npm run test:sync`
+- **L0.** While the address is off, the sync service overwrites the default with `lnurlDomain = undefined`, so the
+  SDK builds no LNURL server client (`resolve_lnurl_server_client`, `breez-sdk/core/src/sdk_builder.rs:1044`; F4); the
+  test below confirms it with the Node build. The proxy signer forwards a
+  `signMessage` only as the register of an `address` job (section 4) and refuses every other one, without a sign
+  request. Accepted when `npm run test:sync`
   shows that a `syncWallet` of the pinned SDK on regtest writes no sign request and makes no request to an LNURL
   server, and that the proxy refuses `metadata`, `recover`, `available`, `transfer-from`, `transfer-to`, `unregister`
   and the forms from before `v2`.
 - **L1.** Migration with `spark_lightning_address` and the job `address` in `spark_sign_request`;
   `GET /v1/wallet/spark/lightning-address`, database only, behind `families.spark` and an environment switch for the
-  address. Accepted when `npm run test:spark` (route, table, grants, 100 % coverage) and `npm run check:architecture`
+  address, added to the README's list of Spark routes. Accepted when `npm run test:spark` (route, table, grants, 100 % coverage) and `npm run check:architecture`
   (the route reaches nothing outside the database) pass.
 - **L2.** The job `spark.address` of section 7, the proxy's register check bound to the row, and the derivation of
   section 5 with fixed test vectors. Accepted when, in `npm run test:sync`, a wallet with scripted device answers
@@ -502,8 +522,9 @@ Findings, where the decided setup does not work exactly as stated:
 
 Open points for the owner or for a run:
 
-- **O1, DEV and STG domains.** Proposed: the landing page's DEV host for DEV and its STG host for STG, if they are
-  `dev.dfx.swiss` and `stg.dfx.swiss`; each needs the edge rules of section 9. Spark runs on mainnet in every
+- **O1, DEV and STG domains.** Proposed: the landing page's DEV host for DEV and its STG host for STG. This repository
+  names only the app hosts (`dev-app.dfx.swiss`, `stg-app.dfx.swiss`, `src/config/relying-party.ts`), not the landing
+  page's, so the owner names them; each needs the edge rules of section 9. Spark runs on mainnet in every
   environment ([sync-service.md](sync-service.md), Spark), so DEV and STG addresses receive real satoshis.
 - **O2, instances.** This design reads "one instance with its own database" as one per environment, each with only
   its environment's domain on the allow-list, so DEV never touches the production database. One instance for all
