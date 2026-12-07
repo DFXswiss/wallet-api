@@ -16,6 +16,7 @@ const migrations = [
   'src/migrations/1798480000000-ProvenAddressOwner.ts',
   'src/migrations/1798490000000-BtcProbeTurn.ts',
   'src/migrations/1798720000000-PasskeyCeremonyBegin.ts',
+  'src/migrations/1798800000000-PortfolioHistory.ts',
 ];
 const files = [
   ...migrations,
@@ -78,6 +79,10 @@ describe('wallet schema safety', () => {
       'spark_send_request',
       'spark_identity_challenge',
       'passkey_ceremony_begin',
+      'portfolio_account',
+      'portfolio_holding',
+      'portfolio_point',
+      'portfolio_total_point',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }

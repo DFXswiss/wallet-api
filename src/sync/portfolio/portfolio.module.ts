@@ -73,10 +73,7 @@ export function portfolioJob(
       ]);
       const live = await store.accountKeys();
       const stored = await store.storedAccounts();
-      await store.remove(
-        db,
-        [...stored.keys()].filter((account) => !live.has(account)),
-      );
+      await store.remove(db, [...stored.keys()].filter((account) => !live.has(account)));
 
       const current: string[] = [];
       const due: string[] = [];

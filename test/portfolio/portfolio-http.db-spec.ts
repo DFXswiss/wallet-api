@@ -63,20 +63,27 @@ describe('portfolio routes over HTTP', () => {
     const response = await fetch(`${baseUrl}/v1/wallet/portfolio${path}`, {
       headers: account ? { authorization: `Bearer ${account}` } : {},
     });
-    return { status: response.status, cacheControl: response.headers.get('cache-control'), body: await response.json() };
+    return {
+      status: response.status,
+      cacheControl: response.headers.get('cache-control'),
+      body: await response.json(),
+    };
   }
 
-  const job = (now: number) =>
-    portfolioJob(sync, { intervalMs: 30_000, batch: 100 }, () => undefined, new MemoryLogger(), bitcoinHoldings, () => now).run();
+  /** One run of the portfolio job of the sync service, with its clock at `now` (Unix milliseconds). */
+  async function job(now: number) {
+    const log = new MemoryLogger();
+    await portfolioJob(sync, { intervalMs: 30_000, batch: 100 }, () => undefined, log, bitcoinHoldings, () => now).run();
+  }
 
   async function prices() {
     for (const currency of ['chf', 'eur', 'usd']) {
       await source.query(`INSERT INTO "price_quote" VALUES ('btc', $1, 50000, now(), now())`, [currency]);
       for (const period of ['1d', '1w', '1m', '1y', 'all']) {
-        await source.query(`INSERT INTO "price_point" VALUES ('btc', $1, $2, now() - interval '400 days', 50000, now())`, [
-          currency,
-          period,
-        ]);
+        await source.query(
+          `INSERT INTO "price_point" VALUES ('btc', $1, $2, now() - interval '400 days', 50000, now())`,
+          [currency, period],
+        );
       }
     }
   }
@@ -196,7 +203,12 @@ describe('portfolio routes over HTTP', () => {
 
   it('answers an account without any wallet as an empty, synced portfolio', async () => {
     await prices();
-    expect((await get('?currency=chf', C)).body).toMatchObject({ state: 'synced', syncedAt: null, total: 0, assets: [] });
+    expect((await get('?currency=chf', C)).body).toMatchObject({
+      state: 'synced',
+      syncedAt: null,
+      total: 0,
+      assets: [],
+    });
     expect((await get('/history?currency=chf&period=1d', C)).body).toMatchObject({ state: 'synced', points: [] });
   });
 
@@ -262,7 +274,7 @@ describe('portfolio routes over HTTP', () => {
     expect(forC.points).toEqual([]);
   });
 
-  it(`refuses more than ${PORTFOLIO_REQUESTS_PER_WINDOW} requests a minute per account with 429 PortfolioRateLimited`, async () => {
+  it('refuses more than its budget of requests a minute per account with 429 PortfolioRateLimited', async () => {
     await prices();
     for (let index = 0; index < PORTFOLIO_REQUESTS_PER_WINDOW; index += 1) {
       expect((await get(index % 2 === 0 ? '?currency=chf' : '/history?currency=chf&period=1d', A)).status).toBe(200);

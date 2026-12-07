@@ -24,23 +24,19 @@ export type TipState = { height: number; hash: string; current: boolean };
  * index is at most 2 blocks behind its node: the rule of `account` and `balance-history` (`syncState`).
  */
 export async function readTips(db: Queryable, now: number): Promise<Map<string, TipState>> {
-  const rows = await db.query<{ blockchain: string; height: number; hash: string; node_height: number | null; synced_at: Date }>(
+  const rows = await db.query<TipRow>(
     `SELECT "blockchain", "height", "hash", "node_height", "synced_at" FROM "btc_chain_tip" ORDER BY "blockchain"`,
   );
-  return new Map(
-    rows.map((row) => [
-      row.blockchain,
-      {
-        height: row.height,
-        hash: row.hash,
-        current:
-          now - new Date(row.synced_at).getTime() <= MAX_TIP_AGE_MS &&
-          row.node_height !== null &&
-          row.node_height - row.height <= MAX_INDEX_LAG_BLOCKS,
-      },
-    ]),
-  );
+  const tips = new Map<string, TipState>();
+  for (const row of rows) {
+    const fresh = now - new Date(row.synced_at).getTime() <= MAX_TIP_AGE_MS;
+    const indexCurrent = row.node_height !== null && row.node_height - row.height <= MAX_INDEX_LAG_BLOCKS;
+    tips.set(row.blockchain, { height: row.height, hash: row.hash, current: fresh && indexCurrent });
+  }
+  return tips;
 }
+
+type TipRow = { blockchain: string; height: number; hash: string; node_height: number | null; synced_at: Date };
 
 /**
  * SQL: the request `r` (an alias of `btc_address_request`) has not expired (`requestExpired`); the arguments name the
@@ -130,10 +126,8 @@ async function bitcoinHolding(
      ORDER BY a."address"`,
     [blockchain, walletAccountId, ...windows],
   );
-  const syncing =
-    Number(descriptors.unscanned) > 0 ||
-    addresses.some((row) => !row.visible || row.status !== 'synced');
-  if (syncing) {
+  const unsynced = addresses.some((row) => !row.visible || row.status !== 'synced');
+  if (Number(descriptors.unscanned) > 0 || unsynced) {
     return { ...holding, data: null };
   }
   const nets = await db.query<{ net: string; time: string | null }>(

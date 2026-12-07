@@ -25,8 +25,8 @@ export type PortfolioPeriod = PricePeriod;
 export const MAX_PORTFOLIO_POINTS = 120;
 
 /**
- * Seconds between two stored points of a fixed period: 96 points a day, 84 a week, 90 a month (30 days), 92 a year
- * (365 days), each plus the current point. `all` has a step of its own per account (`allStepSeconds`).
+ * Seconds between two stored points of a fixed period: 96 points a day, 84 a week, 90 a month (30 days), 91 or 92 a
+ * year (365 days), each plus the current point. `all` has a step of its own per account (`allStepSeconds`).
  */
 export const PORTFOLIO_STEP_SECONDS: Readonly<Record<Exclude<PortfolioPeriod, 'all'>, number>> = Object.freeze({
   '1d': 15 * 60,

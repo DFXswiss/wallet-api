@@ -71,8 +71,16 @@ describe('portfolio job (sync service)', () => {
     await prices(50_000);
   });
 
-  const run = (now = NOW, batch = PORTFOLIO_BATCH, database: SyncDatabase = db) =>
-    portfolioJob(database, { intervalMs: 30_000, batch }, () => (triggered += 1), log, bitcoinHoldings, () => now * 1000).run();
+  const countTrigger = () => {
+    triggered += 1;
+  };
+
+  /** One run of the job with its clock at `now` (Unix seconds). */
+  async function run(now = NOW, batch = PORTFOLIO_BATCH, database: SyncDatabase = db) {
+    const clock = () => now * 1000;
+    const job = portfolioJob(database, { intervalMs: 30_000, batch }, countTrigger, log, bitcoinHoldings, clock);
+    await job.run();
+  }
 
   const tip = (blockchain: string, height: number, nodeHeight: number | null, syncedAt: number) =>
     source.query(
@@ -153,15 +161,15 @@ describe('portfolio job (sync service)', () => {
       [account],
     );
 
-  const account = async (id: string) =>
-    (
-      await source.query(
-        `SELECT "total_chf", "total_eur", "total_usd", extract(epoch FROM "checked_at")::bigint AS "checked",
-           extract(epoch FROM "computed_at")::bigint AS "computed", "wallets_key"
-         FROM "portfolio_account" WHERE "wallet_account_id" = $1`,
-        [id],
-      )
-    )[0];
+  async function account(id: string) {
+    const [row] = await source.query(
+      `SELECT "total_chf", "total_eur", "total_usd", extract(epoch FROM "checked_at")::bigint AS "checked",
+         extract(epoch FROM "computed_at")::bigint AS "computed", "wallets_key"
+       FROM "portfolio_account" WHERE "wallet_account_id" = $1`,
+      [id],
+    );
+    return row;
+  }
 
   /** The stored points of the holding and period with their row version (`xmin`), oldest first. */
   const points = (id: string, period: string, assetId = `${CHAIN}:BTC`) =>
@@ -264,9 +272,8 @@ describe('portfolio job (sync service)', () => {
     await run(NOW + 120);
     const reorged = await points(A, '1w');
     expect(reorged.filter(unchanged)).toEqual(before.filter(unchanged));
-    expect(
-      reorged.filter((row: { time: string }) => !unchanged(row)).every((row: { balance: string }) => row.balance === '100000000'),
-    ).toBe(true);
+    const later = reorged.filter((row: { time: string }) => !unchanged(row));
+    expect(later.every((row: { balance: string }) => row.balance === '100000000')).toBe(true);
   });
 
   it('revalues the points when the prices change, and moves the grid with the time', async () => {
@@ -277,7 +284,8 @@ describe('portfolio job (sync service)', () => {
     await prices(60_000);
     await run(NOW + 60);
     expect((await account(A)).total_chf).toBe(60_000);
-    expect((await points(A, '1w')).every((row: { value_chf: number; balance: string }) => row.value_chf === 0 || row.value_chf === 60_000)).toBe(true);
+    const values = (await points(A, '1w')).map((row: { value_chf: number }) => row.value_chf);
+    expect(values.every((value: number) => value === 0 || value === 60_000)).toBe(true);
 
     // A day later the old points of the day fall out of the period and new ones come in.
     const first = (await points(A, '1d'))[0].time;
@@ -292,9 +300,7 @@ describe('portfolio job (sync service)', () => {
     const id = await descriptor(A, false);
     await watched('a1', id, 100_000_000);
     await run();
-    expect(await holdings(A)).toEqual([
-      expect.objectContaining({ state: 'syncing', balance: null, value_chf: null }),
-    ]);
+    expect(await holdings(A)).toEqual([expect.objectContaining({ state: 'syncing', balance: null, value_chf: null })]);
     expect(await account(A)).toMatchObject({ total_chf: null, total_eur: null, total_usd: null });
     expect(await points(A, '1w')).toEqual([]);
     expect((await totals(A, '1w')).every((row: { value_chf: number | null }) => row.value_chf === null)).toBe(true);
@@ -318,7 +324,9 @@ describe('portfolio job (sync service)', () => {
     await run(NOW + 180);
     expect((await holdings(A))[0]).toMatchObject({ state: 'syncing', balance: null });
     // Once the address is synced after the request, it counts with the descriptor's addresses.
-    await source.query(`UPDATE "btc_watched_address" SET "synced_at" = now() + interval '2 minutes' WHERE "address" = 'r1'`);
+    await source.query(
+      `UPDATE "btc_watched_address" SET "synced_at" = now() + interval '2 minutes' WHERE "address" = 'r1'`,
+    );
     await run(NOW + 240);
     expect((await holdings(A))[0]).toMatchObject({ state: 'synced', balance: '100005000' });
   });
@@ -424,10 +432,8 @@ describe('portfolio job (sync service)', () => {
     await run();
     expect((await holdings(A))[0].balance).toBe('100');
     expect((await holdings(B))[0].balance).toBe('7');
-    expect(await source.query(`SELECT DISTINCT "wallet_account_id" FROM "portfolio_point" ORDER BY 1`)).toEqual([
-      { wallet_account_id: A },
-      { wallet_account_id: B },
-    ]);
+    const owners = await source.query(`SELECT DISTINCT "wallet_account_id" FROM "portfolio_point" ORDER BY 1`);
+    expect(owners).toEqual([{ wallet_account_id: A }, { wallet_account_id: B }]);
   });
 
   it('lets only the sync service write the portfolio, and wallet-api read it', async () => {
@@ -436,20 +442,9 @@ describe('portfolio job (sync service)', () => {
       expect(await asRole(source, API_ROLE, `DELETE FROM "${table}"`)).toContain('permission denied');
       expect(await asRole(source, SYNC_ROLE, `DELETE FROM "${table}"`)).toBe('ok');
     }
-    expect(
-      await asRole(
-        source,
-        API_ROLE,
-        `INSERT INTO "portfolio_account" VALUES ('${A}', 'k', 'k', now(), now(), 0, 0, 0)`,
-      ),
-    ).toContain('permission denied');
-    expect(
-      await asRole(
-        source,
-        SYNC_ROLE,
-        `INSERT INTO "portfolio_account" VALUES ('${A}', 'k', 'k', now(), now(), 0, 0, 0)`,
-      ),
-    ).toBe('ok');
+    const insert = `INSERT INTO "portfolio_account" VALUES ('${A}', 'k', 'k', now(), now(), 0, 0, 0)`;
+    expect(await asRole(source, API_ROLE, insert)).toContain('permission denied');
+    expect(await asRole(source, SYNC_ROLE, insert)).toBe('ok');
   });
 
   it('refuses a balance that is known while syncing, a negative one, and an asset key of another shape', async () => {
@@ -500,9 +495,10 @@ describe('portfolio job (sync service)', () => {
     while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'PortfolioHistory%'`)).length > 0) {
       await source.undoLastMigration();
     }
-    expect(await source.query(`SELECT to_regclass('portfolio_point') AS p, to_regclass('portfolio_account') AS a`)).toEqual([
-      { p: null, a: null },
-    ]);
+    const tables = await source.query(
+      `SELECT to_regclass('portfolio_point') AS p, to_regclass('portfolio_account') AS a`,
+    );
+    expect(tables).toEqual([{ p: null, a: null }]);
     await source.runMigrations();
     expect(await asRole(source, API_ROLE, 'SELECT * FROM "portfolio_total_point"')).toBe('ok');
   });

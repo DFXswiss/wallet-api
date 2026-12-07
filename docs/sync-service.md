@@ -35,7 +35,7 @@ CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 | Role          | Reads                                                     | Writes                                                                                                                        |
 | ------------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | `wallet_api`  | everything except the sync service's own `btc_probe_turn` | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows                                      |
-| `wallet_sync` | the tables it syncs                                       | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`, `portfolio_*`) and its own `btc_probe_turn`; nothing of the others |
+| `wallet_sync` | the tables it syncs                                       | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`) and its own `btc_probe_turn`; nothing of the others |
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`); wallet-api inserts requests and renews their times only (an expired request
@@ -375,20 +375,19 @@ of it for the chart, so that `GET /v1/wallet/portfolio` and `GET /v1/wallet/port
 (README.md, "Portfolio"). It runs only while the feature `portfolioHistory` of the environment is on
 (`src/config/environments/<env>.ts`; on in `dev` and `loc`, off in `stg` and `prd`); while it is off the module has no
 job, the tables stay as they are, and the routes answer 403. It reads only the database: the Bitcoin rows the chain
-sync keeps and the prices of the price jobs.
-
-| Variable                          | Required | Meaning                                          |
-| --------------------------------- | -------- | ------------------------------------------------ |
-| `SYNC_PORTFOLIO_INTERVAL_SECONDS` | no       | pause between two runs of `portfolio`, default 30 |
+sync keeps and the prices of the price jobs. `SYNC_PORTFOLIO_INTERVAL_SECONDS` (optional, 5 to 3600, default 30) is
+the pause between two runs of the job `portfolio`.
 
 Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes them, wallet-api reads them):
 
-| Table                   | Key                                                       | Holds                                                                                                                                                                             |
-| ----------------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `portfolio_account`     | `wallet_account_id`                                       | the total value per currency, the md5 of the wallets it was computed from (`wallets_key`), the key of all its inputs (`inputs_key`), `computed_at`, and `checked_at`               |
-| `portfolio_holding`     | `wallet_account_id`, `asset_id`, `source`                 | per asset and source: `state`, the current `balance` (smallest unit, `numeric`; null exactly while `syncing`), `test_value`, and the value per currency                              |
-| `portfolio_point`       | holding, `resolution`, `time`                             | the balance and its value per currency at each time of the grid of a period (`resolution` is the period); none while the holding syncs                                            |
-| `portfolio_total_point` | `wallet_account_id`, `resolution`, `time`                 | the total value per currency at the same times; null where a holding's value is not known                                                                                         |
+- `portfolio_account`, one row per wallet account: the total value per currency, the md5 of the wallets it was
+  computed from (`wallets_key`), the key of all its inputs (`inputs_key`), `computed_at`, and `checked_at`.
+- `portfolio_holding`, per account, `asset_id`, and `source`: `state`, the current `balance` (smallest unit,
+  `numeric`; null exactly while `syncing`), `test_value`, and the value per currency.
+- `portfolio_point`, per holding, `resolution` (the period), and `time`: the balance and its value per currency at
+  each time of the grid of the period; none while the holding syncs.
+- `portfolio_total_point`, per account, `resolution`, and `time`: the total value per currency at the same times; null
+  where a holding's value is not known.
 
 `asset_id` is the text key of the asset registry (`<network id>:<symbol>`, for example `Bitcoin:BTC`), without a
 foreign key; `source` is a short name (`chain` today). A further asset or a later source such as `fiat` adds rows, no
@@ -423,7 +422,7 @@ them counts once, with its fee) at its block time. Test networks are valued with
    period.
 
 **The grid.** Every period has fixed times aligned to Unix time 0: every 15 minutes for `1d` (96 points), 2 hours for
-`1w` (84), 8 hours for `1m` (90), 4 days for `1y` (92), each followed by the current point at the time of the
+`1w` (84), 8 hours for `1m` (90), 4 days for `1y` (91 or 92), each followed by the current point at the time of the
 computation; `all` starts at the step before the account's oldest transaction, with a step of 1 day doubled until at
 most 119 steps fit. All holdings of an account share these times, so a total point is the sum of the holdings' points
 at the same time. A step point has the confirmed balance at its time (a dip below 0 from block times out of order is

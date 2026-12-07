@@ -42,16 +42,18 @@ function prices(price: number, missing: string[] = []): PortfolioPrices {
 
 describe('periodTimes', () => {
   it.each([
-    ['1d', 96, 900],
-    ['1w', 84, 7200],
-    ['1m', 90, 28_800],
-    ['1y', 92, 4 * DAY],
-  ] as const)('stores the steps of %s within the period and the current point', (period, steps, step) => {
+    ['1d', 1, 900],
+    ['1w', 7, 7200],
+    ['1m', 30, 28_800],
+    ['1y', 365, 4 * DAY],
+  ] as const)('stores the steps of %s within the period and the current point', (period, days, step) => {
     const times = periodTimes(period, NOW, null);
-    expect(times).toHaveLength(steps + 1);
+    // 96, 84, and 90 steps; a year has 91 or 92 steps of 4 days, depending on where the grid falls.
+    expect(times.length - 1).toBeGreaterThanOrEqual(Math.floor((days * DAY) / step));
+    expect(times.length - 1).toBeLessThanOrEqual(Math.ceil((days * DAY) / step));
     expect(times[times.length - 1]).toBe(NOW);
     expect(times.slice(0, -1).every((time) => time % step === 0)).toBe(true);
-    expect(times[0]).toBeGreaterThan(NOW - ({ '1d': 1, '1w': 7, '1m': 30, '1y': 365 }[period] as number) * DAY);
+    expect(times[0]).toBeGreaterThan(NOW - days * DAY);
     expect(times.length).toBeLessThanOrEqual(MAX_PORTFOLIO_POINTS);
   });
 
@@ -101,11 +103,7 @@ describe('computePortfolio', () => {
       { time: NOW - 3 * DAY, amount: 200_000_000n },
       { time: NOW - DAY / 2, amount: -50_000_000n },
     ];
-    const portfolio = computePortfolio(
-      [btc({ balance: 160_000_000n, ledger, complete: true })],
-      prices(50_000),
-      NOW,
-    );
+    const portfolio = computePortfolio([btc({ balance: 160_000_000n, ledger, complete: true })], prices(50_000), NOW);
     const [holding] = portfolio.holdings;
     expect(holding).toMatchObject({ assetId: 'Bitcoin:BTC', source: 'chain', state: 'synced', balance: 160_000_000n });
     expect(holding.values).toEqual({ chf: 80_000, eur: 80_000, usd: 80_000 });
@@ -145,15 +143,14 @@ describe('computePortfolio', () => {
       NOW,
     );
     expect(portfolio.holdings[0].points['1w'].every((point) => point.balance >= 0n)).toBe(true);
-    expect(computePortfolio([btc({ balance: -5n, ledger: [], complete: true })], prices(1), NOW).holdings[0].points['1d'].at(-1)?.balance).toBe(0n);
+    const negative = computePortfolio([btc({ balance: -5n, ledger: [], complete: true })], prices(1), NOW);
+    expect(negative.holdings[0].points['1d'].at(-1)?.balance).toBe(0n);
   });
 
   it('never answers a holding that syncs as 0: its balance, values, and every total are null', () => {
-    const portfolio = computePortfolio(
-      [btc({ balance: 100_000_000n, ledger: [{ time: NOW - DAY, amount: 100_000_000n }], complete: true }), btc(null, { assetId: 'BitcoinTestnet4:BTC', testValue: true })],
-      prices(10),
-      NOW,
-    );
+    const synced = btc({ balance: 100_000_000n, ledger: [{ time: NOW - DAY, amount: 100_000_000n }], complete: true });
+    const testnet = btc(null, { assetId: 'BitcoinTestnet4:BTC', testValue: true });
+    const portfolio = computePortfolio([synced, testnet], prices(10), NOW);
     const syncing = portfolio.holdings[1];
     expect(syncing).toMatchObject({ state: 'syncing', balance: null, testValue: true });
     expect(syncing.values).toEqual({ chf: null, eur: null, usd: null });

@@ -970,11 +970,15 @@ the same wallet.
 
 `state` of the answer and of each asset:
 
-| `state`   | When                                                                                                                                                                                                                                                                                                       | What the routes answer                                                                                                                                         |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `syncing` | The initial synchronization of a wallet is not finished: a descriptor not yet scanned to its gap limit, an address not synced, an address the account asked for that was not synced since its first request (also after an expired request starts again), or a wallet the sync service has not computed yet | The asset's `balance` and `value` are `null`; `total` is `null` and every point's `value` is `null`. The other assets keep their values. Never a confirmed 0. |
-| `stale`   | The data is known, but the sync service is behind: it has not looked at the account within 2 minutes, the chain tip was not confirmed within the last minute or the index is more than 2 blocks behind its node, or a confirmed transaction has no block time yet                                          | The last computed values, with `syncedAt`.                                                                                                                     |
-| `synced`  | Otherwise                                                                                                                                                                                                                                                                                                  | The values.                                                                                                                                                    |
+- `syncing`: the initial synchronization of a wallet is not finished: a descriptor not yet scanned to its gap limit,
+  an address not synced, an address the account asked for that was not synced since its first request (also after an
+  expired request starts again), or a wallet the sync service has not computed yet. The asset's `balance` and `value`
+  are `null`; `total` is `null` and every point's `value` is `null`; the other assets keep their values. Never a
+  confirmed 0.
+- `stale`: the data is known, but the sync service is behind: it has not looked at the account within 2 minutes, the
+  chain tip was not confirmed within the last minute or the index is more than 2 blocks behind its node, or a
+  confirmed transaction has no block time yet. The routes answer the last computed values, with `syncedAt`.
+- `synced`: otherwise; the routes answer the values.
 
 The answer is `syncing` when any asset syncs, else `stale` when any asset is stale or the account was not looked at in
 time, else `synced`. `syncedAt` is when the sync service last found the stored portfolio current, `null` before its

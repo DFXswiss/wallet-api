@@ -134,8 +134,7 @@ export class PortfolioService {
         pricesStale: prices.stale,
         testValue: stored.holdings.some((holding) => holding.testValue),
         // While a wallet syncs, no point is a confirmed value: the stored ones leave that wallet out.
-        points:
-          stored.state === 'syncing' ? points.map((point) => ({ time: point.time, value: null })) : points,
+        points: stored.state === 'syncing' ? points.map((point) => ({ time: point.time, value: null })) : points,
       };
     });
   }

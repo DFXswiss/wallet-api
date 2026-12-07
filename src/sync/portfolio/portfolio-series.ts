@@ -28,14 +28,17 @@ export type HoldingInput = {
    * Null while the initial synchronization of at least one wallet of the holding is not finished: its balance is not
    * known and is never answered as 0.
    */
-  data: {
-    /** The current balance (confirmed and unconfirmed), as the `account` route answers it. */
-    balance: bigint;
-    /** The confirmed transactions, each once, in any order. */
-    ledger: readonly LedgerEntry[];
-    /** False while the source is behind (see `stale` of `PortfolioState`). */
-    complete: boolean;
-  } | null;
+  data: HoldingData | null;
+};
+
+/** What a source knows of a holding once every wallet of it is synced. */
+export type HoldingData = {
+  /** The current balance (confirmed and unconfirmed), as the `account` route answers it. */
+  balance: bigint;
+  /** The confirmed transactions, each once, in any order. */
+  ledger: readonly LedgerEntry[];
+  /** False while the source is behind (see `stale` of `PortfolioState`). */
+  complete: boolean;
 };
 
 /** The prices the sync service keeps, keyed by {@link quoteKey} and {@link seriesKey}. */
@@ -231,9 +234,9 @@ export function computePortfolio(
     times[period].map((time, index): TotalPoint => {
       const values = noValues();
       for (const currency of PORTFOLIO_CURRENCIES) {
-        values[currency] = sumValues(
-          holdings.map((holding) => (holding.state === 'syncing' ? null : holding.points[period][index].values[currency])),
-        );
+        // A holding that syncs has no points: its value is not known.
+        const at = holdings.map((holding) => holding.points[period][index]?.values[currency] ?? null);
+        values[currency] = sumValues(at);
       }
       return { time, values };
     }),

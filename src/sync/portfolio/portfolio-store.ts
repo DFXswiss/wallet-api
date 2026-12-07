@@ -57,10 +57,20 @@ const accountKeysSql = (filter: string) => `
 
 const WINDOWS = [REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS];
 
-const toKeys = (row: { wallets_key: string; inputs_key: string }): AccountKeys => ({
+const toKeys = (row: KeysRow): AccountKeys => ({
   walletsKey: row.wallets_key,
   inputsKey: row.inputs_key,
 });
+
+type PricePointRow = {
+  asset: string;
+  currency: PortfolioCurrency;
+  resolution: PortfolioPeriod;
+  time: string;
+  price: number;
+};
+
+type KeysRow = { wallets_key: string; inputs_key: string };
 
 /** One stored point, keyed by holding (`asset|source`, or `` for the total), period, and time. */
 type StoredPoint = { balance: string | null; values: CurrencyValues };
@@ -90,13 +100,7 @@ export class PortfolioStore {
     const quotes = await this.db.query<{ asset: string; currency: PortfolioCurrency; price: number; synced_at: Date }>(
       `SELECT "asset", "currency", "price", "synced_at" FROM "price_quote" ORDER BY "asset", "currency"`,
     );
-    const points = await this.db.query<{
-      asset: string;
-      currency: PortfolioCurrency;
-      resolution: PortfolioPeriod;
-      time: string;
-      price: number;
-    }>(
+    const points = await this.db.query<PricePointRow>(
       `SELECT "asset", "currency", "resolution", extract(epoch FROM "time")::bigint AS "time", "price"
        FROM "price_point" ORDER BY "asset", "currency", "resolution", "time"`,
     );
@@ -124,19 +128,14 @@ export class PortfolioStore {
 
   /** The keys of every account that has a wallet. */
   async accountKeys(): Promise<Map<string, AccountKeys>> {
-    const rows = await this.db.query<{ wallet_account_id: string; wallets_key: string; inputs_key: string }>(
-      accountKeysSql('IS NOT NULL'),
-      WINDOWS,
-    );
+    const rows = await this.db.query<KeysRow & { wallet_account_id: string }>(accountKeysSql('IS NOT NULL'), WINDOWS);
     return new Map(rows.map((row) => [row.wallet_account_id, toKeys(row)]));
   }
 
   /** The keys of one account, inside the transaction `db`; undefined when it has no wallet any more. */
   async accountKeysOf(db: Queryable, walletAccountId: string): Promise<AccountKeys | undefined> {
-    const [row] = await db.query<{ wallets_key: string; inputs_key: string }>(accountKeysSql('= $3'), [
-      ...WINDOWS,
-      walletAccountId,
-    ]);
+    const params = [...WINDOWS, walletAccountId];
+    const [row] = await db.query<KeysRow>(accountKeysSql('= $3'), params);
     return row ? toKeys(row) : undefined;
   }
 
@@ -145,9 +144,11 @@ export class PortfolioStore {
     const rows = await this.db.query<{ wallet_account_id: string; inputs_key: string; checked_at: Date }>(
       `SELECT "wallet_account_id", "inputs_key", "checked_at" FROM "portfolio_account"`,
     );
-    return new Map(
-      rows.map((row) => [row.wallet_account_id, { inputsKey: row.inputs_key, checkedAt: new Date(row.checked_at) }]),
-    );
+    const accounts = new Map<string, StoredAccount>();
+    for (const row of rows) {
+      accounts.set(row.wallet_account_id, { inputsKey: row.inputs_key, checkedAt: new Date(row.checked_at) });
+    }
+    return accounts;
   }
 
   /** Marks the accounts as found current at `now` (Unix milliseconds). */
@@ -267,7 +268,15 @@ export class PortfolioStore {
     }
     for (const period of PORTFOLIO_PERIODS) {
       for (const point of portfolio.totalPoints[period]) {
-        wanted.push({ holding: '', assetId: '', source: '', period, time: point.time, balance: null, values: point.values });
+        wanted.push({
+          holding: '',
+          assetId: '',
+          source: '',
+          period,
+          time: point.time,
+          balance: null,
+          values: point.values,
+        });
       }
     }
 

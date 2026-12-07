@@ -2,13 +2,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Queryable, readSnapshot } from '../database/read-snapshot';
 import { PRICE_ASSET } from '../prices/price-periods';
-import {
-  PortfolioCurrency,
-  PortfolioPeriod,
-  PortfolioState,
-  WALLETS_KEY_SQL,
-  valueColumn,
-} from './portfolio-model';
+import { PortfolioCurrency, PortfolioPeriod, PortfolioState, WALLETS_KEY_SQL, valueColumn } from './portfolio-model';
 
 export type PortfolioAccountRow = {
   walletsKey: string;
