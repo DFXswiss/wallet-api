@@ -7,7 +7,7 @@ import type { WalletAssetListDto } from './assets.dto';
 /**
  * Test networks are returned only where the sync service may sync them: on stg, dev, and loc. On prd the sync service
  * syncs Bitcoin mainnet only (src/sync/bitcoin/bitcoin-config.ts), so a test network there would be offered without
- * data.
+ * data. Code outside src/sync/ must not import that list; test/assets/asset-registry.db-spec.ts keeps the two equal.
  */
 export const TESTNET_ENVIRONMENTS: readonly string[] = ['stg', 'dev', 'loc'];
 

@@ -7,13 +7,15 @@ import { DataSource } from 'typeorm';
 import { AssetRegistryStore } from '../../src/assets/asset-registry.store';
 import { AssetsController } from '../../src/assets/assets.controller';
 import { AssetsModule } from '../../src/assets/assets.module';
-import { AssetsService } from '../../src/assets/assets.service';
+import { AssetsService, TESTNET_ENVIRONMENTS } from '../../src/assets/assets.service';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
+import { WALLET_ENVIRONMENTS } from '../../src/config/environment';
 import { WalletFamilies, WalletFamilySwitches } from '../../src/config/wallet-families';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { AssetRegistry1798741200000 } from '../../src/migrations/1798741200000-AssetRegistry';
+import { chainVariable, readBitcoinSyncConfig } from '../../src/sync/bitcoin/bitcoin-config';
 import { freshSchema } from '../sync/support/database';
 
 const BITCOIN_NETWORKS = [
@@ -332,6 +334,29 @@ describe('the central asset registry', () => {
       );
       expect(networks).toEqual(expect.arrayContaining(chains.map(({ name, family }) => ({ name, family }))));
     });
+
+    it.each(WALLET_ENVIRONMENTS)(
+      'offers on %s exactly the Bitcoin networks the sync service may sync there',
+      async (environment) => {
+        const networks: { id: string; testnet: boolean }[] = await source.query(
+          `SELECT "id", "testnet" FROM "wallet_network" WHERE "family" = 'bitcoin' ORDER BY "sort_order"`,
+        );
+        const offered = networks.filter(({ testnet }) => !testnet || TESTNET_ENVIRONMENTS.includes(environment));
+        expect(offered.length).toBeGreaterThan(0);
+        for (const { id } of networks) {
+          const syncs = () =>
+            readBitcoinSyncConfig(
+              { SYNC_BITCOIN_BLOCKCHAINS: id, [chainVariable(id, 'ELECTRUM_URL')]: 'tcp://127.0.0.1:50001' },
+              environment,
+            );
+          if (offered.some((network) => network.id === id)) {
+            expect(syncs).not.toThrow();
+          } else {
+            expect(syncs).toThrow(`${id} is not synced when ENVIRONMENT is ${environment}`);
+          }
+        }
+      },
+    );
 
     it('is removed and restored by its migration', async () => {
       const runner = source.createQueryRunner();
