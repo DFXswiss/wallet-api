@@ -913,9 +913,10 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
           );
         }
         await sync.syncAddresses();
-        // One address of each account per turn: the victim's first address is in the first turn, so in the first pass
-        // (ceil(accounts / PROBE_BATCH) = 1), however many addresses the others asked for, or how often.
-        expect(Math.ceil((FLOODERS.length + 1) / PROBE_BATCH)).toBe(1);
+        // Here (no descriptors, no failed addresses, no timeouts) the first turn holds one address of each of the four
+        // accounts, which fits in one probe batch: the victim's first address is read in the first pass, however many
+        // addresses the others asked for, or how often.
+        expect(FLOODERS.length + 1).toBeLessThanOrEqual(PROBE_BATCH);
         expect(await watched(victim)).toMatchObject({ status: 'synced' });
         const synced = await source.query(
           `SELECT "wallet_account_id" AS "account", count(*)::int AS "n" FROM "btc_watched_address"

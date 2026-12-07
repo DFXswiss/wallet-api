@@ -394,14 +394,16 @@ export class BitcoinStore {
 
   /**
    * Addresses on probation, at most `limit`: never synced, or failed and out of their quarantine. Derived addresses of
-   * descriptors first (not bounded across accounts), then the requested ones: those that never failed before those that
-   * did, and within each, in turns of the accounts that asked for them: every account's oldest request first, then
+   * descriptors first (not bounded across accounts), then the requested ones by failure count (never failed first), and
+   * within each failure count in turns of the accounts that asked for them: every account's oldest request first, then
    * every account's second, and so on, each turn the oldest request first (`first_requested_at`, which a renewed request
-   * keeps). So asking again moves nothing ahead, and after the derived addresses an account's first address waits for at
-   * most one address of every other account with an older first request, however many addresses they asked for. An
-   * address several accounts asked for takes its earliest turn, with the time of the request of that turn (on a tie the
-   * older request), so an account that asks later for an address cannot lend it an older time; one without a request is
-   * a turn of its own, with the time the address was added. An address
+   * keeps). An address several accounts asked for takes its earliest turn, with the time of the request of that turn (on
+   * a tie the older request), so an account that asks later for an address cannot lend it an older time; one without a
+   * request is a turn of its own, with the time the address was added. So asking again moves nothing ahead, and an
+   * account's never-failed first address waits, after the derived addresses and older addresses without a request, for
+   * at most one never-failed address of every other account whose oldest never-failed address on probation was
+   * requested earlier, however many addresses they asked for; failed addresses come after, in turns per failure count.
+   * An address
    * refused as no address of this network (`error` without scripthash) is not tried again; it stays visible as an error.
    */
   probationAddresses(limit: number): Promise<WatchedAddress[]> {
