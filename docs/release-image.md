@@ -153,7 +153,10 @@ or `develop` starts one:
    tag `latest`.
 5. Branch protection (Settings > Branches or rulesets) of `main`, `staging` and `develop` against direct pushes and
    force pushes: changes only through pull requests with at least one required approval, `develop` included. `staging`
-   is updated only by `staging-from-main.yml`, so its rule must let GitHub Actions push. The limit: a workflow run's
+   is today updated only by `staging-from-main.yml`, so its rule must let GitHub Actions push. This is a deviation
+   from the rule of the DFX development and release workflow (CONTRIBUTING.md, "Branch flow and deployments: rule and
+   today's deviation"): under the rule `staging` takes changes only through the release pull request from `develop`,
+   and its rule then lets no workflow push. Until then, the limit: a workflow run's
    `GITHUB_TOKEN` acts as the GitHub Actions app, whichever workflow it is, so a rule that lets `staging-from-main.yml`
    push lets every workflow run with `contents: write` push to `staging` as well, also a workflow that a person with
    write access adds on a branch of their own and starts with `workflow_dispatch`. GitHub offers no rule that allows
