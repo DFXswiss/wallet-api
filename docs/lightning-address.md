@@ -25,17 +25,17 @@ Owner decisions, stated as given:
   edge never routes `/webhook` or a zap path. Zaps and the webhook are a possible later extension that needs a new
   decision.
 
-**Where the LNURL server stands under the rule.** The LNURL server is a separate public LNURL-pay program outside the
-wallet's data path, like the Electrum index behind the sync service. It talks to the SSP and to Breez itself: it asks
-the SSP for invoices for the wallets' identities, under its own Spark identity and the Breez API key (sections 8 and
-10). It holds no wallet key and no wallet data from wallet-api. No wallet-api endpoint and no device talks to it, and
-it reaches neither: only the sync service calls it, as its only registrar (sections 3 and 7). So rules 1 to 3 of
-[architecture-rule.md](architecture-rule.md) hold as written, for wallet-api and the passkey wallet. The sentence of
-[spark-spike.md](spark-spike.md), section 1, that only the sync service talks to the Spark operators, the SSP and
-Breez, is about the wallet's own traffic; this server's traffic is its own.
+**The LNURL server and the rule.** The LNURL server talks to the SSP and to Breez itself: it asks the SSP for invoices
+for the wallets' identities, under its own Spark identity and the Breez API key (sections 8 and 10). It holds no wallet
+key and no wallet data from wallet-api, and it reaches neither wallet-api nor the device. The sync service is the only
+caller of its `/lnurlpay` paths (sections 3 and 7); the edge is its only other caller, limited to the public GET paths
+of section 9. Rule 3 of [architecture-rule.md](architecture-rule.md) lets only the sync service reach external
+providers, and [spark-spike.md](spark-spike.md), section 1, says only the sync service talks to the SSP and Breez. The
+decided LNURL server therefore needs an exception to the rule, which only the owner can grant (F6 in section 13). This
+document does not change the rule.
 
-Two points of this list do not work exactly as stated; they are written down in section 13 (F1 and F2) and are not
-designed around.
+Three points of this list do not work exactly as stated; they are written down in section 13 (F1, F2 and F6) and are
+not designed around.
 
 ## 2. Sources and method
 
@@ -306,9 +306,9 @@ service talks to the LNURL server.**
 **The sync service's job `spark.address`**, in the style of [spark-spike.md](spark-spike.md), section 7:
 
 1. For each wallet whose SDK instance is open for a live session, read the row of the session's identity for the
-   environment's address domain. If it is `registered` under another account, move it to the session's account and
-   stop: nothing is registered again. If it is `registered` under this account, stop. Otherwise, once its
-   `next_attempt_at` is due: insert the row or take the existing one, `requested`, with the name of section 5.
+   environment's address domain. If the row belongs to another account, move it to the session's account, whatever its
+   status. If it is `registered`, stop: nothing is registered again. Otherwise, once its `next_attempt_at` is due:
+   insert the row or take the existing one, `requested`, with the name of section 5.
 2. Label the wallet's current job `address` with `job_ref` = the row and call
    `registerLightningAddress({ username: <name>, description: "Pay to <name>@<domain>" })`.
 3. The SDK asks the proxy signer for `signMessage`. The proxy checks the bytes against the row (section 4) and writes
@@ -527,6 +527,15 @@ Findings, where the decided setup does not work exactly as stated:
   the wire (`0.28.3` `breez-sdk/lnurl-models/src/lib.rs:34-41`) and the server has domain aliases; a `0.27.2` server
   requires the description. With the description always sent (section 7) both versions verify the same bytes, but
   the server should run at the sync service's pin and move with it.
+- **F6, the LNURL server under the architecture rule.** The decided self-hosted LNURL server asks the SSP for invoices
+  and holds a Breez API key (sections 8 and 10). Rule 3 of [architecture-rule.md](architecture-rule.md) lets only the
+  sync service reach external providers, and only its container may reach the outside (same document, "What the rule
+  means in practice"); [spark-spike.md](spark-spike.md), section 1, says the same for the SSP and Breez. So the
+  decision cannot work while the rule stays unchanged. Owner, choose one: amend rule 3 and that sentence to name this
+  server as a second program that may talk to the SSP and Breez, within the limits of section 1 (no wallet key, no
+  wallet-api data, no path into wallet-api or the device, the sync service the only caller of `/lnurlpay`, public
+  traffic only through the edge); or run the invoice requests through the sync service instead, which the Breez LNURL
+  server does not support as built.
 
 Open points for the owner or for a run:
 
