@@ -272,8 +272,9 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
 5. A switched-off feature is off everywhere: its routes refuse before validation, database access, and outbound
    requests (`PUT /v1/wallet/addresses` after its session check, README.md "Wallet families"), its sync jobs do not
    run, and nothing calls its client; tests cover both positions. Met for `spark` (the Spark sync runs only while it is
-   on, `src/sync/spark/spark-config.ts`) and for `evm` (there is no EVM sync); the routes of all three families are
-   tested in both positions (`test/wallet-families.spec.ts`). Deviation: the Bitcoin sync jobs start from
+   on, `src/sync/spark/spark-config.ts`) and for `evm` (there is no EVM sync); the family switch is tested in both
+   positions for routes of all three families (`test/wallet-families.spec.ts`, `test/bitcoin-family-guard.spec.ts`,
+   `test/addresses-family-guard.spec.ts`, `test/spark/spark-http.spec.ts`). Deviation: the Bitcoin sync jobs start from
    `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and do not read the `bitcoin` switch, so they
    would keep running with `bitcoin` off. Recommendation: a follow-up that starts the Bitcoin sync only while `bitcoin`
    is on, with tests of both positions. The lookups have only the off position until their sync exists, so only that
