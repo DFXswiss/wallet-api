@@ -436,9 +436,10 @@ export class BitcoinChainSync {
    * probation whose read or confirming subscription times out, and an address that fails otherwise while the server
    * answers the control request, is quarantined and counted, not a failure of the run. A confirmed address whose read or
    * subscription times out on the address connection becomes a suspect instead, with nothing booked: electrs serves its
-   * connections one request after the other, so the timeout may belong to another address's slow lookup. The probe
-   * then waits for the next run, which first decides on the suspects (`judgeSuspects`), and so do the further gap rounds
-   * of this run (a used descriptor address triggers the next run to extend its gap). The run fails, and books nothing
+   * connections one request after the other, so the timeout may belong to another address's slow lookup; the next run
+   * first decides on the suspects (`judgeSuspects`). After any timeout of a run, on either connection, the run sends no
+   * further request to the server, which may still be busy with that lookup: the probe and further gap rounds wait for
+   * the next run (a used descriptor address triggers it, so it extends its gap). The run fails, and books nothing
    * on the address it was at, when the address connection is not connected at its start, when a connection is lost
    * during a read or a subscription (the batch of the confirmed addresses, or the subscription that confirms an address
    * after its read on probation), when the server fails the control request after the read or the confirming
@@ -506,20 +507,20 @@ export class BitcoinChainSync {
     const statuses = new Map(this.notified);
     this.notified.clear();
     try {
+      // After any timeout of this run, on either connection, the run sends no further request to the server: electrs
+      // may still be busy with that lookup (it finishes it), so a probe read, a control request or a read of a further
+      // gap round behind it would time out as well and put a good address into quarantine or fail the run. The rest
+      // waits for the next run; a used descriptor address triggers it at once, so it extends the gap.
       const confirmed = await this.syncConfirmedAddresses(statuses);
       if (confirmed.timedOut || this.suspects.size > 0) {
-        // A request on the address connection timed out in this pass, or a timeout there is still undecided: the server
-        // may still be busy with that lookup (electrs finishes it), and a probe read behind it would time out and put a
-        // good address into quarantine. The probe waits for the next run, and so does a further gap round of this run,
-        // which would decide on the suspects with a control request that waits behind the same lookup; a used
-        // descriptor address has the next run extend its gap.
-        if (confirmed.used) {
-          this.trigger('addresses');
-        }
-        return false;
+        // Also while a timeout on the address connection is still undecided.
+        return this.endAfterTimeout(confirmed.used);
       }
-      const probedUsed = await this.probeAddresses();
-      return confirmed.used || probedUsed;
+      const probed = await this.probeAddresses();
+      if (probed.timedOut) {
+        return this.endAfterTimeout(confirmed.used || probed.used);
+      }
+      return confirmed.used || probed.used;
     } catch (error) {
       // An address the run synced on probation may be confirmed in the database but not subscribed yet (the run ended
       // before its subscription): the next run loads every confirmed address and subscribes the ones that are not.
@@ -532,6 +533,14 @@ export class BitcoinChainSync {
       });
       throw error;
     }
+  }
+
+  /** Ends the gap rounds of a run after a timeout; a used descriptor address has the next run extend its gap. */
+  private endAfterTimeout(used: boolean): false {
+    if (used) {
+      this.trigger('addresses');
+    }
+    return false;
   }
 
   /**
@@ -758,9 +767,10 @@ export class BitcoinChainSync {
    * on the probe connection; a timeout closes it and ends the pass, also when it reconnects meanwhile. An address that
    * syncs is confirmed and subscribed on the address connection right after its read, before the next one is read; a
    * timeout of that subscription ends the pass as well. An address that is no address of this network is marked as an
-   * error and left out; it never stops the others.
+   * error and left out; it never stops the others. Answers whether a descriptor address is used, and whether a request
+   * timed out (then the run sends no further request).
    */
-  private async probeAddresses(): Promise<boolean> {
+  private async probeAddresses(): Promise<{ used: boolean; timedOut: boolean }> {
     const rows: WatchedAddress[] = [];
     for (const row of await this.store.probationAddresses(PROBE_BATCH)) {
       if (row.scripthash === null) {
@@ -781,8 +791,8 @@ export class BitcoinChainSync {
       }
       rows.push(row);
     }
-    const { used } = await this.syncRows(rows, this.probeElectrum, 'probation');
-    return used;
+    const { used, timedOut } = await this.syncRows(rows, this.probeElectrum, 'probation');
+    return { used, timedOut };
   }
 
   /**
@@ -868,7 +878,7 @@ export class BitcoinChainSync {
         // lookup that timed out and time out as well, so the address would never be booked and would be read again on
         // every run. In a verdict the address is read alone right after the server proved idle: the timeout is its own.
         // On probation it is booked at once as well: the address is not confirmed, nothing of this run waits ahead of it
-        // (a timeout on the address connection skips the probe), and a lookup an earlier run abandoned can still be
+        // (after any timeout the run sends no further request), and a lookup an earlier run abandoned can still be
         // ahead of it, which costs it one pause. A confirmed address read on the address connection may have waited
         // behind another address's slow lookup: it is decided on a later run (`judgeSuspects`), and its payments are
         // not paused for another address's history.

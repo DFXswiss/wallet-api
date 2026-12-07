@@ -1868,6 +1868,51 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(await watched(account.address(0, 1))).toMatchObject({ status: 'synced', failed_attempts: 0 });
         expect(disconnects('chain')).toBeUndefined();
       }, 15_000);
+
+      it('never quarantines a probation address of a later gap round behind a timed-out confirming subscription', async () => {
+        await addDescriptor();
+        await connectAll();
+        mock.serial = true;
+        // The first receive address is paid, so it is used; its confirming subscription outlasts the timeout.
+        const funding = fundingTx([[account.address(0, 0), 7_000n]]);
+        addTx(funding);
+        histories.set(hashOf(0, 0), [{ tx_hash: funding.txid, height: 0 }]);
+        slowFor('blockchain.scripthash.subscribe', hashOf(0, 0));
+        const before = triggers.length;
+
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(await watched(account.address(0, 0))).toMatchObject({
+          status: 'error',
+          failed_attempts: 1,
+          last_error: 'ElectrumTimeoutError: Electrum blockchain.scripthash.subscribe timed out',
+        });
+        // Nothing was sent after the timed-out subscription, and no other address is blamed for it.
+        const timedOut = mock.calls.findIndex(
+          (call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === hashOf(0, 0),
+        );
+        expect(mock.calls.slice(timedOut + 1).filter((call) => call.method.startsWith('blockchain.scripthash'))).toEqual(
+          [],
+        );
+        expect(
+          await source.query(`SELECT "address" FROM "btc_watched_address" WHERE "status" = 'error' AND "address" <> $1`, [
+            account.address(0, 0),
+          ]),
+        ).toEqual([]);
+        expect(await watched(account.address(1, 2))).not.toMatchObject({ status: 'error' });
+        // No further gap round in this run: the used address triggered the next run, which extends the gap and reads the
+        // rest once the server is idle.
+        expect(triggers.slice(before)).toContain('addresses');
+        expect(await watched(account.address(0, GAP))).toBeUndefined();
+        await idle();
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(
+          await source.query(`SELECT "address" FROM "btc_watched_address" WHERE "status" = 'error' AND "address" <> $1`, [
+            account.address(0, 0),
+          ]),
+        ).toEqual([]);
+        expect(await watched(account.address(1, 2))).toMatchObject({ status: 'synced', failed_attempts: 0 });
+        expect(await watched(account.address(0, GAP))).toBeDefined();
+      }, 15_000);
     });
 
     describe('a confirmed address whose request timed out on the address connection', () => {
