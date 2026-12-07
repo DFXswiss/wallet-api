@@ -196,9 +196,8 @@ and today's deviation" below):
 
 ### Merging
 
-An AI agent merges a pull request into `develop` itself, and under the rule of the next section also the release pull
-request from `develop` into `staging` (today no agent merges into `staging`, see the next section), once every
-condition of this repository is met on the final head of that pull request:
+An AI agent merges a pull request into `develop` itself once every condition of this repository is met on the final
+head of that pull request:
 
 - every required check is green on that head (the checks of `wallet-api-ci.yml` listed above); a failed, cancelled, or
   missing check is not green;
@@ -209,7 +208,21 @@ condition of this repository is met on the final head of that pull request:
 - the branch rule of the base is satisfied, a required approval included: while a rule requires one, the agent merges
   only after a person has given it.
 
-It merges with one explicit merge of exactly that head, never with auto-merge, and then checks that the pull request is
+Under the rule of the next section an AI agent also merges the release pull request from `develop` into `staging`
+itself (today no agent merges into `staging`, see the next section). That pull request carries only changes that
+already passed the conditions above on `develop`. With the follow-up work of the next section the A38 guard leaves it
+out, so no review comments are written for it and the guard does not take it out of draft. Its conditions on its final
+head are:
+
+- it was opened by the release automation, and its head is `develop` of this repository;
+- every required check is green on that head;
+- GitHub reports no conflict with the base;
+- the branch rule of `staging` is satisfied, a required approval included: while a rule requires one, the agent merges
+  only after a person has given it.
+
+Once they are met, the agent marks the pull request ready for review and merges it.
+
+For both, it merges with one explicit merge of exactly that head, never with auto-merge, and then checks that the pull request is
 merged and its merge commit is on the base. If a condition cannot be met, it does not merge and reports what is
 missing. An AI agent never merges into `main`, the production branch: only the owner merges the release pull request
 into `main`.
@@ -241,8 +254,9 @@ This repository differs today. Which branch deploys which environment (`.github/
 
 The workflows publish the image tags; which server runs a tag, and with which `ENVIRONMENT`, is set outside this
 repository, so the last column names the file meant for that environment. `test/release-workflows.spec.ts` (part of
-`npm test`) pins this table: it fails when a release workflow publishes on a push to another branch or loses its
-branch check. The table follows the rule; the flow between the branches does not:
+`npm test`) pins the column "Branch" of this table: it fails when a release workflow runs on a push to another branch
+or loses its check of the publishing branch. The image tag and the start of the `stg` build by `staging-from-main.yml`
+are not tested. The table follows the rule; the flow between the branches does not:
 
 - Staging does not come before Production. Changes go from `develop` to `main` through the release pull request that
   `auto-release-pr.yaml` opens, and the statuses of `main-pr-status.yml` accept only `develop` as its head. Only after
