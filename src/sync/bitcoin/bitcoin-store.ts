@@ -402,14 +402,16 @@ export class BitcoinStore {
    * every account's second, and so on (by `first_requested_at`, which a renewed request keeps). Within a turn the
    * accounts come in the order their turn came due: the time of the request, or the account's last read on probation
    * (`btc_probe_turn`, see `takeTurn`) if that was later. So an account whose address was just read goes behind every
-   * account that waits from before, also in the next passes, and asking again moves nothing ahead. An address several
-   * accounts asked for takes the earliest turn among their requests, with the account and the time of that same
+   * account that waits from before in the lists of the next rounds, and asking again moves nothing ahead. An address
+   * several accounts asked for takes the earliest turn among their requests, with the account and the time of that same
    * request, so an account that asks later for an address cannot lend it an older time; one without a request is a turn
-   * of its own, due at the time the address was added. What this guarantees: from the time an account's never-failed
-   * first address (its oldest never-failed address on probation) is due, it waits, after the derived addresses and the
-   * addresses without a request that were due before, for at most one read of every other account whose first turn was
-   * not due later, however many addresses they asked for and over any number of passes; failed addresses come after, in
-   * turns per failure count. `turnAccountId` names the account whose turn the address is (null for a derived address or
+   * of its own, due at the time the address was added. What this guarantees: an account's never-failed first address
+   * (its oldest never-failed address on probation) waits, counted from the first probe round that starts after it is
+   * due, after the derived addresses and the addresses without a request that were due before, for at most one read of
+   * every other account whose first turn was not due later, however many addresses they asked for and over any number
+   * of rounds; failed addresses come after, in turns per failure count. A round reads the list it took at its start, so
+   * a round already underway when the address comes due first finishes that list: up to `limit` reads, possibly several
+   * of one account (when fewer accounts wait than the list holds), and at most one timeout. `turnAccountId` names the account whose turn the address is (null for a derived address or
    * one without a request). An address refused as no address of this network (`error` without scripthash) is not tried
    * again; it stays visible as an error.
    */

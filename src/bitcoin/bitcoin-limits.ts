@@ -68,12 +68,14 @@ export const REQUESTED_ADDRESSES_WINDOW_DAYS = 30;
  * this number. An account with no waiting request is not refused by it, so a flood cannot lock it out: it can add one
  * more request (up to `MAX_WALLET_ADDRESSES` addresses) at the cap. The check refuses only new addresses: requests
  * admitted before stay waiting, up to `MAX_REQUESTED_ADDRESSES_PER_ACCOUNT` per account. Accounts can be registered
- * freely, so the total is not bounded. The order on probation (`BitcoinStore.probationAddresses`) decides the wait: from
- * the time an account's never-failed first address is due (its request, or the account's last read on probation if that
- * was later), it waits, after the derived addresses of descriptors on probation (read first, not bounded across
- * accounts) and the addresses without a request that were due before, for at most one read of every other account whose
- * first turn was not due later, however many addresses they asked for and over any number of passes; failed addresses
- * come after, in turns per failure count. A
+ * freely, so the total is not bounded. The order on probation (`BitcoinStore.probationAddresses`) decides the wait: an
+ * account's never-failed first address is due at its request, or at the account's last read on probation if that was
+ * later. Counted from the first probe round that starts after that, it waits, after the derived addresses of
+ * descriptors on probation (read first, not bounded across accounts) and the addresses without a request that were due
+ * before, for at most one read of every other account whose first turn was not due later, however many addresses they
+ * asked for and over any number of rounds; failed addresses come after, in turns per failure count. A round already
+ * underway when the address comes due first finishes the list it took at its start (up to `PROBE_BATCH` reads, possibly
+ * several of one account, and at most one timeout). A
  * request counts by its own time and the address's last sync only, never by the current state of the address's row (in
  * error, for example), whether or not someone else watches the address, so the refusal does not tell. An address that
  * keeps failing counts until its request is older than the window.

@@ -192,15 +192,16 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   accounts come in the order their turn came due: the time of the request, or the account's last read on probation
   if that was later. Every address the probe reads (synced, failed, timed out, or refused) takes the turn of the
   account it was read for at once (`btc_probe_turn`), so that account goes behind every account that waits from
-  before, also in the next rounds. An address several accounts asked for takes the earliest turn among their requests,
-  with the account and the time of that same request, so an account that asks later cannot lend an address an older
-  time; an address without a request is a turn of its own, due when it was added. So asking again moves nothing
-  ahead, and from the time an account's never-failed first address (its oldest never-failed address on probation) is
-  due, it waits, after the derived addresses and the addresses without a request that were due before, for at most one
-  read of every other account whose first turn was not due later, however many addresses they asked for and over any
-  number of rounds; failed addresses come after, in turns per failure count. The first timeout closes `probe` and ends
-  the
-  round, so a run costs at most one timeout per round, whatever the number of slow addresses, and a slow read on
+  before in the lists of the next rounds. An address several accounts asked for takes the earliest turn among their
+  requests, with the account and the time of that same request, so an account that asks later cannot lend an address
+  an older time; an address without a request is a turn of its own, due when it was added. So asking again moves
+  nothing ahead, and an account's never-failed first address (its oldest never-failed address on probation) waits,
+  counted from the first round that starts after it is due, after the derived addresses and the addresses without a
+  request that were due before, for at most one read of every other account whose first turn was not due later,
+  however many addresses they asked for and over any number of rounds; failed addresses come after, in turns per
+  failure count. A round reads the list it took at its start, so a round already underway when the address comes due
+  first finishes that list: up to `PROBE_BATCH` reads, possibly several of one account (when fewer accounts wait than
+  the list holds), and at most one timeout. The first timeout closes `probe` and ends the round, so a run costs at most one timeout per round, whatever the number of slow addresses, and a slow read on
   probation never closes `addresses`. An address that syncs on probation is subscribed alone on `addresses`: the server
   taking it confirms the address (its failures are over); refusing it or not answering in time is a further failure of
   the address, so its pause doubles. That one subscription is the only request of probation on `addresses`: when the

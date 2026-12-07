@@ -5,9 +5,10 @@ import { SYNC_ROLE, requireRoleSql } from '../database/database-roles';
  * The last turn of each wallet account on probation (`btc_probe_turn`): the time the probe of the sync service last
  * read an address on that account's turn (`BitcoinStore.probationAddresses`). Within a turn the accounts are taken by
  * when their turn came due: an account's request, or its last read if that was later. So an account whose address was
- * just read goes behind the accounts that waited, in every later pass as well, and a backlog of older requests of many
- * accounts cannot hold a newer first address back for more than one read of each. Only the sync service reads and
- * writes it; the row goes with its wallet account.
+ * just read goes behind the accounts that waited in the lists of all later rounds, and from the first probe round that
+ * starts after a newer first address is due, a backlog of older requests of many accounts holds it back for at most one
+ * read of each (a round already underway first finishes the list it took at its start). Only the sync service reads
+ * and writes it; the row goes with its wallet account.
  */
 export class BtcProbeTurn1798470000000 implements MigrationInterface {
   name = 'BtcProbeTurn1798470000000';
