@@ -1,3 +1,5 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
 import { WALLET_ENVIRONMENTS } from '../src/config/environment';
 import { ENVIRONMENT_CONFIGS, EnvironmentConfig } from '../src/config/environments';
 
@@ -29,6 +31,45 @@ function keyPaths(value: Record<string, unknown>, prefix = ''): string[] {
       }
       return [`${path}: ${entry === null ? 'null' : typeof entry}`];
     });
+}
+
+const ROOT = resolve(__dirname, '..');
+const CONFIG_DIRECTORY = join(ROOT, 'src/config/environments');
+
+// The only modules that read the environment files; everything else asks them (CONTRIBUTING.md, "Feature
+// configuration", point 4).
+const ACCESSORS = ['src/config/wallet-families.ts', 'src/config/wallet-lookups.ts'];
+
+function sourceFiles(directory: string): string[] {
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      return sourceFiles(path);
+    }
+    return entry.name.endsWith('.ts') && !entry.name.endsWith('.d.ts') ? [path] : [];
+  });
+}
+
+function isInside(path: string, directory: string): boolean {
+  const rel = relative(directory, path);
+  return rel === '' || (!rel.startsWith('..') && !rel.startsWith('/'));
+}
+
+// Relative module specifiers of a file: imports, re-exports, `import()` and `require` with a literal path.
+function relativeSpecifiers(text: string): string[] {
+  const pattern = /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|^\s*import\s+)['"](\.[^'"]*)['"]/gm;
+  return [...text.matchAll(pattern)].map((match) => match[1]);
+}
+
+// The files outside src/config/environments/ that import a module inside it.
+function configReaders(files: { path: string; text: string }[]): string[] {
+  return files
+    .filter(({ path }) => !isInside(path, CONFIG_DIRECTORY))
+    .filter(({ path, text }) =>
+      relativeSpecifiers(text).some((specifier) => isInside(resolve(dirname(path), specifier), CONFIG_DIRECTORY)),
+    )
+    .map(({ path }) => relative(ROOT, path))
+    .sort();
 }
 
 describe('environment configuration files', () => {
@@ -66,5 +107,40 @@ describe('environment configuration files', () => {
       'walletLookups.ens: boolean',
     ]);
     expect(keyPaths({ walletFamilies: { bitcoin: true, spark: null } })).toContain('walletFamilies.spark: null');
+  });
+
+  it.each(WALLET_ENVIRONMENTS)('sets only boolean switches in %s', (environment) => {
+    const paths = keyPaths(ENVIRONMENT_CONFIGS[environment] as unknown as Record<string, unknown>);
+    expect(paths.length).toBeGreaterThan(0);
+    expect(paths.filter((path) => !path.endsWith(': boolean'))).toEqual([]);
+  });
+
+  it('finds a switch that is not a boolean', () => {
+    expect(keyPaths({ walletFamilies: { bitcoin: 'true' } })).toEqual(['walletFamilies.bitcoin: string']);
+  });
+
+  // Staging and Production have the same feature configuration; loc.ts is not part of this check.
+  it('sets the same switches with the same values in stg as in prd', () => {
+    expect(ENVIRONMENT_CONFIGS.stg).toEqual(ENVIRONMENT_CONFIGS.prd);
+  });
+
+  it('reads the environment files only through the accessors', () => {
+    const files = sourceFiles(join(ROOT, 'src')).map((path) => ({ path, text: readFileSync(path, 'utf8') }));
+    expect(configReaders(files)).toEqual(ACCESSORS);
+  });
+
+  it('finds every kind of import of an environment file', () => {
+    const at = (path: string, text: string) => ({ path: join(ROOT, path), text });
+    expect(
+      configReaders([
+        at('src/a.ts', "import { ENVIRONMENT_CONFIGS } from './config/environments';"),
+        at('src/b/b.ts', "export { PrdEnvironment } from '../config/environments/prd';"),
+        at('src/c.ts', "const config = require('./config/environments/dev');"),
+        at('src/d.ts', "const config = await import('./config/environments/stg');"),
+        at('src/e.ts', "import './config/environments/loc';"),
+        at('src/f.ts', "import { readWalletFamilies } from './config/wallet-families';"),
+        at('src/config/environments/prd.ts', "import { EnvironmentConfig } from './environment-config';"),
+      ]),
+    ).toEqual(['src/a.ts', 'src/b/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts']);
   });
 });
