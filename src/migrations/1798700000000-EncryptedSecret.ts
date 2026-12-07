@@ -12,8 +12,9 @@ import { API_ROLE, requireRoleSql } from '../database/database-roles';
  *   `passphrase` is reserved for the project for passkeys without PRF and refused by the routes until it exists.
  * - `btc_wallet_descriptor.encrypted_secret_id`: the descriptors of an imported seed; deleting the import deletes them
  *   and, by the existing cascade, their watched addresses.
- * - `btc_outgoing_transaction.encrypted_secret_id`: the wallet a payment spends from, recorded when it is queued (null:
- *   the passkey wallet). No foreign key: a payment of a deleted import is still sent and followed, and it stays that
+ * - `bitcoin_prepared_payment.encrypted_secret_id` and `btc_outgoing_transaction.encrypted_secret_id`: the wallet a
+ *   payment spends from, decided once from its inputs when it is prepared and copied when it is queued (null: the
+ *   passkey wallet). No foreign key: a payment of a deleted import is still sent and followed, and it stays that
  *   import's, never the passkey wallet's.
  *
  * Only byte lengths are checked here; nothing in this service can open a ciphertext or a wrapped key.
@@ -60,6 +61,7 @@ export class EncryptedSecret1798700000000 implements MigrationInterface {
     await queryRunner.query(
       `CREATE INDEX "IDX_btc_wallet_descriptor_import" ON "btc_wallet_descriptor" ("wallet_account_id", "encrypted_secret_id")`,
     );
+    await queryRunner.query(`ALTER TABLE "bitcoin_prepared_payment" ADD COLUMN "encrypted_secret_id" uuid NULL`);
     await queryRunner.query(`ALTER TABLE "btc_outgoing_transaction" ADD COLUMN "encrypted_secret_id" uuid NULL`);
     // Only `updated_at` is ever updated (it also allows the row locks of the store); slots are never updated.
     await queryRunner.query(`GRANT SELECT, INSERT, DELETE ON "encrypted_secret" TO "${API_ROLE}"`);
@@ -76,6 +78,7 @@ export class EncryptedSecret1798700000000 implements MigrationInterface {
     // Dropping the column drops its index, its foreign key, and its column grant.
     await queryRunner.query(`ALTER TABLE "btc_wallet_descriptor" DROP COLUMN IF EXISTS "encrypted_secret_id"`);
     await queryRunner.query(`ALTER TABLE "btc_outgoing_transaction" DROP COLUMN IF EXISTS "encrypted_secret_id"`);
+    await queryRunner.query(`ALTER TABLE "bitcoin_prepared_payment" DROP COLUMN IF EXISTS "encrypted_secret_id"`);
     await queryRunner.query(`DROP TABLE IF EXISTS "encrypted_secret_slot"`);
     await queryRunner.query(`DROP TABLE IF EXISTS "encrypted_secret"`);
   }

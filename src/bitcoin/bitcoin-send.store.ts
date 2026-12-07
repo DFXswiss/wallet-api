@@ -188,10 +188,20 @@ export class SpendTransaction {
   }
 
   async insertPrepared(payment: NewPrepared): Promise<PreparedRecord> {
+    // The wallet the payment spends from is decided here, once, from the selected inputs and in the spend transaction:
+    // the imported seed whose descriptor derived them, or null for the passkey wallet. Inputs of two wallets store
+    // nothing and answer 400 `AddressesOfSeveralWallets` (also when the sync service linked an address meanwhile).
     const [row] = await this.runner.query(
-      `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
-         "amount", "fee", "fee_rate", "expires_at")
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(secs => $10::double precision / 1000))
+      `WITH "wallets" AS (
+         SELECT DISTINCT "d"."encrypted_secret_id" AS "id"
+         FROM jsonb_array_elements($5::jsonb) AS "input"
+         LEFT JOIN "btc_watched_address" AS "w" ON "w"."blockchain" = $2 AND "w"."address" = "input"->>'address'
+         LEFT JOIN "btc_wallet_descriptor" AS "d" ON "d"."id" = "w"."descriptor_id")
+       INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+         "amount", "fee", "fee_rate", "expires_at", "encrypted_secret_id")
+       SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(secs => $10::double precision / 1000),
+         (SELECT "id" FROM "wallets" LIMIT 1)
+       WHERE (SELECT count(*) FROM "wallets") <= 1
        RETURNING "id", "expires_at" AS "expiresAt"`,
       [
         payment.walletAccountId,
@@ -206,6 +216,9 @@ export class SpendTransaction {
         payment.ttlMs,
       ],
     );
+    if (!row) {
+      throw walletError(400, 'AddressesOfSeveralWallets');
+    }
     return row;
   }
 
@@ -225,18 +238,13 @@ export class SpendTransaction {
    * Answers false, and changes nothing, when the prepared payment has a row already.
    */
   async queue(outgoing: NewOutgoing): Promise<boolean> {
-    // The wallet it spends from is recorded with it: the imported seed whose descriptor derived an input (prepare
-    // refuses inputs of two wallets), or null for the passkey wallet. It stays when the import is deleted later.
+    // The wallet it spends from is the one decided when it was prepared (`insertPrepared`); it stays when the import
+    // is deleted later.
     const inserted = await this.runner.query(
       `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "prepare_id", "wallet_account_id", "raw_hex",
          "inputs", "amount", "fee", "destination", "encrypted_secret_id")
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
-         (SELECT "d"."encrypted_secret_id"
-          FROM jsonb_array_elements($6::jsonb) AS "input"
-          JOIN "btc_watched_address" AS "w" ON "w"."blockchain" = $1 AND "w"."address" = "input"->>'address'
-          JOIN "btc_wallet_descriptor" AS "d" ON "d"."id" = "w"."descriptor_id"
-          WHERE "d"."encrypted_secret_id" IS NOT NULL
-          ORDER BY "d"."encrypted_secret_id" LIMIT 1))
+         (SELECT "encrypted_secret_id" FROM "bitcoin_prepared_payment" WHERE "id" = $3))
        ON CONFLICT DO NOTHING RETURNING "id"`,
       [
         outgoing.blockchain,

@@ -423,24 +423,44 @@ describe('imported seeds in the database (M-03 part B)', () => {
       await watch(first.descriptorId, 'bcrt1qfirst');
       await watch(second.descriptorId, 'bcrt1qsecond');
       const store = new BitcoinSendStore(api);
-      // Queued as submit queues it, in the spend transaction of the API role.
-      const pay = (byte: string, address: string) =>
+      const input = (address: string) => ({ txid: 'c'.repeat(64), vout: 0, value: 1, address });
+      // Prepared and then queued as prepare and submit do it, each in a spend transaction of the API role.
+      const prepare = (byte: string, ...addresses: string[]) =>
+        store.underSpendLock('BitcoinRegtest', ACCOUNT, (tx) =>
+          tx.insertPrepared({
+            walletAccountId: ACCOUNT,
+            blockchain: 'BitcoinRegtest',
+            txid: byte.repeat(64),
+            psbt: 'psbt',
+            inputs: addresses.map(input),
+            outputs: [],
+            amount: 1,
+            fee: 1,
+            feeRate: 1,
+            ttlMs: 600_000,
+          }),
+        );
+      const submit = (byte: string, prepareId: string, address: string) =>
         store.underSpendLock('BitcoinRegtest', ACCOUNT, (tx) =>
           tx.queue({
             blockchain: 'BitcoinRegtest',
             txid: byte.repeat(64),
-            prepareId: null,
+            prepareId,
             walletAccountId: ACCOUNT,
             rawHex: '00',
-            inputs: [{ txid: 'c'.repeat(64), vout: 0, value: 1, address }],
+            inputs: [input(address)],
             amount: 1,
             fee: 1,
             destination: 'x',
-          } as unknown as Parameters<typeof tx.queue>[0]),
+          }),
         );
+      const pay = async (byte: string, address: string) => submit(byte, (await prepare(byte, address)).id, address);
       await pay('a', 'bcrt1qpasskey');
       await pay('b', 'bcrt1qfirst');
-      await pay('d', 'bcrt1qsecond');
+      // Deleted between prepare and submit: the payment stays the import's.
+      const late = await prepare('d', 'bcrt1qsecond');
+      await service.remove(ACCOUNT, uuid('a', 2));
+      await submit('d', late.id, 'bcrt1qsecond');
       // An input on a given address without descriptor (the passkey wallet's addresses of earlier clients).
       await pay('e', 'bcrt1qgiven');
       const txids = async (importId: string | null) =>
@@ -448,14 +468,19 @@ describe('imported seeds in the database (M-03 part B)', () => {
       expect((await txids(null)).sort()).toEqual(['a'.repeat(64), 'e'.repeat(64)]);
       expect(await txids(uuid('a', 1))).toEqual(['b'.repeat(64)]);
       expect(await txids(uuid('a', 2))).toEqual(['d'.repeat(64)]);
-      // A deleted import's payment stays its own: it never turns into a payment of the passkey wallet.
+      // Deleted after submit: the same.
       await service.remove(ACCOUNT, uuid('a', 1));
       expect((await txids(null)).sort()).toEqual(['a'.repeat(64), 'e'.repeat(64)]);
       expect(await txids(uuid('a', 1))).toEqual(['b'.repeat(64)]);
-      // Prepare spends one wallet only.
+      // One payment spends one wallet: before the selection, and again for the selected inputs.
+      await watch(passkey.descriptorId, 'bcrt1qpasskey2');
+      await service.create(ACCOUNT, body(3));
+      const third = await chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', forms(15).wpkh, uuid('a', 3));
+      await watch(third.descriptorId, 'bcrt1qthird');
       expect(await store.spansWallets('BitcoinRegtest', ['bcrt1qpasskey', 'bcrt1qgiven'])).toBe(false);
-      expect(await store.spansWallets('BitcoinRegtest', ['bcrt1qsecond'])).toBe(false);
-      expect(await store.spansWallets('BitcoinRegtest', ['bcrt1qpasskey', 'bcrt1qsecond'])).toBe(true);
+      expect(await store.spansWallets('BitcoinRegtest', ['bcrt1qthird'])).toBe(false);
+      expect(await store.spansWallets('BitcoinRegtest', ['bcrt1qpasskey', 'bcrt1qthird'])).toBe(true);
+      expect(await failure(prepare('f', 'bcrt1qpasskey2', 'bcrt1qthird'))).toBe('400 AddressesOfSeveralWallets');
     });
 
     it('answers each wallet from its own descriptors only', async () => {
