@@ -28,6 +28,11 @@ Owner decision of 2026-12-01:
   see the Spark balance and history in its own database, exactly as it sees Bitcoin data: the wallet reads only from the
   wallet-api database.
 
+  Note (2026-12-04): the mnemonic and every private key stay on the device in plaintext. Encrypted seed copies follow
+  CONTRIBUTING.md, section "Seeds and private keys: encrypted only, never in plaintext", and
+  [encrypted-seed-storage.md](encrypted-seed-storage.md); wallet-api stores them and cannot open them, so DFX still
+  holds no key that can move funds.
+
 ## 2. Sources and method
 
 - Breez SDK Spark `0.27.2` (the version pinned in `@dfx.swiss/wallet`): repository `breez/spark-sdk`, tag `0.27.2`

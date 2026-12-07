@@ -34,7 +34,7 @@ The device holds the seed, derives an address from that seed, signs the WebAuthn
 payment. It returns the signed payment. For Bitcoin and EVM, submitting that payment belongs in this service.
 
 Spark is merged and switched off by configuration. This service does not read `WALLET_BREEZ_API_KEY`, and the seed
-never reaches this process. Spark is completed rule-conforming: the device signs, but its network traffic (preparing,
+never reaches this process in plaintext. Spark is completed rule-conforming: the device signs, but its network traffic (preparing,
 submitting, balance, history) runs through this service and the sync service, not from the device to the Spark
 operators or to Breez. This service may store the Spark address and return destination checks and prices from its
 database. LNURL and Lightning-address lookups go through this service, which answers from its database; only the sync
@@ -45,8 +45,11 @@ wallet addresses, diagnostics, and prepared Bitcoin payments (unsigned PSBT, inp
 outputs, amount, fee, txid) in a Postgres database owned by this service. A wallet session issued by this API is a
 session for Wallet API only; it is not a customer session or a token for any other service.
 
-The seed and the passkey private key never reach this process. Registration stores the COSE public key, the WebAuthn
-credential id, the user handle, backup eligibility, the backup flag, the AAGUID, and the transports.
+The seed and the passkey private key never reach this process in plaintext. Registration stores the COSE public key,
+the WebAuthn credential id, the user handle, backup eligibility, the backup flag, the AAGUID, and the transports. The
+planned storage of client-side encrypted wallet seeds (ciphertexts only, which this service cannot open) is
+[docs/encrypted-seed-storage.md](docs/encrypted-seed-storage.md); the rule is CONTRIBUTING.md, section "Seeds and
+private keys: encrypted only, never in plaintext".
 
 Buy, sell, KYC, swaps, banking, and related customer account flows are outside this repository. There are no claim,
 link, or account-merge endpoints.
@@ -427,7 +430,7 @@ ones set here. Moving CORS to the forwarding host would need a change in both re
 
 This service prepares Bitcoin payments; the device signs them. The device derives its BIP-84 addresses (P2WPKH), sends
 them with each request, signs the returned PSBT with the key of each input's address, and returns the signed payment.
-Seeds and private keys never reach this service.
+Seeds and private keys never reach this service in plaintext.
 
 Every route is `/v1/wallet/bitcoin/:blockchain/...` and belongs to the `bitcoin` wallet family: while it is off, after the
 JSON body parser (a JSON body that cannot be parsed answers 400, one over 1 MB answers 413 `PayloadTooLarge`;
