@@ -234,13 +234,15 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   for one pass. The addresses are deleted in a transaction of their own, locked in address order, and the requests of
   each account under its advisory lock, so the expiry never deadlocks with a request of wallet-api. The expiry never
   touches `btc_address_owner`: the account that asked for an address first stays its owner for prepare, also when
-  another account asks for the address after its watch row was deleted. While `MAX_WAITING_REQUESTS` (1000) requests
-  of all accounts made within 24 hours are not answered to their account yet (the address not synced after the
-  request, whatever state its row is in, so the refusal never depends on another account's watch), an account that has
-  such a request of its own gets no new address watched (409 `TooManyAddresses`), so each account may then have at
-  most one batch (up to 50 addresses) waiting. An account without one still gets its addresses, and accounts can be
-  registered freely, so the total is not bounded. An account's first address waits about ceil((A + 1) / 20) passes,
-  A being the accounts with an older request waiting, because probation takes one address per account and turn.
+  another account asks for the address after its watch row was deleted. A request waits for its first sync while it
+  was made within 24 hours and its address was not synced after it, whatever state the address's row is in, so the
+  refusal below never depends on another account's watch. wallet-api refuses new addresses (409 `TooManyAddresses`,
+  nothing written) when they would take the waiting requests of all accounts over `MAX_WAITING_REQUESTS` (1000) and
+  one of them is the account's. An account with no waiting request is not refused by it: at the cap it can add one more
+  request (up to 50 addresses). Requests admitted before stay waiting, up to the cap of 1000 per account, and accounts
+  can be registered freely, so the total is not bounded. An account's first address waits about ceil((A + 1) / 20)
+  passes, A being the accounts with an older request waiting, because probation takes one address per account and
+  turn.
 - **Requests after the last sync.** wallet-api answers an address as not synced to an account until the address was
   synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so the
   answers of `account` and `balance-history` never tell whether someone else watches it. Prepare is the exception: it

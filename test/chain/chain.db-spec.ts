@@ -506,7 +506,7 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       expect(await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address"`)).toEqual([{ n: 2 }]);
     });
 
-    it(`refuses new addresses to an account with a waiting first sync while ${MAX_WAITING_REQUESTS} requests wait`, async () => {
+    it(`refuses new addresses of an account with a waiting first sync beyond ${MAX_WAITING_REQUESTS} waiting requests`, async () => {
       await tip(100, 100);
       const [C, D] = [account.address(0, 2), account.address(0, 3)];
       // Requests of another account that wait for their first sync, one below the backlog cap.

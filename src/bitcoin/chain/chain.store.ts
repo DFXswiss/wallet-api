@@ -76,9 +76,9 @@ const ownDescriptorAddress = (address: string) => `EXISTS (
  * writes nothing when the account's new requests would take it over `cap` addresses of the blockchain requested within
  * the last `REQUESTED_ADDRESSES_WINDOW_DAYS` (counted from the last request). The count is the account's own
  * (`btc_address_request`): every address it asks for counts, whether or not another account or a descriptor has it
- * watched already; only the addresses of its own registered descriptors do not count. It also answers `undefined` for
- * new requests while `MAX_WAITING_REQUESTS` requests of all accounts wait for their first sync and the account has one
- * of them. So neither the refusal nor the
+ * watched already; only the addresses of its own registered descriptors do not count. It also answers `undefined` and
+ * writes nothing when the new requests would take the requests of all accounts waiting for their first sync over
+ * `MAX_WAITING_REQUESTS` and one of them is the account's. So neither the refusal nor the
  * status that `account` and `balance-history` answer tells whether someone else watches an address (prepare answers
  * 403 `AddressNotOwned` for an address another account owns, see `BitcoinSendStore.foreignAddresses`): an address is
  * answered `pending`, whatever its row holds,
