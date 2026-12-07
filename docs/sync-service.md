@@ -203,8 +203,9 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   refusing it or not answering in time is a further failure of the address, so its pause doubles, and a timeout ends
   the round as well. That one subscription is the only request of probation on `addresses`: when the server does not
   answer it in time, `addresses` closes like after any timeout and subscribes the confirmed addresses again when it
-  reconnects. A run that fails after an address synced on probation but before its subscription leaves it confirmed in
-  the database; the next run loads every confirmed address and subscribes the ones that are not. After any timeout of
+  reconnects. A run that fails, or ends on a timeout, after an address synced on probation but before its subscription
+  leaves it confirmed in the database; the next run loads every confirmed address and subscribes the ones that are not
+  (also one whose subscription timed out behind an earlier timeout and was not booked). After any timeout of
   a run, on `addresses` or on `probe` (a read, a subscription of the batch, a confirming subscription, a decision on a
   suspect, or a subscription of a reconnect before or during the run: a reconnect resubscribes in batches of 100 while
   a run may already go on), and while a suspect is still undecided (see "Quarantine"), the run sends no further

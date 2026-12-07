@@ -602,8 +602,14 @@ export class BitcoinChainSync {
     }
   }
 
-  /** Ends the gap rounds of a run after a timeout; a used descriptor address has the next run extend its gap. */
+  /**
+   * Ends the gap rounds of a run after a timeout; a used descriptor address has the next run extend its gap. A step the
+   * timeout skipped or did not book (a confirming subscription of an address synced on probation, a subscription that
+   * timed out behind an earlier timeout) can leave an address confirmed in the database but not subscribed: the next
+   * run loads every confirmed address and subscribes the ones that are not, as after a failed run.
+   */
   private endAfterTimeout(used: boolean): false {
+    this.loadedAll = false;
     if (used) {
       this.trigger('addresses');
     }
@@ -792,7 +798,7 @@ export class BitcoinChainSync {
   private async syncConfirmedAddresses(statuses: Map<string, string | null>): Promise<boolean> {
     await this.demoteSubscribeFailures();
     const judged = await this.judgeSuspects();
-    if (judged.cut || this.runTimedOut) {
+    if (judged.cut) {
       // A timeout (of a decision, or before it) or the connection is gone: the rest waits for the next run.
       return judged.used;
     }
@@ -809,6 +815,10 @@ export class BitcoinChainSync {
     const unsubscribed = rows
       .map((row) => row.scripthash as string)
       .filter((hash) => !this.addressElectrum.isSubscribed(hash));
+    if (this.runTimedOut) {
+      // A timeout of this run (also of a reconnect meanwhile): no batch, no read; the rest waits for the next run.
+      return judged.used;
+    }
     try {
       // A refused subscription is handled below; a lost connection throws, and the next run tries again.
       (await this.addressElectrum.subscribe(unsubscribed)).forEach((status, hash) => statuses.set(hash, status));
@@ -912,7 +922,8 @@ export class BitcoinChainSync {
         ok++;
         descriptorUsed ||= used && row.descriptorId !== null;
         // Alone and before the next read; a status that differs from the stored one is read again by the next pass. Not
-        // after a timeout of this run (the address stays unconfirmed for a later run).
+        // after a timeout of this run: the address is then confirmed in the database but not subscribed, and the next
+        // run subscribes it (`endAfterTimeout` has it load every confirmed address).
         if (
           pass === 'probation' &&
           (this.runTimedOut || (await this.confirmAddress(row.scripthash as string)) === TIMED_OUT)

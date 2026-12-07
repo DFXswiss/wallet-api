@@ -2159,18 +2159,73 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
     const reconnectTimesOut = () =>
       split.onSubscribeFailed('ee'.repeat(32), new ElectrumTimeoutError('blockchain.scripthash.subscribe'));
     /** Reports such a timeout once the probe has the answer to the history of this scripthash. */
-    const timeoutDuringHistory = (hash: string) => {
+    const timeoutDuringHistory = (hash: string, after = 'blockchain.scripthash.get_history') => {
       const request = probeConnection.request.bind(probeConnection);
       return jest
         .spyOn(probeConnection, 'request')
         .mockImplementation(async (method: string, params?: readonly unknown[]) => {
           const answer = await request(method, params);
-          if (method === 'blockchain.scripthash.get_history' && params?.[0] === hash) {
+          if (method === after && params?.[0] === hash) {
             reconnectTimesOut();
           }
           return answer;
         });
     };
+
+    describe('a timeout of a reconnect that leaves an address confirmed but not subscribed', () => {
+      const subscriptionsOf = (hash: string) =>
+        mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === hash)
+          .length;
+
+      it('subscribes an address synced on probation by a later run when the timeout came before its subscription', async () => {
+        await connectAll();
+        const address = account.address(0, 0);
+        await insertAddresses(address);
+        // The timeout is reported once the reads of the address are done, while it is being saved.
+        const spy = timeoutDuringHistory(hashOf(0, 0), 'blockchain.scripthash.listunspent');
+        try {
+          await expect(split.syncAddresses()).resolves.toBeUndefined();
+        } finally {
+          spy.mockRestore();
+        }
+        // Synced and confirmed in the database, but its confirming subscription was not sent.
+        expect(await watched(address)).toMatchObject({ status: 'synced', failed_attempts: 0 });
+        expect(subscriptionsOf(hashOf(0, 0))).toBe(0);
+        expect(addressConnection.isSubscribed(hashOf(0, 0))).toBe(false);
+        // The next run ends on the waiting timeout; the one after it subscribes every confirmed address that is not.
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(addressConnection.isSubscribed(hashOf(0, 0))).toBe(true);
+        expect(await watched(address)).toMatchObject({ status: 'synced', failed_attempts: 0 });
+      });
+
+      it('sends no batch subscription when the timeout comes while the confirmed addresses are loaded', async () => {
+        await connectAll();
+        const address = account.address(0, 0);
+        await insertAddresses(address);
+        await source.query(
+          `UPDATE "btc_watched_address" SET "scripthash" = $2, "status" = 'synced', "synced_at" = now() WHERE "address" = $1`,
+          [address, hashOf(0, 0)],
+        );
+        const requestedSinceSync = BitcoinStore.prototype.requestedSinceSync;
+        const spy = jest.spyOn(BitcoinStore.prototype, 'requestedSinceSync').mockImplementationOnce(async function (
+          this: BitcoinStore,
+          since: Date | null,
+        ) {
+          reconnectTimesOut();
+          return requestedSinceSync.call(this, since);
+        });
+        try {
+          await expect(split.syncAddresses()).resolves.toBeUndefined();
+        } finally {
+          spy.mockRestore();
+        }
+        expect(subscriptionsOf(hashOf(0, 0))).toBe(0);
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(addressConnection.isSubscribed(hashOf(0, 0))).toBe(true);
+      });
+    });
 
     describe('a timeout of a reconnect while a read on probation is on its way', () => {
       it('sends no further request for that address or another one, and books nothing', async () => {
