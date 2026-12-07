@@ -174,6 +174,8 @@ function setup(
     interruptedPublishes: jest.fn(async () => undefined),
     settleSends: jest.fn(async () => undefined),
     expireRequests: jest.fn(async () => undefined),
+    // Every package the wallets hold may still be signed, unless a test says otherwise.
+    pendingPackages: jest.fn(async (ids: string[]) => new Set(ids)),
   };
   const labels: { account: string; job: SignJob; method: string }[] = [];
   const bridge = {
@@ -1048,6 +1050,33 @@ describe('SparkWallets instance leases', () => {
     expect(store.prepareSend).not.toHaveBeenCalled();
     expect(store.failSend).not.toHaveBeenCalled();
     expect(sends.open.map((request) => request.id)).toEqual(['s1']);
+  });
+
+  // Sixth review of #82: a package the device refused held its wallet until it expired.
+  it('releases a wallet whose package the device refused before the package expires', async () => {
+    const context = pool(2, 1);
+    const { wallets, sessions, store, run } = context;
+    const [holder, victim] = sessions.map((session) => session.accountId);
+    const sends = sendTable(context);
+    let refused = false;
+    store.pendingPackages.mockImplementation(async (ids: string[]) => new Set(refused ? [] : ids));
+    await run();
+    let runs = 0;
+    while (!wallets.openAccounts.includes(victim) && runs < 720) {
+      runs++;
+      // The holder prepares a send after 100 s (its package expires after 400 s); the device refuses it at 150 s.
+      if (runs === 20) {
+        sends.open.push(sends.request('s1', holder));
+      }
+      if (runs === 30) {
+        refused = true;
+      }
+      await run();
+    }
+    // Released once the idle time after the prepare is over, long before the package would have expired (run 80).
+    expect(runs).toBeLessThanOrEqual(20 + IDLE_RUNS);
+    expect(store.prepareSend).toHaveBeenCalledTimes(1);
+    expect(store.pendingPackages).toHaveBeenCalledWith(['s1']);
   });
 
   it('holds a wallet whose prepare failed only for the idle time', async () => {

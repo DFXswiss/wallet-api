@@ -143,6 +143,19 @@ export class SparkSyncStore {
     }));
   }
 
+  /**
+   * Of the sends `ids`, those whose package may still be signed or published: prepared or signed and not expired. A
+   * package the device refused, or one that failed, expired or was published, is no longer among them.
+   */
+  async pendingPackages(ids: string[]): Promise<Set<string>> {
+    const rows = await this.db.query<{ id: string }>(
+      `SELECT "id" FROM "spark_send_request"
+       WHERE "id" = ANY($1::uuid[]) AND "status" IN ('prepared', 'signed') AND "expires_at" > now()`,
+      [ids],
+    );
+    return new Set(rows.map((row) => row.id));
+  }
+
   async finishReceive(id: string, result: { paymentRequest: string } | { errorCode: string }): Promise<void> {
     const ready = 'paymentRequest' in result;
     await this.db.query(
