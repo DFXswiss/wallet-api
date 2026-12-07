@@ -7,6 +7,7 @@ import {
   formatPrice,
   formatTime,
   groupDigits,
+  rateCents,
 } from '../../src/receipts/receipt-format';
 import { parseReceiptLanguage } from '../../src/receipts/receipt-request';
 
@@ -34,6 +35,15 @@ describe('receipt formats', () => {
     expect(formatAmount(btc(150_000n), 'en')).toBe('0.00150000 BTC');
     expect(formatAmount(btc(0n), 'de')).toBe('0.00000000 BTC');
     expect(formatAmount({ asset: { id: 'X:X', symbol: 'X', decimals: 0 }, units: 1234n }, 'en')).toBe('1,234 X');
+  });
+
+  it('values an amount with exactly the stated rate, the price rounded half up to cents', () => {
+    expect(rateCents(72_000.004)).toBe(7_200_000n);
+    expect(rateCents(72_000.125)).toBe(7_200_013n); // half up
+    expect(formatPrice(72_000.004, 'chf', 'en')).toBe('72,000.00 CHF');
+    // 100 BTC at the stated 72,000.00 CHF: 7,200,000.00 CHF, not 7,200,000.40 from the unrounded price.
+    expect(fiatCents(btc(10_000_000_000n), 72_000.004)).toBe(720_000_000n);
+    expect(fiatCents(btc(10_000_000_000n), 72_000.125)).toBe(720_001_300n);
   });
 
   it('values an amount exactly, rounded half up to cents', () => {

@@ -12,8 +12,8 @@ import type { WalletLookup } from '../wallet-lookups';
 // `walletLookups`: the LNURL, Lightning-address, and ENS lookups (src/config/wallet-lookups.ts). They are `false` until
 // the sync service resolves them (docs/sync-migration-plan.md, step 7b); the type allows nothing else.
 //
-// `walletFeatures`: one switch per wallet feature (src/config/wallet-features.ts), true = on, false = off. Like the
-// families, every environment file names every feature, and a missing or invalid value stops boot.
+// `walletFeatures`: one switch per feature that is deployed switched off until it is released
+// (src/config/wallet-features.ts), true = on, false = off. Like the families, every feature must be set.
 export interface EnvironmentConfig {
   walletFamilies: Record<WalletFamily, boolean>;
   walletLookups: Record<WalletLookup, false>;

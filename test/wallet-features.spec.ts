@@ -1,8 +1,11 @@
+import { Controller, Get, INestApplication, UseGuards } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { Test } from '@nestjs/testing';
 import { createWalletFeatures } from '../src/config/config.module';
 import { WALLET_ENVIRONMENTS, readWalletRuntimeConfig, validateEnvironment } from '../src/config/environment';
 import { ENVIRONMENT_CONFIGS } from '../src/config/environments';
-import { StgEnvironment } from '../src/config/environments/stg';
-import { WalletFeatureGuard } from '../src/config/wallet-feature.guard';
+import { PrdEnvironment } from '../src/config/environments/prd';
+import { RequireWalletFeature, WalletFeatureGuard } from '../src/config/wallet-feature.guard';
 import {
   WALLET_FEATURES,
   WalletFeatures,
@@ -10,14 +13,14 @@ import {
   parseWalletFeatureSwitches,
   readWalletFeatures,
 } from '../src/config/wallet-features';
-import { isolatedConfig, walletCode } from './bitcoin-fixtures';
+import { WalletExceptionFilter } from '../src/common/wallet-exception.filter';
 
 const BASE_ENV = {
   DATABASE_URL: 'postgres://wallet:wallet@127.0.0.1:5432/wallet',
   WALLET_SESSION_SECRET: 'a-session-secret-with-at-least-32-characters',
 };
 
-// On where it is tried out, off where customers are until it is accepted.
+// The switches each environment file must carry: on in dev and loc, off in stg and prd until released.
 const EXPECTED = {
   prd: { chainReceipts: false },
   stg: { chainReceipts: false },
@@ -26,64 +29,154 @@ const EXPECTED = {
 } as const;
 
 describe('wallet feature configuration', () => {
-  it.each(WALLET_ENVIRONMENTS)('sets every feature in %s, chainReceipts only in dev and loc', (environment) => {
-    expect(ENVIRONMENT_CONFIGS[environment].walletFeatures).toEqual(EXPECTED[environment]);
-    expect(readWalletFeatures(environment)).toEqual(EXPECTED[environment]);
-    // Not `new ConfigService(...)`: it reads process.env first, and the test runner may set ENVIRONMENT.
-    const features = createWalletFeatures(isolatedConfig({ ENVIRONMENT: environment }));
-    expect(features.isEnabled('chainReceipts')).toBe(EXPECTED[environment].chainReceipts);
-  });
-
-  it('knows exactly the features of the environment files', () => {
+  it('knows exactly the chain receipts', () => {
     expect([...WALLET_FEATURES]).toEqual(['chainReceipts']);
     expect(isWalletFeature('chainReceipts')).toBe(true);
-    expect(isWalletFeature('constructor')).toBe(false);
+    expect(isWalletFeature('__proto__')).toBe(false);
     expect(isWalletFeature(1)).toBe(false);
+  });
+
+  it.each(WALLET_ENVIRONMENTS)('sets every feature in %s', (environment) => {
+    expect(ENVIRONMENT_CONFIGS[environment].walletFeatures).toEqual(EXPECTED[environment]);
+    expect(readWalletFeatures(environment)).toEqual(EXPECTED[environment]);
+    // A stub, not `new ConfigService(...)`: ConfigService prefers process.env, where CI sets ENVIRONMENT=loc.
+    const config = { get: (key: string) => (key === 'ENVIRONMENT' ? environment : undefined) } as ConfigService;
+    const features = createWalletFeatures(config);
+    expect(features.isEnabled('chainReceipts')).toBe(EXPECTED[environment].chainReceipts);
   });
 
   it.each([
     ['a missing feature', {}, 'walletFeatures.chainReceipts must be true or false'],
     ['a string', { chainReceipts: 'true' }, 'walletFeatures.chainReceipts must be true or false'],
     ['a number', { chainReceipts: 1 }, 'walletFeatures.chainReceipts must be true or false'],
-    ['an unknown feature', { chainReceipts: false, payments: true }, 'unknown wallet features payments'],
-    ['an inherited key only', Object.create({ chainReceipts: true }), 'walletFeatures.chainReceipts must be true'],
+    ['null as value', { chainReceipts: null }, 'walletFeatures.chainReceipts must be true or false'],
+    ['an unknown feature', { chainReceipts: true, teleport: true }, 'unknown wallet features teleport'],
+    [
+      'an inherited key only',
+      Object.create({ chainReceipts: true }),
+      'walletFeatures.chainReceipts must be true or false',
+    ],
     ['an array', [true], 'walletFeatures must be an object'],
     ['null', null, 'walletFeatures must be an object'],
+    ['a boolean', true, 'walletFeatures must be an object'],
   ])('refuses %s', (_case, value, message) => {
     expect(() => parseWalletFeatureSwitches(value, 'test')).toThrow(message);
     expect(() => new WalletFeatures(value as never)).toThrow(message);
   });
 
+  it('returns a frozen copy', () => {
+    const switches = parseWalletFeatureSwitches({ chainReceipts: true }, 'test');
+    expect(Object.isFrozen(switches)).toBe(true);
+    expect(switches).toEqual({ chainReceipts: true });
+  });
+
   it('stops boot when an environment file has an invalid switch', () => {
-    const switches = StgEnvironment.walletFeatures as Record<string, unknown>;
-    switches.chainReceipts = 'yes';
+    const config = PrdEnvironment as unknown as { walletFeatures: unknown };
+    const original = config.walletFeatures;
     try {
-      expect(() => readWalletRuntimeConfig({ ...BASE_ENV, ENVIRONMENT: 'stg' })).toThrow(
-        'src/config/environments/stg.ts: walletFeatures.chainReceipts must be true or false',
+      config.walletFeatures = { chainReceipts: 'yes' };
+      expect(() => readWalletRuntimeConfig({ ...BASE_ENV, ENVIRONMENT: 'prd' })).toThrow(
+        'src/config/environments/prd.ts: walletFeatures.chainReceipts must be true or false',
       );
-      expect(() => validateEnvironment({ ...BASE_ENV, ENVIRONMENT: 'stg' })).toThrow(
+      expect(() => validateEnvironment({ ...BASE_ENV, ENVIRONMENT: 'prd' })).toThrow(
         'walletFeatures.chainReceipts must be true or false',
       );
+      config.walletFeatures = undefined;
+      expect(() => readWalletRuntimeConfig({ ...BASE_ENV, ENVIRONMENT: 'prd' })).toThrow(
+        'src/config/environments/prd.ts: walletFeatures must be an object',
+      );
     } finally {
-      switches.chainReceipts = false;
+      config.walletFeatures = original;
     }
-    expect(readWalletFeatures('stg')).toEqual({ chainReceipts: false });
+    expect(readWalletFeatures('prd')).toEqual({ chainReceipts: false });
   });
 
   it('has no configuration for an unknown environment', () => {
     expect(() => readWalletFeatures('nope' as never)).toThrow('No environment configuration for nope');
   });
+
+  it('refuses a feature that is off with 403 WalletFeatureDisabled', () => {
+    expect(() => new WalletFeatures({ chainReceipts: true }).assertEnabled('chainReceipts')).not.toThrow();
+    try {
+      new WalletFeatures({ chainReceipts: false }).assertEnabled('chainReceipts');
+      throw new Error('Expected a refusal');
+    } catch (error) {
+      expect((error as any).getStatus()).toBe(403);
+      expect((error as any).getResponse()).toEqual({
+        statusCode: 403,
+        code: 'WalletFeatureDisabled',
+        message: 'WalletFeatureDisabled',
+      });
+    }
+  });
 });
 
-describe('the wallet feature guard', () => {
-  const Guard = WalletFeatureGuard('chainReceipts');
+describe('WalletFeatureGuard over HTTP', () => {
+  const work = jest.fn(() => ({ ok: true }));
 
-  it('lets a request of a feature that is on pass', () => {
-    expect(new Guard(new WalletFeatures({ chainReceipts: true })).canActivate({} as never)).toBe(true);
+  @Controller('wallet/feature-probe')
+  @RequireWalletFeature('chainReceipts')
+  @UseGuards(WalletFeatureGuard)
+  class ProbeController {
+    @Get()
+    get() {
+      return work();
+    }
+  }
+
+  @Controller('wallet/unmarked-probe')
+  @UseGuards(WalletFeatureGuard)
+  class UnmarkedController {
+    @Get()
+    get() {
+      return work();
+    }
+  }
+
+  let app: INestApplication;
+  let baseUrl: string;
+
+  async function start(chainReceipts: boolean) {
+    await app?.close();
+    const moduleRef = await Test.createTestingModule({
+      controllers: [ProbeController, UnmarkedController],
+      providers: [WalletFeatureGuard, { provide: WalletFeatures, useValue: new WalletFeatures({ chainReceipts }) }],
+    }).compile();
+    app = moduleRef.createNestApplication({ logger: false });
+    app.setGlobalPrefix('v1');
+    app.useGlobalFilters(new WalletExceptionFilter());
+    await app.listen(0, '127.0.0.1');
+    baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
+  }
+
+  afterAll(async () => {
+    await app?.close();
   });
 
-  it('answers 403 WalletFeatureDisabled while the feature is off', () => {
-    const guard = new Guard(new WalletFeatures({ chainReceipts: false }));
-    expect(walletCode(() => guard.canActivate({} as never))).toEqual({ status: 403, code: 'WalletFeatureDisabled' });
+  it('answers 403 WalletFeatureDisabled before the route runs while the feature is off', async () => {
+    await start(false);
+    const response = await fetch(`${baseUrl}/v1/wallet/feature-probe`);
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({
+      statusCode: 403,
+      code: 'WalletFeatureDisabled',
+      message: 'WalletFeatureDisabled',
+    });
+    expect(work).not.toHaveBeenCalled();
+  });
+
+  it('lets the route run while the feature is on', async () => {
+    await start(true);
+    const response = await fetch(`${baseUrl}/v1/wallet/feature-probe`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+    expect(work).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails closed on a route without RequireWalletFeature', async () => {
+    await start(true);
+    const response = await fetch(`${baseUrl}/v1/wallet/unmarked-probe`);
+    expect(response.status).toBe(500);
+    expect(work).not.toHaveBeenCalled();
   });
 });

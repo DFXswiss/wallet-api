@@ -1,7 +1,7 @@
 import { Controller, Get, Header, Param, Query, Req, StreamableFile, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOkResponse, ApiParam, ApiProduces, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { AuthenticatedRequest, SessionGuard } from '../../auth/session.guard';
-import { WalletFeatureGuard } from '../../config/wallet-feature.guard';
+import { RequireWalletFeature, WalletFeatureGuard } from '../../config/wallet-feature.guard';
 import { PRICE_CURRENCIES } from '../../prices/price-periods';
 import { RECEIPT_LANGUAGES } from '../../receipts/receipt-document';
 import { BitcoinFamilyGuard } from '../bitcoin-family.guard';
@@ -15,7 +15,8 @@ import { ReceiptLimiter } from './receipt-limiter';
 // stored by a cache.
 @ApiTags('bitcoin')
 @ApiBearerAuth()
-@UseGuards(BitcoinFamilyGuard, WalletFeatureGuard('chainReceipts'), SessionGuard)
+@RequireWalletFeature('chainReceipts')
+@UseGuards(BitcoinFamilyGuard, WalletFeatureGuard, SessionGuard)
 @Controller('wallet/bitcoin/:blockchain')
 export class BitcoinReceiptController {
   constructor(

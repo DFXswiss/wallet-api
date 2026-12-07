@@ -73,16 +73,21 @@ export function buildChainReceipt(input: ChainReceiptInput): ReceiptDocument {
   const confirmed = transaction.blockHeight !== null;
   const net = received - sent;
 
+  const parsed = parseRawTransaction(Buffer.from(transaction.rawHex, 'hex'), Number.MAX_SAFE_INTEGER);
+  const outputTotal = parsed.outputs.reduce((sum, output) => sum + output.value, 0n);
+  // The fee is the wallet's when it funded every input: what its addresses sent is the whole input total, the outputs
+  // plus the fee. The recipients of an outgoing transaction are listed only then. Otherwise (other wallets funded
+  // inputs too), or while the fee is not known, the receipt lists the wallet's own part only: what each of its
+  // addresses sent and received, without recipients and without the fee, which is not the wallet's alone.
+  const walletFee =
+    transaction.fee !== null && BigInt(sent) === outputTotal + BigInt(transaction.fee) ? transaction.fee : null;
+  const ownPartOnly = direction === 'outgoing' && walletFee === null;
+
   const lines: ReceiptLine[] = [];
-  if (direction === 'incoming') {
-    for (const row of input.addresses.filter((each) => each.received > 0)) {
-      lines.push({ label: 'line.received', detail: row.address, direction: 'credit', amount: amount(row.received) });
-    }
-  } else if (direction === 'self') {
+  if (direction === 'self') {
     lines.push({ label: 'line.transferred', direction: 'neutral', amount: amount(received) });
-  } else {
+  } else if (direction === 'outgoing' && !ownPartOnly) {
     const own = new Set(input.addresses.map((row) => row.address));
-    const parsed = parseRawTransaction(Buffer.from(transaction.rawHex, 'hex'), Number.MAX_SAFE_INTEGER);
     const recipients = parsed.outputs
       .map((output) => ({ destination: outputDestination(output.script, input.params), value: output.value }))
       .filter((output) => !own.has(output.destination));
@@ -99,9 +104,17 @@ export function buildChainReceipt(input: ChainReceiptInput): ReceiptDocument {
       const total = rest.reduce((sum, output) => sum + output.value, 0n);
       lines.push({ label: 'line.otherRecipients', direction: 'debit', amount: amount(total) });
     }
+  } else {
+    // Incoming, or the wallet's own part of a transaction it did not fund alone.
+    for (const row of input.addresses.filter((each) => each.sent > 0)) {
+      lines.push({ label: 'line.sentFrom', detail: row.address, direction: 'debit', amount: amount(row.sent) });
+    }
+    for (const row of input.addresses.filter((each) => each.received > 0)) {
+      lines.push({ label: 'line.received', detail: row.address, direction: 'credit', amount: amount(row.received) });
+    }
   }
-  if (direction !== 'incoming' && transaction.fee !== null) {
-    lines.push({ label: 'line.networkFee', direction: 'debit', amount: amount(transaction.fee) });
+  if (direction !== 'incoming' && walletFee !== null) {
+    lines.push({ label: 'line.networkFee', direction: 'debit', amount: amount(walletFee) });
   }
   const total: ReceiptLine = {
     label: 'line.netChange',
@@ -174,6 +187,7 @@ export function buildChainReceipt(input: ChainReceiptInput): ReceiptDocument {
     references: [{ title: 'section.chainTransaction', fields: chainFields }],
     notes: [
       'note.ownView',
+      ...(ownPartOnly ? ['note.ownPartOnly' as const] : []),
       ...(confirmed ? [] : ['note.pending' as const]),
       ...(input.testNetwork ? ['note.testNetwork' as const] : []),
       'note.records',

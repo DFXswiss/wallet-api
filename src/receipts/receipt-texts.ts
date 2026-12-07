@@ -42,6 +42,7 @@ const EN = {
 
   'line.received': 'Received',
   'line.sentTo': 'Sent to',
+  'line.sentFrom': 'Sent from',
   'line.otherRecipients': 'Further recipients (combined)',
   'line.transferred': 'Transferred between own addresses',
   'line.networkFee': 'Network fee',
@@ -61,6 +62,8 @@ const EN = {
     'Amounts are stated from the point of view of this wallet: a credit increases, a debit decreases its balance.',
   'note.records':
     'Generated from the records of the wallet service. Fiat values are the amounts multiplied by the stated exchange rate, rounded to two decimals.',
+  'note.ownPartOnly':
+    'This wallet did not fund every input of the transaction, or its fee is not known yet: listed is only what the addresses of this wallet sent and received, without recipients and network fee.',
   'note.pending': 'The transaction is not confirmed yet. Until it is in a block it can still be replaced or dropped.',
   'note.testNetwork': 'Test network: its coins have no market value.',
 
@@ -108,6 +111,7 @@ const DE: Catalog = {
 
   'line.received': 'Erhalten',
   'line.sentTo': 'Gesendet an',
+  'line.sentFrom': 'Gesendet von',
   'line.otherRecipients': 'Weitere Empfänger (zusammengefasst)',
   'line.transferred': 'Übertragen zwischen eigenen Adressen',
   'line.networkFee': 'Netzwerkgebühr',
@@ -127,6 +131,8 @@ const DE: Catalog = {
   'note.ownView': 'Beträge aus Sicht dieser Wallet: Eine Gutschrift erhöht, eine Belastung verringert ihr Guthaben.',
   'note.records':
     'Erstellt aus den Daten des Wallet-Dienstes. Fiat-Werte sind die Beträge mal dem angegebenen Wechselkurs, auf zwei Stellen gerundet.',
+  'note.ownPartOnly':
+    'Diese Wallet hat nicht alle Eingänge der Transaktion finanziert, oder ihre Gebühr ist noch nicht bekannt: Aufgeführt ist nur, was die Adressen dieser Wallet gesendet und erhalten haben, ohne Empfänger und Netzwerkgebühr.',
   'note.pending':
     'Die Transaktion ist noch nicht bestätigt. Bis sie in einem Block ist, kann sie noch ersetzt oder verworfen werden.',
   'note.testNetwork': 'Testnetzwerk: Seine Coins haben keinen Marktwert.',
@@ -171,6 +177,7 @@ const FR: Catalog = {
 
   'line.received': 'Reçu',
   'line.sentTo': 'Envoyé à',
+  'line.sentFrom': 'Envoyé depuis',
   'line.otherRecipients': 'Autres destinataires (regroupés)',
   'line.transferred': 'Transféré entre ses propres adresses',
   'line.networkFee': 'Frais de réseau',
@@ -189,6 +196,8 @@ const FR: Catalog = {
   'note.ownView': 'Montants du point de vue de ce portefeuille : un crédit augmente, un débit diminue son solde.',
   'note.records':
     'Établi à partir des données du service du portefeuille. Les valeurs fiduciaires sont les montants multipliés par le taux de change indiqué, arrondis à deux décimales.',
+  'note.ownPartOnly':
+    "Ce portefeuille n'a pas financé toutes les entrées de la transaction, ou ses frais ne sont pas encore connus : seuls figurent les montants envoyés et reçus par les adresses de ce portefeuille, sans destinataires ni frais de réseau.",
   'note.pending':
     "La transaction n'est pas encore confirmée. Tant qu'elle n'est pas dans un bloc, elle peut encore être remplacée ou abandonnée.",
   'note.testNetwork': "Réseau de test : ses coins n'ont pas de valeur marchande.",
@@ -233,6 +242,7 @@ const IT: Catalog = {
 
   'line.received': 'Ricevuto',
   'line.sentTo': 'Inviato a',
+  'line.sentFrom': 'Inviato da',
   'line.otherRecipients': 'Altri destinatari (riuniti)',
   'line.transferred': 'Trasferito tra indirizzi propri',
   'line.networkFee': 'Commissione di rete',
@@ -251,6 +261,8 @@ const IT: Catalog = {
   'note.ownView': 'Importi dal punto di vista di questo wallet: un accredito aumenta, un addebito riduce il suo saldo.',
   'note.records':
     'Generata dai dati del servizio del wallet. I valori fiat sono gli importi moltiplicati per il tasso di cambio indicato, arrotondati a due decimali.',
+  'note.ownPartOnly':
+    'Questo wallet non ha finanziato tutti gli input della transazione, oppure la sua commissione non è ancora nota: è indicato solo ciò che gli indirizzi di questo wallet hanno inviato e ricevuto, senza destinatari né commissione di rete.',
   'note.pending':
     'La transazione non è ancora confermata. Finché non è in un blocco può ancora essere sostituita o scartata.',
   'note.testNetwork': 'Rete di test: i suoi coin non hanno valore di mercato.',

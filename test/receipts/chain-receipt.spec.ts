@@ -147,16 +147,53 @@ describe('the receipt of a chain transaction', () => {
     expect(document.overview[2].value).toEqual({ kind: 'text', text: 'BitcoinTestnet4:BTC' });
   });
 
-  it('leaves out the confirmations while the tip is not stored, and the fee while it is not known', () => {
-    const document = buildChainReceipt(
-      sampleInput({ tipHeight: null, transaction: { ...sampleInput().transaction, fee: null } }),
-    );
+  it('leaves out the confirmations while the tip is not stored', () => {
+    const document = buildChainReceipt(sampleInput({ tipHeight: null }));
     expect(document.references[0].fields.map((field) => field.label)).toEqual([
       'field.transactionId',
       'field.blockHeight',
       'field.blockHash',
     ]);
-    expect(document.lines.map((entry) => entry.label)).toEqual(['line.sentTo']);
+  });
+
+  it('lists only the wallet’s own part of an outgoing transaction while its fee is not known', () => {
+    // Without the fee the receipt cannot tell that the wallet funded every input.
+    const document = buildChainReceipt(sampleInput({ transaction: { ...sampleInput().transaction, fee: null } }));
+    expect(document.lines).toEqual([
+      line('line.sentFrom', 'debit', 150_000, OWN_RECEIVE),
+      line('line.received', 'credit', 29_000, OWN_CHANGE),
+    ]);
+    expect(document.total).toEqual(line('line.netChange', 'debit', 121_000));
+    expect(document.notes).toEqual(['note.ownView', 'note.ownPartOnly', 'note.records']);
+  });
+
+  it('lists only the wallet’s own part of a transaction it partly funded: no recipients, no fee', () => {
+    // OUTGOING_RAW pays 149,000 sats with a fee of 1,000, so its inputs are 150,000; the wallet spent 100,000 of them
+    // and another wallet the rest.
+    const document = buildChainReceipt(
+      sampleInput({
+        addresses: [
+          { address: OWN_RECEIVE, received: 0, sent: 100_000 },
+          { address: OWN_CHANGE, received: 29_000, sent: 0 },
+        ],
+      }),
+    );
+    expect(document.overview[3]).toEqual({ label: 'field.type', value: { kind: 'label', key: 'type.outgoing' } });
+    expect(document.lines).toEqual([
+      line('line.sentFrom', 'debit', 100_000, OWN_RECEIVE),
+      line('line.received', 'credit', 29_000, OWN_CHANGE),
+    ]);
+    expect(document.lines.some((entry) => entry.label === 'line.sentTo' || entry.label === 'line.networkFee')).toBe(
+      false,
+    );
+    expect(document.total).toEqual(line('line.netChange', 'debit', 71_000));
+    expect(document.notes).toEqual(['note.ownView', 'note.ownPartOnly', 'note.records']);
+  });
+
+  it('lists recipients and the fee when the wallet funded every input, without the own-part note', () => {
+    const document = buildChainReceipt(sampleInput());
+    expect(document.lines.map((entry) => entry.label)).toEqual(['line.sentTo', 'line.networkFee']);
+    expect(document.notes).not.toContain('note.ownPartOnly');
   });
 
   it('lists 20 recipients one by one and the rest as one line, and names outputs without an address', () => {
@@ -170,8 +207,9 @@ describe('the receipt of a chain transaction', () => {
     const document = buildChainReceipt(
       sampleInput({
         transaction: { ...sampleInput().transaction, rawHex: raw, fee: 10 },
+        // The wallet funded every input: the outputs (23,365 sats) plus the fee.
         addresses: [
-          { address: OWN_RECEIVE, received: 0, sent: 1_000_000 },
+          { address: OWN_RECEIVE, received: 0, sent: 23_375 },
           { address: OWN_CHANGE, received: 100, sent: 0 },
         ],
       }),
@@ -201,5 +239,9 @@ describe('the receipt of a chain transaction', () => {
       }),
     );
     expect(document.total).toEqual(line('line.netChange', 'neutral', 0));
+    expect(document.lines).toEqual([
+      line('line.sentFrom', 'debit', 29_000, OWN_RECEIVE),
+      line('line.received', 'credit', 29_000, OWN_CHANGE),
+    ]);
   });
 });

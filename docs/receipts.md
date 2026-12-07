@@ -26,9 +26,17 @@ other kinds (a buy, a sell, a swap, a fiat deposit, a bank payout) reuse the doc
   it, `<network id>:<symbol>`, the symbol, and the decimals). The renderer prints all decimals.
 - A value is `text` (printed as it is, `monospace` for ids and addresses), `label` (a key of the catalog), `time`
   (printed in UTC), `integer`, or `amount`.
-- The renderer computes every fiat value from the amount and the one rate of the valuation, in whole numbers, rounded
-  half up to cents. A builder never passes a fiat value and never an estimated rate: without a stored price for the time
-  of the transaction it gives `missing` with its reason, and the receipt says so.
+- The renderer rounds the stored price of the valuation half up to cents, prints that rate, and computes every fiat
+  value from the amount and exactly the printed rate, in whole numbers, rounded half up to cents: each value is the
+  amount times the stated rate. A builder never passes a fiat value and never an estimated rate: without a stored price
+  for the time of the transaction it gives `missing` with its reason, and the receipt says so.
+- The price comes from the finest stored series that has one near the time of the transaction. The finer series cover
+  only the recent past (the sync service replaces each series with its latest window), so a receipt of the same transaction issued later can state another rate (and its time)
+  once the finer points have rolled off.
+- The chain receipt lists the recipients of an outgoing transaction and its network fee only when the wallet funded
+  every input (what the wallet's addresses sent equals the outputs plus the fee). Otherwise (a transaction several
+  wallets funded together) it lists what each wallet address sent and received, leaves out the recipients and the fee,
+  which are not the wallet's alone, and says so in a note; the net change is the wallet's in either case.
 - Labels are keys of the text catalog (`src/receipts/receipt-texts.ts`), one catalog per language (`de`, `en`, `fr`,
   `it`; English when none is asked for). English defines the keys and every other catalog must name each of them. A
   new kind adds its keys to all four catalogs. Every text must be drawable with the PDF standard fonts (Windows-1252),

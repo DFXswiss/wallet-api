@@ -1,19 +1,30 @@
-import { CanActivate, Inject, Injectable, Type, mixin } from '@nestjs/common';
+import { CanActivate, ExecutionContext, Injectable, SetMetadata } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
 import { WalletFeature, WalletFeatures } from './wallet-features';
 
-// The switch of one wallet feature for the routes of that feature: `@UseGuards(..., WalletFeatureGuard('name'), ...)`.
-// While the feature is off the route answers 403 `WalletFeatureDisabled`. Placed after the family guard of the route
-// (a family that is off still answers 403 `WalletFamilyDisabled`) and before the SessionGuard, so nothing is looked
-// up, validated, or read while the feature is off.
-export function WalletFeatureGuard(feature: WalletFeature): Type<CanActivate> {
-  @Injectable()
-  class FeatureGuard implements CanActivate {
-    constructor(@Inject(WalletFeatures) private readonly features: WalletFeatures) {}
+const WALLET_FEATURE = 'walletFeature';
 
-    canActivate(): true {
-      this.features.assertEnabled(feature);
-      return true;
+// Names the feature a controller or route belongs to; WalletFeatureGuard refuses it while the feature is off.
+export const RequireWalletFeature = (feature: WalletFeature) => SetMetadata(WALLET_FEATURE, feature);
+
+// Refuses a route of a feature that is off with 403 `WalletFeatureDisabled`, before the session, validation, and the
+// route's own work. A route under this guard without RequireWalletFeature is a programming error and fails closed.
+@Injectable()
+export class WalletFeatureGuard implements CanActivate {
+  constructor(
+    private readonly features: WalletFeatures,
+    private readonly reflector: Reflector,
+  ) {}
+
+  canActivate(context: ExecutionContext): true {
+    const feature = this.reflector.getAllAndOverride<WalletFeature | undefined>(WALLET_FEATURE, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    if (!feature) {
+      throw new Error('WalletFeatureGuard needs RequireWalletFeature on the route or its controller');
     }
+    this.features.assertEnabled(feature);
+    return true;
   }
-  return mixin(FeatureGuard);
 }

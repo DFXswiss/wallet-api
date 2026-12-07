@@ -150,14 +150,14 @@ the sync service resolves them through `external_lookup` (step 7b). Until then e
 stay in the database and are listed again when their family is switched on. `GET /v1/wallet/prices`,
 `GET /v1/wallet/prices/btc/history`, and `GET /v1/wallet/lists/:id` do not belong to a family.
 
-### Wallet features
+### Features
 
-Features of the wallet that are deployed before they are offered are switched per environment as well: each
-environment file sets `walletFeatures` (src/config/wallet-features.ts), one switch per feature, `true` (on) or `false`
-(off). A missing switch, a value other than `true` or `false`, or an unknown feature stops boot, as for the families.
-While a feature is off, its routes answer 403 `WalletFeatureDisabled`, after the family check of the route (a family that
-is off still answers 403 `WalletFamilyDisabled`) and before the session check, any validation, and any database access;
-everything else behaves as without the feature.
+A feature that is deployed before it is released has a switch of its own in each environment file,
+`walletFeatures` (src/config/wallet-features.ts). Every file must set every feature to `true` or `false`; a missing
+switch, another value, or an unknown feature stops boot. While a feature is off, its routes answer 403
+`WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
+else behaves as without the feature. `GET /v1/wallet/config` does not list the features. A route of a family checks
+the family first: while the family is off it answers 403 `WalletFamilyDisabled`.
 
 | Environment (`ENVIRONMENT`) | `chainReceipts` |
 | --------------------------- | --------------- |
@@ -661,12 +661,13 @@ Errors:
 ### `GET transactions/:txid/receipt`
 
 The PDF receipt of one transaction of the wallet, for download from the transaction detail. Behind the wallet feature
-`chainReceipts` (section "Wallet features"): while it is off the route answers 403 `WalletFeatureDisabled`. Request:
+`chainReceipts` (section "Features"): while it is off the route answers 403 `WalletFeatureDisabled`. Request:
 `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt?currency=chf|eur|usd&language=de|en|fr|it` with the
 wallet session. `currency` is required; `language` is optional, English without it. Nothing else of the request is
 read: no other query parameter, header, or body reaches the receipt, and the route needs no key, seed, or password of
-the wallet and accepts none (a transaction id is 64 hex digits, so a key, an extended key, or a mnemonic in its place
-answers 400 before anything is read).
+the wallet and accepts none. `:txid` must be 64 hex digits: a WIF key, an extended key, or a mnemonic in its place
+answers 400 before anything is read; any 64-hex value is only ever looked up as a transaction id of the account, never
+read as a key.
 
 Response 200: `application/pdf`, `Content-Disposition: attachment; filename="transaction-receipt-<blockchain>-<first
 16 digits of the txid>-<language>.pdf"`, `Cache-Control: no-store`. The PDF is rendered in this process from the rows
@@ -681,15 +682,18 @@ of the database only, read in one read-only snapshot: the transaction (`btc_tran
   addresses, as `direction` of `account`), and the block time;
 - the amounts from the wallet's point of view, in BTC with all 8 decimals: for an incoming payment what each wallet
   address received; for an outgoing one each output to another wallet (at most 20 one by one, the rest as one line;
-  an output without an address as `OP_RETURN` or its script) and the network fee; for a transfer between own
+  an output without an address as `OP_RETURN` or its script) and the network fee, but only when the wallet funded
+  every input (what its addresses sent is the outputs plus the fee); otherwise, or while the fee is not known, what
+  each wallet address sent and received, without recipients and fee, with a note saying so; for a transfer between own
   addresses the amount moved and the fee; then the net change of the wallet. Each line with its fiat value in
   `currency`;
 - the valuation: the exchange rate and the time of the price it uses: the stored price nearest to the block time from
   the finest series of `price_point` that has one within one step of that series (10 minutes for `1d`, an hour for
   `1w` and `1m`, a day for `1y` and `all`). Without such a price the receipt states no fiat value and says why; it never
   estimates one. A pending transaction, a confirmed one whose block time is not known yet, and a transaction on
-  `BitcoinTestnet4` or `BitcoinRegtest` (no market value) get no fiat value either, each with its reason. Fiat values
-  are the amounts times the rate, rounded half up to cents;
+  `BitcoinTestnet4` or `BitcoinRegtest` (no market value) get no fiat value either, each with its reason. The rate is
+  the stored price rounded half up to cents, and fiat values are the amounts times exactly that rate, rounded half up
+  to cents;
 - the chain transaction: its id, block, block hash, and confirmations.
 
 The transaction must be one of the wallet account's addresses on that blockchain: an address of one of its registered

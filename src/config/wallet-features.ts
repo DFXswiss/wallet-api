@@ -1,13 +1,13 @@
-import type { HttpException } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
 import type { WalletEnvironment } from './environment';
 import { ENVIRONMENT_CONFIGS } from './environments';
 
-// The wallet features that are switched per environment next to the families and lookups. Each one is a boolean in
-// every environment file (src/config/environments/<env>.ts); a feature that is off answers 403
-// `WalletFeatureDisabled` on its routes (WalletFeatureGuard) and leaves everything else as it is.
+// The features of wallet-api that are deployed switched off until they are released, one boolean switch each:
 // - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
-//   transaction of the wallet.
+//   transaction of the wallet (README.md, "GET transactions/:txid/receipt").
+//
+// Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key stops
+// boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work (WalletFeatureGuard).
 export const WALLET_FEATURES = ['chainReceipts'] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];
@@ -61,15 +61,10 @@ export class WalletFeatures {
     return this.switches[feature] === true;
   }
 
-  // Refuses a request of a feature that is off: 403 `WalletFeatureDisabled`. Callers place it before any validation,
-  // lookup, or database access.
+  // Refuses a request of a feature that is off with 403 `WalletFeatureDisabled`.
   assertEnabled(feature: WalletFeature): void {
     if (!this.isEnabled(feature)) {
-      throw WalletFeatures.disabled();
+      throw walletError(403, 'WalletFeatureDisabled');
     }
-  }
-
-  static disabled(): HttpException {
-    return walletError(403, 'WalletFeatureDisabled');
   }
 }

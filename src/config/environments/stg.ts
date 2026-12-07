@@ -13,7 +13,7 @@ export const StgEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
-  // Wallet features (src/config/wallet-features.ts): on in dev and loc, off in stg and prd (403 WalletFeatureDisabled).
+  // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
   walletFeatures: {
     chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
   },

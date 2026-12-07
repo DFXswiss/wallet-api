@@ -79,23 +79,27 @@ export function formatCents(cents: bigint, currency: string, language: ReceiptLa
   return `${joinParts(whole, fraction, language)} ${currency.toUpperCase()}`;
 }
 
-/** Decimal places of a price kept for the valuation; the stored prices have fewer. */
-const PRICE_SCALE = 1_000_000n;
+/**
+ * The rate of a receipt: the stored price of one whole unit, rounded half up to cents. The receipt prints this rate and
+ * computes every fiat value with it, so each value is the amount times the stated rate.
+ */
+export function rateCents(price: number): bigint {
+  return BigInt(Math.round(price * 100));
+}
 
 /**
- * The value of a non-negative amount at `price` (one whole unit in fiat) in cents, rounded half up. Computed in whole
- * numbers: the price is taken to 6 decimals, so the value is exact for any amount.
+ * The value of a non-negative amount at the rate of `price` (one whole unit in fiat, taken as `rateCents`) in cents,
+ * rounded half up. Computed in whole numbers, so the value is exact for any amount.
  */
 export function fiatCents(amount: ReceiptAmount, price: number): bigint {
-  const scaledPrice = BigInt(Math.round(price * Number(PRICE_SCALE)));
-  const numerator = amount.units * scaledPrice * 100n;
-  const denominator = 10n ** BigInt(amount.asset.decimals) * PRICE_SCALE;
+  const numerator = amount.units * rateCents(price);
+  const denominator = 10n ** BigInt(amount.asset.decimals);
   return (numerator * 2n + denominator) / (2n * denominator);
 }
 
-/** A price of one whole unit, rounded to cents: `72'000.00 CHF`. */
+/** The rate of `price` as the receipt states it, in cents: `72'000.50 CHF`. */
 export function formatPrice(price: number, currency: string, language: ReceiptLanguage): string {
-  return formatCents(BigInt(Math.round(price * 100)), currency, language);
+  return formatCents(rateCents(price), currency, language);
 }
 
 const pad = (value: number) => String(value).padStart(2, '0');

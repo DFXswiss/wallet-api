@@ -12,6 +12,7 @@ import { RECEIPT_REQUESTS_PER_WINDOW, ReceiptLimiter } from '../../src/bitcoin/r
 import { walletError } from '../../src/common/wallet-error';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../../src/config/wallet-families';
+import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { isolatedConfig } from '../bitcoin-fixtures';
 import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
@@ -67,6 +68,7 @@ async function launch(options: {
       ReceiptLimiter,
       SessionGuard,
       BitcoinFamilyGuard,
+      WalletFeatureGuard,
     ],
   }).compile();
   const app = moduleRef.createNestApplication({ bodyParser: false });
