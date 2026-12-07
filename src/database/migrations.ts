@@ -13,6 +13,9 @@ import { WatchedAddressQuarantine1798347261537 } from '../migrations/17983472615
 import { PasskeyChallengeSessionKey1798356420000 } from '../migrations/1798356420000-PasskeyChallengeSessionKey';
 import { SparkIdentityProof1798360000000 } from '../migrations/1798360000000-SparkIdentityProof';
 import { BtcAddressRequest1798450000000 } from '../migrations/1798450000000-BtcAddressRequest';
+import { ProvenAddressOwner1798480000000 } from '../migrations/1798480000000-ProvenAddressOwner';
+import { BtcProbeTurn1798490000000 } from '../migrations/1798490000000-BtcProbeTurn';
+import { PasskeyCeremonyBegin1798720000000 } from '../migrations/1798720000000-PasskeyCeremonyBegin';
 import { EncryptedSecret1798700000000 } from '../migrations/1798700000000-EncryptedSecret';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
@@ -32,5 +35,8 @@ export const WALLET_MIGRATIONS = [
   PasskeyChallengeSessionKey1798356420000,
   SparkIdentityProof1798360000000,
   BtcAddressRequest1798450000000,
+  ProvenAddressOwner1798480000000,
+  BtcProbeTurn1798490000000,
+  PasskeyCeremonyBegin1798720000000,
   EncryptedSecret1798700000000,
 ];

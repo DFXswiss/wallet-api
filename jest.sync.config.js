@@ -39,6 +39,8 @@ module.exports = {
     'src/migrations/1798305800000-OutgoingPerPrepare.ts',
     'src/migrations/1798347261537-WatchedAddressQuarantine.ts',
     'src/migrations/1798450000000-BtcAddressRequest.ts',
+    'src/migrations/1798480000000-ProvenAddressOwner.ts',
+    'src/migrations/1798490000000-BtcProbeTurn.ts',
     // M-03 part B: the encrypted secrets (endpoint side).
     'src/migrations/1798700000000-EncryptedSecret.ts',
     'src/encrypted-secret/**/*.ts',

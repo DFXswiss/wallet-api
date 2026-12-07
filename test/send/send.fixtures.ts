@@ -56,7 +56,7 @@ export class MemorySendStore {
   readonly prepared = new Map<string, MemoryPrepared>();
   /** Outgoing rows by an id of their own; several rows may have one txid. */
   readonly outbox = new Map<string, MemoryOutgoing>();
-  /** Addresses that belong to a wallet account (by descriptor or first request); others belong to the caller. */
+  /** Addresses that belong to a wallet account (by descriptor or a verified submit); others belong to the caller. */
   readonly owners = new Map<string, string>();
   readonly notifications: string[] = [];
   readonly locks: Array<[string, string | null]> = [];
@@ -231,6 +231,15 @@ class MemorySpendTransaction {
 
   countLive(walletAccountId: string): Promise<number> {
     return this.store.countLive(walletAccountId);
+  }
+
+  /** Like the SQL: an address without owner becomes the account's; an owner is never replaced. */
+  async claimOwnership(walletAccountId: string, addresses: readonly string[]): Promise<void> {
+    for (const address of addresses) {
+      if (!this.store.owners.has(address)) {
+        this.store.owners.set(address, walletAccountId);
+      }
+    }
   }
 
   async sweepExpired(): Promise<void> {

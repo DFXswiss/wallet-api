@@ -20,6 +20,12 @@ export type ElectrumHandlers = {
    * is no longer watched, on this connection or after a reconnect, until `subscribe` names it again.
    */
   onSubscribeFailed(scripthash: string, error: Error): void;
+  /**
+   * A request of this connection that the server did not answer in time (it closed the connection), before its caller
+   * learns of it: every request, also the handshake of a connect, a resubscription, a ping, and an unsubscribe, whose
+   * answers nobody waits for.
+   */
+  onTimeout?(method: string, params: readonly unknown[]): void;
 };
 
 /**
@@ -45,6 +51,9 @@ export const DEFAULT_ELECTRUM_OPTIONS: ElectrumConnectionOptions = {
 /** How many subscriptions are sent at once after a reconnect. */
 export const RESUBSCRIBE_BATCH = 100;
 
+/** A stop check that never stops: a reconnect resubscribes every wanted scripthash. */
+const NEVER = (): boolean => false;
+
 export const CLIENT_NAME = 'wallet-sync';
 export const PROTOCOL_VERSION = '1.4';
 
@@ -62,6 +71,7 @@ export const PROTOCOL_VERSION = '1.4';
 export class ElectrumConnection {
   private client: ElectrumClient | undefined;
   private connecting = false;
+  private resubscribingNow = false;
   private stopped = true;
   private backoffMs: number;
   private reconnectTimer: NodeJS.Timeout | undefined;
@@ -90,6 +100,15 @@ export class ElectrumConnection {
 
   get connected(): boolean {
     return this.client !== undefined;
+  }
+
+  /**
+   * Whether a connect is still subscribing every wanted scripthash again (in batches of 100). electrs serves all its
+   * connections in one queue, so a request of another connection sent now may wait behind these subscriptions while its
+   * timer already runs.
+   */
+  get resubscribing(): boolean {
+    return this.resubscribingNow;
   }
 
   get subscribed(): number {
@@ -131,15 +150,17 @@ export class ElectrumConnection {
    * Subscribes the scripthashes (wanted for every later reconnect) and answers the status hashes of those the server
    * confirmed. While there is no connection it only keeps them; the next connect subscribes them. A scripthash the
    * server refused or did not answer in time goes to `onSubscribeFailed` and is not wanted any more. Throws when the
-   * connection was lost meanwhile: the scripthashes it took stay wanted and are subscribed on the next connect.
+   * connection was lost meanwhile: the scripthashes it took stay wanted and are subscribed on the next connect. Sends no
+   * further batch once `stop` answers true (checked before each batch): the scripthashes not sent stay wanted but are
+   * not subscribed, and the next connect or a later call subscribes them.
    */
-  async subscribe(scripthashes: readonly string[]): Promise<Map<string, string | null>> {
+  async subscribe(scripthashes: readonly string[], stop: () => boolean = NEVER): Promise<Map<string, string | null>> {
     scripthashes.forEach((scripthash) => this.wanted.add(scripthash));
     const client = this.client;
     if (!client) {
       return new Map();
     }
-    const { statuses, lost } = await this.subscribeOn(client, scripthashes);
+    const { statuses, lost } = await this.subscribeOn(client, scripthashes, stop);
     if (lost > 0) {
       throw new ElectrumDisconnectedError(
         `${lost} of ${scripthashes.length} scripthash subscriptions lost with the connection`,
@@ -158,15 +179,17 @@ export class ElectrumConnection {
   /**
    * Stops watching the scripthashes (`unwatch`), and asks the server to stop sending their notifications
    * (`blockchain.scripthash.unsubscribe`, protocol 1.4.2). Its answer is not needed: a server without the method keeps
-   * notifying until the next reconnect, and the sync ignores scripthashes it does not watch.
+   * notifying until the next reconnect, and the sync ignores scripthashes it does not watch. Sends no further batch
+   * once `stop` answers true (checked before each batch): the scripthashes not sent are unwatched all the same, like a
+   * server without the method.
    */
-  async unsubscribe(scripthashes: readonly string[]): Promise<void> {
+  async unsubscribe(scripthashes: readonly string[], stop: () => boolean = NEVER): Promise<void> {
     scripthashes.forEach((scripthash) => this.unwatch(scripthash));
     const client = this.client;
     if (!client) {
       return;
     }
-    for (let start = 0; start < scripthashes.length; start += RESUBSCRIBE_BATCH) {
+    for (let start = 0; start < scripthashes.length && !stop(); start += RESUBSCRIBE_BATCH) {
       const batch = scripthashes.slice(start, start + RESUBSCRIBE_BATCH);
       await Promise.allSettled(
         batch.map((scripthash) => client.request('blockchain.scripthash.unsubscribe', [scripthash])),
@@ -175,16 +198,17 @@ export class ElectrumConnection {
   }
 
   /**
-   * Subscribes in batches; only the confirmed scripthashes count as subscribed. A failure of the connection is counted
-   * as `lost`; any other failure belongs to its scripthash, which is no longer watched.
+   * Subscribes in batches until `stop` answers true; only the confirmed scripthashes count as subscribed. A failure of
+   * the connection is counted as `lost`; any other failure belongs to its scripthash, which is no longer watched.
    */
   private async subscribeOn(
     client: ElectrumClient,
     scripthashes: readonly string[],
+    stop: () => boolean = NEVER,
   ): Promise<{ statuses: Map<string, string | null>; lost: number }> {
     const statuses = new Map<string, string | null>();
     let lost = 0;
-    for (let start = 0; start < scripthashes.length; start += RESUBSCRIBE_BATCH) {
+    for (let start = 0; start < scripthashes.length && !stop(); start += RESUBSCRIBE_BATCH) {
       const batch = scripthashes.slice(start, start + RESUBSCRIBE_BATCH);
       const answers = await Promise.allSettled(
         batch.map((scripthash) => client.request<string | null>('blockchain.scripthash.subscribe', [scripthash])),
@@ -228,6 +252,7 @@ export class ElectrumConnection {
       const opened = client;
       opened.on('notification', (method: string, params: unknown[]) => this.notification(method, params));
       opened.on('close', () => this.closed(opened));
+      opened.on('timeout', (method: string, params: readonly unknown[]) => this.handlers.onTimeout?.(method, params));
       await opened.request('server.version', [CLIENT_NAME, PROTOCOL_VERSION]);
       const genesis = parseHeader(await opened.request<string>('blockchain.block.header', [0])).hash;
       if (genesis !== this.genesisHash) {
@@ -249,7 +274,13 @@ export class ElectrumConnection {
         this.options.pingIntervalMs,
       ).unref();
       // A failed subscription fails its scripthash; a refusal keeps the connection, a timeout closes it (see below).
-      const { statuses } = await this.subscribeOn(opened, [...this.wanted]);
+      this.resubscribingNow = true;
+      let statuses: Map<string, string | null>;
+      try {
+        ({ statuses } = await this.subscribeOn(opened, [...this.wanted]));
+      } finally {
+        this.resubscribingNow = false;
+      }
       statuses.forEach((status, scripthash) => this.handlers.onStatus(scripthash, status));
       if (this.client === opened) {
         // Lost during the resubscription (a timeout closes it), the backoff keeps growing: `closed` reconnects.

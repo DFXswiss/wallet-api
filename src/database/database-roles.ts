@@ -2,8 +2,10 @@
  * The two database roles of docs/sync-migration-plan.md, 2.1. They are group roles without login: the infrastructure
  * creates the login users (with their passwords) as members, so no password is in this repository.
  *
- * - `wallet_api`: the endpoints. Reads everything, writes its own tables and the request columns of the sync tables.
- * - `wallet_sync`: the sync service. Writes the synced rows and the status columns, reads the requests.
+ * - `wallet_api`: the endpoints. Reads everything except the sync service's own `btc_probe_turn`, writes its own tables
+ *   and the request columns of the sync tables.
+ * - `wallet_sync`: the sync service. Writes the synced rows, the status columns and its own `btc_probe_turn`, reads the
+ *   requests.
  *
  * The grants make a write of the wrong side fail. A migration that grants to the roles first requires them
  * ({@link requireRoleSql}): it creates a missing role when the migrating user may (superuser or CREATEROLE), and fails

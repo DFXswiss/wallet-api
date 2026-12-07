@@ -123,6 +123,41 @@ async function countLivePrepares(runner: Runner, walletAccountId: string): Promi
   return Number(row.count);
 }
 
+/**
+ * The addresses of `addresses` the wallet account may not spend from, read on `runner`. An address with an owner
+ * (`btc_address_owner`, backed by a validly signed spend it submitted) belongs to that account only, whatever descriptor derives it: a
+ * descriptor proves no control of its keys. An address without owner that a registered descriptor derives belongs to
+ * the account of that descriptor only. An address with neither belongs to no account yet: an account that asked the
+ * sync service to watch it (`btc_address_request`) may prepare from it, and its first submit with a valid signature of
+ * an input of the address makes it the owner ({@link SpendTransaction.claimOwnership}). An address nobody asked for and
+ * nobody owns belongs to none. Ownership is durable: it survives the sync service's expiry of the watch row.
+ */
+async function foreignAddressesOn(
+  runner: Runner,
+  blockchain: string,
+  walletAccountId: string,
+  addresses: readonly string[],
+): Promise<string[]> {
+  const rows: { address: string }[] = await runner.query(
+    `SELECT a."address" FROM unnest($2::text[]) AS a("address")
+     LEFT JOIN "btc_watched_address" w ON w."blockchain" = $1 AND w."address" = a."address"
+     LEFT JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
+     LEFT JOIN "btc_address_owner" o ON o."blockchain" = $1 AND o."address" = a."address"
+     WHERE NOT COALESCE(
+       CASE
+         WHEN o."wallet_account_id" IS NOT NULL THEN o."wallet_account_id" = $3::uuid
+         WHEN w."descriptor_id" IS NOT NULL THEN d."wallet_account_id" = $3::uuid
+         ELSE EXISTS (
+           SELECT 1 FROM "btc_address_request" r
+           WHERE r."blockchain" = $1 AND r."wallet_account_id" = $3::uuid AND r."address" = a."address")
+       END,
+       false)
+     ORDER BY a."address"`,
+    [blockchain, addresses, walletAccountId],
+  );
+  return rows.map((row) => row.address);
+}
+
 /** The work done under the spend lock of a blockchain, in one database transaction. */
 export class SpendTransaction {
   constructor(
@@ -185,6 +220,23 @@ export class SpendTransaction {
 
   sweepExpired(): Promise<void> {
     return deleteExpiredPrepares(this.runner);
+  }
+
+  /**
+   * Makes the wallet account the owner of the addresses that have none (`btc_address_owner`), in address order; an
+   * owner is never replaced. Submit calls it for the input addresses of a payment whose signatures it verified, in the
+   * transaction that queues the payment: the account presented a transaction validly signed by the key of each input
+   * address, and only that claims an address. It does not prove that the account holds the key: a copy of a
+   * transaction the key holder signed outside this service passes as well when prepare builds the same txid (README,
+   * `POST prepare`, "What remains").
+   */
+  async claimOwnership(walletAccountId: string, addresses: readonly string[]): Promise<void> {
+    await this.runner.query(
+      `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id")
+       SELECT $1, address, $2 FROM unnest($3::text[]) AS address ORDER BY address
+       ON CONFLICT ("blockchain", "address") DO NOTHING`,
+      [this.blockchain, walletAccountId, [...new Set(addresses)].sort()],
+    );
   }
 
   async insertPrepared(payment: NewPrepared): Promise<PreparedRecord> {
@@ -323,7 +375,8 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
    * wallet account's request of each, then answers the sync status of each as the account sees it: `pending` until
    * the sync service synced the address after the account first asked for it. Answers `undefined` and writes nothing
    * when the addresses the account has not asked for yet would take it over `cap` requested addresses of the
-   * blockchain, under the same lock and count as the read routes (`ChainStore.requestAddresses`). The rows are written
+   * blockchain, or beyond the waiting-request cap (`MAX_WAITING_REQUESTS`), under the same lock and counts as the read
+   * routes (`requestWatchedAddresses`, also used by `ChainStore.requestAddresses`). The rows are written
    * in address order, so overlapping requests cannot deadlock.
    */
   async watch(
@@ -396,25 +449,9 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  /**
-   * The addresses of `addresses` the wallet account may not spend from. An address derived from a registered
-   * descriptor belongs to the account of that descriptor, whoever asked for it first. Any other address belongs to the
-   * account that asked the sync service to watch it first (`btc_address_owner`). That ownership is durable: it
-   * survives the sync service's expiry of the watch row, so an account that asks for the address after the expiry does
-   * not become its owner. An address no account asked for belongs to none.
-   */
-  async foreignAddresses(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<string[]> {
-    const rows: { address: string }[] = await this.dataSource.query(
-      `SELECT a."address" FROM unnest($2::text[]) AS a("address")
-       LEFT JOIN "btc_watched_address" w ON w."blockchain" = $1 AND w."address" = a."address"
-       LEFT JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
-       LEFT JOIN "btc_address_owner" o ON o."blockchain" = $1 AND o."address" = a."address"
-       WHERE CASE WHEN w."descriptor_id" IS NOT NULL THEN d."wallet_account_id" ELSE o."wallet_account_id" END
-             IS DISTINCT FROM $3::uuid
-       ORDER BY a."address"`,
-      [blockchain, addresses, walletAccountId],
-    );
-    return rows.map((row) => row.address);
+  /** The addresses of `addresses` the wallet account may not spend from ({@link foreignAddressesOn}). */
+  foreignAddresses(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<string[]> {
+    return foreignAddressesOn(this.dataSource, blockchain, walletAccountId, addresses);
   }
 
   /** The outgoing transaction of the account's prepared payment. */

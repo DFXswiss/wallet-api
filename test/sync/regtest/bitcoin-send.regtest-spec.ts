@@ -421,7 +421,7 @@ describe('sending through the database against regtest (wallet-api, sync service
           feeRateSatPerVb: 2,
         }),
       ),
-    ).toEqual({ status: 403, code: 'AddressNotOwned' });
+    ).toEqual({ status: 409, code: 'AccountSyncPending' });
     expect(
       await owner.query(`SELECT 1 FROM "bitcoin_prepared_payment" WHERE "wallet_account_id" = $1`, [OTHER_ACCOUNT]),
     ).toEqual([]);

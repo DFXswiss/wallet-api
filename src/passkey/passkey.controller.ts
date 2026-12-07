@@ -1,14 +1,26 @@
-import { Body, Controller, Get, HttpCode, Logger, Post, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpException, Logger, Post, Req, Res, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { Request } from 'express';
+import { Request, Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { ClientKeyService, ClientKeys } from '../common/client-key.service';
 import { PasskeyConfiguredGuard } from './passkey-configured.guard';
-import { PasskeyService } from './passkey.service';
+import { CHALLENGE_RETRY_AFTER_SECONDS, PasskeyService } from './passkey.service';
 import { RegistrationLimiter } from './registration-limiter';
 
 /** At most one warning per this interval about requests without a public client address. */
 export const NO_CLIENT_WARNING_INTERVAL_MS = 60_000;
+
+/** Runs a begin and adds `Retry-After` when the challenge lock was busy; the exception filter answers. */
+async function retryWhenBusy<T>(response: Response, begin: () => Promise<T>): Promise<T> {
+  try {
+    return await begin();
+  } catch (error) {
+    if (error instanceof HttpException && (error.getResponse() as { code?: unknown }).code === 'ChallengeLockBusy') {
+      response.setHeader('Retry-After', String(CHALLENGE_RETRY_AFTER_SECONDS));
+    }
+    throw error;
+  }
+}
 
 @ApiTags('passkeys')
 @Controller('wallet')
@@ -41,9 +53,12 @@ export class PasskeyController {
   @Post('register/begin')
   @HttpCode(200)
   @UseGuards(PasskeyConfiguredGuard)
-  async beginRegistration(@Req() request: Request) {
-    const result = await this.passkeys.beginRegistration(
-      this.clientOf(request, 'register/begin', 'only the challenge pool of the route applies'),
+  async beginRegistration(@Req() request: Request, @Res({ passthrough: true }) response: Response) {
+    const result = await retryWhenBusy(response, () =>
+      this.passkeys.beginRegistration(
+        this.clientOf(request, 'register/begin', 'only the challenge pool of the route applies'),
+        request.headers.origin,
+      ),
     );
     return {
       ...result.options,
@@ -58,21 +73,30 @@ export class PasskeyController {
   @HttpCode(200)
   @UseGuards(PasskeyConfiguredGuard)
   finishRegistration(@Req() request: Request, @Body() body: unknown) {
-    // Before the service: every finish of a known client uses its budget, also one that then fails.
+    // Before the service: every finish of a known client uses its client budget, also one that then fails. The budget
+    // its network shares is charged only by a finish that creates an account.
     const client = this.clientOf(request, 'register/finish', 'no registration limit applies');
-    if (client) {
-      this.registrations.take(client);
+    if (!client) {
+      return this.passkeys.finishRegistration(body);
     }
-    return this.passkeys.finishRegistration(body);
+    this.registrations.takeClient(client);
+    return this.passkeys.finishRegistration(body, () => this.registrations.takeNetwork(client));
   }
 
   @Post('authenticate/begin')
   @HttpCode(200)
   @UseGuards(PasskeyConfiguredGuard)
-  async beginAuthentication(@Req() request: Request, @Body() body: { credentialId?: unknown } | undefined) {
-    const result = await this.passkeys.beginAuthentication(
-      body?.credentialId,
-      this.clientOf(request, 'authenticate/begin', 'only the challenge pool of the route applies'),
+  async beginAuthentication(
+    @Req() request: Request,
+    @Body() body: { credentialId?: unknown } | undefined,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    const result = await retryWhenBusy(response, () =>
+      this.passkeys.beginAuthentication(
+        body?.credentialId,
+        this.clientOf(request, 'authenticate/begin', 'only the challenge pool of the route applies'),
+        request.headers.origin,
+      ),
     );
     return { ...result.options, challengeId: result.challengeId };
   }
@@ -88,11 +112,14 @@ export class PasskeyController {
   @HttpCode(200)
   @ApiBearerAuth()
   @UseGuards(PasskeyConfiguredGuard, SessionGuard)
-  async beginRevocation(@Req() request: AuthenticatedRequest) {
-    const result = await this.passkeys.beginRevocation(
-      request.walletAccountId,
-      request.walletSessionKey,
-      this.clientOf(request, 'revoke/begin', 'the account shares one revocation limit for such begins'),
+  async beginRevocation(@Req() request: AuthenticatedRequest, @Res({ passthrough: true }) response: Response) {
+    const result = await retryWhenBusy(response, () =>
+      this.passkeys.beginRevocation(
+        request.walletAccountId,
+        request.walletSessionKey,
+        this.clientOf(request, 'revoke/begin', 'the account shares one revocation limit for such begins'),
+        request.headers.origin,
+      ),
     );
     return { ...result.options, challengeId: result.challengeId };
   }
