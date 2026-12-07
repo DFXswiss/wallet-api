@@ -16,9 +16,10 @@ Owner decisions, stated as given:
   with its own database.
 - On the address domain a thin edge proxy answers only the public LNURL paths, forces JSON responses and refuses every
   name that does not match the pattern. Registration paths (`/lnurlpay/*`) are not public.
-- [architecture-rule.md](architecture-rule.md) is binding and unchanged: no wallet-api endpoint reaches another service
-  or forwards a request; only the sync service does. The device only signs ([spark-spike.md](spark-spike.md), sections
-  1 and 6).
+- [architecture-rule.md](architecture-rule.md) is binding: no wallet-api endpoint reaches another service or forwards a
+  request; only the sync service does. The device only signs ([spark-spike.md](spark-spike.md), sections 1 and 6). Rule
+  3 also forbids the decided LNURL server's own calls to the SSP and Breez; that exception has not been granted (F6),
+  and no build step that runs the server starts before the owner has decided F6 (section 12).
 - Zap receipts and the payment webhook are out of scope (section 11).
 - Owner decision of 2026-12-07: the first version is plain receive only, without Nostr zaps and without a payment
   webhook. The LNURL server runs without Nostr and webhook configuration (no `--nsec`, no `--webhook-domain`), and the
@@ -278,8 +279,9 @@ address only once the server has registered it.**
 
 ## 7. Data flow under the architecture rule
 
-**Answer: one new table, one new job label, one new read route; wallet-api stays database-only, and only the sync
-service talks to the LNURL server.**
+**Answer: one new table, one new job label, one new read route; wallet-api stays database-only; the sync service is
+the only caller of the LNURL server's `/lnurlpay` paths, and the edge the only other caller, limited to the public GET
+paths of section 9.**
 
 **Tables.**
 
@@ -307,8 +309,11 @@ service talks to the LNURL server.**
 
 1. For each wallet whose SDK instance is open for a live session, read the row of the session's identity for the
    environment's address domain. If the row belongs to another account, move it to the session's account, whatever its
-   status. If it is `registered`, stop: nothing is registered again. Otherwise, once its `next_attempt_at` is due:
-   insert the row or take the existing one, `requested`, with the name of section 5.
+   status. If it is `registered`, stop: nothing is registered again. A missing row is inserted at once as `requested`
+   with the name of section 5. A `requested` row is due when its `next_attempt_at` is empty or past. A `failed` row is
+   set back to `requested` only when its `next_attempt_at` is due; `name-taken` keeps none and is never picked up
+   again. Before the SDK call the job sets `next_attempt_at` of the attempt, so a row left `requested` by a stop is
+   retried after that time.
 2. Label the wallet's current job `address` with `job_ref` = the row and call
    `registerLightningAddress({ username: <name>, description: "Pay to <name>@<domain>" })`.
 3. The SDK asks the proxy signer for `signMessage`. The proxy checks the bytes against the row (section 4) and writes
@@ -316,7 +321,7 @@ service talks to the LNURL server.**
 4. The SDK sends `POST /lnurlpay/<identity>` over the internal route (section 3).
 5. An answer whose `lightningAddress` is exactly `<name>@<domain>` makes the row `registered`. Anything else makes it
    `failed` with a code and a next attempt (section 6).
-6. Nothing else reaches the LNURL server. Every `syncWallet` of the SDK also reads the payment metadata from the LNURL
+6. The sync service sends nothing else to the LNURL server. Every `syncWallet` of the SDK also reads the payment metadata from the LNURL
    server (`SyncType::Full` contains `LnurlMetadata`: `breez-sdk/core/src/sdk/mod.rs:55-64`; `breez-sdk/core/src/sdk/sync.rs:235-259`,
    699-744; in server mode as well, `breez-sdk/core/src/sdk/runtime/server.rs:32-45`), and so does a sync for each
    received payment with a description hash (`sync.rs:86-114`). The proxy refuses that `metadata` message, so the step
@@ -460,7 +465,7 @@ until the owner switches it on per environment.
 | L1   | wallet-api               | table, job `address`, `GET /v1/wallet/spark/lightning-address`                     | `test:spark` and `check:architecture`                         |
 | L2   | wallet-api (sync)        | job `spark.address`, proxy register check, derivation                              | register against a local LNURL server on regtest              |
 | L3   | DFXswiss/packages        | device rule of section 4, derivation, `WalletApi` route                            | unit tests of every message of section 4                      |
-| L4   | deployment configuration | LNURL server, internal route, edge rules                                           | the public surface of section 9, checked from outside on DEV  |
+| L4   | deployment configuration | after F6 is decided: LNURL server, internal route, edge rules                      | the public surface of section 9, checked from outside on DEV  |
 | L5   | DFXswiss/app             | Receive shows the address and its states                                           | UI tests of `pending`, `registered`, `failed`                 |
 | L6   | wallet-api               | switch on for DEV, then STG; production after the owner's decision                 | live test on DEV, described below the table                   |
 
@@ -488,7 +493,10 @@ L0 can come first and on its own; L1 before L2 and L3; L4 before L6; L5 after L3
   that a register message is signed only with the device's own name, domain, description and a fresh timestamp, that
   every other message of section 4, the forms from before `v2`, a DFX login text and the proof title are refused, and
   that the shown address equals the derivation.
-- **L4.** Per environment: the LNURL server at the sync service's pin with its own database, allow-list, mainnet
+- **L4.** Starts only after the owner has decided F6: with the first option, once rule 3 of
+  [architecture-rule.md](architecture-rule.md) and [spark-spike.md](spark-spike.md), section 1, are amended; with the
+  second, this step is replaced by invoice requests that leave only through the sync service. Then, per environment:
+  the LNURL server at the sync service's pin with its own database, allow-list, mainnet
   Breez API key and `--scheme https`; the internal route from the sync service's container (section 3); the edge
   rules of section 9 on the address domain. Accepted when, on DEV from outside, the public paths answer JSON with the
   headers of section 9, while `/lnurlpay/*`, `/webhook`, `/health`, other methods and malformed names get the edge's
