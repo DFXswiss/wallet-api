@@ -118,13 +118,15 @@ export async function requestWatchedAddresses(
       return undefined;
     }
     // The backlog of first syncs of all accounts (`MAX_WAITING_REQUESTS`); an account with nothing waiting is not
-    // refused, so a flood of other accounts cannot lock it out.
+    // refused, so a flood of other accounts cannot lock it out. A request waits while its address was not synced after
+    // it (the rule of the answers), within the window: never by the current state of the address's row (in error, for
+    // example), which another account's watch could decide.
     const [waiting] = await runner.query(
       `SELECT count(*) AS "total", count(*) FILTER (WHERE r."wallet_account_id" = $2) AS "own"
        FROM "btc_address_request" r
        JOIN "btc_watched_address" w ON w."blockchain" = r."blockchain" AND w."address" = r."address"
        WHERE r."blockchain" = $1 AND r."first_requested_at" > now() - make_interval(hours => $3::int)
-         AND w."status" <> 'error' AND NOT COALESCE(w."synced_at" >= r."first_requested_at", false)`,
+         AND NOT COALESCE(w."synced_at" >= r."first_requested_at", false)`,
       [blockchain, walletAccountId, WAITING_REQUESTS_WINDOW_HOURS],
     );
     if (number(waiting.own) > 0 && number(waiting.total) + fresh.length > MAX_WAITING_REQUESTS) {

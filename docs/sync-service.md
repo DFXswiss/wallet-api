@@ -236,7 +236,8 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   touches `btc_address_owner`: the account that asked for an address first stays its owner for prepare, also when
   another account asks for the address after its watch row was deleted. Accounts can be registered freely, so wallet-api
   also bounds the first syncs waiting for all accounts together: while `MAX_WAITING_REQUESTS` (1000) requests made
-  within 24 hours are not answered to their account yet (the address not in error), an account that has such a request
+  within 24 hours are not answered to their account yet (the address not synced after the request, whatever state its
+  row is in, so the refusal never depends on another account's watch), an account that has such a request
   of its own gets no new address watched (409 `TooManyAddresses`); an account without one still does, and its addresses
   take their turns on probation.
 - **Requests after the last sync.** wallet-api answers an address as not synced to an account until the address was

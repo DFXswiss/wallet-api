@@ -547,18 +547,59 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       );
       await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [B] });
       expect(await requests()).toBe(2);
-      // B waits for its pass for this account. Requests older than the window and addresses in error do not count.
+      // B waits for its pass for this account. Addresses in error still count; requests older than the window do not.
+      expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [C] }))).toBe(
+        '409 TooManyAddresses',
+      );
+      await source.query(`UPDATE "btc_watched_address" SET "status" = 'error' WHERE "address" LIKE 'waiting-%'`);
       expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [C] }))).toBe(
         '409 TooManyAddresses',
       );
       await source.query(
         `UPDATE "btc_address_request" SET "first_requested_at" = now() - make_interval(hours => $1::int + 1)
-         WHERE "address" LIKE 'waiting-%' AND "address" <= 'waiting-5'`,
+         WHERE "address" LIKE 'waiting-%'`,
         [WAITING_REQUESTS_WINDOW_HOURS],
       );
-      await source.query(`UPDATE "btc_watched_address" SET "status" = 'error' WHERE "address" > 'waiting-5'`);
       await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [C, D] });
       expect(await requests()).toBe(4);
+    });
+
+    it('lets the backlog cap not tell whether someone else watches an address in error', async () => {
+      await tip(100, 100);
+      const [tooLong, quarantined, unwatched, Y] = [0, 1, 2, 3].map((index) => account.address(0, index));
+      // A full backlog but one of another account's requests waiting for their first sync.
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id")
+         SELECT 'BitcoinRegtest', 'waiting-' || n, $1 FROM generate_series(1, $2::int) AS n`,
+        [OTHER_ACCOUNT, MAX_WAITING_REQUESTS - 1],
+      );
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id")
+         SELECT 'BitcoinRegtest', 'waiting-' || n, $1 FROM generate_series(1, $2::int) AS n`,
+        [OTHER_ACCOUNT, MAX_WAITING_REQUESTS - 1],
+      );
+      // The other account watches two addresses in error: one refused for its long history, one in quarantine.
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status", "last_error",
+           "scripthash", "synced_at", "failed_attempts", "next_retry_at")
+         VALUES ('BitcoinRegtest', $1, $3, 'error', $4, 'x', NULL, 0, NULL),
+                ('BitcoinRegtest', $2, $3, 'error', 'timeout', 'y', now() - interval '1 hour', 1,
+                 now() + interval '1 hour')`,
+        [tooLong, quarantined, OTHER_ACCOUNT, HISTORY_TOO_LONG],
+      );
+      // Asking for one of them or for an address nobody watches answers the same: it waits, and the next new address
+      // is refused.
+      for (const address of [tooLong, quarantined, unwatched]) {
+        await source.query(`DELETE FROM "btc_address_request" WHERE "wallet_account_id" = $1`, [ACCOUNT]);
+        const view = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [address] });
+        expect(view.addresses[0].syncing).toBe(true);
+        expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [Y] }))).toBe(
+          '409 TooManyAddresses',
+        );
+      }
+      expect(
+        await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address" WHERE "address" = $1`, [Y]),
+      ).toEqual([{ n: 0 }]);
     });
 
     it('answers the same for an address someone else watches as for one nobody watches', async () => {
