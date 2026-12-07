@@ -464,11 +464,13 @@ until the owner switches it on per environment.
 | ---- | ------------------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------- |
 | L0   | wallet-api (sync)        | no LNURL server while off; the proxy forwards only the expected register signature | `syncWallet` writes no sign request and calls no LNURL server |
 | L1   | wallet-api               | table, job `address`, `GET /v1/wallet/spark/lightning-address`                     | `test:spark` and `check:architecture`                         |
-| L2   | wallet-api (sync)        | after F6 is decided: job `spark.address`, proxy register check, derivation         | register against a local LNURL server on regtest              |
+| L2   | wallet-api (sync)        | once the F6 gate is passed: job `spark.address`, register check, derivation        | option 1: register against a local LNURL server on regtest    |
 | L3   | DFXswiss/packages        | device rule of section 4, derivation, `WalletApi` route                            | unit tests of every message of section 4                      |
-| L4   | deployment configuration | after F6 is decided: LNURL server, internal route, edge rules                      | the public surface of section 9, checked from outside on DEV  |
+| L4   | deployment configuration | once the F6 gate is passed: LNURL server, internal route, edge rules               | option 1: public surface of section 9, from outside on DEV    |
 | L5   | DFXswiss/app             | Receive shows the address and its states                                           | UI tests of `pending`, `registered`, `failed`                 |
 | L6   | wallet-api               | switch on for DEV, then STG; production after the owner's decision                 | live test on DEV, described below the table                   |
+
+"Option 1" in the table is F6's first option; under the second, those acceptance tests are replaced (the F6 gate below).
 
 L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 and L4 before L6.
 
