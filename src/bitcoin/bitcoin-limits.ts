@@ -49,16 +49,41 @@ export const ACCOUNT_LIMITER_MAX_ACCOUNTS = 100_000;
  * long-lived wallet is never locked out: addresses it stopped asking for leave the count after the window.
  *
  * The count is the account's own: every address it asked for and does not own through a registered descriptor counts,
- * whether or not another account or a descriptor already has the address watched (`btc_address_request`), so the
- * answers of `account` and `balance-history` never tell whether someone else watches an address. Prepare is the
- * exception: it answers 403 `AddressNotOwned` for an address another account owns (`btc_address_owner`), which tells
- * the caller that another account owns it, until the device proves ownership with a descriptor. The sync service stops
+ * whether or not another account or a descriptor already has the address watched (`btc_address_request`), so, for an
+ * address no descriptor of the account derives, the answers of `account` and `balance-history` do not tell whether
+ * someone else watches it; prepare answers an address another account owns (`btc_address_owner`) like one that is not
+ * synced yet, so its first answer does not tell either; after one sync pass it does, and for an address of the
+ * account's own descriptor all of them tell at once (README, `POST prepare`, "What remains"). The sync service stops
  * watching an address without
  * descriptor that nobody asked for within the window ({@link REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS} for an address
  * with activity), and deletes its expired requests.
  */
 export const MAX_REQUESTED_ADDRESSES_PER_ACCOUNT = 1_000;
 export const REQUESTED_ADDRESSES_WINDOW_DAYS = 30;
+
+/**
+ * Requests of all accounts of a blockchain that wait for their first sync (made within the last
+ * {@link WAITING_REQUESTS_WINDOW_HOURS} hours, the address not synced after the request: the rule by which wallet-api
+ * answers it as not synced to its account). New addresses of an account that has a waiting request of its own are
+ * refused (409 `TooManyAddresses`, nothing written) when they would take the waiting requests of all accounts over
+ * this number. An account with no waiting request is not refused by it, so a flood cannot lock it out: it can add one
+ * more request (up to `MAX_WALLET_ADDRESSES` addresses) at the cap. The check refuses only new addresses: requests
+ * admitted before stay waiting, up to `MAX_REQUESTED_ADDRESSES_PER_ACCOUNT` per account. Accounts can be registered
+ * freely, so the total is not bounded. The order on probation (`BitcoinStore.probationAddresses`) decides the wait: an
+ * account's never-failed first address is due at its request, or at the account's last read on probation if that was
+ * later. Counted from the first probe round that starts after that, it waits, after the derived addresses of
+ * descriptors on probation (read first, not bounded across accounts) and the addresses without a request that were due
+ * before, for at most one read of every other account whose first turn was not due later, however many addresses they
+ * asked for and over any number of rounds; failed addresses come after, in turns per failure count. A round already
+ * underway when the address comes due first finishes the list it took at its start (up to `PROBE_BATCH` reads, possibly
+ * several of one account, and at most one timeout). A
+ * request counts by its own time and the address's last sync only, never by the current state of the address's row (in
+ * error, for example), whether or not someone else watches the address, and never by an owner (`btc_address_owner`),
+ * so the refusal tells neither. An address that
+ * keeps failing counts until its request is older than the window.
+ */
+export const MAX_WAITING_REQUESTS = 1_000;
+export const WAITING_REQUESTS_WINDOW_HOURS = 24;
 
 /**
  * Days an address without descriptor that had activity (transactions or outputs) stays watched after its last request.

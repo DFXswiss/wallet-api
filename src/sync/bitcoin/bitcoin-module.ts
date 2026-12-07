@@ -64,9 +64,12 @@ export function bitcoinModule(
     for (const chain of bitcoin.chains) {
       const blockchain = chain.network.blockchain;
       // Three connections: a request that times out closes its connection, and electrs answers in order. The address
-      // work has its own, so a slow address never holds up the tip, the fees, or a broadcast; the addresses on
-      // probation (never synced, or failed) are read on a third one, so a slow read on probation never closes the
-      // connection of the confirmed addresses. Only the subscription that confirms an address after its read goes to
+      // work has its own, so a timed-out address read never closes the connection of the tip, the fees, and the
+      // broadcasts; the addresses on probation (never synced, or failed) are read on a third one, so a timed-out read
+      // on probation never closes the connection of the confirmed addresses. The connections do not isolate the
+      // server's work: electrs 0.12 serves all of them one request after the other, so a slow address lookup still
+      // delays the tip, the fees, and a broadcast, and can make them time out. Isolating that needs a separate Electrum
+      // server for the addresses on probation. Only the subscription that confirms an address after its read goes to
       // the address connection; if the server does not answer it in time, that connection closes like after any
       // timeout and subscribes the confirmed addresses again when it reconnects.
       const ref: Partial<Record<ElectrumRole, ElectrumConnection>> = {};

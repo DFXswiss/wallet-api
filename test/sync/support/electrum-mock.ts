@@ -55,8 +55,14 @@ export class ElectrumMock {
   }
 
   /**
+   * Serves every connection in one queue, like electrs 0.12, which answers the requests of all its connections one
+   * after the other and finishes a request even when its connection is gone.
+   */
+  serial = false;
+
+  /**
    * Answers in order per connection, like electrs: a handler may answer with a promise (a slow request), and every
-   * later request of the same connection waits for it. Other connections are not held up.
+   * later request of the same connection waits for it. Other connections are held up only when `serial` is set.
    */
   private handle(line: string, socket: Socket): void {
     const { id, method, params } = JSON.parse(line) as { id: number; method: string; params: unknown[] };
@@ -64,20 +70,26 @@ export class ElectrumMock {
     if (this.silent.has(method)) {
       return;
     }
-    const previous = this.queues.get(socket);
+    const key = this.serial ? this : socket;
+    const previous = this.queues.get(key);
     const run = () => this.answer(id, method, params, socket);
     const next = previous ? previous.then(run) : run();
     if (next) {
-      this.queues.set(socket, next);
+      this.queues.set(key, next);
       void next.then(() => {
-        if (this.queues.get(socket) === next) {
-          this.queues.delete(socket);
+        if (this.queues.get(key) === next) {
+          this.queues.delete(key);
         }
       });
     }
   }
 
-  private readonly queues = new Map<Socket, Promise<unknown>>();
+  private readonly queues = new Map<Socket | ElectrumMock, Promise<unknown>>();
+
+  /** Whether a slow answer is still open, also one whose connection is gone. */
+  get busy(): boolean {
+    return this.queues.size > 0;
+  }
 
   /** Writes the answer; answers a promise while a handler's promise is still open. */
   private answer(id: number, method: string, params: unknown[], socket: Socket): Promise<void> | undefined {

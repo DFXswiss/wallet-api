@@ -72,12 +72,19 @@ export class ElectrumTimeoutError extends ElectrumError {
 /** Longest line the client accepts; a longer answer closes the connection. */
 export const MAX_LINE_BYTES = 64 * 1024 * 1024;
 
-type Pending = { method: string; resolve(value: unknown): void; reject(error: Error): void; timer?: NodeJS.Timeout };
+type Pending = {
+  method: string;
+  params: readonly unknown[];
+  resolve(value: unknown): void;
+  reject(error: Error): void;
+  timer?: NodeJS.Timeout;
+};
 
 /**
  * One Electrum connection (protocol 1.4): newline-delimited JSON-RPC. Answers resolve their request; notifications
  * (`blockchain.scripthash.subscribe`, `blockchain.headers.subscribe`) are emitted as `notification`. A request that
- * times out closes the connection, since an Electrum server answers in order and a silent one is broken; its time is
+ * times out is emitted as `timeout` (method, params) before it fails, and closes the connection, since an Electrum
+ * server answers in order and a silent one is broken; its time is
  * counted from its turn, when every request before it is answered. On close
  * every open request fails and `close` is emitted once.
  */
@@ -107,7 +114,7 @@ export class ElectrumClient extends EventEmitter {
     }
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { method, resolve: resolve as (value: unknown) => void, reject });
+      this.pending.set(id, { method, params, resolve: resolve as (value: unknown) => void, reject });
       this.socket.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
       this.startHeadTimer();
     });
@@ -125,6 +132,8 @@ export class ElectrumClient extends EventEmitter {
     const [id, pending] = head.value;
     pending.timer = setTimeout(() => {
       this.pending.delete(id);
+      // Before the request fails: also a timeout whose caller ignores the answer (a ping, an unsubscribe) is reported.
+      this.emit('timeout', pending.method, pending.params);
       pending.reject(new ElectrumTimeoutError(pending.method));
       this.close();
     }, this.requestTimeoutMs);

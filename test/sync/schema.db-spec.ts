@@ -1,6 +1,7 @@
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { JobStateStore } from '../../src/sync/job-state.store';
+import { fixtureAccountKeySql } from './support/chain-fixtures';
 import { freshSchema, syncDatabase } from './support/database';
 
 /** Runs `sql` as `role` in a transaction that is rolled back; answers the error message or 'ok'. */
@@ -52,6 +53,18 @@ describe('sync schema and database roles', () => {
       expect(await asRole(source, API_ROLE, `SELECT * FROM "${table}"`)).toBe('ok');
     }
     expect(await asRole(source, API_ROLE, `DELETE FROM "passkey_challenge"`)).toBe('ok');
+  });
+
+  it('lets only wallet-api record and count the passkey begins of its clients', async () => {
+    const record = `INSERT INTO "passkey_ceremony_begin" ("client_key", "expires_at") VALUES ('k', now())`;
+    expect(await asRole(source, API_ROLE, record)).toBe('ok');
+    expect(await asRole(source, API_ROLE, `SELECT count(*) FROM "passkey_ceremony_begin"`)).toBe('ok');
+    expect(await asRole(source, API_ROLE, `DELETE FROM "passkey_ceremony_begin"`)).toBe('ok');
+    expect(await asRole(source, API_ROLE, `UPDATE "passkey_ceremony_begin" SET "expires_at" = now()`)).toContain(
+      'permission denied',
+    );
+    expect(await asRole(source, SYNC_ROLE, record)).toContain('permission denied');
+    expect(await asRole(source, SYNC_ROLE, `SELECT * FROM "passkey_ceremony_begin"`)).toContain('permission denied');
   });
 
   it('lets the sync service write the synced Bitcoin rows and wallet-api only read them', async () => {
@@ -121,7 +134,8 @@ describe('sync schema and database roles', () => {
     );
     expect(await asRole(source, SYNC_ROLE, `DELETE FROM "btc_address_request"`)).toBe('ok');
 
-    // The owner of an address: wallet-api records the first requester once, nobody changes or deletes it.
+    // The owner of an address: wallet-api records the account of the first signed spend submit verified, once; nobody
+    // changes or deletes it.
     const insertOwner = `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id")
       VALUES ('BitcoinRegtest', 'bcrt1qowned', '00000000-0000-4000-8000-0000000000e1')`;
     expect(await asRole(source, API_ROLE, insertOwner)).toBe('ok');
@@ -134,6 +148,16 @@ describe('sync schema and database roles', () => {
     }
     expect(await asRole(source, SYNC_ROLE, insertOwner)).toContain('permission denied');
     expect(await asRole(source, SYNC_ROLE, 'SELECT * FROM "btc_address_owner"')).toBe('ok');
+
+    // The last turn of each account on probation is the sync service's alone.
+    const insertTurn = `INSERT INTO "btc_probe_turn" ("blockchain", "wallet_account_id")
+      VALUES ('BitcoinRegtest', '00000000-0000-4000-8000-0000000000e1')`;
+    expect(await asRole(source, SYNC_ROLE, insertTurn)).toBe('ok');
+    expect(await asRole(source, SYNC_ROLE, `UPDATE "btc_probe_turn" SET "taken_at" = now()`)).toBe('ok');
+    expect(await asRole(source, SYNC_ROLE, 'SELECT * FROM "btc_probe_turn"')).toBe('ok');
+    expect(await asRole(source, SYNC_ROLE, `DELETE FROM "btc_probe_turn"`)).toContain('permission denied');
+    expect(await asRole(source, API_ROLE, insertTurn)).toContain('permission denied');
+    expect(await asRole(source, API_ROLE, 'SELECT * FROM "btc_probe_turn"')).toContain('permission denied');
 
     const insertDescriptor = `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor", "account_key")
       VALUES ('Bitcoin', 'd', repeat('a', 130))`;
@@ -211,11 +235,110 @@ describe('sync schema and database roles', () => {
     }
   });
 
-  it('carries the requests of the addresses watched before over to btc_address_request', async () => {
-    // BtcAddressRequest need not be the last migration: revert every later one with it.
-    while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'BtcAddressRequest%'`)).length > 0) {
+  it('keeps only the owners that spent from their address, and unlinks their addresses from other descriptors', async () => {
+    // BtcProbeTurn and every later migration are undone by name, then ProvenAddressOwner.
+    while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'BtcProbeTurn%'`)).length > 0) {
       await source.undoLastMigration();
     }
+    expect(await source.query(`SELECT to_regclass('passkey_ceremony_begin') AS t`)).toEqual([{ t: null }]);
+    expect(await source.query(`SELECT to_regclass('btc_probe_turn') AS t`)).toEqual([{ t: null }]);
+    await source.undoLastMigration();
+    expect(await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'ProvenAddressOwner%'`)).toEqual([]);
+    const [first, second] = ['00000000-0000-4000-8000-0000000000e4', '00000000-0000-4000-8000-0000000000e5'];
+    await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [first, second]);
+    const descriptor = async (account: string, key: string) =>
+      (
+        await source.query(
+          `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+           VALUES ('BitcoinRegtest', $1, $2, ${fixtureAccountKeySql('$2')}) RETURNING "id"`,
+          [account, `wpkh([00000000/84h/1h/0h]${key}/<0;1>/*)`],
+        )
+      )[0].id as string;
+    const theirs = await descriptor(second, 'tpubtheirs');
+    const own = await descriptor(first, 'tpubown');
+    // Address, descriptor it is linked to, owner (the first account that asked for it, under the rule before).
+    const rows: Array<[string, string | null, string]> = [
+      // `first` spent from it; `second` registered a descriptor that derives it: unlinked, stays `first`'s.
+      ['spent', theirs, first],
+      // `first` spent from it, and it is derived from `first`'s own descriptor: untouched.
+      ['agreed', own, first],
+      // `second` only asked for an address of `first`'s descriptor: its owner row goes, the descriptor keeps it.
+      ['asked', own, second],
+      // `first` only asked for it: the owner row goes, the address is nobody's until a submit proves its key.
+      ['requested', null, first],
+      // `second` spent from an address `first` asked for first: `first`'s owner row goes as well.
+      ['spent-by-other', null, first],
+      // `first` spent from it and the network took the transaction (`broadcast`): stays `first`'s.
+      ['broadcast', null, first],
+      // `first`'s transactions from these were never accepted by the network (`rejected`, `queued`): rows from before
+      // submit verified signatures may carry a junk signature, so they prove nothing and the owner rows go.
+      ['rejected', null, first],
+      ['queued', null, first],
+    ];
+    for (const [index, [address, descriptorId, ownerAccount]] of rows.entries()) {
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index")
+         VALUES ('BitcoinRegtest', $1, $2::uuid, CASE WHEN $2::uuid IS NULL THEN NULL ELSE 0 END,
+           CASE WHEN $2::uuid IS NULL THEN NULL ELSE $3::int END)`,
+        [address, descriptorId, index],
+      );
+      await source.query(
+        `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id") VALUES ('BitcoinRegtest', $1, $2)`,
+        [address, ownerAccount],
+      );
+    }
+    // The transactions submit queued, with what became of them since.
+    const outgoing = (byte: string, account: string, inputs: string[], status: string) =>
+      source.query(
+        `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs",
+           "amount", "fee", "destination", "status")
+         VALUES ('BitcoinRegtest', $1, $2, '00', $3, 1, 1, 'x', $4)`,
+        [
+          byte.repeat(64),
+          account,
+          JSON.stringify(inputs.map((address) => ({ txid: 'cd'.repeat(32), vout: 0, value: 2, address }))),
+          status,
+        ],
+      );
+    await outgoing('a', first, ['spent', 'agreed'], 'confirmed');
+    await outgoing('b', second, ['spent-by-other'], 'confirmed');
+    await outgoing('c', first, ['broadcast'], 'broadcast');
+    await outgoing('d', first, ['rejected'], 'rejected');
+    await outgoing('e', first, ['queued'], 'queued');
+    await source.runMigrations();
+    expect(
+      await source.query(
+        `SELECT w."address", w."descriptor_id", w."chain", w."derivation_index", o."wallet_account_id" AS "owner"
+         FROM "btc_watched_address" w
+         LEFT JOIN "btc_address_owner" o ON o."blockchain" = w."blockchain" AND o."address" = w."address"
+         ORDER BY w."address"`,
+      ),
+    ).toEqual([
+      { address: 'agreed', descriptor_id: own, chain: 0, derivation_index: 1, owner: first },
+      { address: 'asked', descriptor_id: own, chain: 0, derivation_index: 2, owner: null },
+      { address: 'broadcast', descriptor_id: null, chain: null, derivation_index: null, owner: first },
+      { address: 'queued', descriptor_id: null, chain: null, derivation_index: null, owner: null },
+      { address: 'rejected', descriptor_id: null, chain: null, derivation_index: null, owner: null },
+      { address: 'requested', descriptor_id: null, chain: null, derivation_index: null, owner: null },
+      { address: 'spent', descriptor_id: null, chain: null, derivation_index: null, owner: first },
+      { address: 'spent-by-other', descriptor_id: null, chain: null, derivation_index: null, owner: null },
+    ]);
+    await source.query(`DELETE FROM "btc_outgoing_transaction"`);
+    await source.query(`DELETE FROM "btc_watched_address"`);
+    await source.query(`DELETE FROM "btc_wallet_descriptor"`);
+    await source.query(`DELETE FROM "wallet_account" WHERE "id" = ANY($1::uuid[])`, [[first, second]]);
+  });
+
+  it('carries the requests of the addresses watched before over to btc_address_request', async () => {
+    // Back to the state before that migration: it and every later one are undone, the later ones by name.
+    while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'BtcProbeTurn%'`)).length > 0) {
+      await source.undoLastMigration();
+    }
+    expect(await source.query(`SELECT to_regclass('passkey_ceremony_begin') AS t`)).toEqual([{ t: null }]);
+    expect(await source.query(`SELECT to_regclass('btc_probe_turn') AS t`)).toEqual([{ t: null }]);
+    await source.undoLastMigration();
+    expect(await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'ProvenAddressOwner%'`)).toEqual([]);
+    await source.undoLastMigration();
     expect(await source.query(`SELECT to_regclass('btc_address_request') AS t`)).toEqual([{ t: null }]);
     const account = '00000000-0000-4000-8000-0000000000e2';
     await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [account]);
@@ -243,6 +366,19 @@ describe('sync schema and database roles', () => {
           { address: 'destination', value: 1, kind: 'destination' },
           { address: 'first-only', value: 1, kind: 'change' },
         ]),
+      ],
+    );
+    // The network took a transaction of `account` from both, so the owners carried over stay (ProvenAddressOwner).
+    await source.query(
+      `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+         "fee", "destination", "status")
+       VALUES ('BitcoinRegtest', $1, $2, '00', $3, 1, 1, 'x', 'broadcast')`,
+      [
+        'ef'.repeat(32),
+        account,
+        JSON.stringify(
+          ['requested', 'first-only'].map((address) => ({ txid: 'cd'.repeat(32), vout: 0, value: 2, address })),
+        ),
       ],
     );
     await source.runMigrations();
@@ -289,6 +425,7 @@ describe('sync schema and database roles', () => {
       { address: 'first-only', wallet_account_id: account, created_at: new Date('2026-11-02T00:00:00Z') },
       { address: 'requested', wallet_account_id: account, created_at: new Date('2026-11-01T00:00:00Z') },
     ]);
+    await source.query(`DELETE FROM "btc_outgoing_transaction"`);
     await source.query(`DELETE FROM "btc_watched_address"`);
     await source.query(`DELETE FROM "wallet_account" WHERE "id" = ANY($1::uuid[])`, [[account, other]]);
   });
@@ -302,6 +439,8 @@ describe('sync schema and database roles', () => {
     expect(await source.query(`SELECT to_regclass('price_point') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT to_regclass('btc_address_request') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT to_regclass('btc_address_owner') AS t`)).toEqual([{ t: null }]);
+    expect(await source.query(`SELECT to_regclass('btc_probe_turn') AS t`)).toEqual([{ t: null }]);
+    expect(await source.query(`SELECT to_regclass('passkey_ceremony_begin') AS t`)).toEqual([{ t: null }]);
     expect(await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'WatchedAddressQuarantine%'`)).toEqual([]);
     expect(await asRole(source, API_ROLE, 'SELECT * FROM "wallet_account"')).toContain('permission denied');
     await source.runMigrations();
