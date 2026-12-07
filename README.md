@@ -473,7 +473,8 @@ imported seeds. Its descriptors may also be `tr([fingerprint/86h/coin h/account 
 `pkh([fingerprint/44h/coin h/account h]xpub/<0;1>/*)` (BIP-44, P2PKH), with the same rules for origin, depth, and
 checksum; at most one of each type, 4 per import. Without `importId` only the BIP-84 form is accepted (the passkey
 wallet). The sync service derives and watches the addresses of every type with the same gap limit. Deleting the import
-deletes its descriptors and their watched addresses.
+deletes its descriptors and their watched addresses; the sync service ends their Electrum subscriptions at their next
+notification, the others within an hour.
 
 Errors: 400 `BadRequest` (no string), 400 `DescriptorInvalid`, 400 `ImportIdInvalid` (`importId` not a lower-case UUID),
 404 `EsploraNotConfigured`, 404 `ImportedSeedNotFound` (no imported seed of this account with that id), 409
@@ -523,8 +524,9 @@ read-only snapshot of the database, so balances, outputs, history, and tip are o
 - `tipHeight` (the tip of the chain index), `historyLimit`, and `historyComplete`. History is bounded, not paginated:
   the newest `historyLimit` transactions of the addresses are read. `historyComplete` is `false` when older
   transactions exist.
-- `outgoing[]`: the wallet account's submitted transactions of this blockchain (from the database), those not final
-  yet and those that became final in the last 7 days, newest first, at most 50: `{ txid, prepareId, status, amount,
+- `outgoing[]`: the submitted transactions of this blockchain (from the database) of the wallet the view answers
+  (with `importId` those that spend coins of that imported seed, otherwise those that spend none of an imported seed),
+  those not final yet and those that became final in the last 7 days, newest first, at most 50: `{ txid, prepareId, status, amount,
 fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, reason }`. `status` is `queued` (the
   sync service has not sent it yet), `broadcast` (the node took it), `confirmed` (in a block; back to `broadcast` if a
   reorg removes the block), `rejected` (the node refused it, for example because its inputs were spent elsewhere), or

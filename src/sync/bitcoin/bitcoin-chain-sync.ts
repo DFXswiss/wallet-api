@@ -33,6 +33,8 @@ export type ElectrumApi = {
   unsubscribe(scripthashes: readonly string[]): Promise<void>;
   isSubscribed(scripthash: string): boolean;
   unwatch(scripthash: string): void;
+  /** Every scripthash the connection keeps subscribed (and subscribes again after a reconnect). */
+  watched(): string[];
 };
 
 /**
@@ -484,6 +486,21 @@ export class BitcoinChainSync {
       await this.addressElectrum.unsubscribe(scripthashes);
       this.log.info('requested addresses expired', { blockchain: this.blockchain, addresses: scripthashes.length });
     }
+    // Addresses whose rows went with their descriptor (a deleted imported seed) are no longer followed.
+    await this.unsubscribeOrphans(this.addressElectrum.watched());
+  }
+
+  /** Unsubscribes the scripthashes that no longer have a watched address; the rest stay as they are. */
+  private async unsubscribeOrphans(scripthashes: readonly string[]): Promise<void> {
+    if (scripthashes.length === 0) {
+      return;
+    }
+    const known = await this.store.knownScripthashes(scripthashes);
+    const orphans = scripthashes.filter((hash) => !known.has(hash));
+    if (orphans.length > 0) {
+      await this.addressElectrum.unsubscribe(orphans);
+      this.log.info('addresses without row unsubscribed', { blockchain: this.blockchain, addresses: orphans.length });
+    }
   }
 
   private async syncChangedAddresses(): Promise<boolean> {
@@ -598,6 +615,8 @@ export class BitcoinChainSync {
    */
   private async syncConfirmedAddresses(statuses: Map<string, string | null>): Promise<boolean> {
     await this.demoteSubscribeFailures();
+    // A notification of an address that lost its row (its imported seed was deleted) ends its subscription.
+    await this.unsubscribeOrphans([...statuses.keys()].filter((hash) => hash !== CONTROL_SCRIPTHASH));
     const loaded = this.loadedAll
       ? await this.store.pendingConfirmedAddresses()
       : await this.store.confirmedAddresses();
@@ -893,7 +912,11 @@ export class BitcoinChainSync {
 
   /** Derives receive and change addresses of every descriptor until `gap_limit` unused ones follow the last used. */
   private async extendGaps(): Promise<void> {
-    for (const row of await this.store.descriptors()) {
+    const rows = await this.store.descriptors();
+    // A descriptor deleted with its imported seed leaves the cache as well.
+    const current = new Set(rows.map((row) => row.id));
+    [...this.descriptors.keys()].filter((id) => !current.has(id)).forEach((id) => this.descriptors.delete(id));
+    for (const row of rows) {
       let descriptor = this.descriptors.get(row.id);
       if (!descriptor) {
         try {

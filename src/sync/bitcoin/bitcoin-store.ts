@@ -387,6 +387,19 @@ export class BitcoinStore {
     return this.addresses(`${CONFIRMED} AND "status" <> 'synced'`, `"synced_at", "address"`, []);
   }
 
+  /**
+   * Those of these scripthashes that still have a watched address of this blockchain, in any status. A subscribed one
+   * without a row lost it with its descriptor (an imported seed was deleted) and is no longer followed.
+   */
+  async knownScripthashes(scripthashes: readonly string[]): Promise<Set<string>> {
+    const rows = await this.db.query<{ scripthash: string }>(
+      `SELECT DISTINCT "scripthash" FROM "btc_watched_address"
+       WHERE "blockchain" = $1 AND "scripthash" = ANY($2::text[])`,
+      [this.blockchain, scripthashes],
+    );
+    return new Set(rows.map((row) => row.scripthash));
+  }
+
   /** The confirmed addresses with these scripthashes (a notification of another one is ignored). */
   addressesByScripthash(scripthashes: readonly string[]): Promise<WatchedAddress[]> {
     return this.addresses(`${CONFIRMED} AND "scripthash" = ANY($2::text[])`, `"synced_at", "address"`, [scripthashes]);

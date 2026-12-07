@@ -759,12 +759,16 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       const store = new ChainStore(source);
       expect((await store.history('BitcoinRegtest', [A], 2)).map((row) => row.txid)).toEqual([txids[2], txids[1]]);
       // `alongside` reads on the same snapshot (the outbox of step 6 in the route).
-      const view = await service.account(ACCOUNT, 'BitcoinRegtest', { historyLimit: 2, addresses: [A] }, (db) =>
-        db.query(`SELECT count(*)::int AS "n" FROM "btc_transaction"`),
-      );
+      // It also learns which wallet the view answers.
+      const wallets: unknown[] = [];
+      const view = await service.account(ACCOUNT, 'BitcoinRegtest', { historyLimit: 2, addresses: [A] }, (db, wallet) => {
+        wallets.push(wallet);
+        return db.query(`SELECT count(*)::int AS "n" FROM "btc_transaction"`);
+      });
       expect(view.history.map((entry) => entry.txid)).toEqual([txids[2], txids[1]]);
       expect(view.historyComplete).toBe(false);
       expect(view.alongside).toEqual([{ n: 3 }]);
+      expect(wallets).toEqual([{ importId: null }]);
     });
   });
 });

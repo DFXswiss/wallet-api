@@ -10,7 +10,7 @@ import { decodeWalletAddresses } from '../bitcoin-network';
 import { FeeRates, feeRatesFromEstimates } from '../fee-estimates';
 import { ChainAccountView, buildChainAccountView } from './chain-account';
 import { chainNetwork } from './chain-networks';
-import { ChainStore, PASSKEY_WALLET } from './chain.store';
+import { ChainStore, PASSKEY_WALLET, WalletSelector } from './chain.store';
 import { parseImportId, parseWalletSelector } from './wallet-selector';
 import {
   DESCRIPTOR_SCRIPT_TYPES,
@@ -75,7 +75,7 @@ export class ChainService {
     walletAccountId: string,
     blockchain: string,
     request: { addresses?: unknown; historyLimit?: number; importId?: unknown; scriptType?: unknown },
-    alongside?: (db: Queryable) => Promise<T>,
+    alongside?: (db: Queryable, wallet: WalletSelector) => Promise<T>,
     now: number = Date.now(),
   ): Promise<ChainAccountView & { alongside: T | undefined }> {
     const network = chainNetwork(this.environment, blockchain);
@@ -108,7 +108,7 @@ export class ChainService {
       const rows = await chain.addresses(blockchain, read);
       const utxos = await chain.utxos(blockchain, read);
       const history = await chain.history(blockchain, read, historyLimit + 1);
-      const extra = alongside ? await alongside(db) : undefined;
+      const extra = alongside ? await alongside(db, wallet) : undefined;
       const view = buildChainAccountView({ blockchain, addresses, tip, rows, utxos, history, historyLimit, now });
       return { ...view, alongside: extra };
     });

@@ -419,20 +419,33 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
    * The account's outgoing transactions of the blockchain that are not final yet, and those that became final within
    * `recentMs`, newest first. Read on `runner` when given (the read snapshot of `account`).
    */
+  /**
+   * The outgoing transactions of one wallet of the account: `importId` null for the passkey wallet (no input on an
+   * address of an imported seed's descriptor), otherwise those of that imported seed (an input on an address of its
+   * descriptors). A payment spends the coins of one wallet only, so every row belongs to exactly one of them.
+   */
   async outgoingOfAccount(
     walletAccountId: string,
     blockchain: string,
     recentMs: number,
     limit: number,
+    importId: string | null,
     runner: Runner = this.dataSource,
   ): Promise<OutgoingRow[]> {
     return runner.query(
-      `SELECT ${OUTGOING_COLUMNS} FROM "btc_outgoing_transaction"
+      `SELECT ${OUTGOING_COLUMNS} FROM "btc_outgoing_transaction" AS "o"
        WHERE "wallet_account_id" = $1 AND "blockchain" = $2
          AND ("status" IN ('queued', 'broadcast')
               OR "updated_at" > now() - make_interval(secs => $3::double precision / 1000))
+         AND (SELECT "d"."encrypted_secret_id"
+              FROM jsonb_array_elements("o"."inputs") AS "input"
+              JOIN "btc_watched_address" AS "w"
+                ON "w"."blockchain" = "o"."blockchain" AND "w"."address" = "input"->>'address'
+              JOIN "btc_wallet_descriptor" AS "d" ON "d"."id" = "w"."descriptor_id"
+              WHERE "d"."encrypted_secret_id" IS NOT NULL
+              LIMIT 1) IS NOT DISTINCT FROM $5::uuid
        ORDER BY "created_at" DESC, "txid" LIMIT $4`,
-      [walletAccountId, blockchain, recentMs, limit],
+      [walletAccountId, blockchain, recentMs, limit, importId],
     );
   }
 }

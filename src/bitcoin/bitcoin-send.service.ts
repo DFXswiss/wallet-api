@@ -510,15 +510,22 @@ export class BitcoinSendService {
   }
 
   /**
-   * The account's outgoing transactions that are not final yet or became final recently, newest first. `account`
-   * reads them on its read snapshot (`db`), so they agree with its outputs.
+   * The outgoing transactions of one wallet of the account (`importId` null: the passkey wallet) that are not final yet
+   * or became final recently, newest first. `account` reads them on its read snapshot (`db`), so they agree with its
+   * outputs.
    */
-  async outgoing(walletAccountId: string, blockchain: string, db?: Queryable): Promise<BitcoinOutgoingDto[]> {
+  async outgoing(
+    walletAccountId: string,
+    blockchain: string,
+    importId: string | null,
+    db?: Queryable,
+  ): Promise<BitcoinOutgoingDto[]> {
     const rows = await this.store.outgoingOfAccount(
       walletAccountId,
       blockchain,
       OUTGOING_RECENT_MS,
       MAX_OUTGOING_IN_VIEW,
+      importId,
       db,
     );
     return rows.map(outgoingView);

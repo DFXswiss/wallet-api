@@ -859,10 +859,10 @@ describe('outgoing transactions in the account view', () => {
     const { service, store } = funded();
     const payment = await service.prepare(ACCOUNT, REGTEST, prepareDto());
     await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex: signedHex(payment) });
-    expect(await service.outgoing(ACCOUNT, REGTEST)).toEqual([
+    expect(await service.outgoing(ACCOUNT, REGTEST, null)).toEqual([
       expect.objectContaining({ txid: payment.txid, status: 'broadcast', prepareId: payment.prepareId }),
     ]);
-    expect(await service.outgoing(OTHER_ACCOUNT, REGTEST)).toEqual([]);
+    expect(await service.outgoing(OTHER_ACCOUNT, REGTEST, null)).toEqual([]);
     expect(store.outbox.size).toBe(1);
   });
 });

@@ -391,6 +391,29 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect(metrics.get('wallet_sync_bitcoin_watched_addresses', { blockchain: 'BitcoinRegtest' })).toBe(2 * GAP);
     });
 
+    it('stops following the addresses of a descriptor deleted with its imported seed', async () => {
+      const id = await addDescriptor();
+      await connect();
+      await sync.syncAddresses();
+      expect(connection.isSubscribed(hashOf(0, 0)) && connection.isSubscribed(hashOf(1, 0))).toBe(true);
+      // Deleting an imported seed cascades to its descriptor and their watched addresses.
+      await source.query(`DELETE FROM "btc_wallet_descriptor" WHERE "id" = $1`, [id]);
+      // A notification of such an address ends its subscription in the next run.
+      await setAddress(hashOf(0, 0), [], []);
+      await sync.syncAddresses();
+      expect(connection.isSubscribed(hashOf(0, 0))).toBe(false);
+      expect(connection.isSubscribed(hashOf(1, 0))).toBe(true);
+      // The hourly pass ends the others.
+      (sync as unknown as { nextExpiry: number }).nextExpiry = 0;
+      await sync.syncAddresses();
+      expect(connection.watched()).toEqual([]);
+      expect(log.messages('info')).toContain('addresses without row unsubscribed');
+      // Its parsed descriptor is gone as well: a new descriptor of the same key is parsed and derived again.
+      await addDescriptor();
+      await sync.syncAddresses();
+      expect(connection.isSubscribed(hashOf(1, GAP - 1))).toBe(true);
+    });
+
     it('follows a payment from the mempool into a block, then a spend, and extends the gap', async () => {
       await addDescriptor();
       await connect();

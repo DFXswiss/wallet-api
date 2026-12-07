@@ -561,13 +561,13 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     await insert('d', ACCOUNT, 'confirmed', `now() - interval '10 days'`);
     await insert('e', OTHER, 'queued', 'now()');
     await insert('f', ACCOUNT, 'rejected', 'now()', 'BitcoinTestnet4');
-    const rows = await store.outgoingOfAccount(ACCOUNT, REGTEST, 7 * 24 * 3_600_000, 50);
+    const rows = await store.outgoingOfAccount(ACCOUNT, REGTEST, 7 * 24 * 3_600_000, 50, null);
     expect(rows.map((row) => [row.txid, row.status])).toEqual([
       [txid('c'), 'confirmed'],
       [txid('b'), 'broadcast'],
       [txid('a'), 'queued'],
     ]);
-    expect(await store.outgoingOfAccount(ACCOUNT, REGTEST, 7 * 24 * 3_600_000, 1)).toHaveLength(1);
+    expect(await store.outgoingOfAccount(ACCOUNT, REGTEST, 7 * 24 * 3_600_000, 1, null)).toHaveLength(1);
   });
 
   it('serializes the spend work of a blockchain', async () => {
