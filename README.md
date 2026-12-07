@@ -651,7 +651,8 @@ wallet account must be allowed to spend from each of `addresses`:
   `balance-history` of the descriptor's account (they leave it out of the descriptor's addresses, and a request of it
   is answered like any address the account asks for first). The owner rows of the earlier rule (the first account
   that asked) are removed once by the migration `ProvenAddressOwner1798480000000`, unless a transaction of that
-  account from the address was broadcast; all API containers of the earlier image must be stopped before it runs (deploy
+  account from the address has the status `broadcast` or `confirmed` (these follow the txid, so this shows a
+  transaction with that txid and the key's signature reached the network, not that the account holds the key); all API containers of the earlier image must be stopped before it runs (deploy
   condition and what happens otherwise: docs/sync-service.md).
 - An address without owner that a registered descriptor (`POST descriptor`) derives is the descriptor's account's
   only. The sync service does not derive or link an address that another account owns into a descriptor, so

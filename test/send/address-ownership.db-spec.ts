@@ -291,6 +291,66 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
     await expect(new ChainStore(api).requestAddresses(REGTEST, HOLDER, [RECEIVE], 1_000)).resolves.toEqual(new Set());
   });
 
+  // The check "an address of the account's own descriptor" shadowed the caller's table alias, so once the account had a
+  // single descriptor address no other account owns, every address counted as its own descriptor's: none was masked as
+  // not synced, and the first prepare from an unclaimed, synced address went on to the coin selection (422) while one
+  // from an owned address answered 409.
+  /**
+   * HOLDER owns RECEIVE; `unclaimed` is watched and synced, and nobody owns it. INTRUDER asks for both (the sync
+   * service has not synced them since), then registers a descriptor that derives one address of its own. Answers
+   * `unclaimed`.
+   */
+  async function intruderWithOwnDescriptorAddress(): Promise<string> {
+    await holderSpendsOnce();
+    // Another address, watched and synced for someone else, that nobody owns.
+    const unclaimed = p2wpkh(8, REGTEST_PARAMS);
+    await new ChainStore(api).requestAddresses(REGTEST, HOLDER, [unclaimed], 1_000);
+    await syncPass();
+    // The other account asks for both; the sync service has not synced them since.
+    await expect(new ChainStore(api).requestAddresses(REGTEST, INTRUDER, [RECEIVE, unclaimed], 1_000)).resolves.toEqual(
+      new Set([RECEIVE, unclaimed]),
+    );
+    // It registers a descriptor; the gap extension derives one address of its own.
+    const [{ id }] = await owner.query(
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+       VALUES ($1, $2, $3, ${fixtureAccountKeySql('$3')}) RETURNING "id"`,
+      [REGTEST, INTRUDER, 'wpkh([00000000/84h/1h/0h]tpubintruder/<0;1>/*)'],
+    );
+    const derived = p2wpkh(11, REGTEST_PARAMS);
+    await new BitcoinStore(syncDb, REGTEST).addDerived(
+      id,
+      [
+        {
+          address: derived,
+          scripthash: 'cc'.repeat(32),
+          walletAccountId: INTRUDER,
+          descriptorId: id,
+          chain: 0,
+          index: 0,
+        },
+      ],
+      [1, 0],
+    );
+    await expect(new ChainStore(api).descriptorAddresses(REGTEST, INTRUDER)).resolves.toEqual([derived]);
+    return unclaimed;
+  }
+
+  it('masks addresses not synced since the request for an account that has a descriptor address of its own', async () => {
+    const unclaimed = await intruderWithOwnDescriptorAddress();
+    await expect(new ChainStore(api).requestAddresses(REGTEST, INTRUDER, [RECEIVE, unclaimed], 1_000)).resolves.toEqual(
+      new Set([RECEIVE, unclaimed]),
+    );
+  });
+
+  it('answers an owned and an unclaimed address alike for an account that has a descriptor address of its own', async () => {
+    const unclaimed = await intruderWithOwnDescriptorAddress();
+    const probe = (addresses: string[]) => () =>
+      service.prepare(INTRUDER, REGTEST, prepareDto({ addresses, changeAddress: INTRUDER_ADDRESS, amount: 'max' }));
+    expect(await refusal(probe([RECEIVE]))).toEqual(PENDING);
+    expect(await refusal(probe([unclaimed]))).toEqual(PENDING);
+    expect(await intruderPrepares()).toBe(0);
+  });
+
   // An account that named an address first (as the change address of a prepare that fails, as a spending address of a
   // prepare that fails, or through the account route) became its owner for good, and the key holder got 403 forever.
   it('lets no account claim an address without a signature of its key', async () => {

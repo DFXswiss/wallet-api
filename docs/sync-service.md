@@ -42,8 +42,13 @@ expired requests (`btc_address_request`); wallet-api inserts requests and renews
 starts again with a new `first_requested_at`). wallet-api records the owner of an address once, the account whose
 submit of a signed spend of it passed the signature check first (`btc_address_owner`); the sync service only reads it,
 and nobody changes or deletes it. The one-time migration `ProvenAddressOwner1798480000000` deleted the owner rows of
-the earlier rule (the first account that asked) unless the network accepted a transaction of their account that spends
-from the address (`btc_outgoing_transaction` with status `broadcast` or `confirmed`). The owner decides over a
+the earlier rule (the first account that asked) unless a transaction of their account that spends from the address has
+the status `broadcast` or `confirmed` (`btc_outgoing_transaction`). These statuses follow the txid, not the stored
+witness: the broadcaster counts the node's "already known" answers as broadcast, and the chain sync sets them when a
+transaction with that txid is seen. A kept row therefore shows only that a transaction with that txid, validly signed
+by the address key, reached the network: a row queued before submit verified signatures, with a junk witness and the
+txid of a transaction the key holder sent elsewhere, is kept as well (the same limit as the copy case, README,
+`POST prepare`, "What remains"). The owner decides over a
 descriptor of another account that derives the address: prepare, `account`, and `balance-history` treat such an
 address as no address of that descriptor, also while its row stays linked (an owner whose signed submit came after the
 gap extension linked the address; wallet-api cannot unlink a row).

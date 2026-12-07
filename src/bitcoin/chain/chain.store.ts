@@ -58,22 +58,29 @@ const nullableNumber = (value: unknown): number | null => (value === null ? null
 export type RequestedAddress = { address: string; status: AddressRow['status']; fresh: boolean; visible: boolean };
 
 /**
- * SQL: the watched address `w` has no owner (`btc_address_owner`) other than the wallet account `$2`. An owner
- * submitted a transaction validly signed by the address key, a descriptor proves nothing: a descriptor of one account may still be
- * linked to an address another account owns (when the owner's signed submit came after the link), and that address is
- * not the descriptor account's.
+ * SQL: the watched address row `watched` (an alias of `btc_watched_address`) has no owner (`btc_address_owner`) other
+ * than the wallet account `$2`. An owner submitted a transaction validly signed by the address key, a descriptor proves
+ * nothing: a descriptor of one account may still be linked to an address another account owns (when the owner's signed
+ * submit came after the link), and that address is not the descriptor account's. The subquery's own alias (`own_owner`)
+ * is used nowhere else, so it never shadows a table of the caller.
  */
-const notOwnedByOther = `NOT EXISTS (
-  SELECT 1 FROM "btc_address_owner" o
-  WHERE o."blockchain" = w."blockchain" AND o."address" = w."address" AND o."wallet_account_id" <> $2)`;
+const notOwnedByOther = (watched: string) => `NOT EXISTS (
+  SELECT 1 FROM "btc_address_owner" own_owner
+  WHERE own_owner."blockchain" = ${watched}."blockchain" AND own_owner."address" = ${watched}."address"
+    AND own_owner."wallet_account_id" <> $2)`;
 
 /**
- * SQL: `address` (a column) is an address of the account's own registered descriptors, derived by the sync service,
- * that no other account owns; `$1` is the blockchain, `$2` the wallet account.
+ * SQL: `address` (a column of the caller) is an address of the account's own registered descriptors, derived by the
+ * sync service, that no other account owns; `$1` is the blockchain, `$2` the wallet account. The subquery's aliases
+ * (`own_watched`, `own_descriptor`) are used nowhere else: the caller's `w."address"` must not resolve to a table of the
+ * subquery, or the condition would compare the address with itself and hold for every address once the account has
+ * one descriptor address.
  */
 const ownDescriptorAddress = (address: string) => `EXISTS (
-  SELECT 1 FROM "btc_watched_address" w JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
-  WHERE w."blockchain" = $1 AND w."address" = ${address} AND d."wallet_account_id" = $2 AND ${notOwnedByOther})`;
+  SELECT 1 FROM "btc_watched_address" own_watched
+  JOIN "btc_wallet_descriptor" own_descriptor ON own_descriptor."id" = own_watched."descriptor_id"
+  WHERE own_watched."blockchain" = $1 AND own_watched."address" = ${address}
+    AND own_descriptor."wallet_account_id" = $2 AND ${notOwnedByOther('own_watched')})`;
 
 /**
  * Asks the sync service to watch the addresses, inside the caller's transaction: a new address is added as `pending`
@@ -233,7 +240,7 @@ export class ChainStore {
     const rows = await this.db.query(
       `SELECT w."address" FROM "btc_watched_address" w
        JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
-       WHERE d."blockchain" = $1 AND d."wallet_account_id" = $2 AND ${notOwnedByOther}
+       WHERE d."blockchain" = $1 AND d."wallet_account_id" = $2 AND ${notOwnedByOther('w')}
        ORDER BY w."chain", w."derivation_index"`,
       [blockchain, walletAccountId],
     );
