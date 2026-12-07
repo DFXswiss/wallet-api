@@ -40,7 +40,7 @@ export const SPARK_FAILURE_MEMORY_MS = 2 * SPARK_REOPEN_MAX_MS;
 export const SPARK_WALLET_IDLE_MS = 2 * 60_000;
 /**
  * While accounts wait for an instance, no wallet keeps its instance longer than this, also with work going on; only a
- * prepared package that is not yet published or expired holds it longer (see `endLeases`).
+ * running prepare or a prepared package not yet published or expired holds it longer (see `leaseEnds`).
  */
 export const SPARK_WALLET_LEASE_MS = 5 * 60_000;
 
@@ -162,7 +162,7 @@ type Wallet = {
   heldUntil: number;
   /** The packages this open prepared and has not published yet (send id -> when the package expires). */
   packages: Map<string, number>;
-  /** Prepares running now: each may still store a package, so it holds the wallet like one (`endLeases`). */
+  /** Prepares running now: each may still store a package, so it holds the wallet like one (`leaseEnds`). */
   preparing: number;
 };
 
@@ -493,7 +493,8 @@ export class SparkWallets {
   /**
    * Queues `work` on an open wallet as `job`, unless the same work (`key`) is queued or running already. The work runs
    * only while the wallet is still open (not once it is closing); its errors are logged, never thrown into the job.
-   * Afterwards the wallet keeps its instance for at least `holdMs` more while others wait (`endLeases`).
+   * Afterwards the wallet counts as busy for `holdMs` more (`heldUntil`), which keeps it from an idle close while others
+   * wait; this applies only within its lease, the lease itself ends regardless (`leaseEnds`).
    */
   private enqueue(
     wallet: Wallet,
@@ -603,7 +604,7 @@ export class SparkWallets {
 
   /**
    * Queues the open receive and send requests of the open wallets. Each holds its wallet for the idle time; a package
-   * that was prepared holds it until it is published or expires (`endLeases`), so the wallet is still open to publish
+   * that was prepared holds it until it is published or expires (`leaseEnds`), so the wallet is still open to publish
    * it once the device has signed. While accounts wait for an instance, a wallet whose lease is over starts no prepare
    * (`prepare`): the send stays requested.
    */
@@ -687,7 +688,8 @@ export class SparkWallets {
         paymentId: transferId(unsigned),
         expiresAt: new Date(expiresAt),
       });
-      // Only a stored package holds the wallet (`endLeases`); a failed prepare holds it no longer than other work.
+      // Only a stored package holds the wallet after its prepare (`leaseEnds`); a failed prepare holds it no longer
+      // than other work.
       wallet.packages.set(request.id, expiresAt);
     } catch (error) {
       await this.deps.store.failSend(request.id, sparkErrorCode(error));
