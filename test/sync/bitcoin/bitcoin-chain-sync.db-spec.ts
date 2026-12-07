@@ -708,7 +708,8 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       await connect();
       await sync.syncAddresses();
       expect(await one(`SELECT "last_error" FROM "btc_wallet_descriptor" WHERE "id" = $1`, [bad])).toEqual({
-        last_error: expect.stringContaining('not a BIP-84 account descriptor'),
+        // The sync service reads all four script types an imported seed registers (M-03 part B).
+        last_error: expect.stringContaining('not an account descriptor of the types wpkh, tr, sh-wpkh, pkh'),
       });
       expect(log.messages('warn')).toContain('descriptor refused');
       expect((await one<{ count: string }>(`SELECT count(*) FROM "btc_watched_address"`)).count).toBe(String(2 * GAP));
