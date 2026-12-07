@@ -122,7 +122,8 @@ The routes per family:
 
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
   `PUT /v1/wallet/addresses` with chain `bitcoin`, and every `/v1/wallet/bitcoin/:blockchain/*` route (`account`,
-  `balance-history`, `descriptor`, `fees`, `prepare`, `submit`). The Esplora and Bitcoin routes belong to this family for
+  `balance-history`, `descriptor`, `fees`, `prepare`, `submit`, `transactions/:txid/receipt`). The Esplora and Bitcoin
+  routes belong to this family for
   every blockchain id (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
   the blockchain lookup, so an unknown id answers 403 rather than 404 while the family is off.
   `GET /v1/wallet/esplora/:blockchain/*` needs no session and answers only the paths in "Esplora proxy" below, from the
@@ -148,6 +149,25 @@ the sync service resolves them through `external_lookup` (step 7b). Until then e
 `GET /v1/wallet/chains` and `GET /v1/wallet/addresses` leave out the entries of a family that is off. Stored addresses
 stay in the database and are listed again when their family is switched on. `GET /v1/wallet/prices`,
 `GET /v1/wallet/prices/btc/history`, and `GET /v1/wallet/lists/:id` do not belong to a family.
+
+### Wallet features
+
+Features of the wallet that are deployed before they are offered are switched per environment as well: each
+environment file sets `walletFeatures` (src/config/wallet-features.ts), one switch per feature, `true` (on) or `false`
+(off). A missing switch, a value other than `true` or `false`, or an unknown feature stops boot, as for the families.
+While a feature is off, its routes answer 403 `WalletFeatureDisabled`, after the family check of the route (a family that
+is off still answers 403 `WalletFamilyDisabled`) and before the session check, any validation, and any database access;
+everything else behaves as without the feature.
+
+| Environment (`ENVIRONMENT`) | `chainReceipts` |
+| --------------------------- | --------------- |
+| `prd`                       | `false`         |
+| `stg`                       | `false`         |
+| `dev`                       | `true`          |
+| `loc`                       | `true`          |
+
+- `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
+  transaction (section "`GET transactions/:txid/receipt`").
 
 ## Spark
 
@@ -480,7 +500,7 @@ body and answers 400 `BadRequest` for the missing required fields.
 
 `account`, `fees`, and `descriptor` (step 3 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)),
 `balance-history` (step 5), and `prepare` and `submit` (step 6) answer from the database of this service; the sync
-service fills it and sends the transactions. They depend on no Esplora upstream.
+service fills it and sends the transactions. They depend on no Esplora upstream. So does `transactions/:txid/receipt`.
 
 ### `POST descriptor`
 
@@ -637,6 +657,69 @@ Errors:
 - 409 `TooManyAddresses`: as for `account`.
 - 429 `BalanceHistoryRateLimited`: the account sent 10 requests in the last minute to this instance.
 - 503 `PricesNotSynced`: the price series is not in the database yet.
+
+### `GET transactions/:txid/receipt`
+
+The PDF receipt of one transaction of the wallet, for download from the transaction detail. Behind the wallet feature
+`chainReceipts` (section "Wallet features"): while it is off the route answers 403 `WalletFeatureDisabled`. Request:
+`GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt?currency=chf|eur|usd&language=de|en|fr|it` with the
+wallet session. `currency` is required; `language` is optional, English without it. Nothing else of the request is
+read: no other query parameter, header, or body reaches the receipt, and the route needs no key, seed, or password of
+the wallet and accepts none (a transaction id is 64 hex digits, so a key, an extended key, or a mnemonic in its place
+answers 400 before anything is read).
+
+Response 200: `application/pdf`, `Content-Disposition: attachment; filename="transaction-receipt-<blockchain>-<first
+16 digits of the txid>-<language>.pdf"`, `Cache-Control: no-store`. The PDF is rendered in this process from the rows
+of the database only, read in one read-only snapshot: the transaction (`btc_transaction`), the wallet's part in it
+(`btc_address_transaction` of the wallet's addresses), the tip (`btc_chain_tip`), and the price series
+(`price_point`). It uses the PDF standard fonts only; nothing is loaded or fetched. It states:
+
+- the receipt number (`<blockchain>-<first 16 digits of the txid>-<first 8 digits of the wallet reference>`), the
+  time of issue, and the status: `Confirmed`, or `Pending (not confirmed yet)` for a transaction in the mempool;
+- the wallet reference (the first 16 hex digits of the SHA-256 of the wallet account id, never the id), the network,
+  the asset as the asset registry names it (`Bitcoin:BTC`), the type (incoming, outgoing, or a transfer between own
+  addresses, as `direction` of `account`), and the block time;
+- the amounts from the wallet's point of view, in BTC with all 8 decimals: for an incoming payment what each wallet
+  address received; for an outgoing one each output to another wallet (at most 20 one by one, the rest as one line;
+  an output without an address as `OP_RETURN` or its script) and the network fee; for a transfer between own
+  addresses the amount moved and the fee; then the net change of the wallet. Each line with its fiat value in
+  `currency`;
+- the valuation: the exchange rate and the time of the price it uses: the stored price nearest to the block time from
+  the finest series of `price_point` that has one within one step of that series (10 minutes for `1d`, an hour for
+  `1w` and `1m`, a day for `1y` and `all`). Without such a price the receipt states no fiat value and says why; it never
+  estimates one. A pending transaction, a confirmed one whose block time is not known yet, and a transaction on
+  `BitcoinTestnet4` or `BitcoinRegtest` (no market value) get no fiat value either, each with its reason. Fiat values
+  are the amounts times the rate, rounded half up to cents;
+- the chain transaction: its id, block, block hash, and confirmations.
+
+The transaction must be one of the wallet account's addresses on that blockchain: an address of one of its registered
+descriptors, or an address it asked for (`account`, `balance-history`, `prepare`) whose request has not expired and
+that the sync service synced after the account's first request of it; in either case not an address another account
+owns (`btc_address_owner`). Any other transaction, also one of another account, answers 404 `TransactionNotFound`, the
+same as a transaction the database does not hold.
+
+Each wallet account may ask for 10 receipts per minute (a sliding window in the memory of each running instance); the
+next request answers 429 `ReceiptRateLimited` before anything is checked or read. Every request that passes the
+session check uses the budget, also one that is then refused.
+
+The checks run in this order: family (403 `WalletFamilyDisabled`), feature (403 `WalletFeatureDisabled`), session
+(401), the per-account budget, blockchain, `txid`, `currency`, `language`; then the database.
+
+Errors:
+
+- 400 `TxidInvalid`: `:txid` is not 64 hex digits.
+- 400 `CurrencyInvalid`: `currency` missing, given twice, or not exactly `chf`, `eur`, or `usd`.
+- 400 `LanguageInvalid`: `language` given twice or not exactly `de`, `en`, `fr`, or `it`.
+- 403 `WalletFeatureDisabled`: the feature `chainReceipts` is off in this environment.
+- 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
+- 404 `TransactionNotFound`: no transaction of the wallet account with this id on this blockchain.
+- 409 `TransactionDropped`: the transaction left the mempool without a block; there is nothing to give a receipt for.
+- 429 `ReceiptRateLimited`: the account asked for 10 receipts in the last minute to this instance.
+- 503 `PricesNotSynced`: on `Bitcoin`, no price of `currency` is in the database yet.
+
+The document model and the renderer (`src/receipts/`) do not depend on the kind of transaction: a receipt of another
+kind (a buy, a sell, a swap, a fiat deposit, a bank payout) builds a `ReceiptDocument` from its own rows and renders it
+with `renderReceiptPdf`; see [docs/receipts.md](docs/receipts.md).
 
 ### `GET fees`
 

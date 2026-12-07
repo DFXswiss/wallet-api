@@ -29,6 +29,22 @@ function outputTotal(rawHex: string): number {
   );
 }
 
+/**
+ * The direction of one transaction for the wallet, from what its addresses together received and sent in it: nothing
+ * sent is `incoming`; every input from the wallet and every output to it (sent = received + fee) is `self`, a transfer
+ * between own addresses; anything else is `outgoing`. `account` and the receipt of a transaction share it.
+ */
+export function historyDirection(tx: {
+  received: number;
+  sent: number;
+  fee: number | null;
+  rawHex: string;
+}): HistoryDirection {
+  const self =
+    tx.sent > 0 && tx.fee !== null && tx.received === outputTotal(tx.rawHex) && tx.sent === tx.received + tx.fee;
+  return tx.sent === 0 ? 'incoming' : self ? 'self' : 'outgoing';
+}
+
 function historyEntries(rows: readonly HistoryRow[], tipHeight: number): HistoryView[] {
   const byTxid = new Map<string, HistoryRow & { received: number; sent: number }>();
   for (const row of rows) {
@@ -41,10 +57,7 @@ function historyEntries(rows: readonly HistoryRow[], tipHeight: number): History
     }
   }
   return [...byTxid.values()].map((tx) => {
-    // Every input the wallet paid from and every output to the wallet: a transfer between own addresses.
-    const self =
-      tx.sent > 0 && tx.fee !== null && tx.received === outputTotal(tx.rawHex) && tx.sent === tx.received + tx.fee;
-    const direction: HistoryDirection = tx.sent === 0 ? 'incoming' : self ? 'self' : 'outgoing';
+    const direction = historyDirection(tx);
     return {
       txid: tx.txid,
       confirmed: tx.blockHeight !== null,

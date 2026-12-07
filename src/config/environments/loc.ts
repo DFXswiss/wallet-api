@@ -14,4 +14,8 @@ export const LocEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
+  // Wallet features (src/config/wallet-features.ts): on in dev and loc, off in stg and prd (403 WalletFeatureDisabled).
+  walletFeatures: {
+    chainReceipts: true, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
+  },
 };

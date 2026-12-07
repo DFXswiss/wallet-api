@@ -69,7 +69,7 @@ export type RequestedAddress = { address: string; status: AddressRow['status']; 
  * submit came after the link), and that address is not the descriptor account's. The subquery's own alias (`own_owner`)
  * is used nowhere else, so it never shadows a table of the caller.
  */
-const notOwnedByOther = (watched: string) => `NOT EXISTS (
+export const notOwnedByOther = (watched: string) => `NOT EXISTS (
   SELECT 1 FROM "btc_address_owner" own_owner
   WHERE own_owner."blockchain" = ${watched}."blockchain" AND own_owner."address" = ${watched}."address"
     AND own_owner."wallet_account_id" <> $2)`;

@@ -1,4 +1,5 @@
 import { WalletFamilySwitches, readWalletFamilies } from './wallet-families';
+import { readWalletFeatures } from './wallet-features';
 import { readWalletLookups } from './wallet-lookups';
 
 export const WALLET_ENVIRONMENTS = ['prd', 'stg', 'dev', 'loc'] as const;
@@ -36,6 +37,7 @@ export function readWalletRuntimeConfig(env: NodeJS.ProcessEnv = process.env): W
   }
   const walletFamilies = readWalletFamilies(environment);
   readWalletLookups(environment);
+  readWalletFeatures(environment);
   return { environment, databaseUrl, sessionSecret, port: parsedPort, walletFamilies };
 }
 
@@ -47,6 +49,7 @@ export function validateEnvironment(config: Record<string, unknown>): Record<str
   const environment = parseEnvironment(config.ENVIRONMENT);
   readWalletFamilies(environment);
   readWalletLookups(environment);
+  readWalletFeatures(environment);
   if (typeof config.DATABASE_URL !== 'string' || config.DATABASE_URL.length === 0) {
     throw new Error('DATABASE_URL is required');
   }
