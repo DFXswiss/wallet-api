@@ -11,6 +11,7 @@ import { BitcoinSendService } from '../src/bitcoin/bitcoin-send.service';
 import { BitcoinController } from '../src/bitcoin/bitcoin.controller';
 import { ChainService } from '../src/bitcoin/chain/chain.service';
 import { PrepareLimiter } from '../src/bitcoin/prepare-limiter';
+import { SubmitLimiter } from '../src/bitcoin/submit-limiter';
 import { MAX_PSBT_BASE64_LENGTH } from '../src/bitcoin/raw-transaction';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../src/config/wallet-families';
@@ -46,6 +47,7 @@ describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
         { provide: BitcoinSendService, useValue: send.service },
         // The per-account prepare budget has its own spec (prepare-limit-http); here it never answers.
         { provide: PrepareLimiter, useValue: { take: () => undefined } },
+        { provide: SubmitLimiter, useValue: { take: () => undefined } },
         SessionGuard,
         BitcoinFamilyGuard,
       ],

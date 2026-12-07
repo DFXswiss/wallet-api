@@ -148,3 +148,15 @@ export const PREPARE_REQUESTS_PER_WINDOW = 10;
 export const PREPARE_WINDOW_MS = 60 * 1000;
 /** Accounts tracked by the prepare limiter of one instance; the least recently used one is dropped beyond. */
 export const PREPARE_LIMITER_MAX_ACCOUNTS = 100_000;
+
+/**
+ * `submit` requests per wallet account and minute, in each running instance. A submit of a payment that is not queued
+ * yet (with the signed transaction, or by its `prepareId` alone) waits for the spend lock of its blockchain, which
+ * every prepare and submit of every account needs, so one account must not be able to ask for it without a bound. A
+ * client sends at most a few submits per payment (the wallet package tries a signed payment six times), so 30 leaves
+ * room for several payments and their repeats.
+ */
+export const SUBMIT_REQUESTS_PER_WINDOW = 30;
+export const SUBMIT_WINDOW_MS = 60 * 1000;
+/** Accounts tracked by the submit limiter of one instance; the least recently used one is dropped beyond. */
+export const SUBMIT_LIMITER_MAX_ACCOUNTS = 100_000;

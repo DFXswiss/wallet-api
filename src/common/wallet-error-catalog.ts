@@ -141,6 +141,10 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Too many payments were started. Please try again in a minute.',
     retryable: true,
   },
+  SubmitRateLimited: {
+    userMessage: 'Too many requests were sent for your payments. Please try again in a minute.',
+    retryable: true,
+  },
   AccountRateLimited: {
     userMessage: 'Your wallet was refreshed too often. Please try again in a minute.',
     retryable: true,

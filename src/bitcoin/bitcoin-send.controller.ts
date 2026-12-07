@@ -15,6 +15,7 @@ import { BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } from './bitcoin-p
 import { BitcoinSendService, RETRY_LATER_CODES, SYNC_RETRY_AFTER_SECONDS, SubmitResult } from './bitcoin-send.service';
 import { BitcoinSubmitRequestDto, BitcoinSubmitResponseDto } from './bitcoin-submit.dto';
 import { PrepareLimiter } from './prepare-limiter';
+import { SubmitLimiter } from './submit-limiter';
 
 const BlockchainParam = () =>
   ApiParam({
@@ -47,6 +48,7 @@ export class BitcoinSendController {
   constructor(
     private readonly send: BitcoinSendService,
     private readonly prepares: PrepareLimiter,
+    private readonly submits: SubmitLimiter,
   ) {}
 
   @Post('prepare')
@@ -79,6 +81,8 @@ export class BitcoinSendController {
     @Body() dto: BitcoinSubmitRequestDto,
     @Res({ passthrough: true }) response: Response,
   ): Promise<BitcoinSubmitResponseDto> {
+    // As for prepare: after the guards and the ValidationPipe, before any service check.
+    this.submits.take(request.walletAccountId as string);
     let result: SubmitResult;
     try {
       result = await this.send.submit(request.walletAccountId, blockchain, dto);

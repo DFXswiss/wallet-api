@@ -37,6 +37,7 @@ describe('the codes of the payment routes', () => {
       'bitcoin-network.ts',
       'account-limiter.ts',
       'prepare-limiter.ts',
+      'submit-limiter.ts',
       'chain/chain-networks.ts',
     ].map((file) => join(bitcoin, file));
     const raised = [...raisedCodes(files), 'HistoryLimitInvalid', 'DescriptorNotRegistered', 'TooManyAddresses'].sort();

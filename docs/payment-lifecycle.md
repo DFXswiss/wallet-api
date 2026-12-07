@@ -70,6 +70,12 @@ given under the spend lock and ends the prepared payment (`expires_at` = now). A
 answers 410 `PrepareExpired` and sends nothing, and the payment's inputs are free for the next payment. Had the signed
 submit been queued first, the answer is its status instead.
 
+A submit of a payment that is not queued yet waits for the spend lock of its blockchain, which the prepares and submits
+of every account share. So that one account cannot ask for that lock without a bound (for example by submitting the id
+of an expired prepared payment again and again), `POST submit` has a budget of 30 requests per account and minute in
+each running instance; beyond it the answer is 429 `SubmitRateLimited` before any database read, and nothing is
+queued. A client sends a few submits per payment, so a person does not reach it.
+
 ## Refusals
 
 The codes these routes raise themselves are in a catalog (`src/common/wallet-error-catalog.ts`). A catalogued code

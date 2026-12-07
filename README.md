@@ -575,11 +575,12 @@ fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, re
 
 Errors:
 
-- 400 `BadRequest`: `addresses` not an array of strings (including `null`); `historyLimit` not a number (including
-  `null`).
-- 400 `AddressInvalid`: no address, more than 50, or one that is not P2WPKH on the network (including a wrong length).
+- 400 `BadRequest`: `addresses` or `receiveAddresses` not an array of strings (including `null`); `historyLimit` not a
+  number (including `null`).
+- 400 `AddressInvalid`: `addresses` or `receiveAddresses` with no address, more than 50, or one that is not P2WPKH on
+  the network (including a wrong length); both fields in one request.
 - 400 `HistoryLimitInvalid`: `historyLimit` not an integer from 1 to 100 (for example `0`, `101`, `1.5`).
-- 404 `DescriptorNotRegistered`: no `addresses` and no registered descriptor.
+- 404 `DescriptorNotRegistered`: no `addresses`, no `receiveAddresses` and no registered descriptor.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 409 `TooManyAddresses`: the addresses new to the wallet account would take it over 1000 addresses of the
   blockchain it requested within the last 30 days, or would take the requests of all accounts waiting for their first
@@ -899,6 +900,11 @@ Errors:
   with another sighash type), also on a repeat after a successful submit. Nothing is queued and the inputs stay
   reserved only by the prepared payment.
 - 422 `BroadcastRejected`, 502 `BroadcastFailed`: see above.
+- 429 `SubmitRateLimited`: the account sent 30 submits in the last minute to this instance (with or without a signed
+  transaction, repeats and refused ones included). The budget applies after the guards and the type check of the body
+  and before any database read, and is kept in the memory of each running instance: a submit may wait for the spend
+  lock of its blockchain, which the prepares and submits of every account share. Nothing was queued by the refused
+  request; a payment queued earlier is unaffected.
 - 503 `SpendLockBusy` (with `Retry-After: 5`): the spend lock of the blockchain was not free within 5 seconds; nothing
   was queued.
 
