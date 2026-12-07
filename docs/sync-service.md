@@ -213,11 +213,17 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   handshake of a connect, the control request, the tip, the fees, a broadcast), after a subscription that timed out
   before the run, and while a suspect is still undecided (see "Quarantine"), the run sends no further request to the
   server: no expiry of requested addresses, no control request (so a refusal of the same batch is not booked in that
-  run), no decision, no subscription, no unsubscribe, no read, no probe and no further gap round. electrs finishes the
+  run), no decision, no subscription, no unsubscribe, no read, no probe and no further gap round. The batch subscription
+  of the confirmed addresses and the unsubscribe of expired addresses go out in batches of 100 and stop before the next
+  batch; a batch already sent cannot be withdrawn. The addresses of a stopped subscription stay unsubscribed until the
+  next run subscribes them; those of a stopped unsubscribe are no longer watched all the same. The resubscription of a
+  reconnect belongs to its connection, not to the run, and is not stopped. electrs finishes the
   lookup that timed out, and any request behind it would time out as well. Only the first timeout of a run can be
   booked on its address, and only when it was one of that address's own requests; a request that was already on its
   way may time out behind it and books nothing. A descriptor address found used before the timeout triggers the next
-  run, which extends its gap.
+  run, which extends its gap. A run that ends on a timeout loses no work: the status hashes it took go back to the next
+  run, as after a failed run (a timeout of another connection leaves `addresses` open, so no resubscription would bring
+  them again), and a suspect whose decision was cut short stays a suspect.
 - **Quarantine.** electrs serves its connections one request after the other, so a control request sent after a
   timeout waits behind the same slow lookup and times out as well; a timeout is therefore never followed by a control
   request at once. Where a timeout is booked depends on the address:
@@ -233,7 +239,9 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
     sends the control request: when that fails or times out, the server is
     still busy or fails, the run fails and nothing is booked. When it passes, every lookup ahead of it is done, and
     each suspect is subscribed (when it is not) and read alone; a timeout now is its own failure. A suspect whose read
-    timed out keeps its subscription; it is not read again until the decision.
+    timed out keeps its subscription; it is not read again until the decision. It stays a suspect until it is read,
+    booked, or no confirmed address any more: a decision that a timeout behind another one, a lost connection or a
+    failing server cut short is taken again by a later run.
 
   When the read fails otherwise (an error answer of the server; a lost connection and a failing database end the run
   instead, see below), or its subscription alone (after a read on probation, or in a decision on a suspect) is

@@ -2393,6 +2393,119 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect(mock.calls.slice(before).map((call) => call.method)).not.toContain('blockchain.scripthash.get_history');
     });
   });
+
+  describe('a run that ends on a timeout of a request on another connection', () => {
+    /** A payment to the address, which the server notifies. */
+    const pay = async (address: string, hash: string) => {
+      const funding = fundingTx([[address, 2_000n]]);
+      addTx(funding);
+      await setAddress(
+        hash,
+        [{ tx_hash: funding.txid, height: 0 }],
+        [{ tx_hash: funding.txid, tx_pos: 0, height: 0, value: 2_000 }],
+      );
+    };
+    /**
+     * Reports a timed-out ping, as the chain or the probe connection would, while the server serves the next history
+     * read: the connection of the addresses stays open, so no resubscription brings their status hashes again.
+     */
+    const pingTimesOutDuringNextRead = () => {
+      const history = mock.handlers['blockchain.scripthash.get_history'];
+      mock.handlers['blockchain.scripthash.get_history'] = (params, socket) => {
+        mock.handlers['blockchain.scripthash.get_history'] = history;
+        sync.onTimeout('server.ping', []);
+        return history(params, socket);
+      };
+    };
+    const controlRequests = () =>
+      mock.calls.filter(
+        (call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === CONTROL_SCRIPTHASH,
+      ).length;
+
+    it('keeps the status hashes it took, so the confirmed addresses after the cut are read by a later run', async () => {
+      await connect();
+      const addresses = [account.address(0, 0), account.address(0, 1)];
+      await insertAddresses(...addresses);
+      await sync.syncAddresses();
+      expect(connection.isSubscribed(hashOf(0, 0)) && connection.isSubscribed(hashOf(0, 1))).toBe(true);
+      await pay(addresses[0], hashOf(0, 0));
+      await pay(addresses[1], hashOf(0, 1));
+      pingTimesOutDuringNextRead();
+      await expect(sync.syncAddresses()).resolves.toBeUndefined();
+      expect(connection.connected).toBe(true);
+      for (let run = 0; run < 3; run++) {
+        await expect(sync.syncAddresses()).resolves.toBeUndefined();
+      }
+      for (const address of addresses) {
+        expect(await watched(address)).toMatchObject({
+          status: 'synced',
+          unconfirmed_balance: '2000',
+          failed_attempts: 0,
+        });
+      }
+    });
+
+    it('keeps a suspect whose decision came behind another timeout, and decides on it in a later run', async () => {
+      await connect();
+      const address = account.address(0, 0);
+      await insertAddresses(address);
+      await sync.syncAddresses();
+      await pay(address, hashOf(0, 0));
+      // Its read is cut by the timeout: a suspect.
+      pingTimesOutDuringNextRead();
+      await expect(sync.syncAddresses()).resolves.toBeUndefined();
+      expect(await watched(address)).toMatchObject({ unconfirmed_balance: '0', failed_attempts: 0 });
+      // The decision: the control request passes, then another timeout comes first while the suspect is read alone.
+      const before = controlRequests();
+      pingTimesOutDuringNextRead();
+      await expect(sync.syncAddresses()).resolves.toBeUndefined();
+      expect(controlRequests()).toBe(before + 1);
+      expect(await watched(address)).toMatchObject({
+        status: 'synced',
+        unconfirmed_balance: '0',
+        failed_attempts: 0,
+        next_retry_at: null,
+      });
+      // Nothing booked, and still a suspect: the next run decides on it again.
+      await expect(sync.syncAddresses()).resolves.toBeUndefined();
+      expect(controlRequests()).toBe(before + 2);
+      expect(await watched(address)).toMatchObject({
+        status: 'synced',
+        unconfirmed_balance: '2000',
+        failed_attempts: 0,
+      });
+    });
+
+    it('sends no further batch of subscriptions after the timeout, and subscribes the rest in the next run', async () => {
+      await connect();
+      const addresses = Array.from({ length: RESUBSCRIBE_BATCH + 20 }, (_, index) => account.address(0, index));
+      await insertAddresses(...addresses);
+      // Confirmed addresses that are not subscribed yet: the run subscribes them in batches of 100.
+      await source.query(
+        `UPDATE "btc_watched_address" w SET "scripthash" = data."hash", "status" = 'synced', "synced_at" = now()
+         FROM unnest($1::text[], $2::text[]) AS data("address", "hash") WHERE w."address" = data."address"`,
+        [addresses, addresses.map((_, index) => hashOf(0, index))],
+      );
+      const subscribe = mock.handlers['blockchain.scripthash.subscribe'];
+      mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) => {
+        mock.handlers['blockchain.scripthash.subscribe'] = subscribe;
+        sync.onTimeout('server.ping', []);
+        return subscribe(params, socket);
+      };
+      const subscriptions = () =>
+        mock.calls.filter(
+          (call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] !== CONTROL_SCRIPTHASH,
+        ).length;
+
+      await expect(sync.syncAddresses()).resolves.toBeUndefined();
+      expect(subscriptions()).toBe(RESUBSCRIBE_BATCH);
+      expect(connection.subscribed).toBe(RESUBSCRIBE_BATCH);
+      expect(connection.connected).toBe(true);
+      await expect(sync.syncAddresses()).resolves.toBeUndefined();
+      expect(subscriptions()).toBe(addresses.length);
+      expect(connection.subscribed).toBe(addresses.length);
+    });
+  });
 });
 
 describe('Mutex', () => {

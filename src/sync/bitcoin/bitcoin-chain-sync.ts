@@ -28,8 +28,10 @@ export type ElectrumApi = {
   readonly connected: boolean;
   readonly tip: { height: number; hex: string } | undefined;
   request<T>(method: string, params?: readonly unknown[]): Promise<T>;
-  subscribe(scripthashes: readonly string[]): Promise<Map<string, string | null>>;
-  unsubscribe(scripthashes: readonly string[]): Promise<void>;
+  /** In batches; none is sent once `stop` answers true, and the rest stays wanted but not subscribed. */
+  subscribe(scripthashes: readonly string[], stop?: () => boolean): Promise<Map<string, string | null>>;
+  /** In batches; none is sent once `stop` answers true, and the rest is unwatched all the same. */
+  unsubscribe(scripthashes: readonly string[], stop?: () => boolean): Promise<void>;
   isSubscribed(scripthash: string): boolean;
   unwatch(scripthash: string): void;
 };
@@ -168,7 +170,9 @@ export class BitcoinChainSync {
   /**
    * Confirmed addresses whose read or subscription timed out on the address connection; nothing is booked on them yet.
    * electrs serves all its connections one request after the other, so the timeout may belong to another address's slow
-   * lookup ahead of it. The next run decides once the control request shows the server idle (`judgeSuspects`).
+   * lookup ahead of it. The next run decides once the control request shows the server idle (`judgeSuspects`). A
+   * suspect stays here until it is read, booked (`quarantine`), or no confirmed address any more, so a decision that a
+   * timeout or a failure cut short is taken again by a later run.
    */
   private readonly suspects = new Map<string, Error>();
   /**
@@ -177,7 +181,8 @@ export class BitcoinChainSync {
    * handshake of a connect, the control request, the tip, the fees, a broadcast), or a subscription timed out before it
    * (`subscribeFailures`). electrs finishes the lookup that timed out, so from then on the run sends no further request
    * to the server: no expiry, no control request (`serverWorks`), no decision, no subscription, no read (`guarded`), no
-   * probe, no gap round.
+   * probe, no gap round. A batch subscription or an unsubscribe of the expiry stops before its next batch of 100
+   * (`stop` of the connection); a batch already sent cannot be withdrawn.
    */
   private runTimedOut = false;
   /**
@@ -524,7 +529,9 @@ export class BitcoinChainSync {
    * sends no further request to the server, which may still be busy with that lookup: no expiry,
    * no control request (`serverWorks` refuses it, so a refusal of the same batch is not booked), no decision, no
    * subscription, no read (`guarded`), no probe, no further gap round (a used descriptor address triggers the next run,
-   * so it extends its gap). Only the first timeout of a run can be booked as an address's own (`bookTimeout`); a request
+   * so it extends its gap); a batch subscription or an unsubscribe of the expiry stops before its next batch of 100. The
+   * status hashes the run took go back to the next run (`endAfterTimeout`), and a suspect whose decision was cut short
+   * stays a suspect. Only the first timeout of a run can be booked as an address's own (`bookTimeout`); a request
    * already on its way when another one timed out may time out behind it and books nothing. The run fails, and books nothing
    * on the address it was at, when the address connection is not connected at its start, when a connection is lost
    * during a read or a subscription (the batch of the confirmed addresses, or the subscription that confirms an address
@@ -591,7 +598,8 @@ export class BitcoinChainSync {
     );
     this.nextExpiry = now + EXPIRE_INTERVAL_MS;
     if (scripthashes.length > 0) {
-      await this.addressElectrum.unsubscribe(scripthashes);
+      // No further batch after a timeout of this run; the rest is unwatched all the same.
+      await this.addressElectrum.unsubscribe(scripthashes, () => this.runTimedOut);
       this.log.info('requested addresses expired', { blockchain: this.blockchain, addresses: scripthashes.length });
     }
   }
@@ -607,35 +615,47 @@ export class BitcoinChainSync {
       const confirmedUsed = await this.syncConfirmedAddresses(statuses);
       if (this.runTimedOut || this.suspects.size > 0) {
         // Also while a timeout on the address connection is still undecided.
-        return this.endAfterTimeout(confirmedUsed);
+        return this.endAfterTimeout(confirmedUsed, statuses);
       }
       const probedUsed = await this.probeAddresses();
       if (this.runTimedOut) {
-        return this.endAfterTimeout(confirmedUsed || probedUsed);
+        return this.endAfterTimeout(confirmedUsed || probedUsed, statuses);
       }
       return confirmedUsed || probedUsed;
     } catch (error) {
       // An address the run synced on probation may be confirmed in the database but not subscribed yet (the run ended
       // before its subscription): the next run loads every confirmed address and subscribes the ones that are not.
       this.loadedAll = false;
-      // Nothing of this run is lost: its notifications are compared again on the next run.
-      statuses.forEach((status, hash) => {
-        if (!this.notified.has(hash)) {
-          this.notified.set(hash, status);
-        }
-      });
+      this.keepNotifications(statuses);
       throw error;
     }
   }
 
   /**
-   * Ends the gap rounds of a run after a timeout; a used descriptor address has the next run extend its gap. A step the
-   * timeout skipped or did not book (a confirming subscription of an address synced on probation, a subscription that
-   * timed out behind an earlier timeout) can leave an address confirmed in the database but not subscribed: the next
-   * run loads every confirmed address and subscribes the ones that are not, as after a failed run.
+   * Puts the status hashes a run took back for the next run, unless a newer one arrived meanwhile. The next run compares
+   * each with the stored one again, so an address the run did not read (the pass was cut) is read then, and one it read
+   * is not read again (its stored status is the new one).
    */
-  private endAfterTimeout(used: boolean): false {
+  private keepNotifications(statuses: ReadonlyMap<string, string | null>): void {
+    statuses.forEach((status, hash) => {
+      if (!this.notified.has(hash)) {
+        this.notified.set(hash, status);
+      }
+    });
+  }
+
+  /**
+   * Ends the gap rounds of a run after a timeout; a used descriptor address has the next run extend its gap. The
+   * timeout may have come from another connection, which leaves the address connection open: no resubscription brings
+   * the status hashes of the confirmed addresses again, so the ones the run took go back to the next run
+   * (`keepNotifications`), as after a failed run. A step the timeout skipped or did not book (a confirming subscription
+   * of an address synced on probation, a subscription that timed out behind an earlier timeout, a batch subscription
+   * stopped after its first batches) can leave an address confirmed in the database but not subscribed: the next run
+   * loads every confirmed address and subscribes the ones that are not, as after a failed run.
+   */
+  private endAfterTimeout(used: boolean, statuses: ReadonlyMap<string, string | null>): false {
     this.loadedAll = false;
+    this.keepNotifications(statuses);
     if (used) {
       this.trigger('addresses');
     }
@@ -711,8 +731,11 @@ export class BitcoinChainSync {
    * alone, each right after the server proved idle, so a timeout now is the address's own and puts it into quarantine;
    * the first one ends the decisions and the pass of this run. A suspect that is no confirmed address any more is
    * dropped. After a timeout of this run (also a subscription that timed out at a reconnect before it) nothing is sent
-   * and the decisions wait for the next run. Answers whether a descriptor address is used, and whether the decisions
-   * ended early (`cut`: a timeout, or the connection is gone).
+   * and the decisions wait for the next run. A suspect leaves `suspects` only when it is read, booked (`quarantine`), or
+   * dropped: one whose decision a timeout cut short without booking it (it came behind an earlier timeout,
+   * `bookTimeout`), or a failure ended (the connection is gone, the server fails), is decided again by a later run.
+   * Answers whether a descriptor address is used, and whether the decisions ended early (`cut`: a timeout, or the
+   * connection is gone).
    */
   private async judgeSuspects(): Promise<{ used: boolean; cut: boolean }> {
     const [first] = this.suspects.values();
@@ -726,14 +749,14 @@ export class BitcoinChainSync {
       throw new Error(`${this.blockchain} Electrum server failing: ${first.message}`);
     }
     let used = false;
-    for (const [hash, timeout] of [...this.suspects]) {
+    for (const hash of [...this.suspects.keys()]) {
       const [row] = await this.store.addressesByScripthash([hash]);
       if (this.runTimedOut) {
         // A subscription of a reconnect timed out meanwhile: nothing more is sent, this one waits for a later run.
         return { used, cut: true };
       }
-      this.suspects.delete(hash);
       if (!row) {
+        this.suspects.delete(hash);
         continue;
       }
       if (!this.addressElectrum.isSubscribed(hash)) {
@@ -742,23 +765,28 @@ export class BitcoinChainSync {
         if (failure) {
           this.subscribeFailures.delete(hash);
           if (failure instanceof ElectrumTimeoutError) {
+            // Booked (`quarantine` ends the suspicion), or kept for a later run when it came behind another timeout.
             await this.bookTimeout(hash, failure, new Set([timeoutKey(SUBSCRIBE, [hash])]));
             return { used, cut: true };
           }
+          // Booked, or the server fails: the run fails and the suspect stays.
           await this.bookFailure(hash, failure);
           continue;
         }
         if (!this.addressElectrum.isSubscribed(hash)) {
           // Not connected: still wanted, and decided on a later run.
-          this.suspects.set(hash, timeout);
           return { used, cut: true };
         }
       }
       const result = await this.syncRows([row], this.addressElectrum, 'verdict');
       used ||= result.used;
       if (result.cut) {
+        // A timeout of its read was booked (`quarantine` ends the suspicion), or it came behind another timeout, or the
+        // connection was gone: then the suspect stays for a later run.
         return { used, cut: true };
       }
+      // Read, or refused and booked.
+      this.suspects.delete(hash);
     }
     return { used, cut: false };
   }
@@ -804,11 +832,15 @@ export class BitcoinChainSync {
     await this.quarantine(hash, error);
   }
 
-  /** Puts the address into quarantine: no longer watched until its pause ends, and counted as a failed sync. */
+  /**
+   * Puts the address into quarantine: no longer watched until its pause ends, and counted as a failed sync. That is the
+   * decision on a suspect as well.
+   */
   private async quarantine(hash: string, error: Error): Promise<void> {
     this.log.warn('address sync failed', { blockchain: this.blockchain, error });
     this.addressElectrum.unwatch(hash);
     await this.store.quarantine(hash, error);
+    this.suspects.delete(hash);
     this.metrics.inc('wallet_sync_bitcoin_address_syncs_total', 'Address syncs by result.', {
       ...this.labels,
       result: 'error',
@@ -846,8 +878,12 @@ export class BitcoinChainSync {
       return judged.used;
     }
     try {
-      // A refused subscription is handled below; a lost connection throws, and the next run tries again.
-      (await this.addressElectrum.subscribe(unsubscribed)).forEach((status, hash) => statuses.set(hash, status));
+      // A refused subscription is handled below; a lost connection throws, and the next run tries again. After a timeout
+      // of this run, on any connection, no further batch of 100 is sent: the rest stays not subscribed, and the next run
+      // (`endAfterTimeout`) subscribes it.
+      (await this.addressElectrum.subscribe(unsubscribed, () => this.runTimedOut)).forEach((status, hash) =>
+        statuses.set(hash, status),
+      );
       this.loadedAll = true;
     } finally {
       await this.demoteSubscribeFailures();
