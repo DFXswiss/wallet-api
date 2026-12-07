@@ -57,13 +57,17 @@ export class EncryptedSecret1798700000000 implements MigrationInterface {
     await queryRunner.query(
       `CREATE INDEX "IDX_btc_wallet_descriptor_import" ON "btc_wallet_descriptor" ("wallet_account_id", "encrypted_secret_id")`,
     );
-    for (const table of ['encrypted_secret', 'encrypted_secret_slot']) {
-      await queryRunner.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON "${table}" TO "${API_ROLE}"`);
-    }
+    // Only `updated_at` is ever updated (it also allows the row locks of the store); slots are never updated.
+    await queryRunner.query(`GRANT SELECT, INSERT, DELETE ON "encrypted_secret" TO "${API_ROLE}"`);
+    await queryRunner.query(`GRANT UPDATE ("updated_at") ON "encrypted_secret" TO "${API_ROLE}"`);
+    await queryRunner.query(`GRANT SELECT, INSERT, DELETE ON "encrypted_secret_slot" TO "${API_ROLE}"`);
     await queryRunner.query(`GRANT INSERT ("encrypted_secret_id") ON "btc_wallet_descriptor" TO "${API_ROLE}"`);
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
+    // The descriptors of imports go first (their watched addresses by cascade): without the column they would turn
+    // into descriptors of the passkey wallet.
+    await queryRunner.query(`DELETE FROM "btc_wallet_descriptor" WHERE "encrypted_secret_id" IS NOT NULL`);
     // Dropping the column drops its index, its foreign key, and its column grant.
     await queryRunner.query(`ALTER TABLE "btc_wallet_descriptor" DROP COLUMN IF EXISTS "encrypted_secret_id"`);
     await queryRunner.query(`DROP TABLE IF EXISTS "encrypted_secret_slot"`);

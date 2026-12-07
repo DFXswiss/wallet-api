@@ -229,9 +229,13 @@ export class ChainService {
       descriptorAccountKey(parsed),
       importId === null ? MAX_DESCRIPTORS_PER_ACCOUNT : MAX_DESCRIPTORS_PER_IMPORT,
       importId,
+      parsed.scriptType,
     );
     if (row === 'import-not-found') {
       throw walletError(404, 'ImportedSeedNotFound');
+    }
+    if (row === 'type-registered') {
+      throw walletError(409, 'DescriptorTypeRegistered');
     }
     if (!row) {
       throw walletError(409, 'TooManyDescriptors');

@@ -385,7 +385,8 @@ export class ChainStore {
     accountKey: string,
     max: number,
     importId: string | null,
-  ): Promise<DescriptorRegistration | 'import-not-found' | undefined> {
+    scriptType: DescriptorScriptType,
+  ): Promise<DescriptorRegistration | 'import-not-found' | 'type-registered' | undefined> {
     return this.dataSource().transaction(async (manager) => {
       const lock = `SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text || ':' || $3::text))`;
       await manager.query(lock, [CHAIN_DESCRIPTOR_KEY_ADVISORY_LOCK, blockchain, accountKey]);
@@ -406,6 +407,13 @@ export class ChainStore {
       const existing = await store.findDescriptor(blockchain, accountKey);
       if (existing) {
         return existing;
+      }
+      // An imported seed has one account of each script type; the `scriptType` selector relies on it.
+      if (
+        importId !== null &&
+        (await store.countDescriptors(blockchain, walletAccountId, { importId, scriptType })) > 0
+      ) {
+        return 'type-registered';
       }
       if ((await store.countDescriptors(blockchain, walletAccountId, { importId })) >= max) {
         return undefined;

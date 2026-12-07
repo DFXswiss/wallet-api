@@ -44,6 +44,9 @@ export type SecretRefusal =
 
 const UNIQUE_VIOLATION = '23505';
 
+/** First key of the advisory lock that serialises the stores of one wallet account (the 20-import limit). */
+export const ENCRYPTED_SECRET_ADVISORY_LOCK = 481201010;
+
 type SecretRow = {
   id: string;
   nonce: Buffer;
@@ -127,7 +130,7 @@ export class EncryptedSecretStore {
   }
 
   /**
-   * Stores a secret with its first slots, inside one transaction under a row lock of the wallet account, so parallel
+   * Stores a secret with its first slots, inside one transaction under an advisory lock of the wallet account, so parallel
    * requests of one account can neither pass `max` together nor store one id twice. The ids are the device's; an id
    * that exists anywhere (another account's included) is refused, never overwritten. Every `passkey-prf` slot must name
    * an active passkey of this account; the passkeys are locked against a parallel revocation until the commit.
@@ -142,7 +145,12 @@ export class EncryptedSecretStore {
   ): Promise<StoredSecret | SecretRefusal> {
     try {
       return await this.dataSource.transaction(async (manager) => {
-        await manager.query(`SELECT 1 FROM "wallet_account" WHERE "id" = $1 FOR UPDATE`, [walletAccountId]);
+        // An advisory lock of the account, not a row lock: a passkey revocation locks its credential and then updates
+        // the account row, so a row lock here (taken before the credentials) could deadlock with it.
+        await manager.query(`SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text))`, [
+          ENCRYPTED_SECRET_ADVISORY_LOCK,
+          walletAccountId,
+        ]);
         if (await this.idsTaken(manager, id, slots)) {
           return 'id-taken';
         }

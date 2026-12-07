@@ -5,6 +5,7 @@ import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balanc
 import { ChainService } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { EncryptedSecret1798700000000 } from '../../src/migrations/1798700000000-EncryptedSecret';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
 import { parsePayload, parseSlot } from '../../src/encrypted-secret/encrypted-secret.format';
 import { ImportedSeedService, MAX_IMPORTED_SEEDS_PER_ACCOUNT } from '../../src/encrypted-secret/imported-seed.service';
@@ -389,8 +390,9 @@ describe('imported seeds in the database (M-03 part B)', () => {
       expect(await failure(chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', forms(7).tr))).toBe(
         '400 DescriptorInvalid',
       );
+      // A second BIP-84 account under the same import: one descriptor of each type, so at most four.
       expect(await failure(chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', forms(7).wpkh, uuid('a', 1)))).toBe(
-        '409 TooManyDescriptors',
+        '409 DescriptorTypeRegistered',
       );
       // The same seed as another wallet of this account, or in another account.
       expect(await failure(chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', seed.wpkh, uuid('a', 2)))).toBe(
@@ -470,6 +472,54 @@ describe('imported seeds in the database (M-03 part B)', () => {
     });
   });
 
+  it('keeps one descriptor of each script type per import', async () => {
+    await service.create(ACCOUNT, body(1));
+    const chain = new ChainService(
+      { get: (key: string) => (key === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService,
+      new ChainStore(api),
+      allFamiliesOn(),
+    );
+    const master = HDKey.fromMasterSeed(Buffer.alloc(32, 12), TEST_VERSIONS);
+    const fingerprint = master.fingerprint.toString(16).padStart(8, '0');
+    const tr = (account: number) =>
+      `tr([${fingerprint}/86h/1h/${account}h]${master.derive(`m/86'/1'/${account}'`).publicExtendedKey}/<0;1>/*)`;
+    await chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', tr(0), uuid('a', 1));
+    expect(await failure(chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', tr(1), uuid('a', 1)))).toBe(
+      '409 DescriptorTypeRegistered',
+    );
+  });
+
+  it('stores an import while a revocation of the same account runs, without a deadlock', async () => {
+    // The revocation locks its credential and then updates the account row (PasskeyService.finishRevocation).
+    const revocation = owner.createQueryRunner();
+    await revocation.startTransaction();
+    try {
+      await revocation.query(`SELECT 1 FROM "passkey_credential" WHERE "id" = $1 FOR UPDATE`, [credential]);
+      const stored = service.create(ACCOUNT, body(1));
+      // The store now waits for the credential; the revocation goes on with the account row.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      await revocation.query(`UPDATE "wallet_account" SET "session_valid_after" = now() WHERE "id" = $1`, [ACCOUNT]);
+      await revocation.query(`UPDATE "passkey_credential" SET "revoked_at" = now() WHERE "id" = $1`, [credential]);
+      await revocation.commitTransaction();
+      // The credential was revoked before the store could lock it.
+      expect(await failure(stored)).toBe('400 CredentialNotOwned');
+    } finally {
+      if (revocation.isTransactionActive) await revocation.rollbackTransaction();
+      await revocation.release();
+    }
+  });
+
+  it('lets the service update nothing of a secret but its time, and no slot at all', async () => {
+    await service.create(ACCOUNT, body(1));
+    await expect(api.query(`UPDATE "encrypted_secret" SET "ciphertext" = $1`, [Buffer.alloc(40)])).rejects.toThrow(
+      'permission denied',
+    );
+    await expect(api.query(`UPDATE "encrypted_secret_slot" SET "nonce" = $1`, [Buffer.alloc(12)])).rejects.toThrow(
+      'permission denied',
+    );
+    await expect(api.query(`UPDATE "encrypted_secret" SET "updated_at" = now()`)).resolves.toBeDefined();
+  });
+
   it('enforces the formats in the table as well', async () => {
     const store = new EncryptedSecretStore(api);
     const parsed = parsePayload(payload());
@@ -504,5 +554,27 @@ describe('imported seeds in the database (M-03 part B)', () => {
     }
     void otherCredential;
     void revokedCredential;
+  });
+
+  it('migrates down without turning import descriptors into passkey-wallet descriptors, and up again', async () => {
+    await service.create(ACCOUNT, body(1));
+    const config = { get: (key: string) => (key === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService;
+    const chain = new ChainService(config, new ChainStore(api), allFamiliesOn());
+    const master = HDKey.fromMasterSeed(Buffer.alloc(32, 13), TEST_VERSIONS);
+    const fingerprint = master.fingerprint.toString(16).padStart(8, '0');
+    const key = (purpose: number) =>
+      `[${fingerprint}/${purpose}h/1h/0h]${master.derive(`m/${purpose}'/1'/0'`).publicExtendedKey}/<0;1>/*`;
+    const passkey = await chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', `wpkh(${key(84)})`);
+    await chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', `tr(${key(86)})`, uuid('a', 1));
+    const runner = owner.createQueryRunner();
+    try {
+      await new EncryptedSecret1798700000000().down(runner);
+      expect(await owner.query(`SELECT "id" FROM "btc_wallet_descriptor"`)).toEqual([{ id: passkey.descriptorId }]);
+      expect(await owner.query(`SELECT to_regclass('encrypted_secret') AS t`)).toEqual([{ t: null }]);
+      await new EncryptedSecret1798700000000().up(runner);
+    } finally {
+      await runner.release();
+    }
+    expect(await owner.query(`SELECT to_regclass('encrypted_secret') AS t`)).toEqual([{ t: 'encrypted_secret' }]);
   });
 });

@@ -477,8 +477,9 @@ deletes its descriptors and their watched addresses.
 Errors: 400 `BadRequest` (no string), 400 `DescriptorInvalid`, 400 `ImportIdInvalid` (`importId` not a lower-case UUID),
 404 `EsploraNotConfigured`, 404 `ImportedSeedNotFound` (no imported seed of this account with that id), 409
 `DescriptorRegisteredElsewhere` (another wallet account registered it), 409 `DescriptorRegisteredInAccount` (the same
-account key is already a wallet of this account: the passkey wallet or another import), 409 `TooManyDescriptors` (5 per
-account and blockchain for the passkey wallet, 4 per import).
+account key is already a wallet of this account: the passkey wallet or another import), 409 `DescriptorTypeRegistered`
+(the import has a descriptor of this script type already), 409 `TooManyDescriptors` (5 per account and blockchain for
+the passkey wallet, 4 per import).
 
 ### `POST account`
 
@@ -838,7 +839,8 @@ How the device encrypts (DFXswiss/packages, `@dfx.swiss/wallet`): the words, an 
 name of the import are encrypted with AES-256-GCM under a random 256-bit data key (`payload`); the data key is wrapped
 with AES-256-GCM once per key slot (`slots`). A `passkey-prf` slot's key is derived on the device with HKDF-SHA-256
 from the PRF output of one passkey of the account, with a PRF input of its own (not the one the passkey wallet derives
-its seed from). The associated data binds the format version, the wallet account, the import id, and the slot. The
+its seed from). The associated data binds the format version, the purpose, the wallet account, the import id, and for a
+slot its id, kind, and passkey. The
 device chooses the import id and the slot ids (lower-case UUIDs) before it encrypts. This service never sees a word, a
 passphrase, a name, a PRF output, a data key, or a slot key; after the loss of every passkey of the account nothing can
 open the stored imports, and the user adds the words again (no account recovery, decision E-33).
@@ -858,13 +860,15 @@ wrappedKey }] }`, 1 to 10 slots with distinct ids and passkeys. Answers 201 with
 - `POST /v1/wallet/imported-seeds/:id/slots`: one more slot (for example for another passkey of the account). 201 with
   the slot.
 - `POST /v1/wallet/imported-seeds/:id/delete`: 204. Deletes the import, its slots, and its descriptors with their
-  watched addresses.
+  watched addresses (and so their outputs and history rows). An address another account had asked for before the
+  import's descriptor covered it is watched again once that account asks for it again. A descriptor deleted while the
+  sync service derives its addresses makes one round of the sync fail on the foreign key; the next round goes on.
 - `POST /v1/wallet/imported-seeds/:id/slots/:slotId/delete`: 204. The last slot of an import cannot be deleted (delete
   the import).
 
 Deletes are `POST` routes, because CORS allows no `DELETE`. Limits: `nonce` exactly 12 bytes, `ciphertext` 32 to 4096
 bytes, `wrappedKey` exactly 48 bytes, `credentialId` at most 1366 characters (1024 bytes), at most 10 slots per import,
-at most 20 imports per wallet account (counted under a row lock of the account, so parallel requests cannot pass it).
+at most 20 imports per wallet account (counted under an advisory lock of the account, so parallel requests cannot pass it).
 Each wallet account may send 30 writes and 120 lists per hour to one instance (a sliding window in its memory); the next
 one answers 429 `ImportedSeedRateLimited` with `Retry-After` (seconds until the oldest counted request leaves the
 window), before any database access. When a passkey is revoked, its slots are deleted in the same transaction; an import
@@ -873,10 +877,11 @@ everything.
 
 Errors:
 
-- 400 `BadRequest`: a field of the wrong JSON type (including `null`).
+- 400 `BadRequest`: a top-level field of the wrong JSON type (including `null`): `id`, `payload` (not an object),
+  `slots` (not an array), and the fields of the body of the slot route.
 - 400 `EncryptedSecretInvalid`: an id that is not a lower-case UUID, another version or algorithm, a size outside the
-  limits, a field that is not canonical base64url, no slot, more than 10, two slots with the same id or passkey, or a
-  `kdf` on a `passkey-prf` slot.
+  limits, a field that is not canonical base64url, no slot, more than 10, two slots with the same id or passkey, a
+  `kdf` on a `passkey-prf` slot, or a field inside `payload` or `slots[]` of the wrong type (including `null`).
 - 400 `SlotKindNotSupported`: a `passphrase` slot.
 - 400 `CredentialNotOwned`: a slot's passkey is not an active (not revoked) passkey of this account.
 - 404 `ImportedSeedNotFound`: no import of this account with that id (also another account's id).
