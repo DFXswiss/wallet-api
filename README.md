@@ -480,7 +480,7 @@ Errors: 400 `BadRequest` (no string), 400 `DescriptorInvalid`, 400 `ImportIdInva
 `DescriptorRegisteredElsewhere` (another wallet account registered it), 409 `DescriptorRegisteredInAccount` (the same
 account key is already a wallet of this account: the passkey wallet or another import), 409 `DescriptorTypeRegistered`
 (the import has a descriptor of this script type already), 409 `TooManyDescriptors` (5 per account and blockchain for
-the passkey wallet, 4 per import).
+the passkey wallet; an import never reaches it, its fifth descriptor repeats a type).
 
 ### `POST account`
 
