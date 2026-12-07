@@ -19,8 +19,8 @@ import { API_ROLE, requireRoleSql } from '../database/database-roles';
  *
  * Only byte lengths are checked here; nothing in this service can open a ciphertext or a wrapped key.
  */
-export class EncryptedSecret1798700000000 implements MigrationInterface {
-  name = 'EncryptedSecret1798700000000';
+export class EncryptedSecret1798730000000 implements MigrationInterface {
+  name = 'EncryptedSecret1798730000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     // The sync service needs none of it: it reads the descriptors as before and never the secrets.

@@ -6,7 +6,7 @@ import { ChainService } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
-import { EncryptedSecret1798700000000 } from '../../src/migrations/1798700000000-EncryptedSecret';
+import { EncryptedSecret1798730000000 } from '../../src/migrations/1798730000000-EncryptedSecret';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
 import { parsePayload, parseSlot } from '../../src/encrypted-secret/encrypted-secret.format';
 import { ImportedSeedService, MAX_IMPORTED_SEEDS_PER_ACCOUNT } from '../../src/encrypted-secret/imported-seed.service';
@@ -650,10 +650,10 @@ describe('imported seeds in the database (M-03 part B)', () => {
     await chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', `tr(${key(86)})`, uuid('a', 1));
     const runner = owner.createQueryRunner();
     try {
-      await new EncryptedSecret1798700000000().down(runner);
+      await new EncryptedSecret1798730000000().down(runner);
       expect(await owner.query(`SELECT "id" FROM "btc_wallet_descriptor"`)).toEqual([{ id: passkey.descriptorId }]);
       expect(await owner.query(`SELECT to_regclass('encrypted_secret') AS t`)).toEqual([{ t: null }]);
-      await new EncryptedSecret1798700000000().up(runner);
+      await new EncryptedSecret1798730000000().up(runner);
     } finally {
       await runner.release();
     }
