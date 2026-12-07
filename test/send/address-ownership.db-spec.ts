@@ -15,6 +15,7 @@ import {
   PREVIOUS_TRANSACTIONS,
   RECEIVE,
   prepareDto,
+  signedHex,
   spendableUtxo,
 } from '../bitcoin-service.fixtures';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
@@ -119,12 +120,22 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
   /** HOLDER's prepare from RECEIVE, with CHANGE as its change address. */
   const holderPrepare = () => service.prepare(HOLDER, REGTEST, prepareDto({ addresses: [RECEIVE], amount: '50000' }));
 
-  /** HOLDER asks for RECEIVE, the sync service syncs it, and HOLDER's first prepare passes; the payment is dropped. */
-  async function holderSpendsOnce(): Promise<void> {
+  /**
+   * HOLDER asks for RECEIVE, the sync service syncs it, HOLDER prepares from it and submits the payment signed with the
+   * key of RECEIVE. The broadcast then fails, so the output is free again for the next prepare.
+   */
+  async function holderSpendsOnce(fund = true): Promise<void> {
     expect(await refusal(holderPrepare)).toEqual(PENDING);
-    await fundReceive();
+    if (fund) {
+      await fundReceive();
+    }
     await syncPass();
-    await expect(holderPrepare()).resolves.toMatchObject({ amount: 50_000, inputs: [{ address: RECEIVE }] });
+    const prepared = await holderPrepare();
+    expect(prepared).toMatchObject({ amount: 50_000, inputs: [{ address: RECEIVE }] });
+    await expect(
+      service.submit(HOLDER, REGTEST, { prepareId: prepared.prepareId, transactionHex: signedHex(prepared) }),
+    ).resolves.toMatchObject({ httpStatus: 202 });
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'failed'`);
     await owner.query('DELETE FROM "bitcoin_prepared_payment"');
   }
 
@@ -149,8 +160,22 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
     await new BitcoinStore(syncDb, REGTEST).addDerived(
       id,
       [
-        { address: RECEIVE, scripthash: 'aa'.repeat(32), walletAccountId: INTRUDER, descriptorId: id, chain: 0, index: 0 },
-        { address: CHANGE, scripthash: 'bb'.repeat(32), walletAccountId: INTRUDER, descriptorId: id, chain: 1, index: 0 },
+        {
+          address: RECEIVE,
+          scripthash: 'aa'.repeat(32),
+          walletAccountId: INTRUDER,
+          descriptorId: id,
+          chain: 0,
+          index: 0,
+        },
+        {
+          address: CHANGE,
+          scripthash: 'bb'.repeat(32),
+          walletAccountId: INTRUDER,
+          descriptorId: id,
+          chain: 1,
+          index: 0,
+        },
       ],
       [1, 1],
     );
@@ -176,18 +201,24 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
 
   // An account that named an address first (as the change address of a prepare that fails, as a spending address of a
   // prepare that fails, or through the account route) became its owner for good, and the key holder got 403 forever.
-  it('lets no request and no refused prepare of another account claim an address', async () => {
-    const intruder = (addresses: string[], changeAddress: string) =>
-      refusal(() => service.prepare(INTRUDER, REGTEST, prepareDto({ addresses, changeAddress, amount: '1000' })));
-    expect(await intruder([INTRUDER_ADDRESS], RECEIVE)).toEqual(PENDING);
-    expect(await intruder([RECEIVE], INTRUDER_ADDRESS)).toEqual(PENDING);
+  it('lets no account claim an address without a signature of its key', async () => {
+    const intruder = (addresses: string[], changeAddress: string, amount = '1000') =>
+      service.prepare(INTRUDER, REGTEST, prepareDto({ addresses, changeAddress, amount }));
+    expect(await refusal(() => intruder([INTRUDER_ADDRESS], RECEIVE))).toEqual(PENDING);
+    expect(await refusal(() => intruder([RECEIVE], INTRUDER_ADDRESS))).toEqual(PENDING);
     await new ChainStore(api).requestAddresses(REGTEST, INTRUDER, [RECEIVE], 1_000);
     expect(await owners()).toEqual([]);
+    // Not even a prepare that passes: without the key the intruder cannot submit it, and it expires.
+    await fundReceive();
+    await syncPass();
+    await expect(intruder([RECEIVE], INTRUDER_ADDRESS, '50000')).resolves.toMatchObject({ amount: 50_000 });
+    expect(await owners()).toEqual([]);
+    await owner.query('DELETE FROM "bitcoin_prepared_payment"');
 
-    await holderSpendsOnce();
-    // Only the address of the reserved input is claimed, not the change address.
+    await holderSpendsOnce(false);
+    // Only the address of the signed input is claimed, not the change address.
     expect(await owners()).toEqual([{ address: RECEIVE, account: HOLDER }]);
-    expect(await intruder([RECEIVE], INTRUDER_ADDRESS)).toEqual(PENDING);
+    expect(await refusal(() => intruder([RECEIVE], INTRUDER_ADDRESS))).toEqual(PENDING);
     expect(await intruderPrepares()).toBe(0);
   });
 

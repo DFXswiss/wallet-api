@@ -383,12 +383,6 @@ export class BitcoinSendService {
         value,
         kind,
       }));
-      // Only a prepare that passes claims an address, and only the addresses whose outputs it reserves: a refused
-      // prepare, a change address, and a spending address without a selected output claim nothing. Every claim runs
-      // under the spend lock of the blockchain, so the check inside sees any claim that came first.
-      if (!(await tx.claimOwnership(walletAccountId, [...new Set(inputs.map((input) => input.address))]))) {
-        throw walletError(409, 'AccountSyncPending');
-      }
       await tx.sweepExpired();
       if ((await tx.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
         throw walletError(429, 'PrepareRateLimited');
@@ -499,6 +493,12 @@ export class BitcoinSendService {
       if (!locked.live) {
         throw walletError(410, 'PrepareExpired');
       }
+      // The signatures of the inputs were verified above: they prove that the account controls the key of each input
+      // address, so the addresses without owner become its own. Nothing else claims an address.
+      await spend.claimOwnership(
+        walletAccountId,
+        locked.inputs.map((input) => input.address),
+      );
       const destination = locked.outputs.find((output) => output.kind === 'destination') as BitcoinPreparedOutput;
       return spend.queue({
         blockchain,
@@ -578,8 +578,8 @@ export class BitcoinSendService {
    * `AccountSyncPending` while a spending address is not synced (new, not synced since the wallet account first asked
    * for it, rolled back, or failed last time) or the account may not spend from it (`BitcoinSendStore.foreignAddresses`:
    * another account owns it, or a descriptor of another account derives it). Both cases get the same answer after the
-   * same reads, so prepare does not tell whether an address belongs to another wallet account. The request claims no
-   * address; a prepare that passes claims the addresses of its inputs.
+   * same reads, so prepare does not tell whether an address belongs to another wallet account. Prepare claims no
+   * address; a submit with valid signatures claims the addresses of its inputs.
    */
   private async assertAddressesSynced(
     blockchain: string,

@@ -113,8 +113,8 @@ export async function requestWatchedAddresses(
   }
   // `btc_watched_address` first, then `btc_address_request`, each in address order: the order of the sync service's
   // expiry (`BitcoinStore.expireRequested`, which deletes watch rows, then requests), so the two never wait on each
-  // other in a circle. A request claims no address (`btc_address_owner`): only a prepare that passes does, for the
-  // addresses of its inputs (`SpendTransaction.claimOwnership`).
+  // other in a circle. A request claims no address (`btc_address_owner`): only a submit with valid signatures does, for
+  // the addresses of its inputs (`SpendTransaction.claimOwnership`).
   await runner.query(
     `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "first_requested_at",
        "last_requested_at")

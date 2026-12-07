@@ -379,7 +379,10 @@ describe('prepare from the database', () => {
       }
       throw new Error('Expected a refusal');
     };
-    const pending = { status: 409, body: { statusCode: 409, code: 'AccountSyncPending', message: 'AccountSyncPending' } };
+    const pending = {
+      status: 409,
+      body: { statusCode: 409, code: 'AccountSyncPending', message: 'AccountSyncPending' },
+    };
     for (const addresses of [[RECEIVE], [CHANGE, RECEIVE]]) {
       expect(await refusal(OTHER_ACCOUNT, addresses)).toEqual(pending);
     }
@@ -391,28 +394,26 @@ describe('prepare from the database', () => {
     await expect(service.prepare(ACCOUNT, REGTEST, prepareDto())).resolves.toMatchObject({ amount: 40_000 });
   });
 
-  it('claims the addresses of the reserved inputs of a prepare that passes, and nothing else', async () => {
+  it('claims the input addresses only with a submit whose signatures it verified', async () => {
     const { service, store } = funded();
-    // A refused prepare claims nothing, not even its spending addresses.
-    expect(
-      await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '200000' }))),
-    ).toEqual({ status: 422, code: 'InsufficientFunds' });
-    expect([...store.owners]).toEqual([]);
-    // A prepare that passes claims the address of its input, not the change address or an address without outputs.
-    await expect(service.prepare(ACCOUNT, REGTEST, prepareDto())).resolves.toMatchObject({ changeAddress: CHANGE });
-    expect([...store.owners]).toEqual([[RECEIVE, ACCOUNT]]);
-  });
-
-  it('refuses a prepare whose input another account claimed in the meantime, and stores nothing', async () => {
-    const { service, store } = funded();
-    // The check before the lock saw no owner; another account's prepare claimed the address before this one's lock.
-    store.foreignAddresses = async () => [];
-    store.owners.set(RECEIVE, OTHER_ACCOUNT);
-    expect(await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto()))).toEqual({
-      status: 409,
-      code: 'AccountSyncPending',
+    // Neither a refused nor a passing prepare claims an address.
+    expect(await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '200000' })))).toEqual({
+      status: 422,
+      code: 'InsufficientFunds',
     });
-    expect(store.prepared.size).toBe(0);
+    const prepared = await service.prepare(ACCOUNT, REGTEST, prepareDto());
+    expect(prepared).toMatchObject({ changeAddress: CHANGE, inputs: [{ address: RECEIVE }] });
+    expect([...store.owners]).toEqual([]);
+    // A submit without a valid signature claims nothing.
+    expect(
+      await walletCodeAsync(() =>
+        service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, psbt: prepared.psbt }),
+      ),
+    ).toEqual({ status: 400, code: 'TransactionNotSigned' });
+    expect([...store.owners]).toEqual([]);
+    // The signed submit claims the address of its input, not the change address.
+    await service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: signedHex(prepared) });
+    expect([...store.owners]).toEqual([[RECEIVE, ACCOUNT]]);
   });
 
   it('answers 409 TooManyAddresses when the account has requested its cap of addresses', async () => {
@@ -459,8 +460,6 @@ describe('prepare from the database', () => {
       } as any);
     }
     await expect(service.prepare(OTHER_ACCOUNT, REGTEST, prepareDto())).resolves.toMatchObject({ amount: 40_000 });
-    // That prepare claimed RECEIVE for OTHER_ACCOUNT; ownership is not the subject here.
-    store.owners.clear();
     store.locks.length = 0;
     expect(await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto()))).toEqual({
       status: 429,

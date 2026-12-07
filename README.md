@@ -642,30 +642,31 @@ of the addresses (`btc_utxo`), their previous transactions (`btc_transaction`), 
 (`btc_fee_estimate`). It adds every address and `changeAddress` to the addresses the sync service watches. Then the
 wallet account must be allowed to spend from each of `addresses`:
 
-- An address with an owner (`btc_address_owner`) is its owner's only. The owner is the account of the first prepare
-  that passed with an input of that address; asking for an address (`account`, `balance-history`, or `prepare`),
-  naming it as `changeAddress`, or naming it in a prepare that is refused makes no account its owner. Ownership is
-  durable: it survives the sync service's expiry of the address.
+- An address with an owner (`btc_address_owner`) is its owner's only. The owner is the account that proved control of
+  the address key: the first account whose `submit` of a payment with an input of that address passed the signature
+  check. Asking for an address (`account`, `balance-history`, or `prepare`), naming it as `changeAddress`, and a
+  prepare (refused or not) make no account its owner. Ownership is durable: it survives the sync service's expiry of
+  the address.
 - An address derived from a registered descriptor (`POST descriptor`) is the descriptor's account's only. The sync
   service does not derive or link an address that another account owns into a descriptor, so registering another
-  wallet's public descriptor does not take over the addresses that wallet spends from; if owner and descriptor ever
+  wallet's public descriptor does not take over the addresses that wallet has spent from; if owner and descriptor ever
   name different accounts, neither may spend from the address.
-- An address with neither may be spent from by every account that asked for it; its first prepare that passes makes
-  that account the owner (inside the database transaction that stores the payment, so a refused prepare claims
-  nothing).
+- An address with neither may be prepared from by every account that asked for it.
 
 An address the account may not spend from is answered exactly like an address that is not synced yet: 409
 `AccountSyncPending` with `Retry-After`, after the same reads, and nothing is reserved. So prepare does not tell
 whether another wallet account owns an address on the first request, just as `account` and `balance-history` do not.
-What remains without a proof of key possession: once the sync service has synced an unclaimed address for the caller,
-prepare goes on to the coin selection (201, or 422 `InsufficientFunds` without outputs), while an address another
-account may spend from stays refused with 409, so a caller that waits for one sync pass can still tell the two apart;
-and the first account whose prepare passes with an output of an unclaimed address becomes its owner, also without the
-key (it reserves the outputs for the life of the prepared payment, it cannot sign them); a descriptor registered by
-another account takes the addresses no account has spent from yet. Real spending rights need a proof of key possession (a signature
-over a challenge of this service by the address or descriptor key), which needs support of the device and is not
-part of this service yet. The passkey app registers no descriptor yet and sends its receive addresses, which it asks
-`account` about before it shows or spends them, so its own first prepare claims them. It answers 409
+
+What remains: a descriptor proves nothing yet, and an address is claimed only once its key holder has submitted a
+payment from it. Until then any account that asked for an unclaimed address may prepare from it and so reserve its
+outputs for the life of the prepared payment (10 minutes, again and again; it cannot sign them), a descriptor
+registered by another account takes it (its key holder's prepare is then refused), and once the sync service has
+synced it for the caller, prepare goes on to the coin selection (201, or 422 `InsufficientFunds` without outputs)
+where an owned address stays refused with 409, so a caller that waits for one sync pass can still tell an owned
+address from an unclaimed one. Closing these needs a proof of key possession before the first spend (a signature over
+a challenge of this service by the address or descriptor key), which needs support of the device. The passkey app
+registers no descriptor yet and sends its receive addresses, which it asks `account` about before it shows or spends
+them; its first payment from an address claims it. It answers 409
 `AccountSyncPending` while one of `addresses` is not synced yet (new, not synced since the wallet account first
 asked for it, being synced again after a reorg, or failed last time), and 503 `ChainSyncStale` while the sync service has no chain tip of the last 60 seconds or its Electrum
 index is more than 2 blocks behind its node; both carry `Retry-After: 5`. Outputs that an unconfirmed transaction
@@ -751,9 +752,10 @@ complete P2WPKH spend of the prepared input: an empty script signature and a wit
 signature of at most 73 bytes and a compressed public key whose P2WPKH script is the script of the prepared input's
 `address`. This is checked right after the txid, before the repeat and expiry checks.
 
-The service does not send the transaction itself (docs/architecture-rule.md). In one database transaction it writes the
-signed transaction to the outbox `btc_outgoing_transaction` (status `queued`), marks the prepared payment submitted,
-and notifies the sync service, which sends it with Electrum `blockchain.transaction.broadcast` through DFX's own
+The service does not send the transaction itself (docs/architecture-rule.md). In one database transaction it makes the
+wallet account the owner of every input address that has no owner yet (the valid signatures prove that it controls
+their keys; see `POST prepare`), writes the signed transaction to the outbox `btc_outgoing_transaction` (status
+`queued`), marks the prepared payment submitted, and notifies the sync service, which sends it with Electrum `blockchain.transaction.broadcast` through DFX's own
 electrs to its node. The request then waits up to 5 seconds on the database for the first result:
 
 - 200 `{ txid, prepareId, status: "broadcast", alreadySubmitted }`: the node took the transaction (or already had it);

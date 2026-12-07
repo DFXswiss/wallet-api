@@ -129,9 +129,9 @@ async function countLivePrepares(runner: Runner, walletAccountId: string): Promi
  * account of that descriptor only. When both name an account, they must name the same one: a descriptor of one account
  * that derives an address another account owns makes the address nobody's (neither may spend from it). An address with
  * neither belongs to no account yet: an account that asked the sync service to watch it (`btc_address_request`) may
- * spend from it, and its first prepare that passes makes it the owner ({@link SpendTransaction.claimOwnership}). An
- * address nobody asked for and nobody owns belongs to none. Ownership is durable: it survives the sync service's
- * expiry of the watch row.
+ * prepare from it, and its first submit with a valid signature of an input of the address makes it the owner
+ * ({@link SpendTransaction.claimOwnership}). An address nobody asked for and nobody owns belongs to none. Ownership is
+ * durable: it survives the sync service's expiry of the watch row.
  */
 async function foreignAddressesOn(
   runner: Runner,
@@ -222,19 +222,18 @@ export class SpendTransaction {
   }
 
   /**
-   * Makes the wallet account the owner of the addresses that have none (`btc_address_owner`), in address order, and
-   * answers whether the account may spend from all of them now ({@link foreignAddressesOn}, read again inside this
-   * transaction). Prepare calls it for the addresses of the inputs it reserves, just before it stores the payment, so
-   * only a prepare that passes claims an address, and a refusal rolls the claim back with the rest of the transaction.
+   * Makes the wallet account the owner of the addresses that have none (`btc_address_owner`), in address order; an
+   * owner is never replaced. Submit calls it for the input addresses of a payment whose signatures it verified, in the
+   * transaction that queues the payment: a valid signature of an input proves that the account controls the key of its
+   * address, so only a proof claims an address.
    */
-  async claimOwnership(walletAccountId: string, addresses: readonly string[]): Promise<boolean> {
+  async claimOwnership(walletAccountId: string, addresses: readonly string[]): Promise<void> {
     await this.runner.query(
       `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id")
        SELECT $1, address, $2 FROM unnest($3::text[]) AS address ORDER BY address
        ON CONFLICT ("blockchain", "address") DO NOTHING`,
-      [this.blockchain, walletAccountId, [...addresses].sort()],
+      [this.blockchain, walletAccountId, [...new Set(addresses)].sort()],
     );
-    return (await foreignAddressesOn(this.runner, this.blockchain, walletAccountId, addresses)).length === 0;
   }
 
   async insertPrepared(payment: NewPrepared): Promise<PreparedRecord> {

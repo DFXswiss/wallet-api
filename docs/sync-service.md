@@ -39,10 +39,10 @@ CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`); wallet-api inserts requests and renews their times only (an expired request
-starts again with a new `first_requested_at`). wallet-api records the owner of an address once, the account of the
-first prepare that passed with an input of it (`btc_address_owner`); the sync service only reads it, and nobody changes
-or deletes it (only the one-time settlement `AddressOwnerDescriptorConflict1798480000000` of the migrations deleted the
-owner rows that a descriptor contradicted from before).
+starts again with a new `first_requested_at`). wallet-api records the owner of an address once, the account whose
+submit of a signed spend of it passed the signature check first (`btc_address_owner`); the sync service only reads it,
+and nobody changes or deletes it. The one-time migration `ProvenAddressOwner1798480000000` deleted the owner rows of
+the earlier rule (the first account that asked) that no signed spend of their account backs.
 
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the
@@ -232,8 +232,8 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   expired request again as a first request. A wallet that comes back after the window sees such an address as syncing
   for one pass. The addresses are deleted in a transaction of their own, locked in address order, and the requests of
   each account under its advisory lock, so the expiry never deadlocks with a request of wallet-api. The expiry never
-  touches `btc_address_owner`: the account of the first prepare that spent from an address stays its owner, also when
-  another account asks for the address after its watch row was deleted.
+  touches `btc_address_owner`: the account whose signed spend of an address was submitted first stays its owner, also
+  when another account asks for the address after its watch row was deleted.
 - **Requests after the last sync.** wallet-api answers an address as not synced to an account until the address was
   synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so the
   answers of `account` and `balance-history` never tell whether someone else watches it, and prepare answers an
@@ -249,8 +249,8 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   (`wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)`, checksum checked when present, a private key refused). The
   sync derives receive (`/0/*`) and change (`/1/*`) addresses until `gap_limit` (or `SYNC_BITCOIN_GAP_LIMIT`) unused
   ones follow the last used one, and sets `scanned_at` once all of them are synced. An address wallet-api added before
-  is linked to its descriptor, unless another wallet account owns it (`btc_address_owner`, the account of the first
-  prepare that spent from it): such an address is neither added nor linked, since a descriptor proves no control of
+  is linked to its descriptor, unless another wallet account owns it (`btc_address_owner`, the account that submitted
+  a signed spend of it first): such an address is neither added nor linked, since a descriptor proves no control of
   its keys.
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an
   address write.
