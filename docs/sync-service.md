@@ -205,22 +205,26 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   answer it in time, `addresses` closes like after any timeout and subscribes the confirmed addresses again when it
   reconnects. A run that fails, or ends on a timeout, after an address synced on probation but before its subscription
   leaves it confirmed in the database; the next run loads every confirmed address and subscribes the ones that are not
-  (also one whose subscription timed out behind an earlier timeout and was not booked). After any timeout of
-  a run, on `addresses` or on `probe` (a read, a subscription of the batch, a confirming subscription, a decision on a
-  suspect, or a subscription of a reconnect before or during the run: a reconnect resubscribes in batches of 100 while
-  a run may already go on), and while a suspect is still undecided (see "Quarantine"), the run sends no further
-  request to the server: no expiry of requested addresses, no control request (so a refusal of the same batch is not
-  booked in that run), no decision, no subscription, no read, no probe and no further gap round. electrs finishes the
+  (also one whose subscription timed out behind an earlier timeout and was not booked). Every connection reports each
+  request that timed out to the sync before its caller learns of it, also one whose answer nobody awaits. After any
+  timeout during a run, on any of the three connections (a read, a subscription of the batch, a confirming
+  subscription, a decision on a suspect, a subscription of a reconnect, which resubscribes in batches of 100 while a
+  run may already go on, an unsubscribe of expired addresses or of an address over the history bound, a ping, the
+  handshake of a connect, the control request, the tip, the fees, a broadcast), after a subscription that timed out
+  before the run, and while a suspect is still undecided (see "Quarantine"), the run sends no further request to the
+  server: no expiry of requested addresses, no control request (so a refusal of the same batch is not booked in that
+  run), no decision, no subscription, no unsubscribe, no read, no probe and no further gap round. electrs finishes the
   lookup that timed out, and any request behind it would time out as well. Only the first timeout of a run can be
-  booked on its address; a request that was already on its way may time out behind it and books nothing. A descriptor
-  address found used before the timeout triggers the next run, which extends its gap.
+  booked on its address, and only when it was one of that address's own requests; a request that was already on its
+  way may time out behind it and books nothing. A descriptor address found used before the timeout triggers the next
+  run, which extends its gap.
 - **Quarantine.** electrs serves its connections one request after the other, so a control request sent after a
   timeout waits behind the same slow lookup and times out as well; a timeout is therefore never followed by a control
   request at once. Where a timeout is booked depends on the address:
   - On probation, a timed-out read or confirming subscription is the address's failure at once when it is the first
     timeout of the run. The address is not confirmed, the read is its own, and nothing of the same run waits ahead of
     it; a lookup an earlier run abandoned can still be ahead of it, which then costs it one pause. After another
-    timeout of the same run (also of a reconnect) nothing is booked on it.
+    timeout of the same run (also of a reconnect, an unsubscribe or a ping) nothing is booked on it.
   - A confirmed address whose read or subscription times out on `addresses` is not booked: it may have waited behind
     another address's slow lookup (for example a requested address on probation). It becomes a suspect (kept in
     memory, so a restart forgets it and the address is simply read again), the round ends (addresses an account asked

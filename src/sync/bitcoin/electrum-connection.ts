@@ -20,6 +20,12 @@ export type ElectrumHandlers = {
    * is no longer watched, on this connection or after a reconnect, until `subscribe` names it again.
    */
   onSubscribeFailed(scripthash: string, error: Error): void;
+  /**
+   * A request of this connection that the server did not answer in time (it closed the connection), before its caller
+   * learns of it: every request, also the handshake of a connect, a resubscription, a ping, and an unsubscribe, whose
+   * answers nobody waits for.
+   */
+  onTimeout?(method: string, params: readonly unknown[]): void;
 };
 
 /**
@@ -223,6 +229,7 @@ export class ElectrumConnection {
       const opened = client;
       opened.on('notification', (method: string, params: unknown[]) => this.notification(method, params));
       opened.on('close', () => this.closed(opened));
+      opened.on('timeout', (method: string, params: readonly unknown[]) => this.handlers.onTimeout?.(method, params));
       await opened.request('server.version', [CLIENT_NAME, PROTOCOL_VERSION]);
       const genesis = parseHeader(await opened.request<string>('blockchain.block.header', [0])).hash;
       if (genesis !== this.genesisHash) {

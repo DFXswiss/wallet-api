@@ -1960,6 +1960,76 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(await watched(second)).toMatchObject({ status: 'synced', failed_attempts: 0 });
       }, 15_000);
 
+      it('stops the run when the unsubscribe of an address over the history bound times out', async () => {
+        await connectAll();
+        const [tooLong, normal] = [account.address(0, 0), account.address(0, 1)];
+        await insertAddresses(tooLong, normal);
+        histories.set(
+          hashOf(0, 0),
+          Array.from({ length: MAX_REQUESTED_ADDRESS_HISTORY + 1 }, () => ({ tx_hash: '00', height: 0 })),
+        );
+        mock.handlers['blockchain.scripthash.unsubscribe'] = () => true;
+        slowFor('blockchain.scripthash.unsubscribe', hashOf(0, 0));
+        mock.serial = true;
+
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(await watched(tooLong)).toMatchObject({ status: 'error', last_error: HISTORY_TOO_LONG });
+        // The unsubscribe timed out; nothing is read behind it, and nothing is booked on the other address.
+        expect(historyReads(hashOf(0, 1))).toBe(0);
+        expect(await watched(normal)).toMatchObject({ failed_attempts: 0, next_retry_at: null });
+        expect(await watched(normal)).not.toMatchObject({ status: 'error' });
+        expect(controlRequests()).toBe(0);
+        await idle();
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(await watched(normal)).toMatchObject({ status: 'synced', failed_attempts: 0 });
+      }, 15_000);
+
+      it('stops the run when the unsubscribe of expired requested addresses times out', async () => {
+        const ACCOUNT = '00000000-0000-4000-8000-0000000000a5';
+        await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1) ON CONFLICT DO NOTHING`, [ACCOUNT]);
+        await connectAll();
+        const [expired, normal] = [account.address(0, 0), account.address(0, 1)];
+        await source.query(
+          `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "last_requested_at")
+           VALUES ('BitcoinRegtest', $1, $2, now())`,
+          [expired, ACCOUNT],
+        );
+        await source.query(
+          `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address") VALUES ('BitcoinRegtest', $1, $2)`,
+          [ACCOUNT, expired],
+        );
+        await split.syncAddresses();
+        expect(addressConnection.isSubscribed(hashOf(0, 0))).toBe(true);
+        // Nobody asked for it within its window; a new address waits on probation.
+        for (const table of ['btc_watched_address', 'btc_address_request']) {
+          await source.query(
+            `UPDATE "${table}" SET "last_requested_at" = now() - make_interval(days => $2) WHERE "address" = $1`,
+            [expired, REQUESTED_ADDRESSES_WINDOW_DAYS + 1],
+          );
+        }
+        await insertAddresses(normal);
+        mock.handlers['blockchain.scripthash.unsubscribe'] = () => true;
+        slowFor('blockchain.scripthash.unsubscribe', hashOf(0, 0));
+        mock.serial = true;
+
+        const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + EXPIRE_INTERVAL_MS + 1);
+        try {
+          await expect(split.syncAddresses()).resolves.toBeUndefined();
+        } finally {
+          clock.mockRestore();
+        }
+        expect(await watched(expired)).toBeUndefined();
+        expect(mock.calls.filter((call) => call.method === 'blockchain.scripthash.unsubscribe')).toHaveLength(1);
+        // The unsubscribe timed out; nothing is read behind it, and nothing is booked on the new address.
+        expect(historyReads(hashOf(0, 1))).toBe(0);
+        expect(await watched(normal)).toMatchObject({ failed_attempts: 0, next_retry_at: null });
+        expect(await watched(normal)).not.toMatchObject({ status: 'error' });
+        expect(controlRequests()).toBe(0);
+        await idle();
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(await watched(normal)).toMatchObject({ status: 'synced', failed_attempts: 0 });
+      }, 15_000);
+
       it('sends no control request for a refused subscription when another one of its batch timed out', async () => {
         await connectAll();
         // Two confirmed addresses that are not subscribed yet: the first run subscribes both in one batch.
