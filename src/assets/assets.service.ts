@@ -27,26 +27,7 @@ export class AssetsService {
   async list(): Promise<WalletAssetListDto> {
     const families = WALLET_FAMILIES.filter((family) => this.families.isEnabled(family));
     const testnets = TESTNET_ENVIRONMENTS.includes(this.config.get<string>('ENVIRONMENT') ?? '');
-    const { networks, assets } = await this.store.read({ families, testnets });
-    const updated = [...networks, ...assets].reduce((latest, row) => Math.max(latest, row.updatedAt.getTime()), 0);
-    return {
-      networks: networks.map(({ id, name, family, testnet }) => ({ id, name, family, testnet })),
-      assets: assets.map(
-        ({ id, network, family, symbol, name, decimals, type, contractAddress, send, receive, sortOrder }) => ({
-          id,
-          network,
-          family,
-          symbol,
-          name,
-          decimals,
-          type,
-          contractAddress,
-          send,
-          receive,
-          sortOrder,
-        }),
-      ),
-      updatedAt: updated > 0 ? new Date(updated).toISOString() : null,
-    };
+    const { networks, assets, changedAt } = await this.store.read({ families, testnets });
+    return { networks, assets, updatedAt: changedAt.toISOString() };
   }
 }

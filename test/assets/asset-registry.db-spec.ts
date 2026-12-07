@@ -95,12 +95,8 @@ describe('the central asset registry', () => {
   }
 
   async function registryUpdatedAt(): Promise<string> {
-    const [row] = await source.query(
-      `SELECT greatest((SELECT max("updated_at") FROM "wallet_network" WHERE "family" = 'bitcoin'),
-                       (SELECT max(a."updated_at") FROM "wallet_asset" a JOIN "wallet_network" n ON n."id" = a."network_id"
-                        WHERE n."family" = 'bitcoin')) AS "updatedAt"`,
-    );
-    return new Date(row.updatedAt).toISOString();
+    const [row] = await source.query(`SELECT "changed_at" FROM "wallet_registry_state"`);
+    return new Date(row.changed_at).toISOString();
   }
 
   describe('GET /v1/wallet/assets', () => {
@@ -193,11 +189,11 @@ describe('the central asset registry', () => {
       ]);
     });
 
-    it('answers empty lists and no update time while every family is off', async () => {
+    it('answers empty lists and the time of the last registry change while every family is off', async () => {
       await start({ families: ALL_OFF });
       await expect(request()).resolves.toEqual({
         status: 200,
-        body: { networks: [], assets: [], updatedAt: null },
+        body: { networks: [], assets: [], updatedAt: await registryUpdatedAt() },
       });
     });
 
@@ -262,6 +258,35 @@ describe('the central asset registry', () => {
       const after = (await request()).body.updatedAt;
       expect(new Date(after).getTime()).toBeGreaterThan(new Date(before).getTime());
     });
+
+    it('moves updatedAt forward when an entry is added and when it is removed, also one that is not returned', async () => {
+      await start();
+      const updatedAt = async () => new Date((await request()).body.updatedAt).getTime();
+      const before = await updatedAt();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await source.query(`INSERT INTO "wallet_asset"
+        ("id", "network_id", "symbol", "name", "decimals", "type", "contract_address", "send", "receive", "sort_order")
+        VALUES ('Ethereum:GONE', 'Ethereum', 'GONE', 'Removed token', 6, 'token', '0x6', false, false, 46)`);
+      const added = await updatedAt();
+      expect(added).toBeGreaterThan(before);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await source.query(`DELETE FROM "wallet_asset" WHERE "id" = 'Ethereum:GONE'`);
+      expect(await updatedAt()).toBeGreaterThan(added);
+    });
+
+    it('moves updatedAt forward even when the clock does not', async () => {
+      const future = `'2999-01-01T00:00:00Z'::timestamptz`;
+      await source.query(`UPDATE "wallet_registry_state" SET "changed_at" = ${future}`);
+      try {
+        await source.query(`DELETE FROM "wallet_asset" WHERE false`);
+        const [{ moved }] = await source.query(
+          `SELECT "changed_at" > ${future} AS "moved" FROM "wallet_registry_state"`,
+        );
+        expect(moved).toBe(true);
+      } finally {
+        await source.query(`UPDATE "wallet_registry_state" SET "changed_at" = now()`);
+      }
+    });
   });
 
   describe('the registry tables', () => {
@@ -290,6 +315,11 @@ describe('the central asset registry', () => {
         `('Ethereum:AAA', 'Ethereum', 'AAA', 'A', 6, 'token', '0x5', true, true, 1),
          ('Ethereum:BBB', 'Ethereum', 'BBB', 'B', 6, 'token', '0x5', true, true, 2)`,
       ],
+      [
+        'a contract listed twice in another case',
+        `('Ethereum:CCC', 'Ethereum', 'CCC', 'C', 6, 'token', '0xaBcD', true, true, 1),
+         ('Ethereum:DDD', 'Ethereum', 'DDD', 'D', 6, 'token', '0xAbCd', true, true, 2)`,
+      ],
     ])('refuses %s', async (_case, values) => {
       await expect(insertAsset(values)).rejects.toThrow();
     });
@@ -304,25 +334,36 @@ describe('the central asset registry', () => {
     });
 
     it('lets wallet-api only read the registry and gives the sync service no right', async () => {
-      const [rights] = await source.query(`SELECT
-        has_table_privilege('${API_ROLE}', 'wallet_network', 'SELECT') AS "apiReadsNetworks",
-        has_table_privilege('${API_ROLE}', 'wallet_asset', 'SELECT') AS "apiReadsAssets",
-        has_table_privilege('${API_ROLE}', 'wallet_asset', 'INSERT') AS "apiInsertsAssets",
-        has_table_privilege('${API_ROLE}', 'wallet_asset', 'UPDATE') AS "apiUpdatesAssets",
-        has_table_privilege('${API_ROLE}', 'wallet_asset', 'DELETE') AS "apiDeletesAssets",
-        has_table_privilege('${API_ROLE}', 'wallet_network', 'INSERT') AS "apiInsertsNetworks",
-        has_table_privilege('${SYNC_ROLE}', 'wallet_asset', 'SELECT') AS "syncReadsAssets",
-        has_table_privilege('${SYNC_ROLE}', 'wallet_network', 'INSERT') AS "syncInsertsNetworks"`);
-      expect(rights).toEqual({
-        apiReadsNetworks: true,
-        apiReadsAssets: true,
-        apiInsertsAssets: false,
-        apiUpdatesAssets: false,
-        apiDeletesAssets: false,
-        apiInsertsNetworks: false,
-        syncReadsAssets: false,
-        syncInsertsNetworks: false,
-      });
+      const tables = ['wallet_network', 'wallet_asset', 'wallet_registry_state'];
+      // Every right on the three tables that anyone but their owner holds (PUBLIC included), straight from the ACL.
+      const grants = await source.query(
+        `SELECT c."relname" AS "table", coalesce(r."rolname", 'PUBLIC') AS "role", a."privilege_type" AS "right"
+         FROM pg_class c CROSS JOIN LATERAL aclexplode(c."relacl") a LEFT JOIN pg_roles r ON r."oid" = a."grantee"
+         WHERE c."relname" = ANY($1::text[]) AND c."relkind" = 'r' AND a."grantee" <> c."relowner"
+         ORDER BY 1, 2, 3`,
+        [tables],
+      );
+      expect(grants).toEqual(
+        ['wallet_asset', 'wallet_network', 'wallet_registry_state'].map((table) => ({
+          table,
+          role: API_ROLE,
+          right: 'SELECT',
+        })),
+      );
+      const [columns] = await source.query(
+        `SELECT count(*)::int AS "n" FROM pg_attribute
+         WHERE "attrelid" = ANY(SELECT c."oid" FROM pg_class c WHERE c."relname" = ANY($1::text[])) AND "attacl" IS NOT NULL`,
+        [tables],
+      );
+      expect(columns.n).toBe(0);
+      // Memberships count as well: the sync service reaches none of the tables through any role.
+      for (const table of tables) {
+        const [sync] = await source.query(
+          `SELECT has_table_privilege('${SYNC_ROLE}', $1, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE') AS "any"`,
+          [table],
+        );
+        expect(sync.any).toBe(false);
+      }
     });
 
     it('has a mainnet network of the same name and family for every entry of GET /v1/wallet/chains', async () => {
@@ -364,8 +405,12 @@ describe('the central asset registry', () => {
         const migration = new AssetRegistry1798741200000();
         await migration.down(runner);
         expect(
-          await runner.query(`SELECT to_regclass('wallet_asset') AS a, to_regclass('wallet_network') AS n`),
-        ).toEqual([{ a: null, n: null }]);
+          await runner.query(
+            `SELECT to_regclass('wallet_asset') AS a, to_regclass('wallet_network') AS n,
+                    to_regclass('wallet_registry_state') AS s,
+                    (SELECT count(*)::int FROM pg_proc WHERE "proname" LIKE 'wallet_registry_%') AS f`,
+          ),
+        ).toEqual([{ a: null, n: null, s: null, f: 0 }]);
         await migration.up(runner);
         const [count] = await runner.query(`SELECT count(*)::int AS n FROM "wallet_asset"`);
         expect(count.n).toBe(5);

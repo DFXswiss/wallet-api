@@ -8,7 +8,6 @@ export type RegistryNetwork = {
   name: string;
   family: WalletFamily;
   testnet: boolean;
-  updatedAt: Date;
 };
 
 export type RegistryAsset = {
@@ -23,7 +22,6 @@ export type RegistryAsset = {
   send: boolean;
   receive: boolean;
   sortOrder: number;
-  updatedAt: Date;
 };
 
 export type RegistryFilter = {
@@ -33,27 +31,29 @@ export type RegistryFilter = {
   testnets: boolean;
 };
 
+export type RegistryContent = {
+  networks: RegistryNetwork[];
+  assets: RegistryAsset[];
+  /** The last insert, update, delete, or truncate of the registry (`wallet_registry_state`). */
+  changedAt: Date;
+};
+
 /**
- * Reads the central registry of networks and assets, `wallet_network` and `wallet_asset` (migration
- * 1798741200000-AssetRegistry). Only reviewed migrations write these tables; the database role `wallet_api` may only
- * read them. The filter is applied in the query, so a row that is not returned never leaves the database. Both reads
- * run in one snapshot, so a migration that runs meanwhile is in both of them or in neither.
+ * Reads the central registry of networks and assets, `wallet_network` and `wallet_asset`, and the time it last changed,
+ * `wallet_registry_state` (migration 1798741200000-AssetRegistry). Only reviewed migrations write these tables; the
+ * database role `wallet_api` may only read them. The filter is applied in the query, so a row that is not returned
+ * never leaves the database. All reads run in one snapshot, so a migration that runs meanwhile is in all of them or in
+ * none.
  */
 @Injectable()
 export class AssetRegistryStore {
   constructor(@Inject(DataSource) private readonly dataSource: DataSource) {}
 
-  read(filter: RegistryFilter): Promise<{ networks: RegistryNetwork[]; assets: RegistryAsset[] }> {
+  read(filter: RegistryFilter): Promise<RegistryContent> {
     const parameters = [[...filter.families], filter.testnets];
     return readSnapshot(this.dataSource, async (db) => {
-      const networks: {
-        id: string;
-        name: string;
-        family: WalletFamily;
-        testnet: boolean;
-        updated_at: Date;
-      }[] = await db.query(
-        `SELECT "id", "name", "family", "testnet", "updated_at" FROM "wallet_network"
+      const networks: RegistryNetwork[] = await db.query(
+        `SELECT "id", "name", "family", "testnet" FROM "wallet_network"
          WHERE "family" = ANY($1::text[]) AND (NOT "testnet" OR $2)
          ORDER BY "sort_order", "id"`,
         parameters,
@@ -70,23 +70,17 @@ export class AssetRegistryStore {
         send: boolean;
         receive: boolean;
         sort_order: number;
-        updated_at: Date;
       }[] = await db.query(
         `SELECT a."id", a."network_id", n."family", a."symbol", a."name", a."decimals", a."type", a."contract_address",
-                a."send", a."receive", a."sort_order", a."updated_at"
+                a."send", a."receive", a."sort_order"
          FROM "wallet_asset" a JOIN "wallet_network" n ON n."id" = a."network_id"
          WHERE n."family" = ANY($1::text[]) AND (NOT n."testnet" OR $2)
          ORDER BY a."sort_order", a."id"`,
         parameters,
       );
+      const [state]: { changed_at: Date }[] = await db.query(`SELECT "changed_at" FROM "wallet_registry_state"`);
       return {
-        networks: networks.map((row) => ({
-          id: row.id,
-          name: row.name,
-          family: row.family,
-          testnet: row.testnet,
-          updatedAt: new Date(row.updated_at),
-        })),
+        networks: networks.map(({ id, name, family, testnet }) => ({ id, name, family, testnet })),
         assets: assets.map((row) => ({
           id: row.id,
           network: row.network_id,
@@ -99,8 +93,8 @@ export class AssetRegistryStore {
           send: row.send,
           receive: row.receive,
           sortOrder: Number(row.sort_order),
-          updatedAt: new Date(row.updated_at),
         })),
+        changedAt: new Date(state.changed_at),
       };
     });
   }

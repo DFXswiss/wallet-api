@@ -169,7 +169,7 @@ else behaves as without the feature. `GET /v1/wallet/config` does not list the f
 ## Assets
 
 The wallet supports a fixed list of networks and assets, kept centrally in the database of this service
-(`wallet_network`, `wallet_asset`). The list is binding: the app shows exactly what `GET /v1/wallet/assets` returns.
+(`wallet_network`, `wallet_asset`, and the time of their last change in `wallet_registry_state`). The list is binding: the app shows exactly what `GET /v1/wallet/assets` returns.
 An asset cannot be added at run time, neither by a user (no own tokens by contract address) nor by a route or a sync:
 only a reviewed migration of this repository changes the list, and the database role `wallet_api` may only read it.
 Anything that is not in the list does not exist for the wallet.
@@ -206,7 +206,9 @@ Anything that is not in the list does not exist for the wallet.
   `contractAddress`). `decimals` is the number of decimal places of the smallest unit.
 - `send` and `receive` say whether the wallet can send or receive the asset.
 - Both lists are sorted for display (assets by `sortOrder`); show them in this order.
-- `updatedAt` is the time a returned entry last changed, `null` when nothing is returned.
+- `updatedAt` is the time the registry last changed: an entry added, changed, or removed (also one that is not
+  returned). A family switched on or off by a deploy changes the lists without moving it, so a client that keeps the
+  list reads it again at every start instead of relying on `updatedAt` alone.
 
 Left out of the answer: every network and asset of a family that is off (they stay stored and are returned once the
 family is switched on), and the test networks with their assets on `prd`, where the sync service syncs Bitcoin mainnet

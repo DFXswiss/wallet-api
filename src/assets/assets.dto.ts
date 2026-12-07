@@ -58,9 +58,9 @@ export class WalletAssetListDto {
   assets: WalletAssetDto[];
 
   @ApiProperty({
-    type: String,
-    nullable: true,
-    description: 'When a returned entry last changed (ISO); null when nothing is returned.',
+    description:
+      'When the registry last changed (ISO): an entry added, changed, or removed. A family switched on or off by a ' +
+      'deploy changes the lists without moving it.',
   })
-  updatedAt: string | null;
+  updatedAt: string;
 }

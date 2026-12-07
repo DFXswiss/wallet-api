@@ -12,9 +12,12 @@ import { API_ROLE, requireRoleSql } from '../database/database-roles';
  *
  * `wallet_asset`: one row per asset of a network, its native coin or a token. The id is the stable text key
  * `<network id>:<symbol>` (for example `Bitcoin:BTC`) that other tables store as text. A token has a contract address,
- * a native coin has none, and a network has at most one native coin.
+ * a native coin has none, a network has at most one native coin, and a contract is listed at most once per network
+ * (compared without case).
  *
- * `updated_at` follows every update (trigger), so the route can say when the registry last changed.
+ * `updated_at` of a row follows every update of it (row trigger). `wallet_registry_state` holds one row whose
+ * `changed_at` moves forward with every insert, update, delete, or truncate of either table (statement trigger), so the
+ * route can say when the registry last changed, removals included.
  *
  * Seed: what the service supports today, Bitcoin on Bitcoin, BitcoinTestnet4 and BitcoinRegtest (send and receive),
  * and the native coins of the families that exist but are switched off (Ethereum for `evm`, Spark for `spark`), stored
@@ -49,22 +52,43 @@ export class AssetRegistry1798741200000 implements MigrationInterface {
       "created_at" timestamptz NOT NULL DEFAULT now(),
       "updated_at" timestamptz NOT NULL DEFAULT now(),
       CONSTRAINT "wallet_asset_id_is_network_and_symbol" CHECK ("id" = "network_id" || ':' || "symbol"),
-      CONSTRAINT "wallet_asset_contract_only_for_tokens" CHECK (("type" = 'token') = ("contract_address" IS NOT NULL)),
-      CONSTRAINT "wallet_asset_contract_unique" UNIQUE ("network_id", "contract_address")
+      CONSTRAINT "wallet_asset_contract_only_for_tokens" CHECK (("type" = 'token') = ("contract_address" IS NOT NULL))
     )`);
     await queryRunner.query(
       `CREATE UNIQUE INDEX "wallet_asset_one_native_per_network" ON "wallet_asset" ("network_id") WHERE "type" = 'native'`,
     );
+    // EVM addresses are case-insensitive: the checksummed and the lowercase form of a contract are one contract.
+    await queryRunner.query(
+      `CREATE UNIQUE INDEX "wallet_asset_contract_unique" ON "wallet_asset" ("network_id", lower("contract_address"))`,
+    );
+    await queryRunner.query(`CREATE TABLE "wallet_registry_state" (
+      "id" boolean PRIMARY KEY DEFAULT true CHECK ("id"),
+      "changed_at" timestamptz NOT NULL DEFAULT now()
+    )`);
+    await queryRunner.query(`INSERT INTO "wallet_registry_state" DEFAULT VALUES`);
     await queryRunner.query(`CREATE FUNCTION "wallet_registry_touch"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
         NEW."updated_at" := now();
         RETURN NEW;
       END
     $$`);
+    // Every insert, update, delete, or truncate of the registry moves `changed_at` forward, also when the clock does not.
+    await queryRunner.query(`CREATE FUNCTION "wallet_registry_changed"() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        UPDATE "wallet_registry_state" SET "changed_at" = greatest(now(), "changed_at" + interval '1 microsecond');
+        RETURN NULL;
+      END
+    $$`);
     for (const table of ['wallet_network', 'wallet_asset']) {
       await queryRunner.query(
         `CREATE TRIGGER "${table}_touch" BEFORE UPDATE ON "${table}" FOR EACH ROW EXECUTE FUNCTION "wallet_registry_touch"()`,
       );
+      await queryRunner.query(
+        `CREATE TRIGGER "${table}_changed" AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON "${table}"
+         FOR EACH STATEMENT EXECUTE FUNCTION "wallet_registry_changed"()`,
+      );
+    }
+    for (const table of ['wallet_network', 'wallet_asset', 'wallet_registry_state']) {
       await queryRunner.query(`GRANT SELECT ON "${table}" TO "${API_ROLE}"`);
     }
 
@@ -87,6 +111,8 @@ export class AssetRegistry1798741200000 implements MigrationInterface {
   async down(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`DROP TABLE IF EXISTS "wallet_asset"`);
     await queryRunner.query(`DROP TABLE IF EXISTS "wallet_network"`);
+    await queryRunner.query(`DROP TABLE IF EXISTS "wallet_registry_state"`);
+    await queryRunner.query(`DROP FUNCTION IF EXISTS "wallet_registry_changed"()`);
     await queryRunner.query(`DROP FUNCTION IF EXISTS "wallet_registry_touch"()`);
   }
 }

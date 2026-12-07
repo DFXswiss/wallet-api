@@ -81,6 +81,7 @@ describe('wallet schema safety', () => {
       'passkey_ceremony_begin',
       'wallet_network',
       'wallet_asset',
+      'wallet_registry_state',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }
