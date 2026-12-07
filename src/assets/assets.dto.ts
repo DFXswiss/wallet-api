@@ -1,0 +1,66 @@
+import { ApiProperty } from '@nestjs/swagger';
+import { WALLET_FAMILIES, WalletFamily } from '../config/wallet-families';
+
+export class WalletNetworkDto {
+  @ApiProperty({ description: 'Network id, as in the Bitcoin routes, for example `Bitcoin` or `BitcoinTestnet4`.' })
+  id: string;
+
+  @ApiProperty({ description: 'Display name.' })
+  name: string;
+
+  @ApiProperty({ enum: WALLET_FAMILIES, description: 'The wallet family of the network (GET /v1/wallet/config).' })
+  family: WalletFamily;
+
+  @ApiProperty({ description: 'True for a test network (never returned on prd).' })
+  testnet: boolean;
+}
+
+export class WalletAssetDto {
+  @ApiProperty({ description: 'Stable key `<network id>:<symbol>`, for example `Bitcoin:BTC`.' })
+  id: string;
+
+  @ApiProperty({ description: 'The id of its network.' })
+  network: string;
+
+  @ApiProperty({ enum: WALLET_FAMILIES })
+  family: WalletFamily;
+
+  @ApiProperty()
+  symbol: string;
+
+  @ApiProperty({ description: 'Display name.' })
+  name: string;
+
+  @ApiProperty({ description: 'Decimal places of the smallest unit (8 for BTC).' })
+  decimals: number;
+
+  @ApiProperty({ enum: ['native', 'token'] })
+  type: 'native' | 'token';
+
+  @ApiProperty({ type: String, nullable: true, description: 'Contract address of a token; null for a native coin.' })
+  contractAddress: string | null;
+
+  @ApiProperty({ description: 'The wallet can send this asset.' })
+  send: boolean;
+
+  @ApiProperty({ description: 'The wallet can receive this asset.' })
+  receive: boolean;
+
+  @ApiProperty({ description: 'Display order, ascending; the list is already sorted by it.' })
+  sortOrder: number;
+}
+
+export class WalletAssetListDto {
+  @ApiProperty({ type: [WalletNetworkDto] })
+  networks: WalletNetworkDto[];
+
+  @ApiProperty({ type: [WalletAssetDto] })
+  assets: WalletAssetDto[];
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description: 'When a returned entry last changed (ISO); null when nothing is returned.',
+  })
+  updatedAt: string | null;
+}

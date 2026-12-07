@@ -22,6 +22,7 @@ import { PricesModule } from './prices/prices.module';
 import { ProxyModule } from './proxy/proxy.module';
 import { SparkModule } from './spark/spark.module';
 import { WalletModule } from './wallet/wallet.module';
+import { AssetsModule } from './assets/assets.module';
 
 @Module({
   imports: [
@@ -61,6 +62,7 @@ import { WalletModule } from './wallet/wallet.module';
     LnurlModule,
     EnsModule,
     SparkModule,
+    AssetsModule,
   ],
 })
 export class AppModule {}

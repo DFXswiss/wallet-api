@@ -457,6 +457,9 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: `/v1/wallet/ens/name?address=0x${'ab'.repeat(20)}`,
     },
+
+    // The central registry of networks and assets (feature assetList, on in loc).
+    { route: 'GET /v1/wallet/assets', label: 'asset list', status: 200, method: 'GET', path: '/v1/wallet/assets' },
   ];
 }
 

@@ -1,0 +1,107 @@
+import { Inject, Injectable } from '@nestjs/common';
+import { DataSource } from 'typeorm';
+import { readSnapshot } from '../database/read-snapshot';
+import type { WalletFamily } from '../config/wallet-families';
+
+export type RegistryNetwork = {
+  id: string;
+  name: string;
+  family: WalletFamily;
+  testnet: boolean;
+  updatedAt: Date;
+};
+
+export type RegistryAsset = {
+  id: string;
+  network: string;
+  family: WalletFamily;
+  symbol: string;
+  name: string;
+  decimals: number;
+  type: 'native' | 'token';
+  contractAddress: string | null;
+  send: boolean;
+  receive: boolean;
+  sortOrder: number;
+  updatedAt: Date;
+};
+
+export type RegistryFilter = {
+  /** Only networks (and their assets) of these families. */
+  families: readonly WalletFamily[];
+  /** False: test networks (and their assets) are left out. */
+  testnets: boolean;
+};
+
+/**
+ * Reads the central registry of networks and assets, `wallet_network` and `wallet_asset` (migration
+ * 1798741200000-AssetRegistry). Only reviewed migrations write these tables; the database role `wallet_api` may only
+ * read them. The filter is applied in the query, so a row that is not returned never leaves the database. Both reads
+ * run in one snapshot, so a migration that runs meanwhile is in both of them or in neither.
+ */
+@Injectable()
+export class AssetRegistryStore {
+  constructor(@Inject(DataSource) private readonly dataSource: DataSource) {}
+
+  read(filter: RegistryFilter): Promise<{ networks: RegistryNetwork[]; assets: RegistryAsset[] }> {
+    const parameters = [[...filter.families], filter.testnets];
+    return readSnapshot(this.dataSource, async (db) => {
+      const networks: {
+        id: string;
+        name: string;
+        family: WalletFamily;
+        testnet: boolean;
+        updated_at: Date;
+      }[] = await db.query(
+        `SELECT "id", "name", "family", "testnet", "updated_at" FROM "wallet_network"
+         WHERE "family" = ANY($1::text[]) AND (NOT "testnet" OR $2)
+         ORDER BY "sort_order", "id"`,
+        parameters,
+      );
+      const assets: {
+        id: string;
+        network_id: string;
+        family: WalletFamily;
+        symbol: string;
+        name: string;
+        decimals: number;
+        type: 'native' | 'token';
+        contract_address: string | null;
+        send: boolean;
+        receive: boolean;
+        sort_order: number;
+        updated_at: Date;
+      }[] = await db.query(
+        `SELECT a."id", a."network_id", n."family", a."symbol", a."name", a."decimals", a."type", a."contract_address",
+                a."send", a."receive", a."sort_order", a."updated_at"
+         FROM "wallet_asset" a JOIN "wallet_network" n ON n."id" = a."network_id"
+         WHERE n."family" = ANY($1::text[]) AND (NOT n."testnet" OR $2)
+         ORDER BY a."sort_order", a."id"`,
+        parameters,
+      );
+      return {
+        networks: networks.map((row) => ({
+          id: row.id,
+          name: row.name,
+          family: row.family,
+          testnet: row.testnet,
+          updatedAt: new Date(row.updated_at),
+        })),
+        assets: assets.map((row) => ({
+          id: row.id,
+          network: row.network_id,
+          family: row.family,
+          symbol: row.symbol,
+          name: row.name,
+          decimals: Number(row.decimals),
+          type: row.type,
+          contractAddress: row.contract_address,
+          send: row.send,
+          receive: row.receive,
+          sortOrder: Number(row.sort_order),
+          updatedAt: new Date(row.updated_at),
+        })),
+      };
+    });
+  }
+}

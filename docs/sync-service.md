@@ -37,6 +37,9 @@ CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 | `wallet_api`  | everything except the sync service's own `btc_probe_turn` | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows                                      |
 | `wallet_sync` | the tables it syncs                                       | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`) and its own `btc_probe_turn`; nothing of the others |
 
+The central asset registry (`wallet_network`, `wallet_asset`, README.md "Assets") is written by migrations only:
+`wallet_api` may only read it, and `wallet_sync` has no right on it.
+
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`); wallet-api inserts requests and renews their times only (an expired request
 starts again with a new `first_requested_at`). wallet-api records the owner of an address once, the account whose
