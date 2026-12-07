@@ -671,10 +671,12 @@ routes, although its row stays linked to that descriptor), and once the sync ser
 synced it for the caller, prepare goes on to the coin selection (201, or 422 `InsufficientFunds` without outputs)
 where an owned address stays refused with 409, so a caller that waits for one sync pass can still tell an owned
 address from an unclaimed one. A valid signature in a submit also does not always come from the submitting account:
-prepare is deterministic (version 2, lock time 0; the caller picks the addresses, the change address, the amount, an
-integer fee rate, and RBF), so another account can make prepare build the txid of a transaction the key holder signed
-outside this service (the same seed in another wallet), while that transaction is publicly visible and its inputs
-still count as unspent here, and then submit the holder's signed transaction. It becomes the owner of the input
+everything in a prepared transaction is fixed by the caller's choices (version 2 and lock time 0, and the caller picks
+the addresses, the change address, the amount, an integer fee rate, and RBF) except the position of the change
+output, which is random (one of two). So another account can reach the txid of a transaction the key holder signed
+outside this service (the same seed in another wallet) after a few prepares (about two on average), while that
+transaction is publicly visible and its inputs still count as unspent here, and then submit the holder's signed
+transaction. It becomes the owner of the input
 addresses for good and the key holder's prepare is refused. This needs the exact shape to match; a payment sent through
 wallet-api is not affected, since the holder's own submit claims first. Closing these needs a proof of key possession
 before the first spend (a signature over a challenge of this service by the address or descriptor key), which needs
