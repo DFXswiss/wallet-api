@@ -318,7 +318,7 @@ export class BitcoinStore {
    * when it is made, so none of them is due.
    *
    * No deadlock with wallet-api's requests (`requestWatchedAddresses`, which writes `btc_watched_address`, then
-   * `btc_address_owner`, then `btc_address_request`, each in address order, under the advisory lock of the account):
+   * `btc_address_request`, each in address order, under the advisory lock of the account):
    * the addresses are deleted in a transaction of their own that locks them in address order and touches nothing else,
    * and the requests of each account in one more under that account's advisory lock. The expiry never touches
    * `btc_address_owner`: the owner of an address stays when its watch row goes.
