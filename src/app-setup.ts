@@ -13,8 +13,9 @@ export function configureWalletApp(
   app: INestApplication,
   environment: WalletEnvironment,
   passkeyOrigin: string | undefined,
+  localOrigin?: string,
 ): void {
-  configureCors(app, environment, passkeyOrigin);
+  configureCors(app, environment, passkeyOrigin, localOrigin);
   // JSON is the only body format of the API. There is deliberately no form (urlencoded) parser: no route takes form
   // bodies, and parsing deeply nested form keys before routing blocked the event loop for seconds.
   app.use(json({ limit: '1mb' }));

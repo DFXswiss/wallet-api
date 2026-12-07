@@ -7,7 +7,7 @@ import { readWalletRuntimeConfig } from './config/environment';
 async function bootstrap(): Promise<void> {
   const app = await NestFactory.create(AppModule, { bodyParser: false });
   const runtime = readWalletRuntimeConfig();
-  configureWalletApp(app, runtime.environment, process.env.PASSKEY_ORIGIN);
+  configureWalletApp(app, runtime.environment, process.env.PASSKEY_ORIGIN, process.env.PASSKEY_LOCAL_ORIGIN);
   await app.listen(runtime.port);
 }
 

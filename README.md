@@ -68,6 +68,12 @@ Optional variables:
 
 - `PORT`: listening port, default `3000`.
 - `PASSKEY_RP_ID` and `PASSKEY_ORIGIN`: the WebAuthn relying party pair. Passkey routes return 503 until it is valid.
+- `PASSKEY_LOCAL_ORIGIN` (`stg` and `dev` only): a second relying party for the app run on a developer's machine
+  against this hosted environment, exactly `http://localhost` with an optional port (the app's default is
+  `http://localhost:3001`). Its RP ID is `localhost`: a ceremony whose `Origin` header (begin) or client data origin
+  (finish) is exactly this value runs against `localhost`, every other ceremony against `PASSKEY_RP_ID`. Passkeys made
+  on localhost are separate passkeys with their own wallets; they never reach a passkey of the environment's app host.
+  The origin is also allowed by CORS. Any value on `prd` or `loc`, and any other value, turns passkeys off (503).
 - `ESPLORA_BASE_URLS` and `ESPLORA_REGTEST_URL` are no longer read: no route forwards to Esplora (steps 3, 5, and 6
   of docs/sync-migration-plan.md). `BitcoinRegtest` is answered on `stg`, `dev`, and `loc` and answers 404
   `EsploraNotConfigured` on `prd`; the sync service reads the chain over Electrum (docs/sync-service.md).
@@ -291,19 +297,24 @@ Session tokens are HMAC-signed JWTs with issuer `wallet-api`, audience `wallet`,
 credential locks that row before the clock is read. The same timestamp invalidates tokens issued in that second or
 earlier. A successful finish deletes the challenge. Storing a challenge deletes expired rows. A challenge lives 5
 minutes: the WebAuthn timeout of 60 seconds is only a hint to the browser, and a platform passkey sheet may stay open
-longer. Each limit on live challenges refuses the insert with 429 `ChallengeRateLimited` (`{ statusCode, code,
-message }` like every wallet error), except the per-session limit on revoke challenges and the pool sizes, which make
-room as described below:
+longer. Each limit below refuses the insert with 429 `ChallengeRateLimited` (`{ statusCode, code, message }` like
+every wallet error), except the per-session limit on revoke challenges and the pool sizes, which make room as
+described below:
 
-| Limit                                          | Routes                                           | Live challenges |
-| ---------------------------------------------- | ------------------------------------------------ | --------------- |
-| Per client (see "Client address" below)        | `POST register/begin`, `POST authenticate/begin` | 20              |
-| Per network of the client (IPv4 /24, IPv6 /48) | `POST register/begin`, `POST authenticate/begin` | 500             |
-| Pool size, makes room from an old challenge    | `POST register/begin`                            | 10,000          |
-| Pool size, makes room from an old challenge    | `POST authenticate/begin`                        | 10,000          |
-| Per session, the oldest one is replaced        | `POST revoke/begin`                              | 5               |
-| Per account and client                         | `POST revoke/begin`                              | 20              |
-| Per account and network of the client          | `POST revoke/begin`                              | 100             |
+| Limit                                          | Routes                                           | Limit                      |
+| ---------------------------------------------- | ------------------------------------------------ | -------------------------- |
+| Per client (see "Client address" below)        | `POST register/begin`, `POST authenticate/begin` | 20 begins in 5 minutes     |
+| Per network of the client (IPv4 /24, IPv6 /48) | `POST register/begin`, `POST authenticate/begin` | 500 begins in 5 minutes    |
+| Pool size, makes room from an old challenge    | `POST register/begin`                            | 10,000 live challenges     |
+| Pool size, makes room from an old challenge    | `POST authenticate/begin`                        | 10,000 live challenges     |
+| Per session, the oldest one is replaced        | `POST revoke/begin`                              | 5 live revoke challenges   |
+| Per account and client                         | `POST revoke/begin`                              | 20 live revoke challenges  |
+| Per account and network of the client          | `POST revoke/begin`                              | 100 live revoke challenges |
+
+The client and network limits of register and authenticate count every begin of the last 5 minutes (the challenge
+lifetime) that stored a challenge (`passkey_ceremony_begin`), also when a finish used that challenge or a full pool
+displaced it since: removing a challenge does not give the budget back, so a client cannot renew its budget as fast
+as the pool turns over.
 
 A register or authenticate begin is checked against its client, then its network (without a public client address,
 see below, against neither), then the pool of its own route. A revoke begin of a session that holds 5 live revoke
@@ -312,14 +323,23 @@ account from its client, then from its network, except a replacing one whose rep
 key and its network key: that one adds no row to any bucket and is never refused. Revocations count apart from
 register and authenticate, and the revocations of other accounts never count.
 
-One login or registration needs one begin and a retry a second; 20 per client in 5 minutes leaves room for several
-people behind one NAT. The trade-off: everyone behind one IPv4 address (a carrier-grade NAT, a company NAT, a VPN or
-iCloud Private Relay exit) shares these 20, so one of them can block register and login for the others behind that
-address with 20 begins every 5 minutes. A fixed-line subscriber or a site often holds a whole IPv6 /56 or /48 (256
-or 65,536 /64 prefixes), and a hoster or a botnet often many addresses of one IPv4 /24, so a network is held at 500
-(25 clients at their limit). The trade-off: a mobile carrier may hand addresses of one network to many unrelated
-devices, which then share these 500; one of them needs 500 begins within 5 minutes to block the others of that
-network.
+Every begin stores its challenge under one lock of the database. The client and network limits of a register or
+authenticate begin are checked first without the lock, so a client at its limit gets its 429 without waiting for the
+lock, using a database connection only for the two counts of begin records; the same check under the lock decides, and
+the begin record is written only under the lock. A begin waits at most 2 seconds for the lock and then answers 503
+`ChallengeLockBusy` with `Retry-After: 2` and stores nothing, also no begin record, so it does not count against the
+limits.
+
+One login or registration needs one begin and a retry a second. The trade-off: everyone behind one IPv4 address (a
+carrier-grade NAT, a company NAT, a VPN or iCloud Private Relay exit) shares these 20 begins in 5 minutes, and since a
+completed login or registration does not give its begin back, ordinary use alone uses them up: with no abuser at all,
+the 21st login or registration begun from that address within 5 minutes gets 429 until the oldest begin is 5 minutes
+old. One person behind that address can also block register and login for the others with 20 begins every 5 minutes.
+The size of 20 per IPv4 address is a decision for the owner. A fixed-line subscriber or a site often holds a whole
+IPv6 /56 or /48 (256 or 65,536 /64 prefixes), and a hoster or a botnet often many addresses of one IPv4 /24, so a
+network is held at 500 (25 clients at their limit). The trade-off: a mobile carrier may hand addresses of one network
+to many unrelated devices, which then share these 500 begins in 5 minutes, completed ones included; one of them needs
+500 begins within 5 minutes to block the others of that network.
 
 Register and authenticate each have a pool of 10,000 live challenges, so a flood of registrations never touches login.
 A begin at a full pool makes room by deleting the oldest challenge of its route that is at least 90 seconds old (the
@@ -333,13 +353,19 @@ slower ceremony, up to the 5-minute lifetime, can be displaced while the pool is
 register and authenticate challenges of the table; revoke challenges have no total (see below).
 
 The residual: an attacker who keeps all 10,000 challenges of a pool younger than 90 seconds blocks new begins of that
-route while this lasts, and a slower ceremony of a user can lose its challenge while the pool is full. Within the
-per-client and per-network limits, keeping the pool young needs about 111 begins per second from at least 20 networks
-and 500 clients, and as many of the attacker's own challenges removed before they turn 90 seconds old, for example
-about 111 `authenticate/finish` per second with one registered passkey.
-The cost under the challenge lock: below a full pool a begin only counts the live challenges of its route (about 1 ms
-at 10,000 rows on Postgres 16); at a full pool one statement also groups them by bucket (about 3.5 ms). The index
-`IDX_passkey_challenge_pool` on purpose, bucket and expiry serves both once the table is larger than the pools.
+route while this lasts, and a slower ceremony of a user can lose its challenge while the pool is full. Keeping the
+pool young needs about 111 begins per second, 33,333 in 5 minutes; since the client and network limits count begins
+over 5 minutes, used or displaced challenges included, keeping it up needs at least 1,667 clients in 67 networks. An
+attacker with fewer can keep the pool young for at most its begins per 5 minutes divided by 33,333 of the time, in
+stretches of 90 seconds: 525 clients in 21 networks (10,500 begins) about 31 % of the time, when all their begins come
+at once; spread evenly, they leave old challenges to displace at all times.
+The cost under the challenge lock: below a full pool a begin counts its client's and its network's begin records
+(indexed, about 0.01 ms each), counts the live challenges of its route (about 0.7 ms at 9,000 rows on Postgres 16) and
+writes its record together with the deletion of expired ones (about 0.01 ms). Measured end to end on Postgres 16 with
+9,000 live challenges and records, a begin below a full pool takes 3.1 ms on average (2.6 ms median), 0.6 ms more
+than without the begin records, mostly for the one statement more. At a full pool one statement also groups the
+challenges by bucket (about 3.5 ms). The index `IDX_passkey_challenge_pool` on purpose, bucket and expiry serves the
+pool statements once the table is larger than the pools.
 
 Revoking a credential is the only way to end a session. One revocation needs one challenge, and 5 per session allow
 retries. A revoke challenge belongs to its account and to the session that began it (`passkey_challenge.session_key`,
@@ -363,11 +389,18 @@ network is not affected.
 
 `POST register/finish` can create a wallet account, and the per-account budgets of `prepare` and `balance-history`
 multiply with the accounts one client holds. Each client (as above) may therefore send 10 finishes per hour to each
-running instance, and all clients of one network (IPv4 /24, IPv6 /48) together 100 (sliding windows in memory); the
-next one answers 429 `RegistrationRateLimited` before the challenge is checked. Every finish of a client with a public
-address uses these budgets, also one that then fails; a finish refused per client uses no network budget. A finish
-without a public client address is not limited. Each window tracks at most 100,000 clients or networks per instance;
-beyond that the least recently used one is dropped and starts again with a full budget.
+running instance (a sliding window in memory); the next one answers 429 `RegistrationRateLimited` before the
+challenge is checked. Every finish of a client with a public address uses this budget, also one that then fails. All
+clients of one network (IPv4 /24, IPv6 /48) together may create 100 accounts per hour on each running instance: a
+finish uses this network budget only in the transaction that creates its account, after its challenge is used and its
+credential is saved. A finish that fails, also one with a valid attestation that answers 409 for a known credential
+or loses its challenge to a simultaneous finish, uses none. Once the budget is used up, the next finish answers 429
+`RegistrationRateLimited`, creates no account and leaves its challenge usable until it expires. Failing finishes of
+some clients therefore never use up the budget of the other clients of their network. The
+trade-off: ten clients of one network that each create 10 accounts per hour block further registrations from that
+network on that instance for the rest of the hour. A finish without a public client address is not limited. Each
+window tracks at most 100,000 clients or networks per instance; beyond that the least recently used one is dropped
+and starts again with a full budget.
 
 Diagnostics accept a missing session. Rows older than 24 hours are deleted, and a further row is refused with 429
 `DiagnosticRateLimited` once 500 remain.
@@ -403,18 +436,18 @@ This relies on Cloudflare Tunnel being the only way to the origin; a client that
 choose its address. The per-client limit counts an IPv4 address on its own and an IPv6 address by its /64 prefix,
 since one subscriber usually holds a whole /64; a client is also counted in its network, the /24 of an IPv4 address
 or the /48 of an IPv6 address. The database stores
-only an HMAC-SHA256 of each bucket (`passkey_challenge.client_key` and `client_network_key`), under a key derived from
-`WALLET_SESSION_SECRET` (the service does not start without one of at least 32 characters), and deletes them with the
-expired challenge.
+only an HMAC-SHA256 of each bucket (`passkey_challenge.client_key` and `client_network_key`, and the same in
+`passkey_ceremony_begin`), under a key derived from `WALLET_SESSION_SECRET` (the service does not start without one of
+at least 32 characters), and deletes them with the expired challenge and the expired begin record.
 
 ## Browser access (CORS)
 
 Browsers on the app origin call this API through the DFX API host. CORS allows only the environment's app origin (on
-`loc`, also `PASSKEY_ORIGIN`) and no other:
+`loc`, also `PASSKEY_ORIGIN`; on `stg` and `dev`, also a valid `PASSKEY_LOCAL_ORIGIN`) and no other:
 
 - `prd`: `https://app.dfx.swiss`
-- `stg`: `https://stg-app.dfx.swiss`
-- `dev`: `https://dev-app.dfx.swiss`
+- `stg`: `https://stg-app.dfx.swiss` and `PASSKEY_LOCAL_ORIGIN` when set
+- `dev`: `https://dev-app.dfx.swiss` and `PASSKEY_LOCAL_ORIGIN` when set
 - `loc`: `http://localhost:3000` and `PASSKEY_ORIGIN` when it is a bare origin
 
 Allowed methods are `GET`, `POST`, and `PUT`; allowed request headers are `Authorization` and `Content-Type`.
@@ -484,7 +517,18 @@ the service already watches it for someone else, until the sync service has sync
 pass, normally within seconds); a client shows `syncing` and asks again. A wallet account may have at most 1000 such
 addresses per blockchain requested within the last 30 days (counted from each address's last request by this account,
 whoever else watches it; the addresses of its own registered descriptors are not counted); new ones beyond answer 409
-`TooManyAddresses` and are not added. An address the wallet no longer asks for leaves the count after 30 days; the sync
+`TooManyAddresses` and are not added. The same answer comes when the new addresses would take the requests of all
+accounts of the blockchain waiting for their first sync (made within 24 hours, `syncing` to their account) over 1000,
+and one of them is this wallet account's; a wallet account with no address `syncing` is not refused for it, and
+addresses it was given before stay. That count reads requests and sync times only, never who owns an address, so this
+answer tells nothing about an owner. The sync service reads the addresses on probation (never synced, or failed and
+out of quarantine) of all accounts in turns, one per account and turn, after those of registered descriptors
+(addresses that failed before come after those that never did). Within a turn the account that has waited longest
+comes first: since its request, or since its last address was read if that was later. So a wallet account's oldest
+address on probation that never failed waits, from the first round of the sync service that starts after it is due,
+after the addresses of registered descriptors and older addresses without a request, for at most one address of each
+account that waited before it, also when many accounts asked for many addresses earlier. A round already underway
+first finishes the up to 20 addresses it took at its start, possibly several of one account. An address the wallet no longer asks for leaves the count after 30 days; the sync
 service stops watching an address without descriptor that no account asked for within 30 days if it never had any
 transaction, and within 180 days if it had (so a wallet that comes back within half a year finds its balance at once;
 one that comes back later sees its addresses as `syncing` for one pass). An address without
@@ -528,7 +572,8 @@ Errors:
 - 404 `DescriptorNotRegistered`: no `addresses` and no registered descriptor.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 409 `TooManyAddresses`: the addresses new to the wallet account would take it over 1000 addresses of the
-  blockchain it requested within the last 30 days.
+  blockchain it requested within the last 30 days, or would take the requests of all accounts waiting for their first
+  sync over 1000 and one of them is the wallet account's (ask again once its addresses stopped `syncing`, or 24 hours after their request at the latest).
 - 429 `AccountRateLimited`: the account sent 60 requests in the last minute to this instance. Every request that
   passes the session check and the JSON type check uses this budget (a sliding window kept in the memory of each
   running instance), also one that is then refused.
@@ -647,16 +692,58 @@ txid nor the outputs depend on it.
 
 Prepare reads only the database, which the sync service fills (docs/sync-migration-plan.md, 1.5): the unspent outputs
 of the addresses (`btc_utxo`), their previous transactions (`btc_transaction`), and, for `feeRate`, the fee estimates
-(`btc_fee_estimate`). It adds every address and `changeAddress` to the addresses the sync service watches. Then each
-of `addresses` must belong to the wallet account, else 403 `AddressNotOwned` and nothing is reserved: an address
-derived from a registered descriptor (`POST descriptor`) belongs to the account of that descriptor, whoever asked for
-it first; any other address belongs to the account that first asked the sync service to watch it (`account`,
-`balance-history`, or `prepare`). An address nobody asked for before therefore becomes the requesting account's. This
-ownership is durable: it survives the sync service's expiry of the address, so an account that asks for it later does
-not become its owner. The 403 tells the caller that another account owns the address; `account` and
-`balance-history` do not tell it. The passkey app registers no descriptor yet and sends its receive addresses, which
-it asks `account` about before it shows or spends them. It answers
-409 `AccountSyncPending` while one of `addresses` is not synced yet (new, not synced since the wallet account first
+(`btc_fee_estimate`). It adds every address and `changeAddress` to the addresses the sync service watches. Then the
+wallet account must be allowed to spend from each of `addresses`:
+
+- An address with an owner (`btc_address_owner`) is its owner's only. The owner is the first account whose `submit` of
+  a payment with an input of that address passed the signature check: it presented a transaction validly signed by
+  the address key (which is not always a proof that it holds the key, see "What remains"). Asking for an address (`account`, `balance-history`, or `prepare`), naming it as `changeAddress`, and a
+  prepare (refused or not) make no account its owner. Ownership is durable: it survives the sync service's expiry of
+  the address. The owner decides also when a descriptor of another account derives the address, since a descriptor
+  proves no control of its keys: such an address is no address of that descriptor for prepare, nor for `account` and
+  `balance-history` of the descriptor's account (they leave it out of the descriptor's addresses, and a request of it
+  is answered like any address the account asks for first). The owner rows of the earlier rule (the first account
+  that asked) are removed once by the migration `ProvenAddressOwner1798480000000`, unless a transaction of that
+  account from the address has the status `broadcast` or `confirmed` (these follow the txid, so this shows a
+  transaction with that txid and the key's signature reached the network, not that the account holds the key); all API containers of the earlier image must be stopped before it runs (deploy
+  condition and what happens otherwise: docs/sync-service.md).
+- An address without owner that a registered descriptor (`POST descriptor`) derives is the descriptor's account's
+  only. The sync service does not derive or link an address that another account owns into a descriptor, so
+  registering another wallet's public descriptor does not take over the addresses that wallet has spent from.
+- An address with neither may be prepared from by every account that asked for it.
+
+An address the account may not spend from is answered exactly like an address that is not synced yet: 409
+`AccountSyncPending` with `Retry-After`, after the same reads, and nothing is reserved. So, for an address that no
+descriptor of the caller derives, the first answer of prepare does not tell whether another wallet account owns it;
+after one sync pass it does, and for an address of the caller's own descriptor it does at once (see "What remains"
+below).
+
+What remains: a descriptor proves nothing yet, and an address is claimed only once its key holder has submitted a
+payment from it. Until then any account that asked for an unclaimed address may prepare from it and so reserve its
+outputs for the life of the prepared payment (10 minutes, again and again; it cannot sign them), a descriptor
+registered by another account takes it (its key holder's next prepare is then refused; a payment the key holder
+prepared before still claims it on submit; from then on the address is the key holder's for prepare and for the read
+routes, although its row stays linked to that descriptor), and once the sync service has
+synced it for the caller, prepare goes on to the coin selection (201, or 422 `InsufficientFunds` without outputs)
+where an owned address stays refused with 409, so a caller that waits for one sync pass can still tell an owned
+address from an unclaimed one. An account that registered a descriptor deriving an address sees its ownership at
+once: an unclaimed address of its own descriptor is visible without a pass, while an owned one is left out of
+`account` and `balance-history` and refused by prepare with 409 where an unclaimed one goes on to the coin selection.
+So anyone who knows a wallet's public descriptor can register it and learn which of its addresses an account has spent
+from through this service. A valid signature in a submit also does not always come from the submitting account:
+everything in a prepared transaction is fixed by the caller's choices (version 2 and lock time 0, and the caller picks
+the addresses, the change address, the amount, an integer fee rate, and RBF) except the position of the change
+output, which is random (one of two). So another account can reach the txid of a transaction the key holder signed
+outside this service (the same seed in another wallet) after a few prepares (about two on average), while that
+transaction is publicly visible and its inputs still count as unspent here, and then submit the holder's signed
+transaction. It becomes the owner of the input
+addresses for good and the key holder's prepare is refused. This needs the exact shape to match; a payment sent through
+wallet-api is not affected, since the holder's own submit claims first. Closing these needs a proof of key possession
+before the first spend (a signature over a challenge of this service by the address or descriptor key), which needs
+support of the device. The passkey app
+registers no descriptor yet and sends its receive addresses, which it asks `account` about before it shows or spends
+them; its first payment from an address claims it. It answers 409
+`AccountSyncPending` while one of `addresses` is not synced yet (new, not synced since the wallet account first
 asked for it, being synced again after a reorg, or failed last time), and 503 `ChainSyncStale` while the sync service has no chain tip of the last 60 seconds or its Electrum
 index is more than 2 blocks behind its node; both carry `Retry-After: 5`. Outputs that an unconfirmed transaction
 spends are not used, and neither are the inputs of an unexpired, unsubmitted prepared payment or of a submitted
@@ -711,10 +798,10 @@ Errors:
 - 400 `FeeRateChoiceInvalid`: none or both of `feeRate` and `feeRateSatPerVb`, a `feeRate` other than `fast`,
   `normal`, `slow` (for example `"instant"`), or a `feeRateSatPerVb` that is not an integer from 1 to 1000 (for
   example `0`, `1001`, `1.5`).
-- 403 `AddressNotOwned`: one of `addresses` belongs to another wallet account (or to none).
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
-- 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet, or a stored previous transaction
-  does not match its output.
+- 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet or the wallet account may not
+  spend from it (see above; prepare no longer answers 403 `AddressNotOwned`), or a stored previous transaction does
+  not match its output.
 - 409 `TooManyAddresses`: as for `account` (prepare asks the sync service to watch its addresses as well).
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`, `PsbtTooLarge` (the
@@ -741,9 +828,10 @@ complete P2WPKH spend of the prepared input: an empty script signature and a wit
 signature of at most 73 bytes and a compressed public key whose P2WPKH script is the script of the prepared input's
 `address`. This is checked right after the txid, before the repeat and expiry checks.
 
-The service does not send the transaction itself (docs/architecture-rule.md). In one database transaction it writes the
-signed transaction to the outbox `btc_outgoing_transaction` (status `queued`), marks the prepared payment submitted,
-and notifies the sync service, which sends it with Electrum `blockchain.transaction.broadcast` through DFX's own
+The service does not send the transaction itself (docs/architecture-rule.md). In one database transaction it makes the
+wallet account the owner of every input address that has no owner yet (the account presented a transaction validly
+signed by their keys; that this is not always a proof of holding them is in `POST prepare`, "What remains"), writes the signed transaction to the outbox `btc_outgoing_transaction` (status
+`queued`), marks the prepared payment submitted, and notifies the sync service, which sends it with Electrum `blockchain.transaction.broadcast` through DFX's own
 electrs to its node. The request then waits up to 5 seconds on the database for the first result:
 
 - 200 `{ txid, prepareId, status: "broadcast", alreadySubmitted }`: the node took the transaction (or already had it);
