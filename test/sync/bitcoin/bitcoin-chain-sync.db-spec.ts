@@ -1635,6 +1635,25 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
     };
     const disconnects = (role: string) =>
       metrics.get('wallet_sync_electrum_disconnects_total', { blockchain: 'BitcoinRegtest', connection: role });
+    /** Makes the watched address a request of the account, made `minutesAgo` minutes ago, as wallet-api records it. */
+    const requestedBy = async (walletAccountId: string, address: string, minutesAgo: number) => {
+      await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1) ON CONFLICT DO NOTHING`, [walletAccountId]);
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id", "first_requested_at",
+           "last_requested_at")
+         VALUES ('BitcoinRegtest', $1, $2, now() - make_interval(mins => $3::int), now() - make_interval(mins => $3::int))`,
+        [address, walletAccountId, minutesAgo],
+      );
+    };
+    /** The accounts whose turn on probation was taken (`btc_probe_turn`). */
+    const turns = async () =>
+      (
+        await source.query(
+          `SELECT "wallet_account_id" FROM "btc_probe_turn" WHERE "blockchain" = 'BitcoinRegtest'
+           ORDER BY "wallet_account_id"`,
+        )
+      ).map((row: { wallet_account_id: string }) => row.wallet_account_id);
+    const TURN_ACCOUNTS = ['00000000-0000-4000-8000-0000000000fb', '00000000-0000-4000-8000-0000000000fc'];
 
     it('costs at most one timeout per run however many slow addresses wait, and never the confirmed ones', async () => {
       await connectAll();
@@ -2324,6 +2343,33 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(await watched(address)).toMatchObject({ status: 'synced', failed_attempts: 0 });
         expect(disconnects('probe')).toBeUndefined();
       }, 15_000);
+
+      it('takes no turn for a read held while a reconnect resubscribes, and the turn once the address is read', async () => {
+        await connectAll();
+        const wanted = Array.from({ length: RESUBSCRIBE_BATCH }, (_, index) => hashOf(1, index));
+        await addressConnection.subscribe(wanted);
+        const subscribe = mock.handlers['blockchain.scripthash.subscribe'];
+        mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) =>
+          wanted.includes(params[0] as string)
+            ? new Promise((resolve) => setTimeout(() => resolve(subscribe(params, socket)), 10))
+            : subscribe(params, socket);
+        const address = account.address(0, 0);
+        await insertAddresses(address);
+        await requestedBy(TURN_ACCOUNTS[0], address, 1);
+        mock.serial = true;
+        await addressConnection.stop();
+        addressConnection.start();
+        await until(() => subscriptionsOf(wanted[1]) === 2);
+
+        // Held: not read, so the account keeps its place in the order on probation.
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(historyReads(hashOf(0, 0))).toBe(0);
+        expect(await turns()).toEqual([]);
+        await until(() => !mock.busy && wanted.every((hash) => addressConnection.isSubscribed(hash)));
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(await watched(address)).toMatchObject({ status: 'synced', failed_attempts: 0 });
+        expect(await turns()).toEqual([TURN_ACCOUNTS[0]]);
+      }, 15_000);
     });
 
     describe('a timeout reported by another connection during the control request', () => {
@@ -2600,6 +2646,23 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(sent(hashOf(0, 0))).toEqual(['blockchain.scripthash.get_history']);
         expect(sent(hashOf(0, 1))).toEqual([]);
         expect(await watched(first)).toMatchObject({ synced_at: null, failed_attempts: 0, next_retry_at: null });
+      });
+
+      it('takes the turn of the read that was sent, even with nothing booked, and none for an address not reached', async () => {
+        await connectAll();
+        const [first, second] = [account.address(0, 0), account.address(0, 1)];
+        await insertAddresses(first, second);
+        await requestedBy(TURN_ACCOUNTS[0], first, 2);
+        await requestedBy(TURN_ACCOUNTS[1], second, 1);
+        const spy = timeoutDuringHistory(hashOf(0, 0));
+        try {
+          await expect(split.syncAddresses()).resolves.toBeUndefined();
+        } finally {
+          spy.mockRestore();
+        }
+        expect(historyReads(hashOf(0, 1))).toBe(0);
+        expect(await watched(first)).toMatchObject({ synced_at: null, failed_attempts: 0, next_retry_at: null });
+        expect(await turns()).toEqual([TURN_ACCOUNTS[0]]);
       });
 
       it('does not unsubscribe a requested address over the history bound, but stops watching it', async () => {

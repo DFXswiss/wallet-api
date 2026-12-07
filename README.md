@@ -484,7 +484,8 @@ whoever else watches it; the addresses of its own registered descriptors are not
 `TooManyAddresses` and are not added. The same answer comes when the new addresses would take the requests of all
 accounts of the blockchain waiting for their first sync (made within 24 hours, `syncing` to their account) over 1000,
 and one of them is this wallet account's; a wallet account with no address `syncing` is not refused for it, and
-addresses it was given before stay. The sync service reads the addresses on probation (never synced, or failed and
+addresses it was given before stay. That count reads requests and sync times only, never who owns an address, so this
+answer tells nothing about an owner. The sync service reads the addresses on probation (never synced, or failed and
 out of quarantine) of all accounts in turns, one per account and turn, after those of registered descriptors
 (addresses that failed before come after those that never did). Within a turn the account that has waited longest
 comes first: since its request, or since its last address was read if that was later. So a wallet account's oldest

@@ -602,6 +602,50 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       ).toEqual([{ n: 0 }]);
     });
 
+    it('lets the backlog cap not tell whether another account owns an address', async () => {
+      await tip(100, 100);
+      const [owned, unowned, Y] = [0, 1, 2].map((index) => account.address(0, index));
+      // A full backlog but one of another account's requests waiting for their first sync.
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id")
+         SELECT 'BitcoinRegtest', 'waiting-' || n, $1 FROM generate_series(1, $2::int) AS n`,
+        [OTHER_ACCOUNT, MAX_WAITING_REQUESTS - 1],
+      );
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id")
+         SELECT 'BitcoinRegtest', 'waiting-' || n, $1 FROM generate_series(1, $2::int) AS n`,
+        [OTHER_ACCOUNT, MAX_WAITING_REQUESTS - 1],
+      );
+      // The other account watches two synced addresses and owns one of them (its signed spend was submitted).
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status", "scripthash",
+           "synced_at")
+         VALUES ('BitcoinRegtest', $1, $3, 'synced', 'x', now()), ('BitcoinRegtest', $2, $3, 'synced', 'y', now())`,
+        [owned, unowned, OTHER_ACCOUNT],
+      );
+      await source.query(
+        `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id") VALUES ('BitcoinRegtest', $1, $2)`,
+        [owned, OTHER_ACCOUNT],
+      );
+      try {
+        // Asking for the owned or the unowned address answers the same: it waits, and the next new address is refused.
+        for (const address of [owned, unowned]) {
+          await source.query(`DELETE FROM "btc_address_request" WHERE "wallet_account_id" = $1`, [ACCOUNT]);
+          const view = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [address] });
+          expect(view.addresses[0].syncing).toBe(true);
+          expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [Y] }))).toBe(
+            '409 TooManyAddresses',
+          );
+        }
+        expect(
+          await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address" WHERE "address" = $1`, [Y]),
+        ).toEqual([{ n: 0 }]);
+      } finally {
+        // The owner table is not emptied between the tests of this file.
+        await source.query(`DELETE FROM "btc_address_owner" WHERE "address" = $1`, [owned]);
+      }
+    });
+
     it('answers the same for an address someone else watches as for one nobody watches', async () => {
       await tip(100, 100);
       // A is watched for another account (synced), B for nobody.

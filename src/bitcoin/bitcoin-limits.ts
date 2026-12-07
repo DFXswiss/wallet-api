@@ -78,7 +78,8 @@ export const REQUESTED_ADDRESSES_WINDOW_DAYS = 30;
  * underway when the address comes due first finishes the list it took at its start (up to `PROBE_BATCH` reads, possibly
  * several of one account, and at most one timeout). A
  * request counts by its own time and the address's last sync only, never by the current state of the address's row (in
- * error, for example), whether or not someone else watches the address, so the refusal does not tell. An address that
+ * error, for example), whether or not someone else watches the address, and never by an owner (`btc_address_owner`),
+ * so the refusal tells neither. An address that
  * keeps failing counts until its request is older than the window.
  */
 export const MAX_WAITING_REQUESTS = 1_000;
