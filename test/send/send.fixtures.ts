@@ -152,7 +152,7 @@ export class MemorySendStore {
   /** The imported seed an address of the account belongs to (absent: the passkey wallet). */
   readonly imports = new Map<string, string>();
 
-  async spansWallets(_blockchain: string, addresses: readonly string[]) {
+  async spansWallets(_blockchain: string, _walletAccountId: string, addresses: readonly string[]) {
     return new Set(addresses.map((address) => this.imports.get(address) ?? '')).size > 1;
   }
 

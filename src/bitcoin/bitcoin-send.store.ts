@@ -241,14 +241,16 @@ export class SpendTransaction {
 
   async insertPrepared(payment: NewPrepared): Promise<PreparedRecord> {
     // The wallet the payment spends from is decided here, once, from the selected inputs and in the spend transaction:
-    // the imported seed whose descriptor derived them, or null for the passkey wallet. Inputs of two wallets store
-    // nothing and answer 400 `AddressesOfSeveralWallets` (also when the sync service linked an address meanwhile).
+    // the imported seed whose descriptor of this account derived them, or null for the passkey wallet (also for an
+    // address another account's descriptor derives: that descriptor never makes the payment another account's). Inputs
+    // of two wallets store nothing and answer 400 `AddressesOfSeveralWallets` (also when the sync service linked an
+    // address meanwhile).
     const [row] = await this.runner.query(
       `WITH "wallets" AS (
          SELECT DISTINCT "d"."encrypted_secret_id" AS "id"
          FROM jsonb_array_elements($5::jsonb) AS "input"
          LEFT JOIN "btc_watched_address" AS "w" ON "w"."blockchain" = $2 AND "w"."address" = "input"->>'address'
-         LEFT JOIN "btc_wallet_descriptor" AS "d" ON "d"."id" = "w"."descriptor_id")
+         LEFT JOIN "btc_wallet_descriptor" AS "d" ON "d"."id" = "w"."descriptor_id" AND "d"."wallet_account_id" = $1)
        INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
          "amount", "fee", "fee_rate", "expires_at", "encrypted_secret_id")
        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(secs => $10::double precision / 1000),
@@ -494,15 +496,16 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Whether `addresses` belong to more than one wallet of the account: an address derived from an imported seed's
-   * descriptor belongs to that import, any other to the passkey wallet. A payment spends from one wallet only.
+   * descriptor of this account belongs to that import, any other to the passkey wallet (a descriptor of another account
+   * counts for nothing, so the answer tells nothing about it). A payment spends from one wallet only.
    */
-  async spansWallets(blockchain: string, addresses: readonly string[]): Promise<boolean> {
+  async spansWallets(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<boolean> {
     const [row]: { wallets: number }[] = await this.dataSource.query(
       `SELECT count(DISTINCT coalesce("d"."encrypted_secret_id"::text, ''))::int AS "wallets"
        FROM unnest($2::text[]) AS "a"("address")
        LEFT JOIN "btc_watched_address" AS "w" ON "w"."blockchain" = $1 AND "w"."address" = "a"."address"
-       LEFT JOIN "btc_wallet_descriptor" AS "d" ON "d"."id" = "w"."descriptor_id"`,
-      [blockchain, addresses],
+       LEFT JOIN "btc_wallet_descriptor" AS "d" ON "d"."id" = "w"."descriptor_id" AND "d"."wallet_account_id" = $3`,
+      [blockchain, addresses, walletAccountId],
     );
     return row.wallets > 1;
   }

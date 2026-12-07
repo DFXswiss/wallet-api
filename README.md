@@ -571,7 +571,7 @@ read-only snapshot of the database, so balances, outputs, history, and tip are o
   transactions exist.
 - `outgoing[]`: the submitted transactions of this blockchain (from the database) of the wallet the view answers
   (with `importId` those of that imported seed, otherwise those of the passkey wallet; the wallet is recorded when the
-  transaction is queued and stays when the import is deleted later),
+  transaction is queued and stays when the import is deleted once its payments are final),
   those not final yet and those that became final in the last 7 days, newest first, at most 50: `{ txid, prepareId, status, amount,
 fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, reason }`. `status` is `queued` (the
   sync service has not sent it yet), `broadcast` (the node took it), `confirmed` (in a block; back to `broadcast` if a
@@ -822,8 +822,9 @@ Errors:
   `normal`, `slow` (for example `"instant"`), or a `feeRateSatPerVb` that is not an integer from 1 to 1000 (for
   example `0`, `1001`, `1.5`).
 - 400 `AddressesOfSeveralWallets`: `addresses` belong to more than one wallet of the account (the passkey wallet and
-  an imported seed, or two imported seeds; an address derived from an imported seed's descriptor belongs to that
-  import, any other to the passkey wallet). A payment spends one wallet; its outgoing row records which.
+  an imported seed, or two imported seeds; an address derived from a descriptor of an imported seed of this account
+  belongs to that import, any other to the passkey wallet, also one another account's descriptor derives). A payment
+  spends one wallet; its outgoing row records which.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet or the wallet account may not
   spend from it (see above; prepare no longer answers 403 `AddressNotOwned`), or a stored previous transaction does
@@ -960,6 +961,9 @@ wrappedKey }] }`, 1 to 10 slots with distinct ids and passkeys. Answers 201 with
   watched addresses (and so their outputs and history rows). An address another account had asked for before the
   import's descriptor covered it is watched again once that account asks for it again. A descriptor deleted while the
   sync service derives its addresses makes one round of the sync fail on the foreign key; the next round goes on.
+  Refused with 409 `ImportedSeedPaymentPending` while a payment of the import is live (prepared, not submitted and
+  not expired, or submitted and still `queued` or `broadcast`): its status follows the import's watched addresses.
+  The delete takes the account's prepare lock, so no payment of the import starts meanwhile.
 - `POST /v1/wallet/imported-seeds/:id/slots/:slotId/delete`: 204. The last slot of an import cannot be deleted (delete
   the import).
 
@@ -988,6 +992,7 @@ Errors:
 - 409 `SlotExists`: the passkey has a slot in the import already.
 - 409 `TooManySlots`: the import has 10 slots.
 - 409 `LastSlot`: the slot is the import's last one.
+- 409 `ImportedSeedPaymentPending`: the import has a live payment (see the delete route).
 - 429 `ImportedSeedRateLimited`.
 
 The addresses of an import are watched by the sync service from its registered descriptors (`POST descriptor` with

@@ -457,10 +457,16 @@ describe('imported seeds in the database (M-03 part B)', () => {
       const pay = async (byte: string, address: string) => submit(byte, (await prepare(byte, address)).id, address);
       await pay('a', 'bcrt1qpasskey');
       await pay('b', 'bcrt1qfirst');
-      // Deleted between prepare and submit: the payment stays the import's.
+      // A live prepared payment and a payment that is not final keep their import: its delete is refused, since the
+      // payment is followed through the import's watched addresses, which the delete would take with it.
       const late = await prepare('d', 'bcrt1qsecond');
-      await service.remove(ACCOUNT, uuid('a', 2));
+      expect(await failure(service.remove(ACCOUNT, uuid('a', 2)))).toBe('409 ImportedSeedPaymentPending');
       await submit('d', late.id, 'bcrt1qsecond');
+      expect(await failure(service.remove(ACCOUNT, uuid('a', 2)))).toBe('409 ImportedSeedPaymentPending');
+      const status = (value: string, txid: string) =>
+        owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = $1 WHERE "txid" = $2`, [value, txid]);
+      await status('broadcast', 'd'.repeat(64));
+      expect(await failure(service.remove(ACCOUNT, uuid('a', 2)))).toBe('409 ImportedSeedPaymentPending');
       // An input on a given address without descriptor (the passkey wallet's addresses of earlier clients).
       await pay('e', 'bcrt1qgiven');
       const txids = async (importId: string | null) =>
@@ -468,10 +474,20 @@ describe('imported seeds in the database (M-03 part B)', () => {
       expect((await txids(null)).sort()).toEqual(['a'.repeat(64), 'e'.repeat(64)]);
       expect(await txids(uuid('a', 1))).toEqual(['b'.repeat(64)]);
       expect(await txids(uuid('a', 2))).toEqual(['d'.repeat(64)]);
-      // Deleted after submit: the same.
+      // Final payments and an expired prepare no longer keep it. Deleted, its payments stay its own, never the passkey
+      // wallet's.
+      await status('confirmed', 'b'.repeat(64));
+      await status('failed', 'd'.repeat(64));
+      const expired = await prepare('9', 'bcrt1qfirst');
+      await owner.query(
+        `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() - interval '1 second' WHERE "id" = $1`,
+        [expired.id],
+      );
       await service.remove(ACCOUNT, uuid('a', 1));
+      await service.remove(ACCOUNT, uuid('a', 2));
       expect((await txids(null)).sort()).toEqual(['a'.repeat(64), 'e'.repeat(64)]);
       expect(await txids(uuid('a', 1))).toEqual(['b'.repeat(64)]);
+      expect(await txids(uuid('a', 2))).toEqual(['d'.repeat(64)]);
       // One payment spends one wallet: before the selection, and again for the selected inputs.
       // A second address of the passkey wallet's descriptor (receive index 1).
       await owner.query(
@@ -483,10 +499,31 @@ describe('imported seeds in the database (M-03 part B)', () => {
       await service.create(ACCOUNT, body(3));
       const third = await chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', forms(15).wpkh, uuid('a', 3));
       await watch(third.descriptorId, 'bcrt1qthird');
-      expect(await store.spansWallets('BitcoinRegtest', ['bcrt1qpasskey', 'bcrt1qgiven'])).toBe(false);
-      expect(await store.spansWallets('BitcoinRegtest', ['bcrt1qthird'])).toBe(false);
-      expect(await store.spansWallets('BitcoinRegtest', ['bcrt1qpasskey', 'bcrt1qthird'])).toBe(true);
+      expect(await store.spansWallets('BitcoinRegtest', ACCOUNT, ['bcrt1qpasskey', 'bcrt1qgiven'])).toBe(false);
+      expect(await store.spansWallets('BitcoinRegtest', ACCOUNT, ['bcrt1qthird'])).toBe(false);
+      expect(await store.spansWallets('BitcoinRegtest', ACCOUNT, ['bcrt1qpasskey', 'bcrt1qthird'])).toBe(true);
+      // Another account's import counts for nothing: for it, both addresses are its passkey wallet's.
+      expect(await store.spansWallets('BitcoinRegtest', OTHER, ['bcrt1qpasskey', 'bcrt1qthird'])).toBe(false);
       expect(await failure(prepare('f', 'bcrt1qpasskey2', 'bcrt1qthird'))).toBe('400 AddressesOfSeveralWallets');
+      // A payment of another account from an address this account's import derives is never that import's.
+      await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1) ON CONFLICT DO NOTHING`, [OTHER]);
+      const foreign = await store.underSpendLock('BitcoinRegtest', OTHER, (tx) =>
+        tx.insertPrepared({
+          walletAccountId: OTHER,
+          blockchain: 'BitcoinRegtest',
+          txid: '8'.repeat(64),
+          psbt: 'psbt',
+          inputs: [input('bcrt1qthird'), input('bcrt1qpasskey')],
+          outputs: [],
+          amount: 1,
+          fee: 1,
+          feeRate: 1,
+          ttlMs: 600_000,
+        }),
+      );
+      expect(
+        await owner.query(`SELECT "encrypted_secret_id" FROM "bitcoin_prepared_payment" WHERE "id" = $1`, [foreign.id]),
+      ).toEqual([{ encrypted_secret_id: null }]);
     });
 
     it('answers each wallet from its own descriptors only', async () => {

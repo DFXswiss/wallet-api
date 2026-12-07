@@ -25,6 +25,8 @@ function refused(refusal: SecretRefusal): never {
       throw walletError(404, 'SlotNotFound');
     case 'last-slot':
       throw walletError(409, 'LastSlot');
+    case 'payment-pending':
+      throw walletError(409, 'ImportedSeedPaymentPending');
     default:
       // 'not-found': also another account's id, so the answer tells nothing about other accounts.
       throw walletError(404, 'ImportedSeedNotFound');
@@ -79,8 +81,9 @@ export class ImportedSeedService {
 
   async remove(walletAccountId: string, rawId: string): Promise<void> {
     const id = pathId(rawId, 'ImportedSeedNotFound');
-    if (!(await this.store.remove(walletAccountId, PURPOSE, id))) {
-      refused('not-found');
+    const removed = await this.store.remove(walletAccountId, PURPOSE, id);
+    if (removed !== true) {
+      refused(removed);
     }
   }
 

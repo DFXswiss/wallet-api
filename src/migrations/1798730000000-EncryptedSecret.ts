@@ -14,8 +14,9 @@ import { API_ROLE, requireRoleSql } from '../database/database-roles';
  *   and, by the existing cascade, their watched addresses.
  * - `bitcoin_prepared_payment.encrypted_secret_id` and `btc_outgoing_transaction.encrypted_secret_id`: the wallet a
  *   payment spends from, decided once from its inputs when it is prepared and copied when it is queued (null: the
- *   passkey wallet). No foreign key: a payment of a deleted import is still sent and followed, and it stays that
- *   import's, never the passkey wallet's.
+ *   passkey wallet). No foreign key: an import can be deleted only once its payments are final (the delete is refused
+ *   while one is live, since its status follows the import's watched addresses), and they stay that import's, never
+ *   the passkey wallet's.
  *
  * Only byte lengths are checked here; nothing in this service can open a ciphertext or a wrapped key.
  */

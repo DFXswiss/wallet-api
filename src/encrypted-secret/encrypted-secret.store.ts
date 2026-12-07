@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
+import { BITCOIN_PREPARE_ADVISORY_LOCK } from '../bitcoin/bitcoin-send.store';
 import {
   ENCRYPTED_SECRET_ALG,
   ENCRYPTED_SECRET_FORMAT_VERSION,
@@ -40,7 +41,8 @@ export type SecretRefusal =
   | 'slot-exists'
   | 'too-many-slots'
   | 'slot-not-found'
-  | 'last-slot';
+  | 'last-slot'
+  | 'payment-pending';
 
 const UNIQUE_VIOLATION = '23505';
 
@@ -240,14 +242,38 @@ export class EncryptedSecretStore {
     }
   }
 
-  /** Deletes a secret of the account with its slots and, by the cascade, the descriptors of an imported seed. */
-  async remove(walletAccountId: string, purpose: EncryptedSecretPurpose, id: string): Promise<boolean> {
-    // TypeORM answers a DELETE on Postgres as [rows, count].
-    const [, count]: [unknown[], number] = await this.dataSource.query(
-      `DELETE FROM "encrypted_secret" WHERE "id" = $1 AND "wallet_account_id" = $2 AND "purpose" = $3`,
-      [id, walletAccountId, purpose],
-    );
-    return count > 0;
+  /**
+   * Deletes a secret of the account with its slots and, by the cascade, the descriptors of an imported seed with their
+   * watched addresses. Refused (`payment-pending`) while a payment of the secret is live: a prepared payment that is not
+   * submitted and not expired, or an outgoing transaction that is `queued` or `broadcast`. The status of such a payment
+   * follows the chain through the watched addresses the delete would take with it. Under the prepare lock of the
+   * account, which prepare and submit hold, so no payment of the secret starts while it is deleted.
+   */
+  async remove(walletAccountId: string, purpose: EncryptedSecretPurpose, id: string): Promise<true | SecretRefusal> {
+    return this.dataSource.transaction(async (manager) => {
+      await manager.query('SELECT pg_advisory_xact_lock($1::integer, hashtext($2))', [
+        BITCOIN_PREPARE_ADVISORY_LOCK,
+        walletAccountId,
+      ]);
+      const pending: unknown[] = await manager.query(
+        `SELECT 1 FROM "encrypted_secret" s
+         WHERE s."id" = $1 AND s."wallet_account_id" = $2 AND s."purpose" = $3
+           AND (EXISTS (SELECT 1 FROM "btc_outgoing_transaction" o
+                        WHERE o."encrypted_secret_id" = s."id" AND o."status" IN ('queued', 'broadcast'))
+             OR EXISTS (SELECT 1 FROM "bitcoin_prepared_payment" p
+                        WHERE p."encrypted_secret_id" = s."id" AND p."submitted_at" IS NULL AND p."expires_at" > now()))`,
+        [id, walletAccountId, purpose],
+      );
+      if (pending.length > 0) {
+        return 'payment-pending';
+      }
+      // TypeORM answers a DELETE on Postgres as [rows, count].
+      const [, count]: [unknown[], number] = await manager.query(
+        `DELETE FROM "encrypted_secret" WHERE "id" = $1 AND "wallet_account_id" = $2 AND "purpose" = $3`,
+        [id, walletAccountId, purpose],
+      );
+      return count > 0 ? true : 'not-found';
+    });
   }
 
   /** Deletes one slot of a secret of the account; the last slot stays (delete the secret instead). */
