@@ -1814,6 +1814,11 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         await until(() => subscriptionsOf(hashOf(0, 0)) === 2);
         await idle();
         expect(addressConnection.isSubscribed(hashOf(0, 0))).toBe(false);
+        // The run that handles the timeout makes it a suspect and sends nothing more.
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(controlRequests()).toBe(0);
+        expect(subscriptionsOf(hashOf(0, 0))).toBe(2);
+        expect(await watched(address)).toMatchObject({ status: 'synced', failed_attempts: 0 });
         // The next run decides: the control request passes, the address is subscribed alone and times out again, which
         // is its own failure.
         await expect(split.syncAddresses()).resolves.toBeUndefined();
@@ -1915,6 +1920,53 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(await watched(account.address(1, 2))).toMatchObject({ status: 'synced', failed_attempts: 0 });
         expect(await watched(account.address(0, GAP))).toBeDefined();
       }, 15_000);
+
+      it('sends no control request for a refused subscription when another one of its batch timed out', async () => {
+        await connectAll();
+        // Two confirmed addresses that are not subscribed yet: the first run subscribes both in one batch.
+        const [refused, slowOne] = [account.address(0, 0), account.address(0, 1)];
+        await insertAddresses(refused, slowOne);
+        for (const [address, hash] of [
+          [refused, hashOf(0, 0)],
+          [slowOne, hashOf(0, 1)],
+        ]) {
+          await source.query(
+            `UPDATE "btc_watched_address" SET "scripthash" = $2, "status" = 'synced', "synced_at" = now()
+             WHERE "address" = $1`,
+            [address, hash],
+          );
+        }
+        mock.serial = true;
+        const subscribe = mock.handlers['blockchain.scripthash.subscribe'];
+        mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) => {
+          if (params[0] === hashOf(0, 0)) {
+            throw new Error('refused');
+          }
+          return subscribe(params, socket);
+        };
+        slowFor('blockchain.scripthash.subscribe', hashOf(0, 1));
+
+        // The refusal is answered at once, the other subscription times out: no control request behind its lookup.
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(controlRequests()).toBe(0);
+        expect(disconnects('chain')).toBeUndefined();
+        expect(historyReads(hashOf(0, 0)) + historyReads(hashOf(0, 1))).toBe(0);
+        expect(await watched(refused)).toMatchObject({ status: 'synced', failed_attempts: 0 });
+        expect(await watched(slowOne)).toMatchObject({ status: 'synced', failed_attempts: 0 });
+        // Once the server is idle, a later run decides on both.
+        await idle();
+        mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) => {
+          if (params[0] === hashOf(0, 0)) {
+            throw new Error('refused');
+          }
+          return subscribe(params, socket);
+        };
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(addressConnection.isSubscribed(hashOf(0, 1))).toBe(true);
+        expect(await watched(slowOne)).toMatchObject({ status: 'synced', failed_attempts: 0 });
+        expect(await watched(refused)).toMatchObject({ status: 'error' });
+        expect(disconnects('chain')).toBeUndefined();
+      }, 15_000);
     });
 
     describe('a confirmed address whose request timed out on the address connection', () => {
@@ -2009,6 +2061,9 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
           }
           return subscribe(params, socket);
         };
+        // The run that handles the timeout sends nothing more; the next one decides.
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(await watched(good)).toMatchObject({ status: 'synced', failed_attempts: 0 });
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         expect(await watched(good)).toMatchObject({
           status: 'error',
@@ -2022,6 +2077,9 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         const { good } = await prepare();
         const subscribe = await subscriptionTimesOut();
         mock.handlers['blockchain.scripthash.subscribe'] = subscribe;
+        // The run that handles the timeout sends nothing more.
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(historyReads(hashOf(0, 1))).toBe(0);
         // As if the connection were gone when the decision subscribes it.
         jest.spyOn(addressConnection, 'subscribe').mockResolvedValueOnce(new Map());
         await expect(split.syncAddresses()).resolves.toBeUndefined();

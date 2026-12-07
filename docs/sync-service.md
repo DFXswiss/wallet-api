@@ -153,7 +153,9 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   the control request passes (in the same address run when it failed in that run's batch, in the next address run when
   it failed at a connect), and the probe reads it alone and decides; when the control request fails, it is the server's
   failure, nothing is booked, the addresses are subscribed again, and the run goes on. One that timed out makes its
-  address a suspect, without a control request (see "Quarantine"). The backoff starts again from
+  address a suspect, without a control request (see "Quarantine"), and ends the requests of that address run; a
+  refusal of the same batch (or of the same connect) is then not decided either, because no control request is sent
+  after a timeout: the address is subscribed again by a later run, which decides on it. The backoff starts again from
   its minimum after every connect whose resubscription kept the connection.
 - **Tip and node height.** `btc_chain_tip` holds the tip of the index (`height`, `hash`) and the height of its node
   (`node_height`). Electrum has no method for the node's height, so it is measured through electrs: the coinbase of
@@ -203,11 +205,12 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   answer it in time, `addresses` closes like after any timeout and subscribes the confirmed addresses again when it
   reconnects. A run that fails after an address synced on probation but before its subscription leaves it confirmed in
   the database; the next run loads every confirmed address and subscribes the ones that are not. After any timeout of
-  a run, on `addresses` or on `probe` (a read or a confirming subscription), and while a suspect is still undecided
-  (see "Quarantine"), the run sends no further request to the server: the probe and any further gap round wait for the
-  next run, because electrs finishes the lookup that timed out, and a read, a subscription or a control request behind
-  it would time out as well. A descriptor address found used before the timeout triggers that next run, which extends
-  its gap.
+  a run, on `addresses` or on `probe` (a read, a subscription of the batch, a confirming subscription, a decision on a
+  suspect, or a subscription that timed out at a reconnect before the run), and while a suspect is still undecided
+  (see "Quarantine"), the run sends no further request to the server: no control request (so a refusal of the same
+  batch is not booked in that run), no decision, no read, no probe and no further gap round. electrs finishes the
+  lookup that timed out, and any request behind it would time out as well. A descriptor address found used before the
+  timeout triggers the next run, which extends its gap.
 - **Quarantine.** electrs serves its connections one request after the other, so a control request sent after a
   timeout waits behind the same slow lookup and times out as well; a timeout is therefore never followed by a control
   request at once. Where a timeout is booked depends on the address:
@@ -218,8 +221,8 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
     another address's slow lookup (for example a requested address on probation). It becomes a suspect (kept in
     memory, so a restart forgets it and the address is simply read again), the round ends (addresses an account asked
     for after their last sync are looked at again on the next run), and the run sends no further request (see
-    "Confirmed and on probation"). Before the
-    next run reads any confirmed address it sends the control request: when that fails or times out, the server is
+    "Confirmed and on probation"). Before the next run without a timeout of its own reads any confirmed address, it
+    sends the control request: when that fails or times out, the server is
     still busy or fails, the run fails and nothing is booked. When it passes, every lookup ahead of it is done, and
     each suspect is subscribed (when it is not) and read alone; a timeout now is its own failure. A suspect whose read
     timed out keeps its subscription; it is not read again until the decision.
