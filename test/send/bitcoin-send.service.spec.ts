@@ -365,6 +365,19 @@ describe('prepare from the database', () => {
     });
   });
 
+  it('answers 400 AddressesOfSeveralWallets for addresses of two wallets of the account and reserves nothing', async () => {
+    const { service, store } = funded();
+    store.imports.set(RECEIVE, '00000000-0000-4000-8000-0000000000a1');
+    store.locks.length = 0;
+    expect(
+      await walletCodeAsync(() =>
+        service.prepare(ACCOUNT, REGTEST, prepareDto({ addresses: [RECEIVE, CHANGE], changeAddress: CHANGE })),
+      ),
+    ).toEqual({ status: 400, code: 'AddressesOfSeveralWallets' });
+    expect(store.locks).toEqual([]);
+    expect(store.prepared.size).toBe(0);
+  });
+
   it('answers 403 AddressNotOwned for a spending address of another account and reserves nothing', async () => {
     const { service, store } = funded();
     store.owners.set(RECEIVE, ACCOUNT);

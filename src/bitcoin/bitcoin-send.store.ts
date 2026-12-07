@@ -225,10 +225,18 @@ export class SpendTransaction {
    * Answers false, and changes nothing, when the prepared payment has a row already.
    */
   async queue(outgoing: NewOutgoing): Promise<boolean> {
+    // The wallet it spends from is recorded with it: the imported seed whose descriptor derived an input (prepare
+    // refuses inputs of two wallets), or null for the passkey wallet. It stays when the import is deleted later.
     const inserted = await this.runner.query(
       `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "prepare_id", "wallet_account_id", "raw_hex",
-         "inputs", "amount", "fee", "destination")
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         "inputs", "amount", "fee", "destination", "encrypted_secret_id")
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
+         (SELECT "d"."encrypted_secret_id"
+          FROM jsonb_array_elements($6::jsonb) AS "input"
+          JOIN "btc_watched_address" AS "w" ON "w"."blockchain" = $1 AND "w"."address" = "input"->>'address'
+          JOIN "btc_wallet_descriptor" AS "d" ON "d"."id" = "w"."descriptor_id"
+          WHERE "d"."encrypted_secret_id" IS NOT NULL
+          ORDER BY "d"."encrypted_secret_id" LIMIT 1))
        ON CONFLICT DO NOTHING RETURNING "id"`,
       [
         outgoing.blockchain,
@@ -416,13 +424,9 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * The account's outgoing transactions of the blockchain that are not final yet, and those that became final within
-   * `recentMs`, newest first. Read on `runner` when given (the read snapshot of `account`).
-   */
-  /**
-   * The outgoing transactions of one wallet of the account: `importId` null for the passkey wallet (no input on an
-   * address of an imported seed's descriptor), otherwise those of that imported seed (an input on an address of its
-   * descriptors). A payment spends the coins of one wallet only, so every row belongs to exactly one of them.
+   * The outgoing transactions of one wallet of the account (`importId` null: the passkey wallet, as recorded when each
+   * was queued) that are not final yet, and those that became final within `recentMs`, newest first. Read on `runner`
+   * when given (the read snapshot of `account`).
    */
   async outgoingOfAccount(
     walletAccountId: string,
@@ -433,19 +437,28 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     runner: Runner = this.dataSource,
   ): Promise<OutgoingRow[]> {
     return runner.query(
-      `SELECT ${OUTGOING_COLUMNS} FROM "btc_outgoing_transaction" AS "o"
+      `SELECT ${OUTGOING_COLUMNS} FROM "btc_outgoing_transaction"
        WHERE "wallet_account_id" = $1 AND "blockchain" = $2
          AND ("status" IN ('queued', 'broadcast')
               OR "updated_at" > now() - make_interval(secs => $3::double precision / 1000))
-         AND (SELECT "d"."encrypted_secret_id"
-              FROM jsonb_array_elements("o"."inputs") AS "input"
-              JOIN "btc_watched_address" AS "w"
-                ON "w"."blockchain" = "o"."blockchain" AND "w"."address" = "input"->>'address'
-              JOIN "btc_wallet_descriptor" AS "d" ON "d"."id" = "w"."descriptor_id"
-              WHERE "d"."encrypted_secret_id" IS NOT NULL
-              LIMIT 1) IS NOT DISTINCT FROM $5::uuid
+         AND "encrypted_secret_id" IS NOT DISTINCT FROM $5::uuid
        ORDER BY "created_at" DESC, "txid" LIMIT $4`,
       [walletAccountId, blockchain, recentMs, limit, importId],
     );
+  }
+
+  /**
+   * Whether `addresses` belong to more than one wallet of the account: an address derived from an imported seed's
+   * descriptor belongs to that import, any other to the passkey wallet. A payment spends from one wallet only.
+   */
+  async spansWallets(blockchain: string, addresses: readonly string[]): Promise<boolean> {
+    const [row]: { wallets: number }[] = await this.dataSource.query(
+      `SELECT count(DISTINCT coalesce("d"."encrypted_secret_id"::text, ''))::int AS "wallets"
+       FROM unnest($2::text[]) AS "a"("address")
+       LEFT JOIN "btc_watched_address" AS "w" ON "w"."blockchain" = $1 AND "w"."address" = "a"."address"
+       LEFT JOIN "btc_wallet_descriptor" AS "d" ON "d"."id" = "w"."descriptor_id"`,
+      [blockchain, addresses],
+    );
+    return row.wallets > 1;
   }
 }

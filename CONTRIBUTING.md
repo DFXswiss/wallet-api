@@ -34,13 +34,14 @@ this service and the sync service, not from the device (there is no exception fo
 Spark address and return destination checks and prices from its database. LNURL and Lightning-address lookups go
 through this service, which answers from its database; only the sync service contacts the LNURL servers (until step
 7b of docs/sync-migration-plan.md they are switched off). A pull
-request that moves the seed or the private key into this service in plaintext is incomplete; imported seeds follow
-the section "Imported seeds: device-encrypted ciphertext only".
+request that moves the seed or the private key into this service is incomplete; the one exception is an imported seed
+as device-made ciphertext, section "Imported seeds: device-encrypted ciphertext only".
 
 ## Imported seeds: device-encrypted ciphertext only
 
-Seeds and private keys never reach this service in plaintext; the service stores at most a seed encrypted on the device
-(ciphertext), never the key to it, and contains no code that could decrypt it. This is the rule for the imported seeds
+Seeds and private keys never reach this service. The one exception is an imported seed (M-03 part B): the service
+stores it only as ciphertext made on the device, never in plaintext and never with the key to it, and nothing in the
+service can decrypt it. This is the rule for the imported seeds
 of measure M-03 part B (DFXswiss/intern `docs/systems/wallet/abgleich-endanwender-wallet-2026-12-04/massnahmen.md`),
 approved by the owner on 2026-12-07 ("alles vollständig und professionell umsetzen", including this rule change). The
 routes and the format are README.md, section "Imported seeds".

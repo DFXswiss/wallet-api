@@ -415,30 +415,47 @@ describe('imported seeds in the database (M-03 part B)', () => {
       await expect(chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', forms(9).wpkh)).resolves.toBeDefined();
     });
 
-    it('lists the outgoing payments of each wallet only', async () => {
+    it('records the wallet of each payment, lists each wallet its own, and refuses addresses of two wallets', async () => {
       const passkey = await chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', forms(12).wpkh);
       const first = await chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', forms(13).wpkh, uuid('a', 1));
       const second = await chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', forms(14).wpkh, uuid('a', 2));
       await watch(passkey.descriptorId, 'bcrt1qpasskey');
       await watch(first.descriptorId, 'bcrt1qfirst');
       await watch(second.descriptorId, 'bcrt1qsecond');
+      const store = new BitcoinSendStore(api);
+      // Queued as submit queues it, in the spend transaction of the API role.
       const pay = (byte: string, address: string) =>
-        owner.query(
-          `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs",
-             "amount", "fee", "destination", "status") VALUES ('BitcoinRegtest', $1, $2, '00', $3::jsonb, 1, 1, 'x', 'queued')`,
-          [byte.repeat(64), ACCOUNT, JSON.stringify([{ txid: 'c'.repeat(64), vout: 0, value: 1, address }])],
+        store.underSpendLock('BitcoinRegtest', ACCOUNT, (tx) =>
+          tx.queue({
+            blockchain: 'BitcoinRegtest',
+            txid: byte.repeat(64),
+            prepareId: null,
+            walletAccountId: ACCOUNT,
+            rawHex: '00',
+            inputs: [{ txid: 'c'.repeat(64), vout: 0, value: 1, address }],
+            amount: 1,
+            fee: 1,
+            destination: 'x',
+          } as unknown as Parameters<typeof tx.queue>[0]),
         );
       await pay('a', 'bcrt1qpasskey');
       await pay('b', 'bcrt1qfirst');
       await pay('d', 'bcrt1qsecond');
       // An input on a given address without descriptor (the passkey wallet's addresses of earlier clients).
       await pay('e', 'bcrt1qgiven');
-      const store = new BitcoinSendStore(api);
       const txids = async (importId: string | null) =>
         (await store.outgoingOfAccount(ACCOUNT, 'BitcoinRegtest', 3_600_000, 50, importId)).map((row) => row.txid);
       expect((await txids(null)).sort()).toEqual(['a'.repeat(64), 'e'.repeat(64)]);
       expect(await txids(uuid('a', 1))).toEqual(['b'.repeat(64)]);
       expect(await txids(uuid('a', 2))).toEqual(['d'.repeat(64)]);
+      // A deleted import's payment stays its own: it never turns into a payment of the passkey wallet.
+      await service.remove(ACCOUNT, uuid('a', 1));
+      expect((await txids(null)).sort()).toEqual(['a'.repeat(64), 'e'.repeat(64)]);
+      expect(await txids(uuid('a', 1))).toEqual(['b'.repeat(64)]);
+      // Prepare spends one wallet only.
+      expect(await store.spansWallets('BitcoinRegtest', ['bcrt1qpasskey', 'bcrt1qgiven'])).toBe(false);
+      expect(await store.spansWallets('BitcoinRegtest', ['bcrt1qsecond'])).toBe(false);
+      expect(await store.spansWallets('BitcoinRegtest', ['bcrt1qpasskey', 'bcrt1qsecond'])).toBe(true);
     });
 
     it('answers each wallet from its own descriptors only', async () => {

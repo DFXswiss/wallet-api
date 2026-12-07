@@ -34,7 +34,7 @@ The device holds the seed, derives an address from that seed, signs the WebAuthn
 payment. It returns the signed payment. For Bitcoin and EVM, submitting that payment belongs in this service.
 
 Spark is merged and switched off by configuration. This service does not read `WALLET_BREEZ_API_KEY`, and the seed
-never reaches this process in plaintext. Spark is completed rule-conforming: the device signs, but its network traffic (preparing,
+never reaches this process. Spark is completed rule-conforming: the device signs, but its network traffic (preparing,
 submitting, balance, history) runs through this service and the sync service, not from the device to the Spark
 operators or to Breez. This service may store the Spark address and return destination checks and prices from its
 database. LNURL and Lightning-address lookups go through this service, which answers from its database; only the sync
@@ -47,7 +47,7 @@ outputs, amount, fee, txid), and imported seeds encrypted on the device (ciphert
 descriptors and addresses of several seeds, kept apart per import. A wallet session issued by this API is a
 session for Wallet API only; it is not a customer session or a token for any other service.
 
-The seed and the passkey private key never reach this process in plaintext. Registration stores the COSE public key, the WebAuthn
+The seed and the passkey private key never reach this process. Registration stores the COSE public key, the WebAuthn
 credential id, the user handle, backup eligibility, the backup flag, the AAGUID, and the transports. The only seed this
 service stores is an imported seed as ciphertext made on the device; it never holds the key to it and contains no code
 that could decrypt it (section "Imported seeds").
@@ -426,8 +426,8 @@ ones set here. Moving CORS to the forwarding host would need a change in both re
 
 This service prepares Bitcoin payments; the device signs them. The device derives its BIP-84 addresses (P2WPKH), sends
 them with each request, signs the returned PSBT with the key of each input's address, and returns the signed payment.
-Seeds and private keys never reach this service in plaintext; an imported seed is stored only as device-made ciphertext
-(section "Imported seeds").
+Seeds and private keys never reach this service; the one exception is an imported seed, stored only as device-made
+ciphertext (section "Imported seeds").
 
 Every route is `/v1/wallet/bitcoin/:blockchain/...` and belongs to the `bitcoin` wallet family: while it is off, after the
 JSON body parser (a JSON body that cannot be parsed answers 400, one over 1 MB answers 413 `PayloadTooLarge`;
@@ -525,7 +525,8 @@ read-only snapshot of the database, so balances, outputs, history, and tip are o
   the newest `historyLimit` transactions of the addresses are read. `historyComplete` is `false` when older
   transactions exist.
 - `outgoing[]`: the submitted transactions of this blockchain (from the database) of the wallet the view answers
-  (with `importId` those that spend coins of that imported seed, otherwise those that spend none of an imported seed),
+  (with `importId` those of that imported seed, otherwise those of the passkey wallet; the wallet is recorded when the
+  transaction is queued and stays when the import is deleted later),
   those not final yet and those that became final in the last 7 days, newest first, at most 50: `{ txid, prepareId, status, amount,
 fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, reason }`. `status` is `queued` (the
   sync service has not sent it yet), `broadcast` (the node took it), `confirmed` (in a block; back to `broadcast` if a
@@ -732,6 +733,9 @@ Errors:
 - 400 `FeeRateChoiceInvalid`: none or both of `feeRate` and `feeRateSatPerVb`, a `feeRate` other than `fast`,
   `normal`, `slow` (for example `"instant"`), or a `feeRateSatPerVb` that is not an integer from 1 to 1000 (for
   example `0`, `1001`, `1.5`).
+- 400 `AddressesOfSeveralWallets`: `addresses` belong to more than one wallet of the account (the passkey wallet and
+  an imported seed, or two imported seeds; an address derived from an imported seed's descriptor belongs to that
+  import, any other to the passkey wallet). A payment spends one wallet; its outgoing row records which.
 - 403 `AddressNotOwned`: one of `addresses` belongs to another wallet account (or to none).
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet, or a stored previous transaction
@@ -836,8 +840,8 @@ A user can add existing BIP-39 seeds (recovery words of other wallets) to the pa
 (measure M-03 part B of DFXswiss/intern `docs/systems/wallet/abgleich-endanwender-wallet-2026-12-04/massnahmen.md`;
 decision of the product owner of 2026-12-04, rule change approved by the owner on 2026-12-07: "alles vollständig und
 professionell umsetzen"). The rule is CONTRIBUTING.md, section "Imported seeds: device-encrypted ciphertext only":
-seeds and private keys never reach this service in plaintext; this service stores at most a seed encrypted on the device
-(ciphertext), never the key to it, and contains no code that could decrypt it.
+seeds and private keys never reach this service; the one exception is an imported seed, stored only as ciphertext made
+on the device, never in plaintext and never with its key, and nothing in this service can decrypt it.
 
 How the device encrypts (DFXswiss/packages, `@dfx.swiss/wallet`): the words, an optional BIP-39 passphrase, and the
 name of the import are encrypted with AES-256-GCM under a random 256-bit data key (`payload`); the data key is wrapped
