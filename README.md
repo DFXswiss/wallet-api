@@ -660,8 +660,10 @@ wallet account must be allowed to spend from each of `addresses`:
 - An address with neither may be prepared from by every account that asked for it.
 
 An address the account may not spend from is answered exactly like an address that is not synced yet: 409
-`AccountSyncPending` with `Retry-After`, after the same reads, and nothing is reserved. So the first answer of prepare
-does not tell whether another wallet account owns an address; after one sync pass it does (see "What remains" below).
+`AccountSyncPending` with `Retry-After`, after the same reads, and nothing is reserved. So, for an address that no
+descriptor of the caller derives, the first answer of prepare does not tell whether another wallet account owns it;
+after one sync pass it does, and for an address of the caller's own descriptor it does at once (see "What remains"
+below).
 
 What remains: a descriptor proves nothing yet, and an address is claimed only once its key holder has submitted a
 payment from it. Until then any account that asked for an unclaimed address may prepare from it and so reserve its
@@ -671,7 +673,11 @@ prepared before still claims it on submit; from then on the address is the key h
 routes, although its row stays linked to that descriptor), and once the sync service has
 synced it for the caller, prepare goes on to the coin selection (201, or 422 `InsufficientFunds` without outputs)
 where an owned address stays refused with 409, so a caller that waits for one sync pass can still tell an owned
-address from an unclaimed one. A valid signature in a submit also does not always come from the submitting account:
+address from an unclaimed one. An account that registered a descriptor deriving an address sees its ownership at
+once: an unclaimed address of its own descriptor is visible without a pass, while an owned one is left out of
+`account` and `balance-history` and refused by prepare with 409 where an unclaimed one goes on to the coin selection.
+So anyone who knows a wallet's public descriptor can register it and learn which of its addresses an account has spent
+from through this service. A valid signature in a submit also does not always come from the submitting account:
 everything in a prepared transaction is fixed by the caller's choices (version 2 and lock time 0, and the caller picks
 the addresses, the change address, the amount, an integer fee rate, and RBF) except the position of the change
 output, which is random (one of two). So another account can reach the txid of a transaction the key holder signed

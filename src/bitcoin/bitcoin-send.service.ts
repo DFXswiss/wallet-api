@@ -580,9 +580,10 @@ export class BitcoinSendService {
    * `AccountSyncPending` while a spending address is not synced (new, not synced since the wallet account first asked
    * for it, rolled back, or failed last time) or the account may not spend from it (`BitcoinSendStore.foreignAddresses`:
    * another account owns it, or a descriptor of another account derives it). Both cases get the same answer after the
-   * same reads, so the first answer does not tell whether an address belongs to another wallet account; after one sync
-   * pass it does, since an unclaimed address then goes on to the coin selection while an owned one stays refused
-   * (README, `POST prepare`, "What remains"). Prepare claims no
+   * same reads, so, for an address no descriptor of the account derives, the first answer does not tell whether it
+   * belongs to another wallet account; after one sync pass it does, since an unclaimed address then goes on to the coin
+   * selection while an owned one stays refused. For an address of the account's own descriptor it tells at once: an
+   * unclaimed one is visible without a pass (README, `POST prepare`, "What remains"). Prepare claims no
    * address; a submit with valid signatures claims the addresses of its inputs.
    */
   private async assertAddressesSynced(

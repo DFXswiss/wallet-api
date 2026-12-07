@@ -351,6 +351,56 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
     expect(await intruderPrepares()).toBe(0);
   });
 
+  // A documented residual (README, `POST prepare`, "What remains"), pinned so that a change of it is seen: an account that
+  // registered a descriptor deriving an address learns at once whether another account owns it.
+  it('tells an account whose descriptor derives an address at once whether another account owns it', async () => {
+    await holderSpendsOnce();
+    const [{ id }] = await owner.query(
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+       VALUES ($1, $2, $3, ${fixtureAccountKeySql('$3')}) RETURNING "id"`,
+      [REGTEST, INTRUDER, 'wpkh([00000000/84h/1h/0h]tpubholder/<0;1>/*)'],
+    );
+    // The holder's public descriptor derives RECEIVE (owned, left out) and another address nobody owns.
+    const unclaimed = p2wpkh(12, REGTEST_PARAMS);
+    await new BitcoinStore(syncDb, REGTEST).addDerived(
+      id,
+      [
+        {
+          address: RECEIVE,
+          scripthash: 'aa'.repeat(32),
+          walletAccountId: INTRUDER,
+          descriptorId: id,
+          chain: 0,
+          index: 0,
+        },
+        {
+          address: unclaimed,
+          scripthash: 'dd'.repeat(32),
+          walletAccountId: INTRUDER,
+          descriptorId: id,
+          chain: 0,
+          index: 1,
+        },
+      ],
+      [2, 0],
+    );
+    await syncPass();
+    // `account` in descriptor mode lists the unclaimed address and leaves the owned one out.
+    await expect(new ChainStore(api).descriptorAddresses(REGTEST, INTRUDER)).resolves.toEqual([unclaimed]);
+    // Asked for the first time: the owned address is masked, the unclaimed one of its own descriptor is not.
+    await expect(new ChainStore(api).requestAddresses(REGTEST, INTRUDER, [RECEIVE, unclaimed], 1_000)).resolves.toEqual(
+      new Set([RECEIVE]),
+    );
+    // Prepare: 409 for the owned address, the coin selection for the unclaimed one.
+    const probe = (addresses: string[]) => () =>
+      service.prepare(INTRUDER, REGTEST, prepareDto({ addresses, changeAddress: INTRUDER_ADDRESS, amount: 'max' }));
+    expect(await refusal(probe([RECEIVE]))).toEqual(PENDING);
+    expect(await refusal(probe([unclaimed]))).toEqual({
+      status: 422,
+      body: { statusCode: 422, code: 'InsufficientFunds', message: 'InsufficientFunds' },
+    });
+  });
+
   // An account that named an address first (as the change address of a prepare that fails, as a spending address of a
   // prepare that fails, or through the account route) became its owner for good, and the key holder got 403 forever.
   it('lets no account claim an address without a signature of its key', async () => {

@@ -51,7 +51,8 @@ txid of a transaction the key holder sent elsewhere, is kept as well (the same l
 `POST prepare`, "What remains"). The owner decides over a
 descriptor of another account that derives the address: prepare, `account`, and `balance-history` treat such an
 address as no address of that descriptor, also while its row stays linked (an owner whose signed submit came after the
-gap extension linked the address; wallet-api cannot unlink a row).
+gap extension linked the address; wallet-api may update only `last_requested_at` of `btc_watched_address`, so it
+cannot unlink a row).
 
 **Deploy condition of `ProvenAddressOwner1798480000000`.** The migration runs once, when the first container of the new
 image starts (`docker/entrypoint.sh`, before the API listens). Every API container of an earlier image must be stopped
@@ -257,10 +258,12 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   touches `btc_address_owner`: the account whose signed spend of an address was submitted first stays its owner, also
   when another account asks for the address after its watch row was deleted.
 - **Requests after the last sync.** wallet-api answers an address as not synced to an account until the address was
-  synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so the
-  answers of `account` and `balance-history` never tell whether someone else watches it, and prepare answers an
-  address another account owns like one that is not synced yet, so its first answer does not tell either; after one
-  sync pass it does (README, `POST prepare`, "What remains"). Every address run also reads
+  synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so, for an
+  address that no descriptor of that account derives, the answers of `account` and `balance-history` do not tell
+  whether someone else watches it, and prepare answers an address another account owns like one that is not synced
+  yet, so its first answer does not tell either; after one sync pass it does. For an address of the account's own
+  descriptor all three tell at once whether another account owns it (README, `POST prepare`, "What remains"). Every
+  address run also reads
   again the addresses with such a
   newer request, even when Electrum reports no change; a watched and an unwatched address thereby both take one pass.
 - **Blocks and reorgs.** `btc_block` keeps hash and time per height: the newest `SYNC_BITCOIN_REORG_DEPTH` blocks
