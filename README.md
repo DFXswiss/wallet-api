@@ -556,7 +556,7 @@ Errors:
 ### `POST balance-history`
 
 The total balance of the wallet over time, valued in fiat, for the wallet chart. Request:
-`{ "addresses"?: string[1..50], "currency": "chf" | "eur" | "usd", "period": "1d" | "1w" | "1m" | "1y" | "all" }`.
+`{ "addresses"?: string[1..50], "importId"?: string, "scriptType"?: "wpkh" | "tr" | "sh-wpkh" | "pkh", "currency": "chf" | "eur" | "usd", "period": "1d" | "1w" | "1m" | "1y" | "all" }`.
 `addresses` follows the rules of `account` (P2WPKH on the network, duplicates merged); without `addresses` the
 history is of the addresses of the registered descriptors (`POST descriptor`) of one wallet, chosen with `importId` and
 `scriptType` as in `account`. Given addresses the sync service does not watch yet are added for it, as in `account`.

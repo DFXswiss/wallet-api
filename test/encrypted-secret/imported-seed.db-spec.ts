@@ -473,7 +473,13 @@ describe('imported seeds in the database (M-03 part B)', () => {
       expect((await txids(null)).sort()).toEqual(['a'.repeat(64), 'e'.repeat(64)]);
       expect(await txids(uuid('a', 1))).toEqual(['b'.repeat(64)]);
       // One payment spends one wallet: before the selection, and again for the selected inputs.
-      await watch(passkey.descriptorId, 'bcrt1qpasskey2');
+      // A second address of the passkey wallet's descriptor (receive index 1).
+      await owner.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
+           "derivation_index", "status", "synced_at", "scripthash", "confirmed_balance")
+         VALUES ('BitcoinRegtest', 'bcrt1qpasskey2', $1, $2, 0, 1, 'synced', now(), 'y', 1000)`,
+        [ACCOUNT, passkey.descriptorId],
+      );
       await service.create(ACCOUNT, body(3));
       const third = await chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', forms(15).wpkh, uuid('a', 3));
       await watch(third.descriptorId, 'bcrt1qthird');
