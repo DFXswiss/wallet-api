@@ -624,14 +624,13 @@ export class SparkWallets {
     if (accounts.length === 0) {
       return;
     }
-    const held = [...wallets.values()].flatMap((wallet) => [...wallet.packages.keys()]);
+    // Only the packages asked about are dropped: a prepare may store another one while the store answers.
+    const held = [...wallets.values()].flatMap((wallet) => [...wallet.packages.keys()].map((id) => ({ wallet, id })));
     if (held.length > 0) {
-      const pending = await this.deps.store.pendingPackages(held);
-      for (const wallet of wallets.values()) {
-        for (const id of wallet.packages.keys()) {
-          if (!pending.has(id)) {
-            wallet.packages.delete(id);
-          }
+      const pending = await this.deps.store.pendingPackages(held.map(({ id }) => id));
+      for (const { wallet, id } of held) {
+        if (!pending.has(id)) {
+          wallet.packages.delete(id);
         }
       }
     }

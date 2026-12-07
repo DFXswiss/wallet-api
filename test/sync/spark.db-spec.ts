@@ -188,12 +188,14 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
     await store.publishedSend(signed, 'p-sent');
     await store.failSend(failing, 'invalid-destination');
     await store.expireRequests(600_000);
-    // Only the package prepared now may still be signed: the others were published, failed, expired or refused.
+    // Only the package prepared now and an unexpired signed one may still be signed or published: the others were
+    // published, failed, expired or refused.
     const refused = await insert('refused', soon);
-    expect(await store.pendingPackages([requested, signed, lateSigned, stale, failing, refused])).toEqual(
-      new Set([requested]),
+    const stillSigned = await insert('signed', soon);
+    expect(await store.pendingPackages([requested, signed, lateSigned, stale, failing, refused, stillSigned])).toEqual(
+      new Set([requested, stillSigned]),
     );
-    await owner.query(`DELETE FROM spark_send_request WHERE id = $1`, [refused]);
+    await owner.query(`DELETE FROM spark_send_request WHERE id = ANY($1::uuid[])`, [[refused, stillSigned]]);
 
     const rows = async () =>
       Object.fromEntries(

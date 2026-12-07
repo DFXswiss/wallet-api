@@ -1079,6 +1079,38 @@ describe('SparkWallets instance leases', () => {
     expect(store.pendingPackages).toHaveBeenCalledWith(['s1']);
   });
 
+  // Seventh review of #82: a package stored while the store answered which packages were pending was dropped at once,
+  // because it was not among the answer, so it no longer held its wallet.
+  it('keeps a package stored while the store answers which packages are still pending', async () => {
+    const context = pool(1, 1);
+    const { wallets, sessions, store, sdks, run } = context;
+    const holder = sessions[0].accountId;
+    const sends = sendTable(context);
+    await run();
+    sends.open.push(sends.request('s0', holder));
+    await run();
+    // The prepare of s1 waits for the SDK; meanwhile the next run asks about the packages held so far (s0 only).
+    const prepare = deferred<unknown>();
+    sdks.get(identity(0))?.prepareSendPayment.mockImplementationOnce(() => prepare.promise);
+    sends.open.push(sends.request('s1', holder));
+    await wallets.requests();
+    await flush();
+    const answer = deferred<Set<string>>();
+    store.pendingPackages.mockImplementationOnce(() => answer.promise);
+    const reading = wallets.requests();
+    await flush();
+    prepare.resolve({ prepared: true });
+    await flush();
+    answer.resolve(new Set(['s0']));
+    await reading;
+    await wallets.idle();
+    expect(store.pendingPackages).toHaveBeenLastCalledWith(['s0']);
+    expect(store.prepareSend.mock.calls.map((call) => call[0])).toEqual(['s0', 's1']);
+    // Both packages still hold the wallet: the next run asks about both.
+    await wallets.requests();
+    expect(store.pendingPackages).toHaveBeenLastCalledWith(['s0', 's1']);
+  });
+
   it('holds a wallet whose prepare failed only for the idle time', async () => {
     const context = pool(2, 1);
     const { wallets, sessions, store, sdks, run } = context;
