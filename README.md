@@ -306,7 +306,7 @@ register and authenticate, and the revocations of other accounts never count.
 
 Every begin stores its challenge under one lock of the database. The client and network limits of a register or
 authenticate begin are checked first without the lock, so a client at its limit gets its 429 without waiting for the
-lock or holding a database connection; the same check under the lock decides. A begin waits at most 2 seconds for the
+lock, using a database connection only for two counts; the same check under the lock decides. A begin waits at most 2 seconds for the
 lock and then answers 503 `ChallengeLockBusy` with `Retry-After: 2` and stores nothing.
 
 One login or registration needs one begin and a retry a second; 20 per client in 5 minutes leaves room for several

@@ -5,7 +5,11 @@ import { PasskeyChallenge } from '../../src/entities/passkey-challenge.entity';
 import { PasskeyCredential } from '../../src/entities/passkey-credential.entity';
 import { PasskeyDiagnostic } from '../../src/entities/passkey-diagnostic.entity';
 import { WalletAccount } from '../../src/entities/wallet-account.entity';
-import { CHALLENGE_TTL_SECONDS, MAX_LIVE_CHALLENGES_PER_CLIENT, PasskeyService } from '../../src/passkey/passkey.service';
+import {
+  CHALLENGE_TTL_SECONDS,
+  MAX_LIVE_CHALLENGES_PER_CLIENT,
+  PasskeyService,
+} from '../../src/passkey/passkey.service';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 
 /** The key of the challenge lock of `PasskeyService`. */

@@ -743,6 +743,10 @@ describe('a busy challenge lock on the begin routes', () => {
     // Were the transaction reached, it would answer 503; the client limit answers first.
     store.dataSource.transaction = busy;
     await expect(begin('register/begin', client)).resolves.toEqual({ status: 429, retryAfter: null, body: limited });
-    await expect(begin('authenticate/begin', client)).resolves.toEqual({ status: 429, retryAfter: null, body: limited });
+    await expect(begin('authenticate/begin', client)).resolves.toEqual({
+      status: 429,
+      retryAfter: null,
+      body: limited,
+    });
   });
 });
