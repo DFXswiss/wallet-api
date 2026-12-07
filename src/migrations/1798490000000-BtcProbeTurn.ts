@@ -10,8 +10,8 @@ import { SYNC_ROLE, requireRoleSql } from '../database/database-roles';
  * read of each (a round already underway first finishes the list it took at its start). Only the sync service reads
  * and writes it; the row goes with its wallet account.
  */
-export class BtcProbeTurn1798470000000 implements MigrationInterface {
-  name = 'BtcProbeTurn1798470000000';
+export class BtcProbeTurn1798490000000 implements MigrationInterface {
+  name = 'BtcProbeTurn1798490000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`CREATE TABLE "btc_probe_turn" (

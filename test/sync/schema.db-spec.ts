@@ -225,6 +225,8 @@ describe('sync schema and database roles', () => {
 
   it('keeps only the owners that spent from their address, and unlinks their addresses from other descriptors', async () => {
     await source.undoLastMigration();
+    expect(await source.query(`SELECT to_regclass('btc_probe_turn') AS t`)).toEqual([{ t: null }]);
+    await source.undoLastMigration();
     expect(await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'ProvenAddressOwner%'`)).toEqual([]);
     const [first, second] = ['00000000-0000-4000-8000-0000000000e4', '00000000-0000-4000-8000-0000000000e5'];
     await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [first, second]);
@@ -313,9 +315,9 @@ describe('sync schema and database roles', () => {
 
   it('carries the requests of the addresses watched before over to btc_address_request', async () => {
     await source.undoLastMigration();
-    expect(await source.query(`SELECT to_regclass('btc_address_owner') AS t`)).toEqual([{ t: null }]);
-    await source.undoLastMigration();
     expect(await source.query(`SELECT to_regclass('btc_probe_turn') AS t`)).toEqual([{ t: null }]);
+    await source.undoLastMigration();
+    expect(await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'ProvenAddressOwner%'`)).toEqual([]);
     await source.undoLastMigration();
     expect(await source.query(`SELECT to_regclass('btc_address_request') AS t`)).toEqual([{ t: null }]);
     const account = '00000000-0000-4000-8000-0000000000e2';

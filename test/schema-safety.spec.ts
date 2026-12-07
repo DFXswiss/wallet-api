@@ -13,8 +13,8 @@ const migrations = [
   'src/migrations/1798356420000-PasskeyChallengeSessionKey.ts',
   'src/migrations/1798360000000-SparkIdentityProof.ts',
   'src/migrations/1798450000000-BtcAddressRequest.ts',
-  'src/migrations/1798470000000-BtcProbeTurn.ts',
   'src/migrations/1798480000000-ProvenAddressOwner.ts',
+  'src/migrations/1798490000000-BtcProbeTurn.ts',
 ];
 const files = [
   ...migrations,
