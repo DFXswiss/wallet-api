@@ -99,8 +99,8 @@ describe('prepare under the spend lock (Postgres, role wallet_api)', () => {
     const utxo = spendableUtxo(100_000, '4');
     await storeOutputs(Buffer.from(PREVIOUS_TRANSACTIONS.get(utxo.txid) as string, 'hex'), utxo.value, 1);
     expect(await walletCodeAsync(() => service.prepare(other, REGTEST, prepareDto({ amount: '50000' })))).toEqual({
-      status: 403,
-      code: 'AddressNotOwned',
+      status: 409,
+      code: 'AccountSyncPending',
     });
     await expect(service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '50000' }))).resolves.toMatchObject({
       amount: 50_000,

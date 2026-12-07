@@ -96,10 +96,6 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'The wallet addresses are not valid for this network.',
     retryable: false,
   },
-  AddressNotOwned: {
-    userMessage: 'An address of this wallet belongs to another wallet.',
-    retryable: false,
-  },
   FeeRateChoiceInvalid: {
     userMessage: 'Please choose a valid network fee.',
     retryable: false,

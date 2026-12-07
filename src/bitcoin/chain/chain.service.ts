@@ -64,7 +64,8 @@ export class ChainService {
   /**
    * The account of the given addresses, or, without addresses, of the wallet account's registered descriptors. Given
    * addresses the sync service does not watch yet are added for it and answered as `syncing` (409
-   * `TooManyAddresses` beyond the cap of the account). Everything is read in one read-only snapshot, so balances,
+   * `TooManyAddresses` beyond the cap of the account or the waiting-request cap, `MAX_WAITING_REQUESTS`; see
+   * `requestWatchedAddresses`). Everything is read in one read-only snapshot, so balances,
    * outputs, history, and tip are of one moment; `alongside` reads more on the same snapshot (the outbox of step 6).
    */
   async account<T = undefined>(
@@ -128,7 +129,8 @@ export class ChainService {
 
   /**
    * Asks the sync service to watch the addresses and answers the ones not synced since the account first asked for them; 409
-   * `TooManyAddresses` beyond the cap of the wallet account.
+   * `TooManyAddresses` beyond the cap of the wallet account or the waiting-request cap (`MAX_WAITING_REQUESTS`; see
+   * `requestWatchedAddresses`).
    */
   async requestAddresses(
     blockchain: string,
