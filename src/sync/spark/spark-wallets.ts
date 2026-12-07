@@ -162,6 +162,8 @@ type Wallet = {
   heldUntil: number;
   /** The packages this open prepared and has not published yet (send id -> when the package expires). */
   packages: Map<string, number>;
+  /** Prepares running now: each may still store a package, so it holds the wallet like one (`endLeases`). */
+  preparing: number;
 };
 
 export type SparkWalletsDependencies = {
@@ -321,9 +323,10 @@ export class SparkWallets {
    * needed beyond the wallets that are closing already, those open longest first. A lease is over once the wallet has
    * had no work queued or running since `heldUntil` (a sync does not extend `heldUntil`, but one that is queued or
    * running postpones the close), or once it has been open for the longest lease, then also with work going on. Never
-   * while a package the wallet prepared is unpublished and unexpired: the device may still sign it, and only the open
-   * wallet publishes it (`requests` starts no prepare once the lease is over while others wait, so this holds a wallet
-   * at most a package lifetime past its lease). The close waits for the work that runs; queued work does not run and
+   * while a prepare runs or a package the wallet prepared is unpublished and unexpired: the device may still sign it,
+   * and only the open wallet publishes it (`requests` starts no prepare once the lease is over while others wait, so
+   * this holds a wallet at most a package lifetime past its lease, plus the prepare that runs). A prepare whose wallet
+   * is no longer open stores no package (`prepare`). The close waits for the work that runs; queued work does not run and
    * stays in its table for the next open. The account is due again in the next run and waits behind the accounts that
    * waited before it.
    */
@@ -332,6 +335,7 @@ export class SparkWallets {
     const over = this.openWallets()
       .filter(
         (wallet) =>
+          wallet.preparing === 0 &&
           ![...wallet.packages.values()].some((expiresAt) => expiresAt > now) &&
           (now - wallet.openedAt >= this.leaseMs || (wallet.queued.size === 0 && now >= wallet.heldUntil)),
       )
@@ -354,6 +358,7 @@ export class SparkWallets {
       openedAt: 0,
       heldUntil: 0,
       packages: new Map(),
+      preparing: 0,
     };
     this.wallets.set(wallet.accountId, wallet);
     wallet.tail = this.opens
@@ -645,13 +650,22 @@ export class SparkWallets {
     }
   }
 
+  /**
+   * Prepares a send package and stores it for the device to sign. While it runs, the wallet is held (`preparing`); a
+   * wallet that is no longer open by the time the package is built (its session ended) stores nothing: no open wallet
+   * would publish it, and the send stays requested for the next open.
+   */
   private async prepare(wallet: Wallet, request: SendRequest, sdk: SdkInstance): Promise<void> {
+    wallet.preparing++;
     try {
       const prepareResponse = await sdk.prepareSendPayment({
         paymentRequest: { type: 'input', input: request.destination },
         ...(request.amountSats !== null ? { amount: BigInt(request.amountSats) } : {}),
       });
       const unsigned = await sdk.buildUnsignedTransferPackage({ prepareResponse });
+      if (wallet.state !== 'open') {
+        return;
+      }
       const expiresAt = this.now() + this.deps.config.packageLifetimeMs;
       await this.deps.store.prepareSend(request.id, {
         package: encodeSparkValue(unsigned),
@@ -665,6 +679,8 @@ export class SparkWallets {
       wallet.packages.set(request.id, expiresAt);
     } catch (error) {
       await this.deps.store.failSend(request.id, sparkErrorCode(error));
+    } finally {
+      wallet.preparing--;
     }
   }
 

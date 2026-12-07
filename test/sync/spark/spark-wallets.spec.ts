@@ -868,6 +868,84 @@ describe('SparkWallets instance leases', () => {
     expect(runs).toBeLessThanOrEqual(20 + PACKAGE_RUNS + 2);
   });
 
+  /** Lets queued work run as far as it can without waiting for work that hangs. */
+  const flush = async () => {
+    for (let turn = 0; turn < 10; turn++) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+
+  // Second review of #82: the lease ended while a prepare still ran; the prepare then stored its package for a wallet
+  // that closed, so the device could sign a package no open wallet would publish.
+  it('holds a wallet while its prepare runs past the lease, then publishes the package the device signs', async () => {
+    const context = pool(2, 1);
+    const { wallets, sessions, store, sdks, clock, run } = context;
+    const [holder, victim] = sessions.map((session) => session.accountId);
+    const sends = sendTable(context);
+    // The holder keeps working (a receive in every run), so only the lease can end it.
+    store.openReceives.mockImplementation(async (accounts: string[]) =>
+      accounts
+        .filter((accountId) => accountId === holder)
+        .map((accountId) => ({
+          id: `${accountId}-${clock.now}`,
+          accountId,
+          method: 'sparkAddress',
+          amountSats: null,
+          description: null,
+        })),
+    );
+    await run();
+    for (let index = 1; index < LEASE_RUNS - 4; index++) {
+      await run();
+    }
+    // Just before the lease runs out, a send is requested whose prepare waits for the SDK past the lease.
+    const hang = deferred<unknown>();
+    sdks.get(identity(0))?.prepareSendPayment.mockImplementationOnce(() => hang.promise);
+    sends.open.push(sends.request('s1', holder));
+    for (let index = 0; index < 4; index++) {
+      clock.now += 5000;
+      await wallets.reconcile();
+      await wallets.requests();
+      await flush();
+    }
+    const closingDuringPrepare = !wallets.openAccounts.includes(holder);
+    hang.resolve({ prepared: true });
+    await wallets.idle();
+    expect(closingDuringPrepare).toBe(false);
+    expect(store.prepareSend.mock.calls.map((call) => call[0])).toEqual(['s1']);
+    // The stored package holds the wallet: the device signs it, and the still open wallet publishes it.
+    await run();
+    expect(wallets.openAccounts).toEqual([holder]);
+    sends.open.push(sends.signed('s1', holder));
+    await run();
+    expect(store.publishedSend).toHaveBeenCalledWith('s1', 'sent');
+    await run();
+    await run();
+    expect(wallets.openAccounts).toEqual([victim]);
+  });
+
+  it('stores no package when the session ended while the prepare ran; the send stays requested', async () => {
+    const context = pool(1, 1);
+    const { wallets, sessions, store, sdks, clock, run } = context;
+    const sends = sendTable(context);
+    const holder = sessions[0].accountId;
+    await run();
+    const hang = deferred<unknown>();
+    sdks.get(identity(0))?.prepareSendPayment.mockImplementationOnce(() => hang.promise);
+    sends.open.push(sends.request('s1', holder));
+    await wallets.requests();
+    await flush();
+    clock.now += 5000;
+    store.liveSessions.mockResolvedValueOnce([]);
+    await wallets.reconcile();
+    hang.resolve({ prepared: true });
+    await wallets.idle();
+    expect(wallets.openAccounts).toEqual([]);
+    expect(store.prepareSend).not.toHaveBeenCalled();
+    expect(store.failSend).not.toHaveBeenCalled();
+    expect(sends.open.map((request) => request.id)).toEqual(['s1']);
+  });
+
   it('holds a wallet whose prepare failed only for the idle time', async () => {
     const context = pool(2, 1);
     const { wallets, sessions, store, sdks, run } = context;
@@ -891,11 +969,6 @@ describe('SparkWallets instance leases', () => {
   it('closes a wallet whose work does not end at the end of its lease, once the running work is done', async () => {
     const { wallets, sessions, sdks, clock, store } = pool(2, 1);
     const [holder, victim] = sessions.map((session) => session.accountId);
-    const flush = async () => {
-      for (let turn = 0; turn < 10; turn++) {
-        await new Promise((resolve) => setImmediate(resolve));
-      }
-    };
     await wallets.reconcile();
     await wallets.idle();
     const hang = deferred<unknown>();
