@@ -34,6 +34,9 @@ export type ElectrumApi = {
   unwatch(scripthash: string): void;
 };
 
+/** What the reads of one address use of a connection. */
+type ElectrumReads = Pick<ElectrumApi, 'tip' | 'request'>;
+
 /**
  * Longest history (entries of `blockchain.scripthash.get_history`) of a requested address without descriptor that the
  * sync follows. Anyone can ask to watch any address, and every status change of an address reads and writes its whole
@@ -162,11 +165,17 @@ export class BitcoinChainSync {
    */
   private readonly suspects = new Map<string, Error>();
   /**
-   * Whether a request of the address work timed out in the current run (also a subscription that timed out at a
-   * reconnect before it, handled in this run). electrs finishes the lookup that timed out, so from then on the run sends
-   * no further request to the server: no control request (`serverWorks`), no decision, no read, no gap round.
+   * Whether a request of the address work timed out in the current run, or a subscription timed out before or during it
+   * (also one of a reconnect that resubscribes in batches while the run goes on: `onSubscribeFailed`). electrs finishes
+   * the lookup that timed out, so from then on the run sends no further request to the server: no expiry, no control
+   * request (`serverWorks`), no decision, no subscription, no read (`guarded`), no probe, no gap round.
    */
   private runTimedOut = false;
+  /**
+   * The scripthash whose request was the first timeout of this run, if it was one of this run's. Only that timeout is
+   * the address's own; a later one may have waited behind the first lookup and books nothing.
+   */
+  private firstTimeout: string | undefined;
   private readonly descriptors = new Map<string, WalletDescriptor>();
   private loadedAll = false;
   /** Unix milliseconds of the next expiry of requested addresses (`expireRequested`); the first run expires. */
@@ -230,7 +239,49 @@ export class BitcoinChainSync {
    */
   onSubscribeFailed(scripthash: string, error: Error): void {
     this.subscribeFailures.set(scripthash, error);
+    if (error instanceof ElectrumTimeoutError) {
+      // Also during a run, from a reconnect that is still resubscribing: the run sends nothing more from now on.
+      this.noteTimeout(scripthash);
+    }
     this.trigger('addresses');
+  }
+
+  /** Records a timeout of the address work: the first one of a run is the only one that can be its address's own. */
+  private noteTimeout(scripthash: string): void {
+    if (!this.runTimedOut) {
+      this.firstTimeout = scripthash;
+    }
+    this.runTimedOut = true;
+  }
+
+  /**
+   * Books a timeout that is the address's failure (on probation, a confirming subscription, a decision) when it was the
+   * first timeout of this run; a later one may have waited behind the first lookup, so nothing is booked and the
+   * address is tried again by a later run.
+   */
+  private async bookTimeout(scripthash: string, error: Error): Promise<void> {
+    if (this.firstTimeout === scripthash) {
+      await this.quarantine(scripthash, error);
+      return;
+    }
+    this.log.warn('address timed out behind an earlier timeout of this run, nothing booked', {
+      blockchain: this.blockchain,
+      error,
+    });
+  }
+
+  /**
+   * The reads of one address on this connection; after a timeout of this run they send nothing and fail at once like a
+   * timeout, because the server may still be busy with that lookup.
+   */
+  private guarded(electrum: ElectrumReads): ElectrumReads {
+    return {
+      get tip() {
+        return electrum.tip;
+      },
+      request: <T>(method: string, params?: readonly unknown[]) =>
+        this.runTimedOut ? Promise.reject<T>(new ElectrumTimeoutError(method)) : electrum.request<T>(method, params),
+    };
   }
 
   // ---- tip and reorgs ----------------------------------------------------------------------------------------------
@@ -313,7 +364,7 @@ export class BitcoinChainSync {
     return null;
   }
 
-  private async header(height: number, electrum = this.electrum): Promise<StoredBlock> {
+  private async header(height: number, electrum: ElectrumReads = this.electrum): Promise<StoredBlock> {
     const hex = await electrum.request<string>('blockchain.block.header', [height]);
     const header = parseHeader(hex);
     return { height, hash: header.hash, time: header.time };
@@ -385,7 +436,7 @@ export class BitcoinChainSync {
   }
 
   /** The headers of the heights the cache lacks, read from the server before the chain lock is taken. */
-  private async missingBlocks(heights: readonly number[], electrum: ElectrumApi): Promise<Map<number, StoredBlock>> {
+  private async missingBlocks(heights: readonly number[], electrum: ElectrumReads): Promise<Map<number, StoredBlock>> {
     const known = await this.stored(() => this.store.blocksAt(heights));
     const fetched = await mapLimit(
       heights.filter((height) => !known.has(height)),
@@ -402,7 +453,7 @@ export class BitcoinChainSync {
   private async blocks(
     heights: readonly number[],
     read: Map<number, StoredBlock>,
-    electrum: ElectrumApi,
+    electrum: ElectrumReads,
   ): Promise<Map<number, StoredBlock>> {
     const known = await this.stored(() => this.store.blocksAt(heights));
     const missing = heights.filter((height) => !known.has(height) && !read.has(height));
@@ -444,10 +495,12 @@ export class BitcoinChainSync {
    * subscription times out on the address connection becomes a suspect instead, with nothing booked: electrs serves its
    * connections one request after the other, so the timeout may belong to another address's slow lookup; the next run
    * first decides on the suspects (`judgeSuspects`). After any timeout of a run (`runTimedOut`: a read, a subscription
-   * of the batch, at a reconnect before the run, confirming or in a decision), on either connection, the run sends no
-   * further request to the server, which may still be busy with that lookup: no control request (`serverWorks` refuses
-   * it, so a refusal of the same batch is not booked), no decision, no read, no probe, no further gap round (a used
-   * descriptor address triggers the next run, so it extends its gap). The run fails, and books nothing
+   * of the batch, confirming or in a decision, or a subscription of a reconnect before or during the run), on either
+   * connection, the run sends no further request to the server, which may still be busy with that lookup: no expiry,
+   * no control request (`serverWorks` refuses it, so a refusal of the same batch is not booked), no decision, no
+   * subscription, no read (`guarded`), no probe, no further gap round (a used descriptor address triggers the next run,
+   * so it extends its gap). Only the first timeout of a run can be booked as an address's own (`bookTimeout`); a request
+   * already on its way when another one timed out may time out behind it and books nothing. The run fails, and books nothing
    * on the address it was at, when the address connection is not connected at its start, when a connection is lost
    * during a read or a subscription (the batch of the confirmed addresses, or the subscription that confirms an address
    * after its read on probation), when the server fails the control request after the read or the confirming
@@ -464,8 +517,13 @@ export class BitcoinChainSync {
     if (!this.addressElectrum.connected) {
       throw new Error(`${this.blockchain} Electrum not connected`);
     }
-    this.runTimedOut = false;
-    await this.lock.run(() => this.expireRequested());
+    // A subscription that timed out before the run (at a reconnect) counts for it; none of them is this run's own.
+    this.runTimedOut = [...this.subscribeFailures.values()].some((error) => error instanceof ElectrumTimeoutError);
+    this.firstTimeout = undefined;
+    if (!this.runTimedOut) {
+      // Unsubscribes expired addresses: a request to the server.
+      await this.lock.run(() => this.expireRequested());
+    }
     for (let round = 0; round < MAX_GAP_ROUNDS; round++) {
       await this.lock.run(() => this.extendGaps());
       const descriptorUsed = await this.syncChangedAddresses();
@@ -587,7 +645,7 @@ export class BitcoinChainSync {
     const failures: [string, Error][] = [];
     for (const [hash, error] of this.subscribeFailures) {
       if (error instanceof ElectrumTimeoutError) {
-        this.runTimedOut = true;
+        // `runTimedOut` is set already (`onSubscribeFailed`, or at the start of the run).
         this.suspects.set(hash, error);
       } else {
         failures.push([hash, error]);
@@ -637,8 +695,12 @@ export class BitcoinChainSync {
     }
     let used = false;
     for (const [hash, timeout] of [...this.suspects]) {
-      this.suspects.delete(hash);
       const [row] = await this.store.addressesByScripthash([hash]);
+      if (this.runTimedOut) {
+        // A subscription of a reconnect timed out meanwhile: nothing more is sent, this one waits for a later run.
+        return { used, cut: true };
+      }
+      this.suspects.delete(hash);
       if (!row) {
         continue;
       }
@@ -648,8 +710,7 @@ export class BitcoinChainSync {
         if (failure) {
           this.subscribeFailures.delete(hash);
           if (failure instanceof ElectrumTimeoutError) {
-            this.runTimedOut = true;
-            await this.quarantine(hash, failure);
+            await this.bookTimeout(hash, failure);
             return { used, cut: true };
           }
           await this.bookFailure(hash, failure);
@@ -676,7 +737,8 @@ export class BitcoinChainSync {
    * once, like a timed-out read on probation: the server has just answered the read of this address, so nothing of this
    * run waits ahead of the subscription, and a control request would wait behind its lookup and time out as well.
    * Refusing it is a further failure too, unless the control request fails as well. Answers `TIMED_OUT` after a timeout,
-   * which closed the address connection.
+   * which closed the address connection; when an earlier timeout of the run came first, nothing is booked
+   * (`bookTimeout`).
    */
   private async confirmAddress(hash: string): Promise<typeof TIMED_OUT | undefined> {
     const statuses = await this.addressElectrum.subscribe([hash]);
@@ -684,8 +746,7 @@ export class BitcoinChainSync {
     if (failure) {
       this.subscribeFailures.delete(hash);
       if (failure instanceof ElectrumTimeoutError) {
-        this.runTimedOut = true;
-        await this.quarantine(hash, failure);
+        await this.bookTimeout(hash, failure);
         return TIMED_OUT;
       }
       await this.bookFailure(hash, failure);
@@ -731,7 +792,7 @@ export class BitcoinChainSync {
   private async syncConfirmedAddresses(statuses: Map<string, string | null>): Promise<boolean> {
     await this.demoteSubscribeFailures();
     const judged = await this.judgeSuspects();
-    if (judged.cut) {
+    if (judged.cut || this.runTimedOut) {
       // A timeout (of a decision, or before it) or the connection is gone: the rest waits for the next run.
       return judged.used;
     }
@@ -833,13 +894,14 @@ export class BitcoinChainSync {
     let ok = 0;
     let descriptorUsed = false;
     let cut = false;
+    const reads = this.guarded(electrum);
     for (const row of rows) {
-      if (!electrum.connected) {
-        // Lost before this row; the rest waits for the next run.
+      if (!electrum.connected || this.runTimedOut) {
+        // Lost before this row, or a timeout of this run (also of a reconnect meanwhile); the rest waits for the next run.
         cut = true;
         break;
       }
-      const used = await this.syncAddressOrQuarantine(row, electrum, pass !== 'confirmed');
+      const used = await this.syncAddressOrQuarantine(row, reads, pass !== 'confirmed');
       if (used === TIMED_OUT) {
         // The timeout closed the connection, which may have reconnected while the failure was booked; one timeout per
         // run, the rest waits for the next run.
@@ -849,8 +911,12 @@ export class BitcoinChainSync {
       if (used !== undefined) {
         ok++;
         descriptorUsed ||= used && row.descriptorId !== null;
-        // Alone and before the next read; a status that differs from the stored one is read again by the next pass.
-        if (pass === 'probation' && (await this.confirmAddress(row.scripthash as string)) === TIMED_OUT) {
+        // Alone and before the next read; a status that differs from the stored one is read again by the next pass. Not
+        // after a timeout of this run (the address stays unconfirmed for a later run).
+        if (
+          pass === 'probation' &&
+          (this.runTimedOut || (await this.confirmAddress(row.scripthash as string)) === TIMED_OUT)
+        ) {
           cut = true;
           break;
         }
@@ -876,7 +942,7 @@ export class BitcoinChainSync {
    */
   private async syncAddressOrQuarantine(
     row: WatchedAddress,
-    electrum: ElectrumApi,
+    electrum: ElectrumReads,
     timeoutIsOwn: boolean,
   ): Promise<boolean | undefined | typeof TIMED_OUT> {
     try {
@@ -885,7 +951,12 @@ export class BitcoinChainSync {
       if (error instanceof HistoryTooLong) {
         this.log.warn('address refused', { blockchain: this.blockchain, reason: 'history too long' });
         await this.store.markHistoryTooLong(row.address);
-        await this.addressElectrum.unsubscribe([row.scripthash as string]);
+        if (this.runTimedOut) {
+          // No request after a timeout of this run: no longer watched here; the server forgets it at the next connect.
+          this.addressElectrum.unwatch(row.scripthash as string);
+        } else {
+          await this.addressElectrum.unsubscribe([row.scripthash as string]);
+        }
         this.metrics.inc('wallet_sync_bitcoin_address_syncs_total', 'Address syncs by result.', {
           ...this.labels,
           result: 'history_too_long',
@@ -903,10 +974,11 @@ export class BitcoinChainSync {
         // (after any timeout the run sends no further request), and a lookup an earlier run abandoned can still be
         // ahead of it, which costs it one pause. A confirmed address read on the address connection may have waited
         // behind another address's slow lookup: it is decided on a later run (`judgeSuspects`), and its payments are
-        // not paused for another address's history.
-        this.runTimedOut = true;
+        // not paused for another address's history. A timeout after an earlier one of this run (also of a reconnect, or a
+        // read refused by `guarded`) books nothing (`bookTimeout`).
+        this.noteTimeout(row.scripthash as string);
         if (timeoutIsOwn) {
-          await this.quarantine(row.scripthash as string, error);
+          await this.bookTimeout(row.scripthash as string, error);
         } else {
           this.log.warn('address read timed out, decided on a later run', { blockchain: this.blockchain, error });
           this.suspects.set(row.scripthash as string, error);
@@ -923,7 +995,7 @@ export class BitcoinChainSync {
    * history comes first and alone: a requested address over {@link MAX_REQUESTED_ADDRESS_HISTORY} costs the server one
    * lookup, not a second one for its unspent outputs.
    */
-  private async syncAddress(row: WatchedAddress, electrum: ElectrumApi): Promise<boolean> {
+  private async syncAddress(row: WatchedAddress, electrum: ElectrumReads): Promise<boolean> {
     const hash = row.scripthash as string;
     const script = addressScript(row.address, this.chain.network);
     const history = await electrum.request<HistoryItem[]>('blockchain.scripthash.get_history', [hash]);
