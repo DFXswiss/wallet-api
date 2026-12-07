@@ -7,6 +7,7 @@ import { BitcoinModule } from './bitcoin/bitcoin.module';
 import { WalletConfigModule } from './config/config.module';
 import { validateEnvironment } from './config/environment';
 import { DiagnosticsModule } from './diagnostics/diagnostics.module';
+import { EncryptedSecretModule } from './encrypted-secret/encrypted-secret.module';
 import { EnsModule } from './ens/ens.module';
 import { BitcoinPreparedPayment } from './entities/bitcoin-prepared-payment.entity';
 import { PasskeyAddress } from './entities/passkey-address.entity';
@@ -61,6 +62,7 @@ import { WalletModule } from './wallet/wallet.module';
     LnurlModule,
     EnsModule,
     SparkModule,
+    EncryptedSecretModule,
   ],
 })
 export class AppModule {}

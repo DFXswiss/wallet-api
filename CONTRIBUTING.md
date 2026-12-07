@@ -34,7 +34,21 @@ this service and the sync service, not from the device (there is no exception fo
 Spark address and return destination checks and prices from its database. LNURL and Lightning-address lookups go
 through this service, which answers from its database; only the sync service contacts the LNURL servers (until step
 7b of docs/sync-migration-plan.md they are switched off). A pull
-request that moves the seed or the private key into this service is incomplete.
+request that moves the seed or the private key into this service in plaintext is incomplete; imported seeds follow
+the section "Imported seeds: device-encrypted ciphertext only".
+
+## Imported seeds: device-encrypted ciphertext only
+
+Seeds and private keys never reach this service in plaintext; the service stores at most a seed encrypted on the device
+(ciphertext), never the key to it, and contains no code that could decrypt it. This is the rule for the imported seeds
+of measure M-03 part B (DFXswiss/intern `docs/systems/wallet/abgleich-endanwender-wallet-2026-12-04/massnahmen.md`),
+approved by the owner on 2026-12-07 ("alles vollständig und professionell umsetzen", including this rule change). The
+routes and the format are README.md, section "Imported seeds".
+
+A pull request is incomplete when it lets a seed, a BIP-39 passphrase, a private key, a PRF output, a data key, or a key
+that wraps one reach this service in plaintext (in a request, a response, a log, the database, or a backup); when it
+adds code that could decrypt a stored ciphertext or wrapped key (`test/encrypted-secret/imported-seed.controller.spec.ts`
+checks `src/` for it); or when it logs a stored ciphertext or wrapped key.
 
 The repository starts with `main` only. The `ensure-branches.yml` workflow creates `develop` when that ref is absent.
 The `staging-from-main.yml` workflow owns `staging`, and nothing else does: it creates `staging` when absent,

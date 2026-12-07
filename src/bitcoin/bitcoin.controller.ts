@@ -72,6 +72,6 @@ export class BitcoinController {
     @Param('blockchain') blockchain: string,
     @Body() dto: BitcoinDescriptorRequestDto,
   ) {
-    return this.chain.registerDescriptor(request.walletAccountId as string, blockchain, dto.descriptor);
+    return this.chain.registerDescriptor(request.walletAccountId as string, blockchain, dto.descriptor, dto.importId);
   }
 }

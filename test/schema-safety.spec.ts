@@ -13,6 +13,7 @@ const migrations = [
   'src/migrations/1798356420000-PasskeyChallengeSessionKey.ts',
   'src/migrations/1798360000000-SparkIdentityProof.ts',
   'src/migrations/1798450000000-BtcAddressRequest.ts',
+  'src/migrations/1798700000000-EncryptedSecret.ts',
 ];
 const files = [
   ...migrations,
@@ -73,6 +74,8 @@ describe('wallet schema safety', () => {
       'spark_receive_request',
       'spark_send_request',
       'spark_identity_challenge',
+      'encrypted_secret',
+      'encrypted_secret_slot',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }

@@ -15,6 +15,7 @@ import {
 } from './chain-data';
 import {
   AddressChain,
+  DESCRIPTOR_SCRIPT_TYPES,
   WalletDescriptor,
   deriveAddress,
   parseWalletDescriptor,
@@ -896,7 +897,8 @@ export class BitcoinChainSync {
       let descriptor = this.descriptors.get(row.id);
       if (!descriptor) {
         try {
-          descriptor = parseWalletDescriptor(row.descriptor, this.chain.network);
+          // wallet-api accepts `wpkh` for the passkey wallet and all four types for an imported seed (M-03 part B).
+          descriptor = parseWalletDescriptor(row.descriptor, this.chain.network, DESCRIPTOR_SCRIPT_TYPES);
         } catch (error) {
           this.log.warn('descriptor refused', { blockchain: this.blockchain, descriptorId: row.id, error });
           await this.store.markDescriptorError(row.id, error);

@@ -212,7 +212,10 @@ describe('sync schema and database roles', () => {
   });
 
   it('carries the requests of the addresses watched before over to btc_address_request', async () => {
-    await source.undoLastMigration();
+    // Back to the state before BtcAddressRequest, whatever migrations came after it.
+    while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'BtcAddressRequest%'`)).length > 0) {
+      await source.undoLastMigration();
+    }
     expect(await source.query(`SELECT to_regclass('btc_address_request') AS t`)).toEqual([{ t: null }]);
     const account = '00000000-0000-4000-8000-0000000000e2';
     await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [account]);

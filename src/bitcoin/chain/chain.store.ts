@@ -3,6 +3,7 @@ import { DataSource } from 'typeorm';
 import { Queryable, readSnapshot } from '../../database/read-snapshot';
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../bitcoin-limits';
 import { LOCK_ACCOUNT_REQUESTS, requestExpired } from './address-request';
+import type { DescriptorScriptType } from './wallet-descriptor';
 
 /**
  * First keys of the advisory locks of the read routes' writes (the second key is a hash of blockchain and account);
@@ -42,10 +43,37 @@ export type HistoryRow = {
 export type DescriptorRegistration = {
   id: string;
   walletAccountId: string | null;
+  /** The imported seed (`encrypted_secret`) the descriptor belongs to; null for the passkey wallet. */
+  importId: string | null;
   /** The stored spelling of the descriptor. */
   descriptor: string;
   scannedAt: Date | null;
 };
+
+/**
+ * One wallet of a wallet account: the passkey wallet (`importId` null) or an imported seed (M-03 part B), optionally
+ * narrowed to the descriptor of one script type.
+ */
+export type WalletSelector = { importId: string | null; scriptType?: DescriptorScriptType };
+
+/** The passkey wallet: the descriptors without an imported seed. */
+export const PASSKEY_WALLET: WalletSelector = Object.freeze({ importId: null });
+
+/** The LIKE pattern of the stored descriptors of a script type; every descriptor without one. */
+function descriptorPrefix(scriptType: DescriptorScriptType | undefined): string {
+  switch (scriptType) {
+    case 'wpkh':
+      return 'wpkh(%';
+    case 'tr':
+      return 'tr(%';
+    case 'sh-wpkh':
+      return 'sh(wpkh(%';
+    case 'pkh':
+      return 'pkh(%';
+    default:
+      return '%';
+  }
+}
 
 const number = (value: unknown): number => Number(value);
 const nullableNumber = (value: unknown): number | null => (value === null ? null : Number(value));
@@ -221,22 +249,30 @@ export class ChainStore {
     return rows && new Set(rows.filter((row) => !row.visible).map((row) => row.address));
   }
 
-  /** The addresses of the wallet account's registered descriptors, in derivation order. */
-  async descriptorAddresses(blockchain: string, walletAccountId: string): Promise<string[]> {
+  /**
+   * The addresses of the wallet account's registered descriptors of one wallet, in derivation order: the passkey
+   * wallet's (`importId` null) or one imported seed's, optionally of one script type only. Coins of different seeds are
+   * never answered together (M-03 part B).
+   */
+  async descriptorAddresses(blockchain: string, walletAccountId: string, wallet: WalletSelector): Promise<string[]> {
     const rows = await this.db.query(
       `SELECT w."address" FROM "btc_watched_address" w
        JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
        WHERE d."blockchain" = $1 AND d."wallet_account_id" = $2
+         AND d."encrypted_secret_id" IS NOT DISTINCT FROM $3::uuid AND d."descriptor" LIKE $4
        ORDER BY w."chain", w."derivation_index"`,
-      [blockchain, walletAccountId],
+      [blockchain, walletAccountId, wallet.importId, descriptorPrefix(wallet.scriptType)],
     );
     return rows.map((row: { address: string }) => row.address);
   }
 
-  async countDescriptors(blockchain: string, walletAccountId: string): Promise<number> {
+  /** The registered descriptors of one wallet of the account (see {@link descriptorAddresses}). */
+  async countDescriptors(blockchain: string, walletAccountId: string, wallet: WalletSelector): Promise<number> {
     const [row] = await this.db.query(
-      `SELECT count(*) AS "count" FROM "btc_wallet_descriptor" WHERE "blockchain" = $1 AND "wallet_account_id" = $2`,
-      [blockchain, walletAccountId],
+      `SELECT count(*) AS "count" FROM "btc_wallet_descriptor"
+       WHERE "blockchain" = $1 AND "wallet_account_id" = $2
+         AND "encrypted_secret_id" IS NOT DISTINCT FROM $3::uuid AND "descriptor" LIKE $4`,
+      [blockchain, walletAccountId, wallet.importId, descriptorPrefix(wallet.scriptType)],
     );
     return number(row.count);
   }
@@ -348,23 +384,37 @@ export class ChainStore {
     descriptor: string,
     accountKey: string,
     max: number,
-  ): Promise<DescriptorRegistration | undefined> {
+    importId: string | null,
+  ): Promise<DescriptorRegistration | 'import-not-found' | undefined> {
     return this.dataSource().transaction(async (manager) => {
       const lock = `SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text || ':' || $3::text))`;
       await manager.query(lock, [CHAIN_DESCRIPTOR_KEY_ADVISORY_LOCK, blockchain, accountKey]);
       await manager.query(lock, [CHAIN_DESCRIPTOR_ADVISORY_LOCK, blockchain, walletAccountId]);
+      if (importId !== null) {
+        // The imported seed must be the account's own and stays while the descriptor is inserted (FOR SHARE blocks its
+        // delete until this transaction ends; a delete that ran first leaves no row).
+        const owned = await manager.query(
+          `SELECT 1 FROM "encrypted_secret" WHERE "id" = $1 AND "wallet_account_id" = $2 AND "purpose" = 'imported-seed'
+           FOR SHARE`,
+          [importId, walletAccountId],
+        );
+        if (owned.length === 0) {
+          return 'import-not-found';
+        }
+      }
       const store = new ChainStore(manager);
       const existing = await store.findDescriptor(blockchain, accountKey);
       if (existing) {
         return existing;
       }
-      if ((await store.countDescriptors(blockchain, walletAccountId)) >= max) {
+      if ((await store.countDescriptors(blockchain, walletAccountId, { importId })) >= max) {
         return undefined;
       }
       await manager.query(
-        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
-         VALUES ($1, $2, $3, $4)`,
-        [blockchain, walletAccountId, descriptor, accountKey],
+        `INSERT INTO "btc_wallet_descriptor"
+           ("blockchain", "wallet_account_id", "descriptor", "account_key", "encrypted_secret_id")
+         VALUES ($1, $2, $3, $4, $5)`,
+        [blockchain, walletAccountId, descriptor, accountKey, importId],
       );
       return (await store.findDescriptor(blockchain, accountKey)) as DescriptorRegistration;
     });
@@ -373,12 +423,18 @@ export class ChainStore {
   /** The registered descriptor of the blockchain with this account key (`descriptorAccountKey`), whatever its spelling. */
   async findDescriptor(blockchain: string, accountKey: string): Promise<DescriptorRegistration | undefined> {
     const [row] = await this.db.query(
-      `SELECT "id", "wallet_account_id", "descriptor", "scanned_at" FROM "btc_wallet_descriptor"
+      `SELECT "id", "wallet_account_id", "encrypted_secret_id", "descriptor", "scanned_at" FROM "btc_wallet_descriptor"
        WHERE "blockchain" = $1 AND "account_key" = $2`,
       [blockchain, accountKey],
     );
     return row
-      ? { id: row.id, walletAccountId: row.wallet_account_id, descriptor: row.descriptor, scannedAt: row.scanned_at }
+      ? {
+          id: row.id,
+          walletAccountId: row.wallet_account_id,
+          importId: row.encrypted_secret_id,
+          descriptor: row.descriptor,
+          scannedAt: row.scanned_at,
+        }
       : undefined;
   }
 }

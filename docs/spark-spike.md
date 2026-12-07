@@ -28,6 +28,10 @@ Owner decision of 2026-12-01:
   see the Spark balance and history in its own database, exactly as it sees Bitcoin data: the wallet reads only from the
   wallet-api database.
 
+  Note (2026-12-07): this still holds for Spark. The only seed wallet-api stores is an imported seed (M-03 part B) as
+  ciphertext made on the device, without the key to it (README.md, section "Imported seeds"; CONTRIBUTING.md, section
+  "Imported seeds: device-encrypted ciphertext only").
+
 ## 2. Sources and method
 
 - Breez SDK Spark `0.27.2` (the version pinned in `@dfx.swiss/wallet`): repository `breez/spark-sdk`, tag `0.27.2`
