@@ -718,8 +718,9 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       await connect();
       await sync.syncAddresses();
       expect(await watched(watchedByHolder)).toMatchObject({ descriptor_id: null, wallet_account_id: holder });
-      expect(await one(`SELECT count(*)::int AS "n" FROM "btc_watched_address" WHERE "address" = $1`, [expiredOfHolder]))
-        .toEqual({ n: 0 });
+      expect(
+        await one(`SELECT count(*)::int AS "n" FROM "btc_watched_address" WHERE "address" = $1`, [expiredOfHolder]),
+      ).toEqual({ n: 0 });
       expect(await watched(ownedByRegistrant)).toMatchObject({ descriptor_id: id, chain: 0, derivation_index: 2 });
       expect(await watched(account.address(1, 0))).toMatchObject({ descriptor_id: id, chain: 1, derivation_index: 0 });
       // The indexes move on past the addresses left out.
