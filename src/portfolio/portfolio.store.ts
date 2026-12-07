@@ -89,10 +89,10 @@ export class PortfolioStore {
 
   /** When the sync service wrote the current price of the currency, or undefined before it did. */
   async quoteSyncedAt(currency: PortfolioCurrency): Promise<Date | undefined> {
-    const [row] = await this.db.query(
-      `SELECT "synced_at" FROM "price_quote" WHERE "asset" = $1 AND "currency" = $2`,
-      [PRICE_ASSET, currency],
-    );
+    const [row] = await this.db.query(`SELECT "synced_at" FROM "price_quote" WHERE "asset" = $1 AND "currency" = $2`, [
+      PRICE_ASSET,
+      currency,
+    ]);
     return row ? new Date(row.synced_at) : undefined;
   }
 

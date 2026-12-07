@@ -73,7 +73,14 @@ describe('portfolio routes over HTTP', () => {
   /** One run of the portfolio job of the sync service, with its clock at `now` (Unix milliseconds). */
   async function job(now: number) {
     const log = new MemoryLogger();
-    await portfolioJob(sync, { intervalMs: 30_000, batch: 100 }, () => undefined, log, bitcoinHoldings, () => now).run();
+    await portfolioJob(
+      sync,
+      { intervalMs: 30_000, batch: 100 },
+      () => undefined,
+      log,
+      bitcoinHoldings,
+      () => now,
+    ).run();
   }
 
   async function prices() {

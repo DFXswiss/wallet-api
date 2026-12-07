@@ -491,6 +491,36 @@ describe('portfolio job (sync service)', () => {
     expect(triggers).toEqual([]);
   });
 
+  it("starts the module's job again at once while more accounts are due than one run computes", async () => {
+    const triggers: string[] = [];
+    const { jobs } = await portfolioModule({
+      env: {},
+      config: {
+        environment: 'loc',
+        databaseUrl: testDatabaseUrl(),
+        health: { host: '127.0.0.1', port: 0 },
+        staleAfterMs: 1,
+      },
+      db,
+      metrics: new SyncMetrics(),
+      log,
+      trigger: (job) => triggers.push(job),
+    });
+    await source.query(`INSERT INTO "wallet_account" ("id") SELECT gen_random_uuid() FROM generate_series(1, $1)`, [
+      PORTFOLIO_BATCH + 1,
+    ]);
+    await source.query(
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key", "scanned_at")
+       SELECT $1, a."id", 'wpkh(' || a."id" || ')', ${fixtureAccountKeySql(`('wpkh(' || a."id" || ')')`)}, now()
+       FROM "wallet_account" a WHERE a."id" NOT IN ($2, $3)`,
+      [CHAIN, A, B],
+    );
+    await jobs[0].run();
+    expect(triggers).toEqual([PORTFOLIO_JOB]);
+    const [{ n }] = await source.query(`SELECT count(*)::int AS "n" FROM "portfolio_account"`);
+    expect(n).toBe(PORTFOLIO_BATCH);
+  });
+
   it('migrates down and up again', async () => {
     while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'PortfolioHistory%'`)).length > 0) {
       await source.undoLastMigration();
