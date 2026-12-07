@@ -187,7 +187,8 @@ reached):
   needed for it, with the tests and documents that state the value (section "Configuration pull requests"): no code
   change, bug fix, refactoring, or unrelated configuration change. An agent prepares and opens
   it only after an explicit order of a person and never decides on its own to switch a feature on or off. To switch a
-  feature on, the agent changes the configuration of Staging and Production, merges into Develop (no new functional
+  feature on, the agent changes the configuration of Staging and Production (and `loc.ts` while it follows
+  Production, point 7 of "Feature configuration"), merges into Develop (no new functional
   test there), merges from Develop into Staging, tests the feature and runs regression tests there, and reports to a
   person that it is ready for Production; after a failure it recommends no release. Switching a feature off also needs
   such a pull request and an explicit order of a person.
@@ -250,8 +251,14 @@ The feature configuration of this repository is in `src/config/environments/`: `
 (`environment-config.ts`) and listed in `index.ts`. Today it has two sections: `walletFamilies` (`bitcoin`, `spark`,
 `evm`, each `true` or `false`) and `walletLookups` (`lnurl`, `ens`, each only `false` until step 7b of
 [docs/sync-migration-plan.md](docs/sync-migration-plan.md)). Feature switches live only in these files; no environment
-variable sets one (README.md, "Wallet families"). Secrets and connection settings stay in environment variables. A new
-switch is a key of `EnvironmentConfig` or of one of its sections, and all four files set it.
+variable sets one (README.md, "Wallet families"; the Bitcoin sync is the exception named in point 5 below). Secrets
+and connection settings stay in environment variables. A new switch is a key of `EnvironmentConfig` or of one of its
+sections, and all four files set it.
+
+Equal feature configuration does not make Staging equal to Production in every respect: networks and connections
+differ outside these files, for example the test networks `BitcoinRegtest` and `BitcoinTestnet4`, which are allowed on
+every environment but `prd` (`src/sync/bitcoin/bitcoin-config.ts`, README.md "Optional variables"). A test on Staging
+covers the feature configuration of Production, not its networks.
 
 The DFX feature configuration model of the DFX team rule set, and where this repository stands:
 
@@ -276,11 +283,13 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    positions for routes of all three families (`test/wallet-families.spec.ts`, `test/bitcoin-family-guard.spec.ts`,
    `test/addresses-family-guard.spec.ts`, `test/spark/spark-http.spec.ts`). Deviation: the Bitcoin sync jobs start from
    `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and do not read the `bitcoin` switch, so they
-   would keep running with `bitcoin` off. Recommendation: a follow-up that starts the Bitcoin sync only while `bitcoin`
-   is on, with tests of both positions. The lookups have only the off position until their sync exists, so only that
-   position is tested.
-6. Runtime overrides may only switch further off, never on. Met: there is no runtime override; the switches are read
-   once at boot and do not change while the process runs.
+   would keep running with `bitcoin` off; so would the timer of wallet-api that removes expired prepared Bitcoin
+   payments from its database (`src/bitcoin/bitcoin-send.store.ts`). Recommendation: a follow-up that starts both only
+   while `bitcoin` is on, with tests of both positions. The lookups have only the off position until their sync exists,
+   so only that position is tested.
+6. Runtime overrides may only switch further off, never on. Met for the switches of the files: there is no runtime
+   override; they are read once at boot and do not change while the process runs. The Bitcoin sync of point 5 is the
+   exception: a deployment variable starts it whatever the `bitcoin` switch says.
 7. A new feature is on in `dev` and off in `stg` and `prd`; `stg` equals `prd` (without `loc`), and a test checks it.
    The test is in `test/environment-configs.spec.ts`, and `stg` equals `prd` today. Deviation: `spark` and `evm` are
    off in `dev` as well, by the owner decision named in the environment files, and for Spark by the architecture rule
