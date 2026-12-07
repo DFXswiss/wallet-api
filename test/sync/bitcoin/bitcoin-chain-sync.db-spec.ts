@@ -143,7 +143,8 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
   beforeEach(async () => {
     await source.query(
       'TRUNCATE "btc_utxo", "btc_address_transaction", "btc_transaction", "btc_watched_address", ' +
-        '"btc_wallet_descriptor", "btc_block", "btc_chain_tip", "btc_fee_estimate", "btc_address_request"',
+        '"btc_wallet_descriptor", "btc_block", "btc_chain_tip", "btc_fee_estimate", "btc_address_request", ' +
+        '"btc_address_owner"',
     );
     histories.clear();
     unspent.clear();
@@ -687,6 +688,46 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       await connect();
       await sync.syncAddresses();
       expect(await watched(account.address(0, 1))).toMatchObject({ descriptor_id: id, chain: 0, derivation_index: 1 });
+    });
+
+    // Finding wallet-api:bitcoin-chain:descriptor-registration-overrides-address-owner: a descriptor proves no control
+    // of its keys, so the gap extension must not hand addresses another account owns to the account that registered it.
+    it('neither links nor adds an address another account owns, and links one the descriptor’s account owns', async () => {
+      const [holder, registrant] = ['00000000-0000-4000-8000-0000000000a5', '00000000-0000-4000-8000-0000000000a6'];
+      await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2) ON CONFLICT DO NOTHING`, [
+        holder,
+        registrant,
+      ]);
+      const [watchedByHolder, expiredOfHolder, ownedByRegistrant] = [0, 1, 2].map((index) => account.address(0, index));
+      // `holder` spent from the first two (the watch row of the second has expired since); `registrant` from the third.
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id") VALUES ('BitcoinRegtest', $1, $2)`,
+        [watchedByHolder, holder],
+      );
+      await source.query(
+        `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id")
+         VALUES ('BitcoinRegtest', $1, $4), ('BitcoinRegtest', $2, $4), ('BitcoinRegtest', $3, $5)`,
+        [watchedByHolder, expiredOfHolder, ownedByRegistrant, holder, registrant],
+      );
+      const id = (
+        await source.query(
+          `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+           VALUES ('BitcoinRegtest', $1, $2, ${fixtureAccountKeySql('$2')}) RETURNING "id"`,
+          [registrant, account.descriptor],
+        )
+      )[0].id as string;
+      await connect();
+      await sync.syncAddresses();
+      expect(await watched(watchedByHolder)).toMatchObject({ descriptor_id: null, wallet_account_id: holder });
+      expect(
+        await one(`SELECT count(*)::int AS "n" FROM "btc_watched_address" WHERE "address" = $1`, [expiredOfHolder]),
+      ).toEqual({ n: 0 });
+      expect(await watched(ownedByRegistrant)).toMatchObject({ descriptor_id: id, chain: 0, derivation_index: 2 });
+      expect(await watched(account.address(1, 0))).toMatchObject({ descriptor_id: id, chain: 1, derivation_index: 0 });
+      // The indexes move on past the addresses left out.
+      expect(await one(`SELECT "next_receive_index" FROM "btc_wallet_descriptor" WHERE "id" = $1`, [id])).toEqual({
+        next_receive_index: GAP,
+      });
     });
 
     it('extends the gap at most MAX_GAP_ROUNDS times per run, then triggers itself', async () => {

@@ -644,16 +644,58 @@ txid nor the outputs depend on it.
 
 Prepare reads only the database, which the sync service fills (docs/sync-migration-plan.md, 1.5): the unspent outputs
 of the addresses (`btc_utxo`), their previous transactions (`btc_transaction`), and, for `feeRate`, the fee estimates
-(`btc_fee_estimate`). It adds every address and `changeAddress` to the addresses the sync service watches. Then each
-of `addresses` must belong to the wallet account, else 403 `AddressNotOwned` and nothing is reserved: an address
-derived from a registered descriptor (`POST descriptor`) belongs to the account of that descriptor, whoever asked for
-it first; any other address belongs to the account that first asked the sync service to watch it (`account`,
-`balance-history`, or `prepare`). An address nobody asked for before therefore becomes the requesting account's. This
-ownership is durable: it survives the sync service's expiry of the address, so an account that asks for it later does
-not become its owner. The 403 tells the caller that another account owns the address; `account` and
-`balance-history` do not tell it. The passkey app registers no descriptor yet and sends its receive addresses, which
-it asks `account` about before it shows or spends them. It answers
-409 `AccountSyncPending` while one of `addresses` is not synced yet (new, not synced since the wallet account first
+(`btc_fee_estimate`). It adds every address and `changeAddress` to the addresses the sync service watches. Then the
+wallet account must be allowed to spend from each of `addresses`:
+
+- An address with an owner (`btc_address_owner`) is its owner's only. The owner is the first account whose `submit` of
+  a payment with an input of that address passed the signature check: it presented a transaction validly signed by
+  the address key (which is not always a proof that it holds the key, see "What remains"). Asking for an address (`account`, `balance-history`, or `prepare`), naming it as `changeAddress`, and a
+  prepare (refused or not) make no account its owner. Ownership is durable: it survives the sync service's expiry of
+  the address. The owner decides also when a descriptor of another account derives the address, since a descriptor
+  proves no control of its keys: such an address is no address of that descriptor for prepare, nor for `account` and
+  `balance-history` of the descriptor's account (they leave it out of the descriptor's addresses, and a request of it
+  is answered like any address the account asks for first). The owner rows of the earlier rule (the first account
+  that asked) are removed once by the migration `ProvenAddressOwner1798480000000`, unless a transaction of that
+  account from the address has the status `broadcast` or `confirmed` (these follow the txid, so this shows a
+  transaction with that txid and the key's signature reached the network, not that the account holds the key); all API containers of the earlier image must be stopped before it runs (deploy
+  condition and what happens otherwise: docs/sync-service.md).
+- An address without owner that a registered descriptor (`POST descriptor`) derives is the descriptor's account's
+  only. The sync service does not derive or link an address that another account owns into a descriptor, so
+  registering another wallet's public descriptor does not take over the addresses that wallet has spent from.
+- An address with neither may be prepared from by every account that asked for it.
+
+An address the account may not spend from is answered exactly like an address that is not synced yet: 409
+`AccountSyncPending` with `Retry-After`, after the same reads, and nothing is reserved. So, for an address that no
+descriptor of the caller derives, the first answer of prepare does not tell whether another wallet account owns it;
+after one sync pass it does, and for an address of the caller's own descriptor it does at once (see "What remains"
+below).
+
+What remains: a descriptor proves nothing yet, and an address is claimed only once its key holder has submitted a
+payment from it. Until then any account that asked for an unclaimed address may prepare from it and so reserve its
+outputs for the life of the prepared payment (10 minutes, again and again; it cannot sign them), a descriptor
+registered by another account takes it (its key holder's next prepare is then refused; a payment the key holder
+prepared before still claims it on submit; from then on the address is the key holder's for prepare and for the read
+routes, although its row stays linked to that descriptor), and once the sync service has
+synced it for the caller, prepare goes on to the coin selection (201, or 422 `InsufficientFunds` without outputs)
+where an owned address stays refused with 409, so a caller that waits for one sync pass can still tell an owned
+address from an unclaimed one. An account that registered a descriptor deriving an address sees its ownership at
+once: an unclaimed address of its own descriptor is visible without a pass, while an owned one is left out of
+`account` and `balance-history` and refused by prepare with 409 where an unclaimed one goes on to the coin selection.
+So anyone who knows a wallet's public descriptor can register it and learn which of its addresses an account has spent
+from through this service. A valid signature in a submit also does not always come from the submitting account:
+everything in a prepared transaction is fixed by the caller's choices (version 2 and lock time 0, and the caller picks
+the addresses, the change address, the amount, an integer fee rate, and RBF) except the position of the change
+output, which is random (one of two). So another account can reach the txid of a transaction the key holder signed
+outside this service (the same seed in another wallet) after a few prepares (about two on average), while that
+transaction is publicly visible and its inputs still count as unspent here, and then submit the holder's signed
+transaction. It becomes the owner of the input
+addresses for good and the key holder's prepare is refused. This needs the exact shape to match; a payment sent through
+wallet-api is not affected, since the holder's own submit claims first. Closing these needs a proof of key possession
+before the first spend (a signature over a challenge of this service by the address or descriptor key), which needs
+support of the device. The passkey app
+registers no descriptor yet and sends its receive addresses, which it asks `account` about before it shows or spends
+them; its first payment from an address claims it. It answers 409
+`AccountSyncPending` while one of `addresses` is not synced yet (new, not synced since the wallet account first
 asked for it, being synced again after a reorg, or failed last time), and 503 `ChainSyncStale` while the sync service has no chain tip of the last 60 seconds or its Electrum
 index is more than 2 blocks behind its node; both carry `Retry-After: 5`. Outputs that an unconfirmed transaction
 spends are not used, and neither are the inputs of an unexpired, unsubmitted prepared payment or of a submitted
@@ -708,10 +750,10 @@ Errors:
 - 400 `FeeRateChoiceInvalid`: none or both of `feeRate` and `feeRateSatPerVb`, a `feeRate` other than `fast`,
   `normal`, `slow` (for example `"instant"`), or a `feeRateSatPerVb` that is not an integer from 1 to 1000 (for
   example `0`, `1001`, `1.5`).
-- 403 `AddressNotOwned`: one of `addresses` belongs to another wallet account (or to none).
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
-- 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet, or a stored previous transaction
-  does not match its output.
+- 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet or the wallet account may not
+  spend from it (see above; prepare no longer answers 403 `AddressNotOwned`), or a stored previous transaction does
+  not match its output.
 - 409 `TooManyAddresses`: as for `account` (prepare asks the sync service to watch its addresses as well).
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`, `PsbtTooLarge` (the
@@ -738,9 +780,10 @@ complete P2WPKH spend of the prepared input: an empty script signature and a wit
 signature of at most 73 bytes and a compressed public key whose P2WPKH script is the script of the prepared input's
 `address`. This is checked right after the txid, before the repeat and expiry checks.
 
-The service does not send the transaction itself (docs/architecture-rule.md). In one database transaction it writes the
-signed transaction to the outbox `btc_outgoing_transaction` (status `queued`), marks the prepared payment submitted,
-and notifies the sync service, which sends it with Electrum `blockchain.transaction.broadcast` through DFX's own
+The service does not send the transaction itself (docs/architecture-rule.md). In one database transaction it makes the
+wallet account the owner of every input address that has no owner yet (the account presented a transaction validly
+signed by their keys; that this is not always a proof of holding them is in `POST prepare`, "What remains"), writes the signed transaction to the outbox `btc_outgoing_transaction` (status
+`queued`), marks the prepared payment submitted, and notifies the sync service, which sends it with Electrum `blockchain.transaction.broadcast` through DFX's own
 electrs to its node. The request then waits up to 5 seconds on the database for the first result:
 
 - 200 `{ txid, prepareId, status: "broadcast", alreadySubmitted }`: the node took the transaction (or already had it);

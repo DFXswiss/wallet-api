@@ -39,8 +39,33 @@ CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`); wallet-api inserts requests and renews their times only (an expired request
-starts again with a new `first_requested_at`). wallet-api records the first requester of an address once
-(`btc_address_owner`); the sync service only reads it, and nobody changes or deletes it.
+starts again with a new `first_requested_at`). wallet-api records the owner of an address once, the account whose
+submit of a signed spend of it passed the signature check first (`btc_address_owner`); the sync service only reads it,
+and nobody changes or deletes it. The one-time migration `ProvenAddressOwner1798480000000` deleted the owner rows of
+the earlier rule (the first account that asked) unless a transaction of their account that spends from the address has
+the status `broadcast` or `confirmed` (`btc_outgoing_transaction`). These statuses follow the txid, not the stored
+witness: the broadcaster counts the node's "already known" answers as broadcast, and the chain sync sets them when a
+transaction with that txid is seen. A kept row therefore shows only that a transaction with that txid, validly signed
+by the address key, reached the network: a row queued before submit verified signatures, with a junk witness and the
+txid of a transaction the key holder sent elsewhere, is kept as well (the same limit as the copy case, README,
+`POST prepare`, "What remains"). The owner decides over a
+descriptor of another account that derives the address: prepare, `account`, and `balance-history` treat such an
+address as no address of that descriptor, also while its row stays linked (an owner whose signed submit came after the
+gap extension linked the address; wallet-api may update only `last_requested_at` of `btc_watched_address`, so it
+cannot unlink a row).
+
+**Deploy condition of `ProvenAddressOwner1798480000000`.** The migration runs once, when the first container of the new
+image starts (`docker/entrypoint.sh`, before the API listens). Every API container of an earlier image must be stopped
+before it runs, and none may serve requests afterwards: replace the API container, with no overlap of an old and a new
+instance. An old container still writes an owner row for every address that `account`, `balance-history`, or
+`prepare` names first, and the new code treats such a row as an owner like any other, for good: a squat written in that
+window locks the key holder out of prepare until the row is removed by hand, and an address an account only asked for
+in that window is that account's. If old and new containers did overlap, run the first statement of the migration (the
+`DELETE` of the owner rows that no `broadcast` or `confirmed` transaction of their account backs) once more after the
+last old container stopped. It deletes every owner row that no `broadcast` or `confirmed` transaction of its account
+backs, also a signature-verified claim of the new code whose payment is still queued or was refused (`rejected`,
+`failed`); such an address is claimed again by its holder's next submit, and meanwhile a descriptor of another account
+can take it.
 
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the
@@ -290,13 +315,16 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   expired request again as a first request. A wallet that comes back after the window sees such an address as syncing
   for one pass. The addresses are deleted in a transaction of their own, locked in address order, and the requests of
   each account under its advisory lock, so the expiry never deadlocks with a request of wallet-api. The expiry never
-  touches `btc_address_owner`: the account that asked for an address first stays its owner for prepare, also when
-  another account asks for the address after its watch row was deleted.
+  touches `btc_address_owner`: the account whose signed spend of an address was submitted first stays its owner, also
+  when another account asks for the address after its watch row was deleted.
 - **Requests after the last sync.** wallet-api answers an address as not synced to an account until the address was
-  synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so the
-  answers of `account` and `balance-history` never tell whether someone else watches it. Prepare is the exception: it
-  answers 403 `AddressNotOwned` for an address another account owns, which tells the caller that another account owns
-  it, until the device proves ownership with a descriptor. Every address run also reads again the addresses with such a
+  synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so, for an
+  address that no descriptor of that account derives, the answers of `account` and `balance-history` do not tell
+  whether someone else watches it, and prepare answers an address another account owns like one that is not synced
+  yet, so its first answer does not tell either; after one sync pass it does. For an address of the account's own
+  descriptor all three tell at once whether another account owns it (README, `POST prepare`, "What remains"). Every
+  address run also reads
+  again the addresses with such a
   newer request, even when Electrum reports no change; a watched and an unwatched address thereby both take one pass.
 - **Blocks and reorgs.** `btc_block` keeps hash and time per height: the newest `SYNC_BITCOIN_REORG_DEPTH` blocks
   (from `blockchain.block.headers`) and the heights of the transactions (from `blockchain.block.header`). On every tip
@@ -307,7 +335,9 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   (`wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)`, checksum checked when present, a private key refused). The
   sync derives receive (`/0/*`) and change (`/1/*`) addresses until `gap_limit` (or `SYNC_BITCOIN_GAP_LIMIT`) unused
   ones follow the last used one, and sets `scanned_at` once all of them are synced. An address wallet-api added before
-  is linked to its descriptor.
+  is linked to its descriptor, unless another wallet account owns it (`btc_address_owner`, the account that submitted
+  a signed spend of it first): such an address is neither added nor linked, since a descriptor proves no control of
+  its keys.
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an
   address write.
 
