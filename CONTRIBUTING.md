@@ -195,10 +195,10 @@ The feature configuration of this repository is in `src/config/environments/`: `
 `evm`, each `true` or `false`) and `walletLookups` (`lnurl`, `ens`, each only `false` until step 7b of
 [docs/sync-migration-plan.md](docs/sync-migration-plan.md)). For the switches, the deployment sets only
 `ENVIRONMENT`; no environment variable sets one of these switches (README.md, "Wallet families"). A new switch is a key
-of `EnvironmentConfig` that all four files set. A missing configuration does not pass:
+of `EnvironmentConfig` or of one of its sections, and all four files set it. A missing configuration does not pass:
 
-- an environment without its file, or a file without a key of `EnvironmentConfig`, does not compile (`npm run build`,
-  `npm test`);
+- an environment without its file, or a file without a key of `EnvironmentConfig` or of one of its sections, does not
+  compile (`npm run build`, `npm test`);
 - a missing, unknown, or non-boolean switch of `walletFamilies`, and a missing or unknown switch of `walletLookups` or
   one that is not `false`, stops boot;
 - `test/environment-configs.spec.ts` (part of `npm test`) fails for an optional key of `EnvironmentConfig` or of one of
