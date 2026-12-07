@@ -55,19 +55,20 @@ function isInside(path: string, directory: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !rel.startsWith('/'));
 }
 
-// Relative module specifiers of a file: imports, re-exports, `import()` and `require` with a literal path.
-function relativeSpecifiers(text: string): string[] {
-  const pattern = /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|^\s*import\s+)['"](\.[^'"]*)['"]/gm;
-  return [...text.matchAll(pattern)].map((match) => match[1]);
+// The files a module specifier of a file names: imports, re-exports, `import()` and `require` with a literal path,
+// relative or from the repository root (tsconfig.json sets `baseUrl` to it, so `src/...` compiles).
+function importedPaths(path: string, text: string): string[] {
+  const pattern = /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|^\s*import\s+)['"]((?:\.|src\/)[^'"]*)['"]/gm;
+  return [...text.matchAll(pattern)].map(([, specifier]) =>
+    specifier.startsWith('.') ? resolve(dirname(path), specifier) : resolve(ROOT, specifier),
+  );
 }
 
 // The files outside src/config/environments/ that import a module inside it.
 function configReaders(files: { path: string; text: string }[]): string[] {
   return files
     .filter(({ path }) => !isInside(path, CONFIG_DIRECTORY))
-    .filter(({ path, text }) =>
-      relativeSpecifiers(text).some((specifier) => isInside(resolve(dirname(path), specifier), CONFIG_DIRECTORY)),
-    )
+    .filter(({ path, text }) => importedPaths(path, text).some((imported) => isInside(imported, CONFIG_DIRECTORY)))
     .map(({ path }) => relative(ROOT, path))
     .sort();
 }
@@ -138,9 +139,11 @@ describe('environment configuration files', () => {
         at('src/c.ts', "const config = require('./config/environments/dev');"),
         at('src/d.ts', "const config = await import('./config/environments/stg');"),
         at('src/e.ts', "import './config/environments/loc';"),
-        at('src/f.ts', "import { readWalletFamilies } from './config/wallet-families';"),
+        at('src/f/f.ts', "import { ENVIRONMENT_CONFIGS } from 'src/config/environments';"),
+        at('src/g.ts', "import { readWalletFamilies } from './config/wallet-families';"),
+        at('src/h.ts', "import { parseEnvironment } from 'src/config/environment';"),
         at('src/config/environments/prd.ts', "import { EnvironmentConfig } from './environment-config';"),
       ]),
-    ).toEqual(['src/a.ts', 'src/b/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts']);
+    ).toEqual(['src/a.ts', 'src/b/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts', 'src/f/f.ts']);
   });
 });

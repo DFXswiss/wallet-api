@@ -1,7 +1,8 @@
 # Contributing
 
 Changes to Wallet API come through a draft pull request against `develop`. Pull requests must not target `main` or
-`staging` directly.
+`staging` directly; how a change reaches `staging` and `main`, today and in the target state, is in the section
+"Development and release workflow".
 
 ## Architecture rule
 
@@ -167,8 +168,9 @@ identity verification, purchasing, selling, or account linking for another servi
 
 ## Development and release workflow
 
-The development and release workflow of the DFX team rule set ("DFX – Verbindlicher Entwicklungs- und
-Freigabeworkflow") applies to this repository. Its binding core:
+The binding development and release workflow of the DFX team rule set applies to this repository. Its binding core
+(the steps on Staging apply once the target state of the section "Staging: target state and today's deviation" below is
+reached):
 
 - Development, deployment, and switching a feature on are separate steps.
 - A new feature is defined explicitly in the versioned configuration files named below: on for Develop, off for Staging
@@ -182,7 +184,8 @@ Freigabeworkflow") applies to this repository. Its binding core:
   it reports to a person that the change is ready for Production. A failed test stops it: it goes on to no further
   stage and reports no successful release.
 - Switching an existing feature on or off is a pull request of its own that changes only the configuration files
-  needed for it: no code change, bug fix, refactoring, or unrelated configuration change. An agent prepares and opens
+  needed for it, with the tests and documents that state the value (section "Configuration pull requests"): no code
+  change, bug fix, refactoring, or unrelated configuration change. An agent prepares and opens
   it only after an explicit order of a person and never decides on its own to switch a feature on or off. To switch a
   feature on, the agent changes the configuration of Staging and Production, merges into Develop (no new functional
   test there), merges from Develop into Staging, tests the feature and runs regression tests there, and reports to a
@@ -192,8 +195,9 @@ Freigabeworkflow") applies to this repository. Its binding core:
 
 ### Merging
 
-An AI agent merges a pull request into `develop`, and from `develop` into `staging`, itself once every condition of
-this repository is met on the final head of that pull request:
+An AI agent merges a pull request into `develop` itself, and in the target state also from `develop` into `staging`
+(today no agent merges into `staging`, see the next section), once every condition of this repository is met on the
+final head of that pull request:
 
 - every required check is green on that head (the checks of `wallet-api-ci.yml` listed above); a failed, cancelled, or
   missing check is not green;
@@ -259,14 +263,21 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    `test/environment-configs.spec.ts`, `test/wallet-families.spec.ts`, and `test/wallet-lookups.spec.ts`.
 3. The environment is selected once at boot by `ENVIRONMENT`; a missing or unknown value stops boot and never falls
    back to a default. Met (`src/config/environment.ts`).
-4. Code reads a switch only through one accessor, never the file directly. Met with one accessor per section:
-   `readWalletFamilies` and `WalletFamilies` (`src/config/wallet-families.ts`), `readWalletLookups` and `WalletLookups`
-   (`src/config/wallet-lookups.ts`); `test/environment-configs.spec.ts` fails when any other module of `src/` imports
-   an environment file. Recommendation: keep one accessor per section.
+4. Code reads a switch only through one accessor, never the file directly. Partly met: the files are read only by one
+   module per section, `src/config/wallet-families.ts` (`readWalletFamilies`, `WalletFamilies`) and
+   `src/config/wallet-lookups.ts` (`readWalletLookups`, `WalletLookups`), and `test/environment-configs.spec.ts`
+   fails when any other module of `src/` imports an environment file, by a relative path or by a `src/` path.
+   Deviation: two accessor modules instead of one. Recommendation: one accessor over the whole `EnvironmentConfig`
+   that both modules use, in a pull request of its own.
 5. A switched-off feature is off everywhere: its routes refuse before validation, database access, and outbound
-   requests, its sync jobs do not run (Spark: `src/sync/spark/spark-config.ts`), and nothing calls its client; tests
-   cover both positions. Met for `walletFamilies` (`test/wallet-families.spec.ts`). The lookups have only the off
-   position until their sync exists, so only that position is tested.
+   requests (`PUT /v1/wallet/addresses` after its session check, README.md "Wallet families"), its sync jobs do not
+   run, and nothing calls its client; tests cover both positions. Met for `spark` (the Spark sync runs only while it is
+   on, `src/sync/spark/spark-config.ts`) and for `evm` (there is no EVM sync); the routes of all three families are
+   tested in both positions (`test/wallet-families.spec.ts`). Deviation: the Bitcoin sync jobs start from
+   `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and do not read the `bitcoin` switch, so they
+   would keep running with `bitcoin` off. Recommendation: a follow-up that starts the Bitcoin sync only while `bitcoin`
+   is on, with tests of both positions. The lookups have only the off position until their sync exists, so only that
+   position is tested.
 6. Runtime overrides may only switch further off, never on. Met: there is no runtime override; the switches are read
    once at boot and do not change while the process runs.
 7. A new feature is on in `dev` and off in `stg` and `prd`; `stg` equals `prd` (without `loc`), and a test checks it.
