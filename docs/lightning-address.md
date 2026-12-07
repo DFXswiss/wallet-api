@@ -20,6 +20,10 @@ Owner decisions, stated as given:
   or forwards a request; only the sync service does. The device only signs ([spark-spike.md](spark-spike.md), sections
   1 and 6).
 - Zap receipts and the payment webhook are out of scope (section 11).
+- Owner decision of 2026-12-07: the first version is plain receive only, without Nostr zaps and without a payment
+  webhook. The LNURL server runs without Nostr and webhook configuration (no `--nsec`, no `--webhook-domain`), and the
+  edge never routes `/webhook` or a zap path. Zaps and the webhook are a possible later extension that needs a new
+  decision.
 
 **Where the LNURL server stands under the rule.** The LNURL server is a separate public LNURL-pay program outside the
 wallet's data path, like the Electrum index behind the sync service. It talks to the SSP and to Breez itself: it asks
@@ -377,7 +381,7 @@ renderable as a page.**
   (`main.rs:528-554`). Without `--ca-cert` these routes check nothing but the signature (`breez-sdk/lnurl/src/auth.rs:27-29`).
 - `/lnurlp/<name>`, the `payRequest` of the bech32 LNURL form (`main.rs:559-562`); needed only for an LNURL QR code
   (O5).
-- `POST /webhook`, the SSP webhook (F2).
+- `/webhook` and any zap path, never routed: the first version has no webhook and no zaps (section 1).
 - Everything else, among it `/health` and `/lnurlp/verify/invoice` (the invoice callback of a user named `verify`,
   `main.rs:571-577`).
 
@@ -440,6 +444,11 @@ settled (F2), and the server's own deliveries of "invoice paid" to a URL per dom
 so that the wallet could show an incoming payment before the next device session claims it. Each needs a public
 inbound endpoint and a decision of its own.
 
+The first version has neither (owner decision of 2026-12-07, section 1). The LNURL server runs without `--nsec` and
+without `--webhook-domain`, so it advertises no `allowsNostr`, answers a `nostr` parameter with an error
+(`routes.rs:655-662`) and registers no webhook with the SSP (`main.rs:482-489`). The edge never routes `/webhook` and
+drops the `nostr` parameter (section 9).
+
 ## 12. Build steps
 
 One pull request each, in the order they can be built and tested; everything on DEV first, and the address stays off
@@ -501,10 +510,9 @@ Findings, where the decided setup does not work exactly as stated:
   `/lnurlp/verify/<hash>` public; `/verify/<hash>` is not needed. Owner: confirm the path list of section 9.
 - **F2, verify never settles without the webhook.** `/verify` reports `settled: true` only after the SSP webhook
   stored the preimage (section 8). With the payment webhook out of scope, every invoice reads as not settled, paid or
-  not. Owner, choose one: bring the SSP webhook into the first build (an inbound `POST /webhook` with an HMAC check,
-  `routes.rs:861-902`, on a public host of its own, `--webhook-domain`), or keep verify public knowing that it never
-  settles, or keep it off the edge (the invoice answer still names the URL, and LUD-21 payers then see an error
-  there).
+  not. Since the first version has no webhook (owner decision of 2026-12-07, section 1), the owner still chooses
+  between keeping verify public knowing that it never settles, and keeping it off the edge (the invoice answer still
+  names the URL, and LUD-21 payers then see an error there).
 - **F3, one field for server and domain.** There is no separate server URL (section 3). It works with the internal
   route of section 3, which requires a host entry for the address domain in the sync service's container and
   `Host` = the address domain on that route.
