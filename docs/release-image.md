@@ -1,10 +1,14 @@
 # Release of the image by hand
 
 `.github/workflows/wallet-api-prd.yml` builds `dfxswiss/wallet-api` on a push to `main` and promotes it to `latest`.
-This is the fallback for as long as GitHub Actions are switched off in this repository (they were switched off on
-2026-11-18 and run again on GitHub-hosted runners once an admin switches them on): a person with write access to
+This is the fallback for as long as the release workflows (`wallet-api-dev.yml`, `wallet-api-stg.yml`,
+`wallet-api-prd.yml`) are switched off in this repository (GitHub Actions were switched off on 2026-11-18; the checks
+of pull requests run again, the release workflows run again on GitHub-hosted runners once an admin switches them on):
+a person with write access to
 `dfxswiss/wallet-api` on Docker Hub publishes the image by hand with `scripts/release-image.sh`. The script does what
-the workflow does and checks the image before anything is published.
+the workflow does and checks the image before anything is published. This manual fallback is a deviation from the rule
+that deployments are fully automatic (CONTRIBUTING.md, "Branch flow and deployments: rule and today's deviation"); it
+ends once an admin switches the release workflows on again.
 
 ## What you need
 
@@ -76,7 +80,7 @@ docker buildx imagetools inspect dfxswiss/wallet-api@sha256:<digest> --format '{
 The tag `dfxswiss/wallet-api:<sha>` of that commit has the same digest
 (`docker buildx imagetools inspect dfxswiss/wallet-api:<sha>`).
 
-Once GitHub Actions run again, the workflow publishes as before and this is not needed.
+Once the release workflows run again, the workflow publishes as before and this is not needed.
 
 ## GitHub settings of the release workflows
 
@@ -168,5 +172,7 @@ or `develop` starts one:
    `sub` becomes `repo:DFXswiss/wallet-api:environment:<environment>` instead of `repo:DFXswiss/wallet-api:ref:<ref>`:
    an endpoint still configured for the old `sub` refuses the tokens of the release jobs, so its configuration must be
    changed together with steps 1 and 2. This is a setting of the endpoint, not of GitHub.
-7. Required reviewers or a wait timer on `production` are optional. `main` itself only moves through the reviewed
-   release pull request (`main-from-develop.yml`, `release-pr-author.yml`) once step 5 is applied.
+7. No required reviewers and no wait timer on `production`, `staging` or `development`: a deployment runs without a
+   manual step or approval between the merge and the rollout (CONTRIBUTING.md, "Branch flow and deployments: rule and
+   today's deviation"). `main` itself only moves through the reviewed release pull request (`main-from-develop.yml`,
+   `release-pr-author.yml`) once step 5 is applied.

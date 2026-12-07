@@ -906,10 +906,14 @@ itself can run as a member of the `wallet_api` role, which may not change the sc
 
 ## Branch model
 
+This is the flow of today. The rule of the DFX development and release workflow differs: feature branch -> `develop`
+-> `staging` -> `main`, each branch deploying only its own environment, automatic deployments, and release pull
+requests only from the release automation (CONTRIBUTING.md, "Branch flow and deployments: rule and today's deviation").
+
 - `develop` is the integration branch. Pull requests target `develop` once that branch exists.
 - `staging` is the pre-production line. The `staging-from-main.yml` workflow moves it, and nothing else does: every
   new `main` head is fast-forwarded onto `staging`, and that run then starts the `stg` build even when `staging`
-  already points at that head. Pull requests never target `staging`.
+  already points at that head. Today pull requests never target `staging`.
 - `main` is the release line. A push to `main` creates `develop` when it is absent.
 
 ## Development

@@ -1,7 +1,7 @@
 # Contributing
 
 Changes to Wallet API come through a draft pull request against `develop`. Pull requests must not target `main` or
-`staging` directly; how a change reaches `staging` and `main`, today and in the target state, is in the section
+`staging` directly; how a change reaches `staging` and `main`, by the rule and today, is in the section
 "Development and release workflow".
 
 ## Architecture rule
@@ -40,8 +40,8 @@ request that moves the seed or the private key into this service is incomplete.
 The repository starts with `main` only. The `ensure-branches.yml` workflow creates `develop` when that ref is absent.
 The `staging-from-main.yml` workflow owns `staging`, and nothing else does: it creates `staging` when absent,
 fast-forwards it to every new `main` head, and then starts the `stg` build, including when `staging` already points at
-the head. Today pull requests never target `staging`; the target state differs (section "Development and release
-workflow"). The pull request that introduces that workflow targets `develop` and
+the head. Today pull requests never target `staging`; the rule of the DFX workflow differs (section "Development and
+release workflow"). The pull request that introduces that workflow targets `develop` and
 becomes active when the bot release pull request reaches `main`. Later pull requests target `develop`.
 
 The pull request from `develop` into `main` is opened only by the Auto Release PR workflow, as `github-actions[bot]`. A
@@ -169,8 +169,8 @@ identity verification, purchasing, selling, or account linking for another servi
 ## Development and release workflow
 
 The binding development and release workflow of the DFX team rule set applies to this repository. Its binding core
-(the steps on Staging apply once the target state of the section "Staging: target state and today's deviation" below is
-reached):
+(the steps on Staging apply once this repository follows the rule of the section "Branch flow and deployments: rule
+and today's deviation" below):
 
 - Development, deployment, and switching a feature on are separate steps.
 - A new feature is defined explicitly in the versioned configuration files named below: on for Develop, off for Staging
@@ -179,10 +179,10 @@ reached):
 - A feature can be merged and deployed safely while it is off, in the frontend, the backend, the API, and background
   processes; existing behaviour does not change by accident.
 - An AI agent, on its own and within its existing permissions, develops and tests locally, merges its feature pull
-  request into Develop and tests the feature there, then merges from Develop into Staging and tests there that the
-  feature is really off and has no unintended effect, together with regression tests of the existing functions. Then
-  it reports to a person that the change is ready for Production. A failed test stops it: it goes on to no further
-  stage and reports no successful release.
+  request into Develop and tests the feature there, then merges the release pull request from Develop into Staging
+  that the release automation opened, and tests there that the feature is really off and has no unintended effect,
+  together with regression tests of the existing functions. Then it reports to a person that the change is ready for
+  Production. A failed test stops it: it goes on to no further stage and reports no successful release.
 - Switching an existing feature on or off is a pull request of its own that changes only the configuration files
   needed for it, with the tests and documents that state the value (section "Configuration pull requests"): no code
   change, bug fix, refactoring, or unrelated configuration change. An agent prepares and opens
@@ -192,13 +192,13 @@ reached):
   test there), merges from Develop into Staging, tests the feature and runs regression tests there, and reports to a
   person that it is ready for Production; after a failure it recommends no release. Switching a feature off also needs
   such a pull request and an explicit order of a person.
-- Only a person merges into Production.
+- Only the owner merges into Production (`main`).
 
 ### Merging
 
-An AI agent merges a pull request into `develop` itself, and in the target state also from `develop` into `staging`
-(today no agent merges into `staging`, see the next section), once every condition of this repository is met on the
-final head of that pull request:
+An AI agent merges a pull request into `develop` itself, and under the rule of the next section also the release pull
+request from `develop` into `staging` (today no agent merges into `staging`, see the next section), once every
+condition of this repository is met on the final head of that pull request:
 
 - every required check is green on that head (the checks of `wallet-api-ci.yml` listed above); a failed, cancelled, or
   missing check is not green;
@@ -211,13 +211,25 @@ final head of that pull request:
 
 It merges with one explicit merge of exactly that head, never with auto-merge, and then checks that the pull request is
 merged and its merge commit is on the base. If a condition cannot be met, it does not merge and reports what is
-missing. An AI agent never merges into `main`, the production branch: only a person merges the release pull request
+missing. An AI agent never merges into `main`, the production branch: only the owner merges the release pull request
 into `main`.
 
-### Staging: target state and today's deviation
+### Branch flow and deployments: rule and today's deviation
 
-Target state: the Staging environment deploys the `staging` branch with the feature configuration of Production
-(`stg.ts`, equal to `prd.ts`), and a change reaches `staging` by a merge from `develop` before it reaches `main`.
+The rule of this repository, as of every DFX repository:
+
+- A change goes from its feature branch to `develop`, from `develop` to `staging`, and from `staging` to `main`.
+- `develop` deploys the Develop environment (DEV) only. `staging` deploys the Staging environment (STG) only, with the
+  feature configuration of Production (`stg.ts`, equal to `prd.ts`). `main` is Production. No environment deploys from
+  another branch, and `staging` never follows `main`.
+- Deployments are fully automatic: a merge into one of these branches rolls out its environment with no manual step
+  and no manual approval between the merge and the rollout.
+- The release pull requests from `develop` into `staging` and from `staging` into `main` come only from the release
+  automation: the release workflow of this repository (`auto-release-pr.yaml`) or the release function of the DFX
+  platform. Nobody opens one by hand: no person, and no agent with `gh pr create`, the GitHub API, or an operation that
+  opens a pull request.
+- Host names of the environments have the form `<env>-<service>.<zone>` (for example `stg-app.dfx.swiss`), never
+  `<env>.<service>.<zone>`.
 
 This repository differs today. Which branch deploys which environment (`.github/workflows/`):
 
@@ -228,10 +240,18 @@ This repository differs today. Which branch deploys which environment (`.github/
 | Production  | `main`    | `wallet-api-prd.yml`, on every push to `main`            | `latest`  | `prd.ts`         |
 
 The workflows publish the image tags; which server runs a tag, and with which `ENVIRONMENT`, is set outside this
-repository, so the last column names the file meant for that environment. Staging does not come before Production:
-changes go from `develop` to `main` through the release pull request, and only after that merge does
-`staging-from-main.yml` fast-forward `staging` to the new `main` head and build `stg`. There is no merge from `develop`
-into `staging`, so Staging runs what Production already runs, and the tests on Staging cannot run before Production.
+repository, so the last column names the file meant for that environment. `test/release-workflows.spec.ts` (part of
+`npm test`) pins this table: it fails when a release workflow publishes on a push to another branch or loses its
+branch check. The table follows the rule; the flow between the branches does not:
+
+- Staging does not come before Production. Changes go from `develop` to `main` through the release pull request that
+  `auto-release-pr.yaml` opens, and the statuses of `main-pr-status.yml` accept only `develop` as its head. Only after
+  that merge does `staging-from-main.yml` fast-forward `staging` to the new `main` head and build `stg`. There is no
+  merge from `develop` into `staging`, so Staging runs what Production already runs, and the tests on Staging cannot
+  run before Production.
+- Deployments are not automatic today. The three release workflows are switched off in the Actions settings of this
+  repository, so an image is published by hand ([docs/release-image.md](docs/release-image.md)), and which server runs
+  a tag is set outside this repository.
 
 The paragraphs on `staging`, `main`, and the release pull request above, README.md ("Branch model", "Image"), and
 [docs/release-image.md](docs/release-image.md) describe this flow of today and stay in force until it is changed. Until
@@ -239,10 +259,17 @@ then no pull request targets `staging` and no agent merges into it. An agent tha
 reports to a person what it tested and that the tests on Staging are missing in today's flow; it does not report the
 change as ready for Production.
 
-Follow-up work, not part of this file: a branch flow in which `develop` is merged into `staging` and the release into
-`main` comes from `staging`, with `staging` deploying the Staging environment with `stg.ts`; the workflows
-(`staging-from-main.yml`, `auto-release-pr.yaml`, the status workflows of the release pull request), the branch rules
-of `staging`, and the A38 guard scope (`.github/pr-guard.json`) change with it.
+Follow-up work, not part of this file:
+
+- The workflows of the branch flow: `staging-from-main.yml` removed; `auto-release-pr.yaml` opens `develop` ->
+  `staging` on a push to `develop` and `staging` -> `main` on a push to `staging`; the status workflows of the release
+  pull requests accept only `develop` as the head of a pull request into `staging` and only `staging` as the head of a
+  pull request into `main`; `ensure-branches.yml` also creates `staging`; the A38 guard scope (`.github/pr-guard.json`)
+  leaves out the release pull request into `staging`, which carries changes that already passed A38 on `develop`.
+  `wallet-api-stg.yml` keeps publishing `stg` from `staging` only, as the table above says.
+- Settings outside the files of this repository: the release workflows switched on again, the branch rules of
+  `staging` and `main` for the new statuses, no required reviewers and no wait timer on the environments, and the
+  rollout of each tag to its host without a manual step.
 
 ### Feature configuration
 
