@@ -26,7 +26,10 @@ export type ChainReceiptRows = {
   addresses: ReceiptAddressRow[];
   /** The tip of the chain index, null while the sync service has stored none. */
   tipHeight: number | null;
-  /** Only when a valuation was asked for: whether any price of the currency is stored, and the price at the block time. */
+  /**
+   * Only when a valuation was asked for and the transaction is confirmed with a known block time: whether any price of
+   * the currency is stored, and the price at the block time.
+   */
   prices: { stored: boolean; price: StoredPrice | null } | null;
 };
 
@@ -97,12 +100,13 @@ export class BitcoinReceiptStore {
         status: row.status,
       };
       const [tip] = await db.query(`SELECT "height" FROM "btc_chain_tip" WHERE "blockchain" = $1`, [blockchain]);
+      // Prices only for a valuation: asked for, and a confirmed transaction with a known block time.
+      const time = transaction.blockHeight !== null ? transaction.blockTime : null;
       let prices: ChainReceiptRows['prices'] = null;
-      if (currency) {
+      if (currency && time) {
         const store = new ReceiptPriceStore(db);
         const stored = await store.hasPrices(currency);
-        const time = transaction.blockHeight !== null ? transaction.blockTime : null;
-        prices = { stored, price: stored && time ? await store.priceAt(currency, time) : null };
+        prices = { stored, price: stored ? await store.priceAt(currency, time) : null };
       }
       return {
         transaction,

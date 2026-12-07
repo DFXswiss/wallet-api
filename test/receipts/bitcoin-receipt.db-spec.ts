@@ -231,28 +231,25 @@ describe('the receipt of a chain transaction from the database', () => {
     });
   });
 
-  it('answers a pending transaction with a receipt and reads no price for it', async () => {
+  it('answers a pending transaction with a receipt and needs no price for it, also while none is stored', async () => {
     const id = await descriptor(ACCOUNT);
     await watched(OWN_RECEIVE, id);
     await transaction(T1, INCOMING_RAW, 'mempool');
     await moved(OWN_RECEIVE, T1, 150_000, 0);
-    await price('1w', at(0), 1);
     await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf')).resolves.toMatchObject({
       transaction: { blockHeight: null, status: 'mempool' },
-      prices: { stored: true, price: null },
+      prices: null,
     });
     await expect(receipt()).resolves.toMatchObject({ language: 'en' });
   });
 
-  it('reads no price for a confirmed transaction without a block time', async () => {
+  it('needs no price for a confirmed transaction without a block time', async () => {
     const id = await descriptor(ACCOUNT);
     await watched(OWN_RECEIVE, id);
     await transaction(T1, INCOMING_RAW, 'confirmed', 'Bitcoin', null);
     await moved(OWN_RECEIVE, T1, 150_000, 0);
-    await price('1w', at(0), 1);
-    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf')).resolves.toMatchObject({
-      prices: { stored: true, price: null },
-    });
+    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf')).resolves.toMatchObject({ prices: null });
+    await expect(receipt()).resolves.toMatchObject({ language: 'en' });
   });
 
   it('reads a transaction whose fee is not known, while no tip is stored', async () => {

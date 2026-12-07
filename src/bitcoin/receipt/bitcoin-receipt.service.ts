@@ -36,7 +36,8 @@ export class BitcoinReceiptService {
    * Checks in this order: blockchain (404 `EsploraNotConfigured`), txid (400 `TxidInvalid`), currency (400
    * `CurrencyInvalid`), language (400 `LanguageInvalid`); then the database: a transaction of none of the account's
    * addresses, or none at all, is 404 `TransactionNotFound` (the two are not told apart), a dropped one 409
-   * `TransactionDropped`, and on `Bitcoin` 503 `PricesNotSynced` while no price of the currency is stored.
+   * `TransactionDropped`, and on `Bitcoin` 503 `PricesNotSynced` for a confirmed transaction with a known block time
+   * while no price of the currency is stored (a pending one needs no price).
    */
   async receipt(
     walletAccountId: string,

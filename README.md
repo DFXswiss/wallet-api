@@ -715,7 +715,8 @@ Errors:
 - 404 `TransactionNotFound`: no transaction of the wallet account with this id on this blockchain.
 - 409 `TransactionDropped`: the transaction left the mempool without a block; there is nothing to give a receipt for.
 - 429 `ReceiptRateLimited`: the account asked for 10 receipts in the last minute to this instance.
-- 503 `PricesNotSynced`: on `Bitcoin`, no price of `currency` is in the database yet.
+- 503 `PricesNotSynced`: on `Bitcoin`, for a confirmed transaction with a known block time, no price of `currency` is
+  in the database yet (a pending transaction needs none).
 
 The document model and the renderer (`src/receipts/`) do not depend on the kind of transaction: a receipt of another
 kind (a buy, a sell, a swap, a fiat deposit, a bank payout) builds a `ReceiptDocument` from its own rows and renders it

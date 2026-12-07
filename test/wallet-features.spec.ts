@@ -1,4 +1,3 @@
-import { ConfigService } from '@nestjs/config';
 import { createWalletFeatures } from '../src/config/config.module';
 import { WALLET_ENVIRONMENTS, readWalletRuntimeConfig, validateEnvironment } from '../src/config/environment';
 import { ENVIRONMENT_CONFIGS } from '../src/config/environments';
@@ -11,7 +10,7 @@ import {
   parseWalletFeatureSwitches,
   readWalletFeatures,
 } from '../src/config/wallet-features';
-import { walletCode } from './bitcoin-fixtures';
+import { isolatedConfig, walletCode } from './bitcoin-fixtures';
 
 const BASE_ENV = {
   DATABASE_URL: 'postgres://wallet:wallet@127.0.0.1:5432/wallet',
@@ -30,7 +29,8 @@ describe('wallet feature configuration', () => {
   it.each(WALLET_ENVIRONMENTS)('sets every feature in %s, chainReceipts only in dev and loc', (environment) => {
     expect(ENVIRONMENT_CONFIGS[environment].walletFeatures).toEqual(EXPECTED[environment]);
     expect(readWalletFeatures(environment)).toEqual(EXPECTED[environment]);
-    const features = createWalletFeatures(new ConfigService({ ENVIRONMENT: environment }));
+    // Not `new ConfigService(...)`: it reads process.env first, and the test runner may set ENVIRONMENT.
+    const features = createWalletFeatures(isolatedConfig({ ENVIRONMENT: environment }));
     expect(features.isEnabled('chainReceipts')).toBe(EXPECTED[environment].chainReceipts);
   });
 
