@@ -1,0 +1,210 @@
+import { HttpException } from '@nestjs/common';
+import { DataSource } from 'typeorm';
+import { BITCOIN_NETWORKS, REGTEST_PARAMS, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
+import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
+import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { ChainStore } from '../../src/bitcoin/chain/chain.store';
+import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
+import { SyncDatabase } from '../../src/sync/database';
+import { isolatedConfig, p2wpkh } from '../bitcoin-fixtures';
+import {
+  ACCOUNT,
+  CHANGE,
+  OTHER_ACCOUNT,
+  PREVIOUS_TRANSACTIONS,
+  RECEIVE,
+  prepareDto,
+  spendableUtxo,
+} from '../bitcoin-service.fixtures';
+import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
+import { freshSchema, testDatabaseUrl } from '../sync/support/database';
+import { MemoryLogger } from '../sync/support/fakes';
+
+// Findings of the security audit of 2026-12-07 on the ownership of addresses that prepare spends from, with the real
+// service and store as role wallet_api and the sync service's store as role wallet_sync:
+// - wallet-api:bitcoin-chain:descriptor-registration-overrides-address-owner
+// - wallet-api:bitcoin-prepare:first-requester-ownership-squat
+// - wallet-api:bitcoin-send:prepare-address-owner-oracle
+
+const REGTEST = 'BitcoinRegtest';
+/** The account that holds the key of RECEIVE. */
+const HOLDER = ACCOUNT;
+/** Another account that knows RECEIVE (and the public descriptor of HOLDER's wallet), but not its key. */
+const INTRUDER = OTHER_ACCOUNT;
+/** An address of INTRUDER's own wallet. */
+const INTRUDER_ADDRESS = p2wpkh(7, REGTEST_PARAMS);
+
+function roleUrl(role: string): string {
+  const url = new URL(testDatabaseUrl());
+  url.searchParams.set('options', `-c role=${role}`);
+  return url.toString();
+}
+
+/** The whole answer of a refused prepare: status and body. */
+async function refusal(run: () => Promise<unknown>): Promise<{ status: number; body: unknown }> {
+  try {
+    await run();
+  } catch (error) {
+    if (error instanceof HttpException) {
+      return { status: error.getStatus(), body: error.getResponse() };
+    }
+    throw error;
+  }
+  throw new Error('Expected a refusal');
+}
+
+const PENDING = { status: 409, body: { statusCode: 409, code: 'AccountSyncPending', message: 'AccountSyncPending' } };
+
+describe('ownership of the addresses prepare spends from (Postgres, roles wallet_api and wallet_sync)', () => {
+  let owner: DataSource;
+  let api: DataSource;
+  let syncDb: SyncDatabase;
+  let service: BitcoinSendService;
+
+  beforeAll(async () => {
+    owner = await freshSchema();
+    api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
+    await api.initialize();
+    syncDb = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
+    service = new BitcoinSendService(isolatedConfig({ ENVIRONMENT: 'stg' }), new BitcoinSendStore(api), {
+      waitMs: 0,
+      pollMs: 1,
+    });
+  });
+
+  afterAll(async () => {
+    await syncDb?.close();
+    await api?.destroy();
+    await owner?.destroy();
+  });
+
+  beforeEach(async () => {
+    for (const table of [
+      'btc_outgoing_transaction',
+      'bitcoin_prepared_payment',
+      'btc_utxo',
+      'btc_transaction',
+      'btc_watched_address',
+      'btc_wallet_descriptor',
+      'btc_chain_tip',
+      'wallet_account',
+    ]) {
+      await owner.query(`DELETE FROM "${table}"`);
+    }
+    await owner.query('INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)', [HOLDER, INTRUDER]);
+    await owner.query(`INSERT INTO "btc_chain_tip" VALUES ($1, 105, 'h', 105, now())`, [REGTEST]);
+  });
+
+  /** One pass of the sync service: every watched address is synced now. */
+  const syncPass = () => owner.query(`UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now()`);
+
+  /** A confirmed output of 100,000 sats to RECEIVE with its stored previous transaction (RECEIVE must be watched). */
+  async function fundReceive(): Promise<void> {
+    const utxo = spendableUtxo(100_000, '4');
+    const raw = PREVIOUS_TRANSACTIONS.get(utxo.txid) as string;
+    await owner.query(
+      `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "vsize", "status", "synced_at")
+       VALUES ($1, $2, $3, 1, 'confirmed', now())`,
+      [REGTEST, utxo.txid, raw],
+    );
+    const script = Buffer.from(decodeWalletAddress(BITCOIN_NETWORKS.BitcoinRegtest, RECEIVE).script).toString('hex');
+    await owner.query(
+      `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at")
+       VALUES ($1, $2, 0, $3, 100000, $4, 100, now())`,
+      [REGTEST, utxo.txid, RECEIVE, script],
+    );
+  }
+
+  /** HOLDER's prepare from RECEIVE, with CHANGE as its change address. */
+  const holderPrepare = () => service.prepare(HOLDER, REGTEST, prepareDto({ addresses: [RECEIVE], amount: '50000' }));
+
+  /** HOLDER asks for RECEIVE, the sync service syncs it, and HOLDER's first prepare passes; the payment is dropped. */
+  async function holderSpendsOnce(): Promise<void> {
+    expect(await refusal(holderPrepare)).toEqual(PENDING);
+    await fundReceive();
+    await syncPass();
+    await expect(holderPrepare()).resolves.toMatchObject({ amount: 50_000, inputs: [{ address: RECEIVE }] });
+    await owner.query('DELETE FROM "bitcoin_prepared_payment"');
+  }
+
+  const owners = () =>
+    owner.query(`SELECT "address", "wallet_account_id" AS "account" FROM "btc_address_owner" ORDER BY "address"`);
+
+  const intruderPrepares = async () =>
+    (await owner.query(`SELECT 1 FROM "bitcoin_prepared_payment" WHERE "wallet_account_id" = $1`, [INTRUDER])).length;
+
+  // An account that knows another wallet's public descriptor registers it as its own. The gap extension of the sync
+  // service then derived the addresses of that wallet, and linked the ones the wallet already spent from to the
+  // registrant's descriptor: the holder got 403, the registrant could reserve the holder's outputs.
+  it('keeps an address with the account that spent from it when another account registers its descriptor', async () => {
+    await holderSpendsOnce();
+
+    const [{ id }] = await owner.query(
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+       VALUES ($1, $2, $3, ${fixtureAccountKeySql('$3')}) RETURNING "id"`,
+      [REGTEST, INTRUDER, 'wpkh([00000000/84h/1h/0h]tpubholder/<0;1>/*)'],
+    );
+    // The gap extension of the sync service derives RECEIVE (and CHANGE, which nobody spent from yet).
+    await new BitcoinStore(syncDb, REGTEST).addDerived(
+      id,
+      [
+        { address: RECEIVE, scripthash: 'aa'.repeat(32), walletAccountId: INTRUDER, descriptorId: id, chain: 0, index: 0 },
+        { address: CHANGE, scripthash: 'bb'.repeat(32), walletAccountId: INTRUDER, descriptorId: id, chain: 1, index: 0 },
+      ],
+      [1, 1],
+    );
+    expect(
+      await owner.query(`SELECT "descriptor_id" FROM "btc_watched_address" WHERE "address" = $1`, [RECEIVE]),
+    ).toEqual([{ descriptor_id: null }]);
+
+    // The holder still spends; the registrant is refused, also after the sync service synced its request.
+    await expect(holderPrepare()).resolves.toMatchObject({ amount: 50_000, inputs: [{ address: RECEIVE }] });
+    await owner.query('DELETE FROM "bitcoin_prepared_payment"');
+    const intruder = () =>
+      service.prepare(
+        INTRUDER,
+        REGTEST,
+        prepareDto({ addresses: [RECEIVE], changeAddress: INTRUDER_ADDRESS, amount: 'max' }),
+      );
+    expect(await refusal(intruder)).toEqual(PENDING);
+    await syncPass();
+    expect(await refusal(intruder)).toEqual(PENDING);
+    expect(await intruderPrepares()).toBe(0);
+    await expect(holderPrepare()).resolves.toMatchObject({ amount: 50_000 });
+  });
+
+  // An account that named an address first (as the change address of a prepare that fails, as a spending address of a
+  // prepare that fails, or through the account route) became its owner for good, and the key holder got 403 forever.
+  it('lets no request and no refused prepare of another account claim an address', async () => {
+    const intruder = (addresses: string[], changeAddress: string) =>
+      refusal(() => service.prepare(INTRUDER, REGTEST, prepareDto({ addresses, changeAddress, amount: '1000' })));
+    expect(await intruder([INTRUDER_ADDRESS], RECEIVE)).toEqual(PENDING);
+    expect(await intruder([RECEIVE], INTRUDER_ADDRESS)).toEqual(PENDING);
+    await new ChainStore(api).requestAddresses(REGTEST, INTRUDER, [RECEIVE], 1_000);
+    expect(await owners()).toEqual([]);
+
+    await holderSpendsOnce();
+    // Only the address of the reserved input is claimed, not the change address.
+    expect(await owners()).toEqual([{ address: RECEIVE, account: HOLDER }]);
+    expect(await intruder([RECEIVE], INTRUDER_ADDRESS)).toEqual(PENDING);
+    expect(await intruderPrepares()).toBe(0);
+  });
+
+  // Prepare answered 403 AddressNotOwned for an address another account owns and 409 AccountSyncPending for an
+  // unclaimed one, so any account learned whether an address belongs to another wallet account.
+  it('answers an address another account owns exactly like an unclaimed one', async () => {
+    await holderSpendsOnce();
+    const unclaimed = p2wpkh(8, REGTEST_PARAMS);
+    const probe = (addresses: string[]) => () =>
+      service.prepare(INTRUDER, REGTEST, prepareDto({ addresses, changeAddress: INTRUDER_ADDRESS, amount: 'max' }));
+    for (let round = 0; round < 3; round++) {
+      const owned = await refusal(probe([RECEIVE]));
+      const free = await refusal(probe([unclaimed]));
+      expect(owned).toEqual(PENDING);
+      expect(free).toEqual(owned);
+    }
+    expect(await refusal(probe([RECEIVE, unclaimed]))).toEqual(PENDING);
+    expect(await owners()).toEqual([{ address: RECEIVE, account: HOLDER }]);
+  });
+});

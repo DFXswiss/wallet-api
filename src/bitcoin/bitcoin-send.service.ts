@@ -383,6 +383,12 @@ export class BitcoinSendService {
         value,
         kind,
       }));
+      // Only a prepare that passes claims an address, and only the addresses whose outputs it reserves: a refused
+      // prepare, a change address, and a spending address without a selected output claim nothing. Every claim runs
+      // under the spend lock of the blockchain, so the check inside sees any claim that came first.
+      if (!(await tx.claimOwnership(walletAccountId, [...new Set(inputs.map((input) => input.address))]))) {
+        throw walletError(409, 'AccountSyncPending');
+      }
       await tx.sweepExpired();
       if ((await tx.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
         throw walletError(429, 'PrepareRateLimited');
@@ -568,11 +574,12 @@ export class BitcoinSendService {
   }
 
   /**
-   * Asks the sync service to watch the spending addresses and the change address, answers 403 `AddressNotOwned` when
-   * a spending address belongs to another wallet account (`BitcoinSendStore.foreignAddresses`), and 409
+   * Asks the sync service to watch the spending addresses and the change address, and answers 409
    * `AccountSyncPending` while a spending address is not synced (new, not synced since the wallet account first asked
-   * for it, rolled back, or failed last time). The ownership is checked after the watch request, so an address no
-   * account asked for before becomes this account's and is answered as pending, like before.
+   * for it, rolled back, or failed last time) or the account may not spend from it (`BitcoinSendStore.foreignAddresses`:
+   * another account owns it, or a descriptor of another account derives it). Both cases get the same answer after the
+   * same reads, so prepare does not tell whether an address belongs to another wallet account. The request claims no
+   * address; a prepare that passes claims the addresses of its inputs.
    */
   private async assertAddressesSynced(
     blockchain: string,
@@ -589,11 +596,9 @@ export class BitcoinSendService {
     if (!statuses) {
       throw walletError(409, 'TooManyAddresses');
     }
-    if ((await this.store.foreignAddresses(blockchain, walletAccountId, addresses)).length > 0) {
-      throw walletError(403, 'AddressNotOwned');
-    }
+    const foreign = await this.store.foreignAddresses(blockchain, walletAccountId, addresses);
     const synced = (address: string) => (statuses.get(address) as WatchedStatus) === 'synced';
-    if (!addresses.every(synced)) {
+    if (foreign.length > 0 || !addresses.every(synced)) {
       throw walletError(409, 'AccountSyncPending');
     }
   }

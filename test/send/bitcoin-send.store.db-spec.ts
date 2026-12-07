@@ -459,6 +459,10 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
   it('keeps the owner of an address through the expiry of its watch row', async () => {
     const address = 'bcrt1qexpired';
     await expect(store.watch(REGTEST, ACCOUNT, [address], 1000)).resolves.toBeDefined();
+    // A prepare of the account that passed spent from it.
+    await expect(
+      store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.claimOwnership(ACCOUNT, [address])),
+    ).resolves.toBe(true);
     const old = `now() - make_interval(days => ${REQUESTED_ADDRESSES_WINDOW_DAYS + 10})`;
     await owner.query(
       `UPDATE "btc_watched_address" SET "first_requested_at" = ${old}, "last_requested_at" = ${old} WHERE "address" = $1`,
@@ -489,8 +493,8 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     ]);
   });
 
-  it('answers the spending addresses an account does not own', async () => {
-    // A watched address, and its owner as wallet-api records the account that asks for it first.
+  it('answers the spending addresses an account may not spend from', async () => {
+    // A watched address with its owner (the account of the first prepare that spent from it), if any.
     const watch = async (address: string, account: string | null, descriptor: string | null = null) => {
       await owner.query(
         `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "status")
@@ -504,6 +508,11 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
         );
       }
     };
+    const request = (account: string, address: string) =>
+      owner.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address") VALUES ($1, $2, $3)`,
+        [REGTEST, account, address],
+      );
     const descriptor = async (account: string | null, key: string) =>
       (
         await owner.query(
@@ -514,37 +523,87 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       )[0].id as string;
     const own = await descriptor(ACCOUNT, 'tpubown');
     const orphan = await descriptor(null, 'tpuborphan');
-    // Derived from ACCOUNT's descriptor, but OTHER asked for it first: the descriptor decides.
-    await watch('bcrt1qderived', OTHER, own);
-    // No descriptor: the first requester decides.
-    await watch('bcrt1qrequested', ACCOUNT);
+    // Derived from ACCOUNT's descriptor, without owner or with ACCOUNT as owner: ACCOUNT's.
+    await watch('bcrt1qderived', null, own);
+    await watch('bcrt1qagreed', ACCOUNT, own);
+    // Derived from ACCOUNT's descriptor, but owned by OTHER: owner and descriptor disagree, so nobody's.
+    await watch('bcrt1qdisputed', OTHER, own);
+    // No descriptor: the owner decides, also against a request of another account.
+    await watch('bcrt1qowned', ACCOUNT);
+    await request(OTHER, 'bcrt1qowned');
+    // No owner and no descriptor: the account that asked for it may spend from it (and claims it when it does).
+    await watch('bcrt1qasked', null);
+    await request(ACCOUNT, 'bcrt1qasked');
     await watch('bcrt1qnobody', null);
     await watch('bcrt1qorphan', ACCOUNT, orphan);
-    // The watch row names an account that is not the owner (the row was added again after an expiry): the owner decides.
+    // The watch row names an account that neither owns nor asked for it (the row was added after an expiry).
     await owner.query(
       `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status")
        VALUES ($1, 'bcrt1qwatchonly', $2, 'synced')`,
       [REGTEST, ACCOUNT],
     );
     const all = [
+      'bcrt1qagreed',
+      'bcrt1qasked',
       'bcrt1qderived',
-      'bcrt1qrequested',
+      'bcrt1qdisputed',
       'bcrt1qnobody',
       'bcrt1qorphan',
+      'bcrt1qowned',
       'bcrt1qunknown',
       'bcrt1qwatchonly',
     ];
     await expect(store.foreignAddresses(REGTEST, ACCOUNT, all)).resolves.toEqual([
+      'bcrt1qdisputed',
       'bcrt1qnobody',
       'bcrt1qorphan',
       'bcrt1qunknown',
       'bcrt1qwatchonly',
     ]);
-    await expect(store.foreignAddresses(REGTEST, OTHER, all)).resolves.toEqual(all.slice().sort());
-    await expect(store.foreignAddresses('BitcoinTestnet4', ACCOUNT, ['bcrt1qrequested'])).resolves.toEqual([
-      'bcrt1qrequested',
+    await expect(store.foreignAddresses(REGTEST, OTHER, all)).resolves.toEqual(all);
+    await expect(store.foreignAddresses('BitcoinTestnet4', ACCOUNT, ['bcrt1qowned'])).resolves.toEqual([
+      'bcrt1qowned',
     ]);
-    await expect(store.foreignAddresses(REGTEST, ACCOUNT, ['bcrt1qderived', 'bcrt1qrequested'])).resolves.toEqual([]);
+    await expect(
+      store.foreignAddresses(REGTEST, ACCOUNT, ['bcrt1qderived', 'bcrt1qowned', 'bcrt1qasked']),
+    ).resolves.toEqual([]);
+  });
+
+  it('claims only addresses without owner, and answers whether the account may spend from all of them', async () => {
+    await owner.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "status")
+       VALUES ($1, 'bcrt1qfree', 'synced'), ($1, 'bcrt1qtaken', 'synced')`,
+      [REGTEST],
+    );
+    await owner.query(
+      `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address")
+       VALUES ($1, $2, 'bcrt1qfree'), ($1, $2, 'bcrt1qtaken'), ($1, $3, 'bcrt1qtaken')`,
+      [REGTEST, ACCOUNT, OTHER],
+    );
+    await expect(store.underSpendLock(REGTEST, OTHER, (tx) => tx.claimOwnership(OTHER, ['bcrt1qtaken']))).resolves.toBe(
+      true,
+    );
+    // A claim of an owned address keeps the owner and answers false; prepare then refuses, and the claim of the free
+    // address rolls back with it.
+    await expect(
+      store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+        if (!(await tx.claimOwnership(ACCOUNT, ['bcrt1qtaken', 'bcrt1qfree']))) {
+          throw new Error('refused');
+        }
+      }),
+    ).rejects.toThrow('refused');
+    expect(await owner.query(`SELECT "address" FROM "btc_address_owner" ORDER BY "address"`)).toEqual([
+      { address: 'bcrt1qtaken' },
+    ]);
+    await expect(
+      store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.claimOwnership(ACCOUNT, ['bcrt1qfree'])),
+    ).resolves.toBe(true);
+    expect(
+      await owner.query(`SELECT "address", "wallet_account_id" FROM "btc_address_owner" ORDER BY "address"`),
+    ).toEqual([
+      { address: 'bcrt1qfree', wallet_account_id: ACCOUNT },
+      { address: 'bcrt1qtaken', wallet_account_id: OTHER },
+    ]);
   });
 
   it('lists the account’s outgoing transactions that are open or became final recently', async () => {

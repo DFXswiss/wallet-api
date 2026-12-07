@@ -50,9 +50,8 @@ export const ACCOUNT_LIMITER_MAX_ACCOUNTS = 100_000;
  *
  * The count is the account's own: every address it asked for and does not own through a registered descriptor counts,
  * whether or not another account or a descriptor already has the address watched (`btc_address_request`), so the
- * answers of `account` and `balance-history` never tell whether someone else watches an address. Prepare is the
- * exception: it answers 403 `AddressNotOwned` for an address another account owns (`btc_address_owner`), which tells
- * the caller that another account owns it, until the device proves ownership with a descriptor. The sync service stops
+ * answers of `account` and `balance-history` never tell whether someone else watches an address; prepare answers an
+ * address another account owns (`btc_address_owner`) like one that is not synced yet. The sync service stops
  * watching an address without
  * descriptor that nobody asked for within the window ({@link REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS} for an address
  * with activity), and deletes its expired requests.

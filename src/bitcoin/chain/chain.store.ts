@@ -72,9 +72,9 @@ const ownDescriptorAddress = (address: string) => `EXISTS (
  * the last `REQUESTED_ADDRESSES_WINDOW_DAYS` (counted from the last request). The count is the account's own
  * (`btc_address_request`): every address it asks for counts, whether or not another account or a descriptor has it
  * watched already; only the addresses of its own registered descriptors do not count. So neither the refusal nor the
- * status that `account` and `balance-history` answer tells whether someone else watches an address (prepare answers
- * 403 `AddressNotOwned` for an address another account owns, see `BitcoinSendStore.foreignAddresses`): an address is
- * answered `pending`, whatever its row holds,
+ * status that `account` and `balance-history` answer tells whether someone else watches an address (prepare answers an
+ * address another account owns like one that is not synced yet, see `BitcoinSendStore.foreignAddresses`): an address
+ * is answered `pending`, whatever its row holds,
  * until the sync service synced it after the account's first request of it (`synced_at` of the address not before
  * `first_requested_at` of the account's request; the sync service syncs every address with a newer request again).
  * A watched and an unwatched address thereby both need one pass of the sync service before they answer. A renewed
@@ -111,22 +111,15 @@ export async function requestWatchedAddresses(
       return undefined;
     }
   }
-  // `btc_watched_address` first, then `btc_address_owner`, then `btc_address_request`, each in address order: the
-  // order of the sync service's expiry (`BitcoinStore.expireRequested`, which deletes watch rows, then requests, and
-  // never touches `btc_address_owner`), so the two never wait on each other in a circle.
+  // `btc_watched_address` first, then `btc_address_request`, each in address order: the order of the sync service's
+  // expiry (`BitcoinStore.expireRequested`, which deletes watch rows, then requests), so the two never wait on each
+  // other in a circle. A request claims no address (`btc_address_owner`): only a prepare that passes does, for the
+  // addresses of its inputs (`SpendTransaction.claimOwnership`).
   await runner.query(
     `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "first_requested_at",
        "last_requested_at")
      SELECT $1, address, $2, now(), now() FROM unnest($3::text[]) AS address ORDER BY address
      ON CONFLICT ("blockchain", "address") DO UPDATE SET "last_requested_at" = now()`,
-    [blockchain, walletAccountId, sorted],
-  );
-  // The first account to ask for an address owns it for good (`btc_address_owner`): the row is never replaced, and
-  // the sync service's expiry of the watch row leaves it.
-  await runner.query(
-    `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id")
-     SELECT $1, address, $2 FROM unnest($3::text[]) AS address ORDER BY address
-     ON CONFLICT ("blockchain", "address") DO NOTHING`,
     [blockchain, walletAccountId, sorted],
   );
   // A request that expired (by its own last request: `REQUESTED_ADDRESSES_WINDOW_DAYS`, or

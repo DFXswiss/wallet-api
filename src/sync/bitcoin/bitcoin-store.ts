@@ -228,7 +228,10 @@ export class BitcoinStore {
 
   /**
    * Adds derived addresses and moves the descriptor's indexes, in one transaction. An address that wallet-api added
-   * before (without descriptor) is linked to the descriptor; one refused for its long history is synced again.
+   * before (without descriptor) is linked to the descriptor; one refused for its long history is synced again. An
+   * address another wallet account owns (`btc_address_owner`) is neither added nor linked: a descriptor proves no
+   * control of its keys, so registering another wallet's public descriptor must not take over addresses that wallet
+   * spends from already.
    */
   async addDerived(descriptorId: string, rows: readonly NewWatchedAddress[], next: [number, number]): Promise<void> {
     await this.db.transaction(async (tx) => {
@@ -236,7 +239,10 @@ export class BitcoinStore {
         await tx.query(
           `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
              "derivation_index", "scripthash")
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           SELECT $1::text, $2::text, $3::uuid, $4::uuid, $5::smallint, $6::integer, $7::text
+           WHERE NOT EXISTS (
+             SELECT 1 FROM "btc_address_owner" o
+             WHERE o."blockchain" = $1::text AND o."address" = $2::text AND o."wallet_account_id" IS DISTINCT FROM $3::uuid)
            ON CONFLICT ("blockchain", "address") DO UPDATE SET "descriptor_id" = $4, "chain" = $5,
              "derivation_index" = $6, "scripthash" = $7,
              "wallet_account_id" = COALESCE("btc_watched_address"."wallet_account_id", $3),

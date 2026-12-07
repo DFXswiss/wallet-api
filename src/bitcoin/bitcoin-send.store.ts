@@ -123,6 +123,40 @@ async function countLivePrepares(runner: Runner, walletAccountId: string): Promi
   return Number(row.count);
 }
 
+/**
+ * The addresses of `addresses` the wallet account may not spend from, read on `runner`. An address with an owner
+ * (`btc_address_owner`) belongs to that account only; an address derived from a registered descriptor belongs to the
+ * account of that descriptor only. When both name an account, they must name the same one: a descriptor of one account
+ * that derives an address another account owns makes the address nobody's (neither may spend from it). An address with
+ * neither belongs to no account yet: an account that asked the sync service to watch it (`btc_address_request`) may
+ * spend from it, and its first prepare that passes makes it the owner ({@link SpendTransaction.claimOwnership}). An
+ * address nobody asked for and nobody owns belongs to none. Ownership is durable: it survives the sync service's
+ * expiry of the watch row.
+ */
+async function foreignAddressesOn(
+  runner: Runner,
+  blockchain: string,
+  walletAccountId: string,
+  addresses: readonly string[],
+): Promise<string[]> {
+  const rows: { address: string }[] = await runner.query(
+    `SELECT a."address" FROM unnest($2::text[]) AS a("address")
+     LEFT JOIN "btc_watched_address" w ON w."blockchain" = $1 AND w."address" = a."address"
+     LEFT JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
+     LEFT JOIN "btc_address_owner" o ON o."blockchain" = $1 AND o."address" = a."address"
+     WHERE NOT COALESCE(
+       (o."wallet_account_id" IS NULL OR o."wallet_account_id" = $3::uuid)
+       AND (w."descriptor_id" IS NULL OR d."wallet_account_id" = $3::uuid)
+       AND (o."wallet_account_id" = $3::uuid OR w."descriptor_id" IS NOT NULL OR EXISTS (
+         SELECT 1 FROM "btc_address_request" r
+         WHERE r."blockchain" = $1 AND r."wallet_account_id" = $3::uuid AND r."address" = a."address")),
+       false)
+     ORDER BY a."address"`,
+    [blockchain, addresses, walletAccountId],
+  );
+  return rows.map((row) => row.address);
+}
+
 /** The work done under the spend lock of a blockchain, in one database transaction. */
 export class SpendTransaction {
   constructor(
@@ -185,6 +219,22 @@ export class SpendTransaction {
 
   sweepExpired(): Promise<void> {
     return deleteExpiredPrepares(this.runner);
+  }
+
+  /**
+   * Makes the wallet account the owner of the addresses that have none (`btc_address_owner`), in address order, and
+   * answers whether the account may spend from all of them now ({@link foreignAddressesOn}, read again inside this
+   * transaction). Prepare calls it for the addresses of the inputs it reserves, just before it stores the payment, so
+   * only a prepare that passes claims an address, and a refusal rolls the claim back with the rest of the transaction.
+   */
+  async claimOwnership(walletAccountId: string, addresses: readonly string[]): Promise<boolean> {
+    await this.runner.query(
+      `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id")
+       SELECT $1, address, $2 FROM unnest($3::text[]) AS address ORDER BY address
+       ON CONFLICT ("blockchain", "address") DO NOTHING`,
+      [this.blockchain, walletAccountId, [...addresses].sort()],
+    );
+    return (await foreignAddressesOn(this.runner, this.blockchain, walletAccountId, addresses)).length === 0;
   }
 
   async insertPrepared(payment: NewPrepared): Promise<PreparedRecord> {
@@ -380,25 +430,9 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  /**
-   * The addresses of `addresses` the wallet account may not spend from. An address derived from a registered
-   * descriptor belongs to the account of that descriptor, whoever asked for it first. Any other address belongs to the
-   * account that asked the sync service to watch it first (`btc_address_owner`). That ownership is durable: it
-   * survives the sync service's expiry of the watch row, so an account that asks for the address after the expiry does
-   * not become its owner. An address no account asked for belongs to none.
-   */
-  async foreignAddresses(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<string[]> {
-    const rows: { address: string }[] = await this.dataSource.query(
-      `SELECT a."address" FROM unnest($2::text[]) AS a("address")
-       LEFT JOIN "btc_watched_address" w ON w."blockchain" = $1 AND w."address" = a."address"
-       LEFT JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
-       LEFT JOIN "btc_address_owner" o ON o."blockchain" = $1 AND o."address" = a."address"
-       WHERE CASE WHEN w."descriptor_id" IS NOT NULL THEN d."wallet_account_id" ELSE o."wallet_account_id" END
-             IS DISTINCT FROM $3::uuid
-       ORDER BY a."address"`,
-      [blockchain, addresses, walletAccountId],
-    );
-    return rows.map((row) => row.address);
+  /** The addresses of `addresses` the wallet account may not spend from ({@link foreignAddressesOn}). */
+  foreignAddresses(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<string[]> {
+    return foreignAddressesOn(this.dataSource, blockchain, walletAccountId, addresses);
   }
 
   /** The outgoing transaction of the account's prepared payment. */

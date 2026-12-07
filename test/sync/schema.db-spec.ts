@@ -1,6 +1,7 @@
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { JobStateStore } from '../../src/sync/job-state.store';
+import { fixtureAccountKeySql } from './support/chain-fixtures';
 import { freshSchema, syncDatabase } from './support/database';
 
 /** Runs `sql` as `role` in a transaction that is rolled back; answers the error message or 'ok'. */
@@ -121,7 +122,8 @@ describe('sync schema and database roles', () => {
     );
     expect(await asRole(source, SYNC_ROLE, `DELETE FROM "btc_address_request"`)).toBe('ok');
 
-    // The owner of an address: wallet-api records the first requester once, nobody changes or deletes it.
+    // The owner of an address: wallet-api records the account of the first prepare that spends from it, once; nobody
+    // changes or deletes it.
     const insertOwner = `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id")
       VALUES ('BitcoinRegtest', 'bcrt1qowned', '00000000-0000-4000-8000-0000000000e1')`;
     expect(await asRole(source, API_ROLE, insertOwner)).toBe('ok');
@@ -211,7 +213,70 @@ describe('sync schema and database roles', () => {
     }
   });
 
+  it('settles the addresses whose owner and descriptor name different accounts', async () => {
+    await source.undoLastMigration();
+    expect(
+      await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'AddressOwnerDescriptorConflict%'`),
+    ).toEqual([]);
+    const [first, second] = ['00000000-0000-4000-8000-0000000000e4', '00000000-0000-4000-8000-0000000000e5'];
+    await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [first, second]);
+    const descriptor = async (account: string, key: string, created: string) =>
+      (
+        await source.query(
+          `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key",
+             "created_at")
+           VALUES ('BitcoinRegtest', $1, $2, ${fixtureAccountKeySql('$2')}, $3) RETURNING "id"`,
+          [account, `wpkh([00000000/84h/1h/0h]${key}/<0;1>/*)`, created],
+        )
+      )[0].id as string;
+    // `second` registered a descriptor on 2026-11-10, `first` one on 2026-11-20.
+    const late = await descriptor(second, 'tpublate', '2026-11-10T00:00:00Z');
+    const own = await descriptor(first, 'tpubown', '2026-11-20T00:00:00Z');
+    const rows: Array<[string, string, string, string, string]> = [
+      // Owned by `first` since before `second` registered (the watch row was added again for `second` after an
+      // expiry): unlinked, stays `first`'s.
+      ['older-owner', second, late, first, '2026-11-01T00:00:00Z'],
+      // `first` asked for it (the watch row names it) before the descriptor of `second` derived it: unlinked.
+      ['requested-first', first, late, first, '2026-11-15T00:00:00Z'],
+      // Derived for `first` before `second` asked for it: `second`'s owner row goes, the address stays `first`'s.
+      ['derived-first', first, own, second, '2026-11-25T00:00:00Z'],
+      // Owner and descriptor agree: untouched.
+      ['agreed', first, own, first, '2026-11-25T00:00:00Z'],
+    ];
+    for (const [address, watcher, descriptorId, ownerAccount, owned] of rows) {
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
+           "derivation_index")
+         VALUES ('BitcoinRegtest', $1, $2, $3, 0, $4)`,
+        [address, watcher, descriptorId, rows.findIndex((row) => row[0] === address)],
+      );
+      await source.query(
+        `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id", "created_at")
+         VALUES ('BitcoinRegtest', $1, $2, $3)`,
+        [address, ownerAccount, owned],
+      );
+    }
+    await source.runMigrations();
+    expect(
+      await source.query(
+        `SELECT w."address", w."descriptor_id", w."chain", w."derivation_index", o."wallet_account_id" AS "owner"
+         FROM "btc_watched_address" w
+         LEFT JOIN "btc_address_owner" o ON o."blockchain" = w."blockchain" AND o."address" = w."address"
+         ORDER BY w."address"`,
+      ),
+    ).toEqual([
+      { address: 'agreed', descriptor_id: own, chain: 0, derivation_index: 3, owner: first },
+      { address: 'derived-first', descriptor_id: own, chain: 0, derivation_index: 2, owner: null },
+      { address: 'older-owner', descriptor_id: null, chain: null, derivation_index: null, owner: first },
+      { address: 'requested-first', descriptor_id: null, chain: null, derivation_index: null, owner: first },
+    ]);
+    await source.query(`DELETE FROM "btc_watched_address"`);
+    await source.query(`DELETE FROM "btc_wallet_descriptor"`);
+    await source.query(`DELETE FROM "wallet_account" WHERE "id" = ANY($1::uuid[])`, [[first, second]]);
+  });
+
   it('carries the requests of the addresses watched before over to btc_address_request', async () => {
+    await source.undoLastMigration();
     await source.undoLastMigration();
     expect(await source.query(`SELECT to_regclass('btc_address_request') AS t`)).toEqual([{ t: null }]);
     const account = '00000000-0000-4000-8000-0000000000e2';

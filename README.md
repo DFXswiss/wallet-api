@@ -639,16 +639,34 @@ txid nor the outputs depend on it.
 
 Prepare reads only the database, which the sync service fills (docs/sync-migration-plan.md, 1.5): the unspent outputs
 of the addresses (`btc_utxo`), their previous transactions (`btc_transaction`), and, for `feeRate`, the fee estimates
-(`btc_fee_estimate`). It adds every address and `changeAddress` to the addresses the sync service watches. Then each
-of `addresses` must belong to the wallet account, else 403 `AddressNotOwned` and nothing is reserved: an address
-derived from a registered descriptor (`POST descriptor`) belongs to the account of that descriptor, whoever asked for
-it first; any other address belongs to the account that first asked the sync service to watch it (`account`,
-`balance-history`, or `prepare`). An address nobody asked for before therefore becomes the requesting account's. This
-ownership is durable: it survives the sync service's expiry of the address, so an account that asks for it later does
-not become its owner. The 403 tells the caller that another account owns the address; `account` and
-`balance-history` do not tell it. The passkey app registers no descriptor yet and sends its receive addresses, which
-it asks `account` about before it shows or spends them. It answers
-409 `AccountSyncPending` while one of `addresses` is not synced yet (new, not synced since the wallet account first
+(`btc_fee_estimate`). It adds every address and `changeAddress` to the addresses the sync service watches. Then the
+wallet account must be allowed to spend from each of `addresses`:
+
+- An address with an owner (`btc_address_owner`) is its owner's only. The owner is the account of the first prepare
+  that passed with an input of that address; asking for an address (`account`, `balance-history`, or `prepare`),
+  naming it as `changeAddress`, or naming it in a prepare that is refused makes no account its owner. Ownership is
+  durable: it survives the sync service's expiry of the address.
+- An address derived from a registered descriptor (`POST descriptor`) is the descriptor's account's only. The sync
+  service does not derive or link an address that another account owns into a descriptor, so registering another
+  wallet's public descriptor does not take over the addresses that wallet spends from; if owner and descriptor ever
+  name different accounts, neither may spend from the address.
+- An address with neither may be spent from by every account that asked for it; its first prepare that passes makes
+  that account the owner (inside the database transaction that stores the payment, so a refused prepare claims
+  nothing).
+
+An address the account may not spend from is answered exactly like an address that is not synced yet: 409
+`AccountSyncPending` with `Retry-After`, after the same reads, and nothing is reserved. So prepare does not tell
+whether another wallet account owns an address on the first request, just as `account` and `balance-history` do not.
+What remains without a proof of key possession: once the sync service has synced an unclaimed address for the caller,
+prepare goes on to the coin selection (201, or 422 `InsufficientFunds` without outputs), while an address another
+account may spend from stays refused with 409, so a caller that waits for one sync pass can still tell the two apart;
+and the first account whose prepare passes with an output of an unclaimed address becomes its owner, also without the
+key (it reserves the outputs for the life of the prepared payment, it cannot sign them); a descriptor registered by
+another account takes the addresses no account has spent from yet. Real spending rights need a proof of key possession (a signature
+over a challenge of this service by the address or descriptor key), which needs support of the device and is not
+part of this service yet. The passkey app registers no descriptor yet and sends its receive addresses, which it asks
+`account` about before it shows or spends them, so its own first prepare claims them. It answers 409
+`AccountSyncPending` while one of `addresses` is not synced yet (new, not synced since the wallet account first
 asked for it, being synced again after a reorg, or failed last time), and 503 `ChainSyncStale` while the sync service has no chain tip of the last 60 seconds or its Electrum
 index is more than 2 blocks behind its node; both carry `Retry-After: 5`. Outputs that an unconfirmed transaction
 spends are not used, and neither are the inputs of an unexpired, unsubmitted prepared payment or of a submitted
@@ -703,10 +721,10 @@ Errors:
 - 400 `FeeRateChoiceInvalid`: none or both of `feeRate` and `feeRateSatPerVb`, a `feeRate` other than `fast`,
   `normal`, `slow` (for example `"instant"`), or a `feeRateSatPerVb` that is not an integer from 1 to 1000 (for
   example `0`, `1001`, `1.5`).
-- 403 `AddressNotOwned`: one of `addresses` belongs to another wallet account (or to none).
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
-- 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet, or a stored previous transaction
-  does not match its output.
+- 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet or the wallet account may not
+  spend from it (see above; prepare no longer answers 403 `AddressNotOwned`), or a stored previous transaction does
+  not match its output.
 - 409 `TooManyAddresses`: as for `account` (prepare asks the sync service to watch its addresses as well).
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`, `PsbtTooLarge` (the
