@@ -522,7 +522,9 @@ every merge (CONTRIBUTING.md).
 - `npm run test:sync` runs them together with the database tests (`*.db-spec.ts`, the proof of the grants) and
   requires 100 % coverage of `src/sync/`, `src/database/`, the sync migrations, the endpoint side of sending
   (`src/bitcoin/bitcoin-send.*`, tests in `test/send/`, as the role `wallet_api`), the database read routes
-  (`src/bitcoin/chain/`, tests in `test/chain/`), and the price routes (`src/prices/`). It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
+  (`src/bitcoin/chain/`, tests in `test/chain/`), the price routes (`src/prices/`), the receipts of chain transactions
+  (`src/receipts/`, `src/bitcoin/receipt/`, tests in `test/receipts/`), and the wallet feature switches
+  (`src/config/wallet-features.ts`, `src/config/wallet-feature.guard.ts`, `test/wallet-features.spec.ts`). It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
   superuser:
 
