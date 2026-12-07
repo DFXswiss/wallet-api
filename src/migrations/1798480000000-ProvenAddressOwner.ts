@@ -16,6 +16,10 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  * has proved control of the key, a descriptor has not, and the owner decides: such an address is unlinked from a
  * descriptor of another account, so the derived addresses of that descriptor no longer list it.
  *
+ * Deploy condition: every API container of an earlier image is stopped before this runs, since such a container
+ * still writes owner rows of the old rule, and the new code keeps them for good (docs/sync-service.md). After an
+ * overlap, the first statement below is run once more; it removes only unproven rows.
+ *
  * There is nothing to restore on the way down.
  */
 export class ProvenAddressOwner1798480000000 implements MigrationInterface {

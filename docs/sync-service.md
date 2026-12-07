@@ -48,6 +48,16 @@ descriptor of another account that derives the address: prepare, `account`, and 
 address as no address of that descriptor, also while its row stays linked (an owner whose signed submit came after the
 gap extension linked the address; wallet-api cannot unlink a row).
 
+**Deploy condition of `ProvenAddressOwner1798480000000`.** The migration runs once, when the first container of the new
+image starts (`docker/entrypoint.sh`, before the API listens). Every API container of an earlier image must be stopped
+before it runs, and none may serve requests afterwards: replace the API container, with no overlap of an old and a new
+instance. An old container still writes an owner row for every address that `account`, `balance-history`, or
+`prepare` names first, and the new code treats such a row as an owner like any other, for good: a squat written in that
+window locks the key holder out of prepare until the row is removed by hand, and an address an account only asked for
+in that window is that account's. If old and new containers did overlap, run the first statement of the migration (the
+`DELETE` of the owner rows that no `broadcast` or `confirmed` transaction of their account backs) once more after the
+last old container stopped; it removes only unproven rows, so running it again is safe.
+
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the
 migrations with `MIGRATION_DATABASE_URL` (the schema owner) when it is set, so the API itself can run as `wallet_api`.

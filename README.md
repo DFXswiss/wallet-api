@@ -649,7 +649,10 @@ wallet account must be allowed to spend from each of `addresses`:
   the address. The owner decides also when a descriptor of another account derives the address, since a descriptor
   proves no control of its keys: such an address is no address of that descriptor for prepare, nor for `account` and
   `balance-history` of the descriptor's account (they leave it out of the descriptor's addresses, and a request of it
-  is answered like any address the account asks for first).
+  is answered like any address the account asks for first). The owner rows of the earlier rule (the first account
+  that asked) are removed once by the migration `ProvenAddressOwner1798480000000`, unless a transaction of that
+  account from the address was broadcast; all API containers of the earlier image must be stopped before it runs (deploy
+  condition and what happens otherwise: docs/sync-service.md).
 - An address without owner that a registered descriptor (`POST descriptor`) derives is the descriptor's account's
   only. The sync service does not derive or link an address that another account owns into a descriptor, so
   registering another wallet's public descriptor does not take over the addresses that wallet has spent from.
