@@ -38,7 +38,10 @@ export const SPARK_FAILURE_MEMORY_MS = 2 * SPARK_REOPEN_MAX_MS;
  * or send work (at least two sync intervals, so it is synced and claims at least once).
  */
 export const SPARK_WALLET_IDLE_MS = 2 * 60_000;
-/** While accounts wait for an instance, no wallet keeps its instance longer than this, also with work going on. */
+/**
+ * While accounts wait for an instance, no wallet keeps its instance longer than this, also with work going on; only a
+ * prepared package that is not yet published or expired holds it longer (see `endLeases`).
+ */
 export const SPARK_WALLET_LEASE_MS = 5 * 60_000;
 
 /** How long a wallet waits before it is opened again after `failures` failed opens in a row. */
@@ -155,8 +158,10 @@ type Wallet = {
   backfillOffset: number | null;
   /** When the wallet was opened: its lease (SPARK_WALLET_LEASE_MS) runs from here. */
   openedAt: number;
-  /** Until when the wallet keeps its instance while others wait, without work: idle time or a send to be signed. */
+  /** Until when the wallet keeps its instance while others wait, without work (idle time after its last work). */
   heldUntil: number;
+  /** The packages this open prepared and has not published yet (send id -> when the package expires). */
+  packages: Map<string, number>;
 };
 
 export type SparkWalletsDependencies = {
@@ -183,7 +188,8 @@ export type SparkWalletsDependencies = {
  *
  * An instance is a lease, not held for the life of a session: while accounts wait for one, the wallets whose lease is
  * over are closed (see `endLeases`) and their accounts wait again, behind those that waited before them. So live
- * sessions of other accounts cannot keep a wallet closed for longer than about SPARK_WALLET_LEASE_MS.
+ * sessions of other accounts cannot keep a wallet closed for longer than about SPARK_WALLET_LEASE_MS (plus one package
+ * lifetime while a prepared package is pending).
  */
 export class SparkWallets {
   private readonly wallets = new Map<string, Wallet>();
@@ -313,16 +319,21 @@ export class SparkWallets {
   /**
    * Frees instances for `waiting` accounts that found none: closes as many open wallets whose lease is over as are
    * needed beyond the wallets that are closing already, those open longest first. A lease is over once the wallet has
-   * had no work queued or running since `heldUntil` (a sync does not count: it runs for every open wallet), or once it
-   * has been open for the longest lease, then also with work going on. The close waits for the work that runs; queued
-   * work does not run and stays in its table for the next open. The account is due again in the next run and waits
-   * behind the accounts that waited before it.
+   * had no work queued or running since `heldUntil` (a sync does not extend `heldUntil`, but one that is queued or
+   * running postpones the close), or once it has been open for the longest lease, then also with work going on. Never
+   * while a package the wallet prepared is unpublished and unexpired: the device may still sign it, and only the open
+   * wallet publishes it (`requests` starts no prepare once the lease is over while others wait, so this holds a wallet
+   * at most a package lifetime past its lease). The close waits for the work that runs; queued work does not run and
+   * stays in its table for the next open. The account is due again in the next run and waits behind the accounts that
+   * waited before it.
    */
   private endLeases(waiting: number, now: number): void {
     const closing = [...this.wallets.values()].filter((wallet) => wallet.state === 'closing').length;
     const over = this.openWallets()
       .filter(
-        (wallet) => now - wallet.openedAt >= this.leaseMs || (wallet.queued.size === 0 && now >= wallet.heldUntil),
+        (wallet) =>
+          ![...wallet.packages.values()].some((expiresAt) => expiresAt > now) &&
+          (now - wallet.openedAt >= this.leaseMs || (wallet.queued.size === 0 && now >= wallet.heldUntil)),
       )
       .sort((a, b) => a.openedAt - b.openedAt);
     for (const wallet of over.slice(0, Math.max(0, waiting - closing))) {
@@ -342,6 +353,7 @@ export class SparkWallets {
       backfillOffset: 0,
       openedAt: 0,
       heldUntil: 0,
+      packages: new Map(),
     };
     this.wallets.set(wallet.accountId, wallet);
     wallet.tail = this.opens
@@ -575,8 +587,10 @@ export class SparkWallets {
   }
 
   /**
-   * Queues the open receive and send requests of the open wallets. Each holds its wallet for the idle time; a prepared
-   * send for the package lifetime, so the wallet is still open to publish it once the device has signed.
+   * Queues the open receive and send requests of the open wallets. Each holds its wallet for the idle time; a package
+   * that was prepared holds it until it is published or expires (`endLeases`), so the wallet is still open to publish
+   * it once the device has signed. While accounts wait for an instance, a wallet whose lease is over starts no prepare:
+   * the send stays requested for the next open.
    */
   async requests(): Promise<void> {
     const wallets = new Map(this.openWallets().map((wallet) => [wallet.accountId, wallet]));
@@ -584,6 +598,8 @@ export class SparkWallets {
     if (accounts.length === 0) {
       return;
     }
+    const now = this.now();
+    const leaseOver = (wallet: Wallet) => this.waitingSince.size > 0 && now - wallet.openedAt >= this.leaseMs;
     for (const request of await this.deps.store.openReceives(accounts)) {
       this.enqueue(
         wallets.get(request.accountId) as Wallet,
@@ -594,13 +610,20 @@ export class SparkWallets {
       );
     }
     for (const request of await this.deps.store.openSends(accounts)) {
+      const wallet = wallets.get(request.accountId) as Wallet;
       const prepare = request.status === 'requested';
+      if (prepare && leaseOver(wallet)) {
+        continue;
+      }
       this.enqueue(
-        wallets.get(request.accountId) as Wallet,
+        wallet,
         `send:${request.id}:${request.status}`,
         { job: 'send', jobRef: request.id },
-        prepare ? Math.max(this.idleMs, this.deps.config.packageLifetimeMs) : this.idleMs,
-        (sdk) => (prepare ? this.prepare(request, sdk) : this.publish(request, sdk)),
+        this.idleMs,
+        (sdk) =>
+          prepare
+            ? this.prepare(wallet, request, sdk)
+            : this.publish(request, sdk).finally(() => wallet.packages.delete(request.id)),
       );
     }
   }
@@ -622,21 +645,24 @@ export class SparkWallets {
     }
   }
 
-  private async prepare(request: SendRequest, sdk: SdkInstance): Promise<void> {
+  private async prepare(wallet: Wallet, request: SendRequest, sdk: SdkInstance): Promise<void> {
     try {
       const prepareResponse = await sdk.prepareSendPayment({
         paymentRequest: { type: 'input', input: request.destination },
         ...(request.amountSats !== null ? { amount: BigInt(request.amountSats) } : {}),
       });
       const unsigned = await sdk.buildUnsignedTransferPackage({ prepareResponse });
+      const expiresAt = this.now() + this.deps.config.packageLifetimeMs;
       await this.deps.store.prepareSend(request.id, {
         package: encodeSparkValue(unsigned),
         amountSat: unsigned.amountSat ?? null,
         feeSat: unsigned.feeSat ?? null,
         target: encodeSparkValue(unsigned.target),
         paymentId: transferId(unsigned),
-        expiresAt: new Date(this.now() + this.deps.config.packageLifetimeMs),
+        expiresAt: new Date(expiresAt),
       });
+      // Only a stored package holds the wallet (`endLeases`); a failed prepare holds it no longer than other work.
+      wallet.packages.set(request.id, expiresAt);
     } catch (error) {
       await this.deps.store.failSend(request.id, sparkErrorCode(error));
     }

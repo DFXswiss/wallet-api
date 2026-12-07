@@ -783,33 +783,109 @@ describe('SparkWallets instance leases', () => {
     expect(runs).toBeLessThanOrEqual(LEASE_RUNS);
   });
 
-  it('keeps a wallet whose prepared send waits for its signature past the idle time, at most for the lease', async () => {
-    const { wallets, sessions, store, run } = pool(2, 1);
+  /** Runs of `spark.sessions` within the package lifetime (5 min). */
+  const PACKAGE_RUNS = 60;
+
+  /** A send table for the holder: prepared and published sends leave the open sends, like in the database. */
+  function sendTable(context: ReturnType<typeof pool>) {
+    const open: SendRequest[] = [];
+    const { store } = context;
+    store.openSends.mockImplementation(async (accounts: string[]) =>
+      open.filter((request) => accounts.includes(request.accountId)),
+    );
+    const remove = (id: string) => open.splice(0, open.length, ...open.filter((request) => request.id !== id));
+    store.prepareSend.mockImplementation(async (id: string) => remove(id));
+    store.publishedSend.mockImplementation(async (id: string) => remove(id));
+    const request = (id: string, accountId: string): SendRequest => ({
+      id,
+      accountId,
+      destination: 'spark1x',
+      amountSats: 1000,
+      status: 'requested',
+      package: null,
+      signature: null,
+    });
+    const signed = (id: string, accountId: string): SendRequest => ({
+      ...request(id, accountId),
+      status: 'signed',
+      package: { type: 'transfer', prepareTransfer: { challenge: { $bytes: '01' } } },
+      signature: { type: 'transfer' },
+    });
+    return { open, request, signed };
+  }
+
+  // Review of #82: the lease ended while a prepared package waited for its signature, so a send the device signed in
+  // time expired unpublished.
+  it('publishes a send the device signs after the lease ran out but before its package expires', async () => {
+    const context = pool(2, 1);
+    const { wallets, sessions, store, run } = context;
     const [holder, victim] = sessions.map((session) => session.accountId);
+    const sends = sendTable(context);
     await run();
-    expect(wallets.openAccounts).toEqual([holder]);
     let runs = 0;
+    let holderOpenWhenSigned = false;
     while (!wallets.openAccounts.includes(victim) && runs < 720) {
       runs++;
-      // After 100 s the holder prepares a send: the device has the package lifetime (5 min) to sign it.
+      // After 100 s the holder prepares a send; the device signs it after 325 s, past the lease, within the lifetime.
       if (runs === 20) {
-        store.openSends.mockResolvedValueOnce([
-          {
-            id: 's1',
-            accountId: holder,
-            destination: 'spark1x',
-            amountSats: 1000,
-            status: 'requested',
-            package: null,
-            signature: null,
-          },
-        ]);
+        sends.open.push(sends.request('s1', holder));
+      }
+      if (runs === 65) {
+        holderOpenWhenSigned = wallets.openAccounts.includes(holder);
+        sends.open.push(sends.signed('s1', holder));
       }
       await run();
     }
+    expect(holderOpenWhenSigned).toBe(true);
     expect(store.prepareSend).toHaveBeenCalledTimes(1);
-    expect(runs).toBeGreaterThan(IDLE_RUNS);
-    expect(runs).toBeLessThanOrEqual(LEASE_RUNS);
+    expect(store.publishedSend).toHaveBeenCalledWith('s1', 'sent');
+    // Once published, nothing holds the wallet past its lease: the waiting account opens in the next runs.
+    expect(runs).toBeGreaterThan(65);
+    expect(runs).toBeLessThanOrEqual(65 + 2);
+  });
+
+  it('holds a wallet with an unsigned package until it expires, and starts no prepare once its lease is over', async () => {
+    const context = pool(2, 1);
+    const { wallets, sessions, store, run } = context;
+    const [holder, victim] = sessions.map((session) => session.accountId);
+    const sends = sendTable(context);
+    await run();
+    let runs = 0;
+    while (!wallets.openAccounts.includes(victim) && runs < 720) {
+      runs++;
+      if (runs === 20) {
+        sends.open.push(sends.request('s1', holder));
+      }
+      // A second send arrives after the lease ran out, while the victim waits: it stays requested.
+      if (runs === LEASE_RUNS + 3) {
+        sends.open.push(sends.request('s2', holder));
+      }
+      await run();
+    }
+    expect(store.prepareSend.mock.calls.map((call) => call[0])).toEqual(['s1']);
+    expect(sends.open.map((request) => request.id)).toEqual(['s2']);
+    expect(runs).toBeGreaterThan(20 + PACKAGE_RUNS - 2);
+    expect(runs).toBeLessThanOrEqual(20 + PACKAGE_RUNS + 2);
+  });
+
+  it('holds a wallet whose prepare failed only for the idle time', async () => {
+    const context = pool(2, 1);
+    const { wallets, sessions, store, sdks, run } = context;
+    const [holder, victim] = sessions.map((session) => session.accountId);
+    const sends = sendTable(context);
+    await run();
+    sdks.get(identity(0))?.prepareSendPayment.mockRejectedValueOnce(new Error('Insufficient funds'));
+    store.failSend.mockImplementation(async () => sends.open.splice(0, sends.open.length));
+    let runs = 0;
+    while (!wallets.openAccounts.includes(victim) && runs < 720) {
+      runs++;
+      if (runs === 5) {
+        sends.open.push(sends.request('s1', holder));
+      }
+      await run();
+    }
+    expect(store.failSend).toHaveBeenCalledWith('s1', 'insufficient-funds');
+    expect(runs).toBeLessThanOrEqual(5 + IDLE_RUNS);
   });
 
   it('closes a wallet whose work does not end at the end of its lease, once the running work is done', async () => {

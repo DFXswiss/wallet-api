@@ -269,11 +269,15 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
 - **Leases.** An instance is a lease, not held for the life of a session. While accounts wait for one, open wallets
   whose lease is over are closed (as many as the waiting need, those open longest first) and their accounts wait again,
   behind those that waited before them. A lease is over when the wallet has had no receive or send work for 2 minutes
-  (at least two sync intervals; a sync does not count) or, after preparing a send, for the package lifetime; and in any
-  case after 5 minutes open, then also with work going on: the close waits for the work that runs, and queued requests
-  stay in their tables for the next open. An account that starts to wait gets an instance once the accounts that waited
-  before it have theirs: while no more accounts wait than `SPARK_MAX_OPEN_WALLETS`, within about 5 minutes plus two
-  runs of `spark.sessions`, however long the other sessions stay live. Without accounts waiting, nothing is closed early.
+  (at least two sync intervals; a sync does not extend the hold, but one that is queued or running postpones the idle
+  close), and in any case after 5 minutes open, then also with work going on: the close waits for the work that runs,
+  and queued requests stay in their tables for the next open. A package the wallet prepared holds it until it is
+  published or expires, also past the 5 minutes, so a send the device signs in time is published; once the lease is
+  over and accounts wait, the wallet starts no further prepare (the send stays requested for the next open). An account
+  that starts to wait gets an instance once the accounts that waited before it have theirs: while no more accounts wait
+  than `SPARK_MAX_OPEN_WALLETS`, within about 5 minutes plus two runs of `spark.sessions`, or up to one package lifetime
+  (`SPARK_PACKAGE_LIFETIME_SECONDS`) longer while a prepared package is pending, however long the other sessions stay
+  live. Without accounts waiting, nothing is closed early.
 - **One instance per identity.** A session on an identity whose wallet another account holds (opening, open or
   closing), or that an earlier session of the same run took, is not opened (wallet state `failed`, `identity-in-use`);
   wallet-api already allows only one open session per identity and binds it with a proof of the identity key. Such a
