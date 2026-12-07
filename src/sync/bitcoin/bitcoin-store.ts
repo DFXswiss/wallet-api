@@ -394,10 +394,11 @@ export class BitcoinStore {
 
   /**
    * Addresses on probation, at most `limit`: never synced, or failed and out of their quarantine. Derived addresses of
-   * descriptors first, then the ones that never failed, then the requested ones in turns of the accounts that asked for
-   * them: every account's oldest request first, then every account's second, and so on, each turn the oldest request
-   * first (`first_requested_at`, which a renewed request keeps). So asking again moves nothing ahead, and an account's
-   * first address waits at most for one address of every other account, however many addresses they asked for. An
+   * descriptors first (not bounded across accounts), then the requested ones: those that never failed before those that
+   * did, and within each, in turns of the accounts that asked for them: every account's oldest request first, then
+   * every account's second, and so on, each turn the oldest request first (`first_requested_at`, which a renewed request
+   * keeps). So asking again moves nothing ahead, and after the derived addresses an account's first address waits for at
+   * most one address of every other account with an older first request, however many addresses they asked for. An
    * address several accounts asked for takes its earliest turn; one without a request is a turn of its own. An address
    * refused as no address of this network (`error` without scripthash) is not tried again; it stays visible as an error.
    */

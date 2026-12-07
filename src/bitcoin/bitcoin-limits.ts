@@ -68,9 +68,13 @@ export const REQUESTED_ADDRESSES_WINDOW_DAYS = 30;
  * this number. An account with no waiting request is not refused by it, so a flood cannot lock it out: it can add one
  * more request (up to `MAX_WALLET_ADDRESSES` addresses) at the cap. The check refuses only new addresses: requests
  * admitted before stay waiting, up to `MAX_REQUESTED_ADDRESSES_PER_ACCOUNT` per account. Accounts can be registered
- * freely, so the total is not bounded. What bounds an account's wait is the order on probation: one address
- * per account and turn (`BitcoinStore.probationAddresses`), so its first address waits about ceil((A + 1) / 20) passes
- * of the sync service, A being the accounts with an older request waiting, however many addresses they asked for. A
+ * freely, so the total is not bounded. The order on probation (`BitcoinStore.probationAddresses`) decides the wait of
+ * an account's first address: the derived addresses of descriptors on probation are read first, and they are not
+ * bounded across accounts (each account may register descriptors, each with its gap limit); then the requested
+ * addresses that never failed, one per account and turn, so the address waits for at most one address of every other
+ * account with an older first request, however many addresses they asked for. With 20 reads per pass and no read
+ * timing out (a timeout ends the pass), that is about ceil((D + A + 1) / 20) passes, D being the derived addresses on
+ * probation and A the accounts with an older request waiting. A
  * request counts by its own time and the address's last sync only, never by the current state of the address's row (in
  * error, for example), whether or not someone else watches the address, so the refusal does not tell. An address that
  * keeps failing counts until its request is older than the window.
