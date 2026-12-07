@@ -382,7 +382,13 @@ describe('prepare from the database', () => {
     };
     const pending = {
       status: 409,
-      body: { statusCode: 409, code: 'AccountSyncPending', message: 'AccountSyncPending' },
+      body: {
+        statusCode: 409,
+        code: 'AccountSyncPending',
+        message: 'AccountSyncPending',
+        userMessage: WALLET_ERROR_CATALOG.AccountSyncPending.userMessage,
+        retryable: true,
+      },
     };
     for (const addresses of [[RECEIVE], [CHANGE, RECEIVE]]) {
       expect(await refusal(OTHER_ACCOUNT, addresses)).toEqual(pending);

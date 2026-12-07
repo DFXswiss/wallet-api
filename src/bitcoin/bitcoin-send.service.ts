@@ -524,10 +524,7 @@ export class BitcoinSendService {
       // of each input address, so the addresses without owner become its own. Nothing else claims an address. This is
       // not a proof that the account holds the key: a copy of a transaction the key holder signed outside this service
       // passes too when prepare builds the same txid (README, `POST prepare`, "What remains").
-      await spend.claimOwnership(
-        walletAccountId,
-        locked.inputs.map((input) => input.address),
-      );
+      await spend.claimOwnership(walletAccountId, locked.inputs.map((input) => input.address));
       const destination = locked.outputs.find((output) => output.kind === 'destination') as BitcoinPreparedOutput;
       return spend.queue({
         blockchain,
