@@ -34,7 +34,8 @@ The device holds the seed, derives an address from that seed, signs the WebAuthn
 payment. It returns the signed payment. For Bitcoin and EVM, submitting that payment belongs in this service.
 
 Spark is merged and switched off by configuration. This service does not read `WALLET_BREEZ_API_KEY`, and the seed
-never reaches this process. Spark is completed rule-conforming: the device signs, but its network traffic (preparing,
+never reaches this process (the one exception: an imported seed as device-made ciphertext, section "Imported seeds").
+Spark is completed rule-conforming: the device signs, but its network traffic (preparing,
 submitting, balance, history) runs through this service and the sync service, not from the device to the Spark
 operators or to Breez. This service may store the Spark address and return destination checks and prices from its
 database. LNURL and Lightning-address lookups go through this service, which answers from its database; only the sync
