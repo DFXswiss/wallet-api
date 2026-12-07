@@ -479,8 +479,9 @@ whoever else watches it; the addresses of its own registered descriptors are not
 `TooManyAddresses` and are not added. The same answer comes when the new addresses would take the requests of all
 accounts of the blockchain waiting for their first sync (made within 24 hours, `syncing` to their account) over 1000,
 and one of them is this wallet account's; a wallet account with no address `syncing` is not refused for it, and
-addresses it was given before stay. The sync service reads the waiting addresses of all accounts in turns, one per
-account and turn, oldest first request first, after the waiting addresses of registered descriptors (addresses that
+addresses it was given before stay. The sync service reads the addresses on probation (never synced, or failed and
+out of quarantine) of all accounts in turns, one per account and turn, oldest first request first, after the addresses
+on probation (never synced, or failed and out of quarantine) of registered descriptors (addresses that
 failed before come after those that never did). An address the wallet no longer asks for leaves the count after 30 days; the sync
 service stops watching an address without descriptor that no account asked for within 30 days if it never had any
 transaction, and within 180 days if it had (so a wallet that comes back within half a year finds its balance at once;

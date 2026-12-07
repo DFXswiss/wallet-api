@@ -227,7 +227,8 @@ export class ChainStore {
    * Asks the sync service to watch the addresses: a new one is added as `pending` for the wallet account; a known one is
    * marked requested again. Answers the addresses the sync service has not synced since the account first asked for
    * them (answered as not synced yet whatever their rows hold), or `undefined` and writes nothing when the new requests would take the wallet
-   * account over `cap` requested addresses of the blockchain. The only write of the account and balance-history routes.
+   * account over `cap` requested addresses of the blockchain or beyond the waiting-request cap (`MAX_WAITING_REQUESTS`;
+   * see `requestWatchedAddresses`). The only write of the account and balance-history routes.
    * The rows are written in address order, so two requests with the same addresses never wait on each other in a
    * circle.
    */

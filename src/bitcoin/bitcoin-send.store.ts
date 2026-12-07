@@ -307,7 +307,8 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
    * wallet account's request of each, then answers the sync status of each as the account sees it: `pending` until
    * the sync service synced the address after the account first asked for it. Answers `undefined` and writes nothing
    * when the addresses the account has not asked for yet would take it over `cap` requested addresses of the
-   * blockchain, under the same lock and count as the read routes (`ChainStore.requestAddresses`). The rows are written
+   * blockchain, or beyond the waiting-request cap (`MAX_WAITING_REQUESTS`), under the same lock and counts as the read
+   * routes (`requestWatchedAddresses`, also used by `ChainStore.requestAddresses`). The rows are written
    * in address order, so overlapping requests cannot deadlock.
    */
   async watch(
