@@ -34,7 +34,7 @@ export function headWrite(newest: number | undefined, time: number, step: number
   return { remove: time !== newest && stepOf(time, step) === stepOf(newest, step) ? newest : null };
 }
 
-/** The time before which points of a period are dropped (one point at or before it stays), or null for `all`. */
+/** The start of a period's series: older points are dropped (one close before it stays), or null for `all`. */
 export function keepFrom(period: PricePeriod, now: number): number | null {
   const length = PRICE_PERIOD_SECONDS[period];
   return length === null ? null : now - length;

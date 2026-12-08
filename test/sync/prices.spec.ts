@@ -460,12 +460,12 @@ describe('PriceWriter', () => {
     expect(db.calls[0].params).toEqual(['btc', 'usd', '1y', [10, 20], [1, 2]]);
   });
 
-  it('drops the points before the period but the newest of them', async () => {
+  it('drops the points before the period but the newest of them close to its start', async () => {
     const { writer, db } = writerWith();
-    await writer.prune('chf', '1m', T);
-    expect(db.calls[0].sql).toContain('"time" < (');
-    expect(db.calls[0].sql).toContain('max("time")');
-    expect(db.calls[0].params).toEqual(['btc', 'chf', '1m', T]);
+    await writer.prune('chf', '1m', T, 10_800);
+    expect(db.calls[0].sql).toContain('"time" IS DISTINCT FROM (');
+    expect(db.calls[0].sql).toContain('"time" >= to_timestamp($4 - $5)');
+    expect(db.calls[0].params).toEqual(['btc', 'chf', '1m', T, 10_800]);
   });
 });
 
@@ -618,9 +618,9 @@ describe('price jobs', () => {
     expect(client.getJson).not.toHaveBeenCalled();
     expect(writer.addPoints).not.toHaveBeenCalled();
     expect(writer.prune.mock.calls).toEqual([
-      ['chf', '1d', NOW_S - 86_400],
-      ['eur', '1d', NOW_S - 86_400],
-      ['usd', '1d', NOW_S - 86_400],
+      ['chf', '1d', NOW_S - 86_400, 900],
+      ['eur', '1d', NOW_S - 86_400, 900],
+      ['usd', '1d', NOW_S - 86_400, 900],
     ]);
   });
 
@@ -654,17 +654,14 @@ describe('price jobs', () => {
 
   it('asks again for a hole the source could not fill only once the hole changes', async () => {
     let stored = covered('1w', 100);
-    const { client, writer, job } = setup(
+    const { client, job } = setup(
       () => chart([NOW_S - 3600]),
       () => stored,
     );
     // The series starts 100 hours back; the week before stays open, the source has nothing older.
     await job('price-history-1w').run();
-    // Pruned before the check and again after the fill.
-    expect(writer.prune).toHaveBeenCalledTimes(6);
     await job('price-history-1w').run();
     expect(client.getJson).toHaveBeenCalledTimes(3);
-    expect(writer.prune).toHaveBeenCalledTimes(9);
     stored = covered('1w', 101);
     await job('price-history-1w').run();
     expect(client.getJson).toHaveBeenCalledTimes(6);

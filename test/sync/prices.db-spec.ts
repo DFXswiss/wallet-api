@@ -107,8 +107,8 @@ describe('price tables (step 4)', () => {
         { time: t - 900, price: 0.5 },
         { time: t - 600, price: 99 },
       ]);
-      await writer.prune('usd', '1d', t - 400);
-      await writer.prune('usd', '1w', t - 400);
+      await writer.prune('usd', '1d', t - 400, 900);
+      await writer.prune('usd', '1w', t - 400, 10_800);
       const kept = [
         { time: t - 600, price: 1 },
         { time: t - 300, price: 2 },
@@ -120,6 +120,9 @@ describe('price tables (step 4)', () => {
         { time: t - 3600, price: 7 },
         { time: t + 300, price: 5 },
       ]);
+      // The only point before the start stays only when it is close enough; else the start is a hole.
+      await writer.prune('usd', '1w', t + 299, 3600);
+      expect(await writer.series('usd', '1w')).toEqual([{ time: t + 300, price: 5 }]);
 
       // The series is as fresh as its newest write.
       await source.query(

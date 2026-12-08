@@ -4,7 +4,7 @@ import type { SyncModuleFactory } from '../sync-app';
 import { HttpJsonClient } from './http-json';
 import { PriceSyncConfig, historyUrl, readPriceSyncConfig } from './price-config';
 import { parseMarketChart, parseSimplePrice } from './price-parsers';
-import { PERIOD_STEP_SECONDS, keepFrom, mergeSeries, missingPoints, seriesHoles } from './price-series';
+import { HOLE_STEPS, PERIOD_STEP_SECONDS, keepFrom, mergeSeries, missingPoints, seriesHoles } from './price-series';
 import { PriceWriter } from './price-writer';
 
 /** The current price is read every 30 s, so it stays within its limit of 60 s with one failed run. */
@@ -71,7 +71,7 @@ export function priceJobs(
           const nowSeconds = Math.floor(now() / 1000);
           const from = keepFrom(period, nowSeconds);
           if (from !== null) {
-            await writer.prune(currency, period, from);
+            await writer.prune(currency, period, from, HOLE_STEPS * PERIOD_STEP_SECONDS[period]);
           }
           let points = await writer.series(currency, period);
           const holes = seriesHoles(points, period, nowSeconds);
@@ -81,10 +81,6 @@ export function priceJobs(
             const source = parseMarketChart(await client.getJson(url, config.access, HISTORY_MAX_BYTES));
             const added = missingPoints(points, source, PERIOD_STEP_SECONDS[period], nowSeconds);
             await writer.addPoints(currency, period, added);
-            if (from !== null) {
-              // A point kept from before a stop is older than the filled start of the period now.
-              await writer.prune(currency, period, from);
-            }
             points = mergeSeries(points, added);
             unfillable.set(`${currency}/${period}`, new Set(seriesHoles(points, period, nowSeconds)));
           }
