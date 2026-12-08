@@ -32,7 +32,8 @@ function outputTotal(rawHex: string): number {
 /**
  * The direction of one transaction for the wallet, from what its addresses together received and sent in it: nothing
  * sent is `incoming`; every input from the wallet and every output to it (sent = received + fee) is `self`, a transfer
- * between own addresses; anything else is `outgoing`. `account` and the receipt of a transaction share it.
+ * between own addresses; anything else is `outgoing`. `account` and the receipt of a transaction share it, both for
+ * the addresses of one wallet (the passkey wallet or one imported seed).
  */
 export function historyDirection(tx: {
   received: number;

@@ -58,6 +58,7 @@ export function sampleInput(overrides: Partial<ChainReceiptInput> = {}): ChainRe
     params: MAINNET_PARAMS,
     testNetwork: false,
     walletAccountId: SAMPLE_ACCOUNT,
+    importId: null,
     txid: SAMPLE_TXID,
     transaction: {
       rawHex: OUTGOING_RAW,

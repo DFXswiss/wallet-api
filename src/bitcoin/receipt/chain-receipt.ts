@@ -24,6 +24,8 @@ export type ChainReceiptInput = {
   /** Coins of a test network have no market value: no fiat value is stated. */
   testNetwork: boolean;
   walletAccountId: string;
+  /** The wallet of the account the receipt is of: null for the passkey wallet, else the id of an imported seed. */
+  importId: string | null;
   txid: string;
   transaction: ReceiptTransactionRow;
   addresses: readonly ReceiptAddressRow[];
@@ -40,11 +42,12 @@ export function bitcoinAsset(blockchain: string): ReceiptAsset {
 }
 
 /**
- * A reference of the wallet account for the receipt that does not show its id: the first 16 hex digits of the SHA-256
- * of the id (after LedgerReport, which prints a hash instead of the address).
+ * A reference of the wallet for the receipt that does not show its id: the first 16 hex digits of the SHA-256 of the
+ * id (after LedgerReport, which prints a hash instead of the address). The id is the wallet account id for the passkey
+ * wallet and `<wallet account id>:<import id>` for an imported seed, so each wallet of an account has its own.
  */
-export function walletReference(walletAccountId: string): string {
-  return createHash('sha256').update(walletAccountId).digest('hex').slice(0, 16);
+export function walletReference(walletId: string): string {
+  return createHash('sha256').update(walletId).digest('hex').slice(0, 16);
 }
 
 /** The address an output pays, or a short description of an output without one (OP_RETURN, a non-standard script). */
@@ -122,8 +125,11 @@ export function buildChainReceipt(input: ChainReceiptInput): ReceiptDocument {
     amount: amount(Math.abs(net)),
   };
 
+  const reference = walletReference(
+    input.importId === null ? input.walletAccountId : `${input.walletAccountId}:${input.importId}`,
+  );
   const overview: ReceiptField[] = [
-    { label: 'field.wallet', value: { kind: 'text', text: walletReference(input.walletAccountId), monospace: true } },
+    { label: 'field.wallet', value: { kind: 'text', text: reference, monospace: true } },
     { label: 'field.network', value: { kind: 'text', text: input.blockchain } },
     { label: 'field.asset', value: { kind: 'text', text: asset.id } },
     { label: 'field.type', value: { kind: 'label', key: `type.${direction}` } },
@@ -178,7 +184,7 @@ export function buildChainReceipt(input: ChainReceiptInput): ReceiptDocument {
 
   return {
     title: 'title.chainTransaction',
-    reference: `${input.blockchain}-${input.txid.slice(0, 16)}-${walletReference(input.walletAccountId).slice(0, 8)}`,
+    reference: `${input.blockchain}-${input.txid.slice(0, 16)}-${reference.slice(0, 8)}`,
     issuedAt: input.issuedAt,
     status: confirmed ? 'status.confirmed' : 'status.pending',
     overview,

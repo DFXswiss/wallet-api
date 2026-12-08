@@ -73,6 +73,21 @@ describe('the receipt of a chain transaction', () => {
     expect(text).not.toContain(SAMPLE_ACCOUNT);
   });
 
+  it('names an imported seed by a hash of the account id and its import id, never by either id', () => {
+    const importId = '00000000-0000-4000-8000-00000000a0b1';
+    const document = buildChainReceipt(sampleInput({ importId }));
+    const reference = walletReference(`${SAMPLE_ACCOUNT}:${importId}`);
+    expect(reference).not.toBe(walletReference(SAMPLE_ACCOUNT));
+    expect(document.overview[0]).toEqual({
+      label: 'field.wallet',
+      value: { kind: 'text', text: reference, monospace: true },
+    });
+    expect(document.reference).toBe(`Bitcoin-${SAMPLE_TXID.slice(0, 16)}-${reference.slice(0, 8)}`);
+    const text = JSON.stringify(document, (_key, value) => (typeof value === 'bigint' ? value.toString() : value));
+    expect(text).not.toContain(SAMPLE_ACCOUNT);
+    expect(text).not.toContain(importId);
+  });
+
   it('lists an incoming payment by the wallet address that received it, without the fee the sender paid', () => {
     const document = buildChainReceipt(
       sampleInput({

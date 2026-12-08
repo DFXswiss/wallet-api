@@ -10,13 +10,23 @@ import { PRICE_TOLERANCE_SECONDS, selectStoredPrice } from '../../src/receipts/r
 import { walletCodeAsync } from '../bitcoin-fixtures';
 import { freshSchema } from '../sync/support/database';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
-import { BLOCK_TIME, EXTERNAL, INCOMING_RAW, OUTGOING_RAW, OWN_CHANGE, OWN_RECEIVE } from './receipt.fixtures';
+import {
+  BLOCK_TIME,
+  EXTERNAL,
+  INCOMING_RAW,
+  OUTGOING_RAW,
+  OWN_CHANGE,
+  OWN_RECEIVE,
+  SELF_RAW,
+} from './receipt.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-00000000e0a1';
 const OTHER = '00000000-0000-4000-8000-00000000e0a2';
 const NOW = Date.parse('2026-12-07T10:00:00Z');
 const txid = (index: number) => index.toString(16).padStart(64, '0');
 const T1 = txid(0xe1);
+const IMPORT = '00000000-0000-4000-8000-00000000a0c1';
+const OTHER_IMPORT = '00000000-0000-4000-8000-00000000a0c2';
 
 describe('the receipt of a chain transaction from the database', () => {
   let source: DataSource;
@@ -34,7 +44,7 @@ describe('the receipt of a chain transaction from the database', () => {
   beforeEach(async () => {
     await source.query(
       'TRUNCATE "btc_address_transaction", "btc_transaction", "btc_watched_address", "btc_wallet_descriptor", ' +
-        '"btc_chain_tip", "price_point", "btc_address_request", "btc_address_owner" CASCADE',
+        '"btc_chain_tip", "price_point", "btc_address_request", "btc_address_owner", "encrypted_secret" CASCADE',
     );
     environment = 'loc';
     store = new BitcoinReceiptStore(source);
@@ -49,16 +59,30 @@ describe('the receipt of a chain transaction from the database', () => {
     );
   });
 
-  /** A descriptor of `account` on `blockchain`; answers its id. */
-  const descriptor = async (account: string, blockchain = 'Bitcoin'): Promise<string> => {
-    const text = `wpkh(test-${account}-${blockchain})`;
+  /** A descriptor of `account` on `blockchain`, of the passkey wallet or of the imported seed `importId`; its id. */
+  const descriptor = async (
+    account: string,
+    blockchain = 'Bitcoin',
+    importId: string | null = null,
+  ): Promise<string> => {
+    const text = `wpkh(test-${account}-${blockchain}-${importId ?? 'passkey'})`;
     const [row] = await source.query(
-      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
-       VALUES ($1, $2, $3, ${fixtureAccountKeySql('$3')}) RETURNING "id"`,
-      [blockchain, account, text],
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key",
+         "encrypted_secret_id")
+       VALUES ($1, $2, $3, ${fixtureAccountKeySql('$3')}, $4) RETURNING "id"`,
+      [blockchain, account, text, importId],
     );
     return row.id;
   };
+
+  /** An imported seed of `account` (M-03 part B): its encrypted secret row, as the device stored it. */
+  const importSeed = (account: string, id: string) =>
+    source.query(
+      `INSERT INTO "encrypted_secret" ("id", "wallet_account_id", "purpose", "format_version", "alg", "nonce",
+         "ciphertext")
+       VALUES ($1, $2, 'imported-seed', 1, 'A256GCM', $3, $4)`,
+      [id, account, Buffer.alloc(12, 1), Buffer.alloc(32, 2)],
+    );
 
   /** A synced watched address, derived by `descriptorId` or requested by nobody yet. */
   const watched = (address: string, descriptorId: string | null = null, blockchain = 'Bitcoin', synced = 'now()') =>
@@ -133,7 +157,7 @@ describe('the receipt of a chain transaction from the database', () => {
     await price('1d', at(-3 * 3600), 70_000); // outside the 10 minutes of 1d
     await price('1w', at(-1800), 72_000.5); // within the hour of 1w: the finest series that has one
     await price('all', at(-60), 71_000); // nearer, but of a coarser series
-    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf')).resolves.toEqual({
+    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf', null)).resolves.toEqual({
       transaction: {
         rawHex: OUTGOING_RAW,
         blockHeight: 870_000,
@@ -155,13 +179,14 @@ describe('the receipt of a chain transaction from the database', () => {
     await outgoing();
     await price('1w', at(-1800), 72_000.5);
     const file = await receipt({ language: 'de' });
-    const rows = await store.read('Bitcoin', ACCOUNT, T1, 'chf');
+    const rows = await store.read('Bitcoin', ACCOUNT, T1, 'chf', null);
     const expected = await renderReceiptPdf(
       buildChainReceipt({
         blockchain: 'Bitcoin',
         params: MAINNET_PARAMS,
         testNetwork: false,
         walletAccountId: ACCOUNT,
+        importId: null,
         txid: T1,
         transaction: rows!.transaction,
         addresses: rows!.addresses,
@@ -191,11 +216,11 @@ describe('the receipt of a chain transaction from the database', () => {
     await price('1w', at(-PRICE_TOLERANCE_SECONDS['1w'] - 1), 2);
     await price('all', at(PRICE_TOLERANCE_SECONDS.all + 1), 3);
     await price('1y', at(0), 4, 'eur');
-    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf')).resolves.toMatchObject({
+    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf', null)).resolves.toMatchObject({
       prices: { stored: true, price: null },
     });
     await price('1m', at(PRICE_TOLERANCE_SECONDS['1m']), 5);
-    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf')).resolves.toMatchObject({
+    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf', null)).resolves.toMatchObject({
       prices: { stored: true, price: { price: 5, resolution: '1m' } },
     });
   });
@@ -207,12 +232,12 @@ describe('the receipt of a chain transaction from the database', () => {
     await price('1w', at(-600), 3); // as near as the next one, and earlier
     await price('1w', at(600), 4);
     await price('1w', at(2400), 5);
-    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf')).resolves.toMatchObject({
+    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf', null)).resolves.toMatchObject({
       prices: { stored: true, price: { price: 3, time: at(-600), resolution: '1w' } },
     });
     await price('1w', at(300), 6); // nearer than both
     await price('1m', at(0), 7); // a coarser series, nearer still: the finest series that has one wins
-    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf')).resolves.toMatchObject({
+    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf', null)).resolves.toMatchObject({
       prices: { stored: true, price: { price: 6, time: at(300), resolution: '1w' } },
     });
   });
@@ -239,7 +264,7 @@ describe('the receipt of a chain transaction from the database', () => {
     await watched(OWN_RECEIVE, id, 'BitcoinRegtest');
     await transaction(T1, INCOMING_RAW, 'confirmed', 'BitcoinRegtest');
     await moved(OWN_RECEIVE, T1, 150_000, 0, 'BitcoinRegtest');
-    await expect(store.read('BitcoinRegtest', ACCOUNT, T1, null)).resolves.toMatchObject({
+    await expect(store.read('BitcoinRegtest', ACCOUNT, T1, null, null)).resolves.toMatchObject({
       prices: null,
       tipHeight: 105,
     });
@@ -253,7 +278,7 @@ describe('the receipt of a chain transaction from the database', () => {
     await watched(OWN_RECEIVE, id);
     await transaction(T1, INCOMING_RAW, 'mempool');
     await moved(OWN_RECEIVE, T1, 150_000, 0);
-    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf')).resolves.toMatchObject({
+    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf', null)).resolves.toMatchObject({
       transaction: { blockHeight: null, status: 'mempool' },
       prices: null,
     });
@@ -265,7 +290,7 @@ describe('the receipt of a chain transaction from the database', () => {
     await watched(OWN_RECEIVE, id);
     await transaction(T1, INCOMING_RAW, 'confirmed', 'Bitcoin', null);
     await moved(OWN_RECEIVE, T1, 150_000, 0);
-    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf')).resolves.toMatchObject({ prices: null });
+    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf', null)).resolves.toMatchObject({ prices: null });
     await expect(receipt()).resolves.toMatchObject({ language: 'en' });
   });
 
@@ -273,7 +298,7 @@ describe('the receipt of a chain transaction from the database', () => {
     await outgoing();
     await source.query(`UPDATE "btc_transaction" SET "fee" = NULL`);
     await source.query(`DELETE FROM "btc_chain_tip"`);
-    await expect(store.read('Bitcoin', ACCOUNT, T1, null)).resolves.toMatchObject({
+    await expect(store.read('Bitcoin', ACCOUNT, T1, null, null)).resolves.toMatchObject({
       transaction: { fee: null },
       tipHeight: null,
       prices: null,
@@ -294,7 +319,7 @@ describe('the receipt of a chain transaction from the database', () => {
     await request(ACCOUNT, OWN_RECEIVE);
     await transaction(T1, INCOMING_RAW);
     await moved(OWN_RECEIVE, T1, 150_000, 0);
-    await expect(store.read('Bitcoin', ACCOUNT, T1, null)).resolves.toMatchObject({
+    await expect(store.read('Bitcoin', ACCOUNT, T1, null, null)).resolves.toMatchObject({
       addresses: [{ address: OWN_RECEIVE, received: 150_000, sent: 0 }],
       tipHeight: 870_005,
     });
@@ -302,7 +327,7 @@ describe('the receipt of a chain transaction from the database', () => {
 
   describe('answers 404 TransactionNotFound, the same for each, for a transaction that is not the account’s', () => {
     const notFound = async (account = ACCOUNT) => {
-      await expect(store.read('Bitcoin', account, T1, 'chf')).resolves.toBeNull();
+      await expect(store.read('Bitcoin', account, T1, 'chf', null)).resolves.toBeNull();
       await price('1w', at(0), 1);
       await expect(walletCodeAsync(() => receipt({}, 'Bitcoin', account))).resolves.toEqual({
         status: 404,
@@ -386,14 +411,106 @@ describe('the receipt of a chain transaction from the database', () => {
     });
   });
 
+  describe('answers one wallet of the account, never the coins of several seeds together (M-03 part B)', () => {
+    /** The type the receipt of `importId`'s wallet states for T1, from the rows the store reads for that wallet. */
+    const typeOf = async (importId: string | null) => {
+      const rows = await store.read('Bitcoin', ACCOUNT, T1, null, importId);
+      const document = buildChainReceipt({
+        blockchain: 'Bitcoin',
+        params: MAINNET_PARAMS,
+        testNetwork: false,
+        walletAccountId: ACCOUNT,
+        importId,
+        txid: T1,
+        transaction: rows!.transaction,
+        addresses: rows!.addresses,
+        tipHeight: rows!.tipHeight,
+        currency: 'chf',
+        price: null,
+        issuedAt: new Date(NOW),
+      });
+      return document.overview.find((field) => field.label === 'field.type')!.value;
+    };
+
+    /** SELF_RAW: OWN_RECEIVE of the passkey wallet pays OWN_CHANGE of the imported seed IMPORT, fee 1000. */
+    const passkeyToImport = async () => {
+      await importSeed(ACCOUNT, IMPORT);
+      await watched(OWN_RECEIVE, await descriptor(ACCOUNT));
+      await watched(OWN_CHANGE, await descriptor(ACCOUNT, 'Bitcoin', IMPORT));
+      await transaction(T1, SELF_RAW);
+      await moved(OWN_RECEIVE, T1, 0, 150_000);
+      await moved(OWN_CHANGE, T1, 149_000, 0);
+    };
+
+    it('reads only the addresses of the chosen wallet: a payment between two of them is outgoing and incoming', async () => {
+      await passkeyToImport();
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, null)).resolves.toMatchObject({
+        addresses: [{ address: OWN_RECEIVE, received: 0, sent: 150_000 }],
+      });
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, IMPORT)).resolves.toMatchObject({
+        addresses: [{ address: OWN_CHANGE, received: 149_000, sent: 0 }],
+      });
+      await expect(typeOf(null)).resolves.toEqual({ kind: 'label', key: 'type.outgoing' });
+      await expect(typeOf(IMPORT)).resolves.toEqual({ kind: 'label', key: 'type.incoming' });
+    });
+
+    it('answers the receipt of the imported seed that importId names', async () => {
+      await passkeyToImport();
+      await price('1w', at(0), 72_000.5);
+      const read = jest.spyOn(store, 'read');
+      await expect(receipt({ importId: IMPORT })).resolves.toMatchObject({ language: 'en' });
+      expect(read).toHaveBeenCalledWith('Bitcoin', ACCOUNT, T1, 'chf', IMPORT);
+    });
+
+    it('a transaction of an imported seed only is not one of the passkey wallet, nor of another import', async () => {
+      await importSeed(ACCOUNT, IMPORT);
+      await importSeed(ACCOUNT, OTHER_IMPORT);
+      await watched(OWN_RECEIVE, await descriptor(ACCOUNT, 'Bitcoin', IMPORT));
+      await transaction(T1, INCOMING_RAW);
+      await moved(OWN_RECEIVE, T1, 150_000, 0);
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, IMPORT)).resolves.toMatchObject({
+        addresses: [{ address: OWN_RECEIVE }],
+      });
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, null)).resolves.toBeNull();
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, OTHER_IMPORT)).resolves.toBeNull();
+      await price('1w', at(0), 1);
+      await expect(walletCodeAsync(() => receipt())).resolves.toEqual({ status: 404, code: 'TransactionNotFound' });
+    });
+
+    it('an import id of another account, or of no import, answers 404 TransactionNotFound', async () => {
+      await importSeed(OTHER, IMPORT);
+      await watched(OWN_RECEIVE, await descriptor(OTHER, 'Bitcoin', IMPORT));
+      await transaction(T1, INCOMING_RAW);
+      await moved(OWN_RECEIVE, T1, 150_000, 0);
+      await price('1w', at(0), 1);
+      for (const importId of [IMPORT, OTHER_IMPORT]) {
+        await expect(walletCodeAsync(() => receipt({ importId }))).resolves.toEqual({
+          status: 404,
+          code: 'TransactionNotFound',
+        });
+      }
+    });
+
+    it('an address the account asked for belongs to the passkey wallet, never to an imported seed', async () => {
+      await importSeed(ACCOUNT, IMPORT);
+      await watched(OWN_RECEIVE);
+      await request(ACCOUNT, OWN_RECEIVE);
+      await transaction(T1, INCOMING_RAW);
+      await moved(OWN_RECEIVE, T1, 150_000, 0);
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, null)).resolves.not.toBeNull();
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, IMPORT)).resolves.toBeNull();
+    });
+  });
+
   it('lists the external output of the stored transaction as its recipient', async () => {
     await outgoing();
-    const rows = await store.read('Bitcoin', ACCOUNT, T1, null);
+    const rows = await store.read('Bitcoin', ACCOUNT, T1, null, null);
     const document = buildChainReceipt({
       blockchain: 'Bitcoin',
       params: MAINNET_PARAMS,
       testNetwork: false,
       walletAccountId: ACCOUNT,
+      importId: null,
       txid: T1,
       transaction: rows!.transaction,
       addresses: rows!.addresses,
@@ -414,6 +531,8 @@ describe('the receipt of a chain transaction from the database', () => {
       ['no currency', { currency: undefined }, 'Bitcoin', 400, 'CurrencyInvalid'],
       ['an unknown currency', { currency: 'btc' }, 'Bitcoin', 400, 'CurrencyInvalid'],
       ['an unknown language', { language: 'es' }, 'Bitcoin', 400, 'LanguageInvalid'],
+      ['an import id that is no UUID', { importId: 'seed' }, 'Bitcoin', 400, 'ImportIdInvalid'],
+      ['an import id that is no string', { importId: [IMPORT] }, 'Bitcoin', 400, 'ImportIdInvalid'],
     ])('%s', async (_case, query, blockchain, status, code) => {
       const read = jest.spyOn(store, 'read');
       await expect(walletCodeAsync(() => receipt(query, blockchain))).resolves.toEqual({ status, code });

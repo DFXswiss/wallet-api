@@ -34,6 +34,13 @@ export class BitcoinReceiptController {
   @ApiParam({ name: 'txid', description: 'The transaction id, 64 hex digits.' })
   @ApiQuery({ name: 'currency', enum: PRICE_CURRENCIES, description: 'The fiat currency of the values.' })
   @ApiQuery({ name: 'language', enum: RECEIPT_LANGUAGES, required: false, description: 'Default `en`.' })
+  @ApiQuery({
+    name: 'importId',
+    required: false,
+    description:
+      'The id of an imported seed (M-03 part B): the receipt of that wallet. Without it the receipt is of the ' +
+      'passkey wallet, as `account` answers it.',
+  })
   @ApiProduces('application/pdf')
   @ApiOkResponse({ description: 'The PDF receipt, as a download.', schema: { type: 'string', format: 'binary' } })
   async receipt(
@@ -42,11 +49,12 @@ export class BitcoinReceiptController {
     @Param('txid') txid: string,
     @Query('currency') currency: unknown,
     @Query('language') language: unknown,
+    @Query('importId') importId: unknown,
   ): Promise<StreamableFile> {
     const walletAccountId = request.walletAccountId as string;
     // After the guards, before any check of the request: every such request uses the budget.
     this.limiter.take(walletAccountId);
-    const file = await this.receipts.receipt(walletAccountId, blockchain, { txid, currency, language });
+    const file = await this.receipts.receipt(walletAccountId, blockchain, { txid, currency, language, importId });
     return new StreamableFile(Buffer.from(file.pdf), {
       type: 'application/pdf',
       disposition: `attachment; filename="${file.fileName}"`,

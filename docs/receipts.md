@@ -66,7 +66,7 @@ licence notice in `src/receipts/receipt-format.ts`:
 - the Swiss number format with an apostrophe (`1'234.56`) and the day-first date (`30.11.2026`), here for `de` and
   `it`, and amounts with their natural precision (here all decimals of the asset);
 - a hash in place of an identifier (LedgerReport prints a hash of the address; the receipt prints a hash of the wallet
-  account id as the wallet reference);
+  account id, for an imported seed together with its import id, as the wallet reference);
 - stating the fiat value together with the currency and, here also, the rate and the time of the price.
 
 Not taken over:

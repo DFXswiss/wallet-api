@@ -693,10 +693,12 @@ Errors:
 
 The PDF receipt of one transaction of the wallet, for download from the transaction detail. Behind the wallet feature
 `chainReceipts` (section "Features"): while it is off the route answers 403 `WalletFeatureDisabled`. Request:
-`GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt?currency=chf|eur|usd&language=de|en|fr|it` with the
-wallet session. `currency` is required; `language` is optional, English without it. Nothing else of the request is
-read: no other query parameter, header, or body reaches the receipt, and the route needs no key, seed, or password of
-the wallet and accepts none. `:txid` must be 64 hex digits: a WIF key, an extended key, or a mnemonic in its place
+`GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt?currency=chf|eur|usd&language=de|en|fr|it&importId=<id>`
+with the wallet session. `currency` is required; `language` is optional, English without it. `importId` is optional
+and chooses the wallet as for `account`: without it the passkey wallet, with it that imported seed (section "Imported
+seeds"); coins of different seeds are never answered together, so a payment between two wallets of the account is
+outgoing for the one and incoming for the other. Nothing else of the request is read: no other query parameter, header,
+or body reaches the receipt, and the route needs no key, seed, or password of the wallet and accepts none. `:txid` must be 64 hex digits: a WIF key, an extended key, or a mnemonic in its place
 answers 400 before anything is read; any 64-hex value is only ever looked up as a transaction id of the account, never
 read as a key.
 
@@ -708,9 +710,10 @@ of the database only, read in one read-only snapshot: the transaction (`btc_tran
 
 - the receipt number (`<blockchain>-<first 16 digits of the txid>-<first 8 digits of the wallet reference>`), the
   time of issue, and the status: `Confirmed`, or `Pending (not confirmed yet)` for a transaction in the mempool;
-- the wallet reference (the first 16 hex digits of the SHA-256 of the wallet account id, never the id), the network,
-  the asset as the asset registry names it (`Bitcoin:BTC`), the type (incoming, outgoing, or a transfer between own
-  addresses, as `direction` of `account`), and the block time: `Not in a block yet` while pending, and
+- the wallet reference (the first 16 hex digits of the SHA-256 of the wallet account id, for an imported seed of
+  `<wallet account id>:<importId>`, never an id), the network, the asset as the asset registry names it
+  (`Bitcoin:BTC`), the type (incoming, outgoing, or a transfer between own addresses of this wallet, as `direction` of
+  `account` with the same `importId`), and the block time: `Not in a block yet` while pending, and
   `Block time not known yet` for a confirmed transaction whose block time is not stored yet;
 - the amounts from the wallet's point of view, in BTC with all 8 decimals: for an incoming payment what each wallet
   address received; for an outgoing one each output to another wallet (at most 20 one by one, the rest as one line;
@@ -728,27 +731,30 @@ of the database only, read in one read-only snapshot: the transaction (`btc_tran
   to cents;
 - the chain transaction: its id, block, block hash, and confirmations.
 
-The transaction must be one of the wallet account's addresses on that blockchain: an address of one of its registered
-descriptors, or an address it asked for (`account`, `balance-history`, `prepare`) whose request has not expired and
+The transaction must be one of the chosen wallet's addresses on that blockchain: an address of one of the wallet's
+registered descriptors (of the passkey wallet, or with `importId` of that imported seed), or, for the passkey wallet
+only, an address the account asked for (`account`, `balance-history`, `prepare`) whose request has not expired and
 that the sync service synced after the account's first request of it; in either case not an address another account
-owns (`btc_address_owner`). Any other transaction, also one of another account, answers 404 `TransactionNotFound`, the
-same as a transaction the database does not hold.
+owns (`btc_address_owner`). Any other transaction, also one of another wallet of the account or of another account,
+answers 404 `TransactionNotFound`, the same as a transaction the database does not hold and as an `importId` of no
+import of the account.
 
 Each wallet account may ask for 10 receipts per minute (a sliding window in the memory of each running instance); the
 next request answers 429 `ReceiptRateLimited` before anything is checked or read. Every request that passes the
 session check uses the budget, also one that is then refused.
 
 The checks run in this order: family (403 `WalletFamilyDisabled`), feature (403 `WalletFeatureDisabled`), session
-(401), the per-account budget, blockchain, `txid`, `currency`, `language`; then the database.
+(401), the per-account budget, blockchain, `txid`, `currency`, `language`, `importId`; then the database.
 
 Errors:
 
 - 400 `TxidInvalid`: `:txid` is not 64 hex digits.
 - 400 `CurrencyInvalid`: `currency` missing, given twice, or not exactly `chf`, `eur`, or `usd`.
 - 400 `LanguageInvalid`: `language` given twice or not exactly `de`, `en`, `fr`, or `it`.
+- 400 `ImportIdInvalid`: `importId` given twice or not a lower-case UUID.
 - 403 `WalletFeatureDisabled`: the feature `chainReceipts` is off in this environment.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
-- 404 `TransactionNotFound`: no transaction of the wallet account with this id on this blockchain.
+- 404 `TransactionNotFound`: no transaction of the chosen wallet with this id on this blockchain.
 - 409 `TransactionDropped`: the transaction left the mempool without a block; there is nothing to give a receipt for.
 - 429 `ReceiptRateLimited`: the account asked for 10 receipts in the last minute to this instance.
 - 503 `PricesNotSynced`: on `Bitcoin`, for a confirmed transaction with a known block time, no price of `currency` is

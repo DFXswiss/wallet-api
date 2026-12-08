@@ -20,6 +20,8 @@ import { ISSUED_AT, OUTGOING_RAW, OWN_CHANGE, OWN_RECEIVE, SAMPLE_TXID } from '.
 
 const VALID_TOKEN = 'valid-session-token';
 const SAME_ACCOUNT_TOKEN = 'same-account-token';
+/** The id of an imported seed of the account (M-03 part B). */
+const IMPORT_ID = '00000000-0000-4000-8000-00000000a0b1';
 const error = (statusCode: number, code: string) => ({ statusCode, code, message: code });
 
 /** The rows of the outgoing sample, as the store reads them. */
@@ -153,16 +155,26 @@ describe('GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt', () => 
       length: String(response.bytes.length),
     });
     expect(response.bytes.subarray(0, 5).toString('latin1')).toBe('%PDF-');
-    expect(store.read).toHaveBeenCalledWith('Bitcoin', expect.any(String), SAMPLE_TXID, 'chf');
+    // Without importId: the passkey wallet.
+    expect(store.read).toHaveBeenCalledWith('Bitcoin', expect.any(String), SAMPLE_TXID, 'chf', null);
   });
 
   it('answers in English without a language', async () => {
     const response = await get(app, receiptPath('currency=eur'));
     expect(response.disposition).toContain('-en.pdf');
-    expect(store.read).toHaveBeenLastCalledWith('Bitcoin', expect.any(String), SAMPLE_TXID, 'eur');
+    expect(store.read).toHaveBeenLastCalledWith('Bitcoin', expect.any(String), SAMPLE_TXID, 'eur', null);
   });
 
-  it('reads nothing of the request but the path, currency, and language: no field carries a key, seed, or password', async () => {
+  it('reads the wallet of the imported seed that importId names, with a wallet reference of its own', async () => {
+    const passkey = await get(app, receiptPath(), SAME_ACCOUNT_TOKEN);
+    const imported = await get(app, receiptPath(`currency=chf&language=fr&importId=${IMPORT_ID}`), SAME_ACCOUNT_TOKEN);
+    expect(imported.status).toBe(200);
+    expect(store.read).toHaveBeenLastCalledWith('Bitcoin', expect.any(String), SAMPLE_TXID, 'chf', IMPORT_ID);
+    // The same rows, another wallet: only the wallet reference differs.
+    expect(imported.bytes.equals(passkey.bytes)).toBe(false);
+  });
+
+  it('reads nothing of the request but the path, currency, language, and importId: no field carries a key, seed, or password', async () => {
     const clean = await get(app, receiptPath(), SAME_ACCOUNT_TOKEN);
     const query = new URLSearchParams({ currency: 'chf', language: 'fr', ...SECRETS }).toString();
     const headers = { 'x-wallet-seed': SECRETS.seed, 'x-wallet-password': SECRETS.password };
@@ -201,6 +213,9 @@ describe('GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt', () => 
     ['two currencies', 'currency=chf&currency=eur', 'CurrencyInvalid'],
     ['an unknown language', 'currency=chf&language=es', 'LanguageInvalid'],
     ['two languages', 'currency=chf&language=de&language=fr', 'LanguageInvalid'],
+    ['an import id that is no UUID', 'currency=chf&importId=seed-1', 'ImportIdInvalid'],
+    ['an import id in upper case', `currency=chf&importId=${IMPORT_ID.toUpperCase()}`, 'ImportIdInvalid'],
+    ['two import ids', `currency=chf&importId=${IMPORT_ID}&importId=${IMPORT_ID}`, 'ImportIdInvalid'],
   ])('answers 400 for %s', async (_case, query, code) => {
     await expect(get(app, receiptPath(query))).resolves.toMatchObject({ status: 400, body: error(400, code) });
     expect(store.read).not.toHaveBeenCalled();
