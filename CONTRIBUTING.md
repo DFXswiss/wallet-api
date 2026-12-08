@@ -187,10 +187,11 @@ Reviews follow [REVIEW.md](REVIEW.md).
 Commits must be signed.
 
 Keep changes scoped to this service. Wallet API owns its database and its session tokens; it does not implement customer
-identity verification, purchasing, selling, or banking orders for another service. It stores the read-only credential
-of the DFX account a wallet linked (`dfx_link`), and its sync service reads that account's fiat balances with it
-(README.md, "Fiat balances"); the orders themselves go from the wallet to the DFX API through the DFX login, the
-exception of the architecture rule.
+identity verification, purchasing, selling, banking orders, or account linking for another service. The one exception
+to account linking is the read-only link of a wallet to its own DFX account: the table `dfx_link` holds its read-only
+credential, and the sync service reads that account's fiat balances with it (README.md, "Fiat balances"). This
+repository has no route that creates such a link yet; until one exists, every account answers `notLinked`. The orders
+themselves go from the wallet to the DFX API through the DFX login, the exception of the architecture rule.
 
 ## Development and release workflow
 

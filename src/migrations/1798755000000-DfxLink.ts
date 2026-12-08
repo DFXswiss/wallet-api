@@ -4,8 +4,9 @@ import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles'
 /**
  * The link of a wallet account to its DFX account: the read-only credential the DFX API issued to this wallet after
  * the DFX login, with which the sync service reads the account's DFX data (its fiat balances; its business history).
- * wallet-api stores, renews, and deletes it (the link routes) but may not select the column `credential` (column
- * grants: it reads only `wallet_account_id`, `state`, and `linked_at`); the sync service only reads it. Deleting the link
+ * wallet-api may store, renew, and delete it (for link routes, which this repository does not have yet) but may not
+ * select the column `credential` (column grants: it reads only `wallet_account_id`, `state`, and `linked_at`); the sync
+ * service only reads it. Deleting the link
  * deletes everything synced with it (`ON DELETE CASCADE` of the tables that refer to it).
  *
  * `state`: `linked`, `failing` (the DFX API refused the credential or failed; kept until the wallet links again or

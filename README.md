@@ -57,9 +57,9 @@ that could decrypt it (section "Imported seeds").
 Buy, sell, KYC, swaps, banking orders, and related customer account flows are outside this repository. Of these, only
 the app's existing buy and sell flows and the banking orders of the fiat balance (exactly the four routes the
 architecture rule names) use the DFX API directly, through the DFX login, the exception of the architecture rule. This
-service stores the
-read-only credential of the DFX account a wallet linked (`dfx_link`) and shows that account's EUR and CHF balances,
-which its sync service reads with it (section "Fiat balances"). There are no claim or account-merge endpoints.
+service has a table for the read-only credential of the DFX account a wallet links (`dfx_link`) and shows that
+account's EUR and CHF balances, which its sync service reads with it (section "Fiat balances"); no route creates such a
+link yet, so every account answers `notLinked` until one exists. There are no claim or account-merge endpoints.
 
 ## Requirements
 
@@ -1260,10 +1260,13 @@ While it is off, `GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` befor
 feature), and the sync service has no fiat jobs and logs nothing about them.
 
 Balances and their history come only from this service's database. The sync service reads them from the DFX API with
-the read-only credential of the linked account (`dfx_link`, kept by the link routes of the DFX history; the API role may write the credential but not select it, only the sync service reads it) and writes
+the read-only credential of the linked account (`dfx_link`; the API role may write the credential but not select it,
+only the sync service reads it) and writes
 `fiat_balance`, `fiat_balance_movement`, and `fiat_sync_state` (docs/sync-service.md, "Fiat balances"). Placing an
 order (deposit instructions, buy from the balance, sell into the balance, payout) goes from the wallet to the DFX API
-through the DFX login, the exception of the architecture rule; it shows here once the sync service has read it.
+through the DFX login, the exception of the architecture rule; it shows here once the sync service has read it. This
+service has no route that creates or removes a link yet (the link routes are to come with the DFX history); until
+one exists, `dfx_link` stays empty and every account answers `notLinked`.
 
 ### `GET /v1/wallet/fiat`
 
@@ -1303,9 +1306,9 @@ Session required.
   `syncedAt` null and no balances; `ok` once synced, `stale` once the last sync is older than five minutes, with the
   last synced amounts. Each balance carries its own `state` (`ok` or `stale`) and `syncedAt`.
 
-The time of the last sync of a linked account (`lastSyncAt` of the link routes of the DFX history), its last attempt,
-and the short code of its last failure come from `fiat_sync_state` only (`FiatStore.syncState`); the link
-(`dfx_link`) carries no sync time.
+The time of the last sync of a linked account, its last attempt, and the short code of its last failure come from
+`fiat_sync_state` only (`FiatStore.syncState`, for the link routes once they exist); the link (`dfx_link`) carries no
+sync time.
 
 ### In the portfolio and the history
 
