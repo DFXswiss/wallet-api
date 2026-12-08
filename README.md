@@ -1096,8 +1096,9 @@ another value answers 400 `SeedProtectionInvalid`. The response is unchanged.
   `GET /v1/wallet/imported-seeds`). 200 with `{ slots: [{ secretId, slot }] }`. This service cannot check that a new
   slot wraps the same data key, and a wrong one leaves its secret unopenable, so a session token alone (12 hours) is not
   enough: a fresh passkey assertion is, as for a passkey revocation. A lost password cannot be recovered: there is no
-  reset. A passphrase slot of an import is replaced only this way (the slot routes of the imports answer 409
-  `SlotExists` for a second one and 409 `LastSlot` for its only slot).
+  reset. The slot routes of the imports never put a second passphrase slot next to one (409 `SlotExists`) and never
+  remove the only slot of an import (409 `LastSlot`); an import that also has a passkey slot may have its passphrase
+  slot removed and a new one added there, which needs no step-up because the import stays openable with its passkey.
 
 `PassphraseSlot`: `{ v: 1, id, kind: "passphrase", kdf, nonce, wrappedKey }` with `credentialId` absent or null (answered
 as null), and `kdf` exactly `{ name: "argon2id", version: 19, memoryKiB, iterations, parallelism: 1, salt }`:
@@ -1131,7 +1132,8 @@ password change that does not name exactly the secrets with a passphrase slot), 
 The step-up adds: on `password/begin` 404 `PasskeyCredentialNotFound` (the account has no active passkey), 429
 `ChallengeRateLimited` (its limits, below the limits table of the passkey begins), and 503 `ChallengeLockBusy` with `Retry-After: 2` (the
 challenge lock, as on every begin); on `password` 400 `ChallengeInvalid`, 400 `PrfResultsRefused`, 404
-`PasskeyCredentialNotFound`, and 401 `PasskeyCredentialRevoked`.
+`PasskeyCredentialNotFound`, and 401 `PasskeyCredentialRevoked`; on both 503 `PasskeyNotConfigured` on an instance
+without a relying party, as on the other passkey routes.
 
 ### Threat model and decisions
 
