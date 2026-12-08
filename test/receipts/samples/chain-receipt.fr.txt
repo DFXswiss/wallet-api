@@ -1,0 +1,59 @@
+sha256 c30ced2a79023fa882d3e3f0cda8fddecb7a72ef5005c7f2b7d50db3ca27d7ac
+p1 text 56.69 767.2 bold 18 Justificatif de transaction
+p1 rule 56.69-538.59 752.8 1
+p1 text 56.69 733.52 regular 9.5 Numéro du justificatif
+p1 text 170.08 733.52 mono 8.5 Bitcoin-c0ffee0000000000-cb2c036f
+p1 text 56.69 719.74 regular 9.5 Émis le
+p1 text 170.08 719.74 regular 9.5 07.12.2026 10:00:00 UTC
+p1 text 56.69 705.97 regular 9.5 Statut
+p1 text 170.08 705.97 regular 9.5 Confirmée
+p1 text 56.69 692.19 regular 9.5 Référence du
+p1 text 170.08 692.19 mono 8.5 cb2c036f5d7ac566
+p1 text 56.69 678.42 regular 9.5 portefeuille
+p1 text 56.69 664.64 regular 9.5 Réseau
+p1 text 170.08 664.64 regular 9.5 Bitcoin
+p1 text 56.69 650.87 regular 9.5 Actif
+p1 text 170.08 650.87 regular 9.5 Bitcoin:BTC
+p1 text 56.69 637.09 regular 9.5 Type de transaction
+p1 text 170.08 637.09 regular 9.5 Paiement sortant
+p1 text 56.69 623.32 regular 9.5 Date de la transaction
+p1 text 170.08 623.32 regular 9.5 30.11.2026 14:05:09 UTC
+p1 text 56.69 601.94 bold 11 Montants
+p1 text 56.69 585.99 bold 9.5 Description
+p1 text 393.06 585.99 bold 9.5 Montant
+p1 text 481.63 585.99 bold 9.5 Valeur (CHF)
+p1 rule 56.69-538.59 580.29 0.5
+p1 text 56.69 566.52 regular 9.5 Envoyé à
+p1 text 355.02 566.52 regular 9.5 -0,00120000 BTC
+p1 text 489.49 566.52 regular 9.5 -86,40 CHF
+p1 text 56.69 552.74 mono 7.5 bc1qs76af50mxrhccpz4cmw7ucus2xe40qkr5dyu85
+p1 text 56.69 538.12 regular 9.5 Frais de réseau
+p1 text 355.02 538.12 regular 9.5 -0,00001000 BTC
+p1 text 494.78 538.12 regular 9.5 -0,72 CHF
+p1 rule 56.69-538.59 530.04 0.5
+p1 text 56.69 516.27 bold 9.5 Variation nette du portefeuille
+p1 text 354.49 516.27 bold 9.5 -0,00121000 BTC
+p1 text 489.49 516.27 bold 9.5 -87,12 CHF
+p1 text 56.69 494.89 bold 11 Évaluation
+p1 text 56.69 478.94 regular 9.5 Taux de change
+p1 text 170.08 478.94 regular 9.5 1 BTC = 72 000,50 CHF
+p1 text 56.69 465.17 regular 9.5 Cours du
+p1 text 170.08 465.17 regular 9.5 30.11.2026 14:00:00 UTC
+p1 text 56.69 451.39 regular 9.5 Source du cours
+p1 text 170.08 451.39 regular 9.5 Historique des cours enregistré par le service du portefeuille
+p1 text 56.69 430.02 bold 11 Transaction blockchain
+p1 text 56.69 414.07 regular 9.5 ID de transaction
+p1 text 170.08 414.07 mono 8.5 c0ffee0000000000000000000000000000000000000000000000000000000000
+p1 text 56.69 400.29 regular 9.5 Bloc
+p1 text 170.08 400.29 regular 9.5 870 000
+p1 text 56.69 386.52 regular 9.5 Hash du bloc
+p1 text 170.08 386.52 mono 8.5 0000000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+p1 text 56.69 372.74 regular 9.5 Confirmations
+p1 text 170.08 372.74 regular 9.5 6
+p1 text 56.69 351.37 bold 11 Remarques
+p1 text 56.69 335.42 regular 9.5 Montants du point de vue de ce portefeuille : un crédit augmente, un débit diminue son solde.
+p1 text 56.69 318.79 regular 9.5 Établi à partir des données du service du portefeuille. Les valeurs fiduciaires sont les montants multipliés par le
+p1 text 56.69 305.02 regular 9.5 taux de change indiqué, arrondis à deux décimales.
+p1 rule 56.69-538.59 70.19 0.3
+p1 text 56.69 56.69 regular 7.5 Généré le: 07.12.2026 10:00:00 UTC
+p1 text 496.36 56.69 regular 7.5 Page 1 sur 1

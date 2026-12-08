@@ -8,6 +8,7 @@ import { WalletFeatures } from '../../src/config/wallet-features';
 import { DfxHistoryController, DfxLinkController } from '../../src/dfx-history/dfx-history.controller';
 import { DfxHistoryLimiter } from '../../src/dfx-history/dfx-history-limiter';
 import { DfxHistoryService } from '../../src/dfx-history/dfx-history.service';
+import { featuresWith } from '../wallet-features.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000f2';
 const CREDENTIAL = `dfxh_${'C'.repeat(43)}`;
@@ -41,7 +42,7 @@ describe('DFX history routes over HTTP', () => {
         WalletFeatureGuard,
         SessionGuard,
         DfxHistoryLimiter,
-        { provide: WalletFeatures, useValue: new WalletFeatures({ assetList: false, dfxHistory }) },
+        { provide: WalletFeatures, useValue: featuresWith({ dfxHistory }) },
         { provide: SessionAccountService, useValue: sessions },
         { provide: DfxHistoryService, useValue: service },
       ],
