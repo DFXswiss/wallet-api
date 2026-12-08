@@ -5,6 +5,7 @@ import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balanc
 import { ChainService } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { WalletFeatures } from '../../src/config/wallet-features';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { EncryptedSecret1798730000000 } from '../../src/migrations/1798730000000-EncryptedSecret';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
@@ -48,7 +49,8 @@ describe('imported seeds in the database (M-03 part B)', () => {
     await owner.query(`GRANT "${API_ROLE}" TO "${LOGIN}"`);
     await owner.query(`GRANT CONNECT ON DATABASE "${new URL(testDatabaseUrl()).pathname.slice(1)}" TO "${LOGIN}"`);
     api = await apiSource();
-    service = new ImportedSeedService(new EncryptedSecretStore(api));
+    // The feature passwordWallet off: the behaviour before it (test/encrypted-secret/wallet-seed.db-spec.ts has it on).
+    service = new ImportedSeedService(new EncryptedSecretStore(api), new WalletFeatures({ passwordWallet: false }));
   });
 
   afterAll(async () => {

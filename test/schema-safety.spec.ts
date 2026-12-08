@@ -17,6 +17,7 @@ const migrations = [
   'src/migrations/1798490000000-BtcProbeTurn.ts',
   'src/migrations/1798720000000-PasskeyCeremonyBegin.ts',
   'src/migrations/1798730000000-EncryptedSecret.ts',
+  'src/migrations/1798750000000-PasswordWallet.ts',
 ];
 const files = [
   ...migrations,

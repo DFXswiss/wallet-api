@@ -11,6 +11,8 @@ import {
 } from '../../src/encrypted-secret/imported-seed-limiter';
 import { ImportedSeedService } from '../../src/encrypted-secret/imported-seed.service';
 import { EncryptedSecretModule } from '../../src/encrypted-secret/encrypted-secret.module';
+import { WalletSeedController } from '../../src/encrypted-secret/wallet-seed.controller';
+import { WalletFeatures } from '../../src/config/wallet-features';
 import { failure } from './fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000f1';
@@ -35,8 +37,11 @@ describe('imported-seed routes (M-03 part B)', () => {
     }
   });
 
+  const off = new WalletFeatures({ passwordWallet: false });
+  const on = new WalletFeatures({ passwordWallet: true });
+
   it('passes the session account and the body to the service', async () => {
-    const controller = new ImportedSeedController(service, new ImportedSeedLimiter());
+    const controller = new ImportedSeedController(service, new ImportedSeedLimiter(), off);
     await controller.list(request, response);
     await controller.create(request, { id: 'i' } as never, response);
     await controller.addSlot(request, 'i', { id: 's' } as never, response);
@@ -54,7 +59,7 @@ describe('imported-seed routes (M-03 part B)', () => {
   it('answers 429 with Retry-After once an account used its budget', async () => {
     jest.useFakeTimers({ now: 1_000_000 });
     try {
-      const controller = new ImportedSeedController(service, new ImportedSeedLimiter());
+      const controller = new ImportedSeedController(service, new ImportedSeedLimiter(), off);
       for (let n = 0; n < IMPORTED_SEED_WRITES_PER_HOUR; n++) {
         await controller.remove(request, 'i', response);
       }
@@ -75,8 +80,31 @@ describe('imported-seed routes (M-03 part B)', () => {
     }
   });
 
-  it('declares the module with its controller and providers', () => {
-    expect(Reflect.getMetadata('controllers', EncryptedSecretModule)).toEqual([ImportedSeedController]);
+  it('refuses a plaintext secret in the raw body of a write while passwordWallet is on, and only then', async () => {
+    const mnemonic = { ...request, body: { id: 'i', mnemonic: 'x' } } as AuthenticatedRequest;
+    const phrase = { ...request, body: { v: 1, nonce: Array(12).fill('abandon').join(' ') } } as AuthenticatedRequest;
+    const guarded = new ImportedSeedController(service, new ImportedSeedLimiter(), on);
+    expect(await failure(Promise.resolve().then(() => guarded.create(mnemonic, { id: 'i' } as never, response)))).toBe(
+      '400 PlaintextSecretRefused',
+    );
+    expect(
+      await failure(Promise.resolve().then(() => guarded.addSlot(phrase, 'i', { id: 's' } as never, response))),
+    ).toBe('400 PlaintextSecretRefused');
+    expect(calls).toEqual([]);
+    // Off: the routes behave as before the feature (the validation pipe drops the unknown field).
+    const unguarded = new ImportedSeedController(service, new ImportedSeedLimiter(), off);
+    await unguarded.create(mnemonic, { id: 'i' } as never, response);
+    await unguarded.addSlot(phrase, 'i', { id: 's' } as never, response);
+    // On, a clean body goes through.
+    await guarded.create({ ...request, body: { id: 'i' } } as AuthenticatedRequest, { id: 'i' } as never, response);
+    expect(calls.map((call) => call[0])).toEqual(['create', 'addSlot', 'create']);
+  });
+
+  it('declares the module with its controllers', () => {
+    expect(Reflect.getMetadata('controllers', EncryptedSecretModule)).toEqual([
+      ImportedSeedController,
+      WalletSeedController,
+    ]);
   });
 });
 
@@ -115,6 +143,9 @@ describe('no decryption in the service', () => {
       /subtle\s*\.\s*(decrypt|unwrapKey|deriveKey|deriveBits)/,
       /@noble\/ciphers/,
       /node-forge|crypto-js|tweetnacl|libsodium|sjcl/,
+      // No password key derivation either (the password wallet): it would only serve to guess a password.
+      /\b(pbkdf2|scrypt|hkdf|argon2[a-z]*)(Sync)?\(/,
+      /from\s+['"](argon2|hash-wasm|@noble\/hashes\/(argon2|pbkdf2|scrypt|hkdf))/,
     ];
     const offenders = files(join(__dirname, '../../src')).filter((file) => {
       const text = readFileSync(file, 'utf8');

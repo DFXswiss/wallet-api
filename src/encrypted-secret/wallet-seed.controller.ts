@@ -1,0 +1,70 @@
+import { Body, Controller, Get, HttpCode, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { ApiBearerAuth, ApiCreatedResponse, ApiOkResponse, ApiTags } from '@nestjs/swagger';
+import { Response } from 'express';
+import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { walletError } from '../common/wallet-error';
+import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
+import { ImportedSeedResponseDto, ImportedSeedSlotDto } from './imported-seed.dto';
+import { assertNoPlaintextSecret } from './plaintext-secret';
+import { WalletSeedPasswordRequestDto, WalletSeedRequestDto, WalletSeedStateDto } from './wallet-seed.dto';
+import { WalletSeedLimiter } from './wallet-seed-limiter';
+import { WalletSeedService } from './wallet-seed.service';
+
+/**
+ * `/v1/wallet/seed` (feature `passwordWallet`). Order: WalletFeatureGuard (403 `WalletFeatureDisabled` while off),
+ * SessionGuard, the ValidationPipe (JSON types only), the per-account budget, the plaintext guard on the raw body, then
+ * the service, which checks shape and sizes and reads and writes only this service's database.
+ */
+@ApiTags('wallet-seed')
+@ApiBearerAuth()
+@RequireWalletFeature('passwordWallet')
+@UseGuards(WalletFeatureGuard, SessionGuard)
+@Controller('wallet/seed')
+export class WalletSeedController {
+  constructor(
+    private readonly seeds: WalletSeedService,
+    private readonly limiter: WalletSeedLimiter,
+  ) {}
+
+  private budget(kind: 'read' | 'write', request: AuthenticatedRequest, response: Response): string {
+    const walletAccountId = request.walletAccountId as string;
+    const retryAfter = this.limiter.take(kind, walletAccountId);
+    if (retryAfter !== undefined) {
+      response.setHeader('Retry-After', String(retryAfter));
+      throw walletError(429, 'WalletSeedRateLimited');
+    }
+    return walletAccountId;
+  }
+
+  @Get()
+  @ApiOkResponse({ type: WalletSeedStateDto })
+  get(@Req() request: AuthenticatedRequest, @Res({ passthrough: true }) response: Response) {
+    return this.seeds.get(this.budget('read', request, response));
+  }
+
+  @Post()
+  @HttpCode(201)
+  @ApiCreatedResponse({ type: ImportedSeedResponseDto })
+  create(
+    @Req() request: AuthenticatedRequest,
+    @Body() dto: WalletSeedRequestDto,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    const walletAccountId = this.budget('write', request, response);
+    assertNoPlaintextSecret(request.body);
+    return this.seeds.create(walletAccountId, dto);
+  }
+
+  @Post('password')
+  @HttpCode(200)
+  @ApiOkResponse({ type: ImportedSeedSlotDto })
+  changePassword(
+    @Req() request: AuthenticatedRequest,
+    @Body() dto: WalletSeedPasswordRequestDto,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    const walletAccountId = this.budget('write', request, response);
+    assertNoPlaintextSecret(request.body);
+    return this.seeds.changePassword(walletAccountId, dto);
+  }
+}

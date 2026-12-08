@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { BITCOIN_PREPARE_ADVISORY_LOCK } from '../bitcoin/bitcoin-send.store';
+import { SeedProtection } from '../entities/wallet-account.entity';
 import {
   ENCRYPTED_SECRET_ALG,
   ENCRYPTED_SECRET_FORMAT_VERSION,
@@ -42,7 +43,9 @@ export type SecretRefusal =
   | 'too-many-slots'
   | 'slot-not-found'
   | 'last-slot'
-  | 'payment-pending';
+  | 'payment-pending'
+  /** A wallet seed for an account whose seed protection is not `password`. */
+  | 'protection-mismatch';
 
 const UNIQUE_VIOLATION = '23505';
 
@@ -105,8 +108,8 @@ const SLOT_COLUMNS = `s."id", s."encrypted_secret_id", s."kind", c."credential_i
 
 /**
  * The encrypted secrets of a wallet account in the database of this service, generic over `purpose` (M-03 part B,
- * E-32): the imported seeds use it now; the project for passkeys without PRF can use it with a `passphrase` slot. Only
- * bytes go in and out; nothing here can open them.
+ * E-32): the imported seeds, and the wallet seed of a password account with its `passphrase` slot. Only bytes and
+ * public key-derivation parameters go in and out; nothing here can open them.
  */
 @Injectable()
 export class EncryptedSecretStore {
@@ -131,11 +134,21 @@ export class EncryptedSecretStore {
     return secrets.map((secret) => secretView(secret, slots));
   }
 
+  /** The seed protection of the account (`prf` or `password`); undefined when the account does not exist. */
+  async seedProtection(walletAccountId: string): Promise<SeedProtection | undefined> {
+    const [row]: { seed_protection: SeedProtection }[] = await this.dataSource.query(
+      `SELECT "seed_protection" FROM "wallet_account" WHERE "id" = $1`,
+      [walletAccountId],
+    );
+    return row?.seed_protection;
+  }
+
   /**
    * Stores a secret with its first slots, inside one transaction under an advisory lock of the wallet account, so parallel
    * requests of one account can neither pass `max` together nor store one id twice. The ids are the device's; an id
    * that exists anywhere (another account's included) is refused, never overwritten. Every `passkey-prf` slot must name
-   * an active passkey of this account; the passkeys are locked against a parallel revocation until the commit.
+   * an active passkey of this account; the passkeys are locked against a parallel revocation until the commit. A
+   * `wallet-seed` is stored only for an account whose seed protection is `password`.
    */
   async create(
     walletAccountId: string,
@@ -153,6 +166,15 @@ export class EncryptedSecretStore {
           ENCRYPTED_SECRET_ADVISORY_LOCK,
           walletAccountId,
         ]);
+        if (purpose === 'wallet-seed') {
+          const [account]: { seed_protection: SeedProtection }[] = await manager.query(
+            `SELECT "seed_protection" FROM "wallet_account" WHERE "id" = $1`,
+            [walletAccountId],
+          );
+          if (account?.seed_protection !== 'password') {
+            return 'protection-mismatch';
+          }
+        }
         if (await this.idsTaken(manager, id, slots)) {
           return 'id-taken';
         }
@@ -181,7 +203,7 @@ export class EncryptedSecretStore {
           ],
         );
         for (const slot of slots) {
-          await this.insertSlot(manager, id, slot, credentials.get(slot.credentialId) as string);
+          await this.insertSlot(manager, id, slot, credentials);
         }
         return this.read(manager, walletAccountId, purpose, id);
       });
@@ -194,7 +216,10 @@ export class EncryptedSecretStore {
     }
   }
 
-  /** Adds a slot to a secret of the account (for example for another passkey of the same account). */
+  /**
+   * Adds a slot to a secret of the account (for example for another passkey of the same account, or the one
+   * `passphrase` slot).
+   */
   async addSlot(
     walletAccountId: string,
     purpose: EncryptedSecretPurpose,
@@ -214,7 +239,8 @@ export class EncryptedSecretStore {
         if (!credentials) {
           return 'credential-not-owned';
         }
-        const credential = credentials.get(slot.credentialId) as string;
+        // A passphrase slot has no passkey (null), so a second one finds the first.
+        const credential = slot.credentialId === null ? null : (credentials.get(slot.credentialId) as string);
         const existing: { credential_id: string | null }[] = await manager.query(
           `SELECT "credential_id" FROM "encrypted_secret_slot" WHERE "encrypted_secret_id" = $1`,
           [id],
@@ -225,7 +251,7 @@ export class EncryptedSecretStore {
         if (existing.length >= maxSlots) {
           return 'too-many-slots';
         }
-        await this.insertSlot(manager, id, slot, credential);
+        await this.insertSlot(manager, id, slot, credentials);
         await manager.query(`UPDATE "encrypted_secret" SET "updated_at" = now() WHERE "id" = $1`, [id]);
         const [row]: SlotRow[] = await manager.query(
           `SELECT ${SLOT_COLUMNS} FROM "encrypted_secret_slot" s
@@ -351,7 +377,8 @@ export class EncryptedSecretStore {
     walletAccountId: string,
     slots: ParsedSlot[],
   ): Promise<Map<string, string> | undefined> {
-    const wanted = [...new Set(slots.map((slot) => slot.credentialId))];
+    // Passphrase slots name no passkey.
+    const wanted = [...new Set(slots.flatMap((slot) => (slot.credentialId === null ? [] : [slot.credentialId])))];
     const rows: { id: string; credential_id: string }[] = await manager.query(
       `SELECT "id", "credential_id" FROM "passkey_credential"
        WHERE "wallet_account_id" = $1 AND "credential_id" = ANY($2::text[]) AND "revoked_at" IS NULL FOR SHARE`,
@@ -363,12 +390,69 @@ export class EncryptedSecretStore {
     return new Map(rows.map((row) => [row.credential_id, row.id]));
   }
 
-  private async insertSlot(manager: EntityManager, secretId: string, slot: ParsedSlot, credential: string) {
+  /** Inserts a slot; `credentials` maps the WebAuthn credential id of a `passkey-prf` slot to its row id. */
+  private async insertSlot(
+    manager: EntityManager,
+    secretId: string,
+    slot: ParsedSlot,
+    credentials: Map<string, string>,
+  ) {
     await manager.query(
-      `INSERT INTO "encrypted_secret_slot" ("id", "encrypted_secret_id", "kind", "credential_id", "nonce", "wrapped_key")
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [slot.id, secretId, slot.kind, credential, slot.nonce, slot.wrappedKey],
+      `INSERT INTO "encrypted_secret_slot" ("id", "encrypted_secret_id", "kind", "credential_id", "kdf", "nonce",
+         "wrapped_key") VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7)`,
+      [
+        slot.id,
+        secretId,
+        slot.kind,
+        slot.credentialId === null ? null : credentials.get(slot.credentialId),
+        slot.kdf === null ? null : JSON.stringify(slot.kdf),
+        slot.nonce,
+        slot.wrappedKey,
+      ],
     );
+  }
+
+  /**
+   * Replaces the `passphrase` slot of the account's one secret of `purpose` (a password change: the same data key,
+   * wrapped under the new password) in one transaction; the payload is never touched. `not-found` when the account has
+   * no such secret; `id-taken` when the new slot id exists anywhere.
+   */
+  async replacePassphraseSlot(
+    walletAccountId: string,
+    purpose: EncryptedSecretPurpose,
+    slot: ParsedSlot,
+  ): Promise<StoredSlot | SecretRefusal> {
+    try {
+      return await this.dataSource.transaction(async (manager) => {
+        const [secret]: { id: string }[] = await manager.query(
+          `SELECT "id" FROM "encrypted_secret" WHERE "wallet_account_id" = $1 AND "purpose" = $2 FOR UPDATE`,
+          [walletAccountId, purpose],
+        );
+        if (!secret) {
+          return 'not-found';
+        }
+        if (await this.idsTaken(manager, undefined, [slot])) {
+          return 'id-taken';
+        }
+        await manager.query(
+          `DELETE FROM "encrypted_secret_slot" WHERE "encrypted_secret_id" = $1 AND "kind" = 'passphrase'`,
+          [secret.id],
+        );
+        await this.insertSlot(manager, secret.id, slot, new Map());
+        await manager.query(`UPDATE "encrypted_secret" SET "updated_at" = now() WHERE "id" = $1`, [secret.id]);
+        const [row]: SlotRow[] = await manager.query(
+          `SELECT ${SLOT_COLUMNS} FROM "encrypted_secret_slot" s
+           LEFT JOIN "passkey_credential" c ON c."id" = s."credential_id" WHERE s."id" = $1`,
+          [slot.id],
+        );
+        return slotView(row);
+      });
+    } catch (error) {
+      if (isUniqueViolation(error)) {
+        return 'id-taken';
+      }
+      throw error;
+    }
   }
 
   private async read(

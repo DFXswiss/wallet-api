@@ -13,4 +13,8 @@ export const DevEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
+  // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
+  walletFeatures: {
+    passwordWallet: true, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
+  },
 };

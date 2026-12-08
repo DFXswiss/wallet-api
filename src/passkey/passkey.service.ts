@@ -16,7 +16,7 @@ import { RelyingPartyService } from '../config/relying-party.service';
 import { EncryptedSecretStore } from '../encrypted-secret/encrypted-secret.store';
 import { PasskeyChallenge } from '../entities/passkey-challenge.entity';
 import { PasskeyCredential } from '../entities/passkey-credential.entity';
-import { WalletAccount } from '../entities/wallet-account.entity';
+import { SeedProtection, WalletAccount } from '../entities/wallet-account.entity';
 import { SessionService } from '../auth/session.service';
 import {
   WEBAUTHN_VERIFIER,
@@ -254,6 +254,7 @@ export class PasskeyService {
   async finishRegistration(
     body: unknown,
     beforeCreate: () => void = () => undefined,
+    seedProtection: SeedProtection = 'prf',
   ): Promise<{ token: string; accountId: string }> {
     const payload = (body ?? {}) as Record<string, unknown>;
     const response = payload.response as (RegistrationResponseJSON & PasskeyResponseLike) | undefined;
@@ -282,7 +283,9 @@ export class PasskeyService {
     try {
       return await this.dataSource.transaction(async (manager) => {
         await this.deleteUsableChallenge(manager, challenge.id, new Date());
-        const account = manager.create(WalletAccount, {});
+        // `prf` is the column's default; a password account stores its seed as ciphertext next (README, "Password
+        // wallet").
+        const account = manager.create(WalletAccount, seedProtection === 'password' ? { seedProtection } : {});
         await manager.save(account);
         const credential = manager.create(PasskeyCredential, {
           walletAccountId: account.id,

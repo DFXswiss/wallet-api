@@ -1,0 +1,319 @@
+import { DataSource, EntityManager } from 'typeorm';
+import { WalletFeatures } from '../../src/config/wallet-features';
+import { API_ROLE } from '../../src/database/database-roles';
+import { parsePayload, parseSlot, ALL_SLOT_KINDS } from '../../src/encrypted-secret/encrypted-secret.format';
+import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
+import { ImportedSeedService } from '../../src/encrypted-secret/imported-seed.service';
+import { WalletSeedService } from '../../src/encrypted-secret/wallet-seed.service';
+import { PasswordWallet1798750000000 } from '../../src/migrations/1798750000000-PasswordWallet';
+import { freshSchema, testDatabaseUrl } from '../sync/support/database';
+import { b64, failure, kdf, passphraseSlot, payload, slot, uuid } from './fixtures';
+
+const PASSWORD = '00000000-0000-4000-8000-0000000000e5';
+const OTHER_PASSWORD = '00000000-0000-4000-8000-0000000000e6';
+const PRF = '00000000-0000-4000-8000-0000000000e7';
+const UNKNOWN = '00000000-0000-4000-8000-0000000000e8';
+const LOGIN = 'wallet_api_password_test';
+
+async function apiSource(): Promise<DataSource> {
+  const url = new URL(testDatabaseUrl());
+  url.username = LOGIN;
+  url.password = 'password-test';
+  const source = new DataSource({ type: 'postgres', url: url.toString() });
+  await source.initialize();
+  return source;
+}
+
+/**
+ * The wallet seed of a password account and the passphrase slots of imported seeds (feature `passwordWallet`; README,
+ * "Password wallet") on Postgres, as the login of the service with only the grants of `wallet_api`. Needs
+ * SYNC_TEST_DATABASE_URL (`npm run test:sync`), a database the test wipes.
+ */
+describe('the password wallet in the database', () => {
+  let owner: DataSource;
+  let api: DataSource;
+  let seeds: WalletSeedService;
+  let imports: ImportedSeedService;
+  let credential: string;
+
+  beforeAll(async () => {
+    owner = await freshSchema();
+    await owner.query(`DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${LOGIN}') THEN
+        CREATE ROLE "${LOGIN}" LOGIN PASSWORD 'password-test' NOSUPERUSER;
+      END IF;
+    END $$`);
+    await owner.query(`GRANT "${API_ROLE}" TO "${LOGIN}"`);
+    await owner.query(`GRANT CONNECT ON DATABASE "${new URL(testDatabaseUrl()).pathname.slice(1)}" TO "${LOGIN}"`);
+    api = await apiSource();
+    seeds = new WalletSeedService(new EncryptedSecretStore(api));
+    imports = new ImportedSeedService(new EncryptedSecretStore(api), new WalletFeatures({ passwordWallet: true }));
+  });
+
+  afterAll(async () => {
+    await api?.destroy();
+    await owner?.destroy();
+  });
+
+  beforeEach(async () => {
+    await owner.query(`TRUNCATE "wallet_account" CASCADE`);
+    await owner.query(
+      `INSERT INTO "wallet_account" ("id", "seed_protection") VALUES ($1, 'password'), ($2, 'password'), ($3, 'prf')`,
+      [PASSWORD, OTHER_PASSWORD, PRF],
+    );
+    const [row] = await owner.query(
+      `INSERT INTO "passkey_credential" ("wallet_account_id", "credential_id", "public_key", "user_handle")
+       VALUES ($1, 'Y3JlZGVudGlhbA', 'pk', 'handle') RETURNING "id"`,
+      [PASSWORD],
+    );
+    credential = row.id;
+  });
+
+  const body = (n: number, overrides: Record<string, unknown> = {}) => ({
+    id: uuid('d', n),
+    payload: payload({ ciphertext: b64(48, n) }),
+    slots: [passphraseSlot({ id: uuid('e', n) })],
+    ...overrides,
+  });
+
+  describe('GET /v1/wallet/seed', () => {
+    it('answers the seed protection and no seed before one is stored', async () => {
+      expect(await seeds.get(PRF)).toEqual({ seedProtection: 'prf', walletSeed: null });
+      expect(await seeds.get(PASSWORD)).toEqual({ seedProtection: 'password', walletSeed: null });
+      expect(await failure(seeds.get(UNKNOWN))).toBe('401 SessionInvalid');
+    });
+
+    it('answers the stored seed to its own account only', async () => {
+      const stored = await seeds.create(PASSWORD, body(1));
+      expect(stored).toMatchObject({
+        id: uuid('d', 1),
+        payload: { v: 1, alg: 'A256GCM', nonce: b64(12), ciphertext: b64(48, 1) },
+        slots: [
+          {
+            v: 1,
+            id: uuid('e', 1),
+            kind: 'passphrase',
+            credentialId: null,
+            kdf: kdf(),
+            nonce: b64(12, 4),
+            wrappedKey: b64(48, 5),
+          },
+        ],
+      });
+      expect(await seeds.get(PASSWORD)).toEqual({ seedProtection: 'password', walletSeed: stored });
+      expect(await seeds.get(OTHER_PASSWORD)).toEqual({ seedProtection: 'password', walletSeed: null });
+      // Neither an imported seed of the account nor anything another account sees.
+      expect(await imports.list(PASSWORD)).toEqual({ items: [] });
+      expect(await failure(imports.remove(PASSWORD, uuid('d', 1)))).toBe('404 ImportedSeedNotFound');
+      expect(await failure(imports.remove(OTHER_PASSWORD, uuid('d', 1)))).toBe('404 ImportedSeedNotFound');
+      const [row] = await owner.query(`SELECT "purpose", "wallet_account_id" FROM "encrypted_secret"`);
+      expect(row).toEqual({ purpose: 'wallet-seed', wallet_account_id: PASSWORD });
+    });
+  });
+
+  describe('POST /v1/wallet/seed', () => {
+    it('stores one seed per account and never replaces it', async () => {
+      await seeds.create(PASSWORD, body(1));
+      expect(await failure(seeds.create(PASSWORD, body(2)))).toBe('409 WalletSeedExists');
+      const results = await Promise.allSettled([
+        seeds.create(OTHER_PASSWORD, body(3)),
+        seeds.create(OTHER_PASSWORD, body(4)),
+      ]);
+      expect(results.map((result) => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+      const rows = await owner.query(`SELECT "id", "ciphertext" FROM "encrypted_secret" ORDER BY "id"`);
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toEqual({ id: uuid('d', 1), ciphertext: Buffer.alloc(48, 1) });
+    });
+
+    it('stores a seed only for a password account', async () => {
+      expect(await failure(seeds.create(PRF, body(1)))).toBe('409 SeedProtectionMismatch');
+      expect(await failure(seeds.create(UNKNOWN, body(2)))).toBe('409 SeedProtectionMismatch');
+      expect(await owner.query(`SELECT 1 FROM "encrypted_secret"`)).toEqual([]);
+    });
+
+    it.each([
+      ['no slot', { slots: [] }, '400 EncryptedSecretInvalid'],
+      [
+        'two slots',
+        { slots: [passphraseSlot({ id: uuid('e', 8) }), slot({ id: uuid('e', 9) })] },
+        '400 EncryptedSecretInvalid',
+      ],
+      ['a passkey slot', { slots: [slot({ id: uuid('e', 9) })] }, '400 EncryptedSecretInvalid'],
+      ['weak parameters', { slots: [passphraseSlot({ kdf: kdf({ iterations: 1 }) })] }, '400 KdfParametersTooWeak'],
+      ['a bad payload', { payload: payload({ v: 2 }) }, '400 EncryptedSecretInvalid'],
+      ['a bad id', { id: 'x' }, '400 EncryptedSecretInvalid'],
+    ])('refuses %s and stores nothing', async (_name, overrides, answer) => {
+      expect(await failure(seeds.create(PASSWORD, body(1, overrides)))).toBe(answer);
+      expect(await owner.query(`SELECT 1 FROM "encrypted_secret"`)).toEqual([]);
+    });
+
+    it('refuses an id that exists anywhere', async () => {
+      await seeds.create(OTHER_PASSWORD, body(1));
+      expect(await failure(seeds.create(PASSWORD, body(1, { slots: [passphraseSlot({ id: uuid('e', 7) })] })))).toBe(
+        '409 EncryptedSecretIdTaken',
+      );
+      expect(await failure(seeds.create(PASSWORD, body(2, { slots: [passphraseSlot({ id: uuid('e', 1) })] })))).toBe(
+        '409 EncryptedSecretIdTaken',
+      );
+    });
+  });
+
+  describe('POST /v1/wallet/seed/password', () => {
+    it('replaces the passphrase slot and keeps the payload', async () => {
+      const stored = await seeds.create(PASSWORD, body(1));
+      await seeds.create(OTHER_PASSWORD, body(2));
+      const next = passphraseSlot({
+        id: uuid('f', 1),
+        kdf: kdf({ memoryKiB: 131072, iterations: 4, salt: b64(32, 8) }),
+        wrappedKey: b64(48, 9),
+      });
+      const changed = await seeds.changePassword(PASSWORD, next);
+      expect(changed).toMatchObject({ id: uuid('f', 1), kind: 'passphrase', credentialId: null, kdf: next.kdf });
+      const { walletSeed } = await seeds.get(PASSWORD);
+      expect(walletSeed?.payload).toEqual(stored.payload);
+      expect(walletSeed?.slots).toEqual([changed]);
+      expect(walletSeed!.updatedAt >= stored.updatedAt).toBe(true);
+      // The other account's seed is untouched.
+      expect((await seeds.get(OTHER_PASSWORD)).walletSeed?.slots.map((entry) => entry.id)).toEqual([uuid('e', 2)]);
+    });
+
+    it('refuses without a stored seed, a passkey slot, a weak or taken slot', async () => {
+      expect(await failure(seeds.changePassword(PASSWORD, passphraseSlot()))).toBe('404 WalletSeedNotFound');
+      expect(await failure(seeds.changePassword(PRF, passphraseSlot()))).toBe('404 WalletSeedNotFound');
+      await seeds.create(PASSWORD, body(1));
+      expect(await failure(seeds.changePassword(PASSWORD, slot({ id: uuid('f', 2) })))).toBe(
+        '400 EncryptedSecretInvalid',
+      );
+      expect(await failure(seeds.changePassword(PASSWORD, passphraseSlot({ kdf: kdf({ memoryKiB: 1024 }) })))).toBe(
+        '400 KdfParametersTooWeak',
+      );
+      expect(await failure(seeds.changePassword(PASSWORD, passphraseSlot({ id: uuid('e', 1) })))).toBe(
+        '409 EncryptedSecretIdTaken',
+      );
+      expect((await seeds.get(PASSWORD)).walletSeed?.slots.map((entry) => entry.id)).toEqual([uuid('e', 1)]);
+    });
+
+    it('answers a slot id stored between the check and the insert as taken, and passes other errors on', async () => {
+      await seeds.create(PASSWORD, body(1));
+      await seeds.create(OTHER_PASSWORD, body(2));
+      // A store whose id check sees nothing, as when another account's request commits right after it.
+      const blind = new EncryptedSecretStore({
+        transaction: (run: (manager: EntityManager) => Promise<unknown>) =>
+          api.transaction((manager) =>
+            run(
+              new Proxy(manager, {
+                get: (target, property) =>
+                  property === 'query'
+                    ? (sql: string, parameters: unknown[]) =>
+                        sql.includes('SELECT 1 FROM "encrypted_secret_slot"') ? [] : target.query(sql, parameters)
+                    : Reflect.get(target, property),
+              }),
+            ),
+          ),
+      } as unknown as DataSource);
+      const taken = parseSlot(passphraseSlot({ id: uuid('e', 2) }), ALL_SLOT_KINDS);
+      expect(await blind.replacePassphraseSlot(PASSWORD, 'wallet-seed', taken)).toBe('id-taken');
+      // A slot the table refuses (a passphrase slot without its key derivation) is no refusal of the store.
+      const broken = { ...parseSlot(passphraseSlot({ id: uuid('f', 3) }), ALL_SLOT_KINDS), kdf: null };
+      await expect(
+        new EncryptedSecretStore(api).replacePassphraseSlot(PASSWORD, 'wallet-seed', broken),
+      ).rejects.toThrow(/CHK_encrypted_secret_slot_kdf/);
+      expect((await seeds.get(PASSWORD)).walletSeed?.slots.map((entry) => entry.id)).toEqual([uuid('e', 1)]);
+    });
+  });
+
+  describe('passphrase slots of imported seeds', () => {
+    it('stores an import with a passphrase slot, at most one, and keeps it when the passkey is revoked', async () => {
+      const imported = await imports.create(PASSWORD, {
+        id: uuid('a', 1),
+        payload: payload(),
+        slots: [slot({ id: uuid('b', 1) }), passphraseSlot({ id: uuid('b', 2) })],
+      });
+      expect(imported.slots.map((entry) => [entry.kind, entry.credentialId])).toEqual([
+        ['passkey-prf', 'Y3JlZGVudGlhbA'],
+        ['passphrase', null],
+      ]);
+      expect(await failure(imports.addSlot(PASSWORD, uuid('a', 1), passphraseSlot({ id: uuid('b', 3) })))).toBe(
+        '409 SlotExists',
+      );
+      // A user without a PRF passkey imports with the passphrase slot alone.
+      await imports.create(OTHER_PASSWORD, {
+        id: uuid('a', 2),
+        payload: payload(),
+        slots: [passphraseSlot({ id: uuid('b', 4) })],
+      });
+      await api.transaction((manager) => EncryptedSecretStore.removeSlotsOfCredential(manager, credential));
+      const [after] = (await imports.list(PASSWORD)).items;
+      expect(after.slots.map((entry) => entry.kind)).toEqual(['passphrase']);
+      expect(await failure(imports.removeSlot(PASSWORD, uuid('a', 1), uuid('b', 2)))).toBe('409 LastSlot');
+      await imports.addSlot(PASSWORD, uuid('a', 1), slot({ id: uuid('b', 5) }));
+      await imports.removeSlot(PASSWORD, uuid('a', 1), uuid('b', 2));
+      expect((await imports.list(PASSWORD)).items[0].slots.map((entry) => entry.kind)).toEqual(['passkey-prf']);
+      await imports.addSlot(PASSWORD, uuid('a', 1), passphraseSlot({ id: uuid('b', 6) }));
+    });
+  });
+
+  describe('the table', () => {
+    it('enforces the slot kinds, one wallet seed and one passphrase slot', async () => {
+      await seeds.create(PASSWORD, body(1));
+      const insertSlot = (id: string, kind: string, credentialId: string | null, kdfValue: unknown) =>
+        owner.query(
+          `INSERT INTO "encrypted_secret_slot" ("id", "encrypted_secret_id", "kind", "credential_id", "kdf", "nonce",
+             "wrapped_key") VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7)`,
+          [id, uuid('d', 1), kind, credentialId, JSON.stringify(kdfValue), Buffer.alloc(12), Buffer.alloc(48)],
+        );
+      await expect(insertSlot(uuid('c', 1), 'passphrase', null, kdf())).rejects.toThrow(
+        /UQ_encrypted_secret_slot_passphrase/,
+      );
+      await expect(insertSlot(uuid('c', 2), 'passphrase', credential, kdf())).rejects.toThrow(
+        /CHK_encrypted_secret_slot_kdf/,
+      );
+      await expect(insertSlot(uuid('c', 3), 'passphrase', null, null)).rejects.toThrow(/CHK_encrypted_secret_slot_kdf/);
+      await expect(insertSlot(uuid('c', 4), 'passphrase', null, 'argon2id')).rejects.toThrow(
+        /CHK_encrypted_secret_slot_kdf/,
+      );
+      await expect(insertSlot(uuid('c', 5), 'passkey-prf', credential, kdf())).rejects.toThrow(
+        /CHK_encrypted_secret_slot_kdf/,
+      );
+      await expect(
+        owner.query(
+          `INSERT INTO "encrypted_secret" ("id", "wallet_account_id", "purpose", "format_version", "alg", "nonce",
+             "ciphertext") VALUES ($1, $2, 'wallet-seed', 1, 'A256GCM', $3, $4)`,
+          [uuid('d', 9), PASSWORD, Buffer.alloc(12), Buffer.alloc(32)],
+        ),
+      ).rejects.toThrow(/UQ_encrypted_secret_wallet_seed/);
+      await expect(
+        owner.query(
+          `INSERT INTO "encrypted_secret" ("id", "wallet_account_id", "purpose", "format_version", "alg", "nonce",
+             "ciphertext") VALUES ($1, $2, 'other', 1, 'A256GCM', $3, $4)`,
+          [uuid('d', 8), PASSWORD, Buffer.alloc(12), Buffer.alloc(32)],
+        ),
+      ).rejects.toThrow(/CHK_encrypted_secret_purpose/);
+      // The parsed payload helper still checks the envelope.
+      expect(parsePayload(payload())).toEqual({ nonce: Buffer.alloc(12, 1), ciphertext: Buffer.alloc(64, 1) });
+    });
+
+    it('refuses to migrate down while a password wallet exists, and migrates down and up without one', async () => {
+      const migration = new PasswordWallet1798750000000();
+      const runner = owner.createQueryRunner();
+      try {
+        await expect(migration.down(runner)).rejects.toThrow(/rollback is refused/);
+        expect(await owner.query(`SELECT "seed_protection" FROM "wallet_account" WHERE "id" = $1`, [PASSWORD])).toEqual(
+          [{ seed_protection: 'password' }],
+        );
+        await owner.query(`TRUNCATE "wallet_account" CASCADE`);
+        await migration.down(runner);
+        expect(
+          await owner.query(
+            `SELECT 1 FROM information_schema.columns WHERE table_name = 'wallet_account' AND column_name = 'seed_protection'`,
+          ),
+        ).toEqual([]);
+        await migration.up(runner);
+      } finally {
+        await runner.release();
+      }
+      await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [PRF]);
+      expect(await seeds.get(PRF)).toEqual({ seedProtection: 'prf', walletSeed: null });
+    });
+  });
+});

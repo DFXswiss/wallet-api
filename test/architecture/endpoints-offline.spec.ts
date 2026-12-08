@@ -508,6 +508,64 @@ function cases(context: Context): Case[] {
       session: true,
     },
 
+    // The wallet seed of a password account (feature passwordWallet, on in loc): the database of this service only. The
+    // session's account was registered without seedProtection, so it is a prf account.
+    {
+      route: 'GET /v1/wallet/seed',
+      label: 'wallet seed',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/seed',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/seed',
+      label: 'store the wallet seed',
+      status: 409,
+      code: 'SeedProtectionMismatch',
+      method: 'POST',
+      path: '/v1/wallet/seed',
+      session: true,
+      json: {
+        id: '00000000-0000-4000-8000-00000000d001',
+        payload: { v: 1, alg: 'A256GCM', nonce: 'AAAAAAAAAAAAAAAA', ciphertext: 'A'.repeat(64) },
+        slots: [
+          {
+            v: 1,
+            id: '00000000-0000-4000-8000-00000000e001',
+            kind: 'passphrase',
+            kdf: {
+              name: 'argon2id',
+              version: 19,
+              memoryKiB: 65536,
+              iterations: 3,
+              parallelism: 1,
+              salt: 'A'.repeat(22),
+            },
+            nonce: 'AAAAAAAAAAAAAAAA',
+            wrappedKey: 'A'.repeat(64),
+          },
+        ],
+      },
+    },
+    {
+      route: 'POST /v1/wallet/seed/password',
+      label: 'change the wallet password',
+      status: 404,
+      code: 'WalletSeedNotFound',
+      method: 'POST',
+      path: '/v1/wallet/seed/password',
+      session: true,
+      json: {
+        v: 1,
+        id: '00000000-0000-4000-8000-00000000e002',
+        kind: 'passphrase',
+        kdf: { name: 'argon2id', version: 19, memoryKiB: 65536, iterations: 3, parallelism: 1, salt: 'A'.repeat(22) },
+        nonce: 'AAAAAAAAAAAAAAAA',
+        wrappedKey: 'A'.repeat(64),
+      },
+    },
+
     // ENS (evm family).
     {
       route: 'GET /v1/wallet/ens/address',

@@ -8,6 +8,7 @@ import { ClientKeyService } from '../src/common/client-key.service';
 import { walletError } from '../src/common/wallet-error';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/common/wallet-exception.filter';
 import { RelyingPartyService } from '../src/config/relying-party.service';
+import { WalletFeatures } from '../src/config/wallet-features';
 import { PasskeyConfiguredGuard } from '../src/passkey/passkey-configured.guard';
 import { PasskeyController } from '../src/passkey/passkey.controller';
 import {
@@ -211,6 +212,7 @@ async function launch(store: ReturnType<typeof memoryChallenges>): Promise<INest
       RegistrationLimiter,
       PasskeyConfiguredGuard,
       SessionGuard,
+      { provide: WalletFeatures, useValue: new WalletFeatures({ passwordWallet: false }) },
     ],
   }).compile();
   const app = moduleRef.createNestApplication({ bodyParser: false });
