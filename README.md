@@ -917,8 +917,10 @@ Errors:
 
 A watch-only 2-of-3 multisig account: two hardware devices of the customer and the DFX co-signer
 ([docs/ultra-multisig.md](docs/ultra-multisig.md)). Only public keys reach this service; it never signs. The routes
-`POST /v1/wallet/ultra/:blockchain/...` need a wallet session and the `bitcoin` family switched on, in the guard order
-of the Bitcoin routes. Each one answers from the database only.
+`POST /v1/wallet/ultra/:blockchain/...` need a wallet session, the `bitcoin` family and the feature `ultra` switched on
+(`walletFeatures.ultra` in `src/config/environments/`: on in `loc` and `dev`, off in `stg` and `prd`). While the
+family is off they answer 403 `WalletFamilyDisabled`, while the feature is off 403 `WalletFeatureDisabled`, both before
+the session check and the body. Each one answers from the database only.
 
 - `descriptor` `{ descriptor }`: registers `wsh(sortedmulti(2,K1,K2,K3))`, with each key
   `[fingerprint/48h/coin h/account h/2h]xpub/<0;1>/*` and an optional `#checksum`; up to 5 per account and blockchain.

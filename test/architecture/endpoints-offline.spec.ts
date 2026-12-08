@@ -5,6 +5,7 @@ import { DataSource } from 'typeorm';
 import { MAINNET_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import { FINAL_SEQUENCE, buildUnsignedPayment } from '../../src/bitcoin/psbt-builder';
 import { WalletFamilies } from '../../src/config/wallet-families';
+import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { p2wpkh } from '../bitcoin-fixtures';
 import {
   CHANGE,
@@ -105,6 +106,8 @@ type Case = {
   status: number;
   /** The `code` of the error body, for a case whose endpoint answers with an error. */
   code?: string;
+  /** A feature of `walletFeatures` switched off for this case only (the test environment `loc` has it on). */
+  featureOff?: WalletFeature;
 };
 
 type Context = {
@@ -356,6 +359,18 @@ function cases(context: Context): Case[] {
       session: true,
       json: () => context.ultraBody('submit'),
     },
+    // The same routes with the `ultra` feature switched off (stg and prd): refused before the session and the body.
+    ...(['descriptor', 'account', 'prepare', 'combine', 'submit'] as const).map((name): Case => ({
+      route: `POST ${ultraRoute}/${name}`,
+      label: `${name} while the ultra feature is off`,
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'POST',
+      path: `${ultra}/${name}`,
+      session: true,
+      json: {},
+      featureOff: 'ultra',
+    })),
 
     // Prices.
     {
@@ -737,7 +752,18 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       const entry = cases(context()).find((item) => `${item.route} (${item.label})` === name) as Case;
       const json = typeof entry.json === 'function' ? await (entry.json as () => Promise<unknown>)() : entry.json;
       guard.take();
-      const { status, code } = await call(entry, json);
+      const features = app.get(WalletFeatures);
+      const off = entry.featureOff;
+      const switchedOff = off
+        ? jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== off)
+        : undefined;
+      let answer: { status: number; code?: string };
+      try {
+        answer = await call(entry, json);
+      } finally {
+        switchedOff?.mockRestore();
+      }
+      const { status, code } = answer;
       // Work the request started without awaiting it counts as well.
       await new Promise((resolve) => setTimeout(resolve, 50));
       const attempts = guard.take();

@@ -13,4 +13,8 @@ export const DevEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
+  // Features deployed switched off until they are released (src/config/wallet-features.ts).
+  walletFeatures: {
+    ultra: true, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
+  },
 };

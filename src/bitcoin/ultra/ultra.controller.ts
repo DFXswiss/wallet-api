@@ -9,6 +9,7 @@ import {
 } from '@nestjs/swagger';
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../../auth/session.guard';
+import { RequireWalletFeature, WalletFeatureGuard } from '../../config/wallet-feature.guard';
 import { AccountLimiter } from '../account-limiter';
 import { BitcoinFamilyGuard } from '../bitcoin-family.guard';
 import { BITCOIN_NETWORKS } from '../bitcoin-network';
@@ -46,12 +47,14 @@ function retryLater(response: Response, error: unknown): never {
   throw error;
 }
 
-// The DFX Ultra account (README, "DFX Ultra"): a watch-only 2-of-3 multisig. Guard order as the Bitcoin routes:
-// BitcoinFamilyGuard (403 WalletFamilyDisabled while the bitcoin family is off), SessionGuard, the ValidationPipe,
-// then the service. Every route answers from the database of wallet-api only.
+// The DFX Ultra account (README, "DFX Ultra"): a watch-only 2-of-3 multisig. Guard order: BitcoinFamilyGuard (403
+// WalletFamilyDisabled while the bitcoin family is off), WalletFeatureGuard (403 WalletFeatureDisabled while the
+// `ultra` feature is off), SessionGuard, the ValidationPipe, then the service. Every route answers from the database of
+// wallet-api only.
 @ApiTags('ultra')
 @ApiBearerAuth()
-@UseGuards(BitcoinFamilyGuard, SessionGuard)
+@RequireWalletFeature('ultra')
+@UseGuards(BitcoinFamilyGuard, WalletFeatureGuard, SessionGuard)
 @Controller('wallet/ultra/:blockchain')
 export class UltraController {
   constructor(

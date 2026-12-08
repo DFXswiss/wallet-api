@@ -6,6 +6,11 @@ The routes are in README.md, section "DFX Ultra". Like every endpoint, they read
 service ([architecture-rule.md](architecture-rule.md)). The sync service syncs the account's addresses and broadcasts
 its payments.
 
+The feature switch `ultra` (`walletFeatures` in `src/config/environments/`, `src/config/wallet-features.ts`) is on in
+`loc` and `dev` and off in `stg` and `prd`. While it is off, every Ultra route answers 403 `WalletFeatureDisabled`
+(WalletFeatureGuard, after the bitcoin family guard and before the session). Switching it on is a configuration pull
+request of its own, on the order of a person (CONTRIBUTING.md, "Development and release workflow").
+
 ## Bitcoin (built)
 
 - **Descriptor.** `wsh(sortedmulti(2,K1,K2,K3))` with each key `[fingerprint/48h/coin h/account h/2h]xpub/<0;1>/*`
@@ -49,6 +54,15 @@ its payments.
 
 Sale: prepare with the DFX deposit address as the destination, one device signs, the DFX co-signer adds its signature,
 then combine and submit. Transfer: prepare, both devices sign, then combine and submit.
+
+### Known limitation: change address reuse
+
+Prepare takes the first change address (chain 1) without a transaction. It does not reserve it: two prepared payments
+of one Ultra account that are live at the same time get the same change address, and so do both of them once they are
+submitted, until the sync service has seen the first one's change output. The funds are safe (the address belongs to
+the account), but the address is used twice, which links the two payments on chain. A fix would skip the change
+addresses of live prepared payments and of queued or broadcast outbox rows of the account (both are in the database),
+and let the sync service extend the gap of chain 1 accordingly.
 
 ## Ethereum: Safe 2-of-3 (finding, not built)
 

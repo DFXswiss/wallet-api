@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { WalletConfigModule } from '../config/config.module';
+import { WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { AccountLimiter } from './account-limiter';
 import { BalanceHistoryLimiter } from './balance-history-limiter';
 import { BitcoinBalanceHistoryController } from './bitcoin-balance-history.controller';
@@ -23,6 +24,7 @@ import { UltraStore } from './ultra/ultra.store';
     BitcoinSendStore,
     UltraService,
     UltraStore,
+    WalletFeatureGuard,
     AccountLimiter,
     BalanceHistoryLimiter,
     PrepareLimiter,
