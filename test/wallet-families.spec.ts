@@ -281,11 +281,14 @@ describe('GET /v1/wallet/config', () => {
     await app?.close();
   });
 
-  it('returns the families without a session', async () => {
+  it('returns the families and the features without a session', async () => {
     const response = await fetch(`${baseUrl}/v1/wallet/config`);
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')).toContain('application/json');
-    await expect(response.json()).resolves.toEqual({ families: { bitcoin: true, spark: false, evm: false } });
+    await expect(response.json()).resolves.toEqual({
+      families: { bitcoin: true, spark: false, evm: false },
+      features: { fiatBalances: true },
+    });
   });
 
   it('has no EVM JSON-RPC route any more', async () => {

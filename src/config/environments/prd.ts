@@ -13,4 +13,8 @@ export const PrdEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
+  // New features are off on Staging and Production until a configuration pull request switches them on.
+  walletFeatures: {
+    fiatBalances: false, // EUR and CHF balances of the linked DFX account (404 FIAT_BALANCES_DISABLED while off)
+  },
 };

@@ -15,6 +15,7 @@ import { PasskeyChallenge } from './entities/passkey-challenge.entity';
 import { PasskeyCredential } from './entities/passkey-credential.entity';
 import { PasskeyDiagnostic } from './entities/passkey-diagnostic.entity';
 import { WalletAccount } from './entities/wallet-account.entity';
+import { FiatModule } from './fiat/fiat.module';
 import { HealthModule } from './health/health.module';
 import { LnurlModule } from './lnurl/lnurl.module';
 import { OutboundModule } from './outbound/outbound.module';
@@ -63,6 +64,7 @@ import { WalletModule } from './wallet/wallet.module';
     EnsModule,
     SparkModule,
     EncryptedSecretModule,
+    FiatModule,
   ],
 })
 export class AppModule {}

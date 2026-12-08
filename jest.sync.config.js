@@ -21,6 +21,10 @@ module.exports = {
     // M-03 part B: the encrypted secrets and the imported seeds on top of them.
     '<rootDir>/test/encrypted-secret/**/*.spec.ts',
     '<rootDir>/test/encrypted-secret/**/*.db-spec.ts',
+    // The fiat balances of the linked DFX account (endpoint side; the sync side is in test/sync/dfx/).
+    '<rootDir>/test/fiat/**/*.spec.ts',
+    '<rootDir>/test/wallet-features.spec.ts',
+    '<rootDir>/test/fiat/**/*.db-spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
@@ -54,6 +58,11 @@ module.exports = {
     'src/config/wallet-lookups.ts',
     'src/lnurl/lnurl.service.ts',
     'src/ens/ens.service.ts',
+    // The fiat balances: the link of the DFX account, the tables, the route, and the feature switches.
+    'src/migrations/1798750000000-DfxLink.ts',
+    'src/migrations/1798760000000-FiatBalance.ts',
+    'src/fiat/**/*.ts',
+    'src/config/wallet-features.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

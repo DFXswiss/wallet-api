@@ -1,6 +1,7 @@
 import { Controller, Get } from '@nestjs/common';
 import { ApiOkResponse, ApiProperty, ApiTags } from '@nestjs/swagger';
 import { WalletConfigResponse, WalletFamilies } from './wallet-families';
+import { WalletFeature, WalletFeatures } from './wallet-features';
 
 class WalletFamiliesDto {
   @ApiProperty({ description: 'Bitcoin on-chain', example: true })
@@ -13,20 +14,33 @@ class WalletFamiliesDto {
   evm: boolean;
 }
 
-class WalletConfigDto implements WalletConfigResponse {
+class WalletFeaturesDto {
+  @ApiProperty({ description: 'EUR and CHF balances of the linked DFX account (GET /v1/wallet/fiat)', example: false })
+  fiatBalances: boolean;
+}
+
+export type WalletConfigAnswer = WalletConfigResponse & { features: Record<WalletFeature, boolean> };
+
+class WalletConfigDto implements WalletConfigAnswer {
   @ApiProperty({ type: WalletFamiliesDto })
   families: WalletFamiliesDto;
+
+  @ApiProperty({ type: WalletFeaturesDto })
+  features: WalletFeaturesDto;
 }
 
 @ApiTags('config')
 @Controller('wallet/config')
 export class WalletConfigController {
-  constructor(private readonly families: WalletFamilies) {}
+  constructor(
+    private readonly families: WalletFamilies,
+    private readonly features: WalletFeatures,
+  ) {}
 
-  // Public: the app shows exactly the families that are true here.
+  // Public: the app shows exactly the families and features that are true here.
   @Get()
   @ApiOkResponse({ type: WalletConfigDto })
-  get(): WalletConfigResponse {
-    return this.families.toResponse();
+  get(): WalletConfigAnswer {
+    return { ...this.families.toResponse(), features: this.features.toResponse() };
   }
 }

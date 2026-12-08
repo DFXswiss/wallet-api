@@ -18,6 +18,8 @@ const migrations = [
   'src/migrations/1798720000000-PasskeyCeremonyBegin.ts',
   'src/migrations/1798730000000-EncryptedSecret.ts',
   'src/migrations/1798740000000-WalletSession.ts',
+  'src/migrations/1798750000000-DfxLink.ts',
+  'src/migrations/1798760000000-FiatBalance.ts',
 ];
 const files = [
   ...migrations,
@@ -83,6 +85,10 @@ describe('wallet schema safety', () => {
       'encrypted_secret_slot',
       'passkey_ceremony_begin',
       'wallet_session',
+      'dfx_link',
+      'fiat_sync_state',
+      'fiat_balance',
+      'fiat_balance_movement',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }

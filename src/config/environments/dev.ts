@@ -13,4 +13,8 @@ export const DevEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
+  // A new feature is on for Develop (CONTRIBUTING.md, "Feature configuration", point 7).
+  walletFeatures: {
+    fiatBalances: true, // EUR and CHF balances of the linked DFX account (404 FIAT_BALANCES_DISABLED while off)
+  },
 };

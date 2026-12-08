@@ -1,4 +1,5 @@
 import type { WalletFamily } from '../wallet-families';
+import type { WalletFeature } from '../wallet-features';
 import type { WalletLookup } from '../wallet-lookups';
 
 // The configuration of one environment that belongs in the repository. Secrets and deployment wiring stay in
@@ -10,7 +11,11 @@ import type { WalletLookup } from '../wallet-lookups';
 //
 // `walletLookups`: the LNURL, Lightning-address, and ENS lookups (src/config/wallet-lookups.ts). They are `false` until
 // the sync service resolves them (docs/sync-migration-plan.md, step 7b); the type allows nothing else.
+//
+// `walletFeatures`: one switch per feature of wallet-api that is deployed switched off until it is released
+// (src/config/wallet-features.ts), true = on, false = off.
 export interface EnvironmentConfig {
   walletFamilies: Record<WalletFamily, boolean>;
   walletLookups: Record<WalletLookup, false>;
+  walletFeatures: Record<WalletFeature, boolean>;
 }

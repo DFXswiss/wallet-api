@@ -519,6 +519,16 @@ function cases(context: Context): Case[] {
       session: true,
     },
 
+    // Fiat balances of the linked DFX account (feature fiatBalances, on in loc): from the database only.
+    {
+      route: 'GET /v1/wallet/fiat',
+      label: 'fiat balances',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/fiat',
+      session: true,
+    },
+
     // ENS (evm family).
     {
       route: 'GET /v1/wallet/ens/address',
@@ -633,6 +643,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     await storeSyncedChain(dataSource);
     submitBody = await storeSignedPayment(dataSource);
     await storeSparkRows(dataSource);
+    await storeFiatRows(dataSource);
     await registerPasskey(signer);
     revokerToken = await registerPasskey(revoked);
     guard.take();
@@ -798,6 +809,21 @@ async function storeSparkRows(dataSource: DataSource): Promise<void> {
       [id, ACCOUNT_ID, VALID_SPARK_ADDRESS],
     );
   }
+}
+
+/** A linked DFX account with synced EUR and CHF balances, so the fiat case reads its whole answer. */
+async function storeFiatRows(dataSource: DataSource): Promise<void> {
+  await dataSource.query(`INSERT INTO dfx_link (wallet_account_id, credential) VALUES ($1, 'architecture-test')`, [
+    ACCOUNT_ID,
+  ]);
+  await dataSource.query(`INSERT INTO fiat_sync_state (wallet_account_id, synced_at, attempted_at) VALUES ($1, now(), now())`, [
+    ACCOUNT_ID,
+  ]);
+  await dataSource.query(
+    `INSERT INTO fiat_balance (wallet_account_id, currency, available, reserved, pending, source_updated_at, synced_at)
+     VALUES ($1, 'EUR', 100, 20, 5, now(), now()), ($1, 'CHF', 0, 0, 0, now(), now())`,
+    [ACCOUNT_ID],
+  );
 }
 
 /**
