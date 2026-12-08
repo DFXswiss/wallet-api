@@ -21,8 +21,7 @@ import {
 import { END_ACCOUNT_SESSIONS_SQL } from '../src/auth/session.service';
 import { ClientKeys } from '../src/common/client-key.service';
 import { WalletErrors, walletError } from '../src/common/wallet-error';
-import { WalletFeatures } from '../src/config/wallet-features';
-import { allFeaturesOn } from './wallet-features.fixtures';
+import { allFeaturesOn, featuresWith } from './wallet-features.fixtures';
 
 const KEY_A = 'a'.repeat(64);
 const KEY_B = 'b'.repeat(64);
@@ -867,7 +866,7 @@ describe('single-use passkey challenges', () => {
         {} as any,
         { transaction: async (run: (tx: typeof manager) => Promise<unknown>) => run(manager) } as any,
         { verifyAuthentication: async () => ({ verified: true }) } as any,
-        options.featureOff ? new WalletFeatures({ assetList: true, lastPasskeyConfirmation: false }) : allFeaturesOn(),
+        options.featureOff ? featuresWith({ lastPasskeyConfirmation: false }) : allFeaturesOn(),
       );
       return { service, updates, deletes, counted, ended };
     }

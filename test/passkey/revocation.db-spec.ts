@@ -10,7 +10,7 @@ import { WalletAccount } from '../../src/entities/wallet-account.entity';
 import { PasskeyService } from '../../src/passkey/passkey.service';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
-import { allFeaturesOn } from '../wallet-features.fixtures';
+import { allFeaturesOn, featuresWith } from '../wallet-features.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000005a1';
 
@@ -53,7 +53,7 @@ describe('revoking the last passkey on Postgres', () => {
         features,
       );
     service = build(allFeaturesOn());
-    serviceOff = build(new WalletFeatures({ assetList: true, lastPasskeyConfirmation: false }));
+    serviceOff = build(featuresWith({ lastPasskeyConfirmation: false }));
   }, 60_000);
 
   afterAll(async () => {

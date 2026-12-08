@@ -24,6 +24,9 @@ export type BitcoinPreparedOutput = {
 @Entity('bitcoin_prepared_payment')
 @Index('IDX_bitcoin_prepared_payment_wallet_account', ['walletAccountId'])
 @Index('IDX_bitcoin_prepared_payment_expires', ['expiresAt'])
+// Partial (`WHERE submitted_at IS NULL`), created by migration `1798750000000-PreparedPaymentUnsubmittedIndex`; named
+// here so a generated migration keeps it.
+@Index('IDX_bitcoin_prepared_payment_unsubmitted_expires', { synchronize: false })
 export class BitcoinPreparedPayment {
   @PrimaryGeneratedColumn('uuid')
   id: string;
