@@ -818,8 +818,8 @@ of the database only, read in one read-only snapshot: the transaction (`btc_tran
   addresses the amount moved and the fee; then the net change of the wallet. Each line with its fiat value in
   `currency`;
 - the valuation: the exchange rate and the time of the price it uses: the stored price nearest to the block time from
-  the finest series of `price_point` that has one within one step of that series (10 minutes for `1d`, an hour for
-  `1w` and `1m`, a day for `1y` and `all`). Without such a price the receipt states no fiat value and says why; it never
+  the finest series of `price_point` that has one within the tolerance of that series (10 minutes, two steps, for `1d`,
+  an hour for `1w` and `1m`, a day for `1y` and `all`). Without such a price the receipt states no fiat value and says why; it never
   estimates one. A pending transaction, a confirmed one whose block time is not known yet, and a transaction on
   `BitcoinTestnet4` or `BitcoinRegtest` (no market value) get no fiat value either, each with its reason. The rate is
   the stored price rounded half up to cents, and fiat values are the amounts times exactly that rate, rounded half up

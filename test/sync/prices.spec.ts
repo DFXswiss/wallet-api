@@ -661,6 +661,16 @@ describe('price jobs', () => {
     ]);
   });
 
+  it('reports the lag of the stalest currency', async () => {
+    // eur ends 20 minutes back (an end the source cannot fill): its lag shows, not that of the fresh currencies.
+    const { job } = setup(
+      () => chart([NOW_S - 86_400 - 1200]),
+      (currency) =>
+        covered('1d', 289).map((point) => ({ ...point, time: point.time - (currency === 'eur' ? 1200 : 0) })),
+    );
+    await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 1200 });
+  });
+
   it('fills an empty series of every currency from the source and reports the lag of its newest point', async () => {
     const { client, writer, job } = setup(() => chart([NOW_S - 86_400 * 2, NOW_S - 86_400]));
     await expect(job('price-history-all').run()).resolves.toEqual({ lagSeconds: 86_400 });

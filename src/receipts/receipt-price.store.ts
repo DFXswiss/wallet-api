@@ -5,8 +5,9 @@ import { PRICE_ASSET, PRICE_PERIODS, PriceCurrency, PricePeriod } from '../price
  * How far from the time of a transaction a stored price may be and still be its price, per series (`resolution` of
  * `price_point`). The sync service keeps one point per step of each series (5 minutes for `1d`, an hour for `1w` and
  * `1m`, a day for `1y` and `all`): the source's point for a step it filled, otherwise the last current price of the
- * step, and it fills every gap of more than two steps. A price within one step of the series is the price of that
- * time; a time with no stored price that close has none, and the receipt says so instead of estimating one.
+ * step, and it fills every gap of more than two steps, so every time is at most one step from a point. A price within
+ * the tolerance of the series (one step; two steps, 10 minutes, for `1d`) is the price of that time; a time with no
+ * stored price that close has none, and the receipt says so instead of estimating one.
  */
 export const PRICE_TOLERANCE_SECONDS: Readonly<Record<PricePeriod, number>> = Object.freeze({
   '1d': 10 * 60,

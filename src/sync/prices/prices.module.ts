@@ -73,7 +73,8 @@ export function priceJobs(
     run: async () => {
       // Every currency is tried; one failing source answer does not keep the others' holes open.
       const failures: string[] = [];
-      let newest = 0;
+      // The lag is that of the stalest currency: a series the source cannot fill shows in it.
+      let stalest = Infinity;
       for (const currency of PRICE_CURRENCIES) {
         try {
           const nowSeconds = Math.floor(now() / 1000);
@@ -99,7 +100,7 @@ export function priceJobs(
             unfillable.set(`${currency}/${period}`, new Set(seriesHoles(points, period, nowSeconds)));
           }
           if (points.length > 0) {
-            newest = Math.max(newest, points[points.length - 1].time);
+            stalest = Math.min(stalest, points[points.length - 1].time);
           }
         } catch (error) {
           failures.push(`${currency}: ${error instanceof Error ? error.message : String(error)}`);
@@ -108,7 +109,7 @@ export function priceJobs(
       if (failures.length > 0) {
         throw new Error(`price history ${period} not synced (${failures.join('; ')})`);
       }
-      return newest > 0 ? { lagSeconds: lag(now(), newest) } : {};
+      return stalest < Infinity ? { lagSeconds: lag(now(), stalest) } : {};
     },
   }));
   return [quotes, ...history];

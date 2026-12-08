@@ -138,13 +138,23 @@ describe('price tables (step 4)', () => {
       await writer.prune('usd', '1w', t + 299, 3600);
       expect(await writer.series('usd', '1w')).toEqual([{ time: t + 300, price: 5 }]);
 
-      // The series is as fresh as its newest write.
+      // The series is as fresh as the write of its newest point, not of any point: a fill of an older step does not
+      // make a series fresh whose newest point is old.
       await source.query(
         `UPDATE "price_point" SET "synced_at" = '2020-01-01T00:00:00Z'
          WHERE "currency" = 'usd' AND "resolution" = '1d' AND "time" < to_timestamp($1)`,
         [t],
       );
       expect((await store.series('usd', '1d'))?.syncedAt.getTime()).toBeGreaterThan(Date.parse('2021-01-01'));
+      const kept = (await store.series('usd', '1d'))?.points ?? [];
+      const newest = kept[kept.length - 1].time;
+      await source.query(
+        `UPDATE "price_point" SET "synced_at" = CASE WHEN "time" = to_timestamp($1) THEN '2020-01-01T00:00:00Z'::timestamptz
+           ELSE now() END
+         WHERE "currency" = 'usd' AND "resolution" = '1d'`,
+        [newest],
+      );
+      expect((await store.series('usd', '1d'))?.syncedAt).toEqual(new Date('2020-01-01T00:00:00Z'));
     } finally {
       await db.close();
     }

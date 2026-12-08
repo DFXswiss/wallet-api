@@ -21,7 +21,7 @@ export const HOLE_STEPS = 3;
 
 /**
  * Two points further apart than this many steps leave a hole. Within a shorter gap every time is at most one step from
- * a point, the distance at which a receipt still takes a series' price (`src/receipts/receipt-price.store.ts`).
+ * a point, within the tolerance at which a receipt still takes a series' price (`src/receipts/receipt-price.store.ts`).
  */
 export const GAP_STEPS = 2;
 
