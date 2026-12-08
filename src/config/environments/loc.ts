@@ -19,6 +19,7 @@ export const LocEnvironment: EnvironmentConfig = {
   walletFeatures: {
     assetList: false, // GET /v1/wallet/assets: the central registry of networks and assets
     chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
+    portfolioHistory: false, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
     lastPasskeyConfirmation: false, // revoke/finish refuses the last passkey without confirmLast (M-05)
   },
 };
