@@ -1,24 +1,26 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { BITCOIN_PREPARE_ADVISORY_LOCK } from '../bitcoin/bitcoin-send.store';
-import {
-  CHAIN_DESCRIPTOR_ADVISORY_LOCK,
-  CHAIN_DESCRIPTOR_KEY_ADVISORY_LOCK,
-  ChainStore,
-  requestWatchedAddresses,
-} from '../bitcoin/chain/chain.store';
+import { requestWatchedAddresses } from '../bitcoin/chain/chain.store';
+import { lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
 import type { FixedAddress } from './wallet-keys';
 
 /** Kinds of `account_wallet`; the passkey wallet and the imported seeds have tables of their own. */
 export type StoredWalletKind = 'private-key' | 'xpub' | 'address';
 
-/** One row of `account_wallet`. */
-export type WalletRow = { id: string; kind: StoredWalletKind; blockchain: string; createdAt: Date };
+/** One row of `account_wallet`; `descriptor` is the account descriptor of an `xpub` wallet, else null. */
+export type WalletRow = {
+  id: string;
+  kind: StoredWalletKind;
+  blockchain: string;
+  descriptor: string | null;
+  createdAt: Date;
+};
 
-/** A registered descriptor of the account with the sync state of its addresses. */
+/** A registered descriptor of the account (passkey wallet or imported seed) with the sync state of its addresses. */
 export type WalletDescriptorRow = {
   id: string;
-  /** The imported seed or `xpub` wallet it belongs to; null for the passkey wallet. */
+  /** The imported seed it belongs to; null for the passkey wallet. */
   wallet: string | null;
   blockchain: string;
   descriptor: string;
@@ -32,6 +34,9 @@ export type WalletDescriptorRow = {
 export type WalletAddressRow = FixedAddress & {
   wallet: string;
   blockchain: string;
+  /** Receive (0) or change (1) and the index of an address derived for an `xpub` wallet; null otherwise. */
+  chain: number | null;
+  index: number | null;
   /** `pending`, `synced`, or `error` of the watch row; null when the sync service has no row for it (yet). */
   status: 'pending' | 'synced' | 'error' | null;
   /** True once the sync service synced it after the account first asked for it (README, `POST account`). */
@@ -39,8 +44,7 @@ export type WalletAddressRow = FixedAddress & {
 };
 
 /** Why a write stored nothing. */
-export type WalletRefusal =
-  'too-many' | 'too-many-addresses' | 'address-in-wallet' | 'registered-elsewhere' | 'registered-in-account';
+export type WalletRefusal = 'too-many' | 'too-many-addresses' | 'address-in-wallet' | 'registered-in-account';
 
 const UNIQUE_VIOLATION = '23505';
 
@@ -51,10 +55,21 @@ class Refused extends Error {
   }
 }
 
+const REFUSALS: ReadonlySet<string> = new Set<WalletRefusal>([
+  'too-many',
+  'too-many-addresses',
+  'address-in-wallet',
+  'registered-in-account',
+]);
+
+function isRefusal(value: string): value is WalletRefusal {
+  return REFUSALS.has(value);
+}
+
 /**
  * The wallets of a wallet account in the database of this service (README, section "Wallets"): the rows of
- * `account_wallet` and `account_wallet_address`, the descriptors of `xpub` wallets, and the reads of the wallet list.
- * It reaches nothing but the database; the sync service watches the addresses and derives those of the descriptors.
+ * `account_wallet` and `account_wallet_address`, and the reads of the wallet list. It reaches nothing but the database;
+ * the sync service watches the addresses.
  */
 @Injectable()
 export class WalletsStore {
@@ -63,7 +78,7 @@ export class WalletsStore {
   /** The account's rows of `account_wallet`, oldest first. */
   async wallets(walletAccountId: string): Promise<WalletRow[]> {
     return this.dataSource.query(
-      `SELECT "id", "kind", "blockchain", "created_at" AS "createdAt" FROM "account_wallet"
+      `SELECT "id", "kind", "blockchain", "descriptor", "created_at" AS "createdAt" FROM "account_wallet"
        WHERE "wallet_account_id" = $1 ORDER BY "created_at", "id"`,
       [walletAccountId],
     );
@@ -81,8 +96,7 @@ export class WalletsStore {
   /** Every registered descriptor of the account, oldest first, with the counts of its unsynced addresses. */
   async descriptors(walletAccountId: string): Promise<WalletDescriptorRow[]> {
     const rows = await this.dataSource.query(
-      `SELECT d."id", COALESCE(d."encrypted_secret_id", d."wallet_id") AS "wallet", d."blockchain", d."descriptor",
-         d."scanned_at" AS "scannedAt",
+      `SELECT d."id", d."encrypted_secret_id" AS "wallet", d."blockchain", d."descriptor", d."scanned_at" AS "scannedAt",
          count(w."address") FILTER (WHERE w."status" <> 'synced') AS "unsynced",
          count(w."address") FILTER (WHERE w."status" = 'error') AS "errors"
        FROM "btc_wallet_descriptor" d
@@ -106,7 +120,7 @@ export class WalletsStore {
   async addresses(walletAccountId: string): Promise<WalletAddressRow[]> {
     return this.dataSource.query(
       `SELECT f."wallet_id" AS "wallet", f."blockchain", f."address", f."script_type" AS "scriptType", f."descriptor",
-         w."status",
+         f."chain", f."derivation_index" AS "index", w."status",
          (COALESCE(w."synced_at" >= r."first_requested_at", false)
            OR EXISTS (SELECT 1 FROM "btc_wallet_descriptor" d
                       WHERE d."id" = w."descriptor_id" AND d."wallet_account_id" = f."wallet_account_id")) AS "visible"
@@ -115,9 +129,23 @@ export class WalletsStore {
        LEFT JOIN "btc_address_request" r
          ON r."blockchain" = f."blockchain" AND r."wallet_account_id" = f."wallet_account_id" AND r."address" = f."address"
        WHERE f."wallet_account_id" = $1
-       ORDER BY f."wallet_id", f."blockchain", f."address"`,
+       ORDER BY f."wallet_id", f."blockchain", f."chain" NULLS FIRST, f."derivation_index", f."address"`,
       [walletAccountId],
     );
+  }
+
+  /**
+   * Keeps the gap limit of every `xpub` wallet of the account (`topUpXpubWallet`), each in a transaction of its own,
+   * as far as the account's cap of requested addresses allows: a wallet the cap stops keeps the addresses it has.
+   */
+  async topUpXpubWallets(walletAccountId: string, cap: number): Promise<void> {
+    const rows: { id: string }[] = await this.dataSource.query(
+      `SELECT "id" FROM "account_wallet" WHERE "wallet_account_id" = $1 AND "kind" = 'xpub' ORDER BY "created_at", "id"`,
+      [walletAccountId],
+    );
+    for (const { id } of rows) {
+      await this.dataSource.transaction((manager) => topUpXpubWallet(manager, walletAccountId, id, cap));
+    }
   }
 
   /** The number of the account's watch-only wallets (`xpub` and `address`), read in `manager`. */
@@ -133,7 +161,9 @@ export class WalletsStore {
   /**
    * Inserts the wallet row and its fixed addresses and asks the sync service to watch them, in `manager` (the caller's
    * transaction). Refuses (`Refused`) an address another wallet of the account holds already, and an account whose
-   * requests would pass `cap` or the waiting-request cap (`requestWatchedAddresses`).
+   * requests would pass `cap` or the waiting-request cap (`requestWatchedAddresses`). A private-key wallet is also
+   * refused an address the passkey wallet or an imported seed of the account holds (derived by the account's own
+   * descriptor, or owned by the account through a signed spend): it would split one wallet's coins into two.
    */
   private async insertFixed(
     manager: EntityManager,
@@ -142,6 +172,7 @@ export class WalletsStore {
     addresses: readonly FixedAddress[],
     cap: number,
   ): Promise<string> {
+    const list = addresses.map((entry) => entry.address);
     const [{ id }] = await manager.query(
       `INSERT INTO "account_wallet" ("id", "wallet_account_id", "kind", "blockchain", "encrypted_secret_id")
        VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5) RETURNING "id"`,
@@ -149,11 +180,21 @@ export class WalletsStore {
     );
     const taken: unknown[] = await manager.query(
       `SELECT 1 FROM "account_wallet_address"
-       WHERE "wallet_account_id" = $1 AND "blockchain" = $2 AND "address" = ANY($3::text[])`,
-      [walletAccountId, wallet.blockchain, addresses.map((entry) => entry.address)],
+       WHERE "wallet_account_id" = $1 AND "blockchain" = $2 AND "address" = ANY($3::text[])
+       UNION ALL
+       SELECT 1 FROM "btc_watched_address" w JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
+       WHERE $4::boolean AND d."wallet_account_id" = $1 AND w."blockchain" = $2 AND w."address" = ANY($3::text[])
+       UNION ALL
+       SELECT 1 FROM "btc_address_owner" o
+       WHERE $4::boolean AND o."wallet_account_id" = $1 AND o."blockchain" = $2 AND o."address" = ANY($3::text[])`,
+      [walletAccountId, wallet.blockchain, list, wallet.kind === 'private-key'],
     );
     if (taken.length > 0) {
       throw new Refused('address-in-wallet');
+    }
+    // Requested first, so the new addresses count as new requests of the account.
+    if (!(await requestWatchedAddresses(manager, wallet.blockchain, walletAccountId, list, cap))) {
+      throw new Refused('too-many-addresses');
     }
     for (const entry of addresses) {
       await manager.query(
@@ -161,16 +202,6 @@ export class WalletsStore {
            "descriptor") VALUES ($1, $2, $3, $4, $5, $6)`,
         [id, walletAccountId, wallet.blockchain, entry.address, entry.scriptType, entry.descriptor],
       );
-    }
-    const requested = await requestWatchedAddresses(
-      manager,
-      wallet.blockchain,
-      walletAccountId,
-      addresses.map((entry) => entry.address),
-      cap,
-    );
-    if (!requested) {
-      throw new Refused('too-many-addresses');
     }
     return id;
   }
@@ -187,7 +218,7 @@ export class WalletsStore {
     cap: number,
   ): Promise<string | WalletRefusal> {
     return this.run(async (manager) => {
-      await this.lockWallets(manager, walletAccountId);
+      await lockWallets(manager, walletAccountId);
       if ((await this.countWatchWallets(manager, walletAccountId)) >= maxWallets) {
         return 'too-many';
       }
@@ -208,7 +239,7 @@ export class WalletsStore {
     addresses: readonly FixedAddress[],
     cap: number,
   ): Promise<WalletRefusal | undefined> {
-    await this.lockWallets(manager, walletAccountId);
+    await lockWallets(manager, walletAccountId);
     try {
       await this.insertFixed(
         manager,
@@ -227,11 +258,10 @@ export class WalletsStore {
   }
 
   /**
-   * Adds an `xpub` wallet with its account descriptor, which the sync service scans like any registered descriptor.
-   * Under the locks of `ChainStore.registerDescriptor` (the account key of the blockchain, then the account), so a key
-   * is stored once per blockchain: a key registered by another account answers `registered-elsewhere`, one that is a
-   * wallet of this account already (the passkey wallet, an imported seed, or another `xpub` wallet) answers
-   * `registered-in-account`.
+   * Adds an `xpub` wallet: its account descriptor and the first addresses of each chain (`topUpXpubWallet`). It
+   * registers no descriptor of `btc_wallet_descriptor`, so the key stays free for every other account and its holder.
+   * A key that is a wallet of this account already, on this blockchain (the passkey wallet, an imported seed, or another
+   * `xpub` wallet), answers `registered-in-account`; another account's use of the key is neither checked nor told.
    */
   async createXpubWallet(
     walletAccountId: string,
@@ -239,29 +269,29 @@ export class WalletsStore {
     descriptor: string,
     accountKey: string,
     maxWallets: number,
+    cap: number,
   ): Promise<string | WalletRefusal> {
     return this.run(async (manager) => {
-      const lock = `SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text || ':' || $3::text))`;
-      await manager.query(lock, [CHAIN_DESCRIPTOR_KEY_ADVISORY_LOCK, blockchain, accountKey]);
-      await manager.query(lock, [CHAIN_DESCRIPTOR_ADVISORY_LOCK, blockchain, walletAccountId]);
-      await this.lockWallets(manager, walletAccountId);
-      const existing = await new ChainStore(manager).findDescriptor(blockchain, accountKey);
-      if (existing) {
-        return existing.walletAccountId === walletAccountId ? 'registered-in-account' : 'registered-elsewhere';
+      await lockWallets(manager, walletAccountId);
+      const known: unknown[] = await manager.query(
+        `SELECT 1 FROM "btc_wallet_descriptor" WHERE "wallet_account_id" = $1 AND "blockchain" = $2 AND "account_key" = $3
+         UNION ALL
+         SELECT 1 FROM "account_wallet" WHERE "wallet_account_id" = $1 AND "blockchain" = $2 AND "account_key" = $3`,
+        [walletAccountId, blockchain, accountKey],
+      );
+      if (known.length > 0) {
+        return 'registered-in-account';
       }
       if ((await this.countWatchWallets(manager, walletAccountId)) >= maxWallets) {
         return 'too-many';
       }
       const [{ id }] = await manager.query(
-        `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain") VALUES ($1, 'xpub', $2) RETURNING "id"`,
-        [walletAccountId, blockchain],
+        `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain", "descriptor", "account_key")
+         VALUES ($1, 'xpub', $2, $3, $4) RETURNING "id"`,
+        [walletAccountId, blockchain, descriptor, accountKey],
       );
-      await manager.query(
-        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key", "wallet_id")
-         VALUES ($1, $2, $3, $4, $5)`,
-        [blockchain, walletAccountId, descriptor, accountKey, id],
-      );
-      return id;
+      const added = await topUpXpubWallet(manager, walletAccountId, id, cap);
+      return added === 'too-many-addresses' ? added : id;
     });
   }
 
@@ -275,9 +305,8 @@ export class WalletsStore {
   }
 
   /**
-   * Deletes a watch-only wallet of the account (`xpub` or `address`) with its addresses and its descriptor, and so,
-   * by the cascade, the descriptor's watched addresses. Under the prepare lock of the account, like the delete of an
-   * imported seed. The account's requests of the fixed addresses stay and expire as usual.
+   * Deletes a watch-only wallet of the account (`xpub` or `address`) with its addresses, under the prepare lock of the
+   * account, like the delete of an imported seed. The account's requests of the fixed addresses stay and expire as usual.
    */
   async removeWatchWallet(walletAccountId: string, id: string): Promise<boolean> {
     return this.dataSource.transaction(async (manager) => {
@@ -292,14 +321,6 @@ export class WalletsStore {
       );
       return count > 0;
     });
-  }
-
-  /** Serialises the wallet writes of one account (the limits on the number of wallets). */
-  private async lockWallets(manager: EntityManager, walletAccountId: string): Promise<void> {
-    await manager.query(`SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text))`, [
-      WALLETS_ADVISORY_LOCK,
-      walletAccountId,
-    ]);
   }
 
   /** Runs `work` in a transaction; a refusal it throws or answers rolls everything back and is answered. */
@@ -323,19 +344,4 @@ export class WalletsStore {
       throw error;
     }
   }
-}
-
-/** First key of the advisory lock of the wallet writes of one account. */
-export const WALLETS_ADVISORY_LOCK = 481201011;
-
-const REFUSALS: ReadonlySet<string> = new Set<WalletRefusal>([
-  'too-many',
-  'too-many-addresses',
-  'address-in-wallet',
-  'registered-elsewhere',
-  'registered-in-account',
-]);
-
-function isRefusal(value: string): value is WalletRefusal {
-  return REFUSALS.has(value);
 }

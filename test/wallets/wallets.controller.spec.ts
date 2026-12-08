@@ -2,7 +2,7 @@ import { Body, Controller, INestApplication, Param, Post, UseGuards } from '@nes
 import { Test } from '@nestjs/testing';
 import { AuthenticatedRequest } from '../../src/auth/session.guard';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
-import { OpaqueBodyKeys, PlaintextSecretGuard } from '../../src/wallets/plaintext-secret.guard';
+import { PlaintextSecretGuard } from '../../src/wallets/plaintext-secret.guard';
 import { WalletsController } from '../../src/wallets/wallets.controller';
 import {
   WALLETS_READS_PER_HOUR,
@@ -107,12 +107,6 @@ describe('PlaintextSecretGuard over HTTP', () => {
       return work(body);
     }
 
-    @Post('opaque')
-    @OpaqueBodyKeys('payload')
-    opaque(@Body() body: unknown) {
-      return work(body);
-    }
-
     @Post(':id/delete')
     remove(@Param('id') id: string) {
       return work(id);
@@ -154,7 +148,11 @@ describe('PlaintextSecretGuard over HTTP', () => {
     ['an xprv', { extendedKey: accountKey('x', "m/84'/0'/0'").privateExtendedKey }],
     ['a mnemonic in a list', { addresses: [MNEMONIC] }],
     ['a field named like the password', { blockchain: 'Bitcoin', password: 'correct horse' }],
-    ['a secret next to an opaque field of another route', { payload: WIF_MAIN }],
+    ['a secret inside the ciphertext envelope', { payload: { ciphertext: 'Q'.repeat(64), mnemonic: MNEMONIC } }],
+    [
+      'an xprv with its origin',
+      { extendedKey: `[01020304/84'/0'/0']${accountKey('x', "m/84'/0'/0'").privateExtendedKey}` },
+    ],
   ])('refuses %s with 400 PlaintextSecretRefused before the route runs', async (_case, body) => {
     const answer = await post('', body);
     expect(answer).toEqual({
@@ -169,9 +167,9 @@ describe('PlaintextSecretGuard over HTTP', () => {
     expect(work).not.toHaveBeenCalled();
   });
 
-  it('lets a body without secrets through, and skips the opaque fields of the route', async () => {
+  it('lets a body without secrets through, ciphertexts included', async () => {
     expect((await post('', { blockchain: 'Bitcoin', addresses: ['bc1q'] })).status).toBe(201);
-    expect((await post('/opaque', { payload: { ciphertext: 'ab'.repeat(32) } })).status).toBe(201);
+    expect((await post('', { payload: { v: 1, ciphertext: 'Q'.repeat(64) } })).status).toBe(201);
     expect((await post('/00000000-0000-4000-8000-000000000001/delete', {})).status).toBe(201);
     expect(work).toHaveBeenCalledTimes(3);
   });

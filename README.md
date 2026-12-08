@@ -534,8 +534,8 @@ Request: `{ "addresses"?: string[1..50], "historyLimit"?: 1..100, "importId"?: s
 (default 50). Without `addresses` the account answers from the addresses of the registered descriptors (`POST
 descriptor`) of one wallet: without `importId` the passkey wallet's, with `importId` only that imported seed's, and with
 `scriptType` (`wpkh`, `tr`, `sh-wpkh`, `pkh`; only with `importId`) only its descriptor of that type. `importId` may
-also be the id of any wallet of `GET /v1/wallet/wallets` (section "Wallets"): a `private-key` or `address` wallet answers
-from its fixed addresses (requested like given addresses), an `xpub` wallet from its descriptor. Coins of different
+also be the id of any other wallet of `GET /v1/wallet/wallets` but the passkey wallet (section "Wallets"): a
+`private-key`, `address`, or `xpub` wallet answers from its fixed addresses (requested like given addresses). Coins of different
 seeds are never answered together. `importId` and `scriptType` do not go with `addresses`. Duplicate addresses (also the same
 bech32 address in upper and lower case) are merged. Given addresses the sync service does not watch yet are added
 for it. An address the wallet account asks for the first time (or again after its request expired: 30 days after
@@ -844,8 +844,6 @@ Errors:
   spend from it (see above; prepare no longer answers 403 `AddressNotOwned`), or a stored previous transaction does
   not match its output.
 - 409 `TooManyAddresses`: as for `account` (prepare asks the sync service to watch its addresses as well).
-- 409 `WalletWatchOnly`: a spending address belongs to a watch-only wallet of the account (`xpub` or `address`,
-  section "Wallets"); checked after the addresses proved to be the account's.
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`, `PsbtTooLarge` (the
   UTXOs that can be used within the bound on previous transactions cannot pay the amount).
@@ -1021,9 +1019,9 @@ Buy and sell stay with the passkey wallet.
 
 ## Wallets
 
-A wallet account holds several wallets, and `GET /v1/wallet/wallets` lists them with their balances' sources and sync
-state (the owner's product requirements for the wallet, section 3: import of private keys, seeds, single addresses,
-and extended public keys; several wallets per account). The kinds:
+A wallet account holds several wallets, and `GET /v1/wallet/wallets` lists them with the sources of their balances and
+their sync state (the owner's product requirements for the wallet, section 3: import of private keys, seeds, single
+addresses, and extended public keys; several wallets per account). The kinds:
 
 - `passkey`: the wallet of the passkey itself (id `passkey`), its registered descriptors without an import.
 - `seed`: an imported seed (section "Imported seeds"), its descriptors registered with `importId`.
@@ -1031,38 +1029,45 @@ and extended public keys; several wallets per account). The kinds:
   name inside the ciphertext). Only its public key arrives in plaintext; this service derives and watches its
   addresses: P2WPKH, P2TR (key path, BIP-86 tweak), P2SH-P2WPKH, and P2PKH of a compressed key, P2PKH only of an
   uncompressed one, each with its single-key descriptor (`wpkh(K)`, `tr(X)`, `sh(wpkh(K))`, `pkh(K)`).
-- `xpub`: an account extended public key, watch-only; its account descriptor is registered like `POST descriptor` and
-  scanned by the sync service with the same gap limit.
+- `xpub`: an account extended public key, watch-only. This service derives its addresses from the account descriptor
+  (pure computation) and keeps 20 unused ones after the last used one on each chain (receive and change), as the sync
+  service does for a registered descriptor; the wallet list, `POST account`, and `POST balance-history` add the missing
+  ones as far as the account's 1000 requested addresses allow. It registers no descriptor (`POST descriptor`): a
+  watch-only key reserves nothing, so any number of accounts may watch the same key, nobody learns that another account
+  holds it, and its holder registers and spends it as before.
 - `address`: 1 to 50 addresses of any standard type, watch-only.
 
 The rule of the imported seeds applies to private keys as well (CONTRIBUTING.md, section "Imported seeds:
 device-encrypted ciphertext only"): this service never receives a private key, a seed, or the personal password in
-plaintext, and nothing in it can open a ciphertext. Every new route refuses a request that carries one before
+plaintext, and nothing in it can open a ciphertext. Every route below refuses a request that carries one before
 anything else happens (see "Errors"). Watch-only wallets store no label: names exist only inside the device's
 ciphertexts, as the imported seeds decided; a client keeps the name of a watch-only wallet on the device.
 
-The routes belong to the feature `walletManagement` (`walletFeatures` in `src/config/environments/<env>.ts`: `true` in
-`dev` and `loc`, `false` in `stg` and `prd`). While it is off, every route below answers 403 `WalletFeatureDisabled`
-before the session check and any other work; nothing else changes. While it is on, the checks run in this order:
-session (401), the plaintext-secret check (400 `PlaintextSecretRefused`), JSON types (400 `BadRequest`), the budget of
-the account (60 writes and 600 lists per hour and instance; 429 `WalletsRateLimited` with `Retry-After`), then the
-service, which reads and writes only the database of this service. Creating a wallet answers 403
-`WalletFamilyDisabled` while the `bitcoin` family is off and 404 `EsploraNotConfigured` for an unknown `blockchain`.
-Deletes are `POST` routes, because CORS allows no `DELETE`.
+The routes belong to the feature `walletManagement` (section "Wallet features": `true` in `dev` and `loc`, `false` in
+`stg` and `prd`). While it is off, every route below answers 403 `WalletFeatureDisabled` before the session check and
+any other work; nothing else changes. While it is on, the checks run in this order: session (401), the
+plaintext-secret check (400 `PlaintextSecretRefused`), JSON types (400 `BadRequest`), the budget of the account (60
+writes and 600 lists per hour and instance; 429 `WalletsRateLimited` with `Retry-After`), then the service, which reads
+and writes only the database of this service. Creating a wallet answers 403 `WalletFamilyDisabled` while the `bitcoin`
+family is off and 404 `EsploraNotConfigured` for an unknown `blockchain`. Deletes are `POST` routes, because CORS allows
+no `DELETE`.
 
 - `GET /v1/wallet/wallets`: `{ items: [Wallet] }`, the passkey wallet first, then the others by creation time. A
   `Wallet` is `{ id, kind, createdAt, blockchains, watchOnly, spendableScriptTypes, readOnlyReason, syncState,
-descriptors: [{ descriptorId, blockchain, descriptor, scriptType, scannedAt }], addresses: [{ blockchain, address,
-scriptType, descriptor, syncing }], secret }`.
+descriptor, descriptors: [{ descriptorId, blockchain, descriptor, scriptType, scannedAt }], addresses: [{ blockchain,
+address, scriptType, descriptor, chain, index, syncing }], secret }`.
   - `spendableScriptTypes` is `["wpkh"]` where `POST prepare` can spend the wallet's coins (the device signs P2WPKH
     inputs only), else empty. `readOnlyReason` is null when every coin can be spent, `WatchOnly` for `xpub` and
     `address`, and `ScriptTypeNotSpendable` when the wallet holds coins of other script types, which are shown and not
     spent (the device moves them with another wallet until spending of those types is built).
-  - `syncState`: `none` (no descriptor and no address yet), `syncing` (a descriptor not scanned, or an address not
-    synced; a fixed address counts as synced only once the sync service synced it after the account first asked for
-    it, as in `POST account`), `error` (an address the sync service could not read), or `synced`.
-  - `addresses` are the fixed addresses of `private-key` and `address` wallets; the addresses of descriptors are read
-    with `POST account`.
+  - `syncState`: `none` (no descriptor and no address yet), `syncing` (a descriptor not scanned, or an address of a
+    descriptor or a fixed address not synced; a fixed address counts as synced only once the sync service synced it
+    after the account first asked for it, as in `POST account`), `error` (an address of a descriptor, or a fixed
+    address, that the sync service could not read), or `synced`.
+  - `descriptor` is the account descriptor of an `xpub` wallet, else null. `descriptors` are the registered descriptors
+    of the passkey wallet and of a `seed`, whose addresses `POST account` reads.
+  - `addresses` are the fixed addresses of `private-key`, `address`, and `xpub` wallets; `chain` (0 receive, 1 change)
+    and `index` are set for an `xpub` wallet, null otherwise.
   - `secret` is `{ payload, slots }` of a `seed` or `private-key` wallet (the format of "Imported seeds"), else null.
 - `POST /v1/wallet/wallets/addresses`: `{ blockchain, addresses: string[1..50] }`, P2PKH, P2SH, P2WPKH, P2WSH, or P2TR of
   the blockchain; duplicates (also bech32 in other case) are merged. 201 with the `Wallet`. The addresses are requested
@@ -1073,47 +1078,54 @@ scriptType, descriptor, syncing }], secret }`.
   `[fingerprint/purpose'/coin'/account']`. The script type comes from the purpose of the origin (44 `pkh`, 49 `sh-wpkh`,
   84 `wpkh`, 86 `tr`), else from the version (`ypub`/`upub` `sh-wpkh`, `zpub`/`vpub` `wpkh`), else from `scriptType`,
   else it is `pkh` (BIP-44); every source given must agree. Without origin the descriptor gets the fingerprint
-  `00000000` and the account number of the key, whose child number must then be hardened. 201 with the `Wallet`.
+  `00000000` and the account number of the key, whose child number must then be hardened. 201 with the `Wallet` and its
+  first 20 addresses of each chain (40 requested addresses; an address another wallet of the account holds stays with
+  that wallet).
 - `POST /v1/wallet/wallets/private-key`: `{ id, payload, slots, blockchain, publicKey }`. `id`, `payload`, and `slots`
   follow `POST /v1/wallet/imported-seeds` (the associated data binds the purpose `private-key`); `publicKey` is the
   public key of the private key in hex, 33 bytes compressed or 65 bytes uncompressed. 201 with the `Wallet`.
 - `POST /v1/wallet/wallets/:id/slots` and `POST /v1/wallet/wallets/:id/slots/:slotId/delete`: the key slots of a
   `private-key` or `seed` wallet, as for the imported seeds.
-- `POST /v1/wallet/wallets/:id/delete`: 204. Deletes a wallet of the account with its rows: an `address` wallet with its
-  addresses (the account's requests of them stay and expire as usual), an `xpub` wallet with its descriptor and the
-  descriptor's watched addresses, a `private-key` wallet or a `seed` with its ciphertext, slots, addresses, and
-  descriptors (refused while one of its payments is live, as for the imported seeds). Another account's id answers like
-  an unknown one.
+- `POST /v1/wallet/wallets/:id/delete`: 204. Deletes a wallet of the account with its rows: an `address` or `xpub`
+  wallet with its addresses (the account's requests of them stay and expire as usual), a `private-key` wallet or a
+  `seed` with its ciphertext, slots, addresses, and descriptors (refused while one of its payments is live, as for the
+  imported seeds). Another account's id answers like an unknown one.
 
-Balances and history: `POST account` and `POST balance-history` take the id of any wallet of the list as `importId`. A
-`private-key` or `address` wallet answers from its fixed addresses of the blockchain (`scriptType` narrows them), an
-`xpub` wallet from its descriptor. A fixed address is answered `syncing`, with no balance, until the sync service synced
-it after the account first asked for it, never as a confirmed zero. The sync service keeps the watch of a fixed wallet
-address and the account's request of it while the wallet holds it (docs/sync-service.md), like the addresses of a
-descriptor. `prepare` spends the P2WPKH coins of a `private-key` wallet as that wallet (the payment and its outgoing
-transaction carry the wallet's id, and `outgoing` of `POST account` with its `importId` lists them) and answers 409
-`WalletWatchOnly` for an address of an `xpub` or `address` wallet of the account. An address is in at most one
-`private-key` or `address` wallet of an account; one that the account's own descriptor derives belongs to that
-descriptor's wallet when it spends.
+Balances and history: `POST account` and `POST balance-history` take the id of any wallet of the list but the passkey
+wallet as `importId` (the passkey wallet is the answer without `importId`). A `private-key`, `address`, or `xpub` wallet
+answers from its fixed addresses of the blockchain (`scriptType` narrows them). A fixed address is answered `syncing`,
+with no balance, until the sync service synced it after the account first asked for it, never as a confirmed zero. The
+account's request of a fixed address is kept while a wallet holds it: it never expires, never starts again after a
+pause, and never counts as a new request against the caps, and the sync service never stops watching the address
+(docs/sync-service.md), like the addresses of a descriptor.
+
+Spending: `prepare` spends the P2WPKH coins of a `private-key` wallet as that wallet (the payment and its outgoing
+transaction carry the wallet's id, and `outgoing` of `POST account` with its `importId` lists them). An address the
+account's own descriptor derives spends for that descriptor's wallet. The addresses of watch-only wallets have no key
+in any wallet of this service and spend for the passkey wallet, as every other requested address, so a watch-only
+wallet never blocks a payment of the wallet that holds the key (the client offers no payment from a watch-only
+wallet). An address is in at most one `private-key`, `address`, or `xpub` wallet of an account, and a `private-key`
+wallet is refused an address the passkey wallet or an imported seed of the account holds (derived by its own
+descriptor, or owned through a signed spend).
 
 Limits: 20 watch-only wallets (`xpub` and `address`) and 20 `private-key` wallets per account, over all blockchains;
 the slots and sizes of the imported seeds.
 
 Errors:
 
-- 400 `PlaintextSecretRefused`: a string of the body (keys included, at any depth, except `payload` and `slots` and the
-  ciphertext fields of a slot) or of the path is a WIF key, a private extended key (`xprv`, `tprv`, `zprv`, ... of any
-  version), a mnemonic of 12 to 24 words, or 32 bytes in hex, or a field is named like a secret (`password`,
-  `mnemonic`, `privateKey`, `seed`, ...). Nothing of the request is stored.
+- 400 `PlaintextSecretRefused`: a string of the body (keys and values at any depth, the ciphertexts and slots
+  included) or of the path is or contains a WIF key or a private extended key (`xprv`, `tprv`, `zprv`, ... of any
+  version, also with an origin or inside a descriptor), is a mnemonic of 12 to 24 words or 32 bytes in hex, or a field
+  is named like a secret (`password`, `mnemonic`, `privateKey`, `seed`, ...). Nothing of the request is stored.
 - 400 `BadRequest`: a field of the wrong JSON type (including `null`).
 - 400 `AddressInvalid`, 400 `ExtendedKeyInvalid`, 400 `PublicKeyInvalid`.
 - 400 `EncryptedSecretInvalid`, 400 `SlotKindNotSupported`, 400 `CredentialNotOwned`: as for the imported seeds.
 - 403 `WalletFeatureDisabled`, 403 `WalletFamilyDisabled`; 404 `EsploraNotConfigured`.
 - 404 `WalletNotFound`: no wallet of this account with that id (also another account's id). 404 `SlotNotFound`.
 - 409 `TooManyWallets`, 409 `TooManyAddresses` (as for `POST account`), 409 `AddressInOtherWallet`, 409
-  `DescriptorRegisteredElsewhere`, 409 `DescriptorRegisteredInAccount` (the key is the passkey wallet, an imported
-  seed, or another `xpub` wallet of the account already), 409 `EncryptedSecretIdTaken`, 409 `SlotExists`, 409
-  `TooManySlots`, 409 `LastSlot`, 409 `WalletPaymentPending`, 409 `PasskeyWalletNotRemovable`.
+  `DescriptorRegisteredInAccount` (the key is the passkey wallet, an imported seed, or another `xpub` wallet of the
+  account on that blockchain already), 409 `EncryptedSecretIdTaken`, 409 `SlotExists`, 409 `TooManySlots`, 409
+  `LastSlot`, 409 `WalletPaymentPending`, 409 `PasskeyWalletNotRemovable`.
 - 429 `WalletsRateLimited`.
 
 ## Database

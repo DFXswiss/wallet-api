@@ -32,10 +32,10 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads                                                     | Writes                                                                                                                        |
-| ------------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | everything except the sync service's own `btc_probe_turn` | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows                                      |
-| `wallet_sync` | the tables it syncs                                       | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`) and its own `btc_probe_turn`; nothing of the others |
+| Role          | Reads                                                                                   | Writes                                                                                                                        |
+| ------------- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | everything except the sync service's own `btc_probe_turn`                               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows                                      |
+| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`) and its own `btc_probe_turn`; nothing of the others |
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`), except those of a wallet's fixed addresses (`account_wallet_address`, which it

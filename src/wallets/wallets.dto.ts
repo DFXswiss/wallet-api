@@ -106,8 +106,18 @@ export class WalletAddressDto {
   @ApiProperty({ enum: ['wpkh', 'tr', 'sh-wpkh', 'pkh', 'sh', 'wsh'] })
   scriptType: string;
 
-  @ApiProperty({ type: String, nullable: true, description: 'The single-key descriptor of a private-key wallet.' })
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description: 'The single-key descriptor of a private-key wallet, the account descriptor of an xpub wallet.',
+  })
   descriptor: string | null;
+
+  @ApiProperty({ type: Number, nullable: true, enum: [0, 1], description: 'xpub wallet: receive (0) or change (1).' })
+  chain: number | null;
+
+  @ApiProperty({ type: Number, nullable: true, description: 'xpub wallet: the derivation index.' })
+  index: number | null;
 
   @ApiProperty()
   syncing: boolean;
@@ -146,10 +156,19 @@ export class WalletDto {
   @ApiProperty({ enum: ['none', 'syncing', 'synced', 'error'] })
   syncState: string;
 
-  @ApiProperty({ type: [WalletDescriptorDto] })
+  @ApiProperty({ type: String, nullable: true, description: 'The account descriptor of an xpub wallet.' })
+  descriptor: string | null;
+
+  @ApiProperty({
+    type: [WalletDescriptorDto],
+    description: 'The registered descriptors of the passkey wallet or an imported seed.',
+  })
   descriptors: WalletDescriptorDto[];
 
-  @ApiProperty({ type: [WalletAddressDto] })
+  @ApiProperty({
+    type: [WalletAddressDto],
+    description: 'The fixed addresses of a private-key, address, or xpub wallet.',
+  })
   addresses: WalletAddressDto[];
 
   @ApiProperty({ type: WalletSecretDto, nullable: true })

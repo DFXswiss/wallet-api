@@ -550,7 +550,7 @@ function cases(context: Context): Case[] {
       session: true,
       json: {
         id: '00000000-0000-4000-8000-00000000c001',
-        payload: { v: 1, alg: 'A256GCM', nonce: 'AAAAAAAAAAAAAAAA', ciphertext: 'A'.repeat(64) },
+        payload: { v: 1, alg: 'A256GCM', nonce: 'AAAAAAAAAAAAAAAA', ciphertext: 'Q'.repeat(64) },
         slots: [
           {
             v: 1,
@@ -558,7 +558,7 @@ function cases(context: Context): Case[] {
             kind: 'passkey-prf',
             credentialId: 'bm90LW1pbmU',
             nonce: 'AAAAAAAAAAAAAAAA',
-            wrappedKey: 'A'.repeat(64),
+            wrappedKey: 'Q'.repeat(64),
           },
         ],
         blockchain: 'BitcoinRegtest',
@@ -579,7 +579,7 @@ function cases(context: Context): Case[] {
         kind: 'passkey-prf',
         credentialId: 'bm90LW1pbmU',
         nonce: 'AAAAAAAAAAAAAAAA',
-        wrappedKey: 'A'.repeat(64),
+        wrappedKey: 'Q'.repeat(64),
       },
     },
     {

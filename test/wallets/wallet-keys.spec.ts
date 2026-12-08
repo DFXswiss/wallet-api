@@ -1,4 +1,5 @@
 import * as btc from '@scure/btc-signer';
+import { createHash } from 'node:crypto';
 import { BITCOIN_NETWORKS } from '../../src/bitcoin/bitcoin-network';
 import { deriveAddress, descriptorChecksum } from '../../src/bitcoin/chain/wallet-descriptor';
 import {
@@ -21,6 +22,11 @@ import {
   fingerprint,
   master,
 } from './fixtures';
+
+/** A ciphertext of the largest size, 4096 pseudo-random bytes in base64url, as the device sends one. */
+const CIPHERTEXT = Buffer.concat(
+  Array.from({ length: 128 }, (_v, n) => createHash('sha256').update(`block ${n}`).digest()),
+).toString('base64url');
 
 const MAIN = BITCOIN_NETWORKS.Bitcoin;
 const REGTEST = BITCOIN_NETWORKS.BitcoinRegtest;
@@ -96,10 +102,21 @@ describe('secrets in a request', () => {
       deep = { n: deep };
     }
     expect(findSecret(deep)).toBe(true);
-    // The opaque fields are skipped at the top only.
-    expect(findSecret({ payload: { ciphertext: 'ab'.repeat(32) } }, new Set(['payload']))).toBe(false);
-    expect(findSecret({ other: { payload: 'ab'.repeat(32) } }, new Set(['payload']))).toBe(true);
-    expect(findSecret({ payload: 'x', publicKey: WIF_MAIN }, new Set(['payload']))).toBe(true);
+    // The device's ciphertexts are scanned as well: a secret next to or inside them is found, the ciphertext is not.
+    expect(findSecret({ payload: { v: 1, ciphertext: CIPHERTEXT, nonce: 'Q'.repeat(16) } })).toBe(false);
+    expect(findSecret({ payload: { ciphertext: CIPHERTEXT, mnemonic: 'x' } })).toBe(true);
+    expect(findSecret({ slots: [{ wrappedKey: 'Q'.repeat(64), password: 'x' }] })).toBe(true);
+    expect(findSecret({ slots: [{ credentialId: WIF_MAIN }] })).toBe(true);
+  });
+
+  it('finds a private key inside a longer text', () => {
+    const xprv = accountKey('x', "m/84'/0'/0'").privateExtendedKey;
+    expect(looksLikeSecret(`[01020304/84'/0'/0']${xprv}`)).toBe(true);
+    expect(looksLikeSecret(`wpkh([01020304/84h/0h/0h]${xprv}/<0;1>/*)#abcdefgh`)).toBe(true);
+    expect(looksLikeSecret(`my key is ${WIF_MAIN}, keep it`)).toBe(true);
+    // The public key in the same places is no secret, and neither is a long ciphertext.
+    expect(looksLikeSecret(`[01020304/84'/0'/0']${accountKey('x', "m/84'/0'/0'").publicExtendedKey}`)).toBe(false);
+    expect(looksLikeSecret(CIPHERTEXT)).toBe(false);
   });
 });
 

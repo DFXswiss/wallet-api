@@ -5,7 +5,7 @@ import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { walletError } from '../common/wallet-error';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { ImportedSeedSlotDto, ImportedSeedSlotRequestDto } from '../encrypted-secret/imported-seed.dto';
-import { OpaqueBodyKeys, PlaintextSecretGuard } from './plaintext-secret.guard';
+import { PlaintextSecretGuard } from './plaintext-secret.guard';
 import {
   AddressWalletRequestDto,
   PrivateKeyWalletRequestDto,
@@ -73,7 +73,6 @@ export class WalletsController {
 
   @Post('private-key')
   @HttpCode(201)
-  @OpaqueBodyKeys('payload', 'slots')
   @ApiCreatedResponse({ type: WalletDto })
   createPrivateKeyWallet(
     @Req() request: AuthenticatedRequest,
@@ -85,7 +84,6 @@ export class WalletsController {
 
   @Post(':id/slots')
   @HttpCode(201)
-  @OpaqueBodyKeys('credentialId', 'nonce', 'wrappedKey', 'kdf')
   @ApiCreatedResponse({ type: ImportedSeedSlotDto })
   addSlot(
     @Req() request: AuthenticatedRequest,

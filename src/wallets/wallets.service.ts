@@ -20,7 +20,14 @@ import {
   StoredSlot,
 } from '../encrypted-secret/encrypted-secret.store';
 import { FixedAddress, parseExtendedKey, publicKeyAddresses } from './wallet-keys';
-import { StoredWalletKind, WalletAddressRow, WalletDescriptorRow, WalletRefusal, WalletsStore } from './wallets.store';
+import {
+  StoredWalletKind,
+  WalletAddressRow,
+  WalletDescriptorRow,
+  WalletRefusal,
+  WalletRow,
+  WalletsStore,
+} from './wallets.store';
 
 /** Watch-only wallets (`xpub` and `address`) one wallet account may hold, over all blockchains. */
 export const MAX_WATCH_WALLETS_PER_ACCOUNT = 20;
@@ -48,6 +55,9 @@ export type WalletView = {
   /** Null when every coin of the wallet can be spent. */
   readOnlyReason: ReadOnlyReason | null;
   syncState: WalletSyncState;
+  /** The account descriptor of an `xpub` wallet (its addresses are derived by this service); null otherwise. */
+  descriptor: string | null;
+  /** The registered descriptors of the passkey wallet or an imported seed (scanned by the sync service). */
   descriptors: {
     descriptorId: string;
     blockchain: string;
@@ -55,7 +65,16 @@ export type WalletView = {
     scriptType: string;
     scannedAt: string | null;
   }[];
-  addresses: { blockchain: string; address: string; scriptType: string; descriptor: string | null; syncing: boolean }[];
+  /** The fixed addresses of a private-key, address, or `xpub` wallet (`chain` and `index` for an `xpub` wallet). */
+  addresses: {
+    blockchain: string;
+    address: string;
+    scriptType: string;
+    descriptor: string | null;
+    chain: number | null;
+    index: number | null;
+    syncing: boolean;
+  }[];
   /** The device's ciphertext of an imported seed or a private key (README, "Imported seeds"); null otherwise. */
   secret: Pick<StoredSecret, 'payload' | 'slots'> | null;
 };
@@ -80,7 +99,6 @@ const WALLET_ANSWERS: Readonly<Record<WalletRefusal, [number, string]>> = Object
   'too-many': [409, 'TooManyWallets'],
   'too-many-addresses': [409, 'TooManyAddresses'],
   'address-in-wallet': [409, 'AddressInOtherWallet'],
-  'registered-elsewhere': [409, 'DescriptorRegisteredElsewhere'],
   'registered-in-account': [409, 'DescriptorRegisteredInAccount'],
 });
 
@@ -152,8 +170,12 @@ export class WalletsService {
     return chainNetwork(this.config.get<string>('ENVIRONMENT'), blockchain);
   }
 
-  /** Every wallet of the account: the passkey wallet first, then the others, oldest first. */
+  /**
+   * Every wallet of the account: the passkey wallet first, then the others, oldest first. The `xpub` wallets are topped
+   * up to their gap limit first (`WalletsStore.topUpXpubWallets`).
+   */
   async list(walletAccountId: string): Promise<{ items: WalletView[] }> {
+    await this.store.topUpXpubWallets(walletAccountId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
     const [createdAt, rows, descriptors, addresses, seeds, keys] = await Promise.all([
       this.store.accountCreatedAt(walletAccountId),
       this.store.wallets(walletAccountId),
@@ -168,7 +190,7 @@ export class WalletsService {
       kind: WalletKind,
       created: Date | string,
       secret: StoredSecret | undefined,
-      blockchain?: string,
+      row?: WalletRow,
     ): WalletView => {
       const ownDescriptors = descriptors.filter((row) => row.wallet === id);
       const ownAddresses = addresses.filter((row) => row.wallet === id);
@@ -184,7 +206,7 @@ export class WalletsService {
         createdAt: new Date(created).toISOString(),
         blockchains: [
           ...new Set([
-            ...(blockchain ? [blockchain] : []),
+            ...(row ? [row.blockchain] : []),
             ...ownDescriptors.map((row) => row.blockchain),
             ...ownAddresses.map((row) => row.blockchain),
           ]),
@@ -197,6 +219,7 @@ export class WalletsService {
             ? 'ScriptTypeNotSpendable'
             : null,
         syncState: syncStateOf(ownDescriptors, ownAddresses),
+        descriptor: row?.descriptor ?? null,
         descriptors: ownDescriptors.map((row) => ({
           descriptorId: row.id,
           blockchain: row.blockchain,
@@ -209,6 +232,8 @@ export class WalletsService {
           address: row.address,
           scriptType: row.scriptType,
           descriptor: row.descriptor,
+          chain: row.chain,
+          index: row.index,
           syncing: !row.visible || row.status !== 'synced',
         })),
         secret: secret ? { payload: secret.payload, slots: secret.slots } : null,
@@ -216,7 +241,7 @@ export class WalletsService {
     };
     const others = [
       ...seeds.map((secret) => view(secret.id, 'seed', secret.createdAt, secret)),
-      ...rows.map((row) => view(row.id, row.kind, row.createdAt, keySecrets.get(row.id), row.blockchain)),
+      ...rows.map((row) => view(row.id, row.kind, row.createdAt, keySecrets.get(row.id), row)),
     ].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
     return { items: [view(null, 'passkey', createdAt, undefined), ...others] };
   }
@@ -263,8 +288,9 @@ export class WalletsService {
   }
 
   /**
-   * Adds an `xpub` wallet from an account's extended public key (`parseExtendedKey`). 400 `ExtendedKeyInvalid`, 409
-   * `TooManyWallets`, 409 `DescriptorRegisteredElsewhere`, 409 `DescriptorRegisteredInAccount`.
+   * Adds an `xpub` wallet from an account's extended public key (`parseExtendedKey`), with the first 20 addresses of
+   * each chain. 400 `ExtendedKeyInvalid`, 409 `TooManyWallets`, 409 `DescriptorRegisteredInAccount`, 409
+   * `TooManyAddresses`.
    */
   async createXpubWallet(
     walletAccountId: string,
@@ -281,6 +307,7 @@ export class WalletsService {
       descriptor,
       descriptorAccountKey(parsed),
       MAX_WATCH_WALLETS_PER_ACCOUNT,
+      MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
     );
     return isRefusal(id) ? refused(id) : this.one(walletAccountId, id);
   }

@@ -73,13 +73,21 @@ const MNEMONIC_PATTERN = /^\p{L}+(?:\s+\p{L}+){11,23}$/u;
 /** 32 bytes in hex: a raw private key (a public key has 33 or 65). */
 const RAW_PRIVATE_KEY_PATTERN = /^(?:0x)?[0-9a-fA-F]{64}$/;
 
+/** A run of base58 characters as long as a WIF key (51 or 52) or an extended key (111 or 112) can be. */
+const BASE58_RUN = /[1-9A-HJ-NP-Za-km-z]{50,120}/g;
+
 /**
- * Whether a text is or looks like a secret: a WIF private key, a private extended key (`xprv`, `tprv`, ...), a
- * mnemonic (12 to 24 words), or 32 bytes in hex (a raw private key).
+ * Whether a text is or looks like a secret: a mnemonic (12 to 24 words), 32 bytes in hex (a raw private key), or a text
+ * that contains a WIF private key or a private extended key (`xprv`, `tprv`, ...) as a run of base58 characters, alone
+ * or inside an origin (`[fingerprint/84'/0'/0']xprv...`), a descriptor (`wpkh(xprv.../<0;1>/*)`), or any other text.
  */
 export function looksLikeSecret(text: string): boolean {
   const trimmed = text.trim();
-  return MNEMONIC_PATTERN.test(trimmed) || RAW_PRIVATE_KEY_PATTERN.test(trimmed) || isPrivateKeyText(trimmed);
+  return (
+    MNEMONIC_PATTERN.test(trimmed) ||
+    RAW_PRIVATE_KEY_PATTERN.test(trimmed) ||
+    (trimmed.match(BASE58_RUN) ?? []).some(isPrivateKeyText)
+  );
 }
 
 /** Depth of the request body walked by {@link findSecret}; deeper values are refused as well. */
@@ -120,11 +128,12 @@ function isSecretFieldName(key: string): boolean {
 
 /**
  * Whether `value` carries a secret: a string (key or value, at any depth) that is or looks like one
- * ({@link looksLikeSecret}), or a field named like one (`password`, `mnemonic`, `privateKey`, ...). The top-level
- * fields in `opaque` are skipped: the device's ciphertexts (`payload`, `slots`), which are base64url and checked for
- * their format instead. A body nested deeper than {@link MAX_SECRET_SCAN_DEPTH} counts as one.
+ * ({@link looksLikeSecret}), or a field named like one (`password`, `mnemonic`, `privateKey`, ...). Nothing is
+ * skipped: the device's ciphertexts are base64url, which has no white space and no base58check checksum, so they never
+ * look like a secret by chance (a 64-character one could only if all its characters were hex digits). A body nested
+ * deeper than {@link MAX_SECRET_SCAN_DEPTH} counts as one.
  */
-export function findSecret(value: unknown, opaque: ReadonlySet<string> = new Set(), depth = 0): boolean {
+export function findSecret(value: unknown, depth = 0): boolean {
   if (typeof value === 'string') {
     return looksLikeSecret(value);
   }
@@ -135,9 +144,7 @@ export function findSecret(value: unknown, opaque: ReadonlySet<string> = new Set
     return true;
   }
   return Object.entries(value).some(
-    ([key, entry]) =>
-      !(depth === 0 && opaque.has(key)) &&
-      (isSecretFieldName(key) || looksLikeSecret(key) || findSecret(entry, opaque, depth + 1)),
+    ([key, entry]) => isSecretFieldName(key) || looksLikeSecret(key) || findSecret(entry, depth + 1),
   );
 }
 

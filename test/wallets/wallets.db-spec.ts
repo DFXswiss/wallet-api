@@ -6,13 +6,15 @@ import { BitcoinSendStore, NewPrepared } from '../../src/bitcoin/bitcoin-send.st
 import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balance-history.service';
 import { ChainService } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
+import { descriptorAccountKey } from '../../src/bitcoin/chain/wallet-descriptor';
+import { XPUB_GAP_LIMIT, topUpXpubWallet } from '../../src/bitcoin/chain/xpub-wallet';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
 import { parsePayload, parseSlots } from '../../src/encrypted-secret/encrypted-secret.format';
 import { WalletManagement1798810000000 } from '../../src/migrations/1798810000000-WalletManagement';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
-import { publicKeyAddresses } from '../../src/wallets/wallet-keys';
+import { parseExtendedKey, publicKeyAddresses } from '../../src/wallets/wallet-keys';
 import {
   MAX_PRIVATE_KEY_WALLETS_PER_ACCOUNT,
   MAX_WATCH_WALLETS_PER_ACCOUNT,
@@ -130,6 +132,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     spendableScriptTypes: ['wpkh'],
     readOnlyReason: null,
     syncState: 'none',
+    descriptor: null,
     descriptors: [],
     addresses: [],
     secret: null,
@@ -162,8 +165,11 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
           address,
           scriptType: address === wpkhOf(1) ? 'wpkh' : 'pkh',
           descriptor: null,
+          chain: null,
+          index: null,
           syncing: true,
         })),
+        descriptor: null,
       });
       expect(
         (
@@ -194,6 +200,17 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
 
       await owner.query(`UPDATE "btc_watched_address" SET "status" = 'error' WHERE "address" = $1`, [wpkhOf(1)]);
       expect((await service.list(ACCOUNT)).items[1].syncState).toBe('error');
+    });
+
+    it('keeps the request of a wallet address: visible after a long pause, never fresh again', async () => {
+      const wallet = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(30)] });
+      await syncPass();
+      await owner.query(`UPDATE "btc_address_request" SET "last_requested_at" = now() - interval '400 days'`);
+      const view = await chain.account(ACCOUNT, REGTEST, { importId: wallet.id });
+      expect(view.addresses.map((row) => row.syncing)).toEqual([false]);
+      // It counts as a current request of the account, so it is no new one against the cap.
+      expect(await chain.requestAddresses(REGTEST, ACCOUNT, [wpkhOf(30)])).toEqual(new Set());
+      expect(await new ChainStore(api).requestAddresses(REGTEST, ACCOUNT, [wpkhOf(30)], 0)).toEqual(new Set());
     });
 
     it('answers the balance history of the wallet from its addresses', async () => {
@@ -297,78 +314,138 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
   });
 
   describe('xpub wallets', () => {
-    it('registers the account descriptor for the sync service, apart from the passkey wallet', async () => {
+    /** The P2WPKH address of `chain/index` below the BIP-84 regtest account key `account` of the test seed. */
+    const derived = (chainIndex: 0 | 1, index: number, account = 0) =>
+      btc.p2wpkh(
+        accountKey('t', `m/84'/1'/${account}'`).deriveChild(chainIndex).deriveChild(index).publicKey as Uint8Array,
+        REGTEST_PARAMS,
+      ).address as string;
+
+    /** A confirmed transaction of `address` in the database, as the sync service writes it. */
+    const used = async (address: string, txid: string) => {
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now() WHERE "address" = $1`,
+        [address],
+      );
+      await owner.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+         VALUES ($1, $2, $3, 1000, 0, 100)`,
+        [REGTEST, address, txid],
+      );
+    };
+
+    it('derives and watches the first addresses of each chain, apart from the passkey wallet', async () => {
       const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
       expect(wallet).toMatchObject({
         kind: 'xpub',
         blockchains: [REGTEST],
         watchOnly: true,
+        spendableScriptTypes: [],
         readOnlyReason: 'WatchOnly',
         syncState: 'syncing',
-        addresses: [],
-        descriptors: [{ blockchain: REGTEST, scriptType: 'wpkh', scannedAt: null }],
+        descriptor: expect.stringMatching(/^wpkh\(\[[0-9a-f]{8}\/84h\/1h\/0h\]tpub.+\/<0;1>\/\*\)#[a-z0-9]{8}$/),
+        descriptors: [],
+        secret: null,
       });
-      const [row] = await owner.query(`SELECT "wallet_id", "encrypted_secret_id" FROM "btc_wallet_descriptor"`);
-      expect(row).toEqual({ wallet_id: wallet.id, encrypted_secret_id: null });
-      // It is no descriptor of the passkey wallet.
+      expect(wallet.addresses).toHaveLength(2 * XPUB_GAP_LIMIT);
+      expect(wallet.addresses[0]).toEqual({
+        blockchain: REGTEST,
+        address: derived(0, 0),
+        scriptType: 'wpkh',
+        descriptor: wallet.descriptor,
+        chain: 0,
+        index: 0,
+        syncing: true,
+      });
+      expect(wallet.addresses[XPUB_GAP_LIMIT]).toMatchObject({ address: derived(1, 0), chain: 1, index: 0 });
+      // No descriptor is registered: the key reserves nothing, and the passkey wallet has none.
+      expect(await owner.query(`SELECT * FROM "btc_wallet_descriptor"`)).toEqual([]);
       expect(await failure(chain.account(ACCOUNT, REGTEST, {}))).toBe('404 DescriptorNotRegistered');
-
-      // The sync service derives an address and scans the gap limit.
-      const descriptorId = wallet.descriptors[0].descriptorId;
-      await owner.query(
-        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
-           "derivation_index") VALUES ($1, $2, $3, $4, 0, 0)`,
-        [REGTEST, wpkhOf(9), ACCOUNT, descriptorId],
-      );
-      expect((await chain.account(ACCOUNT, REGTEST, { importId: wallet.id })).addresses.map((a) => a.address)).toEqual([
-        wpkhOf(9),
-      ]);
-      await owner.query(`UPDATE "btc_wallet_descriptor" SET "scanned_at" = now()`);
-      expect((await service.list(ACCOUNT)).items[1].syncState).toBe('syncing');
+      // The account view of the wallet answers its addresses, syncing until the sync service synced them.
+      const before = await chain.account(ACCOUNT, REGTEST, { importId: wallet.id });
+      expect(before.addresses).toHaveLength(2 * XPUB_GAP_LIMIT);
+      expect(before.addresses.every((row) => row.syncing)).toBe(true);
       await syncPass();
-      expect((await service.list(ACCOUNT)).items[1]).toMatchObject({
-        syncState: 'synced',
-        descriptors: [{ scannedAt: expect.any(String) }],
-      });
-      await owner.query(`UPDATE "btc_watched_address" SET "status" = 'error'`);
-      expect((await service.list(ACCOUNT)).items[1].syncState).toBe('error');
+      expect((await service.list(ACCOUNT)).items[1].syncState).toBe('synced');
     });
 
-    it('stores a key once: again in the account, in another account, or as the passkey wallet', async () => {
-      await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+    it('keeps 20 unused addresses after the last used one on each chain', async () => {
+      const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      await used(derived(0, 5), 'a5'.repeat(32));
+      const listed = (await service.list(ACCOUNT)).items[1];
+      expect(listed.addresses.filter((row) => row.chain === 0)).toHaveLength(26);
+      expect(listed.addresses.filter((row) => row.chain === 1)).toHaveLength(20);
+      // The account view and the balance history top the wallet up as well.
+      await used(derived(1, 19), 'b9'.repeat(32));
+      const view = await chain.account(ACCOUNT, REGTEST, { importId: wallet.id });
+      expect(view.addresses).toHaveLength(26 + 40);
+      // A cap that is reached stops the top-up and keeps what the wallet has.
+      await used(derived(0, 25), 'c5'.repeat(32));
+      await store.topUpXpubWallets(ACCOUNT, 1);
+      expect((await owner.query(`SELECT count(*)::int AS "n" FROM "account_wallet_address"`))[0].n).toBe(66);
+      expect(await topUpXpubWallet(owner.manager, ACCOUNT, wallet.id, 1)).toBe('too-many-addresses');
+      // Nothing to add, and no xpub wallet of the account.
+      expect(await topUpXpubWallet(owner.manager, ACCOUNT, wallet.id, 1000)).toBeGreaterThan(0);
+      expect(await topUpXpubWallet(owner.manager, ACCOUNT, wallet.id, 1000)).toBe(0);
+      expect(await topUpXpubWallet(owner.manager, OTHER, wallet.id, 1000)).toBe(0);
+    });
+
+    it('leaves an address another wallet of the account holds to that wallet', async () => {
+      await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [derived(0, 0)] });
+      const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      expect(wallet.addresses).toHaveLength(2 * XPUB_GAP_LIMIT - 1);
+      expect(wallet.addresses.some((row) => row.address === derived(0, 0))).toBe(false);
+    });
+
+    it('lets every account watch a key, tells nothing of others, and leaves the key free for its holder', async () => {
+      await service.createXpubWallet(OTHER, { blockchain: REGTEST, extendedKey: tpub84() });
+      const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      expect(wallet.kind).toBe('xpub');
+      // The holder registers the same key for its passkey wallet afterwards, and its addresses stay its own.
+      const holder = '00000000-0000-4000-8000-0000000000c3';
+      await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [holder]);
+      const registered = await chain.registerDescriptor(holder, REGTEST, `wpkh(${tpub84()}/<0;1>/*)`);
+      // The sync service links the watched address to the holder's descriptor when it derives it.
+      await owner.query(`UPDATE "btc_watched_address" SET "descriptor_id" = $1 WHERE "address" = $2`, [
+        registered.descriptorId,
+        derived(0, 0),
+      ]);
+      expect(await new BitcoinSendStore(api).foreignAddresses(REGTEST, holder, [derived(0, 0)])).toEqual([]);
+      // Within the account a key is one wallet: again as xpub, or the key of its passkey wallet.
       expect(await failure(service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() }))).toBe(
         '409 DescriptorRegisteredInAccount',
       );
-      expect(await failure(service.createXpubWallet(OTHER, { blockchain: REGTEST, extendedKey: tpub84() }))).toBe(
-        '409 DescriptorRegisteredElsewhere',
-      );
-      expect(await failure(chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84()}/<0;1>/*)`))).toBe(
+      await chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84(1)}/<0;1>/*)`);
+      expect(await failure(service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(1) }))).toBe(
         '409 DescriptorRegisteredInAccount',
       );
       // The id of an xpub wallet is no imported seed.
-      const [{ id }] = await owner.query(`SELECT "id" FROM "account_wallet"`);
-      expect(await failure(chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84(1)}/<0;1>/*)`, id))).toBe(
+      expect(await failure(chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84(2)}/<0;1>/*)`, wallet.id))).toBe(
         '404 ImportedSeedNotFound',
       );
     });
 
-    it('refuses a key that is too long or invalid, and beyond the limit of wallets', async () => {
+    it('refuses a key that is too long or invalid, beyond the limit of wallets, and beyond the cap', async () => {
       expect(
         await failure(service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: 'x'.repeat(201) })),
       ).toBe('400 ExtendedKeyInvalid');
       expect(await failure(service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: 'tpub' }))).toBe(
         '400 ExtendedKeyInvalid',
       );
+      const parsed = parseExtendedKey(NETWORK, tpub84(3));
+      expect(
+        await store.createXpubWallet(OTHER, REGTEST, parsed.descriptor, descriptorAccountKey(parsed.parsed), 20, 10),
+      ).toBe('too-many-addresses');
+      expect(await owner.query(`SELECT * FROM "account_wallet"`)).toEqual([]);
       for (let n = 0; n < MAX_WATCH_WALLETS_PER_ACCOUNT; n++) {
         await owner.query(
-          `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain") VALUES ($1, 'xpub', $2)`,
+          `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain") VALUES ($1, 'address', $2)`,
           [ACCOUNT, REGTEST],
         );
       }
       expect(await failure(service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() }))).toBe(
         '409 TooManyWallets',
       );
-      expect(await owner.query(`SELECT * FROM "btc_wallet_descriptor"`)).toEqual([]);
     });
   });
 
@@ -454,6 +531,46 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       ).rejects.toThrow('disk full');
     });
 
+    it('refuses a private key whose address the passkey wallet or an imported seed holds already', async () => {
+      const keyAddress = publicKeyAddresses(NETWORK, COMPRESSED_G)[0].address;
+      // Owned by the account through a signed spend.
+      await owner.query(`INSERT INTO "btc_watched_address" ("blockchain", "address") VALUES ($1, $2)`, [
+        REGTEST,
+        keyAddress,
+      ]);
+      await owner.query(
+        `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id") VALUES ($1, $2, $3)`,
+        [REGTEST, keyAddress, ACCOUNT],
+      );
+      expect(await failure(service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(13, COMPRESSED_G)))).toBe(
+        '409 AddressInOtherWallet',
+      );
+      // Another account owns nothing of it.
+      await service.createPrivateKeyWallet(
+        OTHER,
+        privateKeyBody(14, COMPRESSED_G, { slots: [slot({ id: uuid('e', 14), credentialId: 'b3RoZXI' })] }),
+      );
+      // Derived by the account's own descriptor.
+      const registered = await chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84(4)}/<0;1>/*)`);
+      const derivedKey = Buffer.from(
+        accountKey('t', "m/84'/1'/4'").deriveChild(0).deriveChild(0).publicKey as Uint8Array,
+      ).toString('hex');
+      const derivedAddress = publicKeyAddresses(NETWORK, derivedKey)[0].address;
+      await owner.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
+           "derivation_index") VALUES ($1, $2, $3, $4, 0, 0)`,
+        [REGTEST, derivedAddress, ACCOUNT, registered.descriptorId],
+      );
+      expect(await failure(service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(15, derivedKey)))).toBe(
+        '409 AddressInOtherWallet',
+      );
+      // An address wallet may watch such an address: it never takes it from the wallet that spends it.
+      await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [keyAddress, derivedAddress] });
+      expect(
+        await owner.query(`SELECT "id" FROM "encrypted_secret" WHERE "wallet_account_id" = $1`, [ACCOUNT]),
+      ).toEqual([]);
+    });
+
     it('refuses the wallet beyond the limit of private-key wallets', async () => {
       for (let n = 0; n < MAX_PRIVATE_KEY_WALLETS_PER_ACCOUNT; n++) {
         await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(100 + n, childKey(100 + n)));
@@ -533,6 +650,22 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         descriptors: [{ scriptType: 'tr' }],
         secret: { slots: [{ id: uuid('e', 92) }] },
       });
+    });
+
+    it('answers the sync state of a registered descriptor from its scan and its addresses', async () => {
+      const registered = await chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84(10)}/<0;1>/*)`);
+      await owner.query(`UPDATE "btc_wallet_descriptor" SET "scanned_at" = now()`);
+      await owner.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
+           "derivation_index") VALUES ($1, $2, $3, $4, 0, 0)`,
+        [REGTEST, wpkhOf(40), ACCOUNT, registered.descriptorId],
+      );
+      const state = async () => (await service.list(ACCOUNT)).items[0];
+      expect(await state()).toMatchObject({ syncState: 'syncing', descriptors: [{ scannedAt: expect.any(String) }] });
+      await syncPass();
+      expect((await state()).syncState).toBe('synced');
+      await owner.query(`UPDATE "btc_watched_address" SET "status" = 'error'`);
+      expect((await state()).syncState).toBe('error');
     });
 
     it('orders wallets of the same creation time by id', async () => {
@@ -615,25 +748,19 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       ttlMs: 60_000,
     });
 
-    it('spends a private-key wallet as its own wallet and refuses a watch-only one', async () => {
+    it('spends a private-key wallet as its own wallet, and a watch-only address as before', async () => {
       const send = new BitcoinSendStore(api);
       const key = await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(11, COMPRESSED_G));
       const keyAddress = publicKeyAddresses(NETWORK, COMPRESSED_G)[0].address;
-      const watched = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(12)] });
+      await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(12)] });
       const xpub = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(8) });
-      await owner.query(
-        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
-           "derivation_index") VALUES ($1, $2, $3, $4, 0, 0)`,
-        [REGTEST, wpkhOf(13), ACCOUNT, xpub.descriptors[0].descriptorId],
-      );
       const plain = wpkhOf(14);
-      expect(await send.watchOnly(REGTEST, ACCOUNT, [keyAddress, plain])).toBe(false);
-      expect(await send.watchOnly(REGTEST, ACCOUNT, [plain, wpkhOf(12)])).toBe(true);
-      expect(await send.watchOnly(REGTEST, ACCOUNT, [wpkhOf(13)])).toBe(true);
-      // Another account's watch-only wallet tells nothing.
-      expect(await send.watchOnly(REGTEST, OTHER, [wpkhOf(12), wpkhOf(13)])).toBe(false);
       expect(await send.spansWallets(REGTEST, ACCOUNT, [keyAddress])).toBe(false);
       expect(await send.spansWallets(REGTEST, ACCOUNT, [keyAddress, plain])).toBe(true);
+      // A watch-only wallet has no key here: its addresses spend for the passkey wallet, as before, and never block it.
+      expect(await send.spansWallets(REGTEST, ACCOUNT, [plain, wpkhOf(12), xpub.addresses[0].address])).toBe(false);
+      // Another account's private-key wallet tells nothing.
+      expect(await send.spansWallets(REGTEST, OTHER, [keyAddress, plain])).toBe(false);
 
       const record = await send.underSpendLock(REGTEST, ACCOUNT, (tx) =>
         tx.insertPrepared(prepared(keyAddress, 'a1'.repeat(32))),
@@ -643,17 +770,16 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       ]);
       expect(row).toEqual({ encrypted_secret_id: key.id });
       const passkey = await send.underSpendLock(REGTEST, ACCOUNT, (tx) =>
-        tx.insertPrepared(prepared(plain, 'a2'.repeat(32))),
+        tx.insertPrepared(prepared(wpkhOf(12), 'a2'.repeat(32))),
       );
       expect(
         await owner.query(`SELECT "encrypted_secret_id" FROM "bitcoin_prepared_payment" WHERE "id" = $1`, [passkey.id]),
       ).toEqual([{ encrypted_secret_id: null }]);
-      expect(
-        await failure(
-          send.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared(wpkhOf(12), 'a3'.repeat(32)))),
-        ),
-      ).toBe('400 AddressesOfSeveralWallets');
-      void watched;
+      const mixed = prepared(keyAddress, 'a3'.repeat(32));
+      mixed.inputs.push({ txid: 'ce'.repeat(32), vout: 0, value: 1_000, address: plain });
+      expect(await failure(send.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(mixed)))).toBe(
+        '400 AddressesOfSeveralWallets',
+      );
     });
   });
 
@@ -704,7 +830,6 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         await owner.query(`DELETE FROM "encrypted_secret"`);
         await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(9) });
         await migration.down(runner);
-        expect(await owner.query(`SELECT * FROM "btc_wallet_descriptor"`)).toEqual([]);
         expect(await owner.query(`SELECT to_regclass('account_wallet') AS t`)).toEqual([{ t: null }]);
         // The check of the purposes may carry the name the parallel wallet-seed migration gives it.
         await migration.up(runner);

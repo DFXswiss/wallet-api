@@ -1,0 +1,138 @@
+import { walletError } from '../../common/wallet-error';
+import { Queryable } from '../../database/read-snapshot';
+import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
+import { bitcoinNetwork } from '../bitcoin-network';
+import { ChainStore, WalletSelector, requestWatchedAddresses } from './chain.store';
+import { AddressChain, DESCRIPTOR_SCRIPT_TYPES, deriveAddress, parseWalletDescriptor } from './wallet-descriptor';
+
+/**
+ * The addresses of an `xpub` wallet (README, "Wallets"): this service derives them from the wallet's account
+ * descriptor (pure computation) and keeps them as fixed addresses of the wallet (`account_wallet_address` with `chain`
+ * and `derivation_index`), requested from the sync service for the account like the given addresses of `POST account`.
+ * Unlike a registered descriptor (`btc_wallet_descriptor`), a watch-only key reserves nothing: another account may watch
+ * the same key, and the holder of the key registers and spends it as before.
+ */
+
+/** Unused addresses kept after the last used one on each chain, as the sync service keeps for a descriptor. */
+export const XPUB_GAP_LIMIT = 20;
+
+/** First key of the advisory lock of the wallet writes of one account (the limits, the top-up of an `xpub` wallet). */
+export const WALLETS_ADVISORY_LOCK = 481201011;
+
+/** Serialises the wallet writes of one account, inside the caller's transaction. */
+export async function lockWallets(runner: Queryable, walletAccountId: string): Promise<void> {
+  await runner.query(`SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text))`, [
+    WALLETS_ADVISORY_LOCK,
+    walletAccountId,
+  ]);
+}
+
+/**
+ * Adds the missing addresses of an `xpub` wallet of the account, inside the caller's transaction and under the
+ * account's wallet lock: on each chain (receive 0, change 1) up to {@link XPUB_GAP_LIMIT} unused ones after the last one
+ * with a transaction in the database (from index 0 on). New addresses are requested for the account
+ * (`requestWatchedAddresses`); answers `too-many-addresses` and adds nothing when that would pass `cap` or the
+ * waiting-request cap, else the number added. An address another wallet of the account holds is left to that wallet.
+ * A wallet that is not an `xpub` wallet of the account adds nothing.
+ */
+export async function topUpXpubWallet(
+  runner: Queryable,
+  walletAccountId: string,
+  walletId: string,
+  cap: number,
+): Promise<number | 'too-many-addresses'> {
+  await lockWallets(runner, walletAccountId);
+  const [wallet]: { blockchain: string; descriptor: string }[] = await runner.query(
+    `SELECT "blockchain", "descriptor" FROM "account_wallet"
+     WHERE "id" = $1 AND "wallet_account_id" = $2 AND "kind" = 'xpub'`,
+    [walletId, walletAccountId],
+  );
+  if (!wallet) {
+    return 0;
+  }
+  const chains: { chain: number; have: number; used: number | null }[] = await runner.query(
+    `SELECT f."chain", max(f."derivation_index") AS "have",
+       max(f."derivation_index") FILTER (WHERE EXISTS (
+         SELECT 1 FROM "btc_address_transaction" a WHERE a."blockchain" = f."blockchain" AND a."address" = f."address"))
+         AS "used"
+     FROM "account_wallet_address" f WHERE f."wallet_id" = $1 GROUP BY f."chain"`,
+    [walletId],
+  );
+  // The descriptor was checked when the wallet was stored, on its blockchain.
+  const network = bitcoinNetwork(wallet.blockchain) as NonNullable<ReturnType<typeof bitcoinNetwork>>;
+  const descriptor = parseWalletDescriptor(wallet.descriptor, network, DESCRIPTOR_SCRIPT_TYPES);
+  const derived: { address: string; chain: AddressChain; index: number }[] = [];
+  for (const chain of [0, 1] as const) {
+    const row = chains.find((entry) => Number(entry.chain) === chain);
+    const have = row ? Number(row.have) : -1;
+    const target = (row?.used === null || row?.used === undefined ? -1 : Number(row.used)) + XPUB_GAP_LIMIT;
+    for (let index = have + 1; index <= target; index++) {
+      derived.push({ address: deriveAddress(descriptor, chain, index).address, chain, index });
+    }
+  }
+  const free: { address: string }[] = await runner.query(
+    `SELECT a."address" FROM unnest($3::text[]) AS a("address")
+     WHERE NOT EXISTS (SELECT 1 FROM "account_wallet_address" f
+                       WHERE f."wallet_account_id" = $1 AND f."blockchain" = $2 AND f."address" = a."address")`,
+    [walletAccountId, wallet.blockchain, derived.map((entry) => entry.address)],
+  );
+  const adding = derived.filter((entry) => free.some((row) => row.address === entry.address));
+  if (adding.length === 0) {
+    return 0;
+  }
+  const requested = await requestWatchedAddresses(
+    runner,
+    wallet.blockchain,
+    walletAccountId,
+    adding.map((entry) => entry.address),
+    cap,
+  );
+  if (!requested) {
+    return 'too-many-addresses';
+  }
+  for (const entry of adding) {
+    await runner.query(
+      `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address", "script_type",
+         "descriptor", "chain", "derivation_index") VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [
+        walletId,
+        walletAccountId,
+        wallet.blockchain,
+        entry.address,
+        descriptor.scriptType,
+        wallet.descriptor,
+        entry.chain,
+        entry.index,
+      ],
+    );
+  }
+  return adding.length;
+}
+
+/**
+ * The fixed addresses the account view and the balance history answer for a wallet of `account_wallet` of the account
+ * (`ChainStore.fixedAddresses`; an `xpub` wallet is topped up first, see {@link topUpXpubWallet}, as far as the
+ * account's cap of requested addresses allows), null for any other wallet; 404 `DescriptorNotRegistered` for such a
+ * wallet without an address of the blockchain (or of the script type).
+ */
+export async function walletFixedAddresses(
+  store: ChainStore,
+  blockchain: string,
+  walletAccountId: string,
+  wallet: WalletSelector,
+): Promise<string[] | null> {
+  if (wallet.importId !== null) {
+    const id = wallet.importId;
+    await store.inTransaction((runner) =>
+      topUpXpubWallet(runner, walletAccountId, id, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT),
+    );
+  }
+  const fixed = await store.fixedAddresses(blockchain, walletAccountId, wallet);
+  if (fixed === undefined) {
+    return null;
+  }
+  if (fixed.length === 0) {
+    throw walletError(404, 'DescriptorNotRegistered');
+  }
+  return fixed;
+}

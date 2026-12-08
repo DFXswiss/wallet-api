@@ -18,6 +18,7 @@ import { syncState } from './chain-account';
 import { chainNetwork } from './chain-networks';
 import { parseWalletSelector } from './wallet-selector';
 import { ChainStore, PASSKEY_WALLET } from './chain.store';
+import { walletFixedAddresses } from './xpub-wallet';
 
 /** The only network whose coins have a market value; every other one is valued with its price and flagged. */
 const MAINNET_BLOCKCHAIN = 'Bitcoin';
@@ -57,8 +58,9 @@ export class ChainBalanceHistoryService {
   /**
    * Checks in this order: blockchain (404 `EsploraNotConfigured`), addresses when given (400 `AddressInvalid`),
    * currency (400 `CurrencyInvalid`), period (400 `PeriodInvalid`). Given addresses the sync service does not watch
-   * yet are added for it (as in `account`); without addresses the answer is of the registered descriptors (404
-   * `DescriptorNotRegistered` without one). 503 `PricesNotSynced` while the price series is not stored.
+   * yet are added for it (as in `account`); without addresses the answer is of the registered descriptors of the
+   * passkey wallet or an imported seed, or of the fixed addresses of a wallet of `account_wallet` (README, "Wallets";
+   * 404 `DescriptorNotRegistered` without one). 503 `PricesNotSynced` while the price series is not stored.
    */
   async balanceHistory(
     walletAccountId: string,
@@ -78,13 +80,8 @@ export class ChainBalanceHistoryService {
     const currency = parseCurrency(request.currency);
     const period = parsePeriod(request.period);
     if (!withAddresses) {
-      // An address or private-key wallet (README, "Wallets") answers from its fixed addresses, requested as in
-      // `account`; 404 `DescriptorNotRegistered` when it has none of the blockchain.
-      const fixed = await this.store.fixedAddresses(blockchain, walletAccountId, wallet);
-      if (fixed !== undefined && fixed.length === 0) {
-        throw walletError(404, 'DescriptorNotRegistered');
-      }
-      given = fixed ?? null;
+      // A wallet of `account_wallet` (README, "Wallets") answers from its fixed addresses, requested as in `account`.
+      given = await walletFixedAddresses(this.store, blockchain, walletAccountId, wallet);
     }
     const fresh = given
       ? await this.store.requestAddresses(blockchain, walletAccountId, given, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT)
