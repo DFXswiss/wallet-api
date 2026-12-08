@@ -630,6 +630,31 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       ).toEqual([]);
     });
 
+    it('gives an address of a private-key wallet to an own descriptor that derives it later', async () => {
+      const derivedKey = Buffer.from(
+        accountKey('t', "m/84'/1'/6'").deriveChild(0).deriveChild(0).publicKey as Uint8Array,
+      ).toString('hex');
+      const [wpkh, ...others] = publicKeyAddresses(NETWORK, derivedKey).map((entry) => entry.address);
+      const key = await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(16, derivedKey));
+      expect(key).toMatchObject({ spendableScriptTypes: ['wpkh'] });
+      // The passkey wallet registers the account key of the private key afterwards; the sync service derives it.
+      const registered = await chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84(6)}/<0;1>/*)`);
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "descriptor_id" = $1, "chain" = 0, "derivation_index" = 0 WHERE "address" = $2`,
+        [registered.descriptorId, wpkh],
+      );
+      // The address spends for the passkey wallet, so it is that wallet's: the private-key wallet leaves it out.
+      const listed = (await service.list(ACCOUNT)).items.find((item) => item.id === key.id);
+      expect(listed?.addresses.map((row) => row.address).sort()).toEqual([...others].sort());
+      expect(listed).toMatchObject({ spendableScriptTypes: [], readOnlyReason: 'ScriptTypeNotSpendable' });
+      const view = await chain.account(ACCOUNT, REGTEST, { importId: key.id });
+      expect(view.addresses.map((row) => row.address).sort()).toEqual([...others].sort());
+      expect(await failure(chain.account(ACCOUNT, REGTEST, { importId: key.id, scriptType: 'wpkh' }))).toBe(
+        '404 DescriptorNotRegistered',
+      );
+      expect(await new BitcoinSendStore(api).spansWallets(REGTEST, ACCOUNT, [wpkh])).toBe(false);
+    });
+
     it('refuses the wallet beyond the limit of private-key wallets', async () => {
       for (let n = 0; n < MAX_PRIVATE_KEY_WALLETS_PER_ACCOUNT; n++) {
         await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(100 + n, childKey(100 + n)));
@@ -782,11 +807,13 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     });
 
     /** An address wallet of the account and an imported seed of the other account whose descriptor derives it. */
-    const importOfOther = async () => {
+    const importOfOther = async (withWallet = true) => {
       const keyOf = () => accountKey('t', "m/84'/1'/5'");
       const addressOf = (index: number) =>
         btc.p2wpkh(keyOf().deriveChild(0).deriveChild(index).publicKey as Uint8Array, REGTEST_PARAMS).address as string;
-      const wallet = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [addressOf(0)] });
+      const wallet = withWallet
+        ? await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [addressOf(0)] })
+        : undefined;
       const seed = uuid('f', 5);
       await secrets.create(
         OTHER,
@@ -804,6 +831,46 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       );
       return { wallet, seed, descriptorId: registered.descriptorId, addressOf };
     };
+
+    it('waits for a wallet write in progress and keeps the fixed address it adds', async () => {
+      const { seed, descriptorId, addressOf } = await importOfOther(false);
+      await owner.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index",
+           "status", "synced_at") VALUES ($1, $2, $3, 0, 0, 'synced', now())`,
+        [REGTEST, addressOf(0), descriptorId],
+      );
+      const runner = owner.createQueryRunner();
+      await runner.startTransaction();
+      let removed = false;
+      try {
+        // A wallet of the account takes the address in a transaction still open: it requested the address (which locks
+        // its watch row) and inserted it as a fixed address.
+        await runner.query(`UPDATE "btc_watched_address" SET "last_requested_at" = now() WHERE "address" = $1`, [
+          addressOf(0),
+        ]);
+        const [{ id }] = await runner.query(
+          `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain") VALUES ($1, 'address', $2)
+           RETURNING "id"`,
+          [ACCOUNT, REGTEST],
+        );
+        await runner.query(
+          `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address",
+             "script_type") VALUES ($1, $2, $3, $4, 'wpkh')`,
+          [id, ACCOUNT, REGTEST, addressOf(0)],
+        );
+        const removal = service.remove(OTHER, seed).then(() => (removed = true));
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        expect(removed).toBe(false);
+        await runner.commitTransaction();
+        await removal;
+      } finally {
+        await runner.release();
+      }
+      expect(removed).toBe(true);
+      expect(await owner.query(`SELECT "address", "descriptor_id", "status" FROM "btc_watched_address"`)).toEqual([
+        { address: addressOf(0), descriptor_id: null, status: 'synced' },
+      ]);
+    });
 
     it('waits for a link of the sync service in progress and keeps the fixed address it links', async () => {
       const { seed, descriptorId, addressOf } = await importOfOther();

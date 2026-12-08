@@ -48,6 +48,13 @@ export type WalletRefusal = 'too-many' | 'too-many-addresses' | 'address-in-wall
 
 const UNIQUE_VIOLATION = '23505';
 
+/**
+ * SQL: an own descriptor of the account (`f."wallet_account_id"`) derives the address of the fixed address `f` (its
+ * watch row `w`, joined on blockchain and address).
+ */
+const OWN_DESCRIPTOR_DERIVES = `EXISTS (SELECT 1 FROM "btc_wallet_descriptor" od
+  WHERE od."id" = w."descriptor_id" AND od."wallet_account_id" = f."wallet_account_id")`;
+
 /** Ends a transaction of this store with a refusal, so nothing it wrote stays. */
 class Refused extends Error {
   constructor(readonly refusal: WalletRefusal) {
@@ -115,7 +122,9 @@ export class WalletsStore {
   /**
    * Every fixed address of the account's wallets, with the state its account sees: visible once synced after the
    * account's first request of it, as in `POST account` (an address the account's own descriptor derives is visible at
-   * once, like there).
+   * once, like there). An address of a private-key wallet that an own descriptor of the account derives (the passkey
+   * wallet or a seed registered after the private key) belongs to that descriptor's wallet, as it spends there
+   * (`spendWallet`), and is left out.
    */
   async addresses(walletAccountId: string): Promise<WalletAddressRow[]> {
     return this.dataSource.query(
@@ -125,10 +134,12 @@ export class WalletsStore {
            OR EXISTS (SELECT 1 FROM "btc_wallet_descriptor" d
                       WHERE d."id" = w."descriptor_id" AND d."wallet_account_id" = f."wallet_account_id")) AS "visible"
        FROM "account_wallet_address" f
+       JOIN "account_wallet" a ON a."id" = f."wallet_id"
        LEFT JOIN "btc_watched_address" w ON w."blockchain" = f."blockchain" AND w."address" = f."address"
        LEFT JOIN "btc_address_request" r
          ON r."blockchain" = f."blockchain" AND r."wallet_account_id" = f."wallet_account_id" AND r."address" = f."address"
        WHERE f."wallet_account_id" = $1
+         AND NOT (a."kind" = 'private-key' AND ${OWN_DESCRIPTOR_DERIVES})
        ORDER BY f."wallet_id", f."blockchain", f."chain" NULLS FIRST, f."derivation_index", f."address"`,
       [walletAccountId],
     );

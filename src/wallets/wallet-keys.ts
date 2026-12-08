@@ -83,6 +83,8 @@ const LEADING_DIGITS = /^\p{Nd}+/u;
 const CASED_WORD = /^(?:\p{Ll}[\p{Ll}\p{M}]*|\p{Lu}[\p{Ll}\p{M}]*|\p{Lu}[\p{Lu}\p{M}]*)$/u;
 const UNCASED_WORD = /^[\p{Lo}\p{M}]+$/u;
 const MIN_CASED_WORD_LETTERS = 2;
+/** A Han character: each word of the Chinese BIP-39 lists is one, so each counts as a word, also without separators. */
+const HAN_CHARACTER = /\p{Script=Han}/gu;
 /** The keys of an object that is a list in disguise (`{ "1": "abandon", "2": "ability", ... }`). */
 const INDEX_KEY = /^\d+$/;
 
@@ -143,7 +145,8 @@ function containsPrivateKey(text: string, budget: ScanBudget): boolean {
  * anything that looks like one, whatever separates its words (white space, commas, hyphens, underscores, full stops,
  * list numbering) and whatever stands before or after it (a label, more words). The run goes on from one text to the
  * next, so a mnemonic split over the entries of a list is found; `null` (an entry that is no text) ends it, and so does
- * any piece that is no word (mixed case, one Latin letter, a digit after its first letter). Pure numbers (list
+ * any piece that is no word (mixed case, one Latin letter, a digit after its first letter). Each Han character is a
+ * word of its own (Chinese mnemonics are often written without separators). Pure numbers (list
  * numbering) are skipped. A base64url ciphertext would need eleven separators between twelve such words to look like
  * one.
  */
@@ -154,7 +157,7 @@ function containsMnemonic(texts: readonly (string | null)[]): boolean {
       run = 0;
       continue;
     }
-    for (const piece of text.split(PIECE_SEPARATOR)) {
+    for (const piece of text.replace(HAN_CHARACTER, ' $& ').split(PIECE_SEPARATOR)) {
       const word = piece.replace(LEADING_DIGITS, '');
       if (word === '') {
         continue;

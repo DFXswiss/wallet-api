@@ -289,7 +289,11 @@ export class EncryptedSecretStore {
       // this seed derived stays watched with its history: its watch row is detached from the descriptor first instead
       // of going with it, so the wallet that holds the address sees no change. The lock of each descriptor's watch rows
       // waits for the sync service's links in progress and keeps new ones out until the commit (they then fail on the
-      // deleted descriptor); the rows are locked in address order, as the expiry of the sync service locks them.
+      // deleted descriptor). Then every watch row of the descriptors is locked, in address order as the expiry of the
+      // sync service locks them: a wallet write that requested one of them (`requestWatchedAddresses` locks the row
+      // before it inserts the fixed address) has committed by then, so the detach, a statement of its own that reads
+      // after the locks, sees its fixed address; a wallet write that comes later waits for this commit and watches its
+      // address again if the cascade took it.
       const descriptors: { id: string }[] = await manager.query(
         `SELECT "id" FROM "btc_wallet_descriptor" WHERE "encrypted_secret_id" = $1 AND "wallet_account_id" = $2
          ORDER BY "id"`,
@@ -299,14 +303,17 @@ export class EncryptedSecretStore {
         await manager.query(LOCK_DESCRIPTOR_LINKS, [descriptor.id]);
       }
       await manager.query(
+        `SELECT 1 FROM "btc_watched_address" k JOIN "btc_wallet_descriptor" d ON d."id" = k."descriptor_id"
+         WHERE d."encrypted_secret_id" = $1 AND d."wallet_account_id" = $2
+         ORDER BY k."blockchain", k."address" FOR UPDATE OF k`,
+        [id, walletAccountId],
+      );
+      await manager.query(
         `UPDATE "btc_watched_address" w SET "descriptor_id" = NULL, "chain" = NULL, "derivation_index" = NULL
-         WHERE (w."blockchain", w."address") IN (
-           SELECT k."blockchain", k."address" FROM "btc_watched_address" k
-           JOIN "btc_wallet_descriptor" d ON d."id" = k."descriptor_id"
-           WHERE d."encrypted_secret_id" = $1 AND d."wallet_account_id" = $2
-             AND EXISTS (SELECT 1 FROM "account_wallet_address" f
-                         WHERE f."blockchain" = k."blockchain" AND f."address" = k."address")
-           ORDER BY k."blockchain", k."address" FOR UPDATE OF k)`,
+         FROM "btc_wallet_descriptor" d
+         WHERE d."id" = w."descriptor_id" AND d."encrypted_secret_id" = $1 AND d."wallet_account_id" = $2
+           AND EXISTS (SELECT 1 FROM "account_wallet_address" f
+                       WHERE f."blockchain" = w."blockchain" AND f."address" = w."address")`,
         [id, walletAccountId],
       );
       // TypeORM answers a DELETE on Postgres as [rows, count].

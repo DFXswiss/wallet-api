@@ -178,6 +178,10 @@ describe('secrets in a request', () => {
     expect(looksLikeSecret(words.map((word) => word.toUpperCase()).join(' '))).toBe(true);
     expect(looksLikeSecret(words.map((word) => word[0].toUpperCase() + word.slice(1)).join(' '))).toBe(true);
     expect(looksLikeSecret(Array.from({ length: 12 }, () => '中').join(' '))).toBe(true);
+    // A Chinese mnemonic is often written without separators: each Han character is a word.
+    expect(findSecret({ note: '的一是在不了有和人这中大' })).toBe(true);
+    expect(looksLikeSecret('助记词：的一是在不了有和人这中大。')).toBe(true);
+    expect(looksLikeSecret('的一是在不了有和人这中')).toBe(false);
     // Mixed case and single letters are pieces of base64url, not words.
     expect(looksLikeSecret(words.map((word) => `${word.slice(0, -1)}${word.slice(-1).toUpperCase()}`).join(' '))).toBe(
       false,

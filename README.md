@@ -1128,7 +1128,10 @@ in any wallet of this service and spend for the passkey wallet, as every other r
 wallet never blocks a payment of the wallet that holds the key (the client offers no payment from a watch-only
 wallet). An address is in at most one `private-key`, `address`, or `xpub` wallet of an account, and a `private-key`
 wallet is refused an address the passkey wallet or an imported seed of the account holds (derived by its own
-descriptor, or owned through a signed spend).
+descriptor, or owned through a signed spend). When an own descriptor of the account derives an address of a
+`private-key` wallet later (the passkey wallet or a seed registered after the private key), the address belongs to
+that descriptor's wallet, where it also spends: the `private-key` wallet no longer lists it, and its account view and
+balance history leave it out.
 
 Limits: 20 watch-only wallets (`xpub` and `address`) and 20 `private-key` wallets per account, over all blockchains;
 the slots and sizes of the imported seeds.

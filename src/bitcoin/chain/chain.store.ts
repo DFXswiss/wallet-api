@@ -337,7 +337,9 @@ export class ChainStore {
   /**
    * The fixed addresses of the selected wallet of the blockchain when it is a wallet of `account_wallet` of the account
    * (an address, private-key, or `xpub` wallet, README "Wallets"), the derived ones of an `xpub` wallet in derivation
-   * order, narrowed to one script type when the selector names one; `undefined` for every other wallet (an imported
+   * order, narrowed to one script type when the selector names one; an address of a private-key wallet that an own
+   * descriptor of the account derives belongs to that descriptor's wallet, as it spends there, and is left out;
+   * `undefined` for every other wallet (an imported
    * seed, or an id that is no wallet of the account), whose addresses come from descriptors.
    */
   async fixedAddresses(
@@ -349,6 +351,10 @@ export class ChainStore {
       `SELECT f."address" FROM "account_wallet" aw
        LEFT JOIN "account_wallet_address" f
          ON f."wallet_id" = aw."id" AND f."blockchain" = $1 AND ($4::text IS NULL OR f."script_type" = $4::text)
+           AND NOT (aw."kind" = 'private-key' AND EXISTS (
+             SELECT 1 FROM "btc_watched_address" ow JOIN "btc_wallet_descriptor" od ON od."id" = ow."descriptor_id"
+             WHERE ow."blockchain" = f."blockchain" AND ow."address" = f."address"
+               AND od."wallet_account_id" = aw."wallet_account_id"))
        WHERE aw."id" = $3::uuid AND aw."wallet_account_id" = $2
        ORDER BY f."chain" NULLS FIRST, f."derivation_index", f."address"`,
       [blockchain, walletAccountId, wallet.importId, wallet.scriptType ?? null],
