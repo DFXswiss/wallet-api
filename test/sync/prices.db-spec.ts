@@ -66,12 +66,9 @@ describe('price tables (step 4)', () => {
         { currency: 'eur', price: 77_000, sourceTime: new Date('2026-12-01T10:00:00Z') },
       ]);
       expect(quotes[0].syncedAt).toBeInstanceOf(Date);
-      // The current price extends the series; within one step the newer price takes the older one's place.
-      const ten = Date.parse('2026-12-01T10:00:00Z') / 1000;
-      expect((await store.series('chf', '1d'))?.points).toEqual([{ time: ten + 60, price: 73_000 }]);
-      expect((await store.series('eur', '1y'))?.points).toEqual([{ time: ten, price: 77_000 }]);
-      expect((await store.series('chf', '1d'))?.syncedAt).toBeInstanceOf(Date);
-      expect(await store.series('usd', '1d')).toBeNull();
+      // The current price does not start a series: the history job starts it from the source.
+      expect(await store.series('chf', '1d')).toBeNull();
+      expect(await store.series('eur', 'all')).toBeNull();
     } finally {
       await db.close();
     }
@@ -88,6 +85,7 @@ describe('price tables (step 4)', () => {
         { time: t - 600, price: 1 },
         { time: t - 300, price: 2 },
       ]);
+      await writer.addPoints('usd', '1w', [{ time: t - 3600, price: 7 }]);
       await writer.saveQuotes([{ currency: 'usd', price: 3 }], new Date((t + 10) * 1000));
       await writer.saveQuotes([{ currency: 'usd', price: 4 }], new Date((t + 40) * 1000));
       await writer.saveQuotes([{ currency: 'usd', price: 5 }], new Date((t + 300) * 1000));
@@ -99,8 +97,11 @@ describe('price tables (step 4)', () => {
         { time: t + 40, price: 4 },
         { time: t + 300, price: 5 },
       ]);
-      expect((await store.series('usd', '1w'))?.points).toEqual([{ time: t + 300, price: 5 }]);
-      expect((await store.series('usd', 'all'))?.points).toEqual([{ time: t + 300, price: 5 }]);
+      expect((await store.series('usd', '1w'))?.points).toEqual([
+        { time: t - 3600, price: 7 },
+        { time: t + 300, price: 5 },
+      ]);
+      expect(await store.series('usd', 'all')).toBeNull();
 
       await writer.addPoints('usd', '1d', [
         { time: t - 900, price: 0.5 },
@@ -115,7 +116,10 @@ describe('price tables (step 4)', () => {
         { time: t + 300, price: 5 },
       ];
       expect(await writer.series('usd', '1d')).toEqual(kept);
-      expect(await writer.series('usd', '1w')).toEqual([{ time: t + 300, price: 5 }]);
+      expect(await writer.series('usd', '1w')).toEqual([
+        { time: t - 3600, price: 7 },
+        { time: t + 300, price: 5 },
+      ]);
 
       // The series is as fresh as its newest write.
       await source.query(
@@ -129,18 +133,32 @@ describe('price tables (step 4)', () => {
     }
   });
 
-  it('stores neither the price nor a series point when the price is refused', async () => {
+  it('keeps the price and the series as they were when a series write fails', async () => {
     const db = syncDatabase();
+    // Starts a step of 5 minutes; the failing price lands in the step of the newest point, after its removal.
+    const t = 1_800_000_000;
+    await source.query(`CREATE FUNCTION "refuse_13"() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW."price" = 13 THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$`);
+    await source.query(`CREATE TRIGGER "refuse_13" BEFORE INSERT ON "price_point"
+      FOR EACH ROW EXECUTE FUNCTION "refuse_13"()`);
     try {
       const writer = new PriceWriter(db);
-      const before = await writer.series('eur', '1m');
-      await expect(
-        writer.saveQuotes([{ currency: 'eur', price: -1 }], new Date('2027-01-01T00:00:00Z')),
-      ).rejects.toThrow();
-      await expect(writer.addPoints('eur', '1m', [{ time: 1_700_000_000, price: -1 }])).rejects.toThrow();
-      expect(await writer.series('eur', '1m')).toEqual(before);
-      expect(before).toHaveLength(1);
+      const store = new PriceStore(source);
+      await writer.addPoints('eur', '1d', [{ time: t + 10, price: 100 }]);
+      await writer.saveQuotes([{ currency: 'eur', price: 100 }], new Date((t + 10) * 1000));
+      await expect(writer.saveQuotes([{ currency: 'eur', price: 13 }], new Date((t + 20) * 1000))).rejects.toThrow(
+        'refused',
+      );
+      expect(await writer.series('eur', '1d')).toEqual([{ time: t + 10, price: 100 }]);
+      expect((await store.quotes()).find((quote) => quote.currency === 'eur')).toMatchObject({
+        price: 100,
+        sourceTime: new Date((t + 10) * 1000),
+      });
+      await expect(writer.addPoints('eur', '1m', [{ time: t, price: -1 }])).rejects.toThrow('check constraint');
+      expect(await writer.series('eur', '1m')).toEqual([]);
     } finally {
+      await source.query(`DROP TRIGGER "refuse_13" ON "price_point"`);
+      await source.query(`DROP FUNCTION "refuse_13"()`);
       await db.close();
     }
   });

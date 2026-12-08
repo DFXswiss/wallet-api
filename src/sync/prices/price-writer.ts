@@ -20,7 +20,7 @@ export class PriceWriter {
 
   /**
    * Stores the current prices, all with the same source time and sync time, and writes each into the series of every
-   * period (`headWrite`), in one database transaction.
+   * period that has a point (`headWrite`), in one database transaction.
    */
   async saveQuotes(quotes: readonly Quote[], sourceTime: Date): Promise<void> {
     const currencies = quotes.map((quote) => quote.currency);

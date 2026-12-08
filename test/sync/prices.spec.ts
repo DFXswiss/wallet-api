@@ -395,6 +395,7 @@ describe('PriceWriter', () => {
             { currency: 'chf', resolution: '1w', time: T + 200 },
             { currency: 'chf', resolution: '1m', time: T - 3600 },
             { currency: 'chf', resolution: '1y', time: T + 120 },
+            { currency: 'usd', resolution: '1d', time: T - 300 },
           ]
         : [],
     );
@@ -411,15 +412,16 @@ describe('PriceWriter', () => {
     expect(tx.calls[0].sql).toContain('ON CONFLICT ("asset", "currency") DO UPDATE');
     expect(tx.calls[0].params).toEqual(['btc', ['chf', 'usd'], [1, 2], sourceTime]);
     expect(tx.calls[1].params).toEqual(['btc', ['chf', 'usd']]);
-    // chf 1d: the newest point is in the same step and gives way; 1w has a newer point and stays.
+    // chf 1d: the newest point is in the same step and gives way; 1w has a newer point and stays; a series without a
+    // point (chf all, usd but 1d) is left to the history job.
     expect(tx.calls[2].params).toEqual(['btc', ['chf'], ['1d'], [T + 60]]);
     expect(tx.calls[3].sql).toContain('DO UPDATE SET "price" = EXCLUDED."price"');
     expect(tx.calls[3].params).toEqual([
       'btc',
-      ['chf', 'chf', 'chf', 'chf', 'usd', 'usd', 'usd', 'usd', 'usd'],
-      ['1d', '1m', '1y', 'all', '1d', '1w', '1m', '1y', 'all'],
-      Array(9).fill(T + 120),
-      [1, 1, 1, 1, 2, 2, 2, 2, 2],
+      ['chf', 'chf', 'chf', 'usd'],
+      ['1d', '1m', '1y', '1d'],
+      Array(4).fill(T + 120),
+      [1, 1, 1, 2],
     ]);
   });
 
@@ -477,7 +479,7 @@ describe('price series', () => {
   });
 
   it('lets the current price follow the newest point within its step and add one in the next', () => {
-    expect(headWrite(undefined, T, 300)).toEqual({ remove: null });
+    expect(headWrite(undefined, T, 300)).toBeNull();
     expect(headWrite(T, T + 299, 300)).toEqual({ remove: T });
     expect(headWrite(T + 299, T + 299, 300)).toEqual({ remove: null });
     expect(headWrite(T + 299, T + 300, 300)).toEqual({ remove: null });
@@ -652,14 +654,17 @@ describe('price jobs', () => {
 
   it('asks again for a hole the source could not fill only once the hole changes', async () => {
     let stored = covered('1w', 100);
-    const { client, job } = setup(
+    const { client, writer, job } = setup(
       () => chart([NOW_S - 3600]),
       () => stored,
     );
     // The series starts 100 hours back; the week before stays open, the source has nothing older.
     await job('price-history-1w').run();
+    // Pruned before the check and again after the fill.
+    expect(writer.prune).toHaveBeenCalledTimes(6);
     await job('price-history-1w').run();
     expect(client.getJson).toHaveBeenCalledTimes(3);
+    expect(writer.prune).toHaveBeenCalledTimes(9);
     stored = covered('1w', 101);
     await job('price-history-1w').run();
     expect(client.getJson).toHaveBeenCalledTimes(6);

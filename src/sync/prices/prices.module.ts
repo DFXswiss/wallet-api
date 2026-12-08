@@ -81,6 +81,10 @@ export function priceJobs(
             const source = parseMarketChart(await client.getJson(url, config.access, HISTORY_MAX_BYTES));
             const added = missingPoints(points, source, PERIOD_STEP_SECONDS[period], nowSeconds);
             await writer.addPoints(currency, period, added);
+            if (from !== null) {
+              // A point kept from before a stop is older than the filled start of the period now.
+              await writer.prune(currency, period, from);
+            }
             points = mergeSeries(points, added);
             unfillable.set(`${currency}/${period}`, new Set(seriesHoles(points, period, nowSeconds)));
           }

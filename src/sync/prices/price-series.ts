@@ -23,13 +23,12 @@ export const stepOf = (time: number, step: number): number => Math.floor(time / 
  * How the current price at `time` enters a series whose newest point is at `newest`: one point per step. In the step
  * of the newest point it takes that point's place, so the newest point follows the price until its step is over; in a
  * later step it is added, and the step before stays as it is. A price older than the newest point is not written
- * (null). `remove` is the time of the point it replaces, if any.
+ * (null), and neither is one for a series that has no point yet: the history job starts a series from the source, so
+ * an empty series stays a hole and the routes answer `PricesNotSynced` until then. `remove` is the time of the point
+ * it replaces, if any.
  */
 export function headWrite(newest: number | undefined, time: number, step: number): { remove: number | null } | null {
-  if (newest === undefined) {
-    return { remove: null };
-  }
-  if (time < newest) {
+  if (newest === undefined || time < newest) {
     return null;
   }
   return { remove: time !== newest && stepOf(time, step) === stepOf(newest, step) ? newest : null };

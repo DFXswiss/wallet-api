@@ -142,7 +142,8 @@ customer data; they follow no redirect and have a time and size limit.
 | `price-quotes`      | 30 s     | `price_quote` per currency, and the newest point of every series of `price_point`         |
 | `price-history-<p>` | 10 min   | per period `1d`, `1w`, `1m`, `1y`, `all`: drops points older than the period, fills holes |
 
-A past price does not change, so a series is kept, not fetched again. The current price extends every series: one
+A past price does not change, so a series is kept, not fetched again. Its history job starts it from the source; until
+then the price routes answer 503 `PricesNotSynced` for it. From then on the current price extends every series: one
 point per step (5 minutes for `1d`, an hour for `1w` and `1m`, a day for `1y` and `all`, the resolutions CoinGecko
 `market_chart` answers for these periods). Within the step of the newest point the current price takes that point's
 place; in a later step it adds one, and the past step stays as it is. A price older than the newest point does not enter
@@ -153,7 +154,8 @@ The source's series (`market_chart`, `days` 1, 7, 30, 365, or `max`) is asked on
 points are more than three steps apart, or its newest point is more than three steps old (the sync service was
 stopped). Only steps without a point are filled, never the current step; a stored point stays. A hole the source
 cannot fill either is asked for again only after a restart of the sync service or once the hole changes. Each history
-job also drops the points before the start of its period, except the newest of them; `all` keeps everything.
+job also drops the points before the start of its period, except the newest of them, before the check and again after a
+fill; `all` keeps everything.
 
 The quotes and the series points of one run are written in one database transaction. A series counts as fresh by its
 newest write, so the 30 s of the current price keep every series within its limit (60 s for the price, 5 min, 15 min,
