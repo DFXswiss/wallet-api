@@ -1,0 +1,220 @@
+import {
+  COINTRACKING_COLUMNS,
+  CoinTrackingRow,
+  ExportEntry,
+  cointrackingCsv,
+  cointrackingRow,
+  cointrackingRows,
+  csvField,
+  parseScope,
+} from '../../src/business-receipts/cointracking-export';
+import type { HistoryEntryDetail } from '../../src/dfx-history/history-entry';
+import type { StoredPrice } from '../../src/receipts/receipt-price.store';
+import {
+  BUY,
+  DEPOSIT,
+  PAYIN_TXID,
+  PAYOUT_TXID,
+  PENDING,
+  RECEIVE,
+  REFERRAL,
+  SELF,
+  SELL,
+  SEND,
+  SWAP,
+} from './business-receipt.fixtures';
+
+const EUR_PRICE: StoredPrice = { price: 70_000, time: new Date('2026-11-30T11:00:00Z'), resolution: '1w' };
+
+const rowOf = (entry: HistoryEntryDetail, eurPrice: StoredPrice | null = EUR_PRICE) =>
+  cointrackingRow({ entry, eurPrice }) as CoinTrackingRow;
+
+const pick = (row: CoinTrackingRow, ...columns: (keyof CoinTrackingRow)[]) =>
+  Object.fromEntries(columns.map((column) => [column, row[column]]));
+
+describe('the CoinTracking export of the history', () => {
+  it('takes the scope all or withoutDfxExport, and nothing else', () => {
+    expect(parseScope(undefined)).toBe('all');
+    expect(parseScope('withoutDfxExport')).toBe('withoutDfxExport');
+    for (const raw of ['', 'ALL', ['all'], 1]) {
+      expect(() => parseScope(raw)).toThrow('ScopeInvalid');
+    }
+  });
+
+  it('books a buy as a trade: the amount paid less the included fees, the fees, and the value of its EUR side', () => {
+    const row = rowOf(BUY);
+    expect(row).toEqual({
+      type: 'Trade',
+      buyAmount: '0.00136',
+      buyAsset: 'BTC',
+      sellAmount: '98.25',
+      sellAsset: 'CHF',
+      fee: '1.75',
+      feeAsset: 'CHF',
+      exchange: 'DFX Wallet',
+      tradeGroup: '',
+      comment: 'DFX B1',
+      date: '2026-11-30T11:00:00.000Z',
+      txid: PAYOUT_TXID,
+      // CHF has no EUR value; the BTC side is valued with the stored EUR price.
+      buyValueInEur: '95.20',
+      sellValueInEur: '',
+    });
+    const inEur = rowOf({
+      ...BUY,
+      fiatLegs: [{ currency: 'EUR', amount: '100', direction: 'out' }],
+      fees: [{ kind: 'dfx', amount: '1.255', currency: 'EUR' }],
+    });
+    expect(pick(inEur, 'sellAmount', 'fee', 'buyValueInEur', 'sellValueInEur')).toEqual({
+      sellAmount: '98.745',
+      fee: '1.255',
+      buyValueInEur: '98.75',
+      sellValueInEur: '98.75',
+    });
+  });
+
+  it('books a sell to EUR with the network fee of the wallet in the fee', () => {
+    expect(pick(rowOf(SELL), 'type', 'sellAmount', 'sellAsset', 'fee', 'feeAsset', 'buyAmount', 'txid')).toEqual({
+      type: 'Trade',
+      sellAmount: '0.00198',
+      sellAsset: 'BTC',
+      fee: '0.000025',
+      feeAsset: 'BTC',
+      buyAmount: '140',
+      txid: PAYIN_TXID,
+    });
+    expect(pick(rowOf(SELL), 'buyValueInEur', 'sellValueInEur')).toEqual({
+      buyValueInEur: '140.00',
+      sellValueInEur: '140.00',
+    });
+  });
+
+  it('books a swap with the value of each side it has a price for', () => {
+    expect(pick(rowOf(SWAP), 'type', 'buyAmount', 'buyAsset', 'sellAmount', 'buyValueInEur', 'sellValueInEur')).toEqual(
+      {
+        type: 'Trade',
+        buyAmount: '0.30125',
+        buyAsset: 'ETH',
+        sellAmount: '0.0099',
+        buyValueInEur: '',
+        sellValueInEur: '693.00',
+      },
+    );
+    expect(rowOf(SWAP, null).sellValueInEur).toBe('');
+    // Fees above the amount paid leave nothing sold.
+    const overcharged = rowOf({ ...SWAP, fees: [{ kind: 'dfx', amount: '0.02', assetId: 'Bitcoin:BTC' }] });
+    expect(pick(overcharged, 'sellAmount', 'fee')).toEqual({ sellAmount: '0', fee: '0.02' });
+  });
+
+  it('books a business transaction with one side as a deposit or a withdrawal, and one without any as nothing', () => {
+    expect(pick(rowOf({ ...SELL, fiatLegs: [] }), 'type', 'sellAmount', 'fee', 'sellValueInEur')).toEqual({
+      type: 'Withdrawal',
+      sellAmount: '0.002',
+      fee: '',
+      sellValueInEur: '140.00',
+    });
+    expect(pick(rowOf({ ...BUY, fiatLegs: [] }), 'type', 'buyAmount')).toEqual({
+      type: 'Deposit',
+      buyAmount: '0.00136',
+    });
+    expect(cointrackingRow({ entry: { ...BUY, fiatLegs: [], legs: [] }, eurPrice: null })).toBeNull();
+  });
+
+  it('books rewards, deposits, received and sent payments, and the fee of a transfer between own addresses', () => {
+    expect(pick(rowOf(REFERRAL), 'type', 'buyAmount', 'buyAsset', 'buyValueInEur')).toEqual({
+      type: 'Reward / Bonus',
+      buyAmount: '0.0001',
+      buyAsset: 'BTC',
+      buyValueInEur: '7.00',
+    });
+    expect(pick(rowOf({ ...DEPOSIT, state: 'completed' }), 'type', 'buyAmount', 'buyAsset', 'buyValueInEur')).toEqual({
+      type: 'Deposit',
+      buyAmount: '50',
+      buyAsset: 'CHF',
+      buyValueInEur: '',
+    });
+    expect(pick(rowOf(RECEIVE), 'type', 'buyAmount', 'comment', 'txid')).toEqual({
+      type: 'Deposit',
+      buyAmount: '0.005',
+      comment: '',
+      txid: PAYOUT_TXID,
+    });
+    expect(pick(rowOf(SEND), 'type', 'sellAmount', 'fee', 'feeAsset', 'txid')).toEqual({
+      type: 'Withdrawal',
+      sellAmount: '0.003',
+      fee: '0.00001',
+      feeAsset: 'BTC',
+      txid: PAYIN_TXID,
+    });
+    expect(pick(rowOf(SELF), 'type', 'sellAmount', 'sellAsset', 'sellValueInEur', 'txid')).toEqual({
+      type: 'Other Fee',
+      sellAmount: '0.000002',
+      sellAsset: 'BTC',
+      sellValueInEur: '0.14',
+      txid: SELF.chainTxIds[0].txId,
+    });
+    for (const entry of [
+      { ...REFERRAL, legs: [] },
+      { ...DEPOSIT, fiatLegs: [] },
+      { ...SEND, legs: [] },
+      { ...SELF, fees: [] },
+      { ...SELF, fees: [{ kind: 'network' as const, amount: '0', assetId: 'Bitcoin:BTC' }] },
+    ]) {
+      expect(cointrackingRow({ entry, eurPrice: null })).toBeNull();
+    }
+  });
+
+  it('names the first chain transaction when none moved the side, and none when there is none', () => {
+    expect(rowOf({ ...RECEIVE, chainTransactions: [{ ...RECEIVE.chainTransactions[0], direction: 'out' }] }).txid).toBe(
+      PAYOUT_TXID,
+    );
+    expect(rowOf({ ...RECEIVE, chainTransactions: [] }).txid).toBe('');
+    // A malformed amount counts as zero, a fee without a unit is left out.
+    expect(
+      rowOf({
+        ...SEND,
+        fees: [
+          { kind: 'network', amount: 'x', assetId: 'Bitcoin:BTC' },
+          { kind: 'network', amount: '1' },
+        ],
+      }).fee,
+    ).toBe('');
+  });
+
+  it('exports the completed entries by scope, newest first, without counting a DFX transaction twice', () => {
+    const entries: ExportEntry[] = [PENDING, BUY, SELL, SWAP, REFERRAL, RECEIVE, SEND, SELF].map((entry) => ({
+      entry,
+      eurPrice: null,
+    }));
+    expect(cointrackingRows(entries, 'all').map((row) => row.comment || row.type)).toEqual([
+      'DFX B1',
+      'DFX S1',
+      'DFX W1',
+      'DFX F1',
+      'Deposit',
+      'Withdrawal',
+      'Other Fee',
+    ]);
+    expect(cointrackingRows(entries, 'withoutDfxExport').map((row) => row.type)).toEqual([
+      'Deposit',
+      'Withdrawal',
+      'Other Fee',
+    ]);
+  });
+
+  it('writes a CSV that a spreadsheet reads as data', () => {
+    expect(csvField('BTC')).toBe('BTC');
+    expect(csvField('a,b')).toBe('"a,b"');
+    expect(csvField('say "hi"')).toBe('"say ""hi"""');
+    expect(csvField('=HYPERLINK("x")')).toBe(`"'=HYPERLINK(""x"")"`);
+    expect(csvField('+1')).toBe("'+1");
+    expect(csvField('@SUM')).toBe("'@SUM");
+    expect(csvField('-2')).toBe("'-2");
+    const csv = cointrackingCsv([rowOf(RECEIVE)]);
+    const [header, line, end] = csv.split('\r\n');
+    expect(header).toBe(COINTRACKING_COLUMNS.join(','));
+    expect(line).toBe(`Deposit,0.005,BTC,,,,,DFX Wallet,,,2026-11-26T08:00:00.000Z,${PAYOUT_TXID},350.00,`);
+    expect(end).toBe('');
+    expect(cointrackingCsv([])).toBe(`${COINTRACKING_COLUMNS.join(',')}\r\n`);
+  });
+});

@@ -1,0 +1,253 @@
+import {
+  buildBusinessReceipt,
+  dfxPrice,
+  isBusinessKind,
+  needsStoredPrice,
+  valuationTime,
+} from '../../src/business-receipts/business-receipt';
+import {
+  decimalUnits,
+  fractionDigits,
+  unitAsset,
+  unitSymbol,
+  unitsDecimal,
+} from '../../src/business-receipts/history-amounts';
+import type { HistoryEntryDetail } from '../../src/dfx-history/history-entry';
+import { RECEIPT_LANGUAGES, ReceiptDocument } from '../../src/receipts/receipt-document';
+import { renderReceiptPdf } from '../../src/receipts/receipt-pdf';
+import type { StoredPrice } from '../../src/receipts/receipt-price.store';
+import { ACCOUNT, BUY, DEPOSIT, ISSUED_AT, PENDING, REFERRAL, RETURNED, SELL, SWAP } from './business-receipt.fixtures';
+
+const STORED: StoredPrice = { price: 71_500.25, time: new Date('2026-11-30T11:02:00Z'), resolution: '1w' };
+
+const build = (
+  entry: HistoryEntryDetail,
+  currency: 'chf' | 'eur' | 'usd' = 'chf',
+  storedPrice: StoredPrice | null = null,
+) => buildBusinessReceipt({ walletAccountId: ACCOUNT, entry, currency, storedPrice, issuedAt: ISSUED_AT });
+
+/** The lines as `<label> <sign><units> <asset id>`, for short comparisons. */
+const lines = (document: ReceiptDocument) =>
+  document.lines.map(
+    (line) =>
+      `${line.label} ${{ credit: '+', debit: '-', neutral: '' }[line.direction]}${line.amount.units} ${line.amount.asset.id}`,
+  );
+
+const drawnText = async (document: ReceiptDocument, language: (typeof RECEIPT_LANGUAGES)[number] = 'en') =>
+  (await renderReceiptPdf(document, language)).drawings
+    .filter((drawing) => drawing.kind === 'text')
+    .map((drawing) => (drawing.kind === 'text' ? drawing.text : ''))
+    .join('\n');
+
+describe('history amounts', () => {
+  it('turns decimal strings into exact integers, rounded half up beyond the decimals', () => {
+    expect(decimalUnits('0.00136', 8)).toBe(136_000n);
+    expect(decimalUnits('100', 2)).toBe(10_000n);
+    expect(decimalUnits('1.005', 2)).toBe(101n);
+    expect(decimalUnits('1.0049', 2)).toBe(100n);
+    expect(decimalUnits('1e-5', 8)).toBeNull();
+    expect(decimalUnits('-1', 8)).toBeNull();
+    expect(fractionDigits('0.30125')).toBe(5);
+    expect(fractionDigits('7')).toBe(0);
+    expect(fractionDigits('x')).toBe(0);
+    expect(unitsDecimal(150_000n, 8)).toBe('0.0015');
+    expect(unitsDecimal(200n, 2)).toBe('2');
+  });
+
+  it('names fiat by its code with two decimals, BTC with eight, and other assets with the decimals they have', () => {
+    expect(unitAsset({ currency: 'CHF' }, ['1.234'])).toEqual({ id: 'fiat:CHF', symbol: 'CHF', decimals: 2 });
+    expect(unitAsset({ assetId: 'Lightning:BTC' }, ['1'])).toEqual({ id: 'Lightning:BTC', symbol: 'BTC', decimals: 8 });
+    expect(unitAsset({ assetId: 'Ethereum:ETH' }, ['0.3', '0.0001'])).toMatchObject({ symbol: 'ETH', decimals: 4 });
+    expect(unitAsset({ assetId: 'Ethereum:ETH' }, ['0.' + '1'.repeat(25)]).decimals).toBe(18);
+    expect(unitAsset({ assetId: 'Ethereum:ETH' }, []).decimals).toBe(0);
+    expect(unitSymbol({ assetId: 'NOCOLON' })).toBe('NOCOLON');
+  });
+});
+
+describe('the receipt of a DFX business transaction', () => {
+  it('knows the business kinds and when a stored price is needed', () => {
+    expect(isBusinessKind('buy')).toBe(true);
+    expect(isBusinessKind('send')).toBe(false);
+    expect(needsStoredPrice(BUY)).toBe(true);
+    expect(needsStoredPrice(PENDING)).toBe(false);
+    expect(needsStoredPrice(DEPOSIT)).toBe(false);
+    expect(needsStoredPrice({ ...BUY, kind: 'receive' })).toBe(false);
+    expect(valuationTime(BUY).toISOString()).toBe('2026-11-30T11:00:00.000Z');
+    expect(valuationTime(RETURNED).toISOString()).toBe(RETURNED.time);
+  });
+
+  it('values a buy in its own currency with the rate of the DFX transaction, fees included', async () => {
+    const document = build(BUY, 'chf', STORED);
+    expect(document.title).toBe('title.businessTransaction');
+    expect(document.status).toBe('status.completed');
+    expect(document.reference).toMatch(/^d-B1-[0-9a-f]{8}$/);
+    expect(lines(document)).toEqual([
+      'line.paidToDfx -10000 fiat:CHF',
+      'line.receivedFromDfx +136000 Bitcoin:BTC',
+      'line.feeDfx 125 fiat:CHF',
+      'line.feePayoutNetwork 50 fiat:CHF',
+    ]);
+    expect(document.total).toBeNull();
+    expect(document.valuation).toMatchObject({
+      state: 'valued',
+      currency: 'chf',
+      rate: { price: 72_000, time: new Date('2026-11-30T11:00:00Z') },
+      source: 'valuation.source.dfxTransaction',
+      furtherRates: [{ rate: { asset: { id: 'fiat:CHF' }, price: 1 }, source: 'valuation.source.faceValue' }],
+    });
+    expect(document.notes).toEqual(['note.businessView', 'note.feesIncluded', 'note.records']);
+    expect(document.overview.map((field) => field.label)).toEqual([
+      'field.wallet',
+      'field.type',
+      'field.transactionTime',
+      'field.completedAt',
+      'field.paymentMethod',
+    ]);
+    const text = await drawnText(document);
+    expect(text).toContain('Receipt of a DFX transaction');
+    expect(text).toContain('-100.00 CHF');
+    expect(text).toContain('+0.00136000 BTC');
+    // 0.00136 BTC at the printed rate of 72,000.00 CHF.
+    expect(text).toContain('+97.92 CHF');
+    expect(text).toContain('1 BTC = 72,000.00 CHF');
+    expect(text).toContain('1 CHF = 1.00 CHF');
+    expect(text).toContain('Exchange rate of the DFX transaction');
+    expect(text).toContain('DFX fee (included)');
+  });
+
+  it('values a buy in another currency with the stored price, and says which amounts have no value', async () => {
+    const document = build(BUY, 'eur', STORED);
+    expect(document.valuation).toMatchObject({
+      state: 'valued',
+      rate: { price: 71_500.25, time: STORED.time },
+      source: 'valuation.source.storedHistory',
+      furtherRates: [],
+    });
+    expect(document.notes).toContain('note.partlyValued');
+    const text = await drawnText(document);
+    expect(text).toContain('+97.24 EUR');
+    expect(text).not.toContain('-100.00 EUR');
+    // Without a stored price no amount of it has a value.
+    expect(build(BUY, 'eur', null).valuation).toEqual({ state: 'missing', currency: 'eur', reason: 'noPriceAtTime' });
+  });
+
+  it('reads a rate of DFX the way that matches the amounts, also when it is stated the other way round', () => {
+    expect(dfxPrice(SELL, 'Bitcoin:BTC', 'EUR')).toBeCloseTo(70_000.07, 2);
+    expect(dfxPrice(BUY, 'Bitcoin:BTC', 'CHF')).toBe(72_000);
+    expect(dfxPrice(BUY, 'Bitcoin:BTC', 'EUR')).toBeNull();
+    expect(dfxPrice(SWAP, 'Bitcoin:BTC', 'CHF')).toBeNull();
+    // An unusable rate without fees gives way to the final rate; none at all is no price.
+    const final = { ...BUY, rates: [{ ...BUY.rates[0], rate: '0' }, BUY.rates[1]] };
+    expect(dfxPrice(final, 'Bitcoin:BTC', 'CHF')).toBe(73_529.41);
+    expect(dfxPrice({ ...BUY, rates: [] }, 'Bitcoin:BTC', 'CHF')).toBeNull();
+    expect(dfxPrice({ ...BUY, legs: [{ ...BUY.legs[0], amount: '0' }] }, 'Bitcoin:BTC', 'CHF')).toBeNull();
+  });
+
+  it('lists the network fee of the wallet as a debit on top of a sell', async () => {
+    const document = build(SELL, 'eur');
+    expect(lines(document)).toEqual([
+      'line.paidToDfx -200000 Bitcoin:BTC',
+      'line.receivedFromDfx +14000 fiat:EUR',
+      'line.networkFee -500 Bitcoin:BTC',
+      'line.feeDfx 2000 Bitcoin:BTC',
+    ]);
+    const text = await drawnText(document, 'de');
+    expect(text).toContain('Netzwerkgebühr');
+    expect(text).toContain("1 BTC = 70'000.07 EUR");
+  });
+
+  it('values a swap only where it has a price, and shows a payout that only DFX reported', async () => {
+    const document = build(SWAP, 'chf', STORED);
+    expect(lines(document)).toEqual([
+      'line.paidToDfx -1000000 Bitcoin:BTC',
+      'line.receivedFromDfx +30125 Ethereum:ETH',
+      'line.feeDfx 10000 Bitcoin:BTC',
+    ]);
+    expect(document.valuation).toMatchObject({ state: 'valued', source: 'valuation.source.storedHistory' });
+    expect(document.notes).toContain('note.partlyValued');
+    const [, payin, payout] = document.references;
+    expect(payin.fields.find((field) => field.label === 'field.blockTime')?.value).toEqual({
+      kind: 'label',
+      key: 'value.blockTimeUnknown',
+    });
+    expect(payout.fields.map((field) => field.label)).toEqual([
+      'field.network',
+      'field.transactionId',
+      'field.direction',
+      'field.asset',
+      'field.blockTime',
+      'field.dataSource',
+    ]);
+    expect(await drawnText(document, 'fr')).toContain('Signalée par DFX');
+    // Without the stored price nothing of the swap has a value.
+    expect(build(SWAP, 'chf', null).valuation).toMatchObject({ state: 'missing', reason: 'noPriceAtTime' });
+  });
+
+  it('marks what went back of a returned buy, valued at its face value', async () => {
+    const document = build(RETURNED);
+    expect(document.status).toBe('status.returned');
+    expect(lines(document)).toEqual([
+      'line.paidToDfx -10000 fiat:CHF',
+      'line.chargeback +9900 fiat:CHF',
+      'line.feeBank 100 fiat:CHF',
+    ]);
+    expect(document.valuation).toMatchObject({ state: 'valued', source: 'valuation.source.faceValue' });
+    expect(document.overview.map((field) => field.label)).not.toContain('field.completedAt');
+    const dfx = document.references[0].fields.map((field) => field.label);
+    expect(dfx).toEqual(['field.dfxReference', 'field.dfxState', 'field.dfxReason', 'field.updatedAt']);
+    expect(await drawnText(document, 'it')).toContain('NameMismatch');
+  });
+
+  it('values nothing of a transaction that is not completed and says so', async () => {
+    const document = build(PENDING, 'chf', STORED);
+    expect(document.status).toBe('status.waiting');
+    expect(document.valuation).toEqual({ state: 'missing', currency: 'chf', reason: 'notCompleted' });
+    expect(document.notes).toEqual(['note.businessView', 'note.notCompleted', 'note.records']);
+    expect(await drawnText(document)).toContain('Not stated: the transaction is not completed.');
+    expect(build({ ...PENDING, state: 'processing' }).status).toBe('status.processing');
+    expect(build({ ...PENDING, state: 'failed' }).status).toBe('status.failed');
+  });
+
+  it('gives an unassigned deposit its receipt, the deposit first', () => {
+    const document = build({
+      ...DEPOSIT,
+      fiatLegs: [{ currency: 'CHF', amount: '50', direction: 'out' }, ...DEPOSIT.fiatLegs],
+    });
+    expect(document.status).toBe('status.unassigned');
+    expect(lines(document)).toEqual(['line.bankDeposit +5000 fiat:CHF', 'line.chargeback -5000 fiat:CHF']);
+    expect(document.overview.find((field) => field.label === 'field.type')?.value).toEqual({
+      kind: 'label',
+      key: 'type.business.deposit',
+    });
+  });
+
+  it('values a referral reward with the stored price', async () => {
+    const document = build(REFERRAL, 'usd', STORED);
+    expect(lines(document)).toEqual(['line.reward +10000 Bitcoin:BTC']);
+    expect(document.valuation).toMatchObject({ state: 'valued', source: 'valuation.source.storedHistory' });
+    expect(document.notes).toEqual(['note.businessView', 'note.records']);
+    expect(await drawnText(document)).toContain('+7.15 USD');
+  });
+
+  it('leaves out what the history cannot state: a fee without a unit, a malformed amount, a missing DFX status', () => {
+    const document = build({
+      ...BUY,
+      legs: [{ assetId: 'Bitcoin:BTC', amount: '1e-5', direction: 'in' }],
+      fees: [{ kind: 'platform', amount: '1' }],
+      paymentMethod: null,
+      dfx: null,
+      chainTransactions: [{ ...BUY.chainTransactions[0], amount: 'x' }],
+    });
+    expect(lines(document)).toEqual(['line.paidToDfx -10000 fiat:CHF']);
+    expect(document.overview.map((field) => field.label)).not.toContain('field.paymentMethod');
+    expect(document.references[0].fields.map((field) => field.label)).toEqual(['field.updatedAt']);
+    expect(document.references[1].fields.map((field) => field.label)).not.toContain('field.walletAmount');
+  });
+
+  it('renders in every language', async () => {
+    for (const language of RECEIPT_LANGUAGES) {
+      const { pdf } = await renderReceiptPdf(build(SWAP, 'chf', STORED), language);
+      expect(Buffer.from(pdf.slice(0, 5)).toString()).toBe('%PDF-');
+    }
+  });
+});
