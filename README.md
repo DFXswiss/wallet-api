@@ -154,6 +154,27 @@ the sync service resolves them through `external_lookup` (step 7b). Until then e
 stay in the database and are listed again when their family is switched on. `GET /v1/wallet/prices`,
 `GET /v1/wallet/prices/btc/history`, and `GET /v1/wallet/lists/:id` do not belong to a family.
 
+### Features
+
+A feature that is deployed before it is released has a switch of its own in each environment file,
+`walletFeatures` (src/config/wallet-features.ts). Every file must set every feature to `true` or `false`; a missing
+switch, another value, or an unknown feature stops boot. While a feature is off, its routes answer 403
+`WalletFeatureDisabled` before any other work (no session check, no validation, no database access); a feature that is
+a request field of a route of its own family refuses that field with the same answer, and everything else behaves as
+without the feature. `GET /v1/wallet/config` does not list the features.
+
+| Environment (`ENVIRONMENT`) | `hardwareWallets` |
+| --------------------------- | ----------------- |
+| `prd`                       | `false`           |
+| `stg`                       | `false`           |
+| `dev`                       | `true`            |
+| `loc`                       | `true`            |
+
+- `hardwareWallets`: `bip32Derivation: true` of `POST /v1/wallet/bitcoin/:blockchain/prepare` (section "Hardware
+  wallets"). While it is off, `bip32Derivation: true` answers 403 `WalletFeatureDisabled` after the session check and
+  the JSON type check, before any other check or database read; a prepare without it, or with `false`, is the same as
+  before the feature.
+
 ## Spark
 
 The Breez SDK runs in the sync service; the device only signs ([docs/spark-spike.md](docs/spark-spike.md)). These
@@ -707,6 +728,10 @@ Request:
 - `rbf` (default `true`): BIP-125 sequence `0xfffffffd`; `false` uses `0xffffffff`.
 - `includeUnconfirmed` (default `false`): also spend unconfirmed UTXOs.
 - `allowOwnDestination` (default `false`): allow a destination that is one of `addresses` or `changeAddress`.
+- `bip32Derivation` (default `false`): for a hardware wallet, add the BIP-32 derivation of every input and of the change
+  output to the PSBT (section "Hardware wallets"). Feature `hardwareWallets`: while it is off, `true` answers 403
+  `WalletFeatureDisabled` before every check below and before any database read (the request still uses the prepare
+  budget).
 
 Selection is deterministic largest-first. UTXOs worth no more than the cost of spending them (68 vB times the fee rate)
 are left out and counted in `uneconomicalUtxos`; zero-value UTXOs always are. Change is created only when it is at least 294 sats; a smaller
@@ -717,8 +742,8 @@ estimate for the signed transaction.
 Response 201: `{ prepareId, expiresAt, blockchain, psbt, txid, destination, amount, fee, feeRate, change,
 changeAddress, changeAddedToFee, vsize, rbf, totalInput, uneconomicalUtxos, oversizedUtxos, inputs[], outputs[] }`.
 `psbt` is an unsigned BIP-174 PSBT in base64, version 2, lock time 0; every input carries `witnessUtxo`,
-`nonWitnessUtxo` (the previous transaction without witness data, as the sync service stored it), and no BIP-32
-derivation. With `nonWitnessUtxo` the device can check each input amount against the txid instead of trusting it;
+`nonWitnessUtxo` (the previous transaction without witness data, as the sync service stored it), and, unless
+`bip32Derivation` is `true`, no BIP-32 derivation. With `nonWitnessUtxo` the device can check each input amount against the txid instead of trusting it;
 with DFXswiss/packages#278, @dfx.swiss/wallet refuses an input without it. The witness is left out because neither the
 txid nor the outputs depend on it.
 
@@ -819,8 +844,9 @@ Errors:
 
 - 400 `BadRequest`: a required field missing or of the wrong JSON type (`addresses` not an array of strings;
   `changeAddress`, `destination`, or `amount` not a string; `feeRate` not a string; `feeRateSatPerVb` not a number;
-  `rbf`, `includeUnconfirmed`, or `allowOwnDestination` not a boolean). An optional field sent as `null` is of the
-  wrong JSON type too.
+  `rbf`, `includeUnconfirmed`, `allowOwnDestination`, or `bip32Derivation` not a boolean). An optional field sent as
+  `null` is of the wrong JSON type too.
+- 403 `WalletFeatureDisabled`: `bip32Derivation: true` while the feature `hardwareWallets` is off.
 - 400 `AddressInvalid`: `addresses` empty, more than 50, or with an entry that is not P2WPKH on the network; a
   `changeAddress` that is not P2WPKH on the network.
 - 400 `DestinationInvalid`: `destination` is no address of a supported type (including a wrong length).
@@ -842,6 +868,9 @@ Errors:
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`, `PsbtTooLarge` (the
   UTXOs that can be used within the bound on previous transactions cannot pay the amount).
+- 422 `DerivationUnknown`: with `bip32Derivation: true`, a selected input's address or the change address (when the
+  payment has change) is no address the sync service derived from a registered descriptor of the wallet account, or
+  they come from more than one descriptor (section "Hardware wallets"). Nothing is stored.
 - 429 `PrepareRateLimited`: 20 unexpired, unsubmitted prepared payments per wallet, or 10 prepares in the last minute
   from the wallet account to this instance.
 - 503 `ChainSyncStale` (with `Retry-After`): no chain tip of the sync service in the last 60 seconds, or its index more
@@ -912,6 +941,72 @@ Errors:
 - 422 `BroadcastRejected`, 502 `BroadcastFailed`: see above.
 - 503 `SpendLockBusy` (with `Retry-After: 5`): the spend lock of the blockchain was not free within 5 seconds; nothing
   was queued.
+
+## Hardware wallets
+
+A Ledger, Trezor, or BitBox02 holds the seed and signs on the device; the private keys never leave it and never reach
+this service. To this service a hardware wallet is a watch-only wallet: the device exports its public account key once,
+the app registers it, and every payment goes through the same `prepare` and `submit` as the passkey wallet, with
+`bip32Derivation: true` (feature `hardwareWallets`, section "Features"). Send, and buy, sell, and swap, which pay the
+deposit address that DFX gives as the `destination`, all use this one path; receive uses the addresses the sync service
+derives from the registered key.
+
+What the service needs from the device, once: the BIP-84 account key with its origin, as the descriptor
+`wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)` (`tpub` on the test networks): the master key fingerprint and the
+account extended public key at `m/84'/coin'/account'` (Ledger: `getMasterFingerprint` and `getExtendedPubkey`; Trezor:
+`getPublicKey`; BitBox02: `rootFingerprint` and `btcXpub`). It is registered with `POST descriptor` (section "`POST
+descriptor`"); the origin is required there, so every address the sync service derives from it has a known fingerprint
+and path. A private key, an `xprv`, or a seed is refused there and accepted nowhere else; `prepare` drops unknown fields
+and stores nothing of them.
+
+What the device gets: the PSBT of `prepare` with `bip32Derivation: true`. Every input carries `witnessUtxo`,
+`nonWitnessUtxo` (so the device checks the amount against the previous transaction), and `bip32Derivation`: its
+compressed public key with the master fingerprint and the full path `m/84'/coin'/account'/chain/index`. The change
+output carries its derivation the same way, so the device recognises it as its own and shows only the destination as
+the payment; the destination never carries one. The derivation comes from the stored descriptor and the stored `chain`
+and index of each address, and each one is checked by deriving the address again from the public account key. All
+inputs and the change must come from one registered descriptor of the account (one account on the device); else 422
+`DerivationUnknown`. Use a change address of the change chain (`/1/*`): devices treat an address of the receive chain
+as their own address, but some show it like a payment. A standard single-key BIP-84 account needs no registered wallet
+policy on a Ledger (its default policy `wpkh(@0/**)`), nor any setup on Trezor or BitBox02.
+
+What comes back: a PSBT with partial signatures (Ledger, BitBox02 `btcSignPSBT`), finalized or not, as `psbt`, or the
+signed transaction (Trezor `signTransaction`, which takes the paths from the PSBT's derivations and the previous
+transactions from its `nonWitnessUtxo`) as `transactionHex`. `submit` finalizes and checks it exactly as for the passkey
+wallet (section "`POST submit`"): the txid, a complete P2WPKH spend of every prepared input, and a valid signature of
+each input's key.
+
+Without `bip32Derivation`, or with `false`, the answer is the same as before the feature: no derivation in the PSBT, and
+the passkey wallet signs by address as before.
+
+Registration today is the descriptor route: a hardware wallet registered with `POST descriptor` without `importId`
+counts as a descriptor of the passkey wallet for `account` and `balance-history` without `addresses`. Follow-up: once the
+wallet management with watch-only `xpub` wallets is on `develop`, an `xpub` wallet becomes the registration of a
+hardware wallet, and the derivation read of `prepare` also takes the derived addresses of such a wallet.
+
+Device access from the web (the app is a PWA in the browser):
+
+| Platform                                            | WebHID | WebUSB          | Web Bluetooth      |
+| --------------------------------------------------- | ------ | --------------- | ------------------ |
+| Chrome, Edge, Opera on Windows, macOS, and ChromeOS | yes    | yes             | yes                |
+| Chrome, Edge, Opera on Linux                        | yes    | yes             | only behind a flag |
+| Chrome on Android                                   | no     | yes (OTG cable) | yes                |
+| Any browser on iOS and iPadOS (all are WebKit)      | no     | no              | no                 |
+| Safari on macOS                                     | no     | no              | no                 |
+| Firefox (every platform)                            | no     | no              | no                 |
+
+- Ledger (Nano S Plus, Nano X, Stax, Flex): WebHID or WebUSB on desktop Chromium; Web Bluetooth for the models with
+  Bluetooth (Nano X, Stax, Flex) on desktop Chromium and Chrome on Android, which is the way on Android.
+- Trezor (Model One, Model T, Safe 3, Safe 5): WebUSB on desktop Chromium through Trezor Connect, or Trezor Bridge or
+  Suite on the computer; no Bluetooth from the web.
+- BitBox02: WebHID on desktop Chromium (`bitbox-api`); otherwise the BitBox Bridge on the computer; no Bluetooth from
+  the web.
+
+Finding: the PWA cannot reach a hardware wallet on iOS at all, nor in Safari or Firefox on any platform; there the app
+should not offer it and say why. Recommendation, as a later option: air-gapped signing by QR code (the PSBT as an
+animated BC-UR code and the signed PSBT back the same way), which works in every browser with a camera and needs no
+change of this service, since it is the same PSBT and the same `submit`; Ledger, Trezor, and BitBox02 do not sign by QR,
+so it serves devices that do (for example Keystone, Foundation Passport, Blockstream Jade, SeedSigner).
 
 ## Spark addresses
 

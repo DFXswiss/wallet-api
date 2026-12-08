@@ -13,4 +13,8 @@ export const PrdEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
+  // Features deployed switched off until they are released (src/config/wallet-features.ts).
+  walletFeatures: {
+    hardwareWallets: false, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
+  },
 };

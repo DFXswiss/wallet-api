@@ -1,7 +1,8 @@
 import { EnvironmentConfig } from './environment-config';
 
 // LOC: the configuration of local development and the test suite, selected by ENVIRONMENT=loc. It matches the
-// deployed environments, so a local run shows what the app shows in production.
+// deployed environments, so a local run shows what the app shows in production; the features of `walletFeatures` are on,
+// as in DEV, until they are released.
 export const LocEnvironment: EnvironmentConfig = {
   // Owner decision 2026-11-27: the wallet starts with Bitcoin on-chain only; Spark and EVM are not offered.
   walletFamilies: {
@@ -13,5 +14,9 @@ export const LocEnvironment: EnvironmentConfig = {
   walletLookups: {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
+  },
+  // Features deployed switched off until they are released (src/config/wallet-features.ts).
+  walletFeatures: {
+    hardwareWallets: true, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
   },
 };
