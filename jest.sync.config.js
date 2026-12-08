@@ -52,6 +52,7 @@ module.exports = {
     // M-03 part B: the encrypted secrets (endpoint side).
     'src/migrations/1798730000000-EncryptedSecret.ts',
     'src/encrypted-secret/**/*.ts',
+    'src/migrations/1798750000000-PreparedPaymentUnsubmittedIndex.ts',
     // The DFX account link and the merged history (endpoint side).
     'src/migrations/1798900000000-DfxHistory.ts',
     'src/dfx-history/**/*.ts',

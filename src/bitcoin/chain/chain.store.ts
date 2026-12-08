@@ -285,6 +285,28 @@ export class ChainStore {
   }
 
   /**
+   * The addresses of `addresses` the wallet account sees as used, read without writing: an address of its own
+   * descriptor, or one it requested (a request that has not expired) that the sync service synced after that request
+   * (the visibility rule of `requestWatchedAddresses`), with at least one transaction. Another account's request of an
+   * address tells nothing, so the receive scan cannot learn whether someone else uses an address.
+   */
+  async visibleUsed(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<Set<string>> {
+    const rows: { address: string }[] = await this.db.query(
+      `SELECT w."address" FROM "btc_watched_address" w
+       LEFT JOIN "btc_address_request" r
+         ON r."blockchain" = w."blockchain" AND r."wallet_account_id" = $2 AND r."address" = w."address"
+       WHERE w."blockchain" = $1 AND w."address" = ANY($3::text[])
+         AND (${ownDescriptorAddress('w."address"')}
+              OR (r."address" IS NOT NULL AND NOT ${requestExpired('r', '$4', '$5')}
+                  AND w."synced_at" >= r."first_requested_at"))
+         AND EXISTS (SELECT 1 FROM "btc_address_transaction" a
+                     WHERE a."blockchain" = w."blockchain" AND a."address" = w."address")`,
+      [blockchain, walletAccountId, addresses, REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS],
+    );
+    return new Set(rows.map((row) => row.address));
+  }
+
+  /**
    * The addresses of the wallet account's registered descriptors of one wallet, in derivation order: the passkey
    * wallet's (`importId` null) or one imported seed's, optionally of one script type only. Coins of different seeds are
    * never answered together (M-03 part B). Without the addresses another account owns (see
