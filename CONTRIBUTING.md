@@ -91,8 +91,9 @@ slow job faster instead of raising its `timeout-minutes`.
   [docs/architecture-rule.md](docs/architecture-rule.md)).
 - `npm run test:sync` passes (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
-  database, of the price routes, of the encrypted secrets (imported seeds), and of the DFX history, among them the
-  grants of the two database roles, and 100 % coverage of their modules.
+  database, of the price routes, of the encrypted secrets (imported seeds), of the asset registry with the feature
+  switches, and of the DFX history, among them the grants of the two database roles, and 100 % coverage of their
+  modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
 
@@ -315,7 +316,7 @@ The feature configuration of this repository is in `src/config/environments/`: `
 `loc.ts` (local development and the test suite), one per value of `ENVIRONMENT`, of the type `EnvironmentConfig`
 (`environment-config.ts`) and listed in `index.ts`. Today it has three sections: `walletFamilies` (`bitcoin`, `spark`,
 `evm`, each `true` or `false`), `walletFeatures` (one switch per feature that is deployed before it is released, the
-list `WALLET_FEATURES` of `src/config/wallet-features.ts`, each `true` or `false`; README.md, "DFX history"), and
+list `WALLET_FEATURES` of `src/config/wallet-features.ts`, each `true` or `false`; README.md, "Features"), and
 `walletLookups` (`lnurl`, `ens`, each only `false` until step 7b of
 [docs/sync-migration-plan.md](docs/sync-migration-plan.md)). Feature switches live only in these files; no environment
 variable sets one (README.md, "Wallet families"; the Bitcoin sync is the exception named in point 5 below). Secrets

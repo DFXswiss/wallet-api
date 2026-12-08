@@ -37,6 +37,9 @@ CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 | `wallet_api`  | everything except the sync service's own `btc_probe_turn` | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows, the DFX link (`dfx_link`)           |
 | `wallet_sync` | the tables it syncs                                       | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`) and its own `btc_probe_turn`; nothing of the others |
 
+The central asset registry (`wallet_network`, `wallet_asset`, `wallet_registry_state`, README.md "Assets") is written
+by migrations only: `wallet_api` may only read it, and `wallet_sync` has no right on it.
+
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
 `wallet_history_entry`, and `wallet_history_state` (`test/sync/dfx/dfx-history.db-spec.ts` checks the grants).
@@ -577,8 +580,10 @@ every merge (CONTRIBUTING.md).
 - `npm run test:sync` runs them together with the database tests (`*.db-spec.ts`, the proof of the grants) and
   requires 100 % coverage of `src/sync/`, `src/database/`, the sync migrations, the endpoint side of sending
   (`src/bitcoin/bitcoin-send.*`, tests in `test/send/`, as the role `wallet_api`), the database read routes
-  (`src/bitcoin/chain/`, tests in `test/chain/`), the price routes (`src/prices/`), and the DFX history routes
-  (`src/dfx-history/`, tests in `test/dfx-history/`; its sync side is under `src/sync/dfx/`, tests in
+  (`src/bitcoin/chain/`, tests in `test/chain/`), the price routes (`src/prices/`), the central asset registry with
+  the feature switches (`src/assets/`, `src/config/wallet-features.ts`, `src/config/wallet-feature.guard.ts`, the
+  migration `1798741200000-AssetRegistry`, tests in `test/assets/` and `test/wallet-features.spec.ts`), and the DFX
+  history routes (`src/dfx-history/`, tests in `test/dfx-history/`; its sync side is under `src/sync/dfx/`, tests in
   `test/sync/dfx/`). It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
   superuser:
