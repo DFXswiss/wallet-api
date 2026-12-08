@@ -288,6 +288,21 @@ class MemorySpendTransaction {
     return this.store.findPrepared(id, walletAccountId, this.blockchain);
   }
 
+  /** Like the SQL: the account's unsubmitted prepare expires now; an expired one keeps its expiry. */
+  async releasePrepared(id: string, walletAccountId: string): Promise<'released' | 'submitted' | 'missing'> {
+    const row = this.store.prepared.get(id);
+    if (!row || row.walletAccountId !== walletAccountId || row.blockchain !== this.blockchain) {
+      return 'missing';
+    }
+    if (row.submittedAt) {
+      return 'submitted';
+    }
+    if (this.store.live(row)) {
+      row.expiresAt = new Date(this.store.now());
+    }
+    return 'released';
+  }
+
   async queue(outgoing: NewOutgoing): Promise<boolean> {
     // Like the SQL: one row per prepared payment; another payment's row with the same txid does not count.
     if (this.store.rowOf(outgoing.prepareId)) {
