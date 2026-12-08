@@ -41,6 +41,24 @@ export class BitcoinAccountRequestDto {
   @IsAbsentOr()
   @IsNumber()
   historyLimit?: number;
+
+  @ApiPropertyOptional({
+    format: 'uuid',
+    description:
+      'An imported seed of the account (M-03 part B, `GET /v1/wallet/imported-seeds`): answers from its descriptors only. ' +
+      'Without it the answer is of the passkey wallet. Not together with `addresses` (400 `WalletSelectorInvalid`).',
+  })
+  @IsAbsentOr()
+  @IsString()
+  importId?: string;
+
+  @ApiPropertyOptional({
+    enum: ['wpkh', 'tr', 'sh-wpkh', 'pkh'],
+    description: 'With `importId`: only the descriptor of this script type.',
+  })
+  @IsAbsentOr()
+  @IsString()
+  scriptType?: string;
 }
 
 export class BitcoinBalanceDto {

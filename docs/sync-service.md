@@ -358,8 +358,11 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   run the stored hashes are compared with the server's headers from the top down; on a mismatch everything above the
   fork point is rolled back in one transaction (blocks deleted; transactions, address rows, and outputs back to
   unconfirmed) and the affected addresses are read again.
-- **Gap limit.** `btc_wallet_descriptor` holds the public BIP-84 account descriptors
-  (`wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)`, checksum checked when present, a private key refused). The
+- **Gap limit.** `btc_wallet_descriptor` holds public account descriptors, checksum checked when present, a private
+  key refused: the passkey wallet's BIP-84 descriptor (`wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)`) and,
+  for an imported seed (`encrypted_secret_id` set), one descriptor per script type: also
+  `tr([fingerprint/86h/coin h/account h]xpub/<0;1>/*)`, `sh(wpkh([fingerprint/49h/coin h/account h]xpub/<0;1>/*))`
+  and `pkh([fingerprint/44h/coin h/account h]xpub/<0;1>/*)`. Every type is scanned the same way. The
   sync derives receive (`/0/*`) and change (`/1/*`) addresses until `gap_limit` (or `SYNC_BITCOIN_GAP_LIMIT`) unused
   ones follow the last used one, and sets `scanned_at` once all of them are synced. An address wallet-api added before
   is linked to its descriptor, unless another wallet account owns it (`btc_address_owner`, the account that submitted

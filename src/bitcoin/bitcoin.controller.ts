@@ -48,10 +48,17 @@ export class BitcoinController {
     const walletAccountId = request.walletAccountId as string;
     // After the guards and the ValidationPipe, before any service check: every such request uses the budget.
     this.accounts.take(walletAccountId);
-    const { alongside, receive, ...view } = await this.chain.account(walletAccountId, blockchain, dto, async (db) => ({
-      outgoing: await this.send.outgoing(walletAccountId, blockchain, db),
-      unresolvedPayment: await this.send.unresolved(walletAccountId, blockchain, db),
-    }));
+    // The outgoing transactions of the wallet the view answers (the passkey wallet, or one imported seed), and the
+    // account's unresolved payment: a queued payment of any of its wallets refuses the next prepare.
+    const { alongside, receive, ...view } = await this.chain.account(
+      walletAccountId,
+      blockchain,
+      dto,
+      async (db, wallet) => ({
+        outgoing: await this.send.outgoing(walletAccountId, blockchain, wallet.importId, db),
+        unresolvedPayment: await this.send.unresolved(walletAccountId, blockchain, db),
+      }),
+    );
     const answer = { ...view, ...(alongside as NonNullable<typeof alongside>) };
     if (!receive) {
       return answer;
@@ -82,6 +89,6 @@ export class BitcoinController {
     @Param('blockchain') blockchain: string,
     @Body() dto: BitcoinDescriptorRequestDto,
   ) {
-    return this.chain.registerDescriptor(request.walletAccountId as string, blockchain, dto.descriptor);
+    return this.chain.registerDescriptor(request.walletAccountId as string, blockchain, dto.descriptor, dto.importId);
   }
 }

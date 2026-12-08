@@ -6,14 +6,19 @@ import { ChainService } from '../src/bitcoin/chain/chain.service';
 
 const QUEUED = { prepareId: 'p-1', txid: 'ab'.repeat(32), status: 'queued' };
 
-function setup(receive?: object) {
+function setup(receive?: object, wallet: { importId: string | null } = { importId: null }) {
   const db = { query: jest.fn() };
   const chain = {
     account: jest.fn(
-      async (_account: string, _blockchain: string, _dto: unknown, alongside: (db: unknown) => unknown) => ({
+      async (
+        _account: string,
+        _blockchain: string,
+        _dto: unknown,
+        alongside: (db: unknown, selected: { importId: string | null }) => unknown,
+      ) => ({
         blockchain: 'BitcoinRegtest',
         complete: true,
-        alongside: await alongside(db),
+        alongside: await alongside(db, wallet),
         ...(receive ? { receive } : {}),
       }),
     ),
@@ -39,7 +44,19 @@ describe('POST account answer', () => {
       outgoing: [QUEUED],
       unresolvedPayment: QUEUED,
     });
-    expect(send.outgoing).toHaveBeenCalledWith('acc', 'BitcoinRegtest', db);
+    expect(send.outgoing).toHaveBeenCalledWith('acc', 'BitcoinRegtest', null, db);
+    expect(send.unresolved).toHaveBeenCalledWith('acc', 'BitcoinRegtest', db);
+  });
+
+  it("answers the outgoing transactions of the imported seed the view shows, and the account's unresolved payment", async () => {
+    const importId = '11111111-1111-4111-8111-111111111111';
+    const { controller, send, db, request } = setup(undefined, { importId });
+    await expect(controller.account(request, 'BitcoinRegtest', { importId })).resolves.toMatchObject({
+      outgoing: [QUEUED],
+      unresolvedPayment: QUEUED,
+    });
+    // A queued payment of any wallet of the account refuses the next prepare, so the view names it whatever it shows.
+    expect(send.outgoing).toHaveBeenCalledWith('acc', 'BitcoinRegtest', importId, db);
     expect(send.unresolved).toHaveBeenCalledWith('acc', 'BitcoinRegtest', db);
   });
 

@@ -190,4 +190,17 @@ describe('POST account with receiveAddresses: the receive scan (Postgres)', () =
     }
     expect(await watched()).toEqual({ requested: 0, watched: 0 });
   });
+
+  it('answers the receive scan for the passkey wallet only, never for an imported seed', async () => {
+    const importId = '11111111-1111-4111-8111-111111111111';
+    for (const request of [
+      { receiveAddresses: receive, importId },
+      { receiveAddresses: receive, importId, scriptType: 'wpkh' },
+    ]) {
+      const refusal = await service.account(ACCOUNT, REGTEST, request).catch((error: HttpException) => error);
+      expect(refusal).toBeInstanceOf(HttpException);
+      expect((refusal as HttpException).getResponse()).toMatchObject({ code: 'WalletSelectorInvalid' });
+    }
+    expect(await watched()).toEqual({ requested: 0, watched: 0 });
+  });
 });

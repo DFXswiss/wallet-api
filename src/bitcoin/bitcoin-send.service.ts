@@ -498,9 +498,12 @@ export class BitcoinSendService {
         body: { txid: record.txid, prepareId: record.id, status: 'broadcast', alreadySubmitted: true },
       };
     }
-    // Expiry is checked under the spend lock only: a parallel submit of the same payment that is still queuing it
-    // must be answered with its row, never with 410.
-    const queued = await this.store.underSpendLock(blockchain, null, async (spend) => {
+    // Expiry is checked under the locks only: a parallel submit of the same payment that is still queuing it must be
+    // answered with its row, never with 410. Under the account's lock too, in the order prepare takes them (account,
+    // then blockchain): deleting an imported seed holds that lock while it checks for live payments, so this submit is
+    // either queued before that check, or it runs after the delete and judges its prepare by the time it got the lock
+    // (`live` reads `clock_timestamp()`): the delete passed only for an expired prepare, which stays expired.
+    const queued = await this.store.underSpendLock(blockchain, walletAccountId, async (spend) => {
       const locked = await spend.lockPrepared(record.id, walletAccountId);
       if (!locked) {
         // Swept while this request waited for the lock: it had expired more than a day ago, and nothing was queued.
@@ -570,7 +573,8 @@ export class BitcoinSendService {
     // transit), so "not sent" is only true if it stays so: under the spend lock, which every queue holds, the payment
     // is either queued meanwhile (then its outcome is answered) or ended now, so that a later signed submit of it
     // answers 410 and can never send it after this answer.
-    const state = await this.store.underSpendLock(blockchain, null, async (spend) => {
+    // Under the account's lock too, as the signed submit takes them (account, then blockchain).
+    const state = await this.store.underSpendLock(blockchain, walletAccountId, async (spend) => {
       const locked = await spend.lockPrepared(record.id, walletAccountId);
       if (!locked) {
         // Swept in between: it had expired more than a day ago.
@@ -600,15 +604,22 @@ export class BitcoinSendService {
   }
 
   /**
-   * The account's outgoing transactions that are not final yet or became final recently, newest first. `account`
-   * reads them on its read snapshot (`db`), so they agree with its outputs.
+   * The outgoing transactions of one wallet of the account (`importId` null: the passkey wallet) that are not final yet
+   * or became final recently, newest first. `account` reads them on its read snapshot (`db`), so they agree with its
+   * outputs.
    */
-  async outgoing(walletAccountId: string, blockchain: string, db?: Queryable): Promise<BitcoinOutgoingDto[]> {
+  async outgoing(
+    walletAccountId: string,
+    blockchain: string,
+    importId: string | null,
+    db?: Queryable,
+  ): Promise<BitcoinOutgoingDto[]> {
     const rows = await this.store.outgoingOfAccount(
       walletAccountId,
       blockchain,
       OUTGOING_RECENT_MS,
       MAX_OUTGOING_IN_VIEW,
+      importId,
       db,
     );
     return rows.map(outgoingView);
@@ -667,7 +678,7 @@ export class BitcoinSendService {
   }
 
   /**
-   * Asks the sync service to watch the spending addresses and the change address, and answers 409
+   * Asks the sync service to watch the spending addresses and the change address, answers 409
    * `AccountSyncPending` while a spending address is not synced (new, not synced since the wallet account first asked
    * for it, rolled back, or failed last time) or the account may not spend from it (`BitcoinSendStore.foreignAddresses`:
    * another account owns it, or a descriptor of another account derives it). Both cases get the same answer after the
@@ -696,6 +707,11 @@ export class BitcoinSendService {
     const synced = (address: string) => (statuses.get(address) as WatchedStatus) === 'synced';
     if (foreign.length > 0 || !addresses.every(synced)) {
       throw walletError(409, 'AccountSyncPending');
+    }
+    // One payment spends the coins of one wallet: the passkey wallet or one imported seed (M-03 part B). Checked only
+    // after the addresses proved to be the account's, so the answer tells nothing about another account.
+    if (await this.store.spansWallets(blockchain, walletAccountId, addresses)) {
+      throw walletError(400, 'AddressesOfSeveralWallets');
     }
   }
 

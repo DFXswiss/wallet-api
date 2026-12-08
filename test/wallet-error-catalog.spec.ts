@@ -39,6 +39,7 @@ describe('the codes of the payment routes', () => {
       'prepare-limiter.ts',
       'submit-limiter.ts',
       'chain/chain-networks.ts',
+      'chain/wallet-selector.ts',
     ].map((file) => join(bitcoin, file));
     const raised = [...raisedCodes(files), 'HistoryLimitInvalid', 'DescriptorNotRegistered', 'TooManyAddresses'].sort();
     expect(raised.filter((code) => !WALLET_ERROR_CATALOG[code])).toEqual([]);

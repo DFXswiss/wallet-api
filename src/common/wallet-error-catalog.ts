@@ -56,6 +56,18 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   // The request cannot succeed as it is.
+  AddressesOfSeveralWallets: {
+    userMessage: 'A payment can only spend the coins of one wallet. Please send from one wallet at a time.',
+    retryable: false,
+  },
+  ImportIdInvalid: {
+    userMessage: 'This imported wallet is not known. Please reload the wallet.',
+    retryable: false,
+  },
+  WalletSelectorInvalid: {
+    userMessage: 'This wallet cannot be shown this way. Please reload the wallet.',
+    retryable: false,
+  },
   AmountInvalid: {
     userMessage: 'This amount is not valid. Please enter an amount of at least 1 sat and at most 21 million BTC.',
     retryable: false,

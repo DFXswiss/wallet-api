@@ -149,6 +149,13 @@ export class MemorySendStore {
     return addresses.filter((address) => (this.owners.get(address) ?? walletAccountId) !== walletAccountId);
   }
 
+  /** The imported seed an address of the account belongs to (absent: the passkey wallet). */
+  readonly imports = new Map<string, string>();
+
+  async spansWallets(_blockchain: string, _walletAccountId: string, addresses: readonly string[]) {
+    return new Set(addresses.map((address) => this.imports.get(address) ?? '')).size > 1;
+  }
+
   /** The outgoing row of a prepared payment, as the test sees it (not a copy). */
   rowOf(prepareId: string): MemoryOutgoing | undefined {
     return [...this.outbox.values()].find((row) => row.prepareId === prepareId);
