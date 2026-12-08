@@ -21,6 +21,8 @@ module.exports = {
     // M-03 part B: the encrypted secrets and the imported seeds on top of them.
     '<rootDir>/test/encrypted-secret/**/*.spec.ts',
     '<rootDir>/test/encrypted-secret/**/*.db-spec.ts',
+    // The DFX account link and the merged history (endpoint side; the sync side is under test/sync/dfx/).
+    '<rootDir>/test/dfx-history/**/*.spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
@@ -44,6 +46,9 @@ module.exports = {
     // M-03 part B: the encrypted secrets (endpoint side).
     'src/migrations/1798730000000-EncryptedSecret.ts',
     'src/encrypted-secret/**/*.ts',
+    // The DFX account link and the merged history (endpoint side).
+    'src/migrations/1798900000000-DfxHistory.ts',
+    'src/dfx-history/**/*.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',

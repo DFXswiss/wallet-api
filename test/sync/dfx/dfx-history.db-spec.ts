@@ -1,0 +1,388 @@
+import { ConfigService } from '@nestjs/config';
+import { DataSource } from 'typeorm';
+import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
+import { DfxHistoryService } from '../../../src/dfx-history/dfx-history.service';
+import { DfxHistoryStore } from '../../../src/dfx-history/dfx-history.store';
+import { CredentialBox } from '../../../src/sync/dfx/credential-box';
+import { linkJob, matchJob } from '../../../src/sync/dfx/dfx-module';
+import { DfxStore } from '../../../src/sync/dfx/dfx-store';
+import { HistoryStore, plainDecimal } from '../../../src/sync/dfx/history-store';
+import { SyncDatabase } from '../../../src/sync/database';
+import { MemoryLogger } from '../support/fakes';
+import { freshSchema, testDatabaseUrl } from '../support/database';
+import { CREDENTIAL, TXID, testKeys } from './fixtures';
+
+const A = '00000000-0000-4000-8000-00000000000a';
+const B = '00000000-0000-4000-8000-00000000000b';
+const ADDRESS = 'bcrt1qaccounta0000000000000000000000000000';
+const OTHER_ADDRESS = 'bcrt1qaccounta0000000000000000000000000001';
+
+/** A connection string that logs in as the test user and acts as `role` (the role of wallet-api or the sync). */
+function roleUrl(role: string): string {
+  const url = new URL(testDatabaseUrl());
+  url.searchParams.set('options', `-c role=${role}`);
+  return url.toString();
+}
+
+async function asRole(source: DataSource, role: string, sql: string, params: unknown[] = []): Promise<string> {
+  const runner = source.createQueryRunner();
+  await runner.startTransaction();
+  try {
+    await runner.query(`SET LOCAL ROLE "${role}"`);
+    await runner.query(sql, params);
+    return 'ok';
+  } catch (error) {
+    return (error as Error).message;
+  } finally {
+    await runner.rollbackTransaction();
+    await runner.release();
+  }
+}
+
+/** The DFX answer of account A: a buy paid out in TXID(1), a sell paid in with TXID(2), a pending buy. */
+const answer = (state = 'Completed') => ({
+  transactions: [
+    {
+      uid: 'B1',
+      type: 'Buy',
+      state,
+      inputAmount: 1000,
+      inputAsset: 'CHF',
+      inputPaymentMethod: 'Bank',
+      outputAmount: 0.01,
+      outputAsset: 'BTC',
+      outputBlockchain: 'Bitcoin',
+      outputTxId: TXID(1),
+      exchangeRate: 100000,
+      fees: { dfx: 9.9, network: 0.1, bank: 0, platform: 0, total: 10 },
+      date: '2026-12-01T10:00:00.000Z',
+    },
+    {
+      uid: 'S1',
+      type: 'Sell',
+      state: 'Completed',
+      inputAmount: 0.005,
+      inputAsset: 'BTC',
+      inputBlockchain: 'Bitcoin',
+      inputTxId: TXID(2),
+      outputAmount: 450.5,
+      outputAsset: 'EUR',
+      outputPaymentMethod: 'Bank',
+      date: '2026-12-02T10:00:00.000Z',
+    },
+    {
+      uid: 'P1',
+      type: 'Buy',
+      state: 'WaitingForPayment',
+      inputAmount: 50,
+      inputAsset: 'CHF',
+      outputAsset: 'BTC',
+      outputBlockchain: 'Bitcoin',
+      date: '2026-12-03T10:00:00.000Z',
+    },
+  ],
+  unassigned: [
+    {
+      uid: 'U1',
+      type: 'Buy',
+      state: 'Unassigned',
+      inputAmount: 75,
+      inputAsset: 'EUR',
+      date: '2026-12-04T10:00:00.000Z',
+    },
+  ],
+});
+
+describe('DFX history on the database', () => {
+  let source: DataSource;
+  let api: DataSource;
+  let sync: SyncDatabase;
+  const keys = testKeys();
+  const box = CredentialBox.fromEncoded(keys.privateKey, 'KEY');
+  let service: DfxHistoryService;
+  let store: DfxHistoryStore;
+
+  beforeAll(async () => {
+    source = await freshSchema();
+    api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
+    await api.initialize();
+    sync = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
+    store = new DfxHistoryStore(api);
+    const config = { get: () => keys.publicKey } as unknown as ConfigService;
+    service = new DfxHistoryService(store, config);
+
+    await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [A, B]);
+    const [descriptor] = await source.query(
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+       VALUES ('Bitcoin', $1, 'wpkh(test)', $2) RETURNING "id"`,
+      [A, 'a'.repeat(130)],
+    );
+    await source.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
+         "derivation_index", "status")
+       VALUES ('Bitcoin', $1, $3, $2, 0, 0, 'synced'), ('Bitcoin', $4, $3, $2, 0, 1, 'synced')`,
+      [ADDRESS, descriptor.id, A, OTHER_ADDRESS],
+    );
+    // B owns the second address (it submitted a signed spend first): its transactions are not A's
+    await source.query(
+      `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id") VALUES ('Bitcoin', $1, $2)`,
+      [OTHER_ADDRESS, B],
+    );
+    const tx = (txid: string, fee: number | null, status: string, time: string | null) =>
+      source.query(
+        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "block_time", "fee", "vsize",
+           "status", "synced_at")
+         VALUES ('Bitcoin', $1, '00', $2, $3, $4, 100, $5, now() - interval '1 hour')`,
+        [txid, time ? 100 : null, time, fee, status],
+      );
+    const moved = (address: string, txid: string, received: number, sent: number) =>
+      source.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent") VALUES ('Bitcoin', $1, $2, $3, $4)`,
+        [address, txid, received, sent],
+      );
+    await tx(TXID(1), 200, 'confirmed', '2026-12-01T11:00:00.000Z');
+    await moved(ADDRESS, TXID(1), 1_000_000, 0);
+    await tx(TXID(2), 1_000, 'confirmed', '2026-12-02T11:00:00.000Z');
+    await moved(ADDRESS, TXID(2), 0, 501_000);
+    await tx(TXID(3), null, 'mempool', null);
+    await moved(ADDRESS, TXID(3), 20_000, 0);
+    await tx(TXID(4), 100, 'confirmed', '2026-12-05T11:00:00.000Z');
+    await moved(OTHER_ADDRESS, TXID(4), 70_000, 0);
+  });
+
+  afterAll(async () => {
+    await sync.close();
+    await api.destroy();
+    await source.destroy();
+  });
+
+  it('lets wallet-api write only the link, and the sync service only the synced and matched rows', async () => {
+    const link = `INSERT INTO "dfx_link" ("wallet_account_id", "state", "credential", "key_id")
+      VALUES ('${B}', 'active', decode(repeat('ab', 100), 'hex'), '0123456789abcdef')`;
+    const transaction = `INSERT INTO "dfx_transaction" ("wallet_account_id", "uid", "kind", "state", "created_at", "synced_at")
+      VALUES ('${B}', 'X', 'buy', 'Completed', now(), now())`;
+    const entry = `INSERT INTO "wallet_history_entry" ("wallet_account_id", "id", "kind", "state", "time", "entry", "detail")
+      VALUES ('${B}', 'c-x', 'send', 'pending', now(), '{}', '{}')`;
+    expect(await asRole(source, API_ROLE, link)).toBe('ok');
+    expect(await asRole(source, SYNC_ROLE, link)).toContain('permission denied');
+    expect(await asRole(source, API_ROLE, transaction)).toContain('permission denied');
+    expect(await asRole(source, SYNC_ROLE, transaction)).toBe('ok');
+    expect(await asRole(source, API_ROLE, entry)).toContain('permission denied');
+    expect(await asRole(source, SYNC_ROLE, entry)).toBe('ok');
+    expect(await asRole(source, API_ROLE, `DELETE FROM "dfx_link"`)).toContain('permission denied');
+    expect(await asRole(source, API_ROLE, `UPDATE "dfx_link" SET "last_sync_at" = now()`)).toContain(
+      'permission denied',
+    );
+    expect(await asRole(source, SYNC_ROLE, `UPDATE "dfx_link" SET "linked_at" = now()`)).toContain('permission denied');
+    for (const table of ['dfx_link', 'dfx_transaction', 'wallet_history_entry', 'wallet_history_state']) {
+      expect(await asRole(source, API_ROLE, `SELECT * FROM "${table}"`)).toBe('ok');
+      expect(await asRole(source, SYNC_ROLE, `SELECT * FROM "${table}"`)).toBe('ok');
+    }
+  });
+
+  it('keeps a credential exactly while the link is active or being revoked', async () => {
+    expect(
+      await asRole(source, API_ROLE, `INSERT INTO "dfx_link" ("wallet_account_id", "state") VALUES ('${B}', 'active')`),
+    ).toContain('CHK_dfx_link_credential');
+    expect(
+      await asRole(
+        source,
+        API_ROLE,
+        `INSERT INTO "dfx_link" ("wallet_account_id", "state", "credential", "key_id")
+         VALUES ('${B}', 'revoked', decode(repeat('ab', 100), 'hex'), '0123456789abcdef')`,
+      ),
+    ).toContain('CHK_dfx_link_credential');
+  });
+
+  it('links, syncs, matches, and answers one consistent history', async () => {
+    expect(await service.link(A)).toEqual({ state: 'none', linkedAt: null, lastSyncAt: null, lastError: null });
+    const linked = await service.saveLink(A, CREDENTIAL);
+    expect(linked).toMatchObject({ state: 'active', lastSyncAt: null, lastError: null });
+    const [stored] = await source.query(
+      `SELECT "credential", "key_id" FROM "dfx_link" WHERE "wallet_account_id" = $1`,
+      [A],
+    );
+    expect(stored.credential.toString('utf8')).not.toContain(CREDENTIAL);
+    expect(stored.key_id).toBe(box.keyId);
+    await expect(service.saveLink(A, CREDENTIAL)).rejects.toMatchObject({ response: { code: 'DfxLinkActive' } });
+
+    const client = { history: jest.fn(async () => ({ body: answer() })), revoke: jest.fn(async () => undefined) };
+    const trigger = jest.fn();
+    await linkJob(new DfxStore(sync), client, box, trigger, new MemoryLogger()).run();
+    expect(client.history).toHaveBeenCalledWith(CREDENTIAL);
+    expect(trigger).toHaveBeenCalled();
+    expect((await service.link(A)).lastSyncAt).not.toBeNull();
+    const rows = await source.query(
+      `SELECT "uid", "kind", "input_amount"::text AS "amount" FROM "dfx_transaction" ORDER BY "uid"`,
+    );
+    expect(rows).toEqual([
+      { uid: 'B1', kind: 'buy', amount: '1000' },
+      { uid: 'P1', kind: 'buy', amount: '50' },
+      { uid: 'S1', kind: 'sell', amount: '0.005' },
+      { uid: 'U1', kind: 'deposit', amount: '75' },
+    ]);
+    // not due again yet: a pending business transaction brings it back within 30 s
+    expect(await new DfxStore(sync).dueLinks(10)).toEqual([]);
+
+    const history = new HistoryStore(sync);
+    // B has neither a descriptor nor a link: nothing to match
+    expect(await history.dueAccounts(10)).toEqual([A]);
+    await matchJob(history).run();
+    expect(await history.dueAccounts(10)).toEqual([]);
+
+    const page = await service.page(A, undefined, undefined);
+    expect(page.matchedAt).not.toBeNull();
+    expect(page.nextCursor).toBeNull();
+    expect(page.entries.map((entry) => [entry.id, entry.kind, entry.state])).toEqual([
+      // the unconfirmed receive has no block time: it counts from when the sync stored it (an hour ago)
+      [`c-Bitcoin-${TXID(3)}`, 'receive', 'pending'],
+      ['d-U1', 'deposit', 'unassigned'],
+      ['d-P1', 'buy', 'pending'],
+      ['d-S1', 'sell', 'completed'],
+      ['d-B1', 'buy', 'completed'],
+    ]);
+    // TXID(4) is of an address account B owns: not in A's history
+    expect(page.entries.some((entry) => entry.chainTxIds.some((ref) => ref.txId === TXID(4)))).toBe(false);
+
+    const sell = await service.entry(A, 'd-S1');
+    expect(sell.legs).toEqual([{ assetId: 'Bitcoin:BTC', amount: '0.005', direction: 'out' }]);
+    expect(sell.fiatLegs).toEqual([{ currency: 'EUR', amount: '450.5', direction: 'in' }]);
+    expect(sell.fees).toEqual([{ kind: 'network', amount: '0.00001', assetId: 'Bitcoin:BTC' }]);
+    expect(sell.chainTransactions).toEqual([
+      expect.objectContaining({ txId: TXID(2), direction: 'out', amount: '0.005', synced: true, confirmed: true }),
+    ]);
+    const buy = await service.entry(A, 'd-B1');
+    expect(buy.chainTransactions[0]).toMatchObject({ txId: TXID(1), direction: 'in', amount: '0.01' });
+    expect(buy.rates).toEqual([{ from: 'CHF', to: 'Bitcoin:BTC', rate: '100000', kind: 'exchange' }]);
+    await expect(service.entry(B, 'd-B1')).rejects.toMatchObject({ response: { code: 'HistoryEntryNotFound' } });
+    // an account that was never matched has no history yet
+    expect(await service.page(B, undefined, undefined)).toEqual({ entries: [], nextCursor: null, matchedAt: null });
+
+    // pages
+    const first = await service.page(A, '2', undefined);
+    expect(first.entries).toHaveLength(2);
+    const second = await service.page(A, '2', first.nextCursor);
+    const third = await service.page(A, '2', second.nextCursor);
+    expect([...first.entries, ...second.entries, ...third.entries].map((entry) => entry.id)).toEqual(
+      page.entries.map((entry) => entry.id),
+    );
+    expect(third.nextCursor).toBeNull();
+
+    // a status update of the DFX API reaches the history once the link is due again
+    await source.query(`UPDATE "dfx_link" SET "next_sync_at" = now() WHERE "wallet_account_id" = $1`, [A]);
+    client.history.mockResolvedValue({
+      body: {
+        ...answer(),
+        transactions: answer().transactions.map((tx) => (tx.uid === 'P1' ? { ...tx, state: 'Completed' } : tx)),
+      },
+    });
+    await linkJob(new DfxStore(sync), client, box, trigger, new MemoryLogger()).run();
+    await matchJob(history).run();
+    expect((await service.entry(A, 'd-P1')).state).toBe('completed');
+  });
+
+  it('matches again when a chain transaction of the account is stored after the last match, or after ten minutes', async () => {
+    const history = new HistoryStore(sync);
+    expect(await history.dueAccounts(10)).toEqual([]);
+    await source.query(`UPDATE "btc_transaction" SET "synced_at" = now() WHERE "txid" = $1`, [TXID(3)]);
+    expect(await history.dueAccounts(10)).toEqual([A]);
+    await matchJob(history).run();
+    // a match whose fingerprint did not change keeps the rows
+    expect(await history.dueAccounts(10)).toEqual([]);
+    await source.query(
+      `UPDATE "wallet_history_state" SET "matched_at" = now() - interval '11 minutes' WHERE "wallet_account_id" = $1`,
+      [A],
+    );
+    expect(await history.dueAccounts(10)).toEqual([A]);
+    expect(await history.rematch(A, () => ({ entries: [], fingerprint: 'same' }))).toBe(true);
+    expect(await history.rematch(A, () => ({ entries: [], fingerprint: 'same' }))).toBe(false);
+    expect((await service.page(A, undefined, undefined)).entries).toEqual([]);
+    await matchJob(history).run();
+    expect(await history.dueAccounts(10)).toEqual([]);
+    // restore the computed history
+    await source.query(`DELETE FROM "wallet_history_state"`);
+    await matchJob(history).run();
+    expect((await service.page(A, undefined, undefined)).entries).toHaveLength(5);
+  });
+
+  it('writes nothing for a link that changed meanwhile', async () => {
+    const dfx = new DfxStore(sync);
+    const stale = {
+      walletAccountId: A,
+      credential: Buffer.from('old'),
+      keyId: box.keyId,
+      failures: 0,
+      updatedAt: new Date(),
+    };
+    expect(await dfx.saveHistory(stale, [], new Date())).toBe(false);
+    expect(await dfx.end(stale, 'active', 'refused', 'credential-refused')).toBe(false);
+    await dfx.defer(stale, 'active', 'unreachable', new Date());
+    expect((await service.link(A)).state).toBe('active');
+    expect(
+      (await source.query(`SELECT count(*)::int AS n FROM "dfx_transaction" WHERE "wallet_account_id" = $1`, [A]))[0].n,
+    ).toBe(4);
+  });
+
+  it('defers a failing link and records the failure', async () => {
+    await source.query(`UPDATE "dfx_link" SET "next_sync_at" = now() WHERE "wallet_account_id" = $1`, [A]);
+    const client = { history: jest.fn(async () => Promise.reject(new Error('down'))), revoke: jest.fn() };
+    await expect(linkJob(new DfxStore(sync), client, box, jest.fn(), new MemoryLogger()).run()).rejects.toThrow(
+      'DFX API failed every link',
+    );
+    expect(await service.link(A)).toMatchObject({ state: 'active', lastError: 'unreachable' });
+    const [row] = await source.query(
+      `SELECT "failures", "next_sync_at" > now() AS "later" FROM "dfx_link" WHERE "wallet_account_id" = $1`,
+      [A],
+    );
+    expect(row).toEqual({ failures: 1, later: true });
+  });
+
+  it('unlinks: revokes at the DFX API, deletes the credential and the DFX rows, and the history keeps the chain only', async () => {
+    await service.unlink(A);
+    expect((await service.link(A)).state).toBe('revoking');
+    // a second unlink changes nothing
+    await service.unlink(A);
+    await expect(service.saveLink(A, CREDENTIAL)).rejects.toMatchObject({ response: { code: 'DfxLinkActive' } });
+    const client = { history: jest.fn(), revoke: jest.fn(async () => undefined) };
+    await linkJob(new DfxStore(sync), client, box, jest.fn(), new MemoryLogger()).run();
+    expect(client.revoke).toHaveBeenCalledWith(CREDENTIAL);
+    expect(await service.link(A)).toMatchObject({ state: 'revoked', lastError: null });
+    const [link] = await source.query(`SELECT "credential", "key_id" FROM "dfx_link" WHERE "wallet_account_id" = $1`, [
+      A,
+    ]);
+    expect(link).toEqual({ credential: null, key_id: null });
+    expect(await source.query(`SELECT * FROM "dfx_transaction" WHERE "wallet_account_id" = $1`, [A])).toEqual([]);
+
+    await matchJob(new HistoryStore(sync)).run();
+    const page = await service.page(A, undefined, undefined);
+    expect(page.entries.map((entry) => entry.kind).sort()).toEqual(['receive', 'receive', 'send']);
+
+    // linking again after the unlink starts a new link
+    expect(await service.saveLink(A, CREDENTIAL)).toMatchObject({ state: 'active' });
+  });
+
+  it('ends a link the DFX API refuses', async () => {
+    const client = { history: jest.fn(async () => undefined), revoke: jest.fn() };
+    await linkJob(new DfxStore(sync), client, box, jest.fn(), new MemoryLogger()).run();
+    expect(await service.link(A)).toMatchObject({ state: 'refused', lastError: 'credential-refused' });
+    expect(await service.saveLink(A, CREDENTIAL)).toMatchObject({ state: 'active', lastError: null });
+  });
+
+  it('answers decimals of Postgres without trailing zeros', () => {
+    expect(plainDecimal(null)).toBeNull();
+    expect(plainDecimal('12')).toBe('12');
+    expect(plainDecimal('0.10000000')).toBe('0.1');
+    expect(plainDecimal('5.000')).toBe('5');
+  });
+
+  it('migrates down and up again', async () => {
+    while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'DfxHistory%'`)).length > 0) {
+      await source.undoLastMigration();
+    }
+    expect(await source.query(`SELECT to_regclass('dfx_link') AS l, to_regclass('wallet_history_entry') AS e`)).toEqual(
+      [{ l: null, e: null }],
+    );
+    await source.runMigrations();
+    expect(await asRole(source, API_ROLE, 'SELECT * FROM "wallet_history_entry"')).toBe('ok');
+  });
+});

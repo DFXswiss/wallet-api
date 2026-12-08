@@ -519,6 +519,52 @@ function cases(context: Context): Case[] {
       session: true,
     },
 
+    // The DFX account link and the merged history (feature dfxHistory, on in loc): the database of this service only;
+    // the sync service reads the DFX API.
+    {
+      route: 'GET /v1/wallet/dfx-link',
+      label: 'DFX link state',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/dfx-link',
+      session: true,
+    },
+    {
+      route: 'PUT /v1/wallet/dfx-link',
+      label: 'link a DFX account',
+      status: 503,
+      code: 'DfxLinkNotConfigured',
+      method: 'PUT',
+      path: '/v1/wallet/dfx-link',
+      session: true,
+      json: { credential: `dfxh_${'A'.repeat(43)}` },
+    },
+    {
+      route: 'POST /v1/wallet/dfx-link/delete',
+      label: 'unlink the DFX account',
+      status: 204,
+      method: 'POST',
+      path: '/v1/wallet/dfx-link/delete',
+      session: true,
+    },
+    {
+      route: 'GET /v1/wallet/history',
+      label: 'merged history',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/history?limit=10',
+      session: true,
+    },
+    {
+      route: 'GET /v1/wallet/history/:id',
+      label: 'history entry',
+      status: 404,
+      code: 'HistoryEntryNotFound',
+      method: 'GET',
+      path: '/v1/wallet/history/d-T1',
+      session: true,
+    },
+
     // ENS (evm family).
     {
       route: 'GET /v1/wallet/ens/address',

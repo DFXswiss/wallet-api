@@ -124,8 +124,9 @@ describe('startSync', () => {
     await job.run();
     expect(pool.query).toHaveBeenCalledWith('SELECT 1', []);
     const defaults = defaultDependencies();
-    // The core, prices, Bitcoin and Spark modules (Spark has no jobs while the spark family is off).
-    expect(defaults.modules).toHaveLength(4);
+    // The core, prices, Bitcoin, Spark and DFX history modules (Spark has no jobs while the spark family is off, the
+    // DFX history none while the feature dfxHistory is off).
+    expect(defaults.modules).toHaveLength(5);
     expect(defaults.modules.slice(0, 2)).toEqual([coreModule, pricesModule]);
     const connected = defaults.connect('postgres://nobody@127.0.0.1:1/none', new MemoryLogger());
     await connected.close();
