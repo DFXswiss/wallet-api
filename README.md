@@ -525,7 +525,8 @@ imported seeds. Its descriptors may also be `tr([fingerprint/86h/coin h/account 
 `pkh([fingerprint/44h/coin h/account h]xpub/<0;1>/*)` (BIP-44, P2PKH), with the same rules for origin, depth, and
 checksum; at most one of each type, 4 per import. Without `importId` only the BIP-84 form is accepted (the passkey
 wallet). The sync service derives and watches the addresses of every type with the same gap limit. Deleting the import
-deletes its descriptors and their watched addresses; the sync service ends their Electrum subscriptions within an hour
+deletes its descriptors and their watched addresses (but for the fixed addresses of wallets, section "Wallets"); the
+sync service ends their Electrum subscriptions within an hour
 (not after a timeout of its run or while it resubscribes; a notification meanwhile finds no row and books nothing).
 
 Errors: 400 `BadRequest` (no string), 400 `DescriptorInvalid`, 400 `ImportIdInvalid` (`importId` not a lower-case UUID),
@@ -980,7 +981,8 @@ wrappedKey }] }`, 1 to 10 slots with distinct ids and passkeys. Answers 201 with
 - `POST /v1/wallet/imported-seeds/:id/slots`: one more slot (for example for another passkey of the account). 201 with
   the slot.
 - `POST /v1/wallet/imported-seeds/:id/delete`: 204. Deletes the import, its slots, and its descriptors with their
-  watched addresses (and so their outputs and history rows). An address another account had asked for before the
+  watched addresses (and so their outputs and history rows), except the fixed addresses of wallets (section "Wallets",
+  of any account), which stay watched with their rows. An address another account had asked for before the
   import's descriptor covered it is watched again once that account asks for it again. A descriptor deleted while the
   sync service derives its addresses makes one round of the sync fail on the foreign key; the next round goes on.
   Refused with 409 `ImportedSeedPaymentPending` while a payment of the import is live (prepared, not submitted and
@@ -1090,7 +1092,7 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
   else it is `pkh` (BIP-44); every source given must agree. Without origin the descriptor gets the fingerprint
   `00000000` and the account number of the key, whose child number must then be hardened. 201 with the `Wallet` and its
   first 20 addresses of each chain (40 requested addresses; an address another wallet of the account holds stays with
-  that wallet).
+  that wallet and is added to the `xpub` wallet by the next top-up after that wallet is deleted).
 - `POST /v1/wallet/wallets/private-key`: `{ id, payload, slots, blockchain, publicKey }`. `id`, `payload`, and `slots`
   follow `POST /v1/wallet/imported-seeds` (the associated data binds the purpose `private-key`); `publicKey` is the
   public key of the private key in hex, 33 bytes compressed or 65 bytes uncompressed. 201 with the `Wallet`.
@@ -1126,8 +1128,10 @@ Errors:
 
 - 400 `PlaintextSecretRefused`: a string of the body (keys and values at any depth, the ciphertexts and slots
   included) or of the path is or contains a WIF key or a private extended key (`xprv`, `tprv`, `zprv`, ... of any
-  version, also with an origin or inside a descriptor), is a mnemonic of 12 to 24 words or 32 bytes in hex, or a field
-  is named like a secret (`password`, `mnemonic`, `privateKey`, `seed`, ...). Nothing of the request is stored.
+  version, also with an origin or inside a descriptor), holds a mnemonic (12 or more words of letters in a row, whatever
+  separates them, also numbered, with a label, or spread over the entries of a list or the values of an object), or is
+  32 bytes in hex, or a field is named like a secret (`password`, `mnemonic`, `privateKey`, `seed`, ...). Nothing of
+  the request is stored.
 - 400 `BadRequest`: a field of the wrong JSON type (including `null`).
 - 400 `AddressInvalid`, 400 `ExtendedKeyInvalid`, 400 `PublicKeyInvalid`.
 - 400 `EncryptedSecretInvalid`, 400 `SlotKindNotSupported`, 400 `CredentialNotOwned`: as for the imported seeds.

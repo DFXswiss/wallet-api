@@ -261,7 +261,7 @@ export class EncryptedSecretStore {
 
   /**
    * Deletes a secret of the account with its slots and, by the cascade, the descriptors of an imported seed with their
-   * watched addresses. Refused (`payment-pending`) while a payment of the secret is live: a prepared payment that is not
+   * watched addresses, except the fixed addresses of wallets, which stay watched without descriptor. Refused (`payment-pending`) while a payment of the secret is live: a prepared payment that is not
    * submitted and not expired, or an outgoing transaction that is `queued` or `broadcast`. The status of such a payment
    * follows the chain through the watched addresses the delete would take with it. Under the prepare lock of the
    * account, which prepare and submit hold, so no payment of the secret starts while it is deleted.
@@ -284,6 +284,21 @@ export class EncryptedSecretStore {
       if (pending.length > 0) {
         return 'payment-pending';
       }
+      // A fixed address of a wallet (`account_wallet_address`, of any account, README "Wallets") that a descriptor of
+      // this seed derived stays watched with its history: its watch row is detached from the descriptor first instead
+      // of going with it, so the wallet that holds the address sees no change. Locked in address order, as the expiry
+      // of the sync service locks watch rows.
+      await manager.query(
+        `UPDATE "btc_watched_address" w SET "descriptor_id" = NULL, "chain" = NULL, "derivation_index" = NULL
+         WHERE (w."blockchain", w."address") IN (
+           SELECT k."blockchain", k."address" FROM "btc_watched_address" k
+           JOIN "btc_wallet_descriptor" d ON d."id" = k."descriptor_id"
+           WHERE d."encrypted_secret_id" = $1 AND d."wallet_account_id" = $2
+             AND EXISTS (SELECT 1 FROM "account_wallet_address" f
+                         WHERE f."blockchain" = k."blockchain" AND f."address" = k."address")
+           ORDER BY k."blockchain", k."address" FOR UPDATE OF k)`,
+        [id, walletAccountId],
+      );
       // TypeORM answers a DELETE on Postgres as [rows, count].
       const [, count]: [unknown[], number] = await manager.query(
         `DELETE FROM "encrypted_secret" WHERE "id" = $1 AND "wallet_account_id" = $2 AND "purpose" = $3`,

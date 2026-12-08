@@ -15,22 +15,57 @@ import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles'
  *   public key of a private-key wallet (with its single-key descriptor), and those this service derives for an `xpub`
  *   wallet (with `chain` and `derivation_index`). An address is in at most one wallet of an account. The sync service
  *   reads it so it never expires the watch of such an address or the account's request of it.
+ * - `wallet_api` may set `descriptor_id`, `chain`, and `derivation_index` of a watch row (to null), so the delete of an
+ *   imported seed keeps the watch of a fixed wallet address that its descriptor derived, instead of cascading it away.
  */
+/** The first name of the check of `encrypted_secret.purpose` (migration `1798730000000-EncryptedSecret`). */
+const FIRST_PURPOSE_CHECK = 'encrypted_secret_purpose_check';
+/** The name of the check once a migration added a purpose. */
+const PURPOSE_CHECK = 'CHK_encrypted_secret_purpose';
+const PRIVATE_KEY = 'private-key';
+
+/**
+ * The purposes the check of `encrypted_secret.purpose` allows now, whichever of its two names it has: the purposes of
+ * the migrations that ran, also of one developed in parallel (`wallet-seed`). Postgres keeps the check as
+ * `purpose = 'imported-seed'::text` or `purpose = ANY (ARRAY['imported-seed'::text, ...])`; the quoted texts are the
+ * purposes.
+ */
+async function purposeCheck(queryRunner: QueryRunner): Promise<{ name: string; purposes: string[] }> {
+  const rows: { name: string; definition: string }[] = await queryRunner.query(
+    `SELECT "conname" AS "name", pg_get_constraintdef("oid") AS "definition" FROM "pg_constraint"
+     WHERE "conrelid" = '"encrypted_secret"'::regclass AND "contype" = 'c' AND "conname" IN ($1, $2)`,
+    [FIRST_PURPOSE_CHECK, PURPOSE_CHECK],
+  );
+  if (rows.length !== 1) {
+    throw new Error(`WalletManagement: expected one check of encrypted_secret.purpose, found ${rows.length}`);
+  }
+  const purposes = [...rows[0].definition.matchAll(/'([^']*)'/g)].map((match) => match[1]);
+  return { name: rows[0].name, purposes };
+}
+
+/**
+ * Replaces the check of the purposes by one that allows `purposes`: under its first name while only `imported-seed`
+ * is left (as before any purpose was added), else under `CHK_encrypted_secret_purpose`.
+ */
+async function replacePurposeCheck(queryRunner: QueryRunner, name: string, purposes: string[]): Promise<void> {
+  const next = purposes.length === 1 && purposes[0] === 'imported-seed' ? FIRST_PURPOSE_CHECK : PURPOSE_CHECK;
+  const list = purposes.map((purpose) => `'${purpose.replace(/'/g, "''")}'`).join(', ');
+  await queryRunner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT "${name}"`);
+  await queryRunner.query(`ALTER TABLE "encrypted_secret" ADD CONSTRAINT "${next}" CHECK ("purpose" IN (${list}))`);
+}
+
 export class WalletManagement1798810000000 implements MigrationInterface {
   name = 'WalletManagement1798810000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));
     await queryRunner.query(requireRoleSql(SYNC_ROLE));
-    // The check of the purposes has its first name, or the name the wallet seed of passkeys without PRF gives it
-    // (`wallet-seed`, developed in parallel); either is replaced by one that allows every purpose, so this migration
-    // runs before and after that one.
-    await queryRunner.query(
-      `ALTER TABLE "encrypted_secret" DROP CONSTRAINT IF EXISTS "encrypted_secret_purpose_check"`,
-    );
-    await queryRunner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT IF EXISTS "CHK_encrypted_secret_purpose"`);
-    await queryRunner.query(`ALTER TABLE "encrypted_secret" ADD CONSTRAINT "CHK_encrypted_secret_purpose"
-      CHECK ("purpose" IN ('imported-seed', 'wallet-seed', 'private-key'))`);
+    // Only `private-key` is added to the purposes the check allows now, whichever name it has: the wallet seed of
+    // passkeys without PRF (`wallet-seed`, developed in parallel) may have run before or may run after this one.
+    const check = await purposeCheck(queryRunner);
+    if (!check.purposes.includes(PRIVATE_KEY)) {
+      await replacePurposeCheck(queryRunner, check.name, [...check.purposes, PRIVATE_KEY]);
+    }
     await queryRunner.query(`CREATE TABLE "account_wallet" (
       "id" uuid NOT NULL DEFAULT gen_random_uuid(),
       "wallet_account_id" uuid NOT NULL REFERENCES "wallet_account" ("id") ON DELETE CASCADE,
@@ -77,6 +112,11 @@ export class WalletManagement1798810000000 implements MigrationInterface {
     await queryRunner.query(`GRANT SELECT, INSERT, DELETE ON "account_wallet_address" TO "${API_ROLE}"`);
     // The expiry of the sync service keeps the watch of these addresses (`BitcoinStore.expireRequested`).
     await queryRunner.query(`GRANT SELECT ON "account_wallet_address" TO "${SYNC_ROLE}"`);
+    // An imported seed that is deleted first detaches the watch of a fixed wallet address from its descriptors, so the
+    // address stays watched with its history (`EncryptedSecretStore.remove`); nothing else of a watch row.
+    await queryRunner.query(
+      `GRANT UPDATE ("descriptor_id", "chain", "derivation_index") ON "btc_watched_address" TO "${API_ROLE}"`,
+    );
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
@@ -87,10 +127,19 @@ export class WalletManagement1798810000000 implements MigrationInterface {
     if (count > 0) {
       throw new Error('WalletManagement: private-key wallets exist; their keys would be lost, the rollback is refused');
     }
+    await queryRunner.query(
+      `REVOKE UPDATE ("descriptor_id", "chain", "derivation_index") ON "btc_watched_address" FROM "${API_ROLE}"`,
+    );
     await queryRunner.query(`DROP TABLE IF EXISTS "account_wallet_address"`);
     await queryRunner.query(`DROP TABLE IF EXISTS "account_wallet"`);
-    await queryRunner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT IF EXISTS "CHK_encrypted_secret_purpose"`);
-    await queryRunner.query(`ALTER TABLE "encrypted_secret" ADD CONSTRAINT "CHK_encrypted_secret_purpose"
-      CHECK ("purpose" IN ('imported-seed', 'wallet-seed'))`);
+    // Only `private-key` leaves the check; the purposes of other migrations stay as they are.
+    const check = await purposeCheck(queryRunner);
+    if (check.purposes.includes(PRIVATE_KEY)) {
+      await replacePurposeCheck(
+        queryRunner,
+        check.name,
+        check.purposes.filter((purpose) => purpose !== PRIVATE_KEY),
+      );
+    }
   }
 }

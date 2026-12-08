@@ -32,7 +32,8 @@ export async function lockWallets(runner: Queryable, walletAccountId: string): P
  * account's wallet lock: on each chain (receive 0, change 1) up to {@link XPUB_GAP_LIMIT} unused ones after the last one
  * with a transaction visible to the account (from index 0 on). New addresses are requested for the account
  * (`requestWatchedAddresses`); answers `too-many-addresses` and adds nothing when that would pass `cap` or the
- * waiting-request cap, else the number added. An address another wallet of the account holds is left to that wallet.
+ * waiting-request cap, else the number added. An address another wallet of the account holds is left to that wallet
+ * and added by the next top-up after that wallet is deleted (every missing index up to the target is derived).
  * A wallet that is not an `xpub` wallet of the account adds nothing.
  */
 export async function topUpXpubWallet(
@@ -53,8 +54,8 @@ export async function topUpXpubWallet(
   // An address counts as used only once it is visible to the account (synced after the account first asked for it,
   // as `POST account` answers it): rows another account's watch brought earlier tell this account nothing, so the
   // number of addresses never tells whether someone else watches the key.
-  const chains: { chain: number; have: number; used: number | null }[] = await runner.query(
-    `SELECT f."chain", max(f."derivation_index") AS "have",
+  const chains: { chain: number; have: number[]; used: number | null }[] = await runner.query(
+    `SELECT f."chain", array_agg(f."derivation_index") AS "have",
        max(f."derivation_index") FILTER (WHERE EXISTS (
          SELECT 1 FROM "btc_address_transaction" a WHERE a."blockchain" = f."blockchain" AND a."address" = f."address")
          AND EXISTS (
@@ -72,10 +73,14 @@ export async function topUpXpubWallet(
   const derived: { address: string; chain: AddressChain; index: number }[] = [];
   for (const chain of [0, 1] as const) {
     const row = chains.find((entry) => Number(entry.chain) === chain);
-    const have = row ? Number(row.have) : -1;
+    // Every index up to the target the wallet lacks, also below its highest one: an index left to another wallet of
+    // the account comes to this wallet once that wallet is gone, so no coins of the key are missed.
+    const have = new Set((row?.have ?? []).map(Number));
     const target = (row?.used === null || row?.used === undefined ? -1 : Number(row.used)) + XPUB_GAP_LIMIT;
-    for (let index = have + 1; index <= target; index++) {
-      derived.push({ address: deriveAddress(descriptor, chain, index).address, chain, index });
+    for (let index = 0; index <= target; index++) {
+      if (!have.has(index)) {
+        derived.push({ address: deriveAddress(descriptor, chain, index).address, chain, index });
+      }
     }
   }
   const free: { address: string }[] = await runner.query(

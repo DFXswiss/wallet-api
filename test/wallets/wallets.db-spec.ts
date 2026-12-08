@@ -425,11 +425,16 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(await owner.query(`SELECT * FROM "account_wallet_address"`)).toEqual([]);
     });
 
-    it('leaves an address another wallet of the account holds to that wallet', async () => {
-      await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [derived(0, 0)] });
+    it('leaves an address another wallet of the account holds to that wallet, and takes it once that wallet is gone', async () => {
+      const holder = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [derived(0, 0)] });
       const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
       expect(wallet.addresses).toHaveLength(2 * XPUB_GAP_LIMIT - 1);
       expect(wallet.addresses.some((row) => row.address === derived(0, 0))).toBe(false);
+      // The index below the highest one is derived again by the next top-up, so no coins of the key are missed.
+      await service.remove(ACCOUNT, holder.id);
+      const listed = (await service.list(ACCOUNT)).items.find((item) => item.id === wallet.id);
+      expect(listed?.addresses).toHaveLength(2 * XPUB_GAP_LIMIT);
+      expect(listed?.addresses[0]).toMatchObject({ address: derived(0, 0), chain: 0, index: 0 });
     });
 
     it('lets every account watch a key, tells nothing of others, and leaves the key free for its holder', async () => {
@@ -775,6 +780,60 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(await store.removeWatchWallet(ACCOUNT, address.id)).toBe(false);
     });
 
+    it('keeps the watch of a fixed address when the imported seed of another account that derived it is deleted', async () => {
+      const keyOf = () => accountKey('t', "m/84'/1'/5'");
+      const addressOf = (index: number) =>
+        btc.p2wpkh(keyOf().deriveChild(0).deriveChild(index).publicKey as Uint8Array, REGTEST_PARAMS).address as string;
+      const wallet = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [addressOf(0)] });
+      const seed = uuid('f', 5);
+      await secrets.create(
+        OTHER,
+        'imported-seed',
+        seed,
+        parsePayload(payload()),
+        parseSlots([slot({ id: uuid('e', 95), credentialId: 'b3RoZXI' })]),
+        20,
+      );
+      const registered = await chain.registerDescriptor(
+        OTHER,
+        REGTEST,
+        `wpkh([${fingerprint()}/84h/1h/5h]${keyOf().publicExtendedKey}/<0;1>/*)`,
+        seed,
+      );
+      // The sync service derived the wallet's address and one more for the other account's import, and synced them.
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "descriptor_id" = $1, "chain" = 0, "derivation_index" = 0 WHERE "address" = $2`,
+        [registered.descriptorId, addressOf(0)],
+      );
+      await owner.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index")
+         VALUES ($1, $2, $3, 0, 1)`,
+        [REGTEST, addressOf(1), registered.descriptorId],
+      );
+      await owner.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+         VALUES ($1, $2, $3, 1000, 0, 100)`,
+        [REGTEST, addressOf(0), 'f5'.repeat(32)],
+      );
+      await syncPass();
+      expect((await service.list(ACCOUNT)).items[1]).toMatchObject({ id: wallet.id, syncState: 'synced' });
+      await service.remove(OTHER, seed);
+      // The import's own address goes with its descriptor; the wallet's address stays watched with its history.
+      expect(
+        await owner.query(
+          `SELECT "address", "descriptor_id", "chain", "derivation_index", "status" FROM "btc_watched_address"`,
+        ),
+      ).toEqual([
+        { address: addressOf(0), descriptor_id: null, chain: null, derivation_index: null, status: 'synced' },
+      ]);
+      expect(await owner.query(`SELECT "address" FROM "btc_address_transaction"`)).toEqual([{ address: addressOf(0) }]);
+      expect((await service.list(ACCOUNT)).items[1]).toMatchObject({
+        id: wallet.id,
+        syncState: 'synced',
+        addresses: [expect.objectContaining({ address: addressOf(0), syncing: false })],
+      });
+    });
+
     it('refuses the removal of a private-key wallet while one of its payments is live', async () => {
       const key = await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(10, COMPRESSED_G));
       await owner.query(
@@ -872,6 +931,73 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(await asRole(SYNC_ROLE, `SELECT * FROM "account_wallet_address"`)).toBe('ok');
       expect(await asRole(SYNC_ROLE, `SELECT * FROM "account_wallet"`)).toContain('permission denied');
       expect(await asRole(API_ROLE, `UPDATE "account_wallet" SET "kind" = 'xpub'`)).toContain('permission denied');
+      // The endpoints may detach a watch row from its descriptor, and change nothing else of it.
+      expect(
+        await asRole(
+          API_ROLE,
+          `UPDATE "btc_watched_address" SET "descriptor_id" = NULL, "chain" = NULL, "derivation_index" = NULL`,
+        ),
+      ).toBe('ok');
+      expect(await asRole(API_ROLE, `UPDATE "btc_watched_address" SET "status" = 'synced'`)).toContain(
+        'permission denied',
+      );
+    });
+
+    it('adds and removes only private-key in the check of the purposes, before and after the wallet seed', async () => {
+      const migration = new WalletManagement1798810000000();
+      const runner = owner.createQueryRunner();
+      const check = async (): Promise<{ name: string; definition: string }> => {
+        const rows = await owner.query(
+          `SELECT "conname" AS "name", pg_get_constraintdef("oid") AS "definition" FROM "pg_constraint"
+           WHERE "conrelid" = '"encrypted_secret"'::regclass AND "contype" = 'c' AND "conname" LIKE '%purpose%'`,
+        );
+        expect(rows).toHaveLength(1);
+        return rows[0];
+      };
+      const purposes = (definition: string) => [...definition.matchAll(/'([^']*)'/g)].map((match) => match[1]).sort();
+      const replace = async (name: string, list: string) => {
+        await owner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT IF EXISTS "encrypted_secret_purpose_check"`);
+        await owner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT IF EXISTS "CHK_encrypted_secret_purpose"`);
+        await owner.query(`ALTER TABLE "encrypted_secret" ADD CONSTRAINT "${name}" CHECK ("purpose" IN (${list}))`);
+      };
+      try {
+        // Without the wallet seed, the rollback restores the first check; a second one finds nothing to remove.
+        await migration.down(runner);
+        let now = await check();
+        expect([now.name, purposes(now.definition)]).toEqual(['encrypted_secret_purpose_check', ['imported-seed']]);
+        await migration.down(runner);
+        expect(await check()).toEqual(now);
+        // The wallet seed ran in between, as its migration leaves the check: private-key joins its purposes and leaves
+        // them again.
+        await replace('CHK_encrypted_secret_purpose', `'imported-seed', 'wallet-seed'`);
+        await migration.up(runner);
+        now = await check();
+        expect([now.name, purposes(now.definition)]).toEqual([
+          'CHK_encrypted_secret_purpose',
+          ['imported-seed', 'private-key', 'wallet-seed'],
+        ]);
+        await migration.down(runner);
+        now = await check();
+        expect([now.name, purposes(now.definition)]).toEqual([
+          'CHK_encrypted_secret_purpose',
+          ['imported-seed', 'wallet-seed'],
+        ]);
+        // A check that allows private-key already stays as it is.
+        await replace('CHK_encrypted_secret_purpose', `'imported-seed', 'private-key', 'wallet-seed'`);
+        const before = await check();
+        await migration.up(runner);
+        expect(await check()).toEqual(before);
+        // Without a check of the purposes the migration stops before it changes anything.
+        await migration.down(runner);
+        await owner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT "CHK_encrypted_secret_purpose"`);
+        await expect(migration.up(runner)).rejects.toThrow('expected one check of encrypted_secret.purpose, found 0');
+        expect(await owner.query(`SELECT to_regclass('account_wallet') AS t`)).toEqual([{ t: null }]);
+      } finally {
+        await replace('encrypted_secret_purpose_check', `'imported-seed'`);
+        await migration.up(runner);
+        await runner.release();
+      }
+      expect(purposes((await check()).definition)).toEqual(['imported-seed', 'private-key']);
     });
 
     it('refuses a rollback that would lose a private key, and rolls back and up again otherwise', async () => {

@@ -132,11 +132,45 @@ describe('secrets in a request', () => {
     expect(looksLikeSecret(words.map((word, n) => `${n + 1})${word}`).join(';'))).toBe(true);
     expect(findSecret({ phrase: words })).toBe(true);
     expect(findSecret({ phrase: words.map((word) => ` ${word} `) })).toBe(true);
-    // Fewer words, other entries, or more than 24 are no mnemonic list.
+    // Fewer words, or a list whose run of words other entries break, are no mnemonic.
     expect(findSecret({ phrase: words.slice(1) })).toBe(false);
     expect(findSecret({ addresses: [...words.slice(1), 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4'] })).toBe(false);
-    expect(findSecret({ list: [...words, ...words, 'x'] })).toBe(false);
     expect(findSecret({ list: [1, ...words.slice(1)] })).toBe(false);
+    expect(findSecret({ list: [...words.slice(0, 6), { n: 1 }, ...words.slice(6)] })).toBe(false);
+    expect(findSecret({ list: [...words.slice(0, 6), 'x1y', ...words.slice(6)] })).toBe(false);
+  });
+
+  it('finds a mnemonic with any separator, a label, more words, or numbered list entries', () => {
+    const words = MNEMONIC.split(' ');
+    for (const separator of ['-', '_', '.', '/', '|']) {
+      expect(looksLikeSecret(words.join(separator))).toBe(true);
+    }
+    expect(looksLikeSecret(`Seed phrase: ${words.join(' ')}`)).toBe(true);
+    expect(looksLikeSecret([...words, ...words, 'zoo'].join(' '))).toBe(true);
+    expect(looksLikeSecret(words.map((word, n) => `${n + 1}${word}`).join(' '))).toBe(true);
+    expect(findSecret({ list: [...words, ...words, 'x'] })).toBe(true);
+    expect(findSecret({ phrase: words.map((word, n) => `${n + 1}. ${word}`) })).toBe(true);
+    expect(findSecret({ phrase: words.map((word, n) => `${n + 1} ${word}`) })).toBe(true);
+    expect(findSecret({ phrase: words.map((word) => `${word},`) })).toBe(true);
+    expect(findSecret({ phrase: [...words.slice(0, -1), `${words[words.length - 1]}.`] })).toBe(true);
+    expect(findSecret({ phrase: [words.slice(0, 6).join(' '), words.slice(6).join(' ')] })).toBe(true);
+    expect(findSecret({ phrase: Object.fromEntries(words.map((word, n) => [String(n + 1), word])) })).toBe(true);
+    // The texts of a body without a mnemonic stay accepted: script types, descriptors, many addresses.
+    expect(looksLikeSecret('sh-wpkh')).toBe(false);
+    expect(looksLikeSecret(`wpkh([01020304/84h/0h/0h]${master('x').publicExtendedKey}/<0;1>/*)`)).toBe(false);
+    expect(
+      findSecret({
+        blockchain: 'Bitcoin',
+        addresses: Array.from({ length: 50 }, () => 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4'),
+      }),
+    ).toBe(false);
+    // Device ciphertexts of every size up to 300 bytes.
+    for (let size = 1; size <= 300; size++) {
+      const bytes = Buffer.concat(
+        Array.from({ length: Math.ceil(size / 32) }, (_v, n) => createHash('sha256').update(`${size}/${n}`).digest()),
+      ).subarray(0, size);
+      expect(findSecret({ ciphertext: bytes.toString('base64url') })).toBe(false);
+    }
   });
 
   it('finds a mnemonic in NFKD, with its accents and dakuten as combining marks', () => {

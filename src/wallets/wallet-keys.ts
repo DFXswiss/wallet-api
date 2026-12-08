@@ -68,12 +68,16 @@ function isPrivateKeyText(text: string): boolean {
   return bytes.length === EXTENDED_KEY_BYTES && bytes[45] === 0x00;
 }
 
+/** Words in a row that count as a mnemonic: the shortest BIP-39 mnemonic has 12. */
+const MIN_MNEMONIC_WORDS = 12;
+/** What separates the pieces of a text: anything but letters, combining marks, and digits. */
+const PIECE_SEPARATOR = /[^\p{L}\p{M}\p{Nd}]+/u;
+/** List numbering in front of a word (`1.abandon`, `2)ability`, `3abandon`). */
+const LEADING_DIGITS = /^\p{Nd}+/u;
 /**
- * 12 to 24 words of letters, separated by single spaces: a BIP-39 mnemonic or anything that looks like one. Combining
- * marks belong to a word, so a mnemonic in NFKD (the form BIP-39 prescribes, with accents and dakuten as marks) counts.
+ * One word of letters. Combining marks belong to a word, so a mnemonic in NFKD (the form BIP-39 prescribes, with
+ * accents and dakuten as marks) counts.
  */
-const WORDS_PATTERN = /^[\p{L}\p{M}]+(?: [\p{L}\p{M}]+){11,23}$/u;
-/** One word of letters and marks, an entry of a mnemonic sent as a list. */
 const WORD_PATTERN = /^[\p{L}\p{M}]+$/u;
 /** 32 bytes in hex: a raw private key (a public key has 33 or 65). */
 const RAW_PRIVATE_KEY_PATTERN = /^(?:0x)?[0-9a-fA-F]{64}$/;
@@ -122,29 +126,43 @@ function containsPrivateKey(text: string, budget: ScanBudget): boolean {
 }
 
 /**
- * Whether a text with word separators (white space, commas, semicolons) holds 12 to 24 words of letters once list
- * numbering (`1.`, `2)`) and punctuation are dropped. A base64url ciphertext has no such separator.
+ * Whether the texts hold {@link MIN_MNEMONIC_WORDS} or more words of letters in a row: a BIP-39 mnemonic or anything
+ * that looks like one, whatever separates its words (white space, commas, hyphens, underscores, full stops, list
+ * numbering) and whatever stands before or after it (a label, more words). The run goes on from one text to the next,
+ * so a mnemonic split over the entries of a list is found; `null` (an entry that is no text) ends it, and so does a
+ * piece with a digit after its first letter. Pure numbers (list numbering) are skipped. A base64url ciphertext would
+ * need eleven separators between twelve pieces of letters only to look like one.
  */
-function looksLikeMnemonic(text: string): boolean {
-  if (!/[\s,;]/.test(text)) {
-    return false;
+function containsMnemonic(texts: readonly (string | null)[]): boolean {
+  let run = 0;
+  for (const text of texts) {
+    if (text === null) {
+      run = 0;
+      continue;
+    }
+    for (const piece of text.split(PIECE_SEPARATOR)) {
+      const word = piece.replace(LEADING_DIGITS, '');
+      if (word === '') {
+        continue;
+      }
+      run = WORD_PATTERN.test(word) ? run + 1 : 0;
+      if (run >= MIN_MNEMONIC_WORDS) {
+        return true;
+      }
+    }
   }
-  const words = text
-    .replace(/\d+[.)]?/g, ' ')
-    .replace(/[^\p{L}\p{M}]+/gu, ' ')
-    .trim();
-  return WORDS_PATTERN.test(words);
+  return false;
 }
 
 /**
- * Whether a text is or looks like a secret: a mnemonic (12 to 24 words, also with punctuation or numbering), 32 bytes in
- * hex (a raw private key), or a text that contains a WIF private key or a private extended key (`xprv`, `tprv`, ...),
- * alone or inside an origin (`[fingerprint/84'/0'/0']xprv...`), a descriptor (`wpkh(xprv.../<0;1>/*)`), or any other
- * text.
+ * Whether a text is or looks like a secret: a mnemonic (12 or more words in a row, also with punctuation, numbering,
+ * other separators, or a label), 32 bytes in hex (a raw private key), or a text that contains a WIF private key or a
+ * private extended key (`xprv`, `tprv`, ...), alone or inside an origin (`[fingerprint/84'/0'/0']xprv...`), a
+ * descriptor (`wpkh(xprv.../<0;1>/*)`), or any other text.
  */
 export function looksLikeSecret(text: string, budget: ScanBudget = { decodes: MAX_KEY_DECODES }): boolean {
   const trimmed = text.trim();
-  return looksLikeMnemonic(trimmed) || RAW_PRIVATE_KEY_PATTERN.test(trimmed) || containsPrivateKey(trimmed, budget);
+  return containsMnemonic([trimmed]) || RAW_PRIVATE_KEY_PATTERN.test(trimmed) || containsPrivateKey(trimmed, budget);
 }
 
 /** Depth of the request body walked by {@link findSecret}; deeper values are refused as well. */
@@ -187,9 +205,10 @@ function isSecretFieldName(key: string): boolean {
  * Whether `value` carries a secret: a string (key or value, at any depth) that is or looks like one
  * ({@link looksLikeSecret}), or a field named like one (`password`, `mnemonic`, `privateKey`, ...). Nothing is
  * skipped: the device's ciphertexts are base64url, which has no white space and no base58check checksum, so they never
- * look like a secret by chance (a 64-character one could only if all its characters were hex digits). A list of 12 to
- * 24 single words is a mnemonic. A body nested deeper than {@link MAX_SECRET_SCAN_DEPTH}, or one that needs more than
- * {@link MAX_KEY_DECODES} decodes, counts as one.
+ * look like a secret by chance (a 64-character one could only if all its characters were hex digits). The text entries
+ * of a list, or the text values of an object (`{ "1": "abandon", ... }`), are also read in a row: 12 or more words
+ * there, one or several per entry, are a mnemonic. A body nested deeper than {@link MAX_SECRET_SCAN_DEPTH}, or one
+ * that needs more than {@link MAX_KEY_DECODES} decodes, counts as one.
  */
 export function findSecret(value: unknown, depth = 0, budget: ScanBudget = { decodes: MAX_KEY_DECODES }): boolean {
   if (typeof value === 'string') {
@@ -201,12 +220,8 @@ export function findSecret(value: unknown, depth = 0, budget: ScanBudget = { dec
   if (depth >= MAX_SECRET_SCAN_DEPTH) {
     return true;
   }
-  if (
-    Array.isArray(value) &&
-    value.length >= 12 &&
-    value.length <= 24 &&
-    value.every((entry) => typeof entry === 'string' && WORD_PATTERN.test(entry.trim()))
-  ) {
+  const entries: unknown[] = Array.isArray(value) ? value : Object.values(value);
+  if (containsMnemonic(entries.map((entry) => (typeof entry === 'string' ? entry : null)))) {
     return true;
   }
   return Object.entries(value).some(
