@@ -59,6 +59,9 @@ const SPARK_RECEIVE = '00000000-0000-4000-8000-0000000005b1';
 const SPARK_SEND = '00000000-0000-4000-8000-0000000005c1';
 const SPARK_REFUSED_SEND = '00000000-0000-4000-8000-0000000005c2';
 
+/** The transaction the receipt case renders: the stored previous transaction of storeSyncedChain, paying RECEIVE. */
+const RECEIPT_TXID = spendableUtxo(100_000, 'f').txid;
+
 /** A regtest account key (tpub) for the descriptor case, from a fixed seed. */
 const DESCRIPTOR_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 1), { private: 0x04358394, public: 0x043587cf }).derive(
   "m/84'/1'/0'",
@@ -285,6 +288,16 @@ function cases(context: Context): Case[] {
       path: `${bitcoin}/submit`,
       session: true,
       json: context.submitBody(),
+    },
+    {
+      route: `POST ${bitcoinRoute}/prepare/:prepareId/cancel`,
+      label: 'cancel a prepared payment',
+      // A prepared payment this account never made: the logic ran and found none.
+      status: 404,
+      code: 'PrepareNotFound',
+      method: 'POST',
+      path: `${bitcoin}/prepare/00000000-0000-4000-8000-00000000c0de/cancel`,
+      session: true,
     },
     {
       route: `POST ${bitcoinRoute}/balance-history`,
@@ -539,6 +552,20 @@ function cases(context: Context): Case[] {
       path: `/v1/wallet/ens/name?address=0x${'ab'.repeat(20)}`,
     },
 
+    // The central registry of networks and assets (feature assetList, switched on for this test).
+    { route: 'GET /v1/wallet/assets', label: 'asset list', status: 200, method: 'GET', path: '/v1/wallet/assets' },
+
+    // PDF receipt of a chain transaction (wallet feature `chainReceipts`, switched on for this test): a confirmed transaction of
+    // RECEIVE (storeReceiptTransaction), rendered in the process.
+    {
+      route: `GET ${bitcoinRoute}/transactions/:txid/receipt`,
+      label: 'PDF receipt of a chain transaction',
+      status: 200,
+      method: 'GET',
+      path: `${bitcoin}/transactions/${RECEIPT_TXID}/receipt?currency=chf&language=de`,
+      session: true,
+    },
+
     // The pre-computed portfolio (feature portfolioHistory, switched on for this test), answered from the stored series.
     {
       route: 'GET /v1/wallet/portfolio',
@@ -655,6 +682,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     await storeSyncedChain(dataSource);
     submitBody = await storeSignedPayment(dataSource);
     await storeSparkRows(dataSource);
+    await storeReceiptTransaction(dataSource);
     await registerPasskey(signer);
     revokerToken = await registerPasskey(revoked);
     guard.take();
@@ -914,6 +942,15 @@ async function storeSignedPayment(dataSource: DataSource): Promise<unknown> {
     ],
   );
   return { prepareId: row.id, transactionHex: signedHex({ psbt: unsigned.psbt, inputs }) };
+}
+
+/** The wallet's row of RECEIPT_TXID: RECEIVE (requested by the test account and synced since) received in it. */
+async function storeReceiptTransaction(dataSource: DataSource): Promise<void> {
+  await dataSource.query(
+    `INSERT INTO btc_address_transaction (blockchain, address, txid, received, sent, block_height)
+     VALUES ('BitcoinRegtest', $1, $2, 100000, 0, 100)`,
+    [RECEIVE, RECEIPT_TXID],
+  );
 }
 
 describe('the route list of the endpoint test', () => {

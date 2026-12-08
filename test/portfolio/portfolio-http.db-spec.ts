@@ -16,6 +16,7 @@ import { portfolioJob } from '../../src/sync/portfolio/portfolio.module';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { freshSchema, syncDatabase } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
+import { featuresWith } from '../wallet-features.fixtures';
 
 const A = '00000000-0000-4000-8000-0000000000e1';
 const B = '00000000-0000-4000-8000-0000000000e2';
@@ -44,7 +45,8 @@ describe('portfolio routes over HTTP', () => {
         WalletFeatureGuard,
         SessionGuard,
         { provide: DataSource, useValue: source },
-        { provide: WalletFeatures, useValue: new WalletFeatures({ portfolioHistory }) },
+        // Every other feature on, so only the switch of the portfolio decides.
+        { provide: WalletFeatures, useValue: featuresWith({ portfolioHistory }) },
         {
           provide: SessionAccountService,
           useValue: { requireAccountId: async (token: string) => token },

@@ -18,6 +18,7 @@ const migrations = [
   'src/migrations/1798720000000-PasskeyCeremonyBegin.ts',
   'src/migrations/1798730000000-EncryptedSecret.ts',
   'src/migrations/1798740000000-WalletSession.ts',
+  'src/migrations/1798741200000-AssetRegistry.ts',
   'src/migrations/1798800000000-PortfolioHistory.ts',
 ];
 const files = [
@@ -84,6 +85,9 @@ describe('wallet schema safety', () => {
       'encrypted_secret_slot',
       'passkey_ceremony_begin',
       'wallet_session',
+      'wallet_network',
+      'wallet_asset',
+      'wallet_registry_state',
       'portfolio_account',
       'portfolio_holding',
       'portfolio_point',

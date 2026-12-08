@@ -15,6 +15,8 @@ export const DevEnvironment: EnvironmentConfig = {
   },
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
   walletFeatures: {
+    assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
+    chainReceipts: true, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
     portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
   },
 };
