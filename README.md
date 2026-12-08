@@ -174,8 +174,9 @@ with the same answer, as named below.
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
 - `hardwareWallets`: `bip32Derivation: true` of `POST /v1/wallet/bitcoin/:blockchain/prepare` (section "Hardware
-  wallets"). While it is off, `bip32Derivation: true` answers 403 `WalletFeatureDisabled` after the session check and
-  the JSON type check, before any other check or database read; a prepare without it, or with `false`, is the same as
+  wallets"). While it is off, `bip32Derivation: true` answers 403 `WalletFeatureDisabled` after the family check, the
+  session check, the JSON type check, and the prepare budget (429 `PrepareRateLimited`), before every check of the
+  payment and before any database read of it; a prepare without it, or with `false`, is the same as
   before the feature.
 
 ## Assets
@@ -792,8 +793,9 @@ Request:
 - `allowOwnDestination` (default `false`): allow a destination that is one of `addresses` or `changeAddress`.
 - `bip32Derivation` (default `false`): for a hardware wallet, add the BIP-32 derivation of every input and of the change
   output to the PSBT (section "Hardware wallets"). Feature `hardwareWallets`: while it is off, `true` answers 403
-  `WalletFeatureDisabled` before every check below and before any database read (the request still uses the prepare
-  budget).
+  `WalletFeatureDisabled` before every check below and before any database read of the payment; the family check, the
+  session check, the JSON type check, and the prepare budget come first (a request without budget answers 429
+  `PrepareRateLimited`, and a refused request still uses the budget).
 
 Selection is deterministic largest-first. UTXOs worth no more than the cost of spending them (68 vB times the fee rate)
 are left out and counted in `uneconomicalUtxos`; zero-value UTXOs always are. Change is created only when it is at least 294 sats; a smaller
