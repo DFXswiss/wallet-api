@@ -1075,6 +1075,10 @@ Session required.
   `syncedAt` null and no balances; `ok` once synced, `stale` once the last sync is older than five minutes, with the
   last synced amounts. Each balance carries its own `state` (`ok` or `stale`) and `syncedAt`.
 
+The time of the last sync of a linked account (`lastSyncAt` of the link routes of the DFX history), its last attempt,
+and the short code of its last failure come from `fiat_sync_state` only (`FiatStore.syncState`); the link
+(`dfx_link`) carries no sync time.
+
 ### In the portfolio and the history
 
 The fiat balances are holdings of the pre-computed portfolio with the source `fiat` and the assets `fiat:EUR` and

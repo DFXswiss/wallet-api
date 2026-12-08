@@ -46,6 +46,29 @@ export class FiatStore {
     };
   }
 
+  /**
+   * The sync state of the linked account, from `fiat_sync_state` only (the link itself carries no sync time):
+   * `lastSyncAt` is the last successful sync, `lastAttemptAt` the last try, `lastError` the short code of the last
+   * failure (null after a success). All null before the sync service first looked at the account. For `lastSyncAt` of
+   * `GET /v1/wallet/dfx-link`.
+   */
+  async syncState(
+    walletAccountId: string,
+  ): Promise<{ lastSyncAt: Date | null; lastAttemptAt: Date | null; lastError: string | null }> {
+    const [row]: { synced_at: Date | null; attempted_at: Date; error: string | null }[] = await this.dataSource.query(
+      `SELECT "synced_at", "attempted_at", "error" FROM "fiat_sync_state" WHERE "wallet_account_id" = $1`,
+      [walletAccountId],
+    );
+    if (!row) {
+      return { lastSyncAt: null, lastAttemptAt: null, lastError: null };
+    }
+    return {
+      lastSyncAt: row.synced_at === null ? null : new Date(row.synced_at),
+      lastAttemptAt: new Date(row.attempted_at),
+      lastError: row.error,
+    };
+  }
+
   /** The stored movements of the account's fiat balances, oldest first: the input of the fiat history entries. */
   async movements(walletAccountId: string): Promise<StoredFiatMovement[]> {
     const rows: {

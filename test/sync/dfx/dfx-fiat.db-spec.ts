@@ -161,6 +161,7 @@ describe('fiat balances in the database', () => {
       const store = new FiatStore(runner);
       expect(await store.account(B)).toEqual({ link: { state: 'failing', syncedAt: null }, balances: [] });
       expect(await store.movements(B)).toEqual([]);
+      expect(await store.syncState(B)).toEqual({ lastSyncAt: null, lastAttemptAt: null, lastError: null });
     } finally {
       await runner.rollbackTransaction();
       await runner.release();
@@ -360,6 +361,10 @@ describe('fiat balances in the database', () => {
       { wallet_account_id: A, synced_at: now, error: null },
       { wallet_account_id: B, synced_at: null, error: 'unauthorized' },
     ]);
+    // lastSyncAt of the link comes from fiat_sync_state only.
+    const fiatStore = new FiatStore(source);
+    expect(await fiatStore.syncState(A)).toEqual({ lastSyncAt: now, lastAttemptAt: now, lastError: null });
+    expect(await fiatStore.syncState(B)).toEqual({ lastSyncAt: null, lastAttemptAt: now, lastError: 'unauthorized' });
 
     const down = {
       balances: jest.fn(async () => {
