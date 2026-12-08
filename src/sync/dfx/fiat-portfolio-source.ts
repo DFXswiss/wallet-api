@@ -47,13 +47,13 @@ export async function fiatHoldings(db: Queryable, walletAccountId: string, now: 
     return [];
   }
   const balances = await db.query<{ currency: string; value: string; source_updated_at: Date }>(
-    `SELECT "currency", (("available" + "reserved") * 100)::bigint::text AS "value", "source_updated_at"
+    `SELECT "currency", trunc(("available" + "reserved") * 100)::text AS "value", "source_updated_at"
      FROM "fiat_balance" WHERE "wallet_account_id" = $1`,
     [walletAccountId],
   );
   const movements = await db.query<{ currency: string; time: string; amount: string }>(
     `SELECT "currency", extract(epoch FROM "created")::bigint::text AS "time",
-       (("available_delta" + "reserved_delta") * 100)::bigint::text AS "amount"
+       trunc(("available_delta" + "reserved_delta") * 100)::text AS "amount"
      FROM "fiat_balance_movement" WHERE "wallet_account_id" = $1 AND "available_delta" + "reserved_delta" <> 0
      ORDER BY "created", "id"`,
     [walletAccountId],

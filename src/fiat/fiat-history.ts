@@ -54,6 +54,9 @@ const STATE: Readonly<Record<FiatMovementType, FiatHistoryEntry['state']>> = {
   PayoutReturned: 'returned',
 };
 
+/** The movements that move the money of an order out of the balance: a settled buy, a sent payout. */
+const SETTLING: ReadonlySet<FiatMovementType> = new Set<FiatMovementType>(['BuySettled', 'PayoutSent']);
+
 const DIRECTION: Readonly<Record<FiatEntryType, 'in' | 'out'>> = {
   FiatDeposit: 'in',
   FiatBuy: 'out',
@@ -67,6 +70,10 @@ const absolute = (value: bigint) => (value < 0n ? -value : value);
  * The fiat entries of the merged DFX history, newest first. The movements of one order (`orderId`) and type of entry
  * are one entry: a buy from the balance is reserved, then settled or released; a payout is reserved, then sent or
  * returned. A movement without an order is an entry of its own.
+ *
+ * The latest movement decides the state, except that a settled buy stays `completed` when the release of its unused
+ * remainder follows. The fiat leg carries the settled amount once there is one (a partly settled buy shows what was
+ * bought), and the reserved amount while the order is processing or failed.
  *
  * An order that the history already shows as a DFX business transaction (`mergedReferences` holds its order id or
  * transaction uid) keeps that merged entry: its movements make no entry of their own here; the history shows them in
@@ -90,16 +97,20 @@ export function fiatHistoryEntries(
       const first = group[0];
       const last = group[group.length - 1];
       const { type, kind } = ENTRY[first.type];
+      const settled = group.filter((movement) => SETTLING.has(movement.type));
+      const state = settled.length > 0 && last.type === 'BuyReservationReleased' ? STATE.BuySettled : STATE[last.type];
+      const amount =
+        settled.length > 0
+          ? settled.reduce((sum, movement) => sum + absolute(movement.amount), 0n)
+          : absolute(first.amount);
       return {
         id: `fiat:${key}`,
         type,
         kind,
-        state: STATE[last.type],
+        state,
         time: first.created.toISOString(),
         legs: [],
-        fiatLegs: [
-          { currency: first.currency, amount: formatCents(absolute(first.amount)), direction: DIRECTION[type] },
-        ],
+        fiatLegs: [{ currency: first.currency, amount: formatCents(amount), direction: DIRECTION[type] }],
         chainTxIds: [],
         dfxReference: first.orderId ?? first.transactionUid,
         movementIds: group.map((movement) => movement.id),

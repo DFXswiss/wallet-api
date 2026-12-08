@@ -475,6 +475,25 @@ describe('fiat balances in the database', () => {
     expect(chf.data?.ledger).toEqual([{ time: Date.parse('2026-12-07T10:00:00Z') / 1000, amount: 700n }]);
   });
 
+  it('values the largest amount a balance and a movement can hold', async () => {
+    // 18 integer digits and two decimals, the bound of the stored amounts (MAX_FIAT_CENTS), beyond a 64-bit integer.
+    const max = 10n ** 20n - 1n;
+    const api = fakeApi({
+      'cred-a': {
+        balances: balances([max, 0n, 0n]),
+        movements: [mv('big', 'DepositCredited', '2026-12-05T10:00:00Z', max, 0n)],
+      },
+    });
+    const now = t('2026-12-07T10:05:00Z');
+    await fiatBalanceJob(db, api, CONFIG, jest.fn(), new MemoryLogger(), () => now).run();
+    const [eur] = await fiatHoldings(db, A, now.getTime());
+    expect(eur.data).toEqual({
+      balance: max,
+      ledger: [{ time: Date.parse('2026-12-05T10:00:00Z') / 1000, amount: max }],
+      complete: true,
+    });
+  });
+
   it('has no holding without a link or with a revoked one, and unknown holdings before the first sync', async () => {
     expect(await new FiatStore(source).account(A)).toEqual({ link: { state: 'linked', syncedAt: null }, balances: [] });
     expect(await fiatHoldings(db, C, Date.now())).toEqual([]);

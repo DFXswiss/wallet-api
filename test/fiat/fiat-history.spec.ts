@@ -71,6 +71,27 @@ describe('fiat entries of the merged DFX history', () => {
     ]);
   });
 
+  it('shows a partly settled buy as completed with the settled amount, also when its remainder is released', () => {
+    const entries = fiatHistoryEntries(
+      [
+        movement('r', 'BuyReserved', 1, { orderId: 'buy-1', amount: 5_000n }),
+        movement('s', 'BuySettled', 2, { orderId: 'buy-1', amount: -3_000n }),
+        movement('x', 'BuyReservationReleased', 3, { orderId: 'buy-1', amount: 2_000n }),
+        movement('pr', 'PayoutReserved', 4, { orderId: 'pay-1', amount: 4_000n }),
+        movement('ps', 'PayoutSent', 5, { orderId: 'pay-1', amount: -4_000n }),
+        movement('pt', 'PayoutReturned', 6, { orderId: 'pay-1', amount: 4_000n }),
+        movement('fr', 'BuyReserved', 7, { orderId: 'buy-2', amount: 6_000n }),
+        movement('fx', 'BuyReservationReleased', 8, { orderId: 'buy-2', amount: 6_000n }),
+      ],
+      new Set(),
+    );
+    expect(entries.map(({ id, state, fiatLegs }) => [id, state, fiatLegs[0].amount])).toEqual([
+      ['fiat:order:FiatBuy:buy-2', 'failed', '60.00'],
+      ['fiat:order:FiatPayout:pay-1', 'returned', '40.00'],
+      ['fiat:order:FiatBuy:buy-1', 'completed', '30.00'],
+    ]);
+  });
+
   it('answers the amount of a leg without its sign', () => {
     const [entry] = fiatHistoryEntries([movement('p', 'PayoutSent', 1, { amount: -500n })], new Set());
     expect(entry).toMatchObject({

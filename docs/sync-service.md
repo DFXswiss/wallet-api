@@ -490,8 +490,8 @@ logs nothing. While it is on without `SYNC_DFX_API_URL` it has no jobs and warns
   (`{ balances: [{ currency, available, reserved, pending }], updated }`) and
   `GET /v1/fiat-balance/history?currency&from&limit` (an array of `{ id, type, currency, amount, availableDelta,
 reservedDelta, orderId?, transactionUid?, created }`, `type` one of `DepositCredited`, `BuyReserved`,
-  `BuyReservationReleased`, `BuySettled`, `SaleProceedsCredited`, `PayoutReserved`, `PayoutSent`, `PayoutReturned`).
-  GET only, no redirect, 15 s and 1 MiB per answer. Amounts are decimals with at most two places; another answer stores
+  `BuyReservationReleased`, `BuySettled`, `SaleProceedsCredited`, `PayoutReserved`, `PayoutSent`, `PayoutReturned`;
+  oldest first, starting at `from`, which is inclusive: the paging below relies on that order). GET only, no redirect, 15 s and 1 MiB per answer. Amounts are decimals with at most two places; another answer stores
   nothing. Requests carry the credential of one account and nothing of another; errors are stored as short codes,
   never with the credential or an answer.
 - **`dfx.fiat-balances`** (`SYNC_DFX_FIAT_INTERVAL_SECONDS`, 60 s): per run at most `SYNC_DFX_FIAT_BATCH` (50) linked
