@@ -590,20 +590,22 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       ).rejects.toThrow('disk full');
     });
 
-    it('refuses a private key whose address the passkey wallet or an imported seed holds already', async () => {
+    it('imports a private key again after its wallet spent and was deleted', async () => {
       const keyAddress = publicKeyAddresses(NETWORK, COMPRESSED_G)[0].address;
-      // Owned by the account through a signed spend.
-      await owner.query(`INSERT INTO "btc_watched_address" ("blockchain", "address") VALUES ($1, $2)`, [
-        REGTEST,
-        keyAddress,
-      ]);
+      const first = await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(17, COMPRESSED_G));
+      // Its spend was submitted: the account owns the address for good (`btc_address_owner` is never deleted).
       await owner.query(
         `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id") VALUES ($1, $2, $3)`,
         [REGTEST, keyAddress, ACCOUNT],
       );
-      expect(await failure(service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(13, COMPRESSED_G)))).toBe(
-        '409 AddressInOtherWallet',
-      );
+      await service.remove(ACCOUNT, first.id);
+      const again = await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(18, COMPRESSED_G));
+      expect(again).toMatchObject({ kind: 'private-key', spendableScriptTypes: ['wpkh'] });
+      expect(again.addresses.map((row) => row.address)).toContain(keyAddress);
+    });
+
+    it('refuses a private key whose address the passkey wallet or an imported seed derives', async () => {
+      const keyAddress = publicKeyAddresses(NETWORK, COMPRESSED_G)[0].address;
       // Another account owns nothing of it.
       await service.createPrivateKeyWallet(
         OTHER,
@@ -831,6 +833,45 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       );
       return { wallet, seed, descriptorId: registered.descriptorId, addressOf };
     };
+
+    it("keeps a fixed address visible when the account's own imported seed that derived it is deleted", async () => {
+      const keyOf = () => accountKey('t', "m/84'/1'/7'");
+      const address = btc.p2wpkh(keyOf().deriveChild(0).deriveChild(0).publicKey as Uint8Array, REGTEST_PARAMS)
+        .address as string;
+      const seed = uuid('f', 7);
+      await secrets.create(
+        ACCOUNT,
+        'imported-seed',
+        seed,
+        parsePayload(payload()),
+        parseSlots([slot({ id: uuid('e', 97) })]),
+        20,
+      );
+      const registered = await chain.registerDescriptor(
+        ACCOUNT,
+        REGTEST,
+        `wpkh([${fingerprint()}/84h/1h/7h]${keyOf().publicExtendedKey}/<0;1>/*)`,
+        seed,
+      );
+      await owner.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index",
+           "status", "synced_at") VALUES ($1, $2, $3, 0, 0, 'synced', now() - interval '1 hour')`,
+        [REGTEST, address, registered.descriptorId],
+      );
+      // The account's own descriptor derives the address, so the address wallet requests nothing for it.
+      const wallet = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [address] });
+      expect(wallet).toMatchObject({ syncState: 'synced' });
+      expect(await owner.query(`SELECT count(*)::int AS "n" FROM "btc_address_request"`)).toEqual([{ n: 0 }]);
+      await service.remove(ACCOUNT, seed);
+      // The delete requests it for the account as of its last sync: still synced, and kept like every fixed address.
+      expect((await service.list(ACCOUNT)).items.find((item) => item.id === wallet.id)).toMatchObject({
+        syncState: 'synced',
+        addresses: [expect.objectContaining({ address, syncing: false })],
+      });
+      expect(await owner.query(`SELECT "wallet_account_id", "address" FROM "btc_address_request"`)).toEqual([
+        { wallet_account_id: ACCOUNT, address },
+      ]);
+    });
 
     it('waits for a wallet write in progress and keeps the fixed address it adds', async () => {
       const { seed, descriptorId, addressOf } = await importOfOther(false);

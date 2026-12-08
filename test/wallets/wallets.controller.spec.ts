@@ -1,7 +1,10 @@
 import { Body, Controller, INestApplication, Param, Post, UseGuards } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { AuthenticatedRequest } from '../../src/auth/session.guard';
+import { SessionAccountService } from '../../src/auth/session-account.service';
+import { AuthenticatedRequest, SessionGuard } from '../../src/auth/session.guard';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
+import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
+import { WalletFeatures } from '../../src/config/wallet-features';
 import { PlaintextSecretGuard } from '../../src/wallets/plaintext-secret.guard';
 import { WalletsController } from '../../src/wallets/wallets.controller';
 import {
@@ -94,6 +97,115 @@ describe('wallet routes', () => {
   it('declares the module with its controller', () => {
     expect(Reflect.getMetadata('controllers', WalletsModule)).toEqual([WalletsController]);
   });
+});
+
+describe('the wallet routes over HTTP: feature switch, session, and plaintext check in this order', () => {
+  const ID = '00000000-0000-4000-8000-000000000001';
+  const SLOT = '00000000-0000-4000-8000-000000000002';
+  const service = {
+    list: jest.fn(async () => ({ items: [] })),
+    createAddressWallet: jest.fn(async () => ({ id: 'a' })),
+    createXpubWallet: jest.fn(async () => ({ id: 'x' })),
+    createPrivateKeyWallet: jest.fn(async () => ({ id: 'k' })),
+    addSlot: jest.fn(async () => ({ id: 's' })),
+    removeSlot: jest.fn(async () => undefined),
+    remove: jest.fn(async () => undefined),
+  };
+  const accounts = { requireAccountId: jest.fn(async () => ACCOUNT) };
+  /** Every route of the controller with a body without secrets. */
+  const ROUTES: [string, string, Record<string, unknown> | undefined][] = [
+    ['GET', '', undefined],
+    ['POST', '/addresses', { blockchain: 'Bitcoin', addresses: ['bc1q'] }],
+    ['POST', '/xpub', { blockchain: 'Bitcoin', extendedKey: 'xpub' }],
+    ['POST', '/private-key', { id: ID, blockchain: 'Bitcoin', publicKey: '02' }],
+    ['POST', `/${ID}/slots`, { id: SLOT }],
+    ['POST', `/${ID}/slots/${SLOT}/delete`, {}],
+    ['POST', `/${ID}/delete`, {}],
+  ];
+
+  let app: INestApplication | undefined;
+  let baseUrl: string;
+
+  async function start(walletManagement: boolean) {
+    await app?.close();
+    const moduleRef = await Test.createTestingModule({
+      controllers: [WalletsController],
+      providers: [
+        WalletFeatureGuard,
+        SessionGuard,
+        PlaintextSecretGuard,
+        WalletsLimiter,
+        { provide: WalletFeatures, useValue: new WalletFeatures({ walletManagement }) },
+        { provide: SessionAccountService, useValue: accounts },
+        { provide: WalletsService, useValue: service },
+      ],
+    }).compile();
+    app = moduleRef.createNestApplication({ logger: false });
+    app.setGlobalPrefix('v1');
+    app.useGlobalFilters(new WalletExceptionFilter());
+    await app.listen(0, '127.0.0.1');
+    baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
+  }
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  const call = async (method: string, path: string, body: unknown, session: boolean) => {
+    const response = await fetch(`${baseUrl}/v1/wallet/wallets${path}`, {
+      method,
+      headers: {
+        'content-type': 'application/json',
+        ...(session ? { authorization: 'Bearer good-token' } : {}),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await response.text();
+    return { status: response.status, code: text ? JSON.parse(text).code : undefined };
+  };
+
+  const untouched = () => {
+    expect(accounts.requireAccountId).not.toHaveBeenCalled();
+    for (const method of Object.values(service)) {
+      expect(method).not.toHaveBeenCalled();
+    }
+  };
+
+  it.each(ROUTES)(
+    'answers %s %s with 403 WalletFeatureDisabled while the feature is off, before the session and the secret check',
+    async (method, path, body) => {
+      await start(false);
+      expect(await call(method, path, body, false)).toEqual({ status: 403, code: 'WalletFeatureDisabled' });
+      expect(await call(method, path, body, true)).toEqual({ status: 403, code: 'WalletFeatureDisabled' });
+      if (body !== undefined) {
+        const secret = { ...body, publicKey: WIF_MAIN };
+        expect(await call(method, path, secret, false)).toEqual({ status: 403, code: 'WalletFeatureDisabled' });
+      }
+      untouched();
+    },
+  );
+
+  it.each(ROUTES)(
+    'answers %s %s with 401 before the secret check, then 400 for a secret, while the feature is on',
+    async (method, path, body) => {
+      await start(true);
+      expect(await call(method, path, body, false)).toEqual({ status: 401, code: 'SessionRequired' });
+      if (body !== undefined) {
+        const secret = { ...body, publicKey: WIF_MAIN };
+        expect(await call(method, path, secret, false)).toEqual({ status: 401, code: 'SessionRequired' });
+        untouched();
+        expect(await call(method, path, secret, true)).toEqual({ status: 400, code: 'PlaintextSecretRefused' });
+        expect(Object.values(service).every((route) => route.mock.calls.length === 0)).toBe(true);
+      }
+      const answer = await call(method, path, body, true);
+      expect(answer.status).toBeLessThan(300);
+      expect(Object.values(service).filter((route) => route.mock.calls.length > 0)).toHaveLength(1);
+    },
+  );
 });
 
 describe('PlaintextSecretGuard over HTTP', () => {

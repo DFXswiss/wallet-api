@@ -90,8 +90,9 @@ slow job faster instead of raising its `timeout-minutes`.
   [docs/architecture-rule.md](docs/architecture-rule.md)).
 - `npm run test:sync` passes (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
-  database, of the price routes, and of the encrypted secrets (imported seeds), among them the grants of the two
-  database roles, and 100 % coverage of their modules.
+  database, of the price routes, of the encrypted secrets (imported seeds), of the wallets of an account, and of the
+  feature switches and their guard, among them the grants of the two database roles, and 100 % coverage of their
+  modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
 

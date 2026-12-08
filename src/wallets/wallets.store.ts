@@ -179,8 +179,11 @@ export class WalletsStore {
    * Inserts the wallet row and its fixed addresses and asks the sync service to watch them, in `manager` (the caller's
    * transaction). Refuses (`Refused`) an address another wallet of the account holds already, and an account whose
    * requests would pass `cap` or the waiting-request cap (`requestWatchedAddresses`). A private-key wallet is also
-   * refused an address the passkey wallet or an imported seed of the account holds (derived by the account's own
-   * descriptor, or owned by the account through a signed spend): it would split one wallet's coins into two.
+   * refused an address the account's own descriptor derives (the passkey wallet or an imported seed): it would split
+   * one wallet's coins into two. An earlier signed spend of the account from the address (`btc_address_owner`, which is
+   * never deleted) does not refuse it: it proves only that the account holds the key, also when the spend was the
+   * private-key wallet's own before it was deleted, and such an address spends for the private-key wallet
+   * (`spendWallet`).
    */
   private async insertFixed(
     manager: EntityManager,
@@ -200,10 +203,7 @@ export class WalletsStore {
        WHERE "wallet_account_id" = $1 AND "blockchain" = $2 AND "address" = ANY($3::text[])
        UNION ALL
        SELECT 1 FROM "btc_watched_address" w JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
-       WHERE $4::boolean AND d."wallet_account_id" = $1 AND w."blockchain" = $2 AND w."address" = ANY($3::text[])
-       UNION ALL
-       SELECT 1 FROM "btc_address_owner" o
-       WHERE $4::boolean AND o."wallet_account_id" = $1 AND o."blockchain" = $2 AND o."address" = ANY($3::text[])`,
+       WHERE $4::boolean AND d."wallet_account_id" = $1 AND w."blockchain" = $2 AND w."address" = ANY($3::text[])`,
       [walletAccountId, wallet.blockchain, list, wallet.kind === 'private-key'],
     );
     if (taken.length > 0) {

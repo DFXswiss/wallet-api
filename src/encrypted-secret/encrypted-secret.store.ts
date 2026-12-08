@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { BITCOIN_PREPARE_ADVISORY_LOCK } from '../bitcoin/bitcoin-send.store';
-import { LOCK_DESCRIPTOR_LINKS } from '../bitcoin/chain/address-request';
+import { LOCK_ACCOUNT_REQUESTS, LOCK_DESCRIPTOR_LINKS } from '../bitcoin/chain/address-request';
 import {
   ENCRYPTED_SECRET_ALG,
   ENCRYPTED_SECRET_FORMAT_VERSION,
@@ -295,18 +295,22 @@ export class EncryptedSecretStore {
       // this seed derived stays watched with its history: its watch row is detached from the descriptor first instead
       // of going with it, so the wallet that holds the address sees no change. The lock of each descriptor's watch rows
       // waits for the sync service's links in progress and keeps new ones out until the commit (they then fail on the
-      // deleted descriptor). Then every watch row of the descriptors is locked, in address order as the expiry of the
-      // sync service locks them: a wallet write that requested one of them (`requestWatchedAddresses` locks the row
-      // before it inserts the fixed address) has committed by then, so the detach, a statement of its own that reads
-      // after the locks, sees its fixed address; a wallet write that comes later waits for this commit and watches its
-      // address again if the cascade took it.
-      const descriptors: { id: string }[] = await manager.query(
-        `SELECT "id" FROM "btc_wallet_descriptor" WHERE "encrypted_secret_id" = $1 AND "wallet_account_id" = $2
-         ORDER BY "id"`,
+      // deleted descriptor). The account's request locks of the descriptors' blockchains come next, before any row lock,
+      // in the order `requestWatchedAddresses` takes them. Then every watch row of the descriptors is locked, in address
+      // order as the expiry of the sync service locks them: a wallet write that requested one of them
+      // (`requestWatchedAddresses` locks the row before it inserts the fixed address) has committed by then, so the
+      // detach, a statement of its own that reads after the locks, sees its fixed address; a wallet write that comes
+      // later waits for this commit and watches its address again if the cascade took it.
+      const descriptors: { id: string; blockchain: string }[] = await manager.query(
+        `SELECT "id", "blockchain" FROM "btc_wallet_descriptor"
+         WHERE "encrypted_secret_id" = $1 AND "wallet_account_id" = $2 ORDER BY "id"`,
         [id, walletAccountId],
       );
       for (const descriptor of descriptors) {
         await manager.query(LOCK_DESCRIPTOR_LINKS, [descriptor.id]);
+      }
+      for (const blockchain of [...new Set(descriptors.map((descriptor) => descriptor.blockchain))].sort()) {
+        await manager.query(LOCK_ACCOUNT_REQUESTS, [blockchain, walletAccountId]);
       }
       await manager.query(
         `SELECT 1 FROM "btc_watched_address" k JOIN "btc_wallet_descriptor" d ON d."id" = k."descriptor_id"
@@ -314,12 +318,25 @@ export class EncryptedSecretStore {
          ORDER BY k."blockchain", k."address" FOR UPDATE OF k`,
         [id, walletAccountId],
       );
+      // A fixed address of a wallet of this account had no request while the account's own descriptor derived it
+      // (`requestWatchedAddresses` asks for none): it gets one now, as of the address's last sync, so it stays visible
+      // and is kept like every fixed address. Another account's fixed address has its request already.
       await manager.query(
-        `UPDATE "btc_watched_address" w SET "descriptor_id" = NULL, "chain" = NULL, "derivation_index" = NULL
-         FROM "btc_wallet_descriptor" d
-         WHERE d."id" = w."descriptor_id" AND d."encrypted_secret_id" = $1 AND d."wallet_account_id" = $2
-           AND EXISTS (SELECT 1 FROM "account_wallet_address" f
-                       WHERE f."blockchain" = w."blockchain" AND f."address" = w."address")`,
+        `WITH "detached" AS (
+           UPDATE "btc_watched_address" w SET "descriptor_id" = NULL, "chain" = NULL, "derivation_index" = NULL
+           FROM "btc_wallet_descriptor" d
+           WHERE d."id" = w."descriptor_id" AND d."encrypted_secret_id" = $1 AND d."wallet_account_id" = $2
+             AND EXISTS (SELECT 1 FROM "account_wallet_address" f
+                         WHERE f."blockchain" = w."blockchain" AND f."address" = w."address")
+           RETURNING w."blockchain", w."address", w."synced_at")
+         INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+           "last_requested_at")
+         SELECT x."blockchain", $2::uuid, x."address", COALESCE(x."synced_at", now()), now() FROM "detached" x
+         WHERE EXISTS (SELECT 1 FROM "account_wallet_address" f
+                       WHERE f."blockchain" = x."blockchain" AND f."address" = x."address"
+                         AND f."wallet_account_id" = $2::uuid)
+         ORDER BY x."blockchain", x."address"
+         ON CONFLICT ("blockchain", "wallet_account_id", "address") DO NOTHING`,
         [id, walletAccountId],
       );
       // TypeORM answers a DELETE on Postgres as [rows, count].
