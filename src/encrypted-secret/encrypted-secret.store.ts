@@ -147,9 +147,10 @@ export class EncryptedSecretStore {
   ): Promise<StoredSecret | SecretRefusal> {
     try {
       return await this.dataSource.transaction(async (manager) => {
-        // An advisory lock of the account, not a row lock: a passkey revocation holds the account row (FOR NO KEY
-        // UPDATE) and then its credential (FOR UPDATE) until it commits, so a row lock of the account here would wait
-        // for every revocation and could deadlock with one; the inserts below take only FOR KEY SHARE on the account.
+        // An advisory lock of the account, not a row lock: a row lock of the account here would queue behind every
+        // revocation (which holds the account row FOR NO KEY UPDATE until it commits), and it could deadlock with a
+        // login, which holds its credential FOR UPDATE and then inserts a session (FOR KEY SHARE on the account) while
+        // this store would hold the account and wait for the credential (FOR SHARE in ownCredentials).
         await manager.query(`SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text))`, [
           ENCRYPTED_SECRET_ADVISORY_LOCK,
           walletAccountId,
