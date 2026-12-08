@@ -524,7 +524,8 @@ deletes its descriptors and their watched addresses; the sync service ends their
 Errors: 400 `BadRequest` (no string), 400 `DescriptorInvalid`, 400 `ImportIdInvalid` (`importId` not a lower-case UUID),
 404 `EsploraNotConfigured`, 404 `ImportedSeedNotFound` (no imported seed of this account with that id), 409
 `DescriptorRegisteredElsewhere` (another wallet account registered it), 409 `DescriptorRegisteredInAccount` (the same
-account key is already a wallet of this account: the passkey wallet or another import), 409 `DescriptorTypeRegistered`
+account key is already a wallet of this account: the passkey wallet, another import, or an `xpub` wallet of section
+"Wallets"), 409 `DescriptorTypeRegistered`
 (the import has a descriptor of this script type already), 409 `TooManyDescriptors` (5 per account and blockchain for
 the passkey wallet; an import never reaches it, its fifth descriptor repeats a type).
 
@@ -1063,7 +1064,8 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
   - `syncState`: `none` (no descriptor and no address yet), `syncing` (a descriptor not scanned, or an address of a
     descriptor or a fixed address not synced; a fixed address counts as synced only once the sync service synced it
     after the account first asked for it, as in `POST account`), `error` (an address of a descriptor, or a fixed
-    address, that the sync service could not read), or `synced`.
+    address, that the sync service could not read, or an `xpub` wallet whose missing addresses the account's cap of
+    requested addresses stops), or `synced`.
   - `descriptor` is the account descriptor of an `xpub` wallet, else null. `descriptors` are the registered descriptors
     of the passkey wallet and of a `seed`, whose addresses `POST account` reads.
   - `addresses` are the fixed addresses of `private-key`, `address`, and `xpub` wallets; `chain` (0 receive, 1 change)
@@ -1097,7 +1099,8 @@ answers from its fixed addresses of the blockchain (`scriptType` narrows them). 
 with no balance, until the sync service synced it after the account first asked for it, never as a confirmed zero. The
 account's request of a fixed address is kept while a wallet holds it: it never expires, never starts again after a
 pause, and never counts as a new request against the caps, and the sync service never stops watching the address
-(docs/sync-service.md), like the addresses of a descriptor.
+(docs/sync-service.md), like the addresses of a descriptor. When the cap stops the top-up of an `xpub` wallet, `POST account` and `POST
+balance-history` of it answer 409 `TooManyAddresses` instead of an answer that would miss coins.
 
 Spending: `prepare` spends the P2WPKH coins of a `private-key` wallet as that wallet (the payment and its outgoing
 transaction carry the wallet's id, and `outgoing` of `POST account` with its `importId` lists them). An address the

@@ -172,10 +172,11 @@ export class WalletsService {
 
   /**
    * Every wallet of the account: the passkey wallet first, then the others, oldest first. The `xpub` wallets are topped
-   * up to their gap limit first (`WalletsStore.topUpXpubWallets`).
+   * up to their gap limit first (`WalletsStore.topUpXpubWallets`); one the account's cap of requested addresses stops
+   * is answered with `syncState` `error`.
    */
   async list(walletAccountId: string): Promise<{ items: WalletView[] }> {
-    await this.store.topUpXpubWallets(walletAccountId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+    const stopped = await this.store.topUpXpubWallets(walletAccountId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
     const [createdAt, rows, descriptors, addresses, seeds, keys] = await Promise.all([
       this.store.accountCreatedAt(walletAccountId),
       this.store.wallets(walletAccountId),
@@ -218,7 +219,8 @@ export class WalletsService {
           : scriptTypes.some((type) => type !== SPENDABLE)
             ? 'ScriptTypeNotSpendable'
             : null,
-        syncState: syncStateOf(ownDescriptors, ownAddresses),
+        // An xpub wallet the account's cap stops from deriving its gap misses coins: never `synced`.
+        syncState: id !== null && stopped.has(id) ? 'error' : syncStateOf(ownDescriptors, ownAddresses),
         descriptor: row?.descriptor ?? null,
         descriptors: ownDescriptors.map((row) => ({
           descriptorId: row.id,

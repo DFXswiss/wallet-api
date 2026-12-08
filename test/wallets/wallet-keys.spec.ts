@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { BITCOIN_NETWORKS } from '../../src/bitcoin/bitcoin-network';
 import { deriveAddress, descriptorChecksum } from '../../src/bitcoin/chain/wallet-descriptor';
 import {
+  MAX_KEY_DECODES,
   decodeBase58Check,
   findSecret,
   looksLikeSecret,
@@ -117,6 +118,33 @@ describe('secrets in a request', () => {
     // The public key in the same places is no secret, and neither is a long ciphertext.
     expect(looksLikeSecret(`[01020304/84'/0'/0']${accountKey('x', "m/84'/0'/0'").publicExtendedKey}`)).toBe(false);
     expect(looksLikeSecret(CIPHERTEXT)).toBe(false);
+    // Glued to other base58 characters, or inside a run longer than any key.
+    expect(looksLikeSecret(`abc${WIF_MAIN}xyz`)).toBe(true);
+    expect(looksLikeSecret(`${'z'.repeat(100)}${xprv}${'z'.repeat(100)}`)).toBe(true);
+    expect(looksLikeSecret(`9${WIF_TEST}`)).toBe(true);
+  });
+
+  it('finds a mnemonic with punctuation, numbering, or as a list of words', () => {
+    const words = MNEMONIC.split(' ');
+    expect(looksLikeSecret(words.join(','))).toBe(true);
+    expect(looksLikeSecret(`${words.join(', ')}.`)).toBe(true);
+    expect(looksLikeSecret(words.map((word, n) => `${n + 1}. ${word}`).join(' '))).toBe(true);
+    expect(looksLikeSecret(words.map((word, n) => `${n + 1})${word}`).join(';'))).toBe(true);
+    expect(findSecret({ phrase: words })).toBe(true);
+    expect(findSecret({ phrase: words.map((word) => ` ${word} `) })).toBe(true);
+    // Fewer words, other entries, or more than 24 are no mnemonic list.
+    expect(findSecret({ phrase: words.slice(1) })).toBe(false);
+    expect(findSecret({ addresses: [...words.slice(1), 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4'] })).toBe(false);
+    expect(findSecret({ list: [...words, ...words, 'x'] })).toBe(false);
+    expect(findSecret({ list: [1, ...words.slice(1)] })).toBe(false);
+  });
+
+  it('counts a text that needs more decodes than the budget as a secret', () => {
+    expect(looksLikeSecret('K'.repeat(MAX_KEY_DECODES + 60))).toBe(true);
+    // The budget is shared by all strings of one body.
+    const half = 'K'.repeat(MAX_KEY_DECODES / 2 + 51);
+    expect(findSecret({ a: half })).toBe(false);
+    expect(findSecret({ a: half, b: half, c: half })).toBe(true);
   });
 });
 

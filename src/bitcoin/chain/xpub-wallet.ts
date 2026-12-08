@@ -111,9 +111,9 @@ export async function topUpXpubWallet(
 
 /**
  * The fixed addresses the account view and the balance history answer for a wallet of `account_wallet` of the account
- * (`ChainStore.fixedAddresses`; an `xpub` wallet is topped up first, see {@link topUpXpubWallet}, as far as the
- * account's cap of requested addresses allows), null for any other wallet; 404 `DescriptorNotRegistered` for such a
- * wallet without an address of the blockchain (or of the script type).
+ * (`ChainStore.fixedAddresses`; an `xpub` wallet is topped up first, see {@link topUpXpubWallet}), null for any other
+ * wallet; 409 `TooManyAddresses` when the account's cap of requested addresses stops the top-up, 404
+ * `DescriptorNotRegistered` for such a wallet without an address of the blockchain (or of the script type).
  */
 export async function walletFixedAddresses(
   store: ChainStore,
@@ -126,9 +126,13 @@ export async function walletFixedAddresses(
   if (id === null) {
     return null;
   }
-  await store.inTransaction((runner) =>
+  const added = await store.inTransaction((runner) =>
     topUpXpubWallet(runner, walletAccountId, id, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT),
   );
+  if (added === 'too-many-addresses') {
+    // Coins on the addresses it cannot derive would be missing: no answer that looks complete.
+    throw walletError(409, 'TooManyAddresses');
+  }
   const fixed = await store.fixedAddresses(blockchain, walletAccountId, { ...wallet, importId: id });
   if (fixed === undefined) {
     return null;

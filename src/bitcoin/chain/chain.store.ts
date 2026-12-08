@@ -455,7 +455,9 @@ export class ChainStore {
    * whose it is); the database keeps one row per blockchain and account key. A new one is inserted only while the
    * account has fewer than `max` descriptors of the blockchain, else the answer is `undefined`. The lookup, the count,
    * and the insert run under a lock of the account key and then of the account, so parallel registrations can neither
-   * store one key twice nor pass the limit together.
+   * store one key twice nor pass the limit together. A key the account watches as an `xpub` wallet of the blockchain
+   * (README, "Wallets") answers `watched-in-account`: its coins would be in two wallets of the account (the `xpub`
+   * wallet takes the same lock of the account).
    */
   async registerDescriptor(
     blockchain: string,
@@ -465,11 +467,18 @@ export class ChainStore {
     max: number,
     importId: string | null,
     scriptType: DescriptorScriptType,
-  ): Promise<DescriptorRegistration | 'import-not-found' | 'type-registered' | undefined> {
+  ): Promise<DescriptorRegistration | 'import-not-found' | 'type-registered' | 'watched-in-account' | undefined> {
     return this.dataSource().transaction(async (manager) => {
       const lock = `SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text || ':' || $3::text))`;
       await manager.query(lock, [CHAIN_DESCRIPTOR_KEY_ADVISORY_LOCK, blockchain, accountKey]);
       await manager.query(lock, [CHAIN_DESCRIPTOR_ADVISORY_LOCK, blockchain, walletAccountId]);
+      const watched: unknown[] = await manager.query(
+        `SELECT 1 FROM "account_wallet" WHERE "wallet_account_id" = $1 AND "blockchain" = $2 AND "account_key" = $3`,
+        [walletAccountId, blockchain, accountKey],
+      );
+      if (watched.length > 0) {
+        return 'watched-in-account';
+      }
       if (importId !== null) {
         // The imported seed must be the account's own and stays while the descriptor is inserted (FOR SHARE blocks its
         // delete until this transaction ends; a delete that ran first leaves no row).

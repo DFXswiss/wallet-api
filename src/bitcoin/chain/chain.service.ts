@@ -245,6 +245,10 @@ export class ChainService {
     if (row === 'type-registered') {
       throw walletError(409, 'DescriptorTypeRegistered');
     }
+    if (row === 'watched-in-account') {
+      // The key is an xpub wallet of this account (README, "Wallets").
+      throw walletError(409, 'DescriptorRegisteredInAccount');
+    }
     if (!row) {
       throw walletError(409, 'TooManyDescriptors');
     }

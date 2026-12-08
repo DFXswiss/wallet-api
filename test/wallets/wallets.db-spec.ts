@@ -381,7 +381,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(view.addresses).toHaveLength(26 + 40);
       // A cap that is reached stops the top-up and keeps what the wallet has.
       await used(derived(0, 25), 'c5'.repeat(32));
-      await store.topUpXpubWallets(ACCOUNT, 1);
+      expect(await store.topUpXpubWallets(ACCOUNT, 1)).toEqual(new Set([wallet.id]));
       expect((await owner.query(`SELECT count(*)::int AS "n" FROM "account_wallet_address"`))[0].n).toBe(66);
       expect(await topUpXpubWallet(owner.manager, ACCOUNT, wallet.id, 1)).toBe('too-many-addresses');
       // Nothing to add, and no xpub wallet of the account.
@@ -419,10 +419,28 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(await failure(service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(1) }))).toBe(
         '409 DescriptorRegisteredInAccount',
       );
+      // A watched key is not registered as a descriptor of the account afterwards either.
+      expect(await failure(chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84()}/<0;1>/*)`))).toBe(
+        '409 DescriptorRegisteredInAccount',
+      );
       // The id of an xpub wallet is no imported seed.
       expect(await failure(chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84(2)}/<0;1>/*)`, wallet.id))).toBe(
         '404 ImportedSeedNotFound',
       );
+    });
+
+    it('answers a wallet the cap of requested addresses stops as incomplete, never as synced', async () => {
+      const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      await syncPass();
+      await used(derived(0, 3), 'd3'.repeat(32));
+      // The account asked for 1000 other addresses within the window.
+      await owner.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address")
+         SELECT $1, $2, 'requested-' || n FROM generate_series(1, 1000) AS n`,
+        [REGTEST, ACCOUNT],
+      );
+      expect((await service.list(ACCOUNT)).items[1]).toMatchObject({ id: wallet.id, syncState: 'error' });
+      expect(await failure(chain.account(ACCOUNT, REGTEST, { importId: wallet.id }))).toBe('409 TooManyAddresses');
     });
 
     it('refuses a key that is too long or invalid, beyond the limit of wallets, and beyond the cap', async () => {

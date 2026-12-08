@@ -40,7 +40,7 @@ CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`), except those of a wallet's fixed addresses (`account_wallet_address`, which it
 may read); wallet-api inserts requests and renews their times only (an expired request
-starts again with a new `first_requested_at`). wallet-api records the owner of an address once, the account whose
+starts again with a new `first_requested_at`, except the kept request of a fixed address of the account's own wallet). wallet-api records the owner of an address once, the account whose
 submit of a signed spend of it passed the signature check first (`btc_address_owner`); the sync service only reads it,
 and nobody changes or deletes it. The one-time migration `ProvenAddressOwner1798480000000` deleted the owner rows of
 the earlier rule (the first account that asked) unless a transaction of their account that spends from the address has
@@ -333,8 +333,8 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   (wallet-api counts each account's own requests there): a request expires by its own last request, after 30 days, or
   180 for an address with activity, also when the address stays watched for someone else; wallet-api starts an
   expired request again as a first request. A wallet that comes back after the window sees such an address as syncing
-  for one pass. A fixed address of an address or private-key wallet (`account_wallet_address`, README "Wallets") is
-  never deleted while a wallet holds it, and neither is the request of the wallet's own account; the sync service only
+  for one pass. A fixed address of an address, private-key, or `xpub` wallet (`account_wallet_address`, README
+  "Wallets") is never deleted while a wallet holds it, and neither is the request of the wallet's own account; the sync service only
   reads that table. The addresses are deleted in a transaction of their own, locked in address order, and the requests of
   each account under its advisory lock, so the expiry never deadlocks with a request of wallet-api. The expiry never
   touches `btc_address_owner`: the account whose signed spend of an address was submitted first stays its owner, also

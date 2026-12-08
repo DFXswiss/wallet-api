@@ -68,26 +68,80 @@ function isPrivateKeyText(text: string): boolean {
   return bytes.length === EXTENDED_KEY_BYTES && bytes[45] === 0x00;
 }
 
-/** 12 to 24 words of letters: a BIP-39 mnemonic or anything that looks like one. */
-const MNEMONIC_PATTERN = /^\p{L}+(?:\s+\p{L}+){11,23}$/u;
+/** 12 to 24 words of letters, separated by single spaces: a BIP-39 mnemonic or anything that looks like one. */
+const WORDS_PATTERN = /^\p{L}+(?: \p{L}+){11,23}$/u;
+/** One word of letters, an entry of a mnemonic sent as a list. */
+const WORD_PATTERN = /^\p{L}+$/u;
 /** 32 bytes in hex: a raw private key (a public key has 33 or 65). */
 const RAW_PRIVATE_KEY_PATTERN = /^(?:0x)?[0-9a-fA-F]{64}$/;
 
-/** A run of base58 characters as long as a WIF key (51 or 52) or an extended key (111 or 112) can be. */
-const BASE58_RUN = /[1-9A-HJ-NP-Za-km-z]{50,120}/g;
+/** A run of base58 characters at least as long as the shortest private key text (an uncompressed WIF, 51). */
+const BASE58_RUN = /[1-9A-HJ-NP-Za-km-z]{51,}/g;
 
 /**
- * Whether a text is or looks like a secret: a mnemonic (12 to 24 words), 32 bytes in hex (a raw private key), or a text
- * that contains a WIF private key or a private extended key (`xprv`, `tprv`, ...) as a run of base58 characters, alone
- * or inside an origin (`[fingerprint/84'/0'/0']xprv...`), a descriptor (`wpkh(xprv.../<0;1>/*)`), or any other text.
+ * The lengths of the base58 texts of private keys, each with the test of its first characters: an uncompressed WIF (51,
+ * `5` on mainnet, `9` on the test networks), a compressed WIF (52, `K` or `L`, `c`), and a private extended key (111,
+ * and 112 to be safe; `xprv`, `yprv`, `zprv`, `tprv`, `uprv`, `vprv`, and the multisig versions all end in `prv`).
  */
-export function looksLikeSecret(text: string): boolean {
+const KEY_WINDOWS: readonly (readonly [number, (window: string) => boolean])[] = [
+  [51, (window) => window[0] === '5' || window[0] === '9'],
+  [52, (window) => window[0] === 'K' || window[0] === 'L' || window[0] === 'c'],
+  [111, (window) => window.startsWith('prv', 1)],
+  [112, (window) => window.startsWith('prv', 1)],
+];
+
+/** Base58check decodes one scan of a request may spend; a request that needs more counts as carrying a secret. */
+export const MAX_KEY_DECODES = 256;
+
+/** What is left of the decodes of one scan ({@link MAX_KEY_DECODES}). */
+export type ScanBudget = { decodes: number };
+
+/**
+ * Whether a text contains a WIF private key or a private extended key: every window of a key's length inside each run
+ * of base58 characters whose first characters fit (so a key is found also with base58 characters right before or after
+ * it, or inside a longer run) is decoded, until the budget is spent, which counts as a find.
+ */
+function containsPrivateKey(text: string, budget: ScanBudget): boolean {
+  for (const run of text.match(BASE58_RUN) ?? []) {
+    for (const [length, fits] of KEY_WINDOWS) {
+      for (let start = 0; start + length <= run.length; start++) {
+        const window = run.slice(start, start + length);
+        if (fits(window)) {
+          budget.decodes -= 1;
+          if (budget.decodes < 0 || isPrivateKeyText(window)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether a text with word separators (white space, commas, semicolons) holds 12 to 24 words of letters once list
+ * numbering (`1.`, `2)`) and punctuation are dropped. A base64url ciphertext has no such separator.
+ */
+function looksLikeMnemonic(text: string): boolean {
+  if (!/[\s,;]/.test(text)) {
+    return false;
+  }
+  const words = text
+    .replace(/\d+[.)]?/g, ' ')
+    .replace(/[^\p{L}]+/gu, ' ')
+    .trim();
+  return WORDS_PATTERN.test(words);
+}
+
+/**
+ * Whether a text is or looks like a secret: a mnemonic (12 to 24 words, also with punctuation or numbering), 32 bytes in
+ * hex (a raw private key), or a text that contains a WIF private key or a private extended key (`xprv`, `tprv`, ...),
+ * alone or inside an origin (`[fingerprint/84'/0'/0']xprv...`), a descriptor (`wpkh(xprv.../<0;1>/*)`), or any other
+ * text.
+ */
+export function looksLikeSecret(text: string, budget: ScanBudget = { decodes: MAX_KEY_DECODES }): boolean {
   const trimmed = text.trim();
-  return (
-    MNEMONIC_PATTERN.test(trimmed) ||
-    RAW_PRIVATE_KEY_PATTERN.test(trimmed) ||
-    (trimmed.match(BASE58_RUN) ?? []).some(isPrivateKeyText)
-  );
+  return looksLikeMnemonic(trimmed) || RAW_PRIVATE_KEY_PATTERN.test(trimmed) || containsPrivateKey(trimmed, budget);
 }
 
 /** Depth of the request body walked by {@link findSecret}; deeper values are refused as well. */
@@ -130,12 +184,13 @@ function isSecretFieldName(key: string): boolean {
  * Whether `value` carries a secret: a string (key or value, at any depth) that is or looks like one
  * ({@link looksLikeSecret}), or a field named like one (`password`, `mnemonic`, `privateKey`, ...). Nothing is
  * skipped: the device's ciphertexts are base64url, which has no white space and no base58check checksum, so they never
- * look like a secret by chance (a 64-character one could only if all its characters were hex digits). A body nested
- * deeper than {@link MAX_SECRET_SCAN_DEPTH} counts as one.
+ * look like a secret by chance (a 64-character one could only if all its characters were hex digits). A list of 12 to
+ * 24 single words is a mnemonic. A body nested deeper than {@link MAX_SECRET_SCAN_DEPTH}, or one that needs more than
+ * {@link MAX_KEY_DECODES} decodes, counts as one.
  */
-export function findSecret(value: unknown, depth = 0): boolean {
+export function findSecret(value: unknown, depth = 0, budget: ScanBudget = { decodes: MAX_KEY_DECODES }): boolean {
   if (typeof value === 'string') {
-    return looksLikeSecret(value);
+    return looksLikeSecret(value, budget);
   }
   if (typeof value !== 'object' || value === null) {
     return false;
@@ -143,8 +198,16 @@ export function findSecret(value: unknown, depth = 0): boolean {
   if (depth >= MAX_SECRET_SCAN_DEPTH) {
     return true;
   }
+  if (
+    Array.isArray(value) &&
+    value.length >= 12 &&
+    value.length <= 24 &&
+    value.every((entry) => typeof entry === 'string' && WORD_PATTERN.test(entry.trim()))
+  ) {
+    return true;
+  }
   return Object.entries(value).some(
-    ([key, entry]) => isSecretFieldName(key) || looksLikeSecret(key) || findSecret(entry, depth + 1),
+    ([key, entry]) => isSecretFieldName(key) || looksLikeSecret(key, budget) || findSecret(entry, depth + 1, budget),
   );
 }
 

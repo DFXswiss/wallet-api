@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { BITCOIN_PREPARE_ADVISORY_LOCK } from '../bitcoin/bitcoin-send.store';
-import { requestWatchedAddresses } from '../bitcoin/chain/chain.store';
+import { CHAIN_DESCRIPTOR_ADVISORY_LOCK, requestWatchedAddresses } from '../bitcoin/chain/chain.store';
 import { lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
 import type { FixedAddress } from './wallet-keys';
 
@@ -136,16 +136,22 @@ export class WalletsStore {
 
   /**
    * Keeps the gap limit of every `xpub` wallet of the account (`topUpXpubWallet`), each in a transaction of its own,
-   * as far as the account's cap of requested addresses allows: a wallet the cap stops keeps the addresses it has.
+   * as far as the account's cap of requested addresses allows: a wallet the cap stops keeps the addresses it has, and
+   * its id is answered.
    */
-  async topUpXpubWallets(walletAccountId: string, cap: number): Promise<void> {
+  async topUpXpubWallets(walletAccountId: string, cap: number): Promise<Set<string>> {
     const rows: { id: string }[] = await this.dataSource.query(
       `SELECT "id" FROM "account_wallet" WHERE "wallet_account_id" = $1 AND "kind" = 'xpub' ORDER BY "created_at", "id"`,
       [walletAccountId],
     );
+    const stopped = new Set<string>();
     for (const { id } of rows) {
-      await this.dataSource.transaction((manager) => topUpXpubWallet(manager, walletAccountId, id, cap));
+      const added = await this.dataSource.transaction((manager) => topUpXpubWallet(manager, walletAccountId, id, cap));
+      if (added === 'too-many-addresses') {
+        stopped.add(id);
+      }
     }
+    return stopped;
   }
 
   /** The number of the account's watch-only wallets (`xpub` and `address`), read in `manager`. */
@@ -272,6 +278,13 @@ export class WalletsStore {
     cap: number,
   ): Promise<string | WalletRefusal> {
     return this.run(async (manager) => {
+      // The lock of the account's descriptors of the blockchain first, as `ChainStore.registerDescriptor` takes it, so
+      // a key is never registered and watched in parallel.
+      await manager.query(`SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text || ':' || $3::text))`, [
+        CHAIN_DESCRIPTOR_ADVISORY_LOCK,
+        blockchain,
+        walletAccountId,
+      ]);
       await lockWallets(manager, walletAccountId);
       const known: unknown[] = await manager.query(
         `SELECT 1 FROM "btc_wallet_descriptor" WHERE "wallet_account_id" = $1 AND "blockchain" = $2 AND "account_key" = $3
