@@ -137,9 +137,9 @@ Without both URLs, in every environment including
 `PricesNotSynced`. One URL without the other stops the start. Requests carry only the asset, the currency, and the period, never
 customer data; they follow no redirect and have a time and size limit.
 
-| Job                 | Interval | Writes                                                                                     |
-| ------------------- | -------- | ------------------------------------------------------------------------------------------ |
-| `price-quotes`      | 30 s     | `price_quote` per currency, and the newest point of every series of `price_point`          |
+| Job                 | Interval | Writes                                                                                    |
+| ------------------- | -------- | ----------------------------------------------------------------------------------------- |
+| `price-quotes`      | 30 s     | `price_quote` per currency, and the newest point of every series of `price_point`         |
 | `price-history-<p>` | 10 min   | per period `1d`, `1w`, `1m`, `1y`, `all`: drops points older than the period, fills holes |
 
 A past price does not change, so a series is kept, not fetched again. The current price extends every series: one
