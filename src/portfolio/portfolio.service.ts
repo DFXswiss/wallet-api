@@ -145,9 +145,9 @@ export class PortfolioService {
   /**
    * The stored portfolio of the account and its state: `syncing` while the account's wallets differ from those the
    * sync service computed from (then every holding is answered `syncing` with balance and value null) or a holding
-   * syncs; `stale`
-   * while the sync service has not looked at the account within `PORTFOLIO_STALE_AFTER_MS` or a holding is stale;
-   * `synced` otherwise, also for an account without any wallet.
+   * syncs; `stale` while the sync service has not looked at the account within `PORTFOLIO_STALE_AFTER_MS` (then
+   * every `synced` holding is answered `stale` as well) or a holding is stale; `synced` otherwise, also for an account
+   * without any wallet.
    */
   private async stored(
     store: PortfolioStore,
@@ -177,6 +177,12 @@ export class PortfolioService {
         balance: null,
         value: null,
       }));
+    }
+    if (now - account.checkedAt.getTime() > PORTFOLIO_STALE_AFTER_MS) {
+      // The sync service has not looked at the account in time: no asset is known to be current.
+      holdings = holdings.map((holding): PortfolioHoldingRow =>
+        holding.state === 'synced' ? { ...holding, state: 'stale' } : holding,
+      );
     }
     let state: PortfolioState = 'synced';
     // Changed wallets sync also when the stored portfolio has no holding at all (its stored total of 0 leaves them out).

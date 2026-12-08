@@ -286,12 +286,23 @@ describe('portfolio routes over HTTP', () => {
     await wallet(A, 'a1', 100_000_000);
     await job(Date.now());
     await source.query(`UPDATE "portfolio_account" SET "checked_at" = now() - interval '10 minutes'`);
-    expect((await get('?currency=chf', A)).body).toMatchObject({ state: 'stale', total: 50_000 });
+    // The answer and each asset: a balance not looked at in time is never answered as current.
+    expect((await get('?currency=chf', A)).body).toMatchObject({
+      state: 'stale',
+      total: 50_000,
+      assets: [expect.objectContaining({ state: 'stale', balance: '100000000', value: 50_000 })],
+    });
     expect((await get('/history?currency=chf&period=1d', A)).body.state).toBe('stale');
 
     await source.query(`UPDATE "portfolio_account" SET "checked_at" = now()`);
     await source.query(`UPDATE "portfolio_holding" SET "state" = 'stale'`);
     expect((await get('?currency=chf', A)).body).toMatchObject({ state: 'stale', total: 50_000 });
+    // Both at once: the stale asset stays stale.
+    await source.query(`UPDATE "portfolio_account" SET "checked_at" = now() - interval '10 minutes'`);
+    expect((await get('?currency=chf', A)).body).toMatchObject({
+      state: 'stale',
+      assets: [expect.objectContaining({ state: 'stale', balance: '100000000' })],
+    });
 
     // Old prices are answered with their age.
     await source.query(`UPDATE "price_quote" SET "synced_at" = now() - interval '1 hour'`);
