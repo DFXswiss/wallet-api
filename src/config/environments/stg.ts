@@ -15,6 +15,7 @@ export const StgEnvironment: EnvironmentConfig = {
   },
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
   walletFeatures: {
+    assetList: false, // GET /v1/wallet/assets: the central registry of networks and assets
     hardwareWallets: false, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
   },
 };

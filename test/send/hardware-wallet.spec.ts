@@ -10,8 +10,8 @@ import { ACCOUNT, MemorySendStore, RECEIVE, deviceSign, prepareDto, sendSetup } 
 
 const REGTEST = 'BitcoinRegtest';
 const regtest = BITCOIN_NETWORKS.BitcoinRegtest;
-const ON = new WalletFeatures({ hardwareWallets: true });
-const OFF = new WalletFeatures({ hardwareWallets: false });
+const ON = new WalletFeatures({ assetList: false, hardwareWallets: true });
+const OFF = new WalletFeatures({ assetList: false, hardwareWallets: false });
 
 /** The hardware wallet: its master key stays here, as on the device; the service sees only the account descriptor. */
 const device = testAccount(Buffer.alloc(32, 0x42));

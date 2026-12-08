@@ -23,15 +23,19 @@ const BASE_ENV = {
 // The switches each environment file must carry: on in dev, off in stg and prd until released, and off in loc, which
 // follows Production (CONTRIBUTING.md, "Feature configuration", point 7).
 const EXPECTED = {
-  prd: { hardwareWallets: false },
-  stg: { hardwareWallets: false },
-  dev: { hardwareWallets: true },
-  loc: { hardwareWallets: false },
+  prd: { assetList: false, hardwareWallets: false },
+  stg: { assetList: false, hardwareWallets: false },
+  dev: { assetList: true, hardwareWallets: true },
+  loc: { assetList: false, hardwareWallets: false },
 } as const;
 
+const ALL_ON = { assetList: true, hardwareWallets: true } as const;
+const ALL_OFF = { assetList: false, hardwareWallets: false } as const;
+
 describe('wallet feature configuration', () => {
-  it('knows exactly the hardware wallets', () => {
-    expect([...WALLET_FEATURES]).toEqual(['hardwareWallets']);
+  it('knows exactly the asset list and the hardware wallets', () => {
+    expect([...WALLET_FEATURES]).toEqual(['assetList', 'hardwareWallets']);
+    expect(isWalletFeature('assetList')).toBe(true);
     expect(isWalletFeature('hardwareWallets')).toBe(true);
     expect(isWalletFeature('__proto__')).toBe(false);
     expect(isWalletFeature(1)).toBe(false);
@@ -43,20 +47,18 @@ describe('wallet feature configuration', () => {
     // A stub, not `new ConfigService(...)`: ConfigService prefers process.env, where CI sets ENVIRONMENT=loc.
     const config = { get: (key: string) => (key === 'ENVIRONMENT' ? environment : undefined) } as ConfigService;
     const features = createWalletFeatures(config);
+    expect(features.isEnabled('assetList')).toBe(EXPECTED[environment].assetList);
     expect(features.isEnabled('hardwareWallets')).toBe(EXPECTED[environment].hardwareWallets);
   });
 
   it.each([
-    ['a missing feature', {}, 'walletFeatures.hardwareWallets must be true or false'],
-    ['a string', { hardwareWallets: 'true' }, 'walletFeatures.hardwareWallets must be true or false'],
-    ['a number', { hardwareWallets: 1 }, 'walletFeatures.hardwareWallets must be true or false'],
-    ['null as value', { hardwareWallets: null }, 'walletFeatures.hardwareWallets must be true or false'],
-    ['an unknown feature', { hardwareWallets: true, teleport: true }, 'unknown wallet features teleport'],
-    [
-      'an inherited key only',
-      Object.create({ hardwareWallets: true }),
-      'walletFeatures.hardwareWallets must be true or false',
-    ],
+    ['a missing feature', { assetList: true }, 'walletFeatures.hardwareWallets must be true or false'],
+    ['no feature at all', {}, 'walletFeatures.assetList must be true or false'],
+    ['a string', { ...ALL_ON, assetList: 'true' }, 'walletFeatures.assetList must be true or false'],
+    ['a number', { ...ALL_ON, hardwareWallets: 1 }, 'walletFeatures.hardwareWallets must be true or false'],
+    ['null as value', { ...ALL_ON, hardwareWallets: null }, 'walletFeatures.hardwareWallets must be true or false'],
+    ['an unknown feature', { ...ALL_ON, teleport: true }, 'unknown wallet features teleport'],
+    ['an inherited key only', Object.create(ALL_ON), 'walletFeatures.assetList must be true or false'],
     ['an array', [true], 'walletFeatures must be an object'],
     ['null', null, 'walletFeatures must be an object'],
     ['a boolean', true, 'walletFeatures must be an object'],
@@ -66,16 +68,16 @@ describe('wallet feature configuration', () => {
   });
 
   it('returns a frozen copy', () => {
-    const switches = parseWalletFeatureSwitches({ hardwareWallets: true }, 'test');
+    const switches = parseWalletFeatureSwitches({ assetList: true, hardwareWallets: false }, 'test');
     expect(Object.isFrozen(switches)).toBe(true);
-    expect(switches).toEqual({ hardwareWallets: true });
+    expect(switches).toEqual({ assetList: true, hardwareWallets: false });
   });
 
   it('stops boot when an environment file has an invalid switch', () => {
     const config = PrdEnvironment as unknown as { walletFeatures: unknown };
     const original = config.walletFeatures;
     try {
-      config.walletFeatures = { hardwareWallets: 'yes' };
+      config.walletFeatures = { assetList: false, hardwareWallets: 'yes' };
       expect(() => readWalletRuntimeConfig({ ...BASE_ENV, ENVIRONMENT: 'prd' })).toThrow(
         'src/config/environments/prd.ts: walletFeatures.hardwareWallets must be true or false',
       );
@@ -89,17 +91,17 @@ describe('wallet feature configuration', () => {
     } finally {
       config.walletFeatures = original;
     }
-    expect(readWalletFeatures('prd')).toEqual({ hardwareWallets: false });
+    expect(readWalletFeatures('prd')).toEqual(ALL_OFF);
   });
 
   it('has no configuration for an unknown environment', () => {
     expect(() => readWalletFeatures('nope' as never)).toThrow('No environment configuration for nope');
   });
 
-  it('refuses a feature that is off with 403 WalletFeatureDisabled', () => {
-    expect(() => new WalletFeatures({ hardwareWallets: true }).assertEnabled('hardwareWallets')).not.toThrow();
+  it.each(WALLET_FEATURES)('refuses %s while it is off with 403 WalletFeatureDisabled', (feature) => {
+    expect(() => new WalletFeatures(ALL_ON).assertEnabled(feature)).not.toThrow();
     try {
-      new WalletFeatures({ hardwareWallets: false }).assertEnabled('hardwareWallets');
+      new WalletFeatures({ ...ALL_ON, [feature]: false }).assertEnabled(feature);
       throw new Error('Expected a refusal');
     } catch (error) {
       expect((error as any).getStatus()).toBe(403);
@@ -116,7 +118,7 @@ describe('WalletFeatureGuard over HTTP', () => {
   const work = jest.fn(() => ({ ok: true }));
 
   @Controller('wallet/feature-probe')
-  @RequireWalletFeature('hardwareWallets')
+  @RequireWalletFeature('assetList')
   @UseGuards(WalletFeatureGuard)
   class ProbeController {
     @Get()
@@ -137,11 +139,15 @@ describe('WalletFeatureGuard over HTTP', () => {
   let app: INestApplication;
   let baseUrl: string;
 
-  async function start(hardwareWallets: boolean) {
+  async function start(assetList: boolean) {
     await app?.close();
     const moduleRef = await Test.createTestingModule({
       controllers: [ProbeController, UnmarkedController],
-      providers: [WalletFeatureGuard, { provide: WalletFeatures, useValue: new WalletFeatures({ hardwareWallets }) }],
+      providers: [
+        WalletFeatureGuard,
+        // hardwareWallets is on in both cases, so only the switch of the route decides.
+        { provide: WalletFeatures, useValue: new WalletFeatures({ assetList, hardwareWallets: true }) },
+      ],
     }).compile();
     app = moduleRef.createNestApplication({ logger: false });
     app.setGlobalPrefix('v1');

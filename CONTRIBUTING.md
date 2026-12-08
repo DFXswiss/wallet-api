@@ -87,8 +87,8 @@ slow job faster instead of raising its `timeout-minutes`.
   [docs/architecture-rule.md](docs/architecture-rule.md)).
 - `npm run test:sync` passes (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
-  database, of the price routes, and of the encrypted secrets (imported seeds), among them the grants of the two
-  database roles, and 100 % coverage of their modules.
+  database, of the price routes, of the encrypted secrets (imported seeds), and of the asset registry with the feature
+  switches, among them the grants of the two database roles, and 100 % coverage of their modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
 
@@ -351,9 +351,10 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    while `bitcoin` is on, with tests of both positions. The lookups have only the off position until their sync exists,
    so only that position is tested. Met for the wallet features: while a feature is off, its routes answer 403
    `WalletFeatureDisabled` before the session check, validation, and database access (`WalletFeatureGuard`, which
-   fails closed for a guarded route without a feature); a feature that is a request field of a route (`hardwareWallets`)
-   refuses that field with the same answer before any database access, and `test/wallet-features.spec.ts` and the
-   tests of each feature cover both positions.
+   fails closed for a guarded route without a feature), a feature that is a request field of a route
+   (`hardwareWallets`) refuses that field with the same answer before any database access, a sync job of a feature is
+   registered only while its switch is on, and `test/wallet-features.spec.ts` and the tests of each feature cover both
+   positions.
 6. Runtime overrides may only switch further off, never on. Met for the switches of the files: there is no runtime
    override; they are read once at boot and do not change while the process runs. The Bitcoin sync of point 5 is the
    exception: a deployment variable starts it whatever the `bitcoin` switch says.
@@ -367,7 +368,7 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    production"), so a new feature that is on only in `dev` is off in a local run and in the test suite.
    Recommendation: a person decides whether `loc` follows Develop or Production. The wallet features follow this point
    as it stands: each is on in `dev` and off in `stg`, `prd`, and `loc`, and a test that needs a feature switches it
-   on itself.
+   on itself (`test/wallet-features.fixtures.ts`).
 
 A missing configuration does not pass:
 
