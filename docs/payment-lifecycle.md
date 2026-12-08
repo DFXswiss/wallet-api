@@ -43,7 +43,7 @@ is known to the service. While an account has a `queued` payment on a blockchain
   sale of the app prepares through the same route.
 - `POST submit` of another prepared payment answers the same. A repeat submit of the queued payment itself answers its
   status.
-- `POST account` names it in `unresolvedPayment`.
+- `POST account` names it in `unresolvedPayment`, and so does `POST /v1/wallet/ultra/:blockchain/account`.
 
 The queued payment may belong to any wallet of the account: the passkey wallet, an imported seed or a DFX Ultra account,
 whose `prepare` and `submit` (`/v1/wallet/ultra/:blockchain/`) refuse the same way. The refusal is

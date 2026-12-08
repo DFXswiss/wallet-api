@@ -199,7 +199,7 @@ export class UltraService {
           outgoing: outgoing.map(outgoingView),
         });
       }
-      return { wallets };
+      return { wallets, unresolvedPayment: await this.sendService.unresolved(walletAccountId, blockchain, db) };
     });
   }
 
@@ -400,9 +400,8 @@ export class UltraService {
     if (await this.send.outgoingOfPrepare(blockchain, record.id, walletAccountId)) {
       return this.sendService.answer(blockchain, prepared, true);
     }
-    if (!record.live) {
-      throw walletError(410, 'PrepareExpired');
-    }
+    // Expiry is checked under the locks only, as on the submit of the Bitcoin routes: a parallel submit of the same
+    // payment that is still queuing it must be answered with its row, never with 410.
     const queued = await this.send.underSpendLock(blockchain, walletAccountId, async (spend) => {
       const locked = await spend.lockPrepared(record.id, walletAccountId);
       if (!locked) {

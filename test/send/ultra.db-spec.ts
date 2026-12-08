@@ -213,7 +213,9 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       ]);
       await syncAccount(id);
       const txid = await fund(0, 100_000, 1);
-      const [wallet] = (await ultra.account(ACCOUNT, REGTEST, {})).wallets;
+      const view = await ultra.account(ACCOUNT, REGTEST, {});
+      expect(view.unresolvedPayment).toBeNull();
+      const [wallet] = view.wallets;
       expect(wallet.scannedAt).not.toBeNull();
       expect(wallet.addresses.map((entry) => entry.address)).toEqual([
         ultraAddress(0, 0).address,
@@ -383,8 +385,11 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       await expect(ultra.prepare(ACCOUNT, REGTEST, prepareDto())).rejects.toMatchObject({
         response: { code: 'PaymentUnresolved', prepareId: prepared.preparedId },
       });
-      // The Ultra account shows it; the passkey wallet does not.
-      const [wallet] = (await ultra.account(ACCOUNT, REGTEST, { id })).wallets;
+      // The Ultra account shows it, and names it as the account's unresolved payment; the passkey wallet's outbox
+      // view does not list it.
+      const view = await ultra.account(ACCOUNT, REGTEST, { id });
+      expect(view.unresolvedPayment).toMatchObject({ txid: prepared.txid, prepareId: prepared.preparedId });
+      const [wallet] = view.wallets;
       expect(wallet.outgoing).toEqual([expect.objectContaining({ txid: prepared.txid, status: 'queued' })]);
       await expect(send.outgoingOfAccount(ACCOUNT, REGTEST, 60_000, 10, null)).resolves.toEqual([]);
       // Two keys signed: the input address is the account's.
@@ -431,12 +436,17 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       expect(await code(ultra.submit(ACCOUNT, REGTEST, { preparedId: all.preparedId, psbt: signed }))).toBe(
         'PrepareExpired',
       );
+      // Expired by the time of this read, but a parallel submit queued it under the lock first: its answer, never 410.
+      const lock = jest.spyOn(SpendTransaction.prototype, 'lockPrepared');
+      lock.mockImplementationOnce(async () => ({ live: false, submittedAt: new Date() }) as never);
+      await expect(ultra.submit(ACCOUNT, REGTEST, { preparedId: all.preparedId, psbt: signed })).resolves.toMatchObject(
+        { body: { prepareId: all.preparedId, alreadySubmitted: true } },
+      );
       await owner.query(
         `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() + interval '1 hour' WHERE "id" = $1`,
         [all.preparedId],
       );
       // It expired while the submit waited for its locks.
-      const lock = jest.spyOn(SpendTransaction.prototype, 'lockPrepared');
       lock.mockImplementationOnce(async () => ({ live: false, submittedAt: null }) as never);
       expect(await code(ultra.submit(ACCOUNT, REGTEST, { preparedId: all.preparedId, psbt: signed }))).toBe(
         'PrepareExpired',

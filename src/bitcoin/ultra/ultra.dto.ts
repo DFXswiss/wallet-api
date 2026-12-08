@@ -99,6 +99,16 @@ export class UltraWalletViewDto {
 export class UltraAccountResponseDto {
   @ApiProperty({ type: [UltraWalletViewDto], description: 'In the order of registration.' })
   wallets: UltraWalletViewDto[];
+
+  @ApiProperty({
+    type: BitcoinOutgoingDto,
+    nullable: true,
+    description:
+      'The wallet account’s unresolved payment of this blockchain, of any of its wallets: its oldest `queued` ' +
+      'transaction, or null; the same as `unresolvedPayment` of `POST /v1/wallet/bitcoin/:blockchain/account`. While ' +
+      'there is one, `prepare` and the `submit` of another payment answer 409 `PaymentUnresolved`.',
+  })
+  unresolvedPayment: BitcoinOutgoingDto | null;
 }
 
 export class UltraPrepareRequestDto {
