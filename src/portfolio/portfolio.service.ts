@@ -140,8 +140,9 @@ export class PortfolioService {
   }
 
   /**
-   * The stored portfolio of the account and its state: `syncing` while the account has a wallet that the stored data
-   * does not contain yet (its wallets differ from those the sync service computed from) or a holding syncs; `stale`
+   * The stored portfolio of the account and its state: `syncing` while the account's wallets differ from those the
+   * sync service computed from (then every holding is answered `syncing` with balance and value null) or a holding
+   * syncs; `stale`
    * while the sync service has not looked at the account within `PORTFOLIO_STALE_AFTER_MS` or a holding is stale;
    * `synced` otherwise, also for an account without any wallet.
    */
@@ -157,9 +158,19 @@ export class PortfolioService {
       const empty = walletsKey === EMPTY_WALLETS_KEY;
       return { state: empty ? 'synced' : 'syncing', syncedAt: null, holdings: [], account, empty };
     }
-    const holdings = await store.holdings(walletAccountId, currency);
+    let holdings = await store.holdings(walletAccountId, currency);
+    if (account.walletsKey !== walletsKey) {
+      // A wallet was added or removed since the stored data was computed: no stored balance is known to be the
+      // balance of the account's wallets now, so every asset syncs until the sync service has computed it again.
+      holdings = holdings.map((holding): PortfolioHoldingRow => ({
+        ...holding,
+        state: 'syncing',
+        balance: null,
+        value: null,
+      }));
+    }
     let state: PortfolioState = 'synced';
-    if (account.walletsKey !== walletsKey || holdings.some((holding) => holding.state === 'syncing')) {
+    if (holdings.some((holding) => holding.state === 'syncing')) {
       state = 'syncing';
     } else if (
       now - account.checkedAt.getTime() > PORTFOLIO_STALE_AFTER_MS ||

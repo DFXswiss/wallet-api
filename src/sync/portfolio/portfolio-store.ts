@@ -197,23 +197,16 @@ export class PortfolioStore {
 
   /**
    * Keeps the stored portfolio of an account while holdings it computed before sync again (a reorg, or an address
-   * back to `pending` or `error`): their balance, values, and points stay as they are and they are marked `stale`;
-   * only the key of the inputs and `checked_at` move. Nothing is deleted, nothing becomes 0 or null. Once the addresses
-   * are synced again their key changes and the account is computed again, from the first changed point on.
+   * back to `pending` or `error`): every balance, value, and point stays as it is, and every holding of the account is
+   * marked `stale`, because none of them is computed again until then (also a holding on another blockchain whose
+   * balance may have moved); only the key of the inputs and `checked_at` move. Nothing is deleted, nothing becomes 0 or
+   * null. Once the addresses are synced again their key changes and the account is computed again, from the first
+   * changed point on.
    */
-  async keepResyncing(
-    db: Queryable,
-    walletAccountId: string,
-    holdings: readonly { assetId: string; source: string }[],
-    inputsKey: string,
-    now: number,
-  ): Promise<void> {
+  async keepResyncing(db: Queryable, walletAccountId: string, inputsKey: string, now: number): Promise<void> {
     await db.query(
-      `UPDATE "portfolio_holding" h SET "state" = 'stale'
-       FROM unnest($2::text[], $3::text[]) AS k("asset_id", "source")
-       WHERE h."wallet_account_id" = $1 AND h."asset_id" = k."asset_id" AND h."source" = k."source"
-         AND h."state" <> 'stale'`,
-      [walletAccountId, holdings.map((h) => h.assetId), holdings.map((h) => h.source)],
+      `UPDATE "portfolio_holding" SET "state" = 'stale' WHERE "wallet_account_id" = $1 AND "state" <> 'stale'`,
+      [walletAccountId],
     );
     await db.query(
       `UPDATE "portfolio_account" SET "inputs_key" = $2, "checked_at" = to_timestamp($3::double precision / 1000)

@@ -235,8 +235,12 @@ describe('portfolio routes over HTTP', () => {
     await job(Date.now());
     await wallet(A, 'a2', 5);
     const current = (await get('?currency=chf', A)).body;
-    expect(current).toMatchObject({ state: 'syncing', total: null });
-    expect(current.assets[0]).toMatchObject({ balance: '100000000', value: 50_000 });
+    // The stored balance leaves the new wallet out: no asset answers it as current.
+    expect(current).toMatchObject({
+      state: 'syncing',
+      total: null,
+      assets: [expect.objectContaining({ assetId: `${CHAIN}:BTC`, state: 'syncing', balance: null, value: null })],
+    });
     const history = (await get('/history?currency=chf&period=1w', A)).body;
     expect(history.state).toBe('syncing');
     expect(history.points.length).toBeGreaterThan(0);

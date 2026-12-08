@@ -320,6 +320,40 @@ describe('portfolio job (sync service)', () => {
     expect(rewritten.length).toBeGreaterThan(0);
   });
 
+  it('marks every holding of the account stale while one of them re-syncs, also one on another blockchain', async () => {
+    const OTHER = 'BitcoinTestnet4';
+    await tip(OTHER, 300, 300, NOW + 1000);
+    const id = await descriptor(A);
+    await watched('a1', id, 100_000_000);
+    await moved('a1', 'tx1', 100_000_000, 0, NOW - 2 * DAY, 160);
+    const other = await descriptor(A, true, OTHER);
+    await watched('t1', other, 7_000, 0, 'synced', OTHER);
+    await run();
+    expect((await holdings(A)).map((row: { state: string }) => row.state)).toEqual(['synced', 'synced']);
+
+    // A reorg on the regtest chain re-syncs a1; meanwhile t1 on the other blockchain receives coins. The account is
+    // not computed again until a1 is synced, so neither holding is answered as current.
+    expect(await new BitcoinStore(db, CHAIN).rollback(150)).toBe(1);
+    await watched('t1', other, 9_000, 0, 'synced', OTHER);
+    await run(NOW + 60);
+    expect(await holdings(A)).toEqual([
+      expect.objectContaining({ asset_id: `${CHAIN}:BTC`, state: 'stale', balance: '100000000' }),
+      expect.objectContaining({ asset_id: `${OTHER}:BTC`, state: 'stale', balance: '7000' }),
+    ]);
+
+    // Once a1 is synced again, both are computed again and current.
+    await source.query(
+      `UPDATE "btc_address_transaction" SET "block_height" = 151, "block_time" = $1 WHERE "txid" = 'tx1'`,
+      [at(NOW - 2 * DAY)],
+    );
+    await watched('a1', id, 100_000_000);
+    await run(NOW + 120);
+    expect(await holdings(A)).toEqual([
+      expect.objectContaining({ asset_id: `${CHAIN}:BTC`, state: 'synced', balance: '100000000' }),
+      expect.objectContaining({ asset_id: `${OTHER}:BTC`, state: 'synced', balance: '9000' }),
+    ]);
+  });
+
   it('revalues only the current values when the current price alone changes', async () => {
     const id = await descriptor(A);
     await watched('a1', id, 100_000_000);
