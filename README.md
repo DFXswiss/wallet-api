@@ -1028,8 +1028,8 @@ The EUR and CHF balances of the DFX account a wallet linked, behind the feature 
 | `dev`                       | `true`         |
 | `loc`                       | `true`         |
 
-While it is off, `GET /v1/wallet/fiat` answers 404 `FIAT_BALANCES_DISABLED` before the session check, and the sync
-service has no fiat jobs and logs nothing about them.
+While it is off, `GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` before the session check (as every switched-off
+feature), and the sync service has no fiat jobs and logs nothing about them.
 
 Balances and their history come only from this service's database. The sync service reads them from the DFX API with
 the read-only credential of the linked account (`dfx_link`, kept by the link routes of the DFX history) and writes

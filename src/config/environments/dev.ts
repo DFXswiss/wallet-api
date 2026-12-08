@@ -15,6 +15,6 @@ export const DevEnvironment: EnvironmentConfig = {
   },
   // A new feature is on for Develop (CONTRIBUTING.md, "Feature configuration", point 7).
   walletFeatures: {
-    fiatBalances: true, // EUR and CHF balances of the linked DFX account (404 FIAT_BALANCES_DISABLED while off)
+    fiatBalances: true, // EUR and CHF balances of the linked DFX account (403 WalletFeatureDisabled while off)
   },
 };

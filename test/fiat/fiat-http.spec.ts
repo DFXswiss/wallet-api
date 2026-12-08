@@ -39,13 +39,18 @@ describe('GET /v1/wallet/fiat', () => {
     expect(FiatModule).toBeDefined();
   });
 
-  it('answers 404 FIAT_BALANCES_DISABLED while the feature is off, before the session and the database', async () => {
+  it('answers 403 WalletFeatureDisabled while the feature is off, before the session and the database', async () => {
     const store = { account: jest.fn() };
     const { app, accounts, baseUrl } = await start(false, store);
     try {
-      const response = await fetch(`${baseUrl}/v1/wallet/fiat`);
-      expect(response.status).toBe(404);
-      expect(await response.json()).toMatchObject({ code: 'FIAT_BALANCES_DISABLED' });
+      const response = await fetch(`${baseUrl}/v1/wallet/fiat`, { headers: { authorization: 'Bearer token' } });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({
+        statusCode: 403,
+        code: 'WalletFeatureDisabled',
+        message: 'WalletFeatureDisabled',
+      });
+      expect((await fetch(`${baseUrl}/v1/wallet/fiat`)).status).toBe(403);
       expect(accounts.requireAccountId).not.toHaveBeenCalled();
       expect(store.account).not.toHaveBeenCalled();
     } finally {
@@ -57,7 +62,9 @@ describe('GET /v1/wallet/fiat', () => {
     const store = { account: jest.fn(async () => ({ link: null, balances: [] })) };
     const { app, baseUrl } = await start(true, store);
     try {
-      expect((await fetch(`${baseUrl}/v1/wallet/fiat`)).status).toBe(401);
+      const anonymous = await fetch(`${baseUrl}/v1/wallet/fiat`);
+      expect(anonymous.status).toBe(401);
+      expect(await anonymous.json()).toMatchObject({ code: 'SessionRequired' });
       const response = await fetch(`${baseUrl}/v1/wallet/fiat`, { headers: { authorization: 'Bearer token' } });
       expect(response.status).toBe(200);
       expect(await response.json()).toEqual({ syncedAt: null, state: 'notLinked', balances: [] });

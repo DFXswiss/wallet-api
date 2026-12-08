@@ -61,8 +61,7 @@ export class WalletFeatures {
     return this.switches[feature] === true;
   }
 
-  // Refuses a request of a feature that is off with 403 `WalletFeatureDisabled`. A feature may answer with its own
-  // refusal instead: `fiatBalances` answers 404 `FIAT_BALANCES_DISABLED` (FiatBalancesGuard).
+  // Refuses a request of a feature that is off with 403 `WalletFeatureDisabled` (for `fiatBalances`: FiatBalancesGuard).
   assertEnabled(feature: WalletFeature): void {
     if (!this.isEnabled(feature)) {
       throw walletError(403, 'WalletFeatureDisabled');

@@ -7,7 +7,8 @@ import { FiatAnswer, FiatService } from './fiat.service';
 
 /**
  * `GET /v1/wallet/fiat`: the EUR and CHF balances of the linked DFX account, from this service's database only. The
- * feature switch comes first (404 `FIAT_BALANCES_DISABLED` while `fiatBalances` is off), then the session.
+ * feature switch comes first (403 `WalletFeatureDisabled` while `fiatBalances` is off), then the session (401
+ * `SessionRequired` without one, 401 `SessionInvalid` for one that is not live).
  */
 @ApiTags('fiat')
 @ApiBearerAuth()

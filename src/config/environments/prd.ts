@@ -15,6 +15,6 @@ export const PrdEnvironment: EnvironmentConfig = {
   },
   // New features are off on Staging and Production until a configuration pull request switches them on.
   walletFeatures: {
-    fiatBalances: false, // EUR and CHF balances of the linked DFX account (404 FIAT_BALANCES_DISABLED while off)
+    fiatBalances: false, // EUR and CHF balances of the linked DFX account (403 WalletFeatureDisabled while off)
   },
 };

@@ -344,7 +344,7 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    requests (`PUT /v1/wallet/addresses` after its session check, README.md "Wallet families"), its sync jobs do not
    run, and nothing calls its client; tests cover both positions. Met for `spark` (the Spark sync runs only while it is
    on, `src/sync/spark/spark-config.ts`), for `evm` (there is no EVM sync), and for `fiatBalances` (`GET
-   /v1/wallet/fiat` answers 404 `FIAT_BALANCES_DISABLED` before the session check; the fiat sync jobs exist only while
+/v1/wallet/fiat` answers 403 `WalletFeatureDisabled` before the session check; the fiat sync jobs exist only while
    it is on, `src/sync/dfx/dfx-fiat-config.ts`, and log nothing while it is off; `test/fiat/fiat-http.spec.ts`,
    `test/sync/dfx/dfx-fiat-module.spec.ts`); the family switch is tested in both
    positions for routes of all three families (`test/wallet-families.spec.ts`, `test/bitcoin-family-guard.spec.ts`,
