@@ -207,16 +207,26 @@ function sats(amount: string | null): bigint | null {
   return value > 0n ? value : null;
 }
 
+const seen = (tx: ChainTx) => (tx.blockTime ?? tx.seenAt).getTime();
+
 /**
  * Payouts that reached the wallet before DFX named them. The wallet stores an incoming transaction within seconds, DFX
- * names it in a later sync of the link; meanwhile an incoming chain transaction that no DFX transaction names, on the
- * payout network, seen after the business transaction was created, with exactly its amount of the native coin, belongs
- * to that buy, swap or referral (one being paid out or completed, the oldest first), so it is never counted twice.
+ * names it in a later sync of the link; meanwhile it must not count twice. The open business transactions (buys, swaps
+ * and referral rewards being paid out or completed, with a native-coin payout not named yet) are taken oldest first,
+ * the incoming chain transactions that no DFX transaction names earliest first, so the result never depends on the
+ * order of the stored rows:
+ *
+ * 1. A transaction on the payout network, seen at or after the business transaction was created, with exactly its
+ *    amount, is its payout.
+ * 2. A remaining transaction that pays exactly the oldest remaining business transactions on its network created up to
+ *    it (their amounts add up to its amount) is the payout of each of them: one payout of several buys.
  */
 function unnamedPayouts(chain: ReadonlyMap<string, ChainTx>, rows: readonly DfxRow[]): Map<string, ChainTx> {
   const named = new Set(rows.flatMap((row) => dfxReferences(row).map(({ ref }) => chainKey(ref.networkId, ref.txId))));
-  const payouts = new Map<string, ChainTx>();
-  const taken = new Set<string>();
+  const candidates = [...chain]
+    .filter(([key, tx]) => !named.has(key) && tx.received > tx.sent)
+    .sort(([keyA, a], [keyB, b]) => seen(a) - seen(b) || keyA.localeCompare(keyB));
+  const amounts = new Map(rows.map((row) => [row.uid, sats(row.outputAmount)]));
   const open = rows
     .filter(
       (row) =>
@@ -224,21 +234,44 @@ function unnamedPayouts(chain: ReadonlyMap<string, ChainTx>, rows: readonly DfxR
         row.kind !== 'deposit' &&
         row.outputTxId === null &&
         row.outputAsset === NATIVE_SYMBOL &&
+        amounts.get(row.uid) !== null &&
         ['processing', 'completed'].includes(dfxState(row.state)),
     )
-    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.uid.localeCompare(b.uid));
+  const payouts = new Map<string, ChainTx>();
+  const taken = new Set<string>();
   for (const row of open) {
-    const amount = sats(row.outputAmount);
-    for (const [key, tx] of chain) {
-      const fits =
+    const found = candidates.find(
+      ([key, tx]) =>
+        !taken.has(key) &&
         tx.networkId === row.outputNetwork &&
-        tx.received - tx.sent === amount &&
-        (tx.blockTime ?? tx.seenAt) >= row.createdAt;
-      if (fits && !named.has(key) && !taken.has(key)) {
-        taken.add(key);
-        payouts.set(row.uid, tx);
+        tx.received - tx.sent === amounts.get(row.uid) &&
+        seen(tx) >= row.createdAt.getTime(),
+    );
+    if (found) {
+      taken.add(found[0]);
+      payouts.set(row.uid, found[1]);
+    }
+  }
+  for (const [key, tx] of candidates) {
+    if (taken.has(key)) {
+      continue;
+    }
+    const batch: DfxRow[] = [];
+    let sum = 0n;
+    for (const row of open) {
+      if (payouts.has(row.uid) || row.outputNetwork !== tx.networkId || row.createdAt.getTime() > seen(tx)) {
+        continue;
+      }
+      batch.push(row);
+      sum += amounts.get(row.uid) as bigint;
+      if (sum >= tx.received - tx.sent) {
         break;
       }
+    }
+    if (sum === tx.received - tx.sent) {
+      taken.add(key);
+      batch.forEach((row) => payouts.set(row.uid, tx));
     }
   }
   return payouts;

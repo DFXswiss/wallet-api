@@ -244,6 +244,74 @@ describe('history matcher', () => {
     ]);
   });
 
+  it('gives unnamed payouts of the same amount to the buys in time order, whatever the order of the stored rows', () => {
+    const buy = (uid: string, createdAt: Date) =>
+      dfxRow({
+        uid,
+        kind: 'buy',
+        state: 'Completed',
+        outputAmount: '0.1',
+        outputAsset: 'BTC',
+        outputNetwork: 'Bitcoin',
+        createdAt,
+      });
+    const entries = matchHistory(
+      [
+        chainTx({ txId: TXID(46), received: 10_000_000n, blockTime: T('11:30') }),
+        chainTx({ txId: TXID(45), received: 10_000_000n, blockTime: T('10:30') }),
+      ],
+      [buy('L2', T('11:00')), buy('L1', T('10:00'))],
+    );
+    expect(entries.map((entry) => [entry.id, entry.entry.chainTxIds.map((ref) => ref.txId)])).toEqual([
+      ['d-L2', [TXID(46)]],
+      ['d-L1', [TXID(45)]],
+    ]);
+  });
+
+  it('merges one unnamed payout of several buys into each of them, only when it pays them exactly', () => {
+    const buy = (uid: string, outputAmount: string, createdAt: Date, outputNetwork = 'Bitcoin') =>
+      dfxRow({
+        uid,
+        kind: 'buy',
+        state: 'PayoutInProgress',
+        outputAmount,
+        outputAsset: 'BTC',
+        outputNetwork,
+        createdAt,
+      });
+    const entries = matchHistory(
+      [
+        // pays P1 and P2 (0.01 + 0.02)
+        chainTx({ txId: TXID(50), received: 3_000_000n, blockTime: T('12:00') }),
+        // P3 and P4 make 0.025 only, P5 is on another network, P6 came later
+        chainTx({ txId: TXID(51), received: 3_000_000n, blockTime: T('14:00') }),
+        // P3, P4 and P6 make 0.065
+        chainTx({ txId: TXID(52), received: 9_000_000n, blockTime: T('15:00') }),
+        chainTx({ txId: TXID(53), received: 6_000_000n, blockTime: T('16:00') }),
+      ],
+      [
+        buy('P2', '0.02', T('10:00')),
+        buy('P1', '0.01', T('10:00')),
+        buy('P3', '0.02', T('11:00')),
+        buy('P4', '0.005', T('11:00')),
+        buy('P5', '0.05', T('13:00'), 'BitcoinTestnet4'),
+        buy('P6', '0.04', T('14:30')),
+      ],
+    );
+    const byId = new Map(entries.map((entry) => [entry.id, entry]));
+    expect(byId.get('d-P1')!.entry.chainTxIds).toEqual([{ networkId: 'Bitcoin', txId: TXID(50) }]);
+    expect(byId.get('d-P2')!.entry.chainTxIds).toEqual([{ networkId: 'Bitcoin', txId: TXID(50) }]);
+    expect(byId.get('d-P1')!.entry.legs).toEqual([{ assetId: 'Bitcoin:BTC', amount: '0.01', direction: 'in' }]);
+    for (const uid of ['P3', 'P4', 'P5', 'P6']) {
+      expect(byId.get(`d-${uid}`)!.entry.chainTxIds).toEqual([]);
+    }
+    expect(entries.filter((entry) => entry.dfxUid === null).map((entry) => entry.entry.chainTxIds[0].txId)).toEqual([
+      TXID(53),
+      TXID(52),
+      TXID(51),
+    ]);
+  });
+
   it('shows a pending buy before any delivery, and an unassigned bank deposit on its own', () => {
     const entries = matchHistory(
       [],
