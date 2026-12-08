@@ -16,6 +16,6 @@ export const LocEnvironment: EnvironmentConfig = {
   },
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
   walletFeatures: {
-    chainReceipts: true, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
+    chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
   },
 };

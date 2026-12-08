@@ -18,6 +18,8 @@ import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { signSparkMessage } from '../spark-identity-proof.fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
+import { WalletFeatures } from '../../src/config/wallet-features';
+import { allFeaturesOn } from '../wallet-features.fixtures';
 import { KNOWN_ENDPOINT_VIOLATIONS } from './known-violations';
 import { NetworkGuard } from './network-guard';
 import { TestAuthenticator } from './test-authenticator';
@@ -540,7 +542,7 @@ function cases(context: Context): Case[] {
       path: `/v1/wallet/ens/name?address=0x${'ab'.repeat(20)}`,
     },
 
-    // PDF receipt of a chain transaction (wallet feature `chainReceipts`, on in loc): a confirmed transaction of
+    // PDF receipt of a chain transaction (wallet feature `chainReceipts`, switched on for this test): a confirmed transaction of
     // RECEIVE (storeReceiptTransaction), rendered in the process.
     {
       route: `GET ${bitcoinRoute}/transactions/:txid/receipt`,
@@ -627,6 +629,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(WalletFamilies)
       .useValue(allFamiliesOn())
+      .overrideProvider(WalletFeatures)
+      .useValue(allFeaturesOn())
       .compile();
     app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
     configureWalletApp(app, 'loc', process.env.PASSKEY_ORIGIN);

@@ -161,14 +161,16 @@ A feature that is deployed before it is released has a switch of its own in each
 `walletFeatures` (src/config/wallet-features.ts). Every file must set every feature to `true` or `false`; a missing
 switch, another value, or an unknown feature stops boot. While a feature is off, its routes answer 403
 `WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
-else behaves as without the feature. `GET /v1/wallet/config` does not list the features.
+else behaves as without the feature. `GET /v1/wallet/config` does not list the features. A feature is on in `dev` and
+off in `stg` and `prd` until it is released; `loc` follows Production (CONTRIBUTING.md, "Feature configuration", point
+7), so the tests of a feature switch it on themselves.
 
 | Environment (`ENVIRONMENT`) | `chainReceipts` |
 | --------------------------- | --------------- |
 | `prd`                       | `false`         |
 | `stg`                       | `false`         |
 | `dev`                       | `true`          |
-| `loc`                       | `true`          |
+| `loc`                       | `false`         |
 
 - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
   transaction (section "`GET transactions/:txid/receipt`"). The route belongs to the family `bitcoin`, which it checks
