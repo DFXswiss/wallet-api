@@ -58,6 +58,7 @@ outside the database.
 
 Endpoints that already follow rule 2 (green in the same test): `GET health`, `GET config`, `GET chains`,
 `GET lists/:id`, the passkey ceremonies (`register/*`, `authenticate/*`, `revoke/*`, `GET credentials`),
+`POST logout`,
 `PUT/GET addresses` (Spark addresses are only checked and stored, `src/addresses/spark-address.ts`), and
 `POST diagnostics`. `GET chains` and `GET lists/:id` read JSON files that ship in the image
 (`src/wallet/data/`); they reach no other program. Moving them into the database is optional and not part of this
