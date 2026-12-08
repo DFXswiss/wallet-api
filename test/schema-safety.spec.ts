@@ -16,6 +16,7 @@ const migrations = [
   'src/migrations/1798480000000-ProvenAddressOwner.ts',
   'src/migrations/1798490000000-BtcProbeTurn.ts',
   'src/migrations/1798720000000-PasskeyCeremonyBegin.ts',
+  'src/migrations/1798730000000-EncryptedSecret.ts',
   'src/migrations/1798800000000-PortfolioHistory.ts',
 ];
 const files = [
@@ -78,6 +79,8 @@ describe('wallet schema safety', () => {
       'spark_receive_request',
       'spark_send_request',
       'spark_identity_challenge',
+      'encrypted_secret',
+      'encrypted_secret_slot',
       'passkey_ceremony_begin',
       'portfolio_account',
       'portfolio_holding',

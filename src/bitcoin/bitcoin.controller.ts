@@ -48,8 +48,9 @@ export class BitcoinController {
     const walletAccountId = request.walletAccountId as string;
     // After the guards and the ValidationPipe, before any service check: every such request uses the budget.
     this.accounts.take(walletAccountId);
-    const { alongside, ...view } = await this.chain.account(walletAccountId, blockchain, dto, (db) =>
-      this.send.outgoing(walletAccountId, blockchain, db),
+    // The outgoing transactions of the wallet the view answers: the passkey wallet, or one imported seed.
+    const { alongside, ...view } = await this.chain.account(walletAccountId, blockchain, dto, (db, wallet) =>
+      this.send.outgoing(walletAccountId, blockchain, wallet.importId, db),
     );
     return { ...view, outgoing: alongside };
   }
@@ -72,6 +73,6 @@ export class BitcoinController {
     @Param('blockchain') blockchain: string,
     @Body() dto: BitcoinDescriptorRequestDto,
   ) {
-    return this.chain.registerDescriptor(request.walletAccountId as string, blockchain, dto.descriptor);
+    return this.chain.registerDescriptor(request.walletAccountId as string, blockchain, dto.descriptor, dto.importId);
   }
 }
