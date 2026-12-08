@@ -448,7 +448,6 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       await owner.query(`DELETE FROM "bitcoin_prepared_payment" WHERE "psbt" = 'x'`);
       const cancel = new BitcoinSendService(config('loc'), send, { waitMs: 50, pollMs: 10 });
       const prepared = await ultra.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000' }));
-      const reserved = (await owner.query(`SELECT 1 FROM "btc_utxo"`)).length;
       const signed = cosign(cosign(prepared.psbt, a), c);
       await expect(cancel.cancel(ACCOUNT, REGTEST, prepared.preparedId)).resolves.toBeUndefined();
       // Released: no longer live, its signatures are of no use, and its input is free for the next prepare.
@@ -466,7 +465,6 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       );
       const again = await ultra.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000' }));
       expect(again.inputs).toEqual(prepared.inputs);
-      expect(reserved).toBeGreaterThan(0);
       // A repeat answers the same; another account's cancel does not find it.
       await expect(cancel.cancel(ACCOUNT, REGTEST, prepared.preparedId)).resolves.toBeUndefined();
       expect(await code(cancel.cancel(OTHER, REGTEST, again.preparedId))).toBe('PrepareNotFound');

@@ -14,6 +14,9 @@ export const BIP48_SCRIPT_TYPE_P2WSH = 2;
 /** Hardened indexes are below 2^31. */
 const MAX_HARDENED_INDEX = 0x7fffffff;
 
+/** The offset of a hardened derivation step. */
+const HARDENED = 0x80000000;
+
 /** The depth of a BIP-48 account key: m / 48h / coin h / account h / script type h. */
 export const BIP48_KEY_DEPTH = 4;
 
@@ -166,8 +169,6 @@ export type DerivedMultisigAddress = {
   /** The three keys in the order of the witness script. */
   derivations: MultisigDerivation[];
 };
-
-const HARDENED = 0x80000000;
 
 /**
  * The P2WSH address of `chain/index`: the three child keys `KEY/chain/index`, sorted (BIP-67, `sortedmulti`), in a
