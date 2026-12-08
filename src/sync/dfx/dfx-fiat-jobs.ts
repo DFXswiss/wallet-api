@@ -107,15 +107,17 @@ export function fiatBalanceJob(
 }
 
 type QuoteRow = { currency: string; price: number; source_time: Date; synced_at: Date };
-type PointRow = { currency: string; resolution: string; time: string; price: number };
+type PointRow = { currency: string; resolution: string; time: string; price: number; synced_at: Date };
 
 /**
  * `dfx.fiat-rates`: the value of one EUR and one CHF in `chf`, `eur`, and `usd`, derived from the stored BTC prices
  * (BTC in the currency divided by BTC in EUR or CHF), as `price_quote` and `price_point` rows of the assets `eur` and
  * `chf`, so a reader of the price tables (the pre-computed portfolio, once it is in this repository) can value a fiat
  * holding like any other asset; no further source is asked. A rate whose BTC prices are missing is not written (the
- * holding's value in that currency stays unknown); a rate carries the older `source_time` and `synced_at` of its two
- * BTC quotes. A series is written again only when it changed since the last run of this process.
+ * holding's value in that currency stays unknown). A derived quote carries the older `source_time` and `synced_at` of
+ * its two BTC quotes, and every point of a derived series the oldest `synced_at` of its two BTC series, so a rate never
+ * looks fresher than the BTC prices it comes from (readers judge freshness by `synced_at`). A series is written again
+ * only when its points or that time changed since the last run of this process.
  */
 export function fiatRateJob(db: TransactionalDb, intervalMs: number): SyncJob {
   const written = new Map<string, string>();
@@ -155,16 +157,20 @@ export function fiatRateJob(db: TransactionalDb, intervalMs: number): SyncJob {
       }
 
       const rows = await db.query<PointRow>(
-        `SELECT "currency", "resolution", extract(epoch FROM "time")::bigint AS "time", "price" FROM "price_point"
-         WHERE "asset" = $1 ORDER BY "currency", "resolution", "time"`,
+        `SELECT "currency", "resolution", extract(epoch FROM "time")::bigint AS "time", "price", "synced_at"
+         FROM "price_point" WHERE "asset" = $1 ORDER BY "currency", "resolution", "time"`,
         [PRICE_ASSET],
       );
       const series = new Map<string, PricePoint[]>();
+      // The oldest `synced_at` of each BTC series, as the price routes judge a series (src/prices/price.store.ts).
+      const oldest = new Map<string, number>();
       for (const row of rows) {
         const key = `${row.currency}:${row.resolution}`;
         const points = series.get(key) ?? [];
         points.push({ time: Number(row.time), price: Number(row.price) });
         series.set(key, points);
+        const syncedAt = new Date(row.synced_at).getTime();
+        oldest.set(key, Math.min(oldest.get(key) ?? syncedAt, syncedAt));
       }
       for (const fiat of FIAT_CURRENCIES) {
         const asset = fiatPriceAsset(fiat);
@@ -179,8 +185,11 @@ export function fiatRateJob(db: TransactionalDb, intervalMs: number): SyncJob {
               time: point.time,
               price: point.price / priceAt(base, point.time),
             }));
+            const syncedAt = new Date(
+              Math.min(oldest.get(`${asset}:${period}`) as number, oldest.get(`${currency}:${period}`) as number),
+            );
             const key = `${asset}:${currency}:${period}`;
-            const content = JSON.stringify(points);
+            const content = JSON.stringify({ points, syncedAt: syncedAt.getTime() });
             if (written.get(key) === content) {
               continue;
             }
@@ -192,9 +201,16 @@ export function fiatRateJob(db: TransactionalDb, intervalMs: number): SyncJob {
               ]);
               await tx.query(
                 `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
-                 SELECT $1, $2, $3, to_timestamp(s."time"), s."price", now()
+                 SELECT $1, $2, $3, to_timestamp(s."time"), s."price", $6::timestamptz
                  FROM unnest($4::double precision[], $5::double precision[]) AS s("time", "price")`,
-                [asset, currency, period, points.map((point) => point.time), points.map((point) => point.price)],
+                [
+                  asset,
+                  currency,
+                  period,
+                  points.map((point) => point.time),
+                  points.map((point) => point.price),
+                  syncedAt,
+                ],
               );
             });
             written.set(key, content);

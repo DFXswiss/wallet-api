@@ -486,15 +486,15 @@ logs nothing. While it is on without `SYNC_DFX_API_URL` it has no jobs and warns
 `notSynced` for every linked account.
 
 - **Source.** The DFX API, with the read-only credential of the DFX account a wallet linked (`dfx_link`; only
-  `wallet_sync` reads the column `credential`, the role of wallet-api may write it and may not select it). No route
-  creates a link yet, so `dfx_link` stays empty and the job has nothing to sync until one exists: `GET /v1/fiat-balance`
-  (`{ balances: [{ currency, available, reserved, pending }], updated }`) and
+  `wallet_sync` reads the column `credential`, the role of wallet-api may write it and may not select it). The job reads
+  `GET /v1/fiat-balance` (`{ balances: [{ currency, available, reserved, pending }], updated }`) and
   `GET /v1/fiat-balance/history?currency&from&limit` (an array of `{ id, type, currency, amount, availableDelta,
 reservedDelta, orderId?, transactionUid?, created }`, `type` one of `DepositCredited`, `BuyReserved`,
   `BuyReservationReleased`, `BuySettled`, `SaleProceedsCredited`, `PayoutReserved`, `PayoutSent`, `PayoutReturned`;
   oldest first, starting at `from`, which is inclusive: the paging below relies on that order). GET only, no redirect, 15 s and 1 MiB per answer. Amounts are decimals with at most two places; another answer stores
   nothing. Requests carry the credential of one account and nothing of another; errors are stored as short codes,
-  never with the credential or an answer.
+  never with the credential or an answer. No route creates a link yet, so `dfx_link` stays empty and the job has
+  nothing to sync until one exists.
 - **`dfx.fiat-balances`** (`SYNC_DFX_FIAT_INTERVAL_SECONDS`, 60 s): per run at most `SYNC_DFX_FIAT_BATCH` (50) linked
   accounts (not `revoked`) that were not tried within the interval, never tried first. Per account the balances, then
   per currency the movements created at or after the newest stored one (pages of 100, the next page from the newest
@@ -506,9 +506,11 @@ reservedDelta, orderId?, transactionUid?, created }`, `type` one of `DepositCred
   batch, the job runs again at once.
 - **`dfx.fiat-rates`** (`SYNC_DFX_FIAT_RATE_INTERVAL_SECONDS`, 60 s): the value of one EUR and one CHF in `chf`,
   `eur`, and `usd`, derived from the stored BTC prices (BTC in the currency divided by BTC in EUR or CHF), written as
-  `price_quote` and `price_point` rows of the assets `eur` and `chf`. No further source is asked. A rate carries the
-  older `source_time` and `synced_at` of its two BTC quotes, so it never looks fresher than they are. They are there for
-  the pre-computed portfolio, which is not in this repository yet.
+  `price_quote` and `price_point` rows of the assets `eur` and `chf`. No further source is asked. A derived quote
+  carries the older `source_time` and `synced_at` of its two BTC quotes, and every point of a derived series the oldest
+  `synced_at` of its two BTC series, so a rate never looks fresher than the BTC prices it comes from; a series is
+  written again when its points or that time change. They are there for the pre-computed portfolio, which is not in
+  this repository yet.
 - **Portfolio source.** `fiatHoldings` (`src/sync/dfx/fiat-portfolio-source.ts`) gives the holdings `fiat:EUR` and
   `fiat:CHF` (source `fiat`, cents) with their ledger: value `available + reserved`, `pending` never counted, each
   movement with what it moved of `available + reserved`, and an opening entry for what the stored movements do not

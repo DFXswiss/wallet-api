@@ -714,6 +714,45 @@ describe('fiat balances in the database', () => {
     expect(new Date(quotes[3].synced_at).getTime()).toBeGreaterThan(stale.getTime());
   });
 
+  it('gives a derived series the oldest synced_at of its two BTC series and rewrites it when that time moves', async () => {
+    const job = fiatRateJob(db, 60_000);
+    await source.query(
+      `INSERT INTO "price_point" VALUES
+       ('btc', 'chf', '1d', to_timestamp(1000), 90000, '2026-12-07T10:00:05Z'),
+       ('btc', 'chf', '1d', to_timestamp(2000), 72000, now()),
+       ('btc', 'eur', '1d', to_timestamp(1000), 100000, now()), ('btc', 'eur', '1d', to_timestamp(2000), 80000, now())`,
+    );
+    const synced = async () =>
+      (
+        await source.query(
+          `SELECT "asset", "currency", min("synced_at") AS "syncedAt" FROM "price_point" WHERE "asset" <> 'btc'
+           GROUP BY 1, 2 ORDER BY 1, 2`,
+        )
+      ).map((row: { asset: string; currency: string; syncedAt: Date }) => [row.asset, row.currency, row.syncedAt]);
+    await job.run();
+    const stale = t('2026-12-07T10:00:05Z');
+    // Every derived series that uses the BTC/CHF series, whose oldest point was synced at the stale time, keeps that
+    // time; only EUR in EUR uses the fresh BTC/EUR series alone.
+    const before = await synced();
+    expect(before.slice(0, 3)).toEqual([
+      ['chf', 'chf', stale],
+      ['chf', 'eur', stale],
+      ['eur', 'chf', stale],
+    ]);
+    expect(before[3].slice(0, 2)).toEqual(['eur', 'eur']);
+    expect(new Date(before[3][2]).getTime()).toBeGreaterThan(stale.getTime());
+    // The BTC/CHF series is synced again with the same prices: the derived series follow its new time.
+    await source.query(`UPDATE "price_point" SET "synced_at" = '2026-12-07T11:00:00Z' WHERE "asset" = 'btc'`);
+    await job.run();
+    const fresh = t('2026-12-07T11:00:00Z');
+    expect(await synced()).toEqual([
+      ['chf', 'chf', fresh],
+      ['chf', 'eur', fresh],
+      ['eur', 'chf', fresh],
+      ['eur', 'eur', fresh],
+    ]);
+  });
+
   it('migrates down and up again', async () => {
     while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'DfxLink%'`)).length > 0) {
       await source.undoLastMigration();
