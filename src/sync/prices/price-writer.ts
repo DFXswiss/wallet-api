@@ -1,43 +1,121 @@
-import { PRICE_ASSET, PriceCurrency, PricePeriod } from '../../prices/price-periods';
+import { PRICE_ASSET, PRICE_PERIODS, PriceCurrency, PricePeriod } from '../../prices/price-periods';
 import type { Queryable } from '../database';
 import type { Quote, SeriesPoint } from './price-parsers';
+import { PERIOD_STEP_SECONDS, headWrite } from './price-series';
 
 /** Anything that runs SQL and can open a transaction: the sync service's database. */
 export type TransactionalDb = Queryable & { transaction<T>(work: (tx: Queryable) => Promise<T>): Promise<T> };
 
+type SeriesKey = { currency: string; resolution: string; time: number };
+
 /**
  * Writes `price_quote` and `price_point` (docs/sync-migration-plan.md, step 4). Only the sync service writes these
  * tables; the endpoints of wallet-api read them.
+ *
+ * A series is kept, not fetched again: the current price extends every series (`saveQuotes`), and the source is asked
+ * only for steps that have no point (`addPoints`). A point of a past step is never changed.
  */
 export class PriceWriter {
   constructor(private readonly db: TransactionalDb) {}
 
-  /** Stores the current prices, all with the same source time and sync time. */
+  /**
+   * Stores the current prices, all with the same source time and sync time, and writes each into the series of every
+   * period (`headWrite`), in one database transaction.
+   */
   async saveQuotes(quotes: readonly Quote[], sourceTime: Date): Promise<void> {
+    const currencies = quotes.map((quote) => quote.currency);
+    const time = Math.floor(sourceTime.getTime() / 1000);
+    await this.db.transaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO "price_quote" ("asset", "currency", "price", "source_time", "synced_at")
+         SELECT $1, q."currency", q."price", $4, now()
+         FROM unnest($2::text[], $3::double precision[]) AS q("currency", "price")
+         ON CONFLICT ("asset", "currency") DO UPDATE SET "price" = EXCLUDED."price",
+           "source_time" = EXCLUDED."source_time", "synced_at" = EXCLUDED."synced_at"`,
+        [PRICE_ASSET, currencies, quotes.map((quote) => quote.price), sourceTime],
+      );
+      const rows: { currency: string; resolution: string; time: string | number }[] = await tx.query(
+        `SELECT DISTINCT ON ("currency", "resolution") "currency", "resolution",
+           extract(epoch FROM "time")::bigint AS "time"
+         FROM "price_point" WHERE "asset" = $1 AND "currency" = ANY($2::text[])
+         ORDER BY "currency", "resolution", "time" DESC`,
+        [PRICE_ASSET, currencies],
+      );
+      const newest = new Map(rows.map((row) => [`${row.currency}/${row.resolution}`, Number(row.time)]));
+      const removals: SeriesKey[] = [];
+      const writes: (SeriesKey & { price: number })[] = [];
+      for (const quote of quotes) {
+        for (const period of PRICE_PERIODS) {
+          const write = headWrite(newest.get(`${quote.currency}/${period}`), time, PERIOD_STEP_SECONDS[period]);
+          if (!write) {
+            continue;
+          }
+          if (write.remove !== null) {
+            removals.push({ currency: quote.currency, resolution: period, time: write.remove });
+          }
+          writes.push({ currency: quote.currency, resolution: period, time, price: quote.price });
+        }
+      }
+      if (removals.length > 0) {
+        await tx.query(
+          `DELETE FROM "price_point" AS p
+           USING unnest($2::text[], $3::text[], $4::bigint[]) AS r("currency", "resolution", "time")
+           WHERE p."asset" = $1 AND p."currency" = r."currency" AND p."resolution" = r."resolution"
+             AND p."time" = to_timestamp(r."time")`,
+          [PRICE_ASSET, ...columns(removals)],
+        );
+      }
+      if (writes.length > 0) {
+        await tx.query(
+          `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
+           SELECT $1, w."currency", w."resolution", to_timestamp(w."time"), w."price", now()
+           FROM unnest($2::text[], $3::text[], $4::bigint[], $5::double precision[])
+             AS w("currency", "resolution", "time", "price")
+           ON CONFLICT ("asset", "currency", "resolution", "time") DO UPDATE SET "price" = EXCLUDED."price",
+             "synced_at" = EXCLUDED."synced_at"`,
+          [PRICE_ASSET, ...columns(writes), writes.map((write) => write.price)],
+        );
+      }
+    });
+  }
+
+  /** The stored series of (currency, period), oldest first. */
+  async series(currency: PriceCurrency, period: PricePeriod): Promise<SeriesPoint[]> {
+    const rows: { time: string | number; price: number }[] = await this.db.query(
+      `SELECT extract(epoch FROM "time")::bigint AS "time", "price" FROM "price_point"
+       WHERE "asset" = $1 AND "currency" = $2 AND "resolution" = $3 ORDER BY "time"`,
+      [PRICE_ASSET, currency, period],
+    );
+    return rows.map((row) => ({ time: Number(row.time), price: Number(row.price) }));
+  }
+
+  /** Adds points of steps that have none; a point already stored at the same time stays as it is. */
+  async addPoints(currency: PriceCurrency, period: PricePeriod, points: readonly SeriesPoint[]): Promise<void> {
+    if (points.length === 0) {
+      return;
+    }
     await this.db.query(
-      `INSERT INTO "price_quote" ("asset", "currency", "price", "source_time", "synced_at")
-       SELECT $1, q."currency", q."price", $4, now()
-       FROM unnest($2::text[], $3::double precision[]) AS q("currency", "price")
-       ON CONFLICT ("asset", "currency") DO UPDATE SET "price" = EXCLUDED."price",
-         "source_time" = EXCLUDED."source_time", "synced_at" = EXCLUDED."synced_at"`,
-      [PRICE_ASSET, quotes.map((quote) => quote.currency), quotes.map((quote) => quote.price), sourceTime],
+      `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
+       SELECT $1, $2, $3, to_timestamp(s."time"), s."price", now()
+       FROM unnest($4::bigint[], $5::double precision[]) AS s("time", "price")
+       ON CONFLICT ("asset", "currency", "resolution", "time") DO NOTHING`,
+      [PRICE_ASSET, currency, period, points.map((point) => point.time), points.map((point) => point.price)],
     );
   }
 
-  /** Replaces one series in one database transaction, so a reader sees the old or the new series, never a mix. */
-  async replaceSeries(currency: PriceCurrency, period: PricePeriod, points: readonly SeriesPoint[]): Promise<void> {
-    await this.db.transaction(async (tx) => {
-      await tx.query(`DELETE FROM "price_point" WHERE "asset" = $1 AND "currency" = $2 AND "resolution" = $3`, [
-        PRICE_ASSET,
-        currency,
-        period,
-      ]);
-      await tx.query(
-        `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
-         SELECT $1, $2, $3, to_timestamp(s."time"), s."price", now()
-         FROM unnest($4::double precision[], $5::double precision[]) AS s("time", "price")`,
-        [PRICE_ASSET, currency, period, points.map((point) => point.time), points.map((point) => point.price)],
-      );
-    });
+  /** Drops the points before `from` (Unix seconds) except the newest of them, so the period stays covered. */
+  async prune(currency: PriceCurrency, period: PricePeriod, from: number): Promise<void> {
+    await this.db.query(
+      `DELETE FROM "price_point" WHERE "asset" = $1 AND "currency" = $2 AND "resolution" = $3 AND "time" < (
+         SELECT max("time") FROM "price_point"
+         WHERE "asset" = $1 AND "currency" = $2 AND "resolution" = $3 AND "time" <= to_timestamp($4)
+       )`,
+      [PRICE_ASSET, currency, period, from],
+    );
   }
+}
+
+/** The key columns of `rows`, as the arrays of an `unnest`. */
+function columns(rows: readonly SeriesKey[]): [string[], string[], number[]] {
+  return [rows.map((row) => row.currency), rows.map((row) => row.resolution), rows.map((row) => row.time)];
 }

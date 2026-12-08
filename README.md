@@ -322,13 +322,15 @@ parameters are required and are compared exactly, in lower case. Response 200 is
 ```
 
 `time` is Unix seconds, `price` the price of 1 BTC in `currency`. The series is read from `price_point`, which the
-sync service keeps per (currency, period), and downsampled on this server to at most 120 points, evenly spaced by
-index, always with the first and the last point. The route reaches nothing outside the database.
+sync service keeps per (currency, period) and extends with the current price, and downsampled on this server to at most
+120 points, evenly spaced by index, always with the first and the last point. The route reaches nothing outside the
+database.
 
-How fresh the series is: `Last-Modified` is the time the sync service wrote it. A series counts as fresh for 5 minutes
-(`1d`), 15 minutes (`1w`), or 1 hour (`1m`, `1y`, `all`). A fresh series carries `Cache-Control: public,
-max-age=<seconds>`, what is left of that time, so the CDN may keep it that long; an older one is still answered, with
-`Cache-Control: no-cache`. Error answers carry `Cache-Control: no-store`.
+How fresh the series is: `Last-Modified` is the time the sync service last wrote it (the current price extends every
+series, see [docs/sync-service.md](docs/sync-service.md)). A series counts as fresh for 5 minutes (`1d`), 15 minutes
+(`1w`), or 1 hour (`1m`, `1y`, `all`). A fresh series carries `Cache-Control: public, max-age=<seconds>`, what is left
+of that time, so the CDN may keep it that long; an older one is still answered, with `Cache-Control: no-cache`. Error
+answers carry `Cache-Control: no-store`.
 
 Errors:
 

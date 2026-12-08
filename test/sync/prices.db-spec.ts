@@ -66,36 +66,80 @@ describe('price tables (step 4)', () => {
         { currency: 'eur', price: 77_000, sourceTime: new Date('2026-12-01T10:00:00Z') },
       ]);
       expect(quotes[0].syncedAt).toBeInstanceOf(Date);
-
-      await writer.replaceSeries('chf', '1d', [
-        { time: 1_700_000_000, price: 1 },
-        { time: 1_700_000_300, price: 2 },
-      ]);
-      await writer.replaceSeries('chf', '1w', [{ time: 1_700_000_000, price: 9 }]);
-      await writer.replaceSeries('chf', '1d', [
-        { time: 1_700_000_600, price: 3 },
-        { time: 1_700_000_300, price: 2.5 },
-      ]);
-      const series = await store.series('chf', '1d');
-      expect(series?.points).toEqual([
-        { time: 1_700_000_300, price: 2.5 },
-        { time: 1_700_000_600, price: 3 },
-      ]);
-      expect(series?.syncedAt).toBeInstanceOf(Date);
-      expect((await store.series('chf', '1w'))?.points).toEqual([{ time: 1_700_000_000, price: 9 }]);
-      expect(await store.series('eur', '1d')).toBeNull();
+      // The current price extends the series; within one step the newer price takes the older one's place.
+      const ten = Date.parse('2026-12-01T10:00:00Z') / 1000;
+      expect((await store.series('chf', '1d'))?.points).toEqual([{ time: ten + 60, price: 73_000 }]);
+      expect((await store.series('eur', '1y'))?.points).toEqual([{ time: ten, price: 77_000 }]);
+      expect((await store.series('chf', '1d'))?.syncedAt).toBeInstanceOf(Date);
+      expect(await store.series('usd', '1d')).toBeNull();
     } finally {
       await db.close();
     }
   });
 
-  it('keeps the old series when the replacement fails', async () => {
+  it('extends every series with the current price and never changes a past point', async () => {
     const db = syncDatabase();
     try {
       const writer = new PriceWriter(db);
-      await writer.replaceSeries('usd', '1m', [{ time: 1_700_000_000, price: 5 }]);
-      await expect(writer.replaceSeries('usd', '1m', [{ time: 1_700_000_000, price: -1 }])).rejects.toThrow();
-      expect((await new PriceStore(source).series('usd', '1m'))?.points).toEqual([{ time: 1_700_000_000, price: 5 }]);
+      const store = new PriceStore(source);
+      // Starts a step of 5 minutes and of an hour.
+      const t = 1_800_000_000;
+      await writer.addPoints('usd', '1d', [
+        { time: t - 600, price: 1 },
+        { time: t - 300, price: 2 },
+      ]);
+      await writer.saveQuotes([{ currency: 'usd', price: 3 }], new Date((t + 10) * 1000));
+      await writer.saveQuotes([{ currency: 'usd', price: 4 }], new Date((t + 40) * 1000));
+      await writer.saveQuotes([{ currency: 'usd', price: 5 }], new Date((t + 300) * 1000));
+      // An older price than the newest point does not enter the series.
+      await writer.saveQuotes([{ currency: 'usd', price: 9 }], new Date((t + 200) * 1000));
+      expect((await store.series('usd', '1d'))?.points).toEqual([
+        { time: t - 600, price: 1 },
+        { time: t - 300, price: 2 },
+        { time: t + 40, price: 4 },
+        { time: t + 300, price: 5 },
+      ]);
+      expect((await store.series('usd', '1w'))?.points).toEqual([{ time: t + 300, price: 5 }]);
+      expect((await store.series('usd', 'all'))?.points).toEqual([{ time: t + 300, price: 5 }]);
+
+      await writer.addPoints('usd', '1d', [
+        { time: t - 900, price: 0.5 },
+        { time: t - 600, price: 99 },
+      ]);
+      await writer.prune('usd', '1d', t - 400);
+      await writer.prune('usd', '1w', t - 400);
+      const kept = [
+        { time: t - 600, price: 1 },
+        { time: t - 300, price: 2 },
+        { time: t + 40, price: 4 },
+        { time: t + 300, price: 5 },
+      ];
+      expect(await writer.series('usd', '1d')).toEqual(kept);
+      expect(await writer.series('usd', '1w')).toEqual([{ time: t + 300, price: 5 }]);
+
+      // The series is as fresh as its newest write.
+      await source.query(
+        `UPDATE "price_point" SET "synced_at" = '2020-01-01T00:00:00Z'
+         WHERE "currency" = 'usd' AND "resolution" = '1d' AND "time" < to_timestamp($1)`,
+        [t],
+      );
+      expect((await store.series('usd', '1d'))?.syncedAt.getTime()).toBeGreaterThan(Date.parse('2021-01-01'));
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('stores neither the price nor a series point when the price is refused', async () => {
+    const db = syncDatabase();
+    try {
+      const writer = new PriceWriter(db);
+      const before = await writer.series('eur', '1m');
+      await expect(
+        writer.saveQuotes([{ currency: 'eur', price: -1 }], new Date('2027-01-01T00:00:00Z')),
+      ).rejects.toThrow();
+      await expect(writer.addPoints('eur', '1m', [{ time: 1_700_000_000, price: -1 }])).rejects.toThrow();
+      expect(await writer.series('eur', '1m')).toEqual(before);
+      expect(before).toHaveLength(1);
     } finally {
       await db.close();
     }

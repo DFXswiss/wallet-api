@@ -10,9 +10,19 @@ import {
   parsePriceProxyOrigin,
   readPriceSyncConfig,
 } from '../../src/sync/prices/price-config';
-import { parseMarketChart, parseSimplePrice } from '../../src/sync/prices/price-parsers';
+import { SeriesPoint, parseMarketChart, parseSimplePrice } from '../../src/sync/prices/price-parsers';
+import {
+  PERIOD_STEP_SECONDS,
+  headWrite,
+  keepFrom,
+  mergeSeries,
+  missingPoints,
+  seriesHoles,
+  stepOf,
+} from '../../src/sync/prices/price-series';
 import { PriceWriter } from '../../src/sync/prices/price-writer';
 import {
+  HISTORY_DAYS,
   HISTORY_INTERVAL_MS,
   HISTORY_MAX_BYTES,
   QUOTE_INTERVAL_MS,
@@ -365,10 +375,30 @@ describe('HttpJsonClient', () => {
 });
 
 describe('PriceWriter', () => {
-  it('upserts the quotes with one source time and the sync time of the database', async () => {
-    const db = new RecordingDb();
-    const writer = new PriceWriter(Object.assign(db, { transaction: jest.fn() }));
-    const sourceTime = new Date(NOW);
+  // 1_800_000_000 starts a step of 5 minutes and of an hour.
+  const T = 1_800_000_000;
+
+  function writerWith(answer: (sql: string) => unknown[] = () => []) {
+    const tx = new RecordingDb(answer);
+    const transaction = jest.fn(async (work: (q: RecordingDb) => Promise<unknown>) => work(tx));
+    const db = Object.assign(new RecordingDb(answer), { transaction });
+    return { writer: new PriceWriter(db as never), db, tx, transaction };
+  }
+  const verbs = (calls: readonly { sql: string }[]) =>
+    calls.map((call) => call.sql.trim().split(/\s+/).slice(0, 2).join(' '));
+
+  it('stores the quotes and extends every series with them in one transaction', async () => {
+    const { writer, tx, transaction } = writerWith((sql) =>
+      sql.includes('DISTINCT ON')
+        ? [
+            { currency: 'chf', resolution: '1d', time: String(T + 60) },
+            { currency: 'chf', resolution: '1w', time: T + 200 },
+            { currency: 'chf', resolution: '1m', time: T - 3600 },
+            { currency: 'chf', resolution: '1y', time: T + 120 },
+          ]
+        : [],
+    );
+    const sourceTime = new Date((T + 120) * 1000 + 999);
     await writer.saveQuotes(
       [
         { currency: 'chf', price: 1 },
@@ -376,67 +406,190 @@ describe('PriceWriter', () => {
       ],
       sourceTime,
     );
-    expect(db.calls).toHaveLength(1);
-    expect(db.calls[0].sql).toContain('INSERT INTO "price_quote"');
-    expect(db.calls[0].sql).toContain('ON CONFLICT ("asset", "currency") DO UPDATE');
-    expect(db.calls[0].params).toEqual(['btc', ['chf', 'usd'], [1, 2], sourceTime]);
+    expect(transaction).toHaveBeenCalledTimes(1);
+    expect(verbs(tx.calls)).toEqual(['INSERT INTO', 'SELECT DISTINCT', 'DELETE FROM', 'INSERT INTO']);
+    expect(tx.calls[0].sql).toContain('ON CONFLICT ("asset", "currency") DO UPDATE');
+    expect(tx.calls[0].params).toEqual(['btc', ['chf', 'usd'], [1, 2], sourceTime]);
+    expect(tx.calls[1].params).toEqual(['btc', ['chf', 'usd']]);
+    // chf 1d: the newest point is in the same step and gives way; 1w has a newer point and stays.
+    expect(tx.calls[2].params).toEqual(['btc', ['chf'], ['1d'], [T + 60]]);
+    expect(tx.calls[3].sql).toContain('DO UPDATE SET "price" = EXCLUDED."price"');
+    expect(tx.calls[3].params).toEqual([
+      'btc',
+      ['chf', 'chf', 'chf', 'chf', 'usd', 'usd', 'usd', 'usd', 'usd'],
+      ['1d', '1m', '1y', 'all', '1d', '1w', '1m', '1y', 'all'],
+      Array(9).fill(T + 120),
+      [1, 1, 1, 1, 2, 2, 2, 2, 2],
+    ]);
   });
 
-  it('replaces a series in one transaction', async () => {
-    const tx = new RecordingDb();
-    const transaction = jest.fn(async (work: (q: RecordingDb) => Promise<unknown>) => work(tx));
-    const writer = new PriceWriter(Object.assign(new RecordingDb(), { transaction }) as never);
-    await writer.replaceSeries('eur', '1w', [
+  it('writes no series point when every series has a newer one', async () => {
+    const { writer, tx } = writerWith((sql) =>
+      sql.includes('DISTINCT ON')
+        ? ['1d', '1w', '1m', '1y', 'all'].map((resolution) => ({ currency: 'eur', resolution, time: T + 1 }))
+        : [],
+    );
+    await writer.saveQuotes([{ currency: 'eur', price: 3 }], new Date(T * 1000));
+    expect(verbs(tx.calls)).toEqual(['INSERT INTO', 'SELECT DISTINCT']);
+  });
+
+  it('reads a series oldest first as numbers', async () => {
+    const { writer, db } = writerWith(() => [
+      { time: '10', price: '1.5' },
+      { time: 20, price: 2 },
+    ]);
+    await expect(writer.series('eur', '1w')).resolves.toEqual([
+      { time: 10, price: 1.5 },
+      { time: 20, price: 2 },
+    ]);
+    expect(db.calls[0].sql).toContain('ORDER BY "time"');
+    expect(db.calls[0].params).toEqual(['btc', 'eur', '1w']);
+  });
+
+  it('adds missing points without touching stored ones, and nothing for none', async () => {
+    const { writer, db } = writerWith();
+    await writer.addPoints('usd', '1y', []);
+    expect(db.calls).toHaveLength(0);
+    await writer.addPoints('usd', '1y', [
       { time: 10, price: 1 },
       { time: 20, price: 2 },
     ]);
-    expect(transaction).toHaveBeenCalledTimes(1);
-    expect(tx.calls.map((call) => call.sql.split('"')[0].trim() + ' ' + call.sql.split('"')[1])).toEqual([
-      'DELETE FROM price_point',
-      'INSERT INTO price_point',
+    expect(db.calls[0].sql).toContain('ON CONFLICT ("asset", "currency", "resolution", "time") DO NOTHING');
+    expect(db.calls[0].params).toEqual(['btc', 'usd', '1y', [10, 20], [1, 2]]);
+  });
+
+  it('drops the points before the period but the newest of them', async () => {
+    const { writer, db } = writerWith();
+    await writer.prune('chf', '1m', T);
+    expect(db.calls[0].sql).toContain('"time" < (');
+    expect(db.calls[0].sql).toContain('max("time")');
+    expect(db.calls[0].params).toEqual(['btc', 'chf', '1m', T]);
+  });
+});
+
+describe('price series', () => {
+  const T = 1_800_000_000;
+
+  it('has the step of the source per period', () => {
+    expect(PERIOD_STEP_SECONDS).toEqual({ '1d': 300, '1w': 3600, '1m': 3600, '1y': 86_400, all: 86_400 });
+    expect(stepOf(T + 299, 300)).toBe(stepOf(T, 300));
+    expect(stepOf(T + 300, 300)).toBe(stepOf(T, 300) + 1);
+  });
+
+  it('lets the current price follow the newest point within its step and add one in the next', () => {
+    expect(headWrite(undefined, T, 300)).toEqual({ remove: null });
+    expect(headWrite(T, T + 299, 300)).toEqual({ remove: T });
+    expect(headWrite(T + 299, T + 299, 300)).toEqual({ remove: null });
+    expect(headWrite(T + 299, T + 300, 300)).toEqual({ remove: null });
+    expect(headWrite(T + 10, T + 9, 300)).toBeNull();
+  });
+
+  it('keeps each period from its length back, and all of `all`', () => {
+    expect(keepFrom('1d', T)).toBe(T - 86_400);
+    expect(keepFrom('1y', T)).toBe(T - 365 * 86_400);
+    expect(keepFrom('all', T)).toBeNull();
+  });
+
+  it('finds the holes of a series', () => {
+    const now = T;
+    const from = now - 86_400;
+    expect(seriesHoles([], '1d', now)).toEqual(['empty']);
+    const full = Array.from({ length: 289 }, (_, index) => ({ time: from + index * 300, price: 1 }));
+    expect(seriesHoles(full, '1d', now)).toEqual([]);
+    // Up to three steps apart is no hole.
+    expect(seriesHoles([{ time: from + 900, price: 1 }, ...full.slice(4)], '1d', now)).toEqual([]);
+    expect(seriesHoles(full.slice(4), '1d', now)).toEqual([`before ${from + 1200}`]);
+    expect(seriesHoles([...full.slice(0, 10), ...full.slice(14)], '1d', now)).toEqual([
+      `${from + 2700}-${from + 4200}`,
     ]);
-    expect(tx.calls[0].params).toEqual(['btc', 'eur', '1w']);
-    expect(tx.calls[1].params).toEqual(['btc', 'eur', '1w', [10, 20], [1, 2]]);
+    expect(seriesHoles(full.slice(0, 285), '1d', now)).toEqual([`after ${now - 1200}`]);
+    expect(
+      seriesHoles(
+        [
+          { time: 1, price: 1 },
+          { time: now, price: 1 },
+        ],
+        'all',
+        now,
+      ),
+    ).toEqual([`1-${now}`]);
+    expect(seriesHoles([{ time: now - 3 * 86_400, price: 1 }], 'all', now)).toEqual([]);
+  });
+
+  it('takes from the source only steps without a point, the newest per step, never the current one', () => {
+    const stored = [{ time: T + 10, price: 1 }];
+    const source = [
+      { time: T - 600, price: 5 },
+      { time: T - 290, price: 6 },
+      { time: T - 10, price: 7 },
+      { time: T + 20, price: 8 },
+      { time: T + 310, price: 9 },
+    ];
+    expect(missingPoints(stored, source, 300, T + 320)).toEqual([
+      { time: T - 600, price: 5 },
+      { time: T - 10, price: 7 },
+    ]);
+    expect(missingPoints([], [], 300, T)).toEqual([]);
+  });
+
+  it('merges two series oldest first', () => {
+    expect(
+      mergeSeries(
+        [
+          { time: 1, price: 1 },
+          { time: 5, price: 5 },
+        ],
+        [{ time: 3, price: 3 }],
+      ).map((point) => point.time),
+    ).toEqual([1, 3, 5]);
   });
 });
 
 describe('price jobs', () => {
   const config = readPriceSyncConfig(ENV)!;
-  const chart = (lastSeconds: number) => ({
-    prices: [
-      [(lastSeconds - 60) * 1000, 1],
-      [lastSeconds * 1000, 2],
-    ],
-  });
+  const NOW_S = NOW / 1000;
+  const chart = (times: readonly number[]) => ({ prices: times.map((time, index) => [time * 1000, index + 1]) });
+  const covered = (period: '1d' | '1w', count: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      time: NOW_S - (count - 1 - index) * (period === '1d' ? 300 : 3600),
+      price: 1,
+    }));
 
-  function setup(answer: (url: URL) => unknown) {
+  function setup(
+    answer: (url: URL) => unknown,
+    stored: (currency: string, period: string) => SeriesPoint[] = () => [],
+  ) {
     const client = {
       getJson: jest.fn(async (url: URL, _access: PriceAccess, _maxBytes: number) => answer(url)),
     };
-    const writer = { saveQuotes: jest.fn(async () => undefined), replaceSeries: jest.fn(async () => undefined) };
+    const writer = {
+      saveQuotes: jest.fn(async () => undefined),
+      series: jest.fn(async (currency: string, period: string) => stored(currency, period)),
+      addPoints: jest.fn(async () => undefined),
+      prune: jest.fn(async () => undefined),
+    };
     const jobs = priceJobs(config, client, writer, () => NOW);
     const job = (name: string) => jobs.find((entry) => entry.name === name)!;
     return { client, writer, jobs, job };
   }
 
-  it('has a quote job and one history job per period, each read twice within its limit', () => {
+  it('has a quote job and one history job per period; the quote keeps every series fresh', () => {
     const { jobs } = setup(() => ({}));
     expect(jobs.map((job) => [job.name, job.intervalMs])).toEqual([
       [QUOTE_JOB, QUOTE_INTERVAL_MS],
-      ['price-history-1d', HISTORY_INTERVAL_MS['1d']],
-      ['price-history-1w', HISTORY_INTERVAL_MS['1w']],
-      ['price-history-1m', HISTORY_INTERVAL_MS['1m']],
-      ['price-history-1y', HISTORY_INTERVAL_MS['1y']],
-      ['price-history-all', HISTORY_INTERVAL_MS.all],
+      ['price-history-1d', HISTORY_INTERVAL_MS],
+      ['price-history-1w', HISTORY_INTERVAL_MS],
+      ['price-history-1m', HISTORY_INTERVAL_MS],
+      ['price-history-1y', HISTORY_INTERVAL_MS],
+      ['price-history-all', HISTORY_INTERVAL_MS],
     ]);
+    // Read twice within the shortest freshness limit of a price (60 s) and of a series (5 min).
     expect(QUOTE_INTERVAL_MS * 2).toBeLessThanOrEqual(60_000);
-    expect(HISTORY_INTERVAL_MS['1d'] * 2).toBeLessThanOrEqual(5 * 60_000);
-    expect(HISTORY_INTERVAL_MS['1w'] * 2).toBeLessThanOrEqual(15 * 60_000);
-    expect(HISTORY_INTERVAL_MS.all * 2).toBeLessThanOrEqual(60 * 60_000);
+    expect(HISTORY_DAYS).toEqual({ '1d': '1', '1w': '7', '1m': '30', '1y': '365', all: 'max' });
   });
 
   it('stores the current price with the time of the source and reports its lag', async () => {
-    const { client, writer, job } = setup(() => ({ bitcoin: { chf: 72_000, last_updated_at: NOW / 1000 - 30 } }));
+    const { client, writer, job } = setup(() => ({ bitcoin: { chf: 72_000, last_updated_at: NOW_S - 30 } }));
     await expect(job(QUOTE_JOB).run()).resolves.toEqual({ lagSeconds: 30 });
     expect(client.getJson).toHaveBeenCalledWith(config.quoteUrl, config.access, QUOTE_MAX_BYTES);
     expect(writer.saveQuotes).toHaveBeenCalledWith([{ currency: 'chf', price: 72_000 }], new Date(NOW - 30_000));
@@ -454,9 +607,24 @@ describe('price jobs', () => {
     expect(writer.saveQuotes).not.toHaveBeenCalled();
   });
 
-  it('replaces the series of every currency and reports the lag of the newest point', async () => {
-    const { client, writer, job } = setup(() => chart(NOW / 1000 - 120));
-    await expect(job('price-history-all').run()).resolves.toEqual({ lagSeconds: 120 });
+  it('asks the source nothing while a series has no hole, and drops what is older than the period', async () => {
+    const { client, writer, job } = setup(
+      () => ({}),
+      () => covered('1d', 289),
+    );
+    await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 0 });
+    expect(client.getJson).not.toHaveBeenCalled();
+    expect(writer.addPoints).not.toHaveBeenCalled();
+    expect(writer.prune.mock.calls).toEqual([
+      ['chf', '1d', NOW_S - 86_400],
+      ['eur', '1d', NOW_S - 86_400],
+      ['usd', '1d', NOW_S - 86_400],
+    ]);
+  });
+
+  it('fills an empty series of every currency from the source and reports the lag of its newest point', async () => {
+    const { client, writer, job } = setup(() => chart([NOW_S - 86_400 * 2, NOW_S - 86_400]));
+    await expect(job('price-history-all').run()).resolves.toEqual({ lagSeconds: 86_400 });
     expect(client.getJson.mock.calls.map(([url]) => (url as URL).toString())).toEqual([
       'https://prices.example/api/v3/coins/bitcoin/market_chart?vs_currency=chf&days=max',
       'https://prices.example/api/v3/coins/bitcoin/market_chart?vs_currency=eur&days=max',
@@ -464,9 +632,10 @@ describe('price jobs', () => {
     ]);
     expect(client.getJson.mock.calls[0][1]).toBe(config.access);
     expect(client.getJson.mock.calls[0][2]).toBe(HISTORY_MAX_BYTES);
-    expect(writer.replaceSeries).toHaveBeenCalledWith('usd', 'all', [
-      { time: NOW / 1000 - 180, price: 1 },
-      { time: NOW / 1000 - 120, price: 2 },
+    expect(writer.prune).not.toHaveBeenCalled();
+    expect(writer.addPoints).toHaveBeenCalledWith('usd', 'all', [
+      { time: NOW_S - 86_400 * 2, price: 1 },
+      { time: NOW_S - 86_400, price: 2 },
     ]);
   });
 
@@ -476,9 +645,30 @@ describe('price jobs', () => {
     ['1m', '30'],
     ['1y', '365'],
   ])('asks period %s as days=%s', async (period, days) => {
-    const { client, job } = setup(() => chart(NOW / 1000));
+    const { client, job } = setup(() => chart([NOW_S - 86_400 * 400]));
     await job(`price-history-${period}`).run();
     expect((client.getJson.mock.calls[0][0] as URL).searchParams.get('days')).toBe(days);
+  });
+
+  it('asks again for a hole the source could not fill only once the hole changes', async () => {
+    let stored = covered('1w', 100);
+    const { client, job } = setup(
+      () => chart([NOW_S - 3600]),
+      () => stored,
+    );
+    // The series starts 100 hours back; the week before stays open, the source has nothing older.
+    await job('price-history-1w').run();
+    await job('price-history-1w').run();
+    expect(client.getJson).toHaveBeenCalledTimes(3);
+    stored = covered('1w', 101);
+    await job('price-history-1w').run();
+    expect(client.getJson).toHaveBeenCalledTimes(6);
+  });
+
+  it('reports no lag while no series holds a point', async () => {
+    const { writer, job } = setup(() => chart([NOW_S]));
+    await expect(job('price-history-all').run()).resolves.toEqual({});
+    expect(writer.addPoints).toHaveBeenCalledWith('chf', 'all', []);
   });
 
   it('keeps the other currencies when one fails and then reports the failure', async () => {
@@ -486,21 +676,26 @@ describe('price jobs', () => {
       if (url.searchParams.get('vs_currency') === 'eur') {
         throw new Error('prices.example answered 429');
       }
-      return chart(NOW / 1000);
+      return chart([NOW_S - 600]);
     });
-    writer.replaceSeries.mockImplementationOnce(async () => {
+    writer.addPoints.mockImplementationOnce(async () => {
       throw 'deadlock';
     });
     await expect(job('price-history-1d').run()).rejects.toThrow(
       'price history 1d not synced (chf: deadlock; eur: prices.example answered 429)',
     );
-    expect(writer.replaceSeries).toHaveBeenCalledTimes(2);
-    expect(writer.replaceSeries).toHaveBeenLastCalledWith('usd', '1d', expect.any(Array));
+    expect(writer.addPoints).toHaveBeenCalledTimes(2);
+    expect(writer.addPoints).toHaveBeenLastCalledWith('usd', '1d', [{ time: NOW_S - 600, price: 1 }]);
   });
 
   it('reads the current time by default', async () => {
     const client = { getJson: jest.fn(async () => ({ bitcoin: { chf: 1 } })) };
-    const writer = { saveQuotes: jest.fn(async () => undefined), replaceSeries: jest.fn() };
+    const writer = {
+      saveQuotes: jest.fn(async () => undefined),
+      series: jest.fn(),
+      addPoints: jest.fn(),
+      prune: jest.fn(),
+    };
     const [quotes] = priceJobs(config, client, writer);
     await expect(quotes.run()).resolves.toEqual({ lagSeconds: expect.any(Number) });
   });
