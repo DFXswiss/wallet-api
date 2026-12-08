@@ -48,7 +48,10 @@ export type HistoryRow = {
 export type DescriptorRegistration = {
   id: string;
   walletAccountId: string | null;
-  /** The imported seed (`encrypted_secret`) the descriptor belongs to; null for the passkey wallet. */
+  /**
+   * The wallet the descriptor belongs to: an imported seed (`encrypted_secret`) or an `xpub` wallet (`account_wallet`);
+   * null for the passkey wallet.
+   */
   importId: string | null;
   /** The stored spelling of the descriptor. */
   descriptor: string;
@@ -56,13 +59,20 @@ export type DescriptorRegistration = {
 };
 
 /**
- * One wallet of a wallet account: the passkey wallet (`importId` null) or an imported seed (M-03 part B), optionally
- * narrowed to the descriptor of one script type.
+ * One wallet of a wallet account: the passkey wallet (`importId` null), an imported seed (M-03 part B), or a wallet of
+ * `account_wallet` (README, "Wallets": private key, extended public key, addresses), optionally narrowed to the
+ * descriptor or the addresses of one script type.
  */
 export type WalletSelector = { importId: string | null; scriptType?: DescriptorScriptType };
 
-/** The passkey wallet: the descriptors without an imported seed. */
+/** The passkey wallet: the descriptors of neither an imported seed nor a wallet. */
 export const PASSKEY_WALLET: WalletSelector = Object.freeze({ importId: null });
+
+/**
+ * SQL: the wallet a descriptor row `d` belongs to, its imported seed or its `xpub` wallet (never both, a check of the
+ * table), null for the passkey wallet.
+ */
+export const descriptorWallet = (d: string) => `COALESCE(${d}."encrypted_secret_id", ${d}."wallet_id")`;
 
 /** The LIKE pattern of the stored descriptors of a script type; every descriptor without one. */
 function descriptorPrefix(scriptType: DescriptorScriptType | undefined): string {
@@ -295,7 +305,7 @@ export class ChainStore {
       `SELECT w."address" FROM "btc_watched_address" w
        JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
        WHERE d."blockchain" = $1 AND d."wallet_account_id" = $2
-         AND d."encrypted_secret_id" IS NOT DISTINCT FROM $3::uuid AND d."descriptor" LIKE $4
+         AND ${descriptorWallet('d')} IS NOT DISTINCT FROM $3::uuid AND d."descriptor" LIKE $4
          AND ${notOwnedByOther('w')}
        ORDER BY w."chain", w."derivation_index"`,
       [blockchain, walletAccountId, wallet.importId, descriptorPrefix(wallet.scriptType)],
@@ -306,12 +316,37 @@ export class ChainStore {
   /** The registered descriptors of one wallet of the account (see {@link descriptorAddresses}). */
   async countDescriptors(blockchain: string, walletAccountId: string, wallet: WalletSelector): Promise<number> {
     const [row] = await this.db.query(
-      `SELECT count(*) AS "count" FROM "btc_wallet_descriptor"
-       WHERE "blockchain" = $1 AND "wallet_account_id" = $2
-         AND "encrypted_secret_id" IS NOT DISTINCT FROM $3::uuid AND "descriptor" LIKE $4`,
+      `SELECT count(*) AS "count" FROM "btc_wallet_descriptor" d
+       WHERE d."blockchain" = $1 AND d."wallet_account_id" = $2
+         AND ${descriptorWallet('d')} IS NOT DISTINCT FROM $3::uuid AND d."descriptor" LIKE $4`,
       [blockchain, walletAccountId, wallet.importId, descriptorPrefix(wallet.scriptType)],
     );
     return number(row.count);
+  }
+
+  /**
+   * The fixed addresses of the selected wallet of the blockchain, in address order, when it is an address wallet or a
+   * private-key wallet of the account (`account_wallet_address`, README "Wallets"), narrowed to one script type when
+   * the selector names one; `undefined` for every other wallet (the passkey wallet, an imported seed, an `xpub` wallet,
+   * or an id that is no wallet of the account), whose addresses come from descriptors.
+   */
+  async fixedAddresses(
+    blockchain: string,
+    walletAccountId: string,
+    wallet: WalletSelector,
+  ): Promise<string[] | undefined> {
+    if (wallet.importId === null) {
+      return undefined;
+    }
+    const rows: { address: string | null }[] = await this.db.query(
+      `SELECT f."address" FROM "account_wallet" aw
+       LEFT JOIN "account_wallet_address" f
+         ON f."wallet_id" = aw."id" AND f."blockchain" = $1 AND ($4::text IS NULL OR f."script_type" = $4::text)
+       WHERE aw."id" = $3::uuid AND aw."wallet_account_id" = $2 AND aw."kind" IN ('address', 'private-key')
+       ORDER BY f."address"`,
+      [blockchain, walletAccountId, wallet.importId, wallet.scriptType ?? null],
+    );
+    return rows.length === 0 ? undefined : rows.flatMap((row) => (row.address === null ? [] : [row.address]));
   }
 
   async addresses(blockchain: string, addresses: readonly string[]): Promise<AddressRow[]> {
@@ -476,8 +511,9 @@ export class ChainStore {
   /** The registered descriptor of the blockchain with this account key (`descriptorAccountKey`), whatever its spelling. */
   async findDescriptor(blockchain: string, accountKey: string): Promise<DescriptorRegistration | undefined> {
     const [row] = await this.db.query(
-      `SELECT "id", "wallet_account_id", "encrypted_secret_id", "descriptor", "scanned_at" FROM "btc_wallet_descriptor"
-       WHERE "blockchain" = $1 AND "account_key" = $2`,
+      `SELECT d."id", d."wallet_account_id", ${descriptorWallet('d')} AS "encrypted_secret_id", d."descriptor",
+         d."scanned_at"
+       FROM "btc_wallet_descriptor" d WHERE d."blockchain" = $1 AND d."account_key" = $2`,
       [blockchain, accountKey],
     );
     return row

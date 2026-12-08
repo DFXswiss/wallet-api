@@ -41,6 +41,16 @@ const CONFIRMED_ROW = (row = ''): string => {
 };
 const CONFIRMED = CONFIRMED_ROW();
 
+/**
+ * SQL: the request row `request` (an alias of `btc_address_request`) is of a fixed address of a wallet of its own
+ * account (`account_wallet_address`: an address or private-key wallet, README "Wallets"). Such a request never
+ * expires while the wallet holds the address, like the watch of the address itself.
+ */
+const OWN_WALLET_ADDRESS = (request: string): string => `EXISTS (
+  SELECT 1 FROM "account_wallet_address" f
+  WHERE f."blockchain" = ${request}."blockchain" AND f."address" = ${request}."address"
+    AND f."wallet_account_id" = ${request}."wallet_account_id")`;
+
 export type DescriptorRow = {
   id: string;
   walletAccountId: string | null;
@@ -332,6 +342,8 @@ export class BitcoinStore {
         `DELETE FROM "btc_watched_address" d
          USING (SELECT w."address" FROM "btc_watched_address" w
                 WHERE w."blockchain" = $1 AND w."descriptor_id" IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM "account_wallet_address" f
+                                  WHERE f."blockchain" = w."blockchain" AND f."address" = w."address")
                   AND (COALESCE(w."last_requested_at", w."first_requested_at") < now() - make_interval(days => $3::int)
                     OR (COALESCE(w."last_requested_at", w."first_requested_at") < now() - make_interval(days => $2::int)
                       AND (${refused('w')} OR (
@@ -348,7 +360,7 @@ export class BitcoinStore {
     );
     const accounts = await this.db.query<{ walletAccountId: string }>(
       `SELECT DISTINCT r."wallet_account_id" AS "walletAccountId" FROM "btc_address_request" r
-       WHERE r."blockchain" = $1 AND ${requestExpired('r', '$2', '$3')}`,
+       WHERE r."blockchain" = $1 AND ${requestExpired('r', '$2', '$3')} AND NOT ${OWN_WALLET_ADDRESS('r')}`,
       [this.blockchain, windowDays, activeWindowDays],
     );
     for (const { walletAccountId } of accounts) {
@@ -356,7 +368,8 @@ export class BitcoinStore {
         await tx.query(LOCK_ACCOUNT_REQUESTS, [this.blockchain, walletAccountId]);
         await tx.query(
           `DELETE FROM "btc_address_request" r
-           WHERE r."blockchain" = $1 AND r."wallet_account_id" = $4 AND ${requestExpired('r', '$2', '$3')}`,
+           WHERE r."blockchain" = $1 AND r."wallet_account_id" = $4 AND ${requestExpired('r', '$2', '$3')}
+             AND NOT ${OWN_WALLET_ADDRESS('r')}`,
           [this.blockchain, windowDays, activeWindowDays, walletAccountId],
         );
       });

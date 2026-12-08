@@ -95,6 +95,29 @@ export type OutgoingRow = {
   blockHeight: number | null;
 };
 
+/** The answer of {@link spendWallet} for an address of a watch-only wallet. */
+export const WATCH_ONLY_WALLET = 'watch-only';
+
+/**
+ * SQL: the wallet of the account `account` an address spends from (text; `blockchain`, `account`, and `address` are SQL
+ * expressions). An address the account's own descriptor derives belongs to that descriptor's wallet: '' for the
+ * passkey wallet, the id of the imported seed, or {@link WATCH_ONLY_WALLET} for an `xpub` wallet. Otherwise a fixed
+ * address of a wallet of the account (`account_wallet_address`, at most one per account) belongs to that private-key
+ * wallet (its id, which is the id of its encrypted secret) or is watch-only for an address wallet. Any other address
+ * spends for the passkey wallet (''), as before; so does one another account's descriptor derives. The subqueries'
+ * aliases (`sw_*`) are used nowhere else.
+ */
+export const spendWallet = (blockchain: string, account: string, address: string) => `COALESCE(
+  (SELECT CASE WHEN sw_d."wallet_id" IS NOT NULL THEN '${WATCH_ONLY_WALLET}'
+            ELSE COALESCE(sw_d."encrypted_secret_id"::text, '') END
+   FROM "btc_watched_address" sw_w JOIN "btc_wallet_descriptor" sw_d ON sw_d."id" = sw_w."descriptor_id"
+   WHERE sw_w."blockchain" = ${blockchain} AND sw_w."address" = ${address} AND sw_d."wallet_account_id" = ${account}::uuid),
+  (SELECT CASE WHEN sw_a."kind" = 'private-key' THEN sw_a."id"::text ELSE '${WATCH_ONLY_WALLET}' END
+   FROM "account_wallet_address" sw_f JOIN "account_wallet" sw_a ON sw_a."id" = sw_f."wallet_id"
+   WHERE sw_f."blockchain" = ${blockchain} AND sw_f."address" = ${address}
+     AND sw_f."wallet_account_id" = ${account}::uuid),
+  '')`;
+
 const OUTGOING_COLUMNS = `"txid", "prepare_id" AS "prepareId", "status", "attempts", "last_error" AS "lastError",
   "amount", "fee", "destination", "created_at" AS "createdAt", "broadcast_at" AS "broadcastAt",
   "confirmed_at" AS "confirmedAt", "block_height" AS "blockHeight"`;
@@ -243,22 +266,22 @@ export class SpendTransaction {
   }
 
   async insertPrepared(payment: NewPrepared): Promise<PreparedRecord> {
-    // The wallet the payment spends from is decided here, once, from the selected inputs and in the spend transaction:
-    // the imported seed whose descriptor of this account derived them, or null for the passkey wallet (also for an
-    // address another account's descriptor derives: that descriptor never makes the payment another account's). Inputs
-    // of two wallets store nothing and answer 400 `AddressesOfSeveralWallets` (also when the sync service linked an
-    // address meanwhile).
+    // The wallet the payment spends from is decided here, once, from the selected inputs and in the spend transaction
+    // ({@link spendWallet}): the imported seed whose descriptor of this account derived them, the private-key wallet of
+    // the account that holds their address, or null for the passkey wallet (also for an address another account's
+    // descriptor derives: that descriptor never makes the payment another account's). Inputs of two wallets, or of a
+    // watch-only wallet, store nothing and answer 400 `AddressesOfSeveralWallets` (also when the sync service linked
+    // an address or a wallet was added meanwhile; prepare refuses a watch-only wallet before with its own answer).
     const [row] = await this.runner.query(
       `WITH "wallets" AS (
-         SELECT DISTINCT "d"."encrypted_secret_id" AS "id"
-         FROM jsonb_array_elements($5::jsonb) AS "input"
-         LEFT JOIN "btc_watched_address" AS "w" ON "w"."blockchain" = $2 AND "w"."address" = "input"->>'address'
-         LEFT JOIN "btc_wallet_descriptor" AS "d" ON "d"."id" = "w"."descriptor_id" AND "d"."wallet_account_id" = $1)
+         SELECT DISTINCT ${spendWallet('$2', '$1', `"input"->>'address'`)} AS "id"
+         FROM jsonb_array_elements($5::jsonb) AS "input")
        INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
          "amount", "fee", "fee_rate", "expires_at", "encrypted_secret_id")
        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(secs => $10::double precision / 1000),
-         (SELECT "id" FROM "wallets" LIMIT 1)
+         (SELECT NULLIF("id", '')::uuid FROM "wallets" LIMIT 1)
        WHERE (SELECT count(*) FROM "wallets") <= 1
+         AND NOT EXISTS (SELECT 1 FROM "wallets" WHERE "id" = '${WATCH_ONLY_WALLET}')
        RETURNING "id", "expires_at" AS "expiresAt"`,
       [
         payment.walletAccountId,
@@ -498,18 +521,25 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Whether `addresses` belong to more than one wallet of the account: an address derived from an imported seed's
-   * descriptor of this account belongs to that import, any other to the passkey wallet (a descriptor of another account
-   * counts for nothing, so the answer tells nothing about it). A payment spends from one wallet only.
+   * Whether `addresses` belong to more than one wallet of the account ({@link spendWallet}; a descriptor of another
+   * account counts for nothing, so the answer tells nothing about it). A payment spends from one wallet only.
    */
   async spansWallets(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<boolean> {
     const [row]: { wallets: number }[] = await this.dataSource.query(
-      `SELECT count(DISTINCT coalesce("d"."encrypted_secret_id"::text, ''))::int AS "wallets"
-       FROM unnest($2::text[]) AS "a"("address")
-       LEFT JOIN "btc_watched_address" AS "w" ON "w"."blockchain" = $1 AND "w"."address" = "a"."address"
-       LEFT JOIN "btc_wallet_descriptor" AS "d" ON "d"."id" = "w"."descriptor_id" AND "d"."wallet_account_id" = $3`,
+      `SELECT count(DISTINCT ${spendWallet('$1', '$3', '"a"."address"')})::int AS "wallets"
+       FROM unnest($2::text[]) AS "a"("address")`,
       [blockchain, addresses, walletAccountId],
     );
     return row.wallets > 1;
+  }
+
+  /** Whether one of `addresses` belongs to a watch-only wallet of the account ({@link spendWallet}): nothing signs it. */
+  async watchOnly(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<boolean> {
+    const [row]: { watch: boolean }[] = await this.dataSource.query(
+      `SELECT bool_or(${spendWallet('$1', '$3', '"a"."address"')} = '${WATCH_ONLY_WALLET}') AS "watch"
+       FROM unnest($2::text[]) AS "a"("address")`,
+      [blockchain, addresses, walletAccountId],
+    );
+    return row.watch === true;
   }
 }

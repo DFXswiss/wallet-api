@@ -93,6 +93,11 @@ export class ChainService {
       }
       given = decodeWalletAddresses(network, request.addresses).map((decoded) => decoded.address);
       fresh = await this.requestAddresses(blockchain, walletAccountId, given);
+    } else {
+      // An address or private-key wallet (README, "Wallets") answers from its fixed addresses, requested like given
+      // ones, so an address not synced since the account first asked for it is answered as not synced.
+      given = await this.walletFixedAddresses(blockchain, walletAccountId, wallet);
+      fresh = given ? await this.requestAddresses(blockchain, walletAccountId, given) : fresh;
     }
     return this.store.snapshot(async (chain, db) => {
       let addresses: string[];
@@ -113,6 +118,26 @@ export class ChainService {
       const view = buildChainAccountView({ blockchain, addresses, tip, rows, utxos, history, historyLimit, now });
       return { ...view, alongside: extra };
     });
+  }
+
+  /**
+   * The fixed addresses of an address or private-key wallet of the account (`ChainStore.fixedAddresses`), null for any
+   * other wallet; 404 `DescriptorNotRegistered` for such a wallet without an address of the blockchain (or of the
+   * script type).
+   */
+  async walletFixedAddresses(
+    blockchain: string,
+    walletAccountId: string,
+    wallet: WalletSelector,
+  ): Promise<string[] | null> {
+    const fixed = await this.store.fixedAddresses(blockchain, walletAccountId, wallet);
+    if (fixed === undefined) {
+      return null;
+    }
+    if (fixed.length === 0) {
+      throw walletError(404, 'DescriptorNotRegistered');
+    }
+    return fixed;
   }
 
   /**

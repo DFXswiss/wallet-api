@@ -1,0 +1,162 @@
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { IsArray, IsObject, IsString } from 'class-validator';
+import { IsAbsentOr } from '../common/is-absent-or.decorator';
+import { MAX_WALLET_ADDRESSES } from '../bitcoin/bitcoin-limits';
+import { BITCOIN_NETWORKS } from '../bitcoin/bitcoin-network';
+import { MAX_SLOTS_PER_SECRET } from '../encrypted-secret/encrypted-secret.format';
+import {
+  EncryptedPayloadDto,
+  ImportedSeedSlotDto,
+  ImportedSeedSlotRequestDto,
+} from '../encrypted-secret/imported-seed.dto';
+
+// The decorators check only JSON type and presence (400 `BadRequest`). Formats, sizes, and counts are checked by
+// WalletsService, which answers the documented codes. Before both, PlaintextSecretGuard refuses a plaintext private
+// key, seed, or private extended key in any field (400 `PrivateKeyRefused`).
+
+const BlockchainProperty = () =>
+  ApiProperty({ enum: Object.keys(BITCOIN_NETWORKS), description: 'BitcoinRegtest only outside production.' });
+
+export class AddressWalletRequestDto {
+  @BlockchainProperty()
+  @IsString()
+  blockchain: string;
+
+  @ApiProperty({
+    type: [String],
+    minItems: 1,
+    maxItems: MAX_WALLET_ADDRESSES,
+    description: 'Addresses of the blockchain of any standard type (P2PKH, P2SH, P2WPKH, P2WSH, P2TR).',
+  })
+  @IsArray()
+  @IsString({ each: true })
+  addresses: string[];
+}
+
+export class XpubWalletRequestDto {
+  @BlockchainProperty()
+  @IsString()
+  blockchain: string;
+
+  @ApiProperty({
+    description:
+      'An account extended public key (depth 3): xpub, ypub, zpub on Bitcoin, tpub, upub, vpub on the test networks, ' +
+      "optionally with its origin `[fingerprint/purpose'/coin'/account']`. Never a private key.",
+  })
+  @IsString()
+  extendedKey: string;
+
+  @ApiPropertyOptional({
+    enum: ['wpkh', 'tr', 'sh-wpkh', 'pkh'],
+    description: 'The script type of an xpub or tpub without origin (default pkh); must agree with origin and version.',
+  })
+  @IsAbsentOr()
+  @IsString()
+  scriptType?: string;
+}
+
+export class PrivateKeyWalletRequestDto {
+  @ApiProperty({ format: 'uuid', description: 'Chosen by the device (lower case); bound into the associated data.' })
+  @IsString()
+  id: string;
+
+  @ApiProperty({ type: EncryptedPayloadDto, description: 'The private key, encrypted on the device.' })
+  @IsObject()
+  payload: EncryptedPayloadDto;
+
+  @ApiProperty({ type: [ImportedSeedSlotRequestDto], minItems: 1, maxItems: MAX_SLOTS_PER_SECRET })
+  @IsArray()
+  slots: ImportedSeedSlotRequestDto[];
+
+  @BlockchainProperty()
+  @IsString()
+  blockchain: string;
+
+  @ApiProperty({
+    description: 'The public key of the private key, hex: 33 bytes compressed, or 65 bytes uncompressed (P2PKH only).',
+  })
+  @IsString()
+  publicKey: string;
+}
+
+export class WalletDescriptorDto {
+  @ApiProperty({ format: 'uuid' })
+  descriptorId: string;
+
+  @ApiProperty()
+  blockchain: string;
+
+  @ApiProperty()
+  descriptor: string;
+
+  @ApiProperty({ enum: ['wpkh', 'tr', 'sh-wpkh', 'pkh'] })
+  scriptType: string;
+
+  @ApiProperty({ type: String, nullable: true })
+  scannedAt: string | null;
+}
+
+export class WalletAddressDto {
+  @ApiProperty()
+  blockchain: string;
+
+  @ApiProperty()
+  address: string;
+
+  @ApiProperty({ enum: ['wpkh', 'tr', 'sh-wpkh', 'pkh', 'sh', 'wsh'] })
+  scriptType: string;
+
+  @ApiProperty({ type: String, nullable: true, description: 'The single-key descriptor of a private-key wallet.' })
+  descriptor: string | null;
+
+  @ApiProperty()
+  syncing: boolean;
+}
+
+export class WalletSecretDto {
+  @ApiProperty({ type: EncryptedPayloadDto })
+  payload: EncryptedPayloadDto;
+
+  @ApiProperty({ type: [ImportedSeedSlotDto] })
+  slots: ImportedSeedSlotDto[];
+}
+
+export class WalletDto {
+  @ApiProperty({ description: '`passkey` for the passkey wallet, else a UUID.' })
+  id: string;
+
+  @ApiProperty({ enum: ['passkey', 'seed', 'private-key', 'xpub', 'address'] })
+  kind: string;
+
+  @ApiProperty()
+  createdAt: string;
+
+  @ApiProperty({ type: [String] })
+  blockchains: string[];
+
+  @ApiProperty()
+  watchOnly: boolean;
+
+  @ApiProperty({ type: [String], description: 'The script types POST prepare spends for this wallet (wpkh).' })
+  spendableScriptTypes: string[];
+
+  @ApiProperty({ enum: ['WatchOnly', 'ScriptTypeNotSpendable'], nullable: true })
+  readOnlyReason: string | null;
+
+  @ApiProperty({ enum: ['none', 'syncing', 'synced', 'error'] })
+  syncState: string;
+
+  @ApiProperty({ type: [WalletDescriptorDto] })
+  descriptors: WalletDescriptorDto[];
+
+  @ApiProperty({ type: [WalletAddressDto] })
+  addresses: WalletAddressDto[];
+
+  @ApiProperty({ type: WalletSecretDto, nullable: true })
+  secret: WalletSecretDto | null;
+}
+
+export class WalletListDto {
+  @ApiProperty({ type: [WalletDto] })
+  items: WalletDto[];
+}

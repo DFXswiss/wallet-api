@@ -96,6 +96,13 @@ function secretView(row: SecretRow, slots: SlotRow[]): StoredSecret {
   };
 }
 
+/** Ends the transaction of `create` with a refusal of its `within` step. */
+class RolledBack extends Error {
+  constructor(readonly refusal: string) {
+    super(refusal);
+  }
+}
+
 function isUniqueViolation(error: unknown): boolean {
   return (error as { code?: unknown })?.code === UNIQUE_VIOLATION;
 }
@@ -136,15 +143,18 @@ export class EncryptedSecretStore {
    * requests of one account can neither pass `max` together nor store one id twice. The ids are the device's; an id
    * that exists anywhere (another account's included) is refused, never overwritten. Every `passkey-prf` slot must name
    * an active passkey of this account; the passkeys are locked against a parallel revocation until the commit.
+   * `within` writes more in the same transaction after the secret is stored (the rows of a private-key wallet); a
+   * refusal it answers rolls everything back and is answered instead.
    */
-  async create(
+  async create<R extends string = never>(
     walletAccountId: string,
     purpose: EncryptedSecretPurpose,
     id: string,
     payload: ParsedPayload,
     slots: ParsedSlot[],
     max: number,
-  ): Promise<StoredSecret | SecretRefusal> {
+    within?: (manager: EntityManager) => Promise<R | undefined>,
+  ): Promise<StoredSecret | SecretRefusal | R> {
     try {
       return await this.dataSource.transaction(async (manager) => {
         // An advisory lock of the account, not a row lock: a passkey revocation locks its credential and then updates
@@ -183,9 +193,16 @@ export class EncryptedSecretStore {
         for (const slot of slots) {
           await this.insertSlot(manager, id, slot, credentials.get(slot.credentialId) as string);
         }
+        const refusal = within ? await within(manager) : undefined;
+        if (refusal !== undefined) {
+          throw new RolledBack(refusal);
+        }
         return this.read(manager, walletAccountId, purpose, id);
       });
     } catch (error) {
+      if (error instanceof RolledBack) {
+        return error.refusal as R;
+      }
       // A parallel request of another account stored the same id between the check and the insert.
       if (isUniqueViolation(error)) {
         return 'id-taken';

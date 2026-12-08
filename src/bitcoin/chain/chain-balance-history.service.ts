@@ -72,11 +72,20 @@ export class ChainBalanceHistoryService {
     if (withAddresses && wallet !== PASSKEY_WALLET) {
       throw walletError(400, 'WalletSelectorInvalid');
     }
-    const given = withAddresses
+    let given = withAddresses
       ? decodeWalletAddresses(network, request.addresses).map((decoded) => decoded.address)
       : null;
     const currency = parseCurrency(request.currency);
     const period = parsePeriod(request.period);
+    if (!withAddresses) {
+      // An address or private-key wallet (README, "Wallets") answers from its fixed addresses, requested as in
+      // `account`; 404 `DescriptorNotRegistered` when it has none of the blockchain.
+      const fixed = await this.store.fixedAddresses(blockchain, walletAccountId, wallet);
+      if (fixed !== undefined && fixed.length === 0) {
+        throw walletError(404, 'DescriptorNotRegistered');
+      }
+      given = fixed ?? null;
+    }
     const fresh = given
       ? await this.store.requestAddresses(blockchain, walletAccountId, given, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT)
       : new Set<string>();

@@ -22,7 +22,8 @@ export const MAX_SLOTS_PER_SECRET = 10;
 /** A WebAuthn credential id of at most 1024 bytes, base64url without padding. */
 export const MAX_CREDENTIAL_ID_LENGTH = 1366;
 
-export type EncryptedSecretPurpose = 'imported-seed';
+/** `imported-seed`: a BIP-39 seed (README, "Imported seeds"); `private-key`: a private key (README, "Wallets"). */
+export type EncryptedSecretPurpose = 'imported-seed' | 'private-key';
 
 export type SlotKind = 'passkey-prf' | 'passphrase';
 
