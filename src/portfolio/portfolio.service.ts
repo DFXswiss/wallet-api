@@ -31,7 +31,7 @@ type Header = {
   state: PortfolioState;
   /**
    * When the sync service last found the stored portfolio current (ISO): its last look at the account, or, while an
-   * asset is stale, the computation of the stored values; null before its first run.
+   * asset is stale, the computation of the stored values; null before it first computed the account.
    */
   syncedAt: string | null;
   /** When the sync service wrote the prices (ISO). */
@@ -162,6 +162,11 @@ export class PortfolioService {
       return { state: empty ? 'synced' : 'syncing', syncedAt: null, holdings: [], account, empty };
     }
     let holdings = await store.holdings(walletAccountId, currency);
+    // While a stored asset is stale (a wallet synced again, or data not complete), looking at the account confirms
+    // nothing: the stored values are those of the last computation, so that is the time they were last found current.
+    // Taken from the stored states, so a wallet added or removed meanwhile does not move it.
+    const staleHolding = holdings.some((holding) => holding.state === 'stale');
+    const syncedAt = staleHolding ? account.computedAt : account.checkedAt;
     if (account.walletsKey !== walletsKey) {
       // A wallet was added or removed since the stored data was computed: no stored balance is known to be the
       // balance of the account's wallets now, so every asset syncs until the sync service has computed it again.
@@ -172,16 +177,12 @@ export class PortfolioService {
         value: null,
       }));
     }
-    const staleHolding = holdings.some((holding) => holding.state === 'stale');
     let state: PortfolioState = 'synced';
     if (holdings.some((holding) => holding.state === 'syncing')) {
       state = 'syncing';
     } else if (now - account.checkedAt.getTime() > PORTFOLIO_STALE_AFTER_MS || staleHolding) {
       state = 'stale';
     }
-    // While an asset is stale (a wallet synced again, or data not complete), looking at the account confirms nothing:
-    // the stored values are those of the last computation, so that is the time they were last found current.
-    const syncedAt = staleHolding ? account.computedAt : account.checkedAt;
     return { state, syncedAt: syncedAt.toISOString(), holdings, account, empty: false };
   }
 }

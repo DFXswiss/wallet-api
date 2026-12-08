@@ -43,7 +43,9 @@ class PortfolioHeaderDto {
   @ApiProperty({
     type: String,
     nullable: true,
-    description: 'When the sync service last found the stored portfolio current (ISO); null before its first run.',
+    description:
+      'When the sync service last found the stored portfolio current (ISO): its last look at the account, or, while ' +
+      'a stored asset is stale, the computation of the stored values; null before it first computed the account.',
   })
   syncedAt: string | null;
 

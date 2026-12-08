@@ -302,6 +302,15 @@ describe('portfolio routes over HTTP', () => {
       state: 'stale',
       syncedAt: computedAt,
     });
+
+    // A wallet added during the re-sync: every asset syncs, and syncedAt still is the last computation.
+    await wallet(A, 'a2', 5);
+    expect((await get('?currency=chf', A)).body).toMatchObject({
+      state: 'syncing',
+      syncedAt: computedAt,
+      total: null,
+      assets: [expect.objectContaining({ state: 'syncing', balance: null })],
+    });
   });
 
   it('never reads the data of another account', async () => {
