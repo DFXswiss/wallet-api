@@ -2,6 +2,7 @@ import { Global, Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { DataSource } from 'typeorm';
 import { SessionGuard } from '../../src/auth/session.guard';
 import { BitcoinFamilyGuard } from '../../src/bitcoin/bitcoin-family.guard';
 import { BitcoinReceiptController } from '../../src/bitcoin/receipt/bitcoin-receipt.controller';
@@ -14,11 +15,15 @@ import { WalletFeatures } from '../../src/config/wallet-features';
 import { WalletAccount } from '../../src/entities/wallet-account.entity';
 import { isolatedConfig } from '../bitcoin-fixtures';
 
-// The application's ConfigService, without process.env (the test runner may set ENVIRONMENT).
+// The application's ConfigService, without process.env (the test runner may set ENVIRONMENT), and a DataSource that
+// the session lookup of AuthModule injects; this test never reaches the database.
 @Global()
 @Module({
-  providers: [{ provide: ConfigService, useValue: isolatedConfig({ ENVIRONMENT: 'stg' }) }],
-  exports: [ConfigService],
+  providers: [
+    { provide: ConfigService, useValue: isolatedConfig({ ENVIRONMENT: 'stg' }) },
+    { provide: DataSource, useValue: {} },
+  ],
+  exports: [ConfigService, DataSource],
 })
 class IsolatedConfigModule {}
 

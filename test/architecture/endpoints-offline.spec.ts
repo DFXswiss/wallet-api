@@ -290,6 +290,16 @@ function cases(context: Context): Case[] {
       json: context.submitBody(),
     },
     {
+      route: `POST ${bitcoinRoute}/prepare/:prepareId/cancel`,
+      label: 'cancel a prepared payment',
+      // A prepared payment this account never made: the logic ran and found none.
+      status: 404,
+      code: 'PrepareNotFound',
+      method: 'POST',
+      path: `${bitcoin}/prepare/00000000-0000-4000-8000-00000000c0de/cancel`,
+      session: true,
+    },
+    {
       route: `POST ${bitcoinRoute}/balance-history`,
       label: 'balance history',
       status: 200,
@@ -541,6 +551,9 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: `/v1/wallet/ens/name?address=0x${'ab'.repeat(20)}`,
     },
+
+    // The central registry of networks and assets (feature assetList, switched on for this test).
+    { route: 'GET /v1/wallet/assets', label: 'asset list', status: 200, method: 'GET', path: '/v1/wallet/assets' },
 
     // PDF receipt of a chain transaction (wallet feature `chainReceipts`, switched on for this test): a confirmed transaction of
     // RECEIVE (storeReceiptTransaction), rendered in the process.

@@ -16,6 +16,7 @@ import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { isolatedConfig } from '../bitcoin-fixtures';
 import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
+import { allFeaturesOn, featuresWith } from '../wallet-features.fixtures';
 import { ISSUED_AT, OUTGOING_RAW, OWN_CHANGE, OWN_RECEIVE, SAMPLE_TXID } from './receipt.fixtures';
 
 const VALID_TOKEN = 'valid-session-token';
@@ -62,7 +63,7 @@ async function launch(options: {
     controllers: [BitcoinReceiptController],
     providers: [
       { provide: WalletFamilies, useValue: options.families ?? allFamiliesOn() },
-      { provide: WalletFeatures, useValue: options.features ?? new WalletFeatures({ chainReceipts: true }) },
+      { provide: WalletFeatures, useValue: options.features ?? allFeaturesOn() },
       { provide: SessionAccountService, useValue: options.accounts },
       { provide: ConfigService, useValue: isolatedConfig({ ENVIRONMENT: 'loc' }) },
       { provide: BitcoinReceiptStore, useValue: options.store },
@@ -289,11 +290,11 @@ describe('GET .../transactions/:txid/receipt while switched off', () => {
   }
 
   it('answers 403 WalletFeatureDisabled while chainReceipts is off, before the session and every check', async () => {
-    await refusals(allFamiliesOn(), new WalletFeatures({ chainReceipts: false }), 'WalletFeatureDisabled');
+    await refusals(allFamiliesOn(), featuresWith({ chainReceipts: false }), 'WalletFeatureDisabled');
   });
 
   it('answers 403 WalletFamilyDisabled while the bitcoin family is off, whether or not the feature is on', async () => {
-    await refusals(allFamiliesOff(), new WalletFeatures({ chainReceipts: true }), 'WalletFamilyDisabled');
-    await refusals(allFamiliesOff(), new WalletFeatures({ chainReceipts: false }), 'WalletFamilyDisabled');
+    await refusals(allFamiliesOff(), allFeaturesOn(), 'WalletFamilyDisabled');
+    await refusals(allFamiliesOff(), featuresWith({ chainReceipts: false }), 'WalletFamilyDisabled');
   });
 });
