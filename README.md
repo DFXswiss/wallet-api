@@ -1025,14 +1025,16 @@ the same wallet.
 The answer is `syncing` when any asset syncs, else `stale` when any asset is stale or the account was not looked at in
 time, else `synced`. `syncedAt` is when the sync service last found the stored portfolio current, `null` before its
 first computation of the account: the time it last looked at the account, or, while any stored asset is `stale`, the
-time it computed the stored values (a re-sync moves neither the values nor `syncedAt`, also when a wallet is added or
-removed meanwhile).
+time it computed the stored values (a re-sync moves neither the values nor `syncedAt`, also while a wallet added or
+removed meanwhile is not computed yet).
 
 - **A new wallet.** Registering a descriptor or asking for an address writes only the request rows, as before; the
   routes never wait for the sync. The sync service syncs the addresses (their order on probation, docs/sync-service.md),
   then computes the portfolio in its next run. Until then the routes see that the account's wallets differ from the
   wallets the stored data was computed from, and answer `syncing` with `total`, every asset's `balance` and `value`,
-  and all point values `null`.
+  and all point values `null`. A new set of wallets is an initial synchronization: when the sync service computes it
+  while a wallet computed before syncs again, that wallet's asset is `syncing` and its stored points are dropped
+  until it is synced.
 - **A late transaction.** A transaction that the sync service learns of after its block (its address is read again) is
   counted from its block time: the stored points from that time on are written again, the earlier ones stay.
 - **A reorg.** The sync service rolls the chain data back to the fork point (the transactions above it become

@@ -303,7 +303,8 @@ describe('portfolio routes over HTTP', () => {
       syncedAt: computedAt,
     });
 
-    // A wallet added during the re-sync: every asset syncs, and syncedAt still is the last computation.
+    // A wallet added during the re-sync: until the job computes the new wallets, every asset syncs and syncedAt still
+    // is the last computation.
     await wallet(A, 'a2', 5);
     expect((await get('?currency=chf', A)).body).toMatchObject({
       state: 'syncing',
@@ -311,6 +312,25 @@ describe('portfolio routes over HTTP', () => {
       total: null,
       assets: [expect.objectContaining({ state: 'syncing', balance: null })],
     });
+
+    // The job computes the new wallets: an initial synchronization, so the re-syncing asset is syncing without points
+    // and syncedAt is that computation; never a 0.
+    await job(computed + 70_000);
+    expect((await get('?currency=chf', A)).body).toMatchObject({
+      state: 'syncing',
+      syncedAt: new Date(computed + 70_000).toISOString(),
+      total: null,
+      assets: [expect.objectContaining({ state: 'syncing', balance: null, value: null })],
+    });
+    const [held] = await source.query(`SELECT count(*)::int AS "n" FROM "portfolio_point"`);
+    expect(held.n).toBe(0);
+    const history = (await get('/history?currency=chf&period=1d', A)).body;
+    expect(history.points.every((point: { value: number | null }) => point.value === null)).toBe(true);
+
+    // Synced again: computed with both wallets.
+    await source.query(`UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now()`);
+    await job(computed + 90_000);
+    expect((await get('?currency=chf', A)).body).toMatchObject({ state: 'synced', total: 50_000 });
   });
 
   it('never reads the data of another account', async () => {
