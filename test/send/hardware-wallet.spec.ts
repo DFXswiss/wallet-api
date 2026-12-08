@@ -6,12 +6,14 @@ import { HARDENED_OFFSET } from '../../src/bitcoin/chain/wallet-descriptor';
 import { StoredDerivation, paymentDerivations } from '../../src/bitcoin/hardware-wallet';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { TEST_VERSIONS, testAccount } from '../sync/support/chain-fixtures';
+import { featuresWith } from '../wallet-features.fixtures';
 import { ACCOUNT, MemorySendStore, RECEIVE, deviceSign, prepareDto, sendSetup } from './send.fixtures';
 
 const REGTEST = 'BitcoinRegtest';
 const regtest = BITCOIN_NETWORKS.BitcoinRegtest;
-const ON = new WalletFeatures({ assetList: false, hardwareWallets: true });
-const OFF = new WalletFeatures({ assetList: false, hardwareWallets: false });
+// Every other feature on, so only hardwareWallets decides.
+const ON = featuresWith({ hardwareWallets: true });
+const OFF = featuresWith({ hardwareWallets: false });
 
 /** The hardware wallet: its master key stays here, as on the device; the service sees only the account descriptor. */
 const device = testAccount(Buffer.alloc(32, 0x42));

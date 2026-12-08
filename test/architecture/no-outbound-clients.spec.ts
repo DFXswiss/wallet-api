@@ -77,6 +77,10 @@ const ALLOWED_PACKAGES = new Set([
   'class-validator',
   'dotenv',
   'express',
+  // PDF writer of the transaction receipts (src/receipts/receipt-pdf.ts): pure computation in the process, depends only
+  // on @pdf-lib/standard-fonts, @pdf-lib/upng, pako, and tslib; the receipts use the standard fonts, so no file, font,
+  // or image is loaded or fetched (test/receipts/receipt-pdf.spec.ts renders with the network blocked).
+  'pdf-lib',
   'reflect-metadata',
   'typeorm',
 ]);

@@ -8,6 +8,7 @@ import { PrdEnvironment } from '../src/config/environments/prd';
 import { RequireWalletFeature, WalletFeatureGuard } from '../src/config/wallet-feature.guard';
 import {
   WALLET_FEATURES,
+  WalletFeature,
   WalletFeatures,
   isWalletFeature,
   parseWalletFeatureSwitches,
@@ -23,19 +24,22 @@ const BASE_ENV = {
 // The switches each environment file must carry: on in dev, off in stg and prd until released, and off in loc, which
 // follows Production (CONTRIBUTING.md, "Feature configuration", point 7).
 const EXPECTED = {
-  prd: { assetList: false, hardwareWallets: false },
-  stg: { assetList: false, hardwareWallets: false },
-  dev: { assetList: true, hardwareWallets: true },
-  loc: { assetList: false, hardwareWallets: false },
+  prd: { assetList: false, chainReceipts: false, hardwareWallets: false },
+  stg: { assetList: false, chainReceipts: false, hardwareWallets: false },
+  dev: { assetList: true, chainReceipts: true, hardwareWallets: true },
+  loc: { assetList: false, chainReceipts: false, hardwareWallets: false },
 } as const;
 
-const ALL_ON = { assetList: true, hardwareWallets: true } as const;
-const ALL_OFF = { assetList: false, hardwareWallets: false } as const;
+// Every feature set to the same value.
+function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
+  return Object.fromEntries(WALLET_FEATURES.map((feature) => [feature, flag])) as Record<WalletFeature, boolean>;
+}
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the asset list and the hardware wallets', () => {
-    expect([...WALLET_FEATURES]).toEqual(['assetList', 'hardwareWallets']);
+  it('knows exactly the asset list, the chain receipts and the hardware wallets', () => {
+    expect([...WALLET_FEATURES]).toEqual(['assetList', 'chainReceipts', 'hardwareWallets']);
     expect(isWalletFeature('assetList')).toBe(true);
+    expect(isWalletFeature('chainReceipts')).toBe(true);
     expect(isWalletFeature('hardwareWallets')).toBe(true);
     expect(isWalletFeature('__proto__')).toBe(false);
     expect(isWalletFeature(1)).toBe(false);
@@ -47,18 +51,22 @@ describe('wallet feature configuration', () => {
     // A stub, not `new ConfigService(...)`: ConfigService prefers process.env, where CI sets ENVIRONMENT=loc.
     const config = { get: (key: string) => (key === 'ENVIRONMENT' ? environment : undefined) } as ConfigService;
     const features = createWalletFeatures(config);
-    expect(features.isEnabled('assetList')).toBe(EXPECTED[environment].assetList);
-    expect(features.isEnabled('hardwareWallets')).toBe(EXPECTED[environment].hardwareWallets);
+    for (const feature of WALLET_FEATURES) {
+      expect(features.isEnabled(feature)).toBe(EXPECTED[environment][feature]);
+    }
   });
 
   it.each([
-    ['a missing feature', { assetList: true }, 'walletFeatures.hardwareWallets must be true or false'],
-    ['no feature at all', {}, 'walletFeatures.assetList must be true or false'],
-    ['a string', { ...ALL_ON, assetList: 'true' }, 'walletFeatures.assetList must be true or false'],
-    ['a number', { ...ALL_ON, hardwareWallets: 1 }, 'walletFeatures.hardwareWallets must be true or false'],
-    ['null as value', { ...ALL_ON, hardwareWallets: null }, 'walletFeatures.hardwareWallets must be true or false'],
-    ['an unknown feature', { ...ALL_ON, teleport: true }, 'unknown wallet features teleport'],
-    ['an inherited key only', Object.create(ALL_ON), 'walletFeatures.assetList must be true or false'],
+    ['a missing feature', {}, 'walletFeatures.assetList must be true or false'],
+    ['a string', { ...allFeatures(true), assetList: 'true' }, 'walletFeatures.assetList must be true or false'],
+    ['a number', { ...allFeatures(true), hardwareWallets: 1 }, 'walletFeatures.hardwareWallets must be true or false'],
+    [
+      'null as value',
+      { ...allFeatures(true), hardwareWallets: null },
+      'walletFeatures.hardwareWallets must be true or false',
+    ],
+    ['an unknown feature', { ...allFeatures(true), teleport: true }, 'unknown wallet features teleport'],
+    ['an inherited key only', Object.create(allFeatures(true)), 'walletFeatures.assetList must be true or false'],
     ['an array', [true], 'walletFeatures must be an object'],
     ['null', null, 'walletFeatures must be an object'],
     ['a boolean', true, 'walletFeatures must be an object'],
@@ -67,17 +75,29 @@ describe('wallet feature configuration', () => {
     expect(() => new WalletFeatures(value as never)).toThrow(message);
   });
 
+  it.each(WALLET_FEATURES)('refuses a missing or invalid %s while every other switch is set', (feature) => {
+    const missing: Record<string, unknown> = allFeatures(true);
+    delete missing[feature];
+    expect(() => parseWalletFeatureSwitches(missing, 'test')).toThrow(
+      `walletFeatures.${feature} must be true or false`,
+    );
+    const invalid = { ...allFeatures(true), [feature]: 'yes' };
+    expect(() => parseWalletFeatureSwitches(invalid, 'test')).toThrow(
+      `walletFeatures.${feature} must be true or false`,
+    );
+  });
+
   it('returns a frozen copy', () => {
-    const switches = parseWalletFeatureSwitches({ assetList: true, hardwareWallets: false }, 'test');
+    const switches = parseWalletFeatureSwitches(allFeatures(true), 'test');
     expect(Object.isFrozen(switches)).toBe(true);
-    expect(switches).toEqual({ assetList: true, hardwareWallets: false });
+    expect(switches).toEqual(allFeatures(true));
   });
 
   it('stops boot when an environment file has an invalid switch', () => {
     const config = PrdEnvironment as unknown as { walletFeatures: unknown };
     const original = config.walletFeatures;
     try {
-      config.walletFeatures = { assetList: false, hardwareWallets: 'yes' };
+      config.walletFeatures = { ...allFeatures(false), hardwareWallets: 'yes' };
       expect(() => readWalletRuntimeConfig({ ...BASE_ENV, ENVIRONMENT: 'prd' })).toThrow(
         'src/config/environments/prd.ts: walletFeatures.hardwareWallets must be true or false',
       );
@@ -91,7 +111,7 @@ describe('wallet feature configuration', () => {
     } finally {
       config.walletFeatures = original;
     }
-    expect(readWalletFeatures('prd')).toEqual(ALL_OFF);
+    expect(readWalletFeatures('prd')).toEqual(EXPECTED.prd);
   });
 
   it('has no configuration for an unknown environment', () => {
@@ -99,9 +119,9 @@ describe('wallet feature configuration', () => {
   });
 
   it.each(WALLET_FEATURES)('refuses %s while it is off with 403 WalletFeatureDisabled', (feature) => {
-    expect(() => new WalletFeatures(ALL_ON).assertEnabled(feature)).not.toThrow();
+    expect(() => new WalletFeatures(allFeatures(true)).assertEnabled(feature)).not.toThrow();
     try {
-      new WalletFeatures({ ...ALL_ON, [feature]: false }).assertEnabled(feature);
+      new WalletFeatures({ ...allFeatures(true), [feature]: false }).assertEnabled(feature);
       throw new Error('Expected a refusal');
     } catch (error) {
       expect((error as any).getStatus()).toBe(403);
@@ -139,15 +159,13 @@ describe('WalletFeatureGuard over HTTP', () => {
   let app: INestApplication;
   let baseUrl: string;
 
+  // Switches the probe's feature; every other feature is on, so only the probe's own switch decides.
   async function start(assetList: boolean) {
     await app?.close();
+    const features = new WalletFeatures({ ...allFeatures(true), assetList });
     const moduleRef = await Test.createTestingModule({
       controllers: [ProbeController, UnmarkedController],
-      providers: [
-        WalletFeatureGuard,
-        // hardwareWallets is on in both cases, so only the switch of the route decides.
-        { provide: WalletFeatures, useValue: new WalletFeatures({ assetList, hardwareWallets: true }) },
-      ],
+      providers: [WalletFeatureGuard, { provide: WalletFeatures, useValue: features }],
     }).compile();
     app = moduleRef.createNestApplication({ logger: false });
     app.setGlobalPrefix('v1');
