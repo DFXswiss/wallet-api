@@ -2,8 +2,9 @@ import { ApiProperty } from '@nestjs/swagger';
 import { MAX_PORTFOLIO_POINTS, PORTFOLIO_CURRENCIES, PORTFOLIO_PERIODS, PORTFOLIO_STATES } from './portfolio-model';
 
 const STATE_DESCRIPTION =
-  '`synced`; `syncing` while the initial synchronization of a wallet is not finished (its values are null, never 0); ' +
-  '`stale` while the sync service is behind (the values are of the last synced state).';
+  '`synced`; `syncing` while the initial synchronization of a wallet is not finished, or while a requested address ' +
+  'the sync service refused for its long history is part of it (for as long as its request lives; the values are ' +
+  'null, never 0); `stale` while the sync service is behind (the values are of the last synced state).';
 
 export class PortfolioAssetDto {
   @ApiProperty({ description: 'Key of the asset registry, `<network id>:<symbol>`, for example `Bitcoin:BTC`.' })

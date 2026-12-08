@@ -622,6 +622,13 @@ describe('portfolio job (sync service)', () => {
       expect.objectContaining({ asset_id: `${OTHER}:BTC`, state: 'stale', balance: '9000' }),
     ]);
     expect((await account(A)).computed).toBe(String(NOW + 120));
+
+    // The address in error is then refused for its long history, nothing else of it changes: the account is due at
+    // once (the refusal is part of its key) and computed with that holding syncing.
+    await source.query(`UPDATE "btc_watched_address" SET "last_error" = 'history too long' WHERE "address" = 'r1'`);
+    await run(NOW + 240);
+    expect((await holdings(A))[0]).toMatchObject({ state: 'syncing', balance: null });
+    expect((await account(A)).computed).toBe(String(NOW + 240));
   });
 
   it('deletes the portfolio of an account that has no wallet any more', async () => {

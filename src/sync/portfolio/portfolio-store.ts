@@ -1,5 +1,5 @@
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
-import { requestExpired } from '../../bitcoin/chain/address-request';
+import { refusedForHistory, requestExpired } from '../../bitcoin/chain/address-request';
 import {
   PORTFOLIO_CURRENCIES,
   PORTFOLIO_PERIODS,
@@ -29,7 +29,7 @@ export type StoredPrices = PortfolioPrices & { quoteRows: QuoteRow[] };
  * SQL: per account (`filter` selects them: `IS NOT NULL` for all, `= $3` for one) the md5 of its wallets and the md5
  * of every row the portfolio of the account is computed from, besides the prices and tips, which the job reads for all
  * accounts at once: its descriptors and how far they are scanned, the synced state and balances of their addresses
- * (and whether another account owns one), and its requests with the synced state and balances of their addresses and
+ * (whether one is refused for its long history, and whether another account owns one), and its requests with the synced state and balances of their addresses and
  * whether they expired. A transaction of an address changes the address's sync time, so it changes the key as well.
  * `$1` and `$2` are the windows of `requestExpired`.
  */
@@ -41,14 +41,14 @@ const accountKeysSql = (filter: string) => `
     FROM "btc_wallet_descriptor" d WHERE d."wallet_account_id" ${filter}
     UNION ALL
     SELECT d."wallet_account_id", false, concat_ws(',', 'w', w."blockchain", w."address", w."status",
-      extract(epoch FROM w."synced_at"), w."confirmed_balance", w."unconfirmed_balance",
+      ${refusedForHistory('w')}, extract(epoch FROM w."synced_at"), w."confirmed_balance", w."unconfirmed_balance",
       EXISTS (SELECT 1 FROM "btc_address_owner" o WHERE o."blockchain" = w."blockchain"
               AND o."address" = w."address" AND o."wallet_account_id" <> d."wallet_account_id"))
     FROM "btc_wallet_descriptor" d JOIN "btc_watched_address" w ON w."descriptor_id" = d."id"
     WHERE d."wallet_account_id" ${filter}
     UNION ALL
     SELECT r."wallet_account_id", false, concat_ws(',', 'q', r."blockchain", r."address", w."status",
-      extract(epoch FROM w."synced_at"), w."confirmed_balance", w."unconfirmed_balance",
+      ${refusedForHistory('w')}, extract(epoch FROM w."synced_at"), w."confirmed_balance", w."unconfirmed_balance",
       ${requestExpired('r', '$1', '$2')})
     FROM "btc_address_request" r
     LEFT JOIN "btc_watched_address" w ON w."blockchain" = r."blockchain" AND w."address" = r."address"

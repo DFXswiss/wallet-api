@@ -56,8 +56,8 @@ const currentRequest = (windowDays: string, activeWindowDays: string) =>
  * transaction between two of these addresses counts once, with its fee.
  *
  * Only the blockchains the sync service of the environment syncs (`syncedBlockchains`, from
- * `SYNC_BITCOIN_BLOCKCHAINS`) are read: the balance of a wallet on another blockchain is never known there, so it is not part of the portfolio, as a
- * blockchain wallet-api does not know.
+ * `SYNC_BITCOIN_BLOCKCHAINS`) are read: the balance of a wallet on another blockchain is never known there, so it is
+ * not part of the portfolio, like a wallet on a blockchain wallet-api does not know.
  *
  * The holding is not known (`data` null) while a descriptor has not been scanned to its gap limit, an address is not
  * synced, or a requested address was not synced since the account first asked for it: the rule by which `account`

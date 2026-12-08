@@ -421,8 +421,8 @@ read: a wallet on another blockchain is never synced by this sync service, so it
    within the last minute and the index is at most 2 blocks behind its node (`syncState` of the routes).
 2. Reads, in one query, the key of every account with a wallet: the md5 of its wallets (descriptors, and requests with
    the time of their first request) and the md5 of every row its portfolio depends on (how far each descriptor is
-   scanned, the status, sync time, and balances of each address, whether another account owns one, whether a request
-   expired). A new transaction, a reorg, or a late block time makes the chain sync read the address again, which changes
+   scanned, the status, sync time, and balances of each address, whether it is refused for its long history, whether
+   another account owns one, whether a request expired). A new transaction, a reorg, or a late block time makes the chain sync read the address again, which changes
    its sync time and so the key.
 3. Deletes the portfolio of every account without a wallet.
 4. An account whose stored `inputs_key` equals the hash of its key with the series prices, the tips, and the current

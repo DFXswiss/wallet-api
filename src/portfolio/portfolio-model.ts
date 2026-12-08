@@ -6,7 +6,8 @@ import { PRICE_CURRENCIES, PRICE_PERIODS, PriceCurrency, PricePeriod } from '../
 /**
  * The state of a holding, of an account, and of an answer:
  * - `synced`: every wallet of the holding is synced and the sync service is current;
- * - `syncing`: the initial synchronization of at least one wallet is not finished; its balance and value are unknown;
+ * - `syncing`: the initial synchronization of at least one wallet is not finished, or a requested address of it was
+ *   refused by the sync service for its long history (while its request lives); its balance and value are unknown;
  * - `stale`: the data is known but the sync service is behind (no recent run, the chain index behind its node or not
  *   confirmed within the last minute, a confirmed transaction without its block time, or a wallet computed before that
  *   is being synced again, whose last computed data is kept).
