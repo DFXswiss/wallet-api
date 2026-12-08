@@ -1,7 +1,7 @@
-// The tests of the sync service, of the routes that read its tables, of sending through the database, and of the
-// central asset registry with the feature switches, with 100 % coverage of these modules: `npm run test:sync`. The
-// `*.db-spec.ts` tests need a Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md).
-// `npm test` runs the `*.spec.ts` tests as well, without the database.
+// The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
+// sending through the database, and of the central asset registry with the feature switches, with 100 % coverage of
+// these modules: `npm run test:sync`. The `*.db-spec.ts` tests need a Postgres database that they wipe, named by
+// SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the `*.spec.ts` tests as well, without the database.
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
@@ -23,6 +23,9 @@ module.exports = {
     '<rootDir>/test/encrypted-secret/**/*.db-spec.ts',
     // The central asset registry and the feature switches.
     '<rootDir>/test/assets/**/*.db-spec.ts',
+    // The PDF receipts of chain transactions.
+    '<rootDir>/test/receipts/**/*.spec.ts',
+    '<rootDir>/test/receipts/**/*.db-spec.ts',
     '<rootDir>/test/wallet-features.spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
@@ -63,6 +66,9 @@ module.exports = {
     // The central asset registry and the feature switches.
     'src/assets/**/*.ts',
     'src/migrations/1798741200000-AssetRegistry.ts',
+    // The PDF receipts of chain transactions (from the database).
+    'src/receipts/**/*.ts',
+    'src/bitcoin/receipt/**/*.ts',
     'src/config/wallet-features.ts',
     'src/config/wallet-feature.guard.ts',
   ],

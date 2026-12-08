@@ -12,10 +12,14 @@ import { walletError } from '../src/common/wallet-error';
 import { WalletExceptionFilter } from '../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../src/config/wallet-families';
 import { WalletFeatureGuard } from '../src/config/wallet-feature.guard';
-import { WalletFeatures } from '../src/config/wallet-features';
+import { WALLET_FEATURES, WalletFeature, WalletFeatures } from '../src/config/wallet-features';
 import { allFamiliesOff, allFamiliesOn } from './wallet-families.fixtures';
 
 const VALID_TOKEN = 'valid-session-token';
+
+function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
+  return Object.fromEntries(WALLET_FEATURES.map((feature) => [feature, flag])) as Record<WalletFeature, boolean>;
+}
 const ROUTES = ['descriptor', 'account', 'prepare', 'combine', 'submit'];
 
 // The /v1/wallet/ultra routes over HTTP, with the global ValidationPipe and filter of src/main.ts. The order under
@@ -49,7 +53,8 @@ describe.each<[string, WalletFamilies, boolean, string | null]>([
       controllers: [UltraController],
       providers: [
         { provide: WalletFamilies, useValue: families },
-        { provide: WalletFeatures, useValue: new WalletFeatures({ assetList: !ultra, ultra }) },
+        // Every other feature is set to the opposite, so only `ultra` decides.
+        { provide: WalletFeatures, useValue: new WalletFeatures({ ...allFeatures(!ultra), ultra }) },
         { provide: SessionAccountService, useValue: accounts },
         { provide: UltraService, useValue: service },
         AccountLimiter,
