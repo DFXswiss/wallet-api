@@ -32,7 +32,10 @@ export class ImportedSeedController {
     private readonly features: WalletFeatures,
   ) {}
 
-  /** The plaintext guard of the password wallet, while its feature is on; the raw body, before the validation pipe. */
+  /**
+   * The plaintext guard of the password wallet, while its feature is on: on the raw request body (also the fields the
+   * validation pipe drops), after the validation pipe and the budget.
+   */
   private screen(request: AuthenticatedRequest): void {
     if (this.features.isEnabled('passwordWallet')) {
       assertNoPlaintextSecret(request.body);

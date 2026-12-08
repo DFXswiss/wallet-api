@@ -101,6 +101,11 @@ describe('the password wallet in the database', () => {
         ],
       });
       expect(await seeds.get(PASSWORD)).toEqual({ seedProtection: 'password', walletSeed: stored });
+      // The key derivation comes back in its canonical field order, byte for byte (the device binds it into the
+      // associated data); jsonb alone would reorder the keys.
+      const canonical = JSON.stringify(kdf());
+      expect(JSON.stringify(stored.slots[0].kdf)).toBe(canonical);
+      expect(JSON.stringify((await seeds.get(PASSWORD)).walletSeed?.slots[0].kdf)).toBe(canonical);
       expect(await seeds.get(OTHER_PASSWORD)).toEqual({ seedProtection: 'password', walletSeed: null });
       // Neither an imported seed of the account nor anything another account sees.
       expect(await imports.list(PASSWORD)).toEqual({ items: [] });

@@ -71,13 +71,31 @@ type SlotRow = {
   created_at: Date;
 };
 
+/**
+ * The key derivation of a slot in its canonical field order (`name, version, memoryKiB, iterations, parallelism, salt`),
+ * the order the device binds into the associated data (README, "Password wallet"). `jsonb` keeps no key order, so the
+ * stored object is rebuilt here; null for a `passkey-prf` slot.
+ */
+function kdfView(kdf: Record<string, unknown> | null): Record<string, unknown> | null {
+  return kdf === null
+    ? null
+    : {
+        name: kdf.name,
+        version: kdf.version,
+        memoryKiB: kdf.memoryKiB,
+        iterations: kdf.iterations,
+        parallelism: kdf.parallelism,
+        salt: kdf.salt,
+      };
+}
+
 function slotView(row: SlotRow): StoredSlot {
   return {
     v: 1,
     id: row.id,
     kind: row.kind,
     credentialId: row.credential,
-    kdf: row.kdf,
+    kdf: kdfView(row.kdf),
     nonce: row.nonce.toString('base64url'),
     wrappedKey: row.wrapped_key.toString('base64url'),
     createdAt: row.created_at.toISOString(),

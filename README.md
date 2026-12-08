@@ -1045,7 +1045,9 @@ reads and writes only the database of this service. Binary fields are base64url 
 How the device encrypts (the same envelope as an imported seed): the seed under a random 256-bit data key with
 AES-256-GCM (`payload`); the data key wrapped with AES-256-GCM under a key the device derives from the password with
 Argon2id (a `passphrase` slot). The associated data binds the format version, the purpose `wallet-seed`, the wallet
-account, the secret id, and for the slot its id, kind, and key derivation. This service never receives the password,
+account, the secret id, and for the slot its id, kind, and key derivation; the key derivation enters it as its JSON
+text without white space, fields in the order `name, version, memoryKiB, iterations, parallelism, salt` (the order in
+which this service answers `kdf`, whatever order the device sent). This service never receives the password,
 the derived key, the data key, or the seed, and contains no code that could open the ciphertext or derive a key from a
 password.
 
