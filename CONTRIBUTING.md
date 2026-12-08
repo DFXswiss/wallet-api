@@ -95,7 +95,8 @@ slow job faster instead of raising its `timeout-minutes`.
   [docs/architecture-rule.md](docs/architecture-rule.md)).
 - `npm run test:sync` passes (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
-  database, of the price routes, of the encrypted secrets (imported seeds), of the asset registry with the feature
+  database, of the price routes, of the encrypted secrets (imported seeds and the wallet seed of the password wallet,
+  with the passkey step-up of a password change and the migration `1798810000000-PasswordWallet`), of the asset registry with the feature
   switches (`test/wallet-features.spec.ts`), of the receipts of chain transactions, and of the pre-computed portfolio
   (its sync job, its routes, and the migration `1798800000000-PortfolioHistory`), among them the grants of the two
   database roles, and 100 % coverage of their modules.
@@ -361,9 +362,7 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    run, and nothing calls its client; tests cover both positions. Met for `spark` (the Spark sync runs only while it is
    on, `src/sync/spark/spark-config.ts`) and for `evm` (there is no EVM sync); the family switch is tested in both
    positions for routes of all three families (`test/wallet-families.spec.ts`, `test/bitcoin-family-guard.spec.ts`,
-   `test/addresses-family-guard.spec.ts`, `test/spark/spark-http.spec.ts`). Met for the features of `walletFeatures`:
-   while one is off, its routes answer 403 `WalletFeatureDisabled` before the session check (`WalletFeatureGuard`),
-   tested in both positions (`test/wallet-features.spec.ts`). Deviation: the Bitcoin sync jobs start from
+   `test/addresses-family-guard.spec.ts`, `test/spark/spark-http.spec.ts`). Deviation: the Bitcoin sync jobs start from
    `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and do not read the `bitcoin` switch, so they
    would keep running with `bitcoin` off; so would the timer of wallet-api that removes expired prepared Bitcoin
    payments from its database (`src/bitcoin/bitcoin-send.store.ts`). Recommendation: a follow-up that starts both only

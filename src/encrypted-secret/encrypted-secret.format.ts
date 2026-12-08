@@ -38,8 +38,10 @@ export const ALL_SLOT_KINDS: ReadonlySet<string> = new Set<SlotKind>(['passkey-p
 /**
  * The key derivation of a `passphrase` slot: Argon2id (RFC 9106, version 0x13 = 19) over the user's password with
  * `salt`. Public parameters only; the device derives the key that wraps the data key, and the password, the derived key,
- * and the data key never reach this service. The floor is the second recommended option of RFC 9106 (64 MiB, 3 passes,
- * one lane); the ceilings keep an unlock possible on a phone.
+ * and the data key never reach this service. The floor takes the memory (64 MiB), the passes (3), and the salt (128 bits)
+ * of the second recommended option of RFC 9106 (section 4), but one lane instead of its four: the device computes
+ * Argon2id in one JavaScript thread, where more lanes give no speed-up, and a fixed value keeps one parameter set (README,
+ * "Password wallet"). The ceilings keep an unlock possible on a phone.
  */
 export const KDF_NAME = 'argon2id';
 export const ARGON2_VERSION = 19;

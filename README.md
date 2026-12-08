@@ -1457,8 +1457,10 @@ as null), and `kdf` exactly `{ name: "argon2id", version: 19, memoryKiB, iterati
 | `iterations` | 3                                           | 64                                              |
 | `salt`       | 16 bytes                                    | 64 bytes                                        |
 
-The floor is the second recommended option of RFC 9106. `parallelism` other than 1, another name or version, a missing
-or extra field, or a value that is no integer answers 400 `EncryptedSecretInvalid`. The parameters are stored with the
+The floor takes the memory (64 MiB), the passes (3), and the salt (128 bits) of the second recommended option of RFC
+9106 (section 4), but one lane instead of its four: the device computes Argon2id in one JavaScript thread, where more
+lanes give no speed-up, and a fixed `parallelism` keeps one parameter set. So a device must send `parallelism: 1`, not
+the RFC's 4. `parallelism` other than 1, another name or version, a missing or extra field, or a value that is no integer answers 400 `EncryptedSecretInvalid`. The parameters are stored with the
 slot, so a later pull request can raise the floor for new slots while old ones stay readable; a password change
 re-wraps the data key with the current parameters. Sizes as for imported seeds: `nonce` 12 bytes, `ciphertext` 32 to
 4096 bytes, `wrappedKey` 48 bytes; ids lower-case UUIDs chosen by the device.
