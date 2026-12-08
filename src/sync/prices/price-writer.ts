@@ -92,7 +92,9 @@ export class PriceWriter {
   /**
    * Adds points of steps that have none: a point is skipped when its step of `step` seconds already holds a committed
    * point, also one that the current price wrote after the series was read. A price written at the same moment can
-   * still leave a second point in that step, which the chart shows as one more point. A stored point stays.
+   * still leave a second point in that step, which the chart shows as one more point. A stored point stays. An added
+   * point counts as written at most one step after its own time, so a fill of a stale end does not make the series
+   * look fresh (`PriceStore.series` takes the freshness of the newest point).
    */
   async addPoints(
     currency: PriceCurrency,
@@ -105,7 +107,8 @@ export class PriceWriter {
     }
     await this.db.query(
       `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
-       SELECT $1, $2, $3, to_timestamp(s."time"), s."price", now()
+       SELECT $1, $2, $3, to_timestamp(s."time"), s."price",
+         least(now(), to_timestamp(s."time" + $6::double precision))
        FROM unnest($4::bigint[], $5::double precision[]) AS s("time", "price")
        WHERE NOT EXISTS (
          SELECT 1 FROM "price_point" AS p

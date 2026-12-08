@@ -189,6 +189,25 @@ describe('price tables (step 4)', () => {
     }
   });
 
+  it('counts a filled point as written at most one step after its own time', async () => {
+    const db = syncDatabase();
+    try {
+      const writer = new PriceWriter(db);
+      const store = new PriceStore(source);
+      await source.query(`DELETE FROM "price_point" WHERE "currency" = 'chf' AND "resolution" = '1m'`);
+      const now = Math.floor(Date.now() / 1000);
+      // A stale end filled from the source: the newest point is two hours old, so the series is not fresh.
+      await writer.addPoints('chf', '1m', [{ time: now - 7200, price: 1 }], 3600);
+      expect((await store.series('chf', '1m'))?.syncedAt).toEqual(new Date((now - 7200 + 3600) * 1000));
+      // A point within the last step counts from the time of the write.
+      await writer.addPoints('chf', '1m', [{ time: now - 60, price: 2 }], 3600);
+      expect((await store.series('chf', '1m'))?.syncedAt.getTime()).toBeLessThanOrEqual(Date.now());
+      expect((await store.series('chf', '1m'))?.syncedAt.getTime()).toBeGreaterThan((now - 60) * 1000);
+    } finally {
+      await db.close();
+    }
+  });
+
   it('never empties a series, and fills one that a stop left behind from the source', async () => {
     const db = syncDatabase();
     try {
