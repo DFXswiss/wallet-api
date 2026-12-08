@@ -1418,8 +1418,9 @@ password.
 `POST /v1/wallet/register/finish` takes an optional `seedProtection`: `prf` (the default, and every account made before
 this feature) or `password`. The account keeps it for good, so a device knows which unlock to use, and a `prf` account
 never gets a stored seed. While the feature is off, a request that carries the field answers 403
-`WalletFeatureDisabled` before anything else, so a device that asks for a password wallet never gets a `prf` account;
-another value answers 400 `SeedProtectionInvalid`. The response is unchanged.
+`WalletFeatureDisabled` before the registration limits and any database access (only the check of the relying party
+comes first: 503 `PasskeyNotConfigured` on an instance without one), so a device that asks for a password wallet never
+gets a `prf` account; another value answers 400 `SeedProtectionInvalid`. The response is unchanged.
 
 ### Routes
 
