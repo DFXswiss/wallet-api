@@ -622,17 +622,19 @@ describe('portfolio job (sync service)', () => {
   });
 
   it('runs only while the feature portfolioHistory is on', async () => {
+    // On in dev only; loc follows Production (CONTRIBUTING.md, "Feature configuration", point 7).
     expect(readPortfolioSyncConfig({}, 'prd')).toEqual({ enabled: false });
-    expect(readPortfolioSyncConfig({}, 'loc')).toEqual({ enabled: true, intervalMs: 30_000, batch: PORTFOLIO_BATCH });
+    expect(readPortfolioSyncConfig({}, 'loc')).toEqual({ enabled: false });
+    expect(readPortfolioSyncConfig({}, 'dev')).toEqual({ enabled: true, intervalMs: 30_000, batch: PORTFOLIO_BATCH });
     expect(readPortfolioSyncConfig({ SYNC_PORTFOLIO_INTERVAL_SECONDS: '10' }, 'stg', () => true)).toMatchObject({
       intervalMs: 10_000,
     });
-    expect(() => readPortfolioSyncConfig({ SYNC_PORTFOLIO_INTERVAL_SECONDS: '1' }, 'loc')).toThrow(
+    expect(() => readPortfolioSyncConfig({ SYNC_PORTFOLIO_INTERVAL_SECONDS: '1' }, 'dev')).toThrow(
       'SYNC_PORTFOLIO_INTERVAL_SECONDS must be an integer between 5 and 3600',
     );
 
     const triggers: string[] = [];
-    const context = (environment: 'prd' | 'loc'): SyncContext => ({
+    const context = (environment: 'prd' | 'loc' | 'dev'): SyncContext => ({
       env: {},
       config: { environment, databaseUrl: testDatabaseUrl(), health: { host: '127.0.0.1', port: 0 }, staleAfterMs: 1 },
       db,
@@ -641,7 +643,8 @@ describe('portfolio job (sync service)', () => {
       trigger: (job) => triggers.push(job),
     });
     expect((await portfolioModule(context('prd'))).jobs).toEqual([]);
-    const { jobs } = await portfolioModule(context('loc'));
+    expect((await portfolioModule(context('loc'))).jobs).toEqual([]);
+    const { jobs } = await portfolioModule(context('dev'));
     expect(jobs.map((job) => [job.name, job.intervalMs])).toEqual([[PORTFOLIO_JOB, 30_000]]);
     // The module's job runs on the real clock against the database.
     await watched('a1', await descriptor(A), 3);
@@ -655,7 +658,7 @@ describe('portfolio job (sync service)', () => {
     const { jobs } = await portfolioModule({
       env: {},
       config: {
-        environment: 'loc',
+        environment: 'dev',
         databaseUrl: testDatabaseUrl(),
         health: { host: '127.0.0.1', port: 0 },
         staleAfterMs: 1,

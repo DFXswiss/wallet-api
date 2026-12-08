@@ -16,6 +16,6 @@ export const LocEnvironment: EnvironmentConfig = {
   },
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
   walletFeatures: {
-    portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
+    portfolioHistory: false, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
   },
 };
