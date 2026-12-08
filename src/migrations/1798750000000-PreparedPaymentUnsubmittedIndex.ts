@@ -8,8 +8,8 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  * would scan all of them through `IDX_bitcoin_prepared_payment_expires`. This partial index holds only the unsubmitted
  * rows, which the sweep keeps bounded.
  */
-export class PreparedPaymentUnsubmittedIndex1798740000000 implements MigrationInterface {
-  name = 'PreparedPaymentUnsubmittedIndex1798740000000';
+export class PreparedPaymentUnsubmittedIndex1798750000000 implements MigrationInterface {
+  name = 'PreparedPaymentUnsubmittedIndex1798750000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(

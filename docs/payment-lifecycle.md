@@ -89,7 +89,8 @@ code (released clients compare it), `userMessage` is a sentence meant for the us
 same request can succeed when it is sent again (with `Retry-After` where the wait is known). The client shows
 `userMessage`, offers a retry only when `retryable` is true, and never shows a code. Codes of every route that the
 catalog does not hold (`BadRequest`, `PayloadTooLarge`, `SessionRequired`, `SessionInvalid`, `WalletFamilyDisabled`)
-answer without `userMessage` and `retryable`.
+answer without `userMessage` and `retryable`. `POST prepare/:prepareId/cancel` answers its codes the same way:
+`PrepareNotFound`, and `PrepareAlreadySubmitted` for a payment that was submitted and is never released.
 
 ## Receive addresses
 

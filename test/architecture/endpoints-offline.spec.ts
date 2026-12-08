@@ -18,6 +18,8 @@ import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { signSparkMessage } from '../spark-identity-proof.fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
+import { WalletFeatures } from '../../src/config/wallet-features';
+import { allFeaturesOn } from '../wallet-features.fixtures';
 import { KNOWN_ENDPOINT_VIOLATIONS } from './known-violations';
 import { NetworkGuard } from './network-guard';
 import { TestAuthenticator } from './test-authenticator';
@@ -57,6 +59,9 @@ const SPARK_RECEIVE = '00000000-0000-4000-8000-0000000005b1';
 const SPARK_SEND = '00000000-0000-4000-8000-0000000005c1';
 const SPARK_REFUSED_SEND = '00000000-0000-4000-8000-0000000005c2';
 
+/** The transaction the receipt case renders: the stored previous transaction of storeSyncedChain, paying RECEIVE. */
+const RECEIPT_TXID = spendableUtxo(100_000, 'f').txid;
+
 /** A regtest account key (tpub) for the descriptor case, from a fixed seed. */
 const DESCRIPTOR_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 1), { private: 0x04358394, public: 0x043587cf }).derive(
   "m/84'/1'/0'",
@@ -83,8 +88,11 @@ type Case = {
   label: string;
   method: 'GET' | 'POST' | 'PUT' | 'DELETE';
   path: string;
-  /** Session of the test account (`true`) or of the account whose passkey the revoke cases revoke. */
-  session?: boolean | 'revoker';
+  /**
+   * Session of the test account (`true`), of the account whose passkey the revoke cases revoke, or a session of the
+   * test account of its own that the sign-out case ends.
+   */
+  session?: boolean | 'revoker' | 'signOut';
   /** The body, or a function that builds it right before the request (a passkey ceremony needs a fresh challenge). */
   json?: unknown | (() => Promise<unknown>);
   text?: string;
@@ -175,6 +183,14 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: '/v1/wallet/credentials',
       session: true,
+    },
+    {
+      route: 'POST /v1/wallet/logout',
+      label: 'sign out',
+      status: 204,
+      method: 'POST',
+      path: '/v1/wallet/logout',
+      session: 'signOut',
     },
 
     {
@@ -272,6 +288,16 @@ function cases(context: Context): Case[] {
       path: `${bitcoin}/submit`,
       session: true,
       json: context.submitBody(),
+    },
+    {
+      route: `POST ${bitcoinRoute}/prepare/:prepareId/cancel`,
+      label: 'cancel a prepared payment',
+      // A prepared payment this account never made: the logic ran and found none.
+      status: 404,
+      code: 'PrepareNotFound',
+      method: 'POST',
+      path: `${bitcoin}/prepare/00000000-0000-4000-8000-00000000c0de/cancel`,
+      session: true,
     },
     {
       route: `POST ${bitcoinRoute}/balance-history`,
@@ -525,6 +551,20 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: `/v1/wallet/ens/name?address=0x${'ab'.repeat(20)}`,
     },
+
+    // The central registry of networks and assets (feature assetList, switched on for this test).
+    { route: 'GET /v1/wallet/assets', label: 'asset list', status: 200, method: 'GET', path: '/v1/wallet/assets' },
+
+    // PDF receipt of a chain transaction (wallet feature `chainReceipts`, switched on for this test): a confirmed transaction of
+    // RECEIVE (storeReceiptTransaction), rendered in the process.
+    {
+      route: `GET ${bitcoinRoute}/transactions/:txid/receipt`,
+      label: 'PDF receipt of a chain transaction',
+      status: 200,
+      method: 'GET',
+      path: `${bitcoin}/transactions/${RECEIPT_TXID}/receipt?currency=chf&language=de`,
+      session: true,
+    },
   ];
 }
 
@@ -538,6 +578,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
   let baseUrl: string;
   let token: string;
   let revokerToken: string;
+  let signOutToken: string;
   let submitBody: unknown;
   // Two software passkeys: one signs the authenticate case, the other belongs to the account the revoke cases revoke.
   const signer = new TestAuthenticator('localhost', 'http://localhost:3000');
@@ -601,6 +642,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(WalletFamilies)
       .useValue(allFamiliesOn())
+      .overrideProvider(WalletFeatures)
+      .useValue(allFeaturesOn())
       .compile();
     app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
     configureWalletApp(app, 'loc', process.env.PASSKEY_ORIGIN);
@@ -616,10 +659,12 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     await dataSource.query(
       `INSERT INTO price_point VALUES ('btc', 'chf', '1w', now() - interval '1 day', 72000, now())`,
     );
-    token = app.get(SessionService).issue(ACCOUNT_ID);
+    token = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
+    signOutToken = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     await storeSyncedChain(dataSource);
     submitBody = await storeSignedPayment(dataSource);
     await storeSparkRows(dataSource);
+    await storeReceiptTransaction(dataSource);
     await registerPasskey(signer);
     revokerToken = await registerPasskey(revoked);
     guard.take();
@@ -681,7 +726,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     const headers: Record<string, string> = {};
     let body: string | undefined;
     if (entry.session) {
-      headers.authorization = `Bearer ${entry.session === 'revoker' ? revokerToken : token}`;
+      const sessions = { revoker: revokerToken, signOut: signOutToken };
+      headers.authorization = `Bearer ${entry.session === true ? token : sessions[entry.session]}`;
     }
     if (json !== undefined) {
       headers['content-type'] = 'application/json';
@@ -878,6 +924,15 @@ async function storeSignedPayment(dataSource: DataSource): Promise<unknown> {
     ],
   );
   return { prepareId: row.id, transactionHex: signedHex({ psbt: unsigned.psbt, inputs }) };
+}
+
+/** The wallet's row of RECEIPT_TXID: RECEIVE (requested by the test account and synced since) received in it. */
+async function storeReceiptTransaction(dataSource: DataSource): Promise<void> {
+  await dataSource.query(
+    `INSERT INTO btc_address_transaction (blockchain, address, txid, received, sent, block_height)
+     VALUES ('BitcoinRegtest', $1, $2, 100000, 0, 100)`,
+    [RECEIVE, RECEIPT_TXID],
+  );
 }
 
 describe('the route list of the endpoint test', () => {

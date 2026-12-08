@@ -21,6 +21,10 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This payment expired before it was sent. Nothing left your wallet. Please start a new payment.',
     retryable: false,
   },
+  PrepareAlreadySubmitted: {
+    userMessage: 'This payment was already sent to the Bitcoin network and can no longer be cancelled.',
+    retryable: false,
+  },
   PrepareNotFound: {
     userMessage: 'This payment is not known. Nothing left your wallet. Please start a new payment.',
     retryable: false,

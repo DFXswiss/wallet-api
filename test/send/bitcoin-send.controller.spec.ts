@@ -7,7 +7,7 @@ import { PrepareLimiter } from '../../src/bitcoin/prepare-limiter';
 import { SubmitLimiter } from '../../src/bitcoin/submit-limiter';
 import { walletError } from '../../src/common/wallet-error';
 
-function setup(service: Partial<Record<'prepare' | 'submit', jest.Mock>>) {
+function setup(service: Partial<Record<'prepare' | 'submit' | 'cancel', jest.Mock>>) {
   const limiter = { take: jest.fn() };
   const submits = { take: jest.fn() };
   const controller = new BitcoinSendController(
@@ -91,6 +91,28 @@ describe('BitcoinSendController', () => {
       controller.submit(request, 'BitcoinRegtest', { prepareId: 'p' }, response as unknown as Response),
     ).rejects.toBe(refused);
     expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('cancels a prepared payment without the prepare budget', async () => {
+    const cancel = jest.fn(async () => undefined);
+    const { controller, limiter, request, response, headers } = setup({ cancel });
+    await expect(
+      controller.cancel(request, 'BitcoinRegtest', 'p', response as unknown as Response),
+    ).resolves.toBeUndefined();
+    expect(cancel).toHaveBeenCalledWith('acc', 'BitcoinRegtest', 'p');
+    expect(limiter.take).not.toHaveBeenCalled();
+    expect(headers).toEqual({});
+  });
+
+  it.each<[unknown, Record<string, string>]>([
+    [walletError(503, 'SpendLockBusy'), { 'Retry-After': '5' }],
+    [walletError(409, 'PrepareAlreadySubmitted'), {}],
+  ])('adds Retry-After to a cancel only when it may be tried again (%#)', async (error, expected) => {
+    const { controller, request, response, headers } = setup({ cancel: jest.fn(async () => Promise.reject(error)) });
+    await expect(controller.cancel(request, 'BitcoinRegtest', 'p', response as unknown as Response)).rejects.toBe(
+      error,
+    );
+    expect(headers).toEqual(expected);
   });
 
   it.each<[unknown, Record<string, string>]>([

@@ -2,8 +2,10 @@ import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AddressesModule } from './addresses/addresses.module';
+import { AssetsModule } from './assets/assets.module';
 import { AuthModule } from './auth/auth.module';
 import { BitcoinModule } from './bitcoin/bitcoin.module';
+import { BitcoinReceiptModule } from './bitcoin/receipt/bitcoin-receipt.module';
 import { WalletConfigModule } from './config/config.module';
 import { validateEnvironment } from './config/environment';
 import { DiagnosticsModule } from './diagnostics/diagnostics.module';
@@ -63,6 +65,8 @@ import { WalletModule } from './wallet/wallet.module';
     EnsModule,
     SparkModule,
     EncryptedSecretModule,
+    AssetsModule,
+    BitcoinReceiptModule,
   ],
 })
 export class AppModule {}

@@ -524,6 +524,56 @@ describe('prepare from the database', () => {
     });
   });
 
+  it('frees the coins of a cancelled prepare for the next prepare at once (M-03 part B)', async () => {
+    const { service, store, funding } = funded();
+    const first = await service.prepare(ACCOUNT, REGTEST, prepareDto());
+    // The only coin is reserved by the review the user is looking at.
+    expect(await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto()))).toEqual({
+      status: 422,
+      code: 'InsufficientFunds',
+    });
+    // The user cancels the review: the coin is free at once, not after PREPARE_TTL_MS.
+    await expect(service.cancel(ACCOUNT, REGTEST, first.prepareId)).resolves.toBeUndefined();
+    expect(store.locks.at(-1)).toEqual([REGTEST, ACCOUNT]);
+    expect(await store.countLive(ACCOUNT)).toBe(0);
+    const second = await service.prepare(ACCOUNT, REGTEST, prepareDto());
+    expect(second.inputs[0].txid).toBe(funding.txid);
+    // The cancelled one is never sent: its submit answers 410, and cancelling it again answers the same.
+    expect(
+      await walletCodeAsync(() =>
+        service.submit(ACCOUNT, REGTEST, { prepareId: first.prepareId, transactionHex: signedHex(first) }),
+      ),
+    ).toEqual({ status: 410, code: 'PrepareExpired' });
+    await expect(service.cancel(ACCOUNT, REGTEST, first.prepareId)).resolves.toBeUndefined();
+    // The second one is sent; it cannot be cancelled any more.
+    await service.submit(ACCOUNT, REGTEST, { prepareId: second.prepareId, transactionHex: signedHex(second) });
+    expect(await walletCodeAsync(() => service.cancel(ACCOUNT, REGTEST, second.prepareId))).toEqual({
+      status: 409,
+      code: 'PrepareAlreadySubmitted',
+    });
+    expect(store.prepared.get(second.prepareId)?.submittedAt).toBeInstanceOf(Date);
+  });
+
+  it('cancels only a prepare of the account on the named blockchain', async () => {
+    const { service, store } = funded();
+    const payment = await service.prepare(ACCOUNT, REGTEST, prepareDto());
+    for (const [account, id] of [
+      ['00000000-0000-4000-8000-0000000000ff', payment.prepareId],
+      [ACCOUNT, randomUUID()],
+      [ACCOUNT, 'not-a-uuid'],
+    ]) {
+      expect(await walletCodeAsync(() => service.cancel(account, REGTEST, id))).toEqual({
+        status: 404,
+        code: 'PrepareNotFound',
+      });
+    }
+    expect(await walletCodeAsync(() => service.cancel(ACCOUNT, 'BitcoinTestnet4', payment.prepareId))).toEqual({
+      status: 404,
+      code: 'PrepareNotFound',
+    });
+    expect(await store.countLive(ACCOUNT)).toBe(1);
+  });
+
   it('parses amounts as integer sats', () => {
     expect(parseAmount('max')).toBe('max');
     expect(parseAmount('1')).toBe(1);

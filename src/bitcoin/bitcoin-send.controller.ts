@@ -3,6 +3,7 @@ import {
   ApiAcceptedResponse,
   ApiBearerAuth,
   ApiCreatedResponse,
+  ApiNoContentResponse,
   ApiOkResponse,
   ApiParam,
   ApiTags,
@@ -65,6 +66,27 @@ export class BitcoinSendController {
     this.prepares.take(request.walletAccountId as string);
     try {
       return await this.send.prepare(request.walletAccountId, blockchain, dto);
+    } catch (error) {
+      retryLater(response, error);
+    }
+  }
+
+  @Post('prepare/:prepareId/cancel')
+  @HttpCode(204)
+  @BlockchainParam()
+  @ApiParam({ name: 'prepareId', description: 'The `prepareId` of a prepared payment of this account.' })
+  @ApiNoContentResponse({
+    description:
+      'Released (also when it had expired): its coins are free for the next prepare. 404 `PrepareNotFound`, 409 `PrepareAlreadySubmitted`.',
+  })
+  async cancel(
+    @Req() request: AuthenticatedRequest,
+    @Param('blockchain') blockchain: string,
+    @Param('prepareId') prepareId: string,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<void> {
+    try {
+      await this.send.cancel(request.walletAccountId, blockchain, prepareId);
     } catch (error) {
       retryLater(response, error);
     }

@@ -17,7 +17,9 @@ import { ProvenAddressOwner1798480000000 } from '../migrations/1798480000000-Pro
 import { BtcProbeTurn1798490000000 } from '../migrations/1798490000000-BtcProbeTurn';
 import { PasskeyCeremonyBegin1798720000000 } from '../migrations/1798720000000-PasskeyCeremonyBegin';
 import { EncryptedSecret1798730000000 } from '../migrations/1798730000000-EncryptedSecret';
-import { PreparedPaymentUnsubmittedIndex1798740000000 } from '../migrations/1798740000000-PreparedPaymentUnsubmittedIndex';
+import { WalletSession1798740000000 } from '../migrations/1798740000000-WalletSession';
+import { AssetRegistry1798741200000 } from '../migrations/1798741200000-AssetRegistry';
+import { PreparedPaymentUnsubmittedIndex1798750000000 } from '../migrations/1798750000000-PreparedPaymentUnsubmittedIndex';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -40,5 +42,7 @@ export const WALLET_MIGRATIONS = [
   BtcProbeTurn1798490000000,
   PasskeyCeremonyBegin1798720000000,
   EncryptedSecret1798730000000,
-  PreparedPaymentUnsubmittedIndex1798740000000,
+  WalletSession1798740000000,
+  AssetRegistry1798741200000,
+  PreparedPaymentUnsubmittedIndex1798750000000,
 ];
