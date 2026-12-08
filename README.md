@@ -326,8 +326,9 @@ sync service keeps per (currency, period) and extends with the current price, an
 120 points, evenly spaced by index, always with the first and the last point. The route reaches nothing outside the
 database.
 
-How fresh the series is: `Last-Modified` is the time the sync service last wrote its newest point (the current price
-extends every series, see [docs/sync-service.md](docs/sync-service.md)). A series counts as fresh for 5 minutes
+How fresh the series is: `Last-Modified` is the write time of its newest point, a point filled from the source
+counting at its own time (the current price extends every series, see [docs/sync-service.md](docs/sync-service.md)).
+A series counts as fresh for 5 minutes
 (`1d`), 15 minutes (`1w`), or 1 hour (`1m`, `1y`, `all`). A fresh series carries `Cache-Control: public,
 max-age=<seconds>`, what is left of that time, so the CDN may keep it that long; an older one is still answered, with
 `Cache-Control: no-cache`. Error answers carry `Cache-Control: no-store`.
@@ -751,8 +752,8 @@ Response 200:
 - `syncedAt` and `complete` as in `account`: `complete` is `false` while an address is not synced (a new one is
   answered with what is known, at first nothing), while the tip is older than 60 seconds or the chain index more than
   2 blocks behind its node, or while a confirmed transaction has no block time yet (it is then left out).
-- `pricesSyncedAt` is when the sync service last wrote the newest point of the price series of `currency` and
-  `period`, and `pricesStale` is `true` once that series is older than its limit for the period (the same limits and
+- `pricesSyncedAt` is the write time of the newest point of the price series of `currency` and `period` (a point
+  filled from the source counts at its own time), and `pricesStale` is `true` once that series is older than its limit for the period (the same limits and
   values as `freshness` of "BTC price history"). A stale series is still used for `fiat`; `complete` is about the chain
   only.
 - `testValue` is `true` on `BitcoinTestnet4` and `BitcoinRegtest`: their coins have no market value, and `fiat` uses

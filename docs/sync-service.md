@@ -160,7 +160,7 @@ before the start of its period, except the newest of them when it is at most thr
 is a hole), before the check and after a fill; the newest point of a series always stays, and `all` keeps everything.
 
 The quotes and the series points of one run are written in one database transaction. A series counts as fresh by the write
-of its newest point, so the 30 s of the current price keep every series within its limit (60 s for the price, 5 min, 15 min,
+of its newest point (a point filled from the source counts at its own time), so the 30 s of the current price keep every series within its limit (60 s for the price, 5 min, 15 min,
 and 1 h for the series). A malformed answer stores nothing; a failing currency does not keep the others' holes open.
 wallet-api answers the stored rows with their age (`syncedAt`, `ageSeconds`, `stale`, or `Last-Modified`), see
 README.md.
