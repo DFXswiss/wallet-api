@@ -327,6 +327,9 @@ export class WalletsStore {
         BITCOIN_PREPARE_ADVISORY_LOCK,
         walletAccountId,
       ]);
+      // The wallet lock as well, which a top-up of an xpub wallet holds while it adds addresses (no path takes the two
+      // in the other order).
+      await lockWallets(manager, walletAccountId);
       // TypeORM answers a DELETE on Postgres as [rows, count].
       const [, count]: [unknown[], number] = await manager.query(
         `DELETE FROM "account_wallet" WHERE "id" = $1 AND "wallet_account_id" = $2 AND "kind" IN ('xpub', 'address')`,

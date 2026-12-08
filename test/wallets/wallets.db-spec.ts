@@ -7,7 +7,7 @@ import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balanc
 import { ChainService } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
 import { descriptorAccountKey } from '../../src/bitcoin/chain/wallet-descriptor';
-import { XPUB_GAP_LIMIT, topUpXpubWallet } from '../../src/bitcoin/chain/xpub-wallet';
+import { XPUB_GAP_LIMIT, lockWallets, topUpXpubWallet } from '../../src/bitcoin/chain/xpub-wallet';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
 import { parsePayload, parseSlots } from '../../src/encrypted-secret/encrypted-secret.format';
@@ -388,6 +388,41 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(await topUpXpubWallet(owner.manager, ACCOUNT, wallet.id, 1000)).toBeGreaterThan(0);
       expect(await topUpXpubWallet(owner.manager, ACCOUNT, wallet.id, 1000)).toBe(0);
       expect(await topUpXpubWallet(owner.manager, OTHER, wallet.id, 1000)).toBe(0);
+    });
+
+    it('counts only what the account sees as used, so the addresses never tell that another account watches the key', async () => {
+      await service.createXpubWallet(OTHER, { blockchain: REGTEST, extendedKey: tpub84() });
+      await syncPass();
+      await owner.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+         VALUES ($1, $2, $3, 1000, 0, 100)`,
+        [REGTEST, derived(0, 5), 'e5'.repeat(32)],
+      );
+      const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      expect(wallet.addresses).toHaveLength(2 * XPUB_GAP_LIMIT);
+      expect(wallet.addresses.every((row) => row.syncing)).toBe(true);
+      // Once the sync service synced the address for this account, its transaction counts.
+      await syncPass();
+      expect((await service.list(ACCOUNT)).items[1].addresses.filter((row) => row.chain === 0)).toHaveLength(26);
+    });
+
+    it('deletes an xpub wallet only between two top-ups', async () => {
+      const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      const runner = api.createQueryRunner();
+      await runner.startTransaction();
+      let removed = false;
+      try {
+        await lockWallets(runner, ACCOUNT);
+        const removal = store.removeWatchWallet(ACCOUNT, wallet.id).then(() => (removed = true));
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        expect(removed).toBe(false);
+        await runner.commitTransaction();
+        await removal;
+      } finally {
+        await runner.release();
+      }
+      expect(removed).toBe(true);
+      expect(await owner.query(`SELECT * FROM "account_wallet_address"`)).toEqual([]);
     });
 
     it('leaves an address another wallet of the account holds to that wallet', async () => {

@@ -68,10 +68,13 @@ function isPrivateKeyText(text: string): boolean {
   return bytes.length === EXTENDED_KEY_BYTES && bytes[45] === 0x00;
 }
 
-/** 12 to 24 words of letters, separated by single spaces: a BIP-39 mnemonic or anything that looks like one. */
-const WORDS_PATTERN = /^\p{L}+(?: \p{L}+){11,23}$/u;
-/** One word of letters, an entry of a mnemonic sent as a list. */
-const WORD_PATTERN = /^\p{L}+$/u;
+/**
+ * 12 to 24 words of letters, separated by single spaces: a BIP-39 mnemonic or anything that looks like one. Combining
+ * marks belong to a word, so a mnemonic in NFKD (the form BIP-39 prescribes, with accents and dakuten as marks) counts.
+ */
+const WORDS_PATTERN = /^[\p{L}\p{M}]+(?: [\p{L}\p{M}]+){11,23}$/u;
+/** One word of letters and marks, an entry of a mnemonic sent as a list. */
+const WORD_PATTERN = /^[\p{L}\p{M}]+$/u;
 /** 32 bytes in hex: a raw private key (a public key has 33 or 65). */
 const RAW_PRIVATE_KEY_PATTERN = /^(?:0x)?[0-9a-fA-F]{64}$/;
 
@@ -128,7 +131,7 @@ function looksLikeMnemonic(text: string): boolean {
   }
   const words = text
     .replace(/\d+[.)]?/g, ' ')
-    .replace(/[^\p{L}]+/gu, ' ')
+    .replace(/[^\p{L}\p{M}]+/gu, ' ')
     .trim();
   return WORDS_PATTERN.test(words);
 }

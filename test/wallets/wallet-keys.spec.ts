@@ -139,6 +139,16 @@ describe('secrets in a request', () => {
     expect(findSecret({ list: [1, ...words.slice(1)] })).toBe(false);
   });
 
+  it('finds a mnemonic in NFKD, with its accents and dakuten as combining marks', () => {
+    const spanish = Array.from({ length: 24 }, (_v, n) => (n % 2 ? 'ábaco' : 'acción').normalize('NFKD'));
+    const japanese = Array.from({ length: 12 }, () => 'がっこう'.normalize('NFKD'));
+    expect(spanish[0]).not.toBe(spanish[0].normalize('NFC'));
+    expect(looksLikeSecret(spanish.join(' '))).toBe(true);
+    expect(looksLikeSecret(japanese.join('　'))).toBe(true);
+    expect(findSecret({ phrase: spanish.slice(0, 12) })).toBe(true);
+    expect(findSecret({ phrase: japanese })).toBe(true);
+  });
+
   it('counts a text that needs more decodes than the budget as a secret', () => {
     expect(looksLikeSecret('K'.repeat(MAX_KEY_DECODES + 60))).toBe(true);
     // The budget is shared by all strings of one body.

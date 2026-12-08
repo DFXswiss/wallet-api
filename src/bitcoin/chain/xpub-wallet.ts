@@ -30,7 +30,7 @@ export async function lockWallets(runner: Queryable, walletAccountId: string): P
 /**
  * Adds the missing addresses of an `xpub` wallet of the account, inside the caller's transaction and under the
  * account's wallet lock: on each chain (receive 0, change 1) up to {@link XPUB_GAP_LIMIT} unused ones after the last one
- * with a transaction in the database (from index 0 on). New addresses are requested for the account
+ * with a transaction visible to the account (from index 0 on). New addresses are requested for the account
  * (`requestWatchedAddresses`); answers `too-many-addresses` and adds nothing when that would pass `cap` or the
  * waiting-request cap, else the number added. An address another wallet of the account holds is left to that wallet.
  * A wallet that is not an `xpub` wallet of the account adds nothing.
@@ -50,10 +50,18 @@ export async function topUpXpubWallet(
   if (!wallet) {
     return 0;
   }
+  // An address counts as used only once it is visible to the account (synced after the account first asked for it,
+  // as `POST account` answers it): rows another account's watch brought earlier tell this account nothing, so the
+  // number of addresses never tells whether someone else watches the key.
   const chains: { chain: number; have: number; used: number | null }[] = await runner.query(
     `SELECT f."chain", max(f."derivation_index") AS "have",
        max(f."derivation_index") FILTER (WHERE EXISTS (
-         SELECT 1 FROM "btc_address_transaction" a WHERE a."blockchain" = f."blockchain" AND a."address" = f."address"))
+         SELECT 1 FROM "btc_address_transaction" a WHERE a."blockchain" = f."blockchain" AND a."address" = f."address")
+         AND EXISTS (
+         SELECT 1 FROM "btc_watched_address" w
+         JOIN "btc_address_request" r
+           ON r."blockchain" = w."blockchain" AND r."address" = w."address" AND r."wallet_account_id" = f."wallet_account_id"
+         WHERE w."blockchain" = f."blockchain" AND w."address" = f."address" AND w."synced_at" >= r."first_requested_at"))
          AS "used"
      FROM "account_wallet_address" f WHERE f."wallet_id" = $1 GROUP BY f."chain"`,
     [walletId],

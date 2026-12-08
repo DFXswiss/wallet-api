@@ -1032,7 +1032,8 @@ addresses, and extended public keys; several wallets per account). The kinds:
   uncompressed one, each with its single-key descriptor (`wpkh(K)`, `tr(X)`, `sh(wpkh(K))`, `pkh(K)`).
 - `xpub`: an account extended public key, watch-only. This service derives its addresses from the account descriptor
   (pure computation) and keeps 20 unused ones after the last used one on each chain (receive and change), as the sync
-  service does for a registered descriptor; the wallet list, `POST account`, and `POST balance-history` add the missing
+  service does for a registered descriptor (an address counts as used once the account sees its transaction, after its
+  first sync for the account); the wallet list, `POST account`, and `POST balance-history` add the missing
   ones as far as the account's 1000 requested addresses allow. It registers no descriptor (`POST descriptor`): a
   watch-only key reserves nothing, so any number of accounts may watch the same key, nobody learns that another account
   holds it, and its holder registers and spends it as before.
