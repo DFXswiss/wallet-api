@@ -236,9 +236,9 @@ describe('DFX Ultra PSBT', () => {
       );
     }
     // One signature in the exact shape counts.
-    expect(combineMultisigPsbts(unsigned.storedPsbt, unsigned.txid, [withWitness([empty, first, script])])).toMatchObject(
-      { signatures: [1, 0] },
-    );
+    expect(
+      combineMultisigPsbts(unsigned.storedPsbt, unsigned.txid, [withWitness([empty, first, script])]),
+    ).toMatchObject({ signatures: [1, 0] });
     // More than three distinct signatures offered for one input: refused before any is verified.
     const crowded = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(unsigned.psbt, 'base64')));
     const keys = witnessScriptKeys(script);

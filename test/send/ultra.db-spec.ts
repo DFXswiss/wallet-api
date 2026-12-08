@@ -474,9 +474,10 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       await ultra.submit(ACCOUNT, REGTEST, { preparedId: again.preparedId, psbt: cosign(cosign(again.psbt, b), c) });
       expect(await code(cancel.cancel(ACCOUNT, REGTEST, again.preparedId))).toBe('PrepareAlreadySubmitted');
       // A submitted one still combines after its expiry (for example to look at its signatures again).
-      await owner.query(`UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() - interval '1 minute' WHERE "id" = $1`, [
-        again.preparedId,
-      ]);
+      await owner.query(
+        `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() - interval '1 minute' WHERE "id" = $1`,
+        [again.preparedId],
+      );
       await expect(
         ultra.combine(ACCOUNT, REGTEST, { preparedId: again.preparedId, psbts: [cosign(again.psbt, a)] }),
       ).resolves.toMatchObject({ signatures: [1] });
