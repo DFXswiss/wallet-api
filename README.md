@@ -1083,7 +1083,10 @@ While the account has a `queued` payment of this blockchain other than this one,
 Unsubmitted prepared payments are deleted once they expired more than 24 hours ago. The delete runs in every prepare
 and once an hour in each running instance, so such a payment is gone at the latest about 25 hours after it expired even
 without further requests; after that, its `prepareId` answers 404 `PrepareNotFound`. A submitted prepared payment is
-kept, so its outcome is answered by its `prepareId` at any time.
+kept, so its outcome is answered by its `prepareId` at any time. This holds for the passkey wallet and the imported
+seeds: a DFX Ultra prepared payment is not found here (404 `PrepareNotFound`, also when it was sent); its status is in
+`outgoing` and `unresolvedPayment` of `POST /v1/wallet/ultra/:blockchain/account`, or in the answer of a repeated
+Ultra `submit` with its PSBT (section "DFX Ultra").
 
 Errors:
 
@@ -1096,7 +1099,8 @@ Errors:
   two items, an empty or longer than 73-byte signature, a public key that is not compressed or not the key of the
   prepared input's address), also on a repeat after a successful submit; or the PSBT cannot be finalized.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
-- 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id.
+- 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id,
+  or the id of a DFX Ultra prepared payment (submitted or not; section "DFX Ultra").
 - 409 `PaymentNotSubmitted`: without a signed transaction, for a payment whose signed transaction never arrived.
 - 409 `PaymentUnresolved` (with `Retry-After` and `prepareId`): another payment of the account is `queued`.
 - 410 `PrepareExpired`: the prepared payment expired before it was submitted.

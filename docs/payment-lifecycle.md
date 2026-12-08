@@ -32,7 +32,8 @@ prepare ──> prepared ──submit──> queued ──node takes it──> b
 
 `prepared` and `expired` come from the prepare row; every later status is the outbox row's `status`, moved only by
 the sync service from what the node and the chain show. A submitted prepare is never deleted, so its outbox row keeps
-its `prepare_id` and its outcome can be read by the prepare id at any time.
+its `prepare_id` and its outcome can be read by the prepare id at any time (for a DFX Ultra payment through the Ultra
+routes, see "Lost answers").
 
 ## Unresolved payments
 
@@ -71,6 +72,12 @@ prepare id alone (`{ "prepareId": … }` without `transactionHex` and `psbt`): t
 (200 `broadcast`/`confirmed`, 202 `queued`, 422 `BroadcastRejected`, 502 `BroadcastFailed`), or 409
 `PaymentNotSubmitted` when wallet-api never received the signed transaction, 410 `PrepareExpired`, or 404
 `PrepareNotFound`.
+
+This holds for the passkey wallet and the imported seeds. `POST /v1/wallet/bitcoin/:blockchain/submit` does not find a
+DFX Ultra payment: its prepare id answers 404 `PrepareNotFound` there whether it was sent or not, so a 404 of that
+route says nothing about an Ultra payment. The status of an Ultra payment is in `outgoing` (a final one for 7 days)
+and `unresolvedPayment` of `POST /v1/wallet/ultra/:blockchain/account`; a client that still holds the complete PSBT submits it again to the Ultra
+`submit`, which answers the queued row's status.
 
 409 `PaymentNotSubmitted` stays true: a signed submit of the same payment may still be on its way, so the answer is
 given under the spend lock and ends the prepared payment (`expires_at` = now). A signed submit that arrives later
