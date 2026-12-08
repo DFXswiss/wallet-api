@@ -1,7 +1,8 @@
 # Contributing
 
 Changes to Wallet API come through a draft pull request against `develop`. Pull requests must not target `main` or
-`staging` directly.
+`staging` directly; how a change reaches `staging` and `main`, by the rule and today, is in the section
+"Development and release workflow".
 
 ## Architecture rule
 
@@ -54,7 +55,8 @@ checks `src/` for it); or when it logs a stored ciphertext or wrapped key.
 The repository starts with `main` only. The `ensure-branches.yml` workflow creates `develop` when that ref is absent.
 The `staging-from-main.yml` workflow owns `staging`, and nothing else does: it creates `staging` when absent,
 fast-forwards it to every new `main` head, and then starts the `stg` build, including when `staging` already points at
-the head. Pull requests never target `staging`. The pull request that introduces that workflow targets `develop` and
+the head. Today pull requests never target `staging`; the rule of the DFX workflow differs (section "Development and
+release workflow"). The pull request that introduces that workflow targets `develop` and
 becomes active when the bot release pull request reaches `main`. Later pull requests target `develop`.
 
 The pull request from `develop` into `main` is opened only by the Auto Release PR workflow, as `github-actions[bot]`. A
@@ -179,3 +181,210 @@ Commits must be signed.
 
 Keep changes scoped to this service. Wallet API owns its database and its session tokens; it does not implement customer
 identity verification, purchasing, selling, or account linking for another service.
+
+## Development and release workflow
+
+The binding development and release workflow of the DFX team rule set applies to this repository. Its binding core
+(the steps on Staging apply once this repository follows the rule of the section "Branch flow and deployments: rule
+and today's deviation" below):
+
+- Development, deployment, and switching a feature on are separate steps.
+- A new feature is defined explicitly in the versioned configuration files named below: on for Develop, off for Staging
+  and Production. A missing configuration is not allowed. Staging and Production have the same feature configuration;
+  they differ only for a while during a release a person ordered explicitly, to test the coming change on Staging.
+- A feature can be merged and deployed safely while it is off, in the frontend, the backend, the API, and background
+  processes; existing behaviour does not change by accident.
+- An AI agent, on its own and within its existing permissions, develops and tests locally, merges its feature pull
+  request into Develop and tests the feature there, then merges the release pull request from Develop into Staging
+  that the release automation opened, and tests there that the feature is really off and has no unintended effect,
+  together with regression tests of the existing functions. Then it reports to a person that the change is ready for
+  Production. A failed test stops it: it goes on to no further stage and reports no successful release.
+- Switching an existing feature on or off is a pull request of its own that changes only the configuration files
+  needed for it, with the tests and documents that state the value (section "Configuration pull requests"): no code
+  change, bug fix, refactoring, or unrelated configuration change. An agent prepares and opens
+  it only after an explicit order of a person and never decides on its own to switch a feature on or off. To switch a
+  feature on, the agent changes the configuration of Staging and Production (and `loc.ts` while it follows
+  Production, point 7 of "Feature configuration"), merges into Develop (no new functional
+  test there), merges from Develop into Staging, tests the feature and runs regression tests there, and reports to a
+  person that it is ready for Production; after a failure it recommends no release. Switching a feature off also needs
+  such a pull request and an explicit order of a person.
+- Only the owner merges into Production (`main`).
+
+### Merging
+
+An AI agent merges a pull request into `develop` itself once every condition of this repository is met on the final
+head of that pull request:
+
+- every required check is green on that head (the checks of `wallet-api-ci.yml` listed above); a failed, cancelled, or
+  missing check is not green;
+- the comments of both reviews ([REVIEW.md](REVIEW.md), A38) name exactly that head and report no finding;
+- the A38 report or its waiver covers that head where the guard requires one;
+- the A38 guard has taken the pull request out of draft;
+- GitHub reports no conflict with the base;
+- the branch rule of the base is satisfied, a required approval included: while a rule requires one, the agent merges
+  only after a person has given it.
+
+Under the rule of the next section an AI agent also merges the release pull request from `develop` into `staging`
+itself (today no agent merges into `staging`, see the next section). That pull request carries only changes that
+already passed the conditions above on `develop`. With the follow-up work of the next section the A38 guard leaves it
+out, so no review comments are written for it and the guard does not take it out of draft. Its conditions on its final
+head are:
+
+- it was opened by the release automation, and its head is `develop` of this repository;
+- every required check is green on that head;
+- GitHub reports no conflict with the base;
+- the branch rule of `staging` is satisfied, a required approval included: while a rule requires one, the agent merges
+  only after a person has given it.
+
+Once they are met, the agent marks the pull request ready for review and merges it.
+
+For both, it merges with one explicit merge of exactly that head, never with auto-merge, and then checks that the pull request is
+merged and its merge commit is on the base. If a condition cannot be met, it does not merge and reports what is
+missing. An AI agent never merges into `main`, the production branch: only the owner merges the release pull request
+into `main`.
+
+### Branch flow and deployments: rule and today's deviation
+
+The rule of this repository, as of every DFX repository:
+
+- A change goes from its feature branch to `develop`, from `develop` to `staging`, and from `staging` to `main`.
+- `develop` deploys the Develop environment (DEV) only. `staging` deploys the Staging environment (STG) only, with the
+  feature configuration of Production (`stg.ts`, equal to `prd.ts`). `main` is Production. No environment deploys from
+  another branch, and `staging` never follows `main`.
+- Deployments are fully automatic: a merge into one of these branches rolls out its environment with no manual step
+  and no manual approval between the merge and the rollout.
+- The release pull requests from `develop` into `staging` and from `staging` into `main` come only from the release
+  automation: the release workflow of this repository (`auto-release-pr.yaml`) or the release function of the DFX
+  platform. Nobody opens one by hand: no person, and no agent with `gh pr create`, the GitHub API, or an operation that
+  opens a pull request.
+- Host names of the environments have the form `<env>-<service>.<zone>` (for example `stg-app.dfx.swiss`), never
+  `<env>.<service>.<zone>`.
+
+This repository differs today. Which branch deploys which environment (`.github/workflows/`):
+
+| Environment | Branch    | Workflow                                                 | Image tag | Environment file |
+| ----------- | --------- | -------------------------------------------------------- | --------- | ---------------- |
+| Develop     | `develop` | `wallet-api-dev.yml`, on every push to `develop`         | `beta`    | `dev.ts`         |
+| Staging     | `staging` | `wallet-api-stg.yml`, started by `staging-from-main.yml` | `stg`     | `stg.ts`         |
+| Production  | `main`    | `wallet-api-prd.yml`, on every push to `main`            | `latest`  | `prd.ts`         |
+
+The workflows publish the image tags; which server runs a tag, and with which `ENVIRONMENT`, is set outside this
+repository, so the last column names the file meant for that environment. `test/release-workflows.spec.ts` (part of
+`npm test`) pins the column "Branch" of this table: it fails when a release workflow runs on a push to another branch
+or loses its check of the publishing branch. The image tag and the start of the `stg` build by `staging-from-main.yml`
+are not tested. The table follows the rule; the flow between the branches does not:
+
+- Staging does not come before Production. Changes go from `develop` to `main` through the release pull request that
+  `auto-release-pr.yaml` opens, and the statuses of `main-pr-status.yml` accept only `develop` as its head. Only after
+  that merge does `staging-from-main.yml` fast-forward `staging` to the new `main` head and build `stg`. There is no
+  merge from `develop` into `staging`, so Staging runs what Production already runs, and the tests on Staging cannot
+  run before Production.
+- Deployments are not automatic today. The three release workflows are switched off in the Actions settings of this
+  repository, so an image is published by hand ([docs/release-image.md](docs/release-image.md)), and which server runs
+  a tag is set outside this repository.
+
+The paragraphs on `staging`, `main`, and the release pull request above, README.md ("Branch model", "Image"), and
+[docs/release-image.md](docs/release-image.md) describe this flow of today and stay in force until it is changed. Until
+then no pull request targets `staging` and no agent merges into it. An agent that has tested its change on Develop
+reports to a person what it tested and that the tests on Staging are missing in today's flow; it does not report the
+change as ready for Production.
+
+Follow-up work, not part of this file:
+
+- The workflows of the branch flow, in pull request #75 (merged after this section, which it then updates):
+  `staging-from-main.yml` removed; `auto-release-pr.yaml` opens `develop` -> `staging` on a push to `develop` and
+  `staging` -> `main` on a push to `staging`; the status workflows of the release pull requests accept only `develop`
+  as the head of a pull request into `staging` and only `staging` as the head of a pull request into `main`;
+  `ensure-branches.yml` also creates `staging`; the A38 guard scope (`.github/pr-guard.json`) leaves out the release
+  pull request into `staging`, which carries changes that already passed A38 on `develop`. `wallet-api-stg.yml` keeps
+  publishing `stg` from `staging` only, as the table above says.
+- Settings outside the files of this repository: the release workflows switched on again, the branch rules of
+  `staging` and `main` for the new statuses, no required reviewers and no wait timer on the environments, and the
+  rollout of each tag to its host without a manual step.
+
+### Feature configuration
+
+The feature configuration of this repository is in `src/config/environments/`: `dev.ts`, `stg.ts`, `prd.ts`, and
+`loc.ts` (local development and the test suite), one per value of `ENVIRONMENT`, of the type `EnvironmentConfig`
+(`environment-config.ts`) and listed in `index.ts`. Today it has two sections: `walletFamilies` (`bitcoin`, `spark`,
+`evm`, each `true` or `false`) and `walletLookups` (`lnurl`, `ens`, each only `false` until step 7b of
+[docs/sync-migration-plan.md](docs/sync-migration-plan.md)). Feature switches live only in these files; no environment
+variable sets one (README.md, "Wallet families"; the Bitcoin sync is the exception named in point 5 below). Secrets
+and connection settings stay in environment variables. A new switch is a key of `EnvironmentConfig` or of one of its
+sections, and all four files set it.
+
+Equal feature configuration does not make Staging equal to Production in every respect: networks and connections
+differ outside these files, for example the test networks: the sync service may sync `BitcoinTestnet4` and
+`BitcoinRegtest` on every environment but `prd` (the list `ALLOWED` in `src/sync/bitcoin/bitcoin-config.ts`; which
+blockchains it syncs is set by `SYNC_BITCOIN_BLOCKCHAINS`), and wallet-api answers
+`BitcoinRegtest` only on `stg`, `dev`, and `loc` (`src/bitcoin/chain/chain-networks.ts`, README.md "Optional
+variables"). A test on Staging covers the feature configuration of Production, not its networks.
+
+The DFX feature configuration model of the DFX team rule set, and where this repository stands:
+
+1. One versioned file per environment (`dev`, `stg`, `prd`, and `loc` for local runs and tests) holds only non-secret
+   boolean switches; secrets and connection settings stay in environment variables. Met.
+2. The key set is a type over one list of features, so a missing or extra key fails the build; a test checks that every
+   file has exactly the keys and only booleans, and that an unknown environment name is refused. Met:
+   `Record<WalletFamily, boolean>` over `WALLET_FAMILIES` and `Record<WalletLookup, false>` over `WALLET_LOOKUPS`;
+   `test/environment-configs.spec.ts`, `test/wallet-families.spec.ts`, and `test/wallet-lookups.spec.ts`.
+3. The environment is selected once at boot by `ENVIRONMENT`; a missing or unknown value stops boot and never falls
+   back to a default. Met (`src/config/environment.ts`).
+4. Code reads a switch only through one accessor, never the file directly. Partly met: the files are read only by one
+   module per section, `src/config/wallet-families.ts` (`readWalletFamilies`, `WalletFamilies`) and
+   `src/config/wallet-lookups.ts` (`readWalletLookups`, `WalletLookups`), and `test/environment-configs.spec.ts`
+   fails when any other module of `src/` imports an environment file, by a relative path or by a `src/` path.
+   Deviation: two accessor modules instead of one. Recommendation: one accessor over the whole `EnvironmentConfig`
+   that both modules use, in a pull request of its own.
+5. A switched-off feature is off everywhere: its routes refuse before validation, database access, and outbound
+   requests (`PUT /v1/wallet/addresses` after its session check, README.md "Wallet families"), its sync jobs do not
+   run, and nothing calls its client; tests cover both positions. Met for `spark` (the Spark sync runs only while it is
+   on, `src/sync/spark/spark-config.ts`) and for `evm` (there is no EVM sync); the family switch is tested in both
+   positions for routes of all three families (`test/wallet-families.spec.ts`, `test/bitcoin-family-guard.spec.ts`,
+   `test/addresses-family-guard.spec.ts`, `test/spark/spark-http.spec.ts`). Deviation: the Bitcoin sync jobs start from
+   `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and do not read the `bitcoin` switch, so they
+   would keep running with `bitcoin` off; so would the timer of wallet-api that removes expired prepared Bitcoin
+   payments from its database (`src/bitcoin/bitcoin-send.store.ts`). Recommendation: a follow-up that starts both only
+   while `bitcoin` is on, with tests of both positions. The lookups have only the off position until their sync exists,
+   so only that position is tested.
+6. Runtime overrides may only switch further off, never on. Met for the switches of the files: there is no runtime
+   override; they are read once at boot and do not change while the process runs. The Bitcoin sync of point 5 is the
+   exception: a deployment variable starts it whatever the `bitcoin` switch says.
+7. A new feature is on in `dev` and off in `stg` and `prd`; `stg` equals `prd` (without `loc`), and a test checks it.
+   The test is in `test/environment-configs.spec.ts`, and `stg` equals `prd` today. Deviation: `spark` and `evm` are
+   off in `dev` as well, by the owner decision named in the environment files, and for Spark by the architecture rule
+   ([docs/architecture-rule.md](docs/architecture-rule.md), the section "Where the logic lives" above, and REVIEW.md),
+   which comes first; the lookups cannot be on before their sync exists. Recommendation: record them as explicit
+   exceptions for Develop, or switch them on in `dev` by an isolated configuration pull request on a person's order
+   once the architecture rule allows it. `loc.ts` matches Production ("a local run shows what the app shows in
+   production"), so a new feature that is on only in `dev` is off in a local run and in the test suite.
+   Recommendation: a person decides whether `loc` follows Develop or Production.
+
+A missing configuration does not pass:
+
+- an environment without its file, or a file without a key of `EnvironmentConfig` or of one of its sections, does not
+  compile (`npm run build`, `npm test`);
+- a missing, unknown, or non-boolean switch of `walletFamilies`, and a missing or unknown switch of `walletLookups` or
+  one that is not `false`, stops boot;
+- `test/environment-configs.spec.ts` (part of `npm test`) fails for an optional key of `EnvironmentConfig` or of one of
+  its sections, for a section that a file does not set, for a value that is not a boolean, and for a key or type that
+  differs from `prd.ts`.
+
+### Emergency switch-off
+
+Switching a process or a feature off at runtime without a pull request, with an operational switch that can only
+switch off, and back to the value of its file, is an explicit emergency exception to this workflow. A configuration
+pull request follows it. Switching a feature on beyond its file always needs a pull request. This repository has no
+such runtime switch today: the switches change only with a pull request and a deploy.
+
+### Configuration pull requests
+
+The tests that pin the value of a switch (for example `test/wallet-families.spec.ts` and
+`test/wallet-lookups.spec.ts`) and the documents that state it (for example README.md, "Wallet families") are part of
+the configuration that a pull request switching a feature on or off changes; they belong in that pull request and are
+no unrelated change.
+
+### Open points
+
+Not settled by this workflow yet: the technical enforcement through GitHub permissions and CI checks, and the test
+procedure for switching a feature off.
