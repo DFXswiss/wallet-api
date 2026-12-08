@@ -483,6 +483,13 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       const cancel = new BitcoinSendService(config('loc'), send, { waitMs: 50, pollMs: 10 });
       const prepared = await ultra.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000' }));
       const signed = cosign(cosign(prepared.psbt, a), c);
+      // The submit of the Bitcoin routes does not find an Ultra payment: by its id alone it neither answers nor ends it.
+      expect(await code(cancel.submit(ACCOUNT, REGTEST, { prepareId: prepared.preparedId }))).toBe('PrepareNotFound');
+      await expect(
+        owner.query(`SELECT "expires_at" > now() AS "live" FROM "bitcoin_prepared_payment" WHERE "id" = $1`, [
+          prepared.preparedId,
+        ]),
+      ).resolves.toEqual([{ live: true }]);
       await expect(cancel.cancel(ACCOUNT, REGTEST, prepared.preparedId)).resolves.toBeUndefined();
       // Released: no longer live, its signatures are of no use, and its input is free for the next prepare.
       const [row] = await owner.query(
@@ -505,6 +512,16 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       // A submitted Ultra payment is never released.
       await ultra.submit(ACCOUNT, REGTEST, { preparedId: again.preparedId, psbt: cosign(cosign(again.psbt, b), c) });
       expect(await code(cancel.cancel(ACCOUNT, REGTEST, again.preparedId))).toBe('PrepareAlreadySubmitted');
+      // Nor does it answer a submitted one, by its id or with its signed transaction.
+      const [queued] = await owner.query(`SELECT "raw_hex" FROM "btc_outgoing_transaction" WHERE "prepare_id" = $1`, [
+        again.preparedId,
+      ]);
+      for (const dto of [
+        { prepareId: again.preparedId },
+        { prepareId: again.preparedId, transactionHex: queued.raw_hex },
+      ]) {
+        expect(await code(cancel.submit(ACCOUNT, REGTEST, dto))).toBe('PrepareNotFound');
+      }
       // A submitted one still combines after its expiry (for example to look at its signatures again).
       await owner.query(
         `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() - interval '1 minute' WHERE "id" = $1`,

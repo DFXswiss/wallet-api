@@ -1186,7 +1186,9 @@ the session check and the body. Each one answers from the database only.
   `SignatureRateLimited`), taken before the PSBTs are decoded.
 - An Ultra prepared payment is released like a single-key one with
   `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel` (same rules: 204, 409 `PrepareAlreadySubmitted` once
-  submitted); afterwards `combine` and `submit` answer 410 `PrepareExpired`.
+  submitted); afterwards `combine` and `submit` answer 410 `PrepareExpired`. `POST /v1/wallet/bitcoin/:blockchain/submit`
+  does not find an Ultra prepared payment (404 `PrepareNotFound`, by its id alone or with a signed transaction) and
+  changes nothing: only the Ultra `submit` sends it.
 
 ## Spark addresses
 

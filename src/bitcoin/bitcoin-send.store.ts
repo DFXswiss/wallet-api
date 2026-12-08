@@ -499,10 +499,14 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     return countLivePrepares(this.dataSource, walletAccountId);
   }
 
+  /**
+   * The account's prepared payment of a single-key wallet, for the submit of the Bitcoin routes. A DFX Ultra payment
+   * (`multisig_descriptor_id`) is not found: only the Ultra routes submit it (and `cancel` releases it).
+   */
   async findPrepared(id: string, walletAccountId: string, blockchain: string): Promise<PreparedRow | undefined> {
     const [row] = await this.dataSource.query(
       `SELECT ${PREPARED_COLUMNS} FROM "bitcoin_prepared_payment"
-       WHERE "id" = $1 AND "wallet_account_id" = $2 AND "blockchain" = $3`,
+       WHERE "id" = $1 AND "wallet_account_id" = $2 AND "blockchain" = $3 AND "multisig_descriptor_id" IS NULL`,
       [id, walletAccountId, blockchain],
     );
     return row;
