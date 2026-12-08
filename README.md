@@ -299,8 +299,8 @@ after the other: the account row is locked (`FOR NO KEY UPDATE`) before the cred
 same time cannot both count the other one as remaining.
 
 Session tokens are HMAC-signed JWTs with issuer `wallet-api`, audience `wallet`, and a 12-hour lifetime. Revoking a
-credential locks that row before the clock is read. The same timestamp invalidates tokens issued in that second or
-earlier. A successful finish deletes the challenge. Storing a challenge deletes expired rows. A challenge lives 5
+credential locks that row before the clock is read and ends every session row of the account in the same transaction
+(see the session rows below). A successful finish deletes the challenge. Storing a challenge deletes expired rows. A challenge lives 5
 minutes: the WebAuthn timeout of 60 seconds is only a hint to the browser, and a platform passkey sheet may stay open
 longer. Each limit below refuses the insert with 429 `ChallengeRateLimited` (`{ statusCode, code, message }` like
 every wallet error), except the per-session limit on revoke challenges and the pool sizes, which make room as
@@ -372,14 +372,23 @@ than without the begin records, mostly for the one statement more. At a full poo
 challenges by bucket (about 3.5 ms). The index `IDX_passkey_challenge_pool` on purpose, bucket and expiry serves the
 pool statements once the table is larger than the pools.
 
-Revoking a credential is the only way to end a session. One revocation needs one challenge, and 5 per session allow
+Each session token has a row in `wallet_session` (its `jti`, issued and expiry time and `revoked_at`, all in database
+time); a session route accepts a token only while that row belongs to the token's account, is not ended and has not
+expired. A token without such a row (also one issued before the table existed) answers 401 `SessionInvalid`. A sign-in
+deletes the expired rows of its account.
+
+`POST /v1/wallet/logout` signs out: it needs a session, takes no body and answers 204. It ends exactly the session of
+its bearer token (`revoked_at = now()`); the account's other sessions stay open, and no request can name another
+session. A second sign-out of the same token answers 401 `SessionInvalid`.
+
+Revoking a credential ends every session of the account; signing out ends one session. One revocation needs one
+challenge, and 5 per session allow
 retries. A revoke challenge belongs to its account and to the session that began it (`passkey_challenge.session_key`,
 the SHA-256 of the session token); a sixth begin of the same session replaces that session's oldest challenge. From
 the client and network of the replaced challenge it is never refused; from another client or network it adds a row
 there and is checked against the limits below, so a session cannot grow its account by moving its challenges. Whoever
 holds a session, also a stolen one, can therefore never use up or replace the revocations of the owner's other
-session. The per-session limit alone does not bound the table: sessions are stateless tokens and every login makes a
-new one. A begin that adds a row to a client or network is therefore also limited per account and client (20 live
+session. The per-session limit alone does not bound the table: every login makes a new session. A begin that adds a row to a client or network is therefore also limited per account and client (20 live
 revoke challenges, four sessions at their limit) and per account and network (100). All begins of an account without
 a public client address share one such client bucket of 20. These limits count only the caller's own account, so no
 other account, wherever it sends from, can fill them for the owner, and an account without a live revoke challenge

@@ -18,6 +18,7 @@ import {
   POOL_MAKE_ROOM_SQL,
   RECORD_BEGIN_SQL,
 } from '../src/passkey/passkey.service';
+import { END_ACCOUNT_SESSIONS_SQL } from '../src/auth/session.service';
 import { ClientKeys } from '../src/common/client-key.service';
 import { WalletErrors, walletError } from '../src/common/wallet-error';
 
@@ -675,6 +676,10 @@ describe('single-use passkey challenges', () => {
         updates.push(values);
         return { affected: 1 };
       },
+      query: async (sql: string, parameters: unknown[]) => {
+        events.push(sql === END_ACCOUNT_SESSIONS_SQL ? `end sessions of ${parameters[0]}` : 'other query');
+        return [[], 1];
+      },
     };
     const service = new PasskeyService(
       { findOneBy: async () => credential } as any,
@@ -704,7 +709,7 @@ describe('single-use passkey challenges', () => {
         response: { id: 'cred', response: { clientDataJSON } },
       }),
     ).resolves.toEqual({ revokedAt: stamped.toISOString() });
-    expect(events).toEqual(['lock account', 'lock credential', 'count', 'now']);
+    expect(events).toEqual(['lock account', 'lock credential', 'count', 'now', `end sessions of ${accountId}`]);
     expect(updates).toEqual([{ revokedAt: stamped }, { sessionValidAfter: stamped }]);
   });
 
@@ -745,6 +750,7 @@ describe('single-use passkey challenges', () => {
         updates.push(values);
         return { affected: 1 };
       },
+      query: async () => [[], 1],
     };
     const service = new PasskeyService(
       { findOneBy: async () => credential } as any,
@@ -780,6 +786,7 @@ describe('single-use passkey challenges', () => {
       const updates: Array<Record<string, unknown>> = [];
       const deletes: string[] = [];
       const counted: Array<{ where: Record<string, unknown> }> = [];
+      const ended: string[] = [];
       const credential = {
         id: 'cred-row',
         credentialId: 'cred',
@@ -829,6 +836,11 @@ describe('single-use passkey challenges', () => {
           updates.push(values);
           return { affected: 1 };
         },
+        // A revocation ends every session of the account in its transaction.
+        query: async (sql: string, parameters: unknown[]) => {
+          ended.push(sql === END_ACCOUNT_SESSIONS_SQL ? String(parameters[0]) : 'other query');
+          return [[], 1];
+        },
       };
       const service = new PasskeyService(
         { findOneBy: async () => credential } as any,
@@ -847,7 +859,7 @@ describe('single-use passkey challenges', () => {
         { transaction: async (run: (tx: typeof manager) => Promise<unknown>) => run(manager) } as any,
         { verifyAuthentication: async () => ({ verified: true }) } as any,
       );
-      return { service, updates, deletes, counted };
+      return { service, updates, deletes, counted, ended };
     }
 
     const body = (extra: Record<string, unknown> = {}) => ({
@@ -857,11 +869,13 @@ describe('single-use passkey challenges', () => {
     });
 
     it('refuses the last passkey without confirmLast, keeps it active and uses up the challenge', async () => {
-      const { service, updates, deletes, counted } = revocation({ others: 0 });
+      const { service, updates, deletes, counted, ended } = revocation({ others: 0 });
       const error = await captureError(service.finishRevocation(accountId, body()));
       expect(error.getStatus()).toBe(409);
       expect(error.getResponse()).toEqual({ statusCode: 409, code: 'LastCredential', message: 'LastCredential' });
       expect(updates).toEqual([]);
+      // The refusal leaves the sessions of the account open.
+      expect(ended).toEqual([]);
       expect(deletes).toEqual([challengeId]);
       expect(counted).toHaveLength(1);
       expect(counted[0].where).toMatchObject({ walletAccountId: accountId });
@@ -880,11 +894,12 @@ describe('single-use passkey challenges', () => {
     );
 
     it('revokes the last passkey with confirmLast: true', async () => {
-      const { service, updates, deletes } = revocation({ others: 0 });
+      const { service, updates, deletes, ended } = revocation({ others: 0 });
       await expect(service.finishRevocation(accountId, body({ confirmLast: true }))).resolves.toEqual({
         revokedAt: expect.any(String),
       });
       expect(deletes).toEqual([challengeId, 'encrypted_secret_slot']);
+      expect(ended).toEqual([accountId]);
       expect(updates).toEqual([{ revokedAt: expect.any(Date) }, { sessionValidAfter: expect.any(Date) }]);
     });
 

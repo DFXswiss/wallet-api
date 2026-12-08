@@ -17,6 +17,7 @@ const migrations = [
   'src/migrations/1798490000000-BtcProbeTurn.ts',
   'src/migrations/1798720000000-PasskeyCeremonyBegin.ts',
   'src/migrations/1798730000000-EncryptedSecret.ts',
+  'src/migrations/1798740000000-WalletSession.ts',
 ];
 const files = [
   ...migrations,
@@ -81,6 +82,7 @@ describe('wallet schema safety', () => {
       'encrypted_secret',
       'encrypted_secret_slot',
       'passkey_ceremony_begin',
+      'wallet_session',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }

@@ -17,7 +17,7 @@ import { EncryptedSecretStore } from '../encrypted-secret/encrypted-secret.store
 import { PasskeyChallenge } from '../entities/passkey-challenge.entity';
 import { PasskeyCredential } from '../entities/passkey-credential.entity';
 import { WalletAccount } from '../entities/wallet-account.entity';
-import { SessionService } from '../auth/session.service';
+import { END_ACCOUNT_SESSIONS_SQL, SessionService } from '../auth/session.service';
 import {
   WEBAUTHN_VERIFIER,
   WebAuthnVerifier,
@@ -299,7 +299,7 @@ export class PasskeyService {
         // Last, so a finish that loses its challenge to a simultaneous one or registers a known credential throws
         // before it; an error of the hook rolls back the account and the deleted challenge.
         beforeCreate();
-        return { token: this.sessions.issue(account.id), accountId: account.id };
+        return { token: await this.sessions.issue(account.id, manager), accountId: account.id };
       });
     } catch (error) {
       if (uniqueViolation(error)) {
@@ -390,7 +390,10 @@ export class PasskeyService {
         await manager.update(PasskeyCredential, { id: fresh.id }, backup);
       }
       await this.deleteUsableChallenge(manager, challenge.id, new Date());
-      return { token: this.sessions.issue(credential.walletAccountId), accountId: credential.walletAccountId };
+      return {
+        token: await this.sessions.issue(credential.walletAccountId, manager),
+        accountId: credential.walletAccountId,
+      };
     });
   }
 
@@ -521,6 +524,8 @@ export class PasskeyService {
       if (!account.affected) {
         throw walletError(401, 'SessionInvalid');
       }
+      // Every session of the account ends with the revocation, by the database clock.
+      await manager.query(END_ACCOUNT_SESSIONS_SQL, [walletAccountId]);
       return stampedAt;
     });
     if (!revokedAt) {
