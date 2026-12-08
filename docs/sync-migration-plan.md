@@ -447,8 +447,10 @@ and accepted (2.2) and the sync service at the tip.
 - **D4 DFX login (decided 2026-12-01, extended 2026-12-08).** The DFX login for buy and sell is the one named exception
   of the rule, drawn narrowly: only the login, the app's existing buy and sell flows, and, since the owner's instruction
   of 2026-12-08 that the function is completed in full, the banking orders of the fiat balance placed through that login
-  (deposit instructions, buy from the balance, sell into the balance, payout, `/v1/fiat-balance/*`). Wallet data, the
-  fiat balances and their history included, never comes through the DFX API, so C2 to C4 stay violations.
+  (deposit instructions, buy from the balance, sell into the balance, payout: exactly `GET /v1/fiat-balance/deposit`,
+  `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell`, and `POST /v1/fiat-balance/payout`). Wallet data, the
+  fiat balances, their history, and the state of an order included, never comes through the DFX API, so C2 to C4 stay
+  violations.
 
 Open:
 

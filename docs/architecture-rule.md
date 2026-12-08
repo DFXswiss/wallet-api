@@ -20,8 +20,10 @@ The rule, as it applies here (German wording binding, English translation below)
    eines anderen Dienstes aus dem Client: kein Esplora, kein mempool.space, kein CoinGecko, kein RPC. Einzige Ausnahme
    (Owner-Entscheide vom 2026-12-01 und vom 2026-12-08): der DFX-Login (`passkey-dfx-account.ts` der App), die
    bestehenden Kauf- und Verkaufsflüsse der App und das Erteilen von Bankaufträgen aus der Wallet (Einzahlungsanweisung,
-   Kauf aus dem Guthaben, Verkauf ins Guthaben, Auszahlung über `/v1/fiat-balance/*`) dürfen die DFX API direkt über die
-   bestehende DFX-Anmeldung nutzen; Wallet-Daten (auch Guthaben und Verlauf) kommen nie von dort (siehe „Exceptions“).
+   Kauf aus dem Guthaben, Verkauf ins Guthaben, Auszahlung, genau über `GET /v1/fiat-balance/deposit`,
+   `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell` und `POST /v1/fiat-balance/payout`) dürfen die DFX API
+   direkt über die bestehende DFX-Anmeldung nutzen; Wallet-Daten (auch Guthaben, Verlauf und der Stand eines Auftrags)
+   kommen nie von dort (siehe „Exceptions“).
 2. Jeder Endpunkt von wallet-api liest und schreibt ausschliesslich die interne Datenbank von wallet-api. Kein Endpunkt
    greift während einer Anfrage auf einen externen Dienst oder ein anderes Programm zu: kein HTTP, kein RPC, kein
    Websocket, keine Weiterleitung.
@@ -35,8 +37,9 @@ In English:
    directly: no Esplora, no mempool.space, no CoinGecko, no RPC. The one exception (owner decisions of 2026-12-01 and
    2026-12-08): the DFX login (`passkey-dfx-account.ts` of the app), the app's existing buy and sell flows, and placing
    banking orders from the wallet (deposit instructions, buy from the balance, sell into the balance, payout, through
-   `/v1/fiat-balance/*`) may use the DFX API directly through the existing DFX login; wallet data (balances and history
-   included) never comes from there (see "Exceptions").
+   exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell`, and
+   `POST /v1/fiat-balance/payout`) may use the DFX API directly through the existing DFX login; wallet data (balances,
+   history, and the state of an order included) never comes from there (see "Exceptions").
 2. Every endpoint of wallet-api reads and writes only the internal database of wallet-api. No endpoint reaches an
    external service or another program while it answers a request: no HTTP, no RPC, no websocket, no forwarding.
 3. Only a separate sync service reaches external providers and other programs. It synchronises the internal database
@@ -80,7 +83,9 @@ There is exactly one exception, decided by the owner on 2026-12-01, extended on 
   source. The app may sign in to it with the wallet key (`src/components/home/wallet/passkey-dfx-account.ts` in
   DFXswiss/app) and, through that login, run its existing buy and sell flows and place the banking orders of the fiat
   balance against it: deposit instructions, a buy from the balance, a sale into the balance, and a payout
-  (`/v1/fiat-balance/*` of the DFX API). The extension to banking orders is the owner's instruction of 2026-12-08 that
+  (exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell`, and
+  `POST /v1/fiat-balance/payout` of the DFX API; reading a balance, a history, or an order there is not covered). The
+  extension to banking orders is the owner's instruction of 2026-12-08 that
   the function is completed in full. Nothing else: wallet data (balances,
   the fiat balances and their history included, history, prices, fees, the blocklist, addresses, transactions) never
   comes through the DFX API, only from wallet-api, which the sync service fills (the fiat balances with the read-only
