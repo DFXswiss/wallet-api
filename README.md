@@ -161,8 +161,7 @@ A feature that is deployed before it is released has a switch of its own in each
 `walletFeatures` (src/config/wallet-features.ts). Every file must set every feature to `true` or `false`; a missing
 switch, another value, or an unknown feature stops boot. While a feature is off, its routes answer 403
 `WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
-else behaves as without the feature. `GET /v1/wallet/config` does not list the features. A route of a family checks
-the family first: while the family is off it answers 403 `WalletFamilyDisabled`.
+else behaves as without the feature. `GET /v1/wallet/config` does not list the features.
 
 | Environment (`ENVIRONMENT`) | `chainReceipts` |
 | --------------------------- | --------------- |
@@ -172,7 +171,8 @@ the family first: while the family is off it answers 403 `WalletFamilyDisabled`.
 | `loc`                       | `true`          |
 
 - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
-  transaction (section "`GET transactions/:txid/receipt`").
+  transaction (section "`GET transactions/:txid/receipt`"). The route belongs to the family `bitcoin`, which it checks
+  first: while the family is off it answers 403 `WalletFamilyDisabled`.
 
 ## Spark
 

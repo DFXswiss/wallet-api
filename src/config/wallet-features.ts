@@ -6,8 +6,9 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
 //   transaction of the wallet (README.md, "GET transactions/:txid/receipt").
 //
-// Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key stops
-// boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work (WalletFeatureGuard).
+// Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
+// stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
+// (WalletFeatureGuard).
 export const WALLET_FEATURES = ['chainReceipts'] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];
