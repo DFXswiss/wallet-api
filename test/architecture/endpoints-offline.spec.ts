@@ -18,6 +18,8 @@ import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { signSparkMessage } from '../spark-identity-proof.fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
+import { WalletFeatures } from '../../src/config/wallet-features';
+import { allFeaturesOn } from '../wallet-features.fixtures';
 import { KNOWN_ENDPOINT_VIOLATIONS } from './known-violations';
 import { NetworkGuard } from './network-guard';
 import { TestAuthenticator } from './test-authenticator';
@@ -295,6 +297,16 @@ function cases(context: Context): Case[] {
       json: context.submitBody(),
     },
     {
+      route: `POST ${bitcoinRoute}/prepare/:prepareId/cancel`,
+      label: 'cancel a prepared payment',
+      // A prepared payment this account never made: the logic ran and found none.
+      status: 404,
+      code: 'PrepareNotFound',
+      method: 'POST',
+      path: `${bitcoin}/prepare/00000000-0000-4000-8000-00000000c0de/cancel`,
+      session: true,
+    },
+    {
       route: `POST ${bitcoinRoute}/balance-history`,
       label: 'balance history',
       status: 200,
@@ -546,6 +558,9 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: `/v1/wallet/ens/name?address=0x${'ab'.repeat(20)}`,
     },
+
+    // The central registry of networks and assets (feature assetList, switched on for this test).
+    { route: 'GET /v1/wallet/assets', label: 'asset list', status: 200, method: 'GET', path: '/v1/wallet/assets' },
   ];
 }
 
@@ -624,6 +639,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(WalletFamilies)
       .useValue(allFamiliesOn())
+      .overrideProvider(WalletFeatures)
+      .useValue(allFeaturesOn())
       .compile();
     app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
     configureWalletApp(app, 'loc', process.env.PASSKEY_ORIGIN);

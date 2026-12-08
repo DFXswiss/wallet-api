@@ -127,8 +127,8 @@ The routes per family:
 
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
   `PUT /v1/wallet/addresses` with chain `bitcoin`, and every `/v1/wallet/bitcoin/:blockchain/*` route (`account`,
-  `balance-history`, `descriptor`, `fees`, `prepare`, `submit`). The Esplora and Bitcoin routes belong to this family for
-  every blockchain id (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
+  `balance-history`, `descriptor`, `fees`, `prepare`, `prepare/:prepareId/cancel`, `submit`). The Esplora and Bitcoin
+  routes belong to this family for every blockchain id (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
   the blockchain lookup, so an unknown id answers 403 rather than 404 while the family is off.
   `GET /v1/wallet/esplora/:blockchain/*` needs no session and answers only the paths in "Esplora proxy" below, from the
   database.
@@ -153,6 +153,83 @@ the sync service resolves them through `external_lookup` (step 7b). Until then e
 `GET /v1/wallet/chains` and `GET /v1/wallet/addresses` leave out the entries of a family that is off. Stored addresses
 stay in the database and are listed again when their family is switched on. `GET /v1/wallet/prices`,
 `GET /v1/wallet/prices/btc/history`, and `GET /v1/wallet/lists/:id` do not belong to a family.
+
+### Features
+
+A feature that is deployed before it is released has a switch of its own in each environment file,
+`walletFeatures` (src/config/wallet-features.ts). Every file must set every feature to `true` or `false`; a missing
+switch, another value, or an unknown feature stops boot. While a feature is off, its routes answer 403
+`WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
+else behaves as without the feature. `GET /v1/wallet/config` does not list the features. A feature is on in `dev` and
+off in `stg` and `prd` until it is released; `loc` follows Production (CONTRIBUTING.md, "Feature configuration", point
+7), so the tests of a feature switch it on themselves.
+
+| Environment (`ENVIRONMENT`) | `assetList` |
+| --------------------------- | ----------- |
+| `prd`                       | `false`     |
+| `stg`                       | `false`     |
+| `dev`                       | `true`      |
+| `loc`                       | `false`     |
+
+- `assetList`: `GET /v1/wallet/assets` (section "Assets").
+
+## Assets
+
+The wallet supports a fixed list of networks and assets, kept centrally in the database of this service
+(`wallet_network`, `wallet_asset`, and the time of their last change in `wallet_registry_state`). The list is binding:
+the app shows exactly what `GET /v1/wallet/assets` returns. An asset cannot be added at run time, neither by a user
+(no own tokens by contract address) nor by a route or a sync: only a reviewed migration of this repository changes the
+list, and the database role `wallet_api` may only read it. Anything that is not in the list does not exist for the
+wallet.
+
+`GET /v1/wallet/assets` needs no session and reads only the database. Response 200:
+
+```json
+{
+  "networks": [{ "id": "Bitcoin", "name": "Bitcoin", "family": "bitcoin", "testnet": false }],
+  "assets": [
+    {
+      "id": "Bitcoin:BTC",
+      "network": "Bitcoin",
+      "family": "bitcoin",
+      "symbol": "BTC",
+      "name": "Bitcoin",
+      "decimals": 8,
+      "type": "native",
+      "contractAddress": null,
+      "send": true,
+      "receive": true,
+      "sortOrder": 10
+    }
+  ],
+  "updatedAt": "2026-12-07T00:00:00.000Z"
+}
+```
+
+- `networks[].id` is the blockchain id of the Bitcoin routes (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`);
+  `family` is the wallet family of "Wallet families"; `testnet` marks a test network.
+- `assets[].id` is the stable key `<network id>:<symbol>`, for example `Bitcoin:BTC`. Other tables and clients store
+  exactly this text to name an asset.
+- `type` is `native` (the coin of the network, `contractAddress` null; at most one per network) or `token` (with its
+  `contractAddress`). `decimals` is the number of decimal places of the smallest unit.
+- `send` and `receive` say whether the wallet can send or receive the asset.
+- Both lists are sorted for display (assets by `sortOrder`); show them in this order.
+- `updatedAt` is the time the registry last changed: an entry added, changed, or removed (also one that is not
+  returned). A family switched on or off by a deploy changes the lists without moving it, so a client that keeps the
+  list reads it again at every start instead of relying on `updatedAt` alone.
+
+Left out of the answer: every network and asset of a family that is off (they stay stored and are returned once the
+family is switched on), and the test networks with their assets on `prd`, where the sync service syncs Bitcoin mainnet
+only. There is no route that adds, changes, or removes an entry. While the feature `assetList` is off (section
+"Features"), the route answers 403 `WalletFeatureDisabled`.
+
+The list today: BTC on `Bitcoin`, `BitcoinTestnet4`, and `BitcoinRegtest`, with send and receive. Stored for the
+families that are off, without send and receive until the service supports them: ETH on `Ethereum` (`evm`) and BTC on
+`Spark` (`spark`).
+
+`GET /v1/wallet/chains` is unchanged: it answers the address chains (`bitcoin`, `ethereum`, `spark`) of
+`PUT /v1/wallet/addresses` from `src/wallet/data/chains.json`, a key space of its own; a test keeps every entry of it
+backed by a mainnet network of the registry with the same name and family.
 
 ## Spark
 
@@ -502,7 +579,8 @@ A body of another content type (form bodies included), or without a content type
 body and answers 400 `BadRequest` for the missing required fields.
 
 `account`, `fees`, and `descriptor` (step 3 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)),
-`balance-history` (step 5), and `prepare` and `submit` (step 6) answer from the database of this service; the sync
+`balance-history` (step 5), and `prepare`, `prepare/:prepareId/cancel` and `submit` (step 6) answer from the database
+of this service; the sync
 service fills it and sends the transactions. They depend on no Esplora upstream.
 
 ### `POST descriptor`
@@ -921,6 +999,23 @@ Errors:
 - 503 `SpendLockBusy` (with `Retry-After: 5`): the spend lock of the blockchain was not free within 5 seconds; nothing
   was queued.
 
+### `POST prepare/:prepareId/cancel`
+
+`POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel` (no body) releases a prepared payment the user will
+not send (the review was cancelled) and answers 204 without a body. The prepared payment expires at once: its inputs
+are free for the next prepare instead of staying reserved for the 10 minutes of its life, it no longer counts towards
+the 20 live prepares, and its submit answers 410 `PrepareExpired`. A repeat, or the release of an expired one, answers
+204 as well and does not move its expiry. It takes the locks of prepare and submit (the account's, then the
+blockchain's), so it never releases a payment while that payment is being queued, and it uses no prepare budget. Like
+prepare and submit it reads and writes only the database of this service.
+
+Errors:
+
+- 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
+- 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id.
+- 409 `PrepareAlreadySubmitted`: the payment was submitted; a submitted payment is never released.
+- 503 `SpendLockBusy` (with `Retry-After: 5`): the locks were not free within 5 seconds; nothing was released.
+
 ## Spark addresses
 
 `PUT /v1/wallet/addresses` with chain `spark` stores only a Spark address that the device can have derived. The rules
@@ -978,10 +1073,11 @@ wrappedKey }] }`, 1 to 10 slots with distinct ids and passkeys. Answers 201 with
   watched addresses (and so their outputs and history rows). An address another account had asked for before the
   import's descriptor covered it is watched again once that account asks for it again. A descriptor deleted while the
   sync service derives its addresses makes one round of the sync fail on the foreign key; the next round goes on.
-  Refused with 409 `ImportedSeedPaymentPending` while a payment of the import is live (prepared, not submitted and
-  not expired, or submitted and still `queued` or `broadcast`): its status follows the import's watched addresses.
-  The delete takes the account's lock that prepare and submit take as well, so no payment of the import is prepared
-  or queued meanwhile; submit judges its prepare live by the time it holds the locks.
+  Refused with 409 `ImportedSeedPaymentPending` while a payment of the import is live (submitted and still `queued`
+  or `broadcast`): its status follows the import's watched addresses. A payment of the import that was prepared and
+  never submitted does not keep it: the delete releases it as `POST prepare/:prepareId/cancel` does, so its submit
+  answers 410 `PrepareExpired`. The delete takes the account's lock that prepare and submit take as well, so no
+  payment of the import is prepared or queued meanwhile; submit judges its prepare live by the time it holds the locks.
 - `POST /v1/wallet/imported-seeds/:id/slots/:slotId/delete`: 204. The last slot of an import cannot be deleted (delete
   the import).
 
@@ -1043,10 +1139,14 @@ itself can run as a member of the `wallet_api` role, which may not change the sc
 
 ## Branch model
 
+This is the flow of today. The rule of the DFX development and release workflow differs: feature branch -> `develop`
+-> `staging` -> `main`, each branch deploying only its own environment, automatic deployments, and release pull
+requests only from the release automation (CONTRIBUTING.md, "Branch flow and deployments: rule and today's deviation").
+
 - `develop` is the integration branch. Pull requests target `develop` once that branch exists.
 - `staging` is the pre-production line. The `staging-from-main.yml` workflow moves it, and nothing else does: every
   new `main` head is fast-forwarded onto `staging`, and that run then starts the `stg` build even when `staging`
-  already points at that head. Pull requests never target `staging`.
+  already points at that head. Today pull requests never target `staging`.
 - `main` is the release line. A push to `main` creates `develop` when it is absent.
 
 ## Development
@@ -1069,9 +1169,11 @@ caller sets its own `User-Agent`. Some upstreams, CoinGecko among them, refuse r
 ## Image
 
 The container image is `dfxswiss/wallet-api`. `develop` publishes the tag `beta`, the `staging`
-branch publishes the tag `stg`, and `main` publishes the tag `latest`. The `staging-from-main.yml` workflow keeps
+branch publishes the tag `stg`, and `main` publishes the tag `latest`. Today the `staging-from-main.yml` workflow keeps
 `staging` at every new `main` head as a fast-forward and starts the `stg` build for it, including when `staging`
-already points at the head. Every run pushes the commit SHA tag; each run points the channel tag at the image of the
+already points at the head. This is a deviation from the rule of the DFX development and release workflow, under which
+`staging` moves only through the release pull request from `develop` and never follows `main` (CONTRIBUTING.md,
+"Branch flow and deployments: rule and today's deviation"). Every run pushes the commit SHA tag; each run points the channel tag at the image of the
 branch's current head once that image exists;
 a manual run publishes only from the channel's own branch. The publishing jobs run in the GitHub environments
 `development`, `staging` and `production`. These protect the release secrets only once the settings in
