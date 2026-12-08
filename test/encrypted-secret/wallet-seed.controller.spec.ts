@@ -32,13 +32,18 @@ const CLIENT = { key: 'client', networkKey: 'network' };
  */
 describe('wallet-seed routes over HTTP', () => {
   const calls: unknown[][] = [];
+  /** The step-up begin finds the challenge lock busy. */
+  let beginBusy = false;
   const service = {
     get: async (...args: unknown[]) => (calls.push(['get', ...args]), { seedProtection: 'password', walletSeed: null }),
     create: async (...args: unknown[]) => (calls.push(['create', ...args]), { id: 'x' }),
-    beginPasswordChange: async (...args: unknown[]) => (
-      calls.push(['beginPasswordChange', ...args]),
-      { options: { challenge: 'c', allowCredentials: [] }, challengeId: 'step-up-id' }
-    ),
+    beginPasswordChange: async (...args: unknown[]) => {
+      calls.push(['beginPasswordChange', ...args]);
+      if (beginBusy) {
+        throw walletError(503, 'ChallengeLockBusy');
+      }
+      return { options: { challenge: 'c', allowCredentials: [] }, challengeId: 'step-up-id' };
+    },
     changePassword: async (...args: unknown[]) => (calls.push(['changePassword', ...args]), { id: 's' }),
   };
   let app: INestApplication | undefined;
@@ -195,6 +200,20 @@ describe('wallet-seed routes over HTTP', () => {
       expect(await call('POST', path, body)).toMatchObject({ status: 400, code: 'PlaintextSecretRefused' });
     }
     expect(calls).toEqual([]);
+  });
+
+  it('answers a busy challenge lock of the step-up begin with 503 and Retry-After, as every begin', async () => {
+    await start(true);
+    beginBusy = true;
+    try {
+      expect(await call('POST', '/password/begin', {})).toMatchObject({
+        status: 503,
+        code: 'ChallengeLockBusy',
+        retryAfter: '2',
+      });
+    } finally {
+      beginBusy = false;
+    }
   });
 
   it('leaves the WebAuthn assertion of a password change to the passkey check', async () => {

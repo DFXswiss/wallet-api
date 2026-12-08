@@ -13,8 +13,11 @@ import { RegistrationLimiter } from './registration-limiter';
 /** At most one warning per this interval about requests without a public client address. */
 export const NO_CLIENT_WARNING_INTERVAL_MS = 60_000;
 
-/** Runs a begin and adds `Retry-After` when the challenge lock was busy; the exception filter answers. */
-async function retryWhenBusy<T>(response: Response, begin: () => Promise<T>): Promise<T> {
+/**
+ * Runs a begin and adds `Retry-After` when the challenge lock was busy; the exception filter answers. Also used by the
+ * step-up begin of a password change (`WalletSeedController`).
+ */
+export async function retryWhenBusy<T>(response: Response, begin: () => Promise<T>): Promise<T> {
   try {
     return await begin();
   } catch (error) {

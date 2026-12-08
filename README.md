@@ -333,6 +333,10 @@ described below:
 | Per account and client                         | `POST revoke/begin`                              | 20 live revoke challenges  |
 | Per account and network of the client          | `POST revoke/begin`                              | 100 live revoke challenges |
 
+`POST /v1/wallet/seed/password/begin` (the step-up of a password change, section "Password wallet") has the three
+limits of `revoke/begin`, counted apart under its own purpose `step-up`: 5 live step-up challenges per session (the
+oldest one is replaced), 20 per account and client, 100 per account and network of the client.
+
 The client and network limits of register and authenticate count every begin of the last 5 minutes (the challenge
 lifetime) that stored a challenge (`passkey_ceremony_begin`), also when a finish used that challenge or a full pool
 displaced it since: removing a challenge does not give the budget back, so a client cannot renew its budget as fast
@@ -1109,6 +1113,10 @@ Errors: 400 `BadRequest` (a top-level field of the wrong JSON type), 400 `Encryp
 `KdfParametersTooWeak`, 400 `PlaintextSecretRefused`, 403 `WalletFeatureDisabled`, 404 `WalletSeedNotFound` (password
 change without a stored seed), 409 `SeedProtectionMismatch` (a seed for a `prf` account), 409 `WalletSeedExists`, 409
 `EncryptedSecretIdTaken` (the seed id or the slot id exists already, in any account), 429 `WalletSeedRateLimited`.
+The step-up adds: on `password/begin` 404 `PasskeyCredentialNotFound` (the account has no active passkey), 429
+`ChallengeRateLimited` (its limits, below the limits table of the passkey begins), and 503 `ChallengeLockBusy` with `Retry-After: 2` (the
+challenge lock, as on every begin); on `password` 400 `ChallengeInvalid`, 400 `PrfResultsRefused`, 404
+`PasskeyCredentialNotFound`, and 401 `PasskeyCredentialRevoked`.
 
 ### Threat model and decisions
 

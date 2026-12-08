@@ -5,6 +5,7 @@ import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { ClientKeyService } from '../common/client-key.service';
 import { walletError } from '../common/wallet-error';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
+import { retryWhenBusy } from '../passkey/passkey.controller';
 import { ImportedSeedResponseDto, ImportedSeedSlotDto } from './imported-seed.dto';
 import { assertNoPlaintextSecret } from './plaintext-secret';
 import { WalletSeedPasswordRequestDto, WalletSeedRequestDto, WalletSeedStateDto } from './wallet-seed.dto';
@@ -63,11 +64,14 @@ export class WalletSeedController {
   @HttpCode(200)
   async beginPasswordChange(@Req() request: AuthenticatedRequest, @Res({ passthrough: true }) response: Response) {
     const walletAccountId = this.budget('write', request, response);
-    const result = await this.seeds.beginPasswordChange(
-      walletAccountId,
-      request.walletSessionKey as string,
-      this.clients.keysOf(request),
-      request.headers.origin,
+    // 503 `ChallengeLockBusy` with `Retry-After`, as on every begin.
+    const result = await retryWhenBusy(response, () =>
+      this.seeds.beginPasswordChange(
+        walletAccountId,
+        request.walletSessionKey as string,
+        this.clients.keysOf(request),
+        request.headers.origin,
+      ),
     );
     return { ...result.options, challengeId: result.challengeId };
   }
