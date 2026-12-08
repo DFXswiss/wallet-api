@@ -17,6 +17,7 @@ import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { AssetRegistry1798741200000 } from '../../src/migrations/1798741200000-AssetRegistry';
 import { chainVariable, readBitcoinSyncConfig } from '../../src/sync/bitcoin/bitcoin-config';
 import { freshSchema } from '../sync/support/database';
+import { featuresWith } from '../wallet-features.fixtures';
 
 const BITCOIN_NETWORKS = [
   { id: 'Bitcoin', name: 'Bitcoin', family: 'bitcoin', testnet: false },
@@ -74,7 +75,7 @@ describe('the central asset registry', () => {
         WalletFeatureGuard,
         { provide: DataSource, useValue: source },
         { provide: WalletFamilies, useValue: new WalletFamilies(families) },
-        { provide: WalletFeatures, useValue: new WalletFeatures({ assetList }) },
+        { provide: WalletFeatures, useValue: featuresWith({ assetList }) },
         // A stub, not `new ConfigService(...)`: ConfigService prefers process.env, where CI may set ENVIRONMENT.
         {
           provide: ConfigService,
