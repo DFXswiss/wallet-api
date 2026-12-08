@@ -318,7 +318,8 @@ describe('portfolio routes over HTTP', () => {
     // The series is kept: its old point keeps the write time of its own step, the newest point is current.
     await source.query(`UPDATE "price_point" SET "synced_at" = now() - interval '400 days'`);
     await source.query(
-      `INSERT INTO "price_point" VALUES ('btc', 'chf', '1w', now() - interval '1 minute', 50000, now() - interval '5 seconds')`,
+      `INSERT INTO "price_point" VALUES ('btc', 'chf', '1w', now() - interval '1 minute', 50000,
+         now() - interval '5 seconds')`,
     );
     const fresh = (await get('/history?currency=chf&period=1w', A)).body;
     expect(fresh.pricesStale).toBe(false);
