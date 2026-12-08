@@ -443,9 +443,10 @@ read: a wallet on another blockchain is never synced by this sync service, so it
 3. Deletes the portfolio of every account without a wallet.
 4. An account whose stored `inputs_key` equals the hash of its key with the series prices, the tips, and the current
    15-minute step is current: only its `checked_at` moves. The series prices are the prices each series gives at the
-   times of the grid before now (`seriesVersions`), not the time a series or a current price was written: the price
-   jobs write the current price every 30 seconds and the `1d` series every 2 minutes, mostly unchanged, and that makes
-   no account due. Every other account is computed again, those never computed first, then those checked longest ago,
+   times of the grid before now (`seriesVersions`), not the time a series or a current price was written: the series
+   are kept, and the current price only replaces or adds the newest point of each series, which lies after the grid
+   times, so it makes no account due; `price-history-<p>`, which drops old points and fills holes every 10 minutes,
+   makes an account due only where it changes the price at a grid time. Every other account is computed again, those never computed first, then those checked longest ago,
    at most 100 per run; with more due, the job runs again right after.
 5. Computes each due account in a database transaction of its own (repeatable read, so it sees one snapshot of the
    chain rows): its holdings, the points of every period, the totals; then writes the account and holdings rows and,
