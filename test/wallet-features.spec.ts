@@ -24,10 +24,10 @@ const BASE_ENV = {
 // The switches each environment file must carry: on in dev, off in stg and prd until released, and off in loc, which
 // follows Production (CONTRIBUTING.md, "Feature configuration", point 7).
 const EXPECTED = {
-  prd: { assetList: false, chainReceipts: false },
-  stg: { assetList: false, chainReceipts: false },
-  dev: { assetList: true, chainReceipts: true },
-  loc: { assetList: false, chainReceipts: false },
+  prd: { assetList: false, chainReceipts: false, portfolioHistory: false },
+  stg: { assetList: false, chainReceipts: false, portfolioHistory: false },
+  dev: { assetList: true, chainReceipts: true, portfolioHistory: true },
+  loc: { assetList: false, chainReceipts: false, portfolioHistory: false },
 } as const;
 
 // Every feature set to the same value.
@@ -36,10 +36,11 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the asset list and the chain receipts', () => {
-    expect([...WALLET_FEATURES]).toEqual(['assetList', 'chainReceipts']);
+  it('knows exactly the asset list, the chain receipts and the portfolio history', () => {
+    expect([...WALLET_FEATURES]).toEqual(['assetList', 'chainReceipts', 'portfolioHistory']);
     expect(isWalletFeature('assetList')).toBe(true);
     expect(isWalletFeature('chainReceipts')).toBe(true);
+    expect(isWalletFeature('portfolioHistory')).toBe(true);
     expect(isWalletFeature('__proto__')).toBe(false);
     expect(isWalletFeature(1)).toBe(false);
   });

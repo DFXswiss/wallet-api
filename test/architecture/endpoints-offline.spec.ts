@@ -565,6 +565,24 @@ function cases(context: Context): Case[] {
       path: `${bitcoin}/transactions/${RECEIPT_TXID}/receipt?currency=chf&language=de`,
       session: true,
     },
+
+    // The pre-computed portfolio (feature portfolioHistory, switched on for this test), answered from the stored series.
+    {
+      route: 'GET /v1/wallet/portfolio',
+      label: 'portfolio',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/portfolio?currency=chf',
+      session: true,
+    },
+    {
+      route: 'GET /v1/wallet/portfolio/history',
+      label: 'portfolio history',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/portfolio/history?currency=chf&period=1w',
+      session: true,
+    },
   ];
 }
 
