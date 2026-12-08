@@ -375,6 +375,14 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       await expect(
         ultra.submit(ACCOUNT, REGTEST, { preparedId: prepared.preparedId, psbt: combined.psbt }),
       ).resolves.toMatchObject({ httpStatus: 202, body: { alreadySubmitted: true } });
+      // While it is queued it is the account's unresolved payment: no further prepare, as on the Bitcoin routes.
+      await expect(send.unresolvedOfAccount(ACCOUNT, REGTEST)).resolves.toMatchObject({
+        txid: prepared.txid,
+        prepareId: prepared.preparedId,
+      });
+      await expect(ultra.prepare(ACCOUNT, REGTEST, prepareDto())).rejects.toMatchObject({
+        response: { code: 'PaymentUnresolved', prepareId: prepared.preparedId },
+      });
       // The Ultra account shows it; the passkey wallet does not.
       const [wallet] = (await ultra.account(ACCOUNT, REGTEST, { id })).wallets;
       expect(wallet.outgoing).toEqual([expect.objectContaining({ txid: prepared.txid, status: 'queued' })]);
@@ -408,6 +416,14 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       expect(all.outputs.map((output) => output.kind)).toEqual(['destination']);
       const signed = cosign(cosign(all.psbt, c), b);
 
+      // Another payment of the account is queued again: this one is not queued while its outcome is unknown.
+      await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'queued'`);
+      const [first] = await owner.query(`SELECT "prepare_id" AS "prepareId" FROM "btc_outgoing_transaction"`);
+      await expect(ultra.submit(ACCOUNT, REGTEST, { preparedId: all.preparedId, psbt: signed })).rejects.toMatchObject({
+        response: { code: 'PaymentUnresolved', prepareId: first.prepareId },
+      });
+      await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected'`);
+
       await owner.query(
         `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() - interval '1 minute' WHERE "id" = $1`,
         [all.preparedId],
@@ -425,11 +441,19 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       expect(await code(ultra.submit(ACCOUNT, REGTEST, { preparedId: all.preparedId, psbt: signed }))).toBe(
         'PrepareExpired',
       );
-      // A parallel submit was first: this one answers its row (none yet here, so `queued`).
-      lock.mockImplementationOnce(async () => ({ live: true, submittedAt: new Date() }) as never);
-      await expect(ultra.submit(ACCOUNT, REGTEST, { preparedId: all.preparedId, psbt: signed })).resolves.toMatchObject(
-        { httpStatus: 202, body: { alreadySubmitted: true } },
+      // It was swept while the submit waited for its locks: nothing is queued.
+      lock.mockImplementationOnce(async () => undefined);
+      expect(await code(ultra.submit(ACCOUNT, REGTEST, { preparedId: all.preparedId, psbt: signed }))).toBe(
+        'PrepareNotFound',
       );
+      // A parallel submit was first: this one answers its row, without queueing it again (no row here, which the
+      // submit of the Bitcoin routes answers as `broadcast`).
+      lock.mockImplementationOnce(async () => ({ live: true, submittedAt: new Date() }) as never);
+      await expect(ultra.submit(ACCOUNT, REGTEST, { preparedId: all.preparedId, psbt: signed })).resolves.toEqual({
+        httpStatus: 200,
+        body: { txid: all.txid, prepareId: all.preparedId, status: 'broadcast', alreadySubmitted: true },
+      });
+      await expect(send.outgoingOfPrepare(REGTEST, all.preparedId, ACCOUNT)).resolves.toBeUndefined();
       // The cheap count passed, the locked one is binding.
       await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected'`);
       await owner.query(

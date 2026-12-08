@@ -19,7 +19,8 @@ const migrations = [
   'src/migrations/1798730000000-EncryptedSecret.ts',
   'src/migrations/1798740000000-WalletSession.ts',
   'src/migrations/1798741200000-AssetRegistry.ts',
-  'src/migrations/1798750000000-UltraMultisig.ts',
+  'src/migrations/1798750000000-PreparedPaymentUnsubmittedIndex.ts',
+  'src/migrations/1798760000000-UltraMultisig.ts',
 ];
 const files = [
   ...migrations,

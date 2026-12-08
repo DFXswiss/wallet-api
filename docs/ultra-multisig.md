@@ -26,7 +26,7 @@ request of its own, on the order of a person (CONTRIBUTING.md, "Development and 
   `OP_2 <k1> <k2> <k3> OP_3 OP_CHECKMULTISIG`, with the three child keys `KEY/chain/index` sorted (BIP-67), chain 0
   receive and chain 1 change.
 
-- **Storage.** The descriptor is a row of `btc_wallet_descriptor` (migration `UltraMultisig1798750000000`). Its
+- **Storage.** The descriptor is a row of `btc_wallet_descriptor` (migration `UltraMultisig1798760000000`). Its
   `account_key` is `wsh:` followed by the three account keys (chain code and public key), sorted. The same key set
   registered again is the same registration, whatever the key order or the spelling of the origins. The selectors of
   the single-key wallets (the passkey wallet and the imported seeds) leave `wsh(` descriptors out. The prepared payments
@@ -44,7 +44,8 @@ request of its own, on the order of a person (CONTRIBUTING.md, "Development and 
   - the `bip32Derivation` of all three keys (fingerprint and full path).
 
   The change output carries its `witnessScript` and the three derivations. The inputs are reserved like those of the
-  single-key prepare.
+  single-key prepare. While a payment of the wallet account is `queued` (of any of its wallets), prepare answers 409
+  `PaymentUnresolved`, as the single-key prepare does (docs/payment-lifecycle.md, "Unresolved payments").
 
 - **Combine.** It merges the `partialSig` entries of PSBTs of exactly the prepared unsigned transaction. It also takes
   the signatures of an input that a device finalized. Every signature is verified (BIP-143, `SIGHASH_ALL`, strict DER,
@@ -52,8 +53,8 @@ request of its own, on the order of a person (CONTRIBUTING.md, "Development and 
   `complete`. Its PSBT carries no previous transactions, so a client combines the devices one at a time and stays
   within the 1 MB body limit (README.md, "DFX Ultra").
 - **Submit.** Two valid signatures per input are put into the witness in the order of their keys in the witness script.
-  The transaction is checked against the prepared txid and queued in `btc_outgoing_transaction`. The broadcaster of the
-  sync service sends it.
+  The transaction is checked against the prepared txid and queued in `btc_outgoing_transaction`, unless another payment
+  of the wallet account is `queued` (409 `PaymentUnresolved`). The broadcaster of the sync service sends it.
 
 Sale: prepare with the DFX deposit address as the destination, one device signs, the DFX co-signer adds its signature,
 then combine and submit. Transfer: prepare, both devices sign, then combine and submit.

@@ -19,6 +19,7 @@ import {
   SubmitResult,
   outgoingView,
   parseAmount,
+  paymentUnresolved,
   selectWithinPreviousBytes,
   storedEstimates,
 } from '../bitcoin-send.service';
@@ -242,6 +243,11 @@ export class UltraService {
     const derive = (row: UltraAddressRow) => deriveMultisigAddress(descriptor, row.chain, row.index);
 
     return this.send.underSpendLock(blockchain, walletAccountId, async (tx) => {
+      // The account-wide refusal of the Bitcoin routes: no payment while another one of the account is queued.
+      const unresolved = await tx.unresolved(walletAccountId);
+      if (unresolved) {
+        throw paymentUnresolved(unresolved);
+      }
       const utxos = (await tx.spendableOutputs([...byAddress.keys()], false, MAX_SPENDABLE_OUTPUTS_READ)).map(
         (output): BudgetedUtxo => ({
           txid: output.txid,
@@ -399,12 +405,22 @@ export class UltraService {
     }
     const queued = await this.send.underSpendLock(blockchain, walletAccountId, async (spend) => {
       const locked = await spend.lockPrepared(record.id, walletAccountId);
-      if (!locked || locked.submittedAt) {
+      if (!locked) {
+        // Swept while this request waited for the lock: it had expired more than a day ago, and nothing was queued.
+        throw walletError(404, 'PrepareNotFound');
+      }
+      if (locked.submittedAt) {
         // A parallel submit of the same payment was first; its row is answered below.
         return false;
       }
       if (!locked.live) {
         throw walletError(410, 'PrepareExpired');
+      }
+      // Another queued payment of the account (of any of its wallets): its outcome is not known yet, as on the
+      // submit of the Bitcoin routes (docs/payment-lifecycle.md, "Unresolved payments").
+      const unresolved = await spend.unresolved(walletAccountId);
+      if (unresolved && unresolved.prepareId !== locked.id) {
+        throw paymentUnresolved(unresolved);
       }
       // Two keys of the account signed every input: the addresses without owner become the account's.
       await spend.claimOwnership(
