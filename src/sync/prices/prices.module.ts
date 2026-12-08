@@ -4,7 +4,15 @@ import type { SyncModuleFactory } from '../sync-app';
 import { HttpJsonClient } from './http-json';
 import { PriceSyncConfig, historyUrl, readPriceSyncConfig } from './price-config';
 import { parseMarketChart, parseSimplePrice } from './price-parsers';
-import { HOLE_STEPS, PERIOD_STEP_SECONDS, keepFrom, mergeSeries, missingPoints, seriesHoles } from './price-series';
+import {
+  HOLE_STEPS,
+  PERIOD_STEP_SECONDS,
+  isAskedEveryRun,
+  keepFrom,
+  mergeSeries,
+  missingPoints,
+  seriesHoles,
+} from './price-series';
 import { PriceWriter } from './price-writer';
 
 /** The current price is read every 30 s, so it stays within its limit of 60 s with one failed run. */
@@ -76,8 +84,7 @@ export function priceJobs(
           let points = await writer.series(currency, period);
           const holes = seriesHoles(points, period, nowSeconds);
           const known = unfillable.get(`${currency}/${period}`);
-          // A stale end is asked for on every run: the current price does not extend the series until it is filled.
-          if (holes.some((hole) => hole.startsWith('after ') || !known?.has(hole))) {
+          if (holes.some((hole) => isAskedEveryRun(hole) || !known?.has(hole))) {
             const url = new URL(historyUrl(config.historyTemplate, currency, HISTORY_DAYS[period]));
             const source = parseMarketChart(await client.getJson(url, config.access, HISTORY_MAX_BYTES));
             const added = missingPoints(points, source, PERIOD_STEP_SECONDS[period], nowSeconds);

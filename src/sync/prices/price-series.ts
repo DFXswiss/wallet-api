@@ -24,8 +24,8 @@ export const stepOf = (time: number, step: number): number => Math.floor(time / 
  * of the newest point it takes that point's place, so the newest point follows the price until its step is over; in a
  * later step it is added, and the step before stays as it is. Not written (null): a price older than the newest point;
  * a series without a point, which the history job starts from the source; and a series whose newest point is more
- * than `HOLE_STEPS` steps back (after a stop), which stays stale until the history job has filled that gap. The routes
- * thus never answer a series with a hole as fresh. `remove` is the time of the point it replaces, if any.
+ * than `HOLE_STEPS` steps back (after a stop), which stays stale, and is answered as stale, until the history job has
+ * filled that gap. `remove` is the time of the point it replaces, if any.
  */
 export function headWrite(newest: number | undefined, time: number, step: number): { remove: number | null } | null {
   if (newest === undefined || time < newest || stepOf(time, step) - stepOf(newest, step) > HOLE_STEPS) {
@@ -66,6 +66,15 @@ export function seriesHoles(points: readonly SeriesPoint[], period: PricePeriod,
     holes.push(`after ${last}`);
   }
   return holes;
+}
+
+/**
+ * True for the holes the history job asks the source for on every run: an empty series and a stale end. The current
+ * price does not close them (`headWrite`), so remembering them as unfillable would keep the series as it is until a
+ * restart.
+ */
+export function isAskedEveryRun(hole: string): boolean {
+  return hole === 'empty' || hole.startsWith('after ');
 }
 
 /**

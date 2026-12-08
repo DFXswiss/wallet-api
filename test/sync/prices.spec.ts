@@ -14,6 +14,7 @@ import { SeriesPoint, parseMarketChart, parseSimplePrice } from '../../src/sync/
 import {
   PERIOD_STEP_SECONDS,
   headWrite,
+  isAskedEveryRun,
   keepFrom,
   mergeSeries,
   missingPoints,
@@ -686,10 +687,13 @@ describe('price jobs', () => {
     expect(writer.series).toHaveBeenCalledTimes(12);
   });
 
-  it('reports no lag while no series holds a point', async () => {
-    const { writer, job } = setup(() => chart([NOW_S]));
+  it('reports no lag while no series holds a point, and asks again for it on the next run', async () => {
+    const { client, writer, job } = setup(() => chart([NOW_S]));
     await expect(job('price-history-all').run()).resolves.toEqual({});
     expect(writer.addPoints).toHaveBeenCalledWith('chf', 'all', []);
+    await job('price-history-all').run();
+    expect(client.getJson).toHaveBeenCalledTimes(6);
+    expect(['empty', 'after 1', 'before 1', '1-2'].map(isAskedEveryRun)).toEqual([true, true, false, false]);
   });
 
   it('keeps the other currencies when one fails and then reports the failure', async () => {

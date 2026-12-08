@@ -173,7 +173,13 @@ describe('price tables (step 4)', () => {
     try {
       const writer = new PriceWriter(db);
       const store = new PriceStore(source);
-      // Long after every point the tests above wrote; a step of 5 minutes starts here.
+      // Its own state: one usd 1d point long before the period, no chf and eur 1d series.
+      await source.query(`DELETE FROM "price_point" WHERE "resolution" = '1d'`);
+      await writer.addPoints('usd', '1d', [
+        { time: 1_800_000_000, price: 4 },
+        { time: 1_800_000_300, price: 5 },
+      ]);
+      // A step of 5 minutes starts here.
       const now = 1_900_000_200;
       const from = now - 86_400;
       await writer.prune('usd', '1d', from, 900);
