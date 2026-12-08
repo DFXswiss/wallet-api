@@ -339,7 +339,9 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   reads that table. When an imported seed is deleted, wallet-api first sets `descriptor_id`, `chain`, and
   `derivation_index` of the watch rows of such addresses that its descriptors derived to null, so the cascade of the
   descriptor does not take them: they stay watched, with their rows of `btc_address_transaction` and `btc_utxo` and
-  their sync time, as requested addresses. The addresses are deleted in a transaction of their own, locked in address order, and the requests of
+  their sync time, as requested addresses. It holds the advisory lock of each of those descriptors' watch rows
+  (`DESCRIPTOR_LINK_ADVISORY_LOCK`) meanwhile; the sync service takes it shared while it adds or links derived
+  addresses, so a link in progress is waited for and a later one fails on the deleted descriptor. The addresses are deleted in a transaction of their own, locked in address order, and the requests of
   each account under its advisory lock, so the expiry never deadlocks with a request of wallet-api. The expiry never
   touches `btc_address_owner`: the account whose signed spend of an address was submitted first stays its owner, also
   when another account asks for the address after its watch row was deleted. A request waits for its first sync while it

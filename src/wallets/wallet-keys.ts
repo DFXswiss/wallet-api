@@ -75,10 +75,23 @@ const PIECE_SEPARATOR = /[^\p{L}\p{M}\p{Nd}]+/u;
 /** List numbering in front of a word (`1.abandon`, `2)ability`, `3abandon`). */
 const LEADING_DIGITS = /^\p{Nd}+/u;
 /**
- * One word of letters. Combining marks belong to a word, so a mnemonic in NFKD (the form BIP-39 prescribes, with
- * accents and dakuten as marks) counts.
+ * One word as a person writes it: in lower case, capitalised, or in capitals (at least 2 letters; every word of the
+ * BIP-39 lists of cased scripts has more), or of a script without case (Japanese, Chinese, Korean; any length).
+ * Combining marks belong to a word, so a mnemonic in NFKD (the form BIP-39 prescribes, with accents and dakuten as
+ * marks) counts. Pieces of mixed case or of one Latin letter, which random base64url is full of, are no words.
  */
-const WORD_PATTERN = /^[\p{L}\p{M}]+$/u;
+const CASED_WORD = /^(?:\p{Ll}[\p{Ll}\p{M}]*|\p{Lu}[\p{Ll}\p{M}]*|\p{Lu}[\p{Lu}\p{M}]*)$/u;
+const UNCASED_WORD = /^[\p{Lo}\p{M}]+$/u;
+const MIN_CASED_WORD_LETTERS = 2;
+/** The keys of an object that is a list in disguise (`{ "1": "abandon", "2": "ability", ... }`). */
+const INDEX_KEY = /^\d+$/;
+
+function isWord(piece: string): boolean {
+  if (UNCASED_WORD.test(piece)) {
+    return true;
+  }
+  return CASED_WORD.test(piece) && piece.replace(/\p{M}/gu, '').length >= MIN_CASED_WORD_LETTERS;
+}
 /** 32 bytes in hex: a raw private key (a public key has 33 or 65). */
 const RAW_PRIVATE_KEY_PATTERN = /^(?:0x)?[0-9a-fA-F]{64}$/;
 
@@ -126,12 +139,13 @@ function containsPrivateKey(text: string, budget: ScanBudget): boolean {
 }
 
 /**
- * Whether the texts hold {@link MIN_MNEMONIC_WORDS} or more words of letters in a row: a BIP-39 mnemonic or anything
- * that looks like one, whatever separates its words (white space, commas, hyphens, underscores, full stops, list
- * numbering) and whatever stands before or after it (a label, more words). The run goes on from one text to the next,
- * so a mnemonic split over the entries of a list is found; `null` (an entry that is no text) ends it, and so does a
- * piece with a digit after its first letter. Pure numbers (list numbering) are skipped. A base64url ciphertext would
- * need eleven separators between twelve pieces of letters only to look like one.
+ * Whether the texts hold {@link MIN_MNEMONIC_WORDS} or more words ({@link isWord}) in a row: a BIP-39 mnemonic or
+ * anything that looks like one, whatever separates its words (white space, commas, hyphens, underscores, full stops,
+ * list numbering) and whatever stands before or after it (a label, more words). The run goes on from one text to the
+ * next, so a mnemonic split over the entries of a list is found; `null` (an entry that is no text) ends it, and so does
+ * any piece that is no word (mixed case, one Latin letter, a digit after its first letter). Pure numbers (list
+ * numbering) are skipped. A base64url ciphertext would need eleven separators between twelve such words to look like
+ * one.
  */
 function containsMnemonic(texts: readonly (string | null)[]): boolean {
   let run = 0;
@@ -145,7 +159,7 @@ function containsMnemonic(texts: readonly (string | null)[]): boolean {
       if (word === '') {
         continue;
       }
-      run = WORD_PATTERN.test(word) ? run + 1 : 0;
+      run = isWord(word) ? run + 1 : 0;
       if (run >= MIN_MNEMONIC_WORDS) {
         return true;
       }
@@ -206,7 +220,7 @@ function isSecretFieldName(key: string): boolean {
  * ({@link looksLikeSecret}), or a field named like one (`password`, `mnemonic`, `privateKey`, ...). Nothing is
  * skipped: the device's ciphertexts are base64url, which has no white space and no base58check checksum, so they never
  * look like a secret by chance (a 64-character one could only if all its characters were hex digits). The text entries
- * of a list, or the text values of an object (`{ "1": "abandon", ... }`), are also read in a row: 12 or more words
+ * of a list, or of an object whose keys are all indexes (`{ "1": "abandon", ... }`), are also read in a row: 12 or more words
  * there, one or several per entry, are a mnemonic. A body nested deeper than {@link MAX_SECRET_SCAN_DEPTH}, or one
  * that needs more than {@link MAX_KEY_DECODES} decodes, counts as one.
  */
@@ -220,7 +234,10 @@ export function findSecret(value: unknown, depth = 0, budget: ScanBudget = { dec
   if (depth >= MAX_SECRET_SCAN_DEPTH) {
     return true;
   }
-  const entries: unknown[] = Array.isArray(value) ? value : Object.values(value);
+  // Only a list, or an object whose keys are all indexes, is read as one text; the fields of any other object are read
+  // one by one (a slot's `kind` and the pieces of its ciphertexts never join into a run).
+  const list = Array.isArray(value) || Object.keys(value).every((key) => INDEX_KEY.test(key));
+  const entries: unknown[] = list ? Object.values(value) : [];
   if (containsMnemonic(entries.map((entry) => (typeof entry === 'string' ? entry : null)))) {
     return true;
   }

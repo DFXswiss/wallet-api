@@ -173,6 +173,40 @@ describe('secrets in a request', () => {
     }
   });
 
+  it('counts words as a person writes them, and joins only lists, never the fields of an object', () => {
+    const words = MNEMONIC.split(' ');
+    expect(looksLikeSecret(words.map((word) => word.toUpperCase()).join(' '))).toBe(true);
+    expect(looksLikeSecret(words.map((word) => word[0].toUpperCase() + word.slice(1)).join(' '))).toBe(true);
+    expect(looksLikeSecret(Array.from({ length: 12 }, () => '中').join(' '))).toBe(true);
+    // Mixed case and single letters are pieces of base64url, not words.
+    expect(looksLikeSecret(words.map((word) => `${word.slice(0, -1)}${word.slice(-1).toUpperCase()}`).join(' '))).toBe(
+      false,
+    );
+    expect(looksLikeSecret(Array.from({ length: 12 }, () => 'a').join('-'))).toBe(false);
+    expect(findSecret(Object.fromEntries(words.map((word, n) => [`field${n}`, word])))).toBe(false);
+    // A slot whose kind and ciphertext pieces once made twelve words in a row (Review 1).
+    const slotBody = {
+      v: 1,
+      id: '53a7d15e-0000-4000-8000-000000000001',
+      kind: 'passkey-prf',
+      credentialId: '_FVt_kF-JMcmSGlWcHXZGclQFizc-2I',
+      nonce: 'sTchrU-73XrEfN-X',
+      wrappedKey: 'rwIICTQ-D-NEwsLPDY_xT79blEX3UykgCDbUDkM2MA3tef0BwwxEU8SJ8mkg8U1v',
+    };
+    expect(findSecret({ slots: [slotBody] })).toBe(false);
+    // Random slot bodies as the device sends them.
+    for (let n = 0; n < 20_000; n++) {
+      const random = (bytes: number, label: string) =>
+        createHash('sha512').update(`${n}/${label}`).digest().subarray(0, bytes).toString('base64url');
+      const body = {
+        id: '00000000-0000-4000-8000-000000000001',
+        payload: { v: 1, alg: 'A256GCM', nonce: random(12, 'p'), ciphertext: random(64, 'c') },
+        slots: [{ ...slotBody, credentialId: random(16, 'k'), nonce: random(12, 'n'), wrappedKey: random(48, 'w') }],
+      };
+      expect(findSecret(body)).toBe(false);
+    }
+  });
+
   it('finds a mnemonic in NFKD, with its accents and dakuten as combining marks', () => {
     const spanish = Array.from({ length: 24 }, (_v, n) => (n % 2 ? 'ábaco' : 'acción').normalize('NFKD'));
     const japanese = Array.from({ length: 12 }, () => 'がっこう'.normalize('NFKD'));

@@ -3,6 +3,7 @@ import { errorText } from '../job-state.store';
 import {
   HISTORY_TOO_LONG,
   LOCK_ACCOUNT_REQUESTS,
+  LOCK_DESCRIPTOR_LINKS_SHARED,
   refusedForHistory as refused,
   requestExpired,
 } from '../../bitcoin/chain/address-request';
@@ -244,10 +245,12 @@ export class BitcoinStore {
    * before (without descriptor) is linked to the descriptor; one refused for its long history is synced again. An
    * address another wallet account owns (`btc_address_owner`) is neither added nor linked: a descriptor proves no
    * control of its keys, so registering another wallet's public descriptor must not take over addresses that wallet
-   * spends from already.
+   * spends from already. Under the shared lock of the descriptor's watch rows, which the delete of an imported seed
+   * takes exclusively, so wallet-api never misses a fixed wallet address linked in the meantime (README, "Wallets").
    */
   async addDerived(descriptorId: string, rows: readonly NewWatchedAddress[], next: [number, number]): Promise<void> {
     await this.db.transaction(async (tx) => {
+      await tx.query(LOCK_DESCRIPTOR_LINKS_SHARED, [descriptorId]);
       for (const row of rows) {
         await tx.query(
           `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",

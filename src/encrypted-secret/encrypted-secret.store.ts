@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { BITCOIN_PREPARE_ADVISORY_LOCK } from '../bitcoin/bitcoin-send.store';
+import { LOCK_DESCRIPTOR_LINKS } from '../bitcoin/chain/address-request';
 import {
   ENCRYPTED_SECRET_ALG,
   ENCRYPTED_SECRET_FORMAT_VERSION,
@@ -286,8 +287,17 @@ export class EncryptedSecretStore {
       }
       // A fixed address of a wallet (`account_wallet_address`, of any account, README "Wallets") that a descriptor of
       // this seed derived stays watched with its history: its watch row is detached from the descriptor first instead
-      // of going with it, so the wallet that holds the address sees no change. Locked in address order, as the expiry
-      // of the sync service locks watch rows.
+      // of going with it, so the wallet that holds the address sees no change. The lock of each descriptor's watch rows
+      // waits for the sync service's links in progress and keeps new ones out until the commit (they then fail on the
+      // deleted descriptor); the rows are locked in address order, as the expiry of the sync service locks them.
+      const descriptors: { id: string }[] = await manager.query(
+        `SELECT "id" FROM "btc_wallet_descriptor" WHERE "encrypted_secret_id" = $1 AND "wallet_account_id" = $2
+         ORDER BY "id"`,
+        [id, walletAccountId],
+      );
+      for (const descriptor of descriptors) {
+        await manager.query(LOCK_DESCRIPTOR_LINKS, [descriptor.id]);
+      }
       await manager.query(
         `UPDATE "btc_watched_address" w SET "descriptor_id" = NULL, "chain" = NULL, "derivation_index" = NULL
          WHERE (w."blockchain", w."address") IN (

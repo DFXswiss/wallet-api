@@ -8,6 +8,7 @@ import { ChainService } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
 import { descriptorAccountKey } from '../../src/bitcoin/chain/wallet-descriptor';
 import { XPUB_GAP_LIMIT, lockWallets, topUpXpubWallet } from '../../src/bitcoin/chain/xpub-wallet';
+import { LOCK_DESCRIPTOR_LINKS_SHARED } from '../../src/bitcoin/chain/address-request';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
 import { parsePayload, parseSlots } from '../../src/encrypted-secret/encrypted-secret.format';
@@ -780,7 +781,8 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(await store.removeWatchWallet(ACCOUNT, address.id)).toBe(false);
     });
 
-    it('keeps the watch of a fixed address when the imported seed of another account that derived it is deleted', async () => {
+    /** An address wallet of the account and an imported seed of the other account whose descriptor derives it. */
+    const importOfOther = async () => {
       const keyOf = () => accountKey('t', "m/84'/1'/5'");
       const addressOf = (index: number) =>
         btc.p2wpkh(keyOf().deriveChild(0).deriveChild(index).publicKey as Uint8Array, REGTEST_PARAMS).address as string;
@@ -800,6 +802,39 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         `wpkh([${fingerprint()}/84h/1h/5h]${keyOf().publicExtendedKey}/<0;1>/*)`,
         seed,
       );
+      return { wallet, seed, descriptorId: registered.descriptorId, addressOf };
+    };
+
+    it('waits for a link of the sync service in progress and keeps the fixed address it links', async () => {
+      const { seed, descriptorId, addressOf } = await importOfOther();
+      const runner = owner.createQueryRunner();
+      await runner.startTransaction();
+      let removed = false;
+      try {
+        // The sync service links the wallet's address to the import's descriptor in a transaction still open.
+        await runner.query(LOCK_DESCRIPTOR_LINKS_SHARED, [descriptorId]);
+        await runner.query(
+          `UPDATE "btc_watched_address" SET "descriptor_id" = $1, "chain" = 0, "derivation_index" = 0
+           WHERE "address" = $2`,
+          [descriptorId, addressOf(0)],
+        );
+        const removal = service.remove(OTHER, seed).then(() => (removed = true));
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        expect(removed).toBe(false);
+        await runner.commitTransaction();
+        await removal;
+      } finally {
+        await runner.release();
+      }
+      expect(removed).toBe(true);
+      expect(await owner.query(`SELECT "address", "descriptor_id" FROM "btc_watched_address"`)).toEqual([
+        { address: addressOf(0), descriptor_id: null },
+      ]);
+    });
+
+    it('keeps the watch of a fixed address when the imported seed of another account that derived it is deleted', async () => {
+      const { wallet, seed, descriptorId, addressOf } = await importOfOther();
+      const registered = { descriptorId };
       // The sync service derived the wallet's address and one more for the other account's import, and synced them.
       await owner.query(
         `UPDATE "btc_watched_address" SET "descriptor_id" = $1, "chain" = 0, "derivation_index" = 0 WHERE "address" = $2`,

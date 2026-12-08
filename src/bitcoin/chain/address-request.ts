@@ -9,6 +9,20 @@ export const CHAIN_REQUEST_ADVISORY_LOCK = 481201007;
 export const LOCK_ACCOUNT_REQUESTS = `SELECT pg_advisory_xact_lock(${CHAIN_REQUEST_ADVISORY_LOCK}, hashtext($1::text || ':' || $2::text))`;
 
 /**
+ * First key of the advisory lock of one descriptor's watch rows (the second key is `hashtext(descriptor id)`): the sync
+ * service holds it shared while it adds or links the derived addresses of the descriptor (`BitcoinStore.addDerived`),
+ * wallet-api exclusively while it deletes an imported seed (`EncryptedSecretStore.remove`), so the fixed wallet
+ * addresses it detaches from the seed's descriptors first are all the rows the descriptors have.
+ */
+export const DESCRIPTOR_LINK_ADVISORY_LOCK = 481201012;
+
+/** SQL: takes the lock of a descriptor's watch rows shared; `$1` is the descriptor id. */
+export const LOCK_DESCRIPTOR_LINKS_SHARED = `SELECT pg_advisory_xact_lock_shared(${DESCRIPTOR_LINK_ADVISORY_LOCK}, hashtext($1::text))`;
+
+/** SQL: takes the lock of a descriptor's watch rows exclusively; `$1` is the descriptor id. */
+export const LOCK_DESCRIPTOR_LINKS = `SELECT pg_advisory_xact_lock(${DESCRIPTOR_LINK_ADVISORY_LOCK}, hashtext($1::text))`;
+
+/**
  * `last_error` of a requested address (without descriptor) whose history is longer than the sync service follows. It
  * is not subscribed and not tried again, and its transaction and output rows are deleted; a descriptor that derives
  * the address syncs it again. It counts as an address without activity.

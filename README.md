@@ -1129,7 +1129,8 @@ Errors:
 - 400 `PlaintextSecretRefused`: a string of the body (keys and values at any depth, the ciphertexts and slots
   included) or of the path is or contains a WIF key or a private extended key (`xprv`, `tprv`, `zprv`, ... of any
   version, also with an origin or inside a descriptor), holds a mnemonic (12 or more words of letters in a row, whatever
-  separates them, also numbered, with a label, or spread over the entries of a list or the values of an object), or is
+  separates them, also numbered, with a label, or spread over the entries of a list or of an object with index keys; a
+  word is in lower case, capitalised, or in capitals, or of a script without case), or is
   32 bytes in hex, or a field is named like a secret (`password`, `mnemonic`, `privateKey`, `seed`, ...). Nothing of
   the request is stored.
 - 400 `BadRequest`: a field of the wrong JSON type (including `null`).
