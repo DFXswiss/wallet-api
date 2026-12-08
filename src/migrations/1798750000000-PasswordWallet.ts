@@ -9,7 +9,9 @@ import { API_ROLE, requireRoleSql } from '../database/database-roles';
  *   migration, and the default): the device derives it from the PRF output of the passkey, and nothing is stored.
  *   `password`: the device stores it here as ciphertext (`encrypted_secret` of purpose `wallet-seed`) and opens it with
  *   a key it derives from the user's password. Chosen once at registration, never changed.
- * - `encrypted_secret.purpose` also allows `wallet-seed`, at most one per account.
+ * - `encrypted_secret.purpose` also allows `wallet-seed`, at most one per account. The check keeps every other purpose
+ *   it allows, so this migration runs before and after one that adds another purpose (`private-key` of
+ *   `WalletManagement`, developed in parallel); its rollback removes only `wallet-seed`.
  * - `encrypted_secret_slot`: a `passphrase` slot belongs to no passkey and carries its key derivation (`kdf`, public
  *   parameters only); a `passkey-prf` slot carries none. At most one `passphrase` slot per secret.
  *
@@ -23,9 +25,8 @@ export class PasswordWallet1798750000000 implements MigrationInterface {
     await queryRunner.query(requireRoleSql(API_ROLE));
     await queryRunner.query(`ALTER TABLE "wallet_account" ADD COLUMN "seed_protection" text NOT NULL DEFAULT 'prf'
       CONSTRAINT "CHK_wallet_account_seed_protection" CHECK ("seed_protection" IN ('prf', 'password'))`);
-    await queryRunner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT "encrypted_secret_purpose_check"`);
-    await queryRunner.query(`ALTER TABLE "encrypted_secret" ADD CONSTRAINT "CHK_encrypted_secret_purpose"
-      CHECK ("purpose" IN ('imported-seed', 'wallet-seed'))`);
+    const purposes = await allowedPurposes(queryRunner);
+    await replacePurposeCheck(queryRunner, purposes.includes(WALLET_SEED) ? purposes : [...purposes, WALLET_SEED]);
     await queryRunner.query(
       `CREATE UNIQUE INDEX "UQ_encrypted_secret_wallet_seed" ON "encrypted_secret" ("wallet_account_id")
        WHERE "purpose" = 'wallet-seed'`,
@@ -54,9 +55,52 @@ export class PasswordWallet1798750000000 implements MigrationInterface {
       `ALTER TABLE "encrypted_secret_slot" DROP CONSTRAINT IF EXISTS "CHK_encrypted_secret_slot_kdf"`,
     );
     await queryRunner.query(`DROP INDEX IF EXISTS "UQ_encrypted_secret_wallet_seed"`);
-    await queryRunner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT IF EXISTS "CHK_encrypted_secret_purpose"`);
-    await queryRunner.query(`ALTER TABLE "encrypted_secret" ADD CONSTRAINT "encrypted_secret_purpose_check"
-      CHECK ("purpose" IN ('imported-seed'))`);
+    const purposes = await allowedPurposes(queryRunner);
+    await replacePurposeCheck(
+      queryRunner,
+      purposes.filter((purpose) => purpose !== WALLET_SEED),
+    );
     await queryRunner.query(`ALTER TABLE "wallet_account" DROP COLUMN IF EXISTS "seed_protection"`);
   }
+}
+
+const WALLET_SEED = 'wallet-seed';
+/** The name of the purpose check before this migration (Postgres named the inline check of `EncryptedSecret`). */
+const FIRST_CHECK_NAME = 'encrypted_secret_purpose_check';
+/** The name of the purpose check once a migration widened it (this one, or `WalletManagement` of a parallel branch). */
+const CHECK_NAME = 'CHK_encrypted_secret_purpose';
+
+/**
+ * The purposes the check of `encrypted_secret.purpose` allows now, in its order. Another migration developed in
+ * parallel (`WalletManagement`, purpose `private-key`) widens the same check and may have run before or after this one,
+ * so this migration adds and removes only its own purpose and keeps every other one.
+ */
+async function allowedPurposes(queryRunner: QueryRunner): Promise<string[]> {
+  const rows: { definition: string }[] = await queryRunner.query(
+    `SELECT pg_get_constraintdef("oid") AS "definition" FROM pg_constraint
+      WHERE "conrelid" = '"encrypted_secret"'::regclass AND "contype" = 'c' AND "conname" IN ($1, $2)
+      ORDER BY "conname"`,
+    [CHECK_NAME, FIRST_CHECK_NAME],
+  );
+  const purposes: string[] = [];
+  for (const { definition } of rows) {
+    for (const [, purpose] of definition.matchAll(/'([a-z-]+)'::text/g)) {
+      if (!purposes.includes(purpose)) {
+        purposes.push(purpose);
+      }
+    }
+  }
+  return purposes;
+}
+
+/**
+ * Replaces the purpose check, under either name, by one that allows exactly `purposes`. The first name comes back only
+ * when the check is the one before this migration again (`imported-seed` alone), so a rollback restores that schema.
+ */
+async function replacePurposeCheck(queryRunner: QueryRunner, purposes: string[]): Promise<void> {
+  const name = purposes.length === 1 && purposes[0] === 'imported-seed' ? FIRST_CHECK_NAME : CHECK_NAME;
+  const list = purposes.map((purpose) => `'${purpose}'`).join(', ');
+  await queryRunner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT IF EXISTS "${FIRST_CHECK_NAME}"`);
+  await queryRunner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT IF EXISTS "${CHECK_NAME}"`);
+  await queryRunner.query(`ALTER TABLE "encrypted_secret" ADD CONSTRAINT "${name}" CHECK ("purpose" IN (${list}))`);
 }
