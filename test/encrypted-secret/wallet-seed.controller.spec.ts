@@ -109,8 +109,11 @@ describe('wallet-seed routes over HTTP', () => {
     slots: [passphraseSlot()],
     ...overrides,
   });
+  const entry = (slotBody: unknown = passphraseSlot()) => [
+    { secretId: '00000000-0000-4000-8000-0000000000d1', slot: slotBody },
+  ];
   const change = (overrides: Record<string, unknown> = {}) => ({
-    slot: passphraseSlot(),
+    slots: entry(),
     challengeId: '00000000-0000-4000-8000-0000000000aa',
     response: { id: 'Y3JlZGVudGlhbA', response: { clientDataJSON: 'e30' } },
     ...overrides,
@@ -165,7 +168,9 @@ describe('wallet-seed routes over HTTP', () => {
     expect(calls[2].slice(2)).toEqual([SESSION_KEY, CLIENT, 'https://wallet.example']);
     expect(calls[3][2]).toBe(SESSION_KEY);
     expect(calls[3][3]).toMatchObject({
-      slot: { kind: 'passphrase', kdf: passphraseSlot().kdf },
+      slots: [
+        { secretId: '00000000-0000-4000-8000-0000000000d1', slot: { kind: 'passphrase', kdf: passphraseSlot().kdf } },
+      ],
       challengeId: change().challengeId,
     });
   });
@@ -173,7 +178,7 @@ describe('wallet-seed routes over HTTP', () => {
   it('refuses wrong JSON types with 400 BadRequest', async () => {
     await start(true);
     expect(await call('POST', '', seed({ slots: 'x' }))).toMatchObject({ status: 400, code: 'BadRequest' });
-    expect(await call('POST', '/password', change({ slot: 'x' }))).toMatchObject({ status: 400, code: 'BadRequest' });
+    expect(await call('POST', '/password', change({ slots: 'x' }))).toMatchObject({ status: 400, code: 'BadRequest' });
     expect(await call('POST', '/password', change({ challengeId: 7 }))).toMatchObject({
       status: 400,
       code: 'BadRequest',
@@ -193,8 +198,8 @@ describe('wallet-seed routes over HTTP', () => {
       ['', seed({ payload: payload({ ciphertext: phrase }) })],
       ['', seed({ password: 'correct horse battery staple' })],
       ['', { ...seed(), privateKey: '11'.repeat(32) }],
-      ['/password', change({ slot: passphraseSlot({ passphrase: 'hunter2' }) })],
-      ['/password', change({ slot: passphraseSlot({ wrappedKey: 'ab'.repeat(32) }) })],
+      ['/password', change({ slots: entry(passphraseSlot({ passphrase: 'hunter2' })) })],
+      ['/password', change({ slots: entry(passphraseSlot({ wrappedKey: 'ab'.repeat(32) })) })],
       ['/password', change({ newPassword: 'x' })],
     ] as const) {
       expect(await call('POST', path, body)).toMatchObject({ status: 400, code: 'PlaintextSecretRefused' });

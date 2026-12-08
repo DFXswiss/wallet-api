@@ -1075,14 +1075,20 @@ another value answers 400 `SeedProtectionInvalid`. The response is unchanged.
 - `POST /v1/wallet/seed/password/begin`: the step-up of a password change. 200 with WebAuthn request options for the
   account's active passkeys (`userVerification: "required"`) and a `challengeId`, bound to the account and the session
   (counted like revoke challenges, per session and per client and network of the account, under their own purpose).
-- `POST /v1/wallet/seed/password`: `{ slot: PassphraseSlot, challengeId, response }`, where `response` is the
-  assertion of an active passkey of the account on that challenge, without PRF results. The new slot (new id and salt,
-  the same data key wrapped under the new password) is checked first; then the assertion is checked and used up (400
-  `ChallengeInvalid`, 400 `PrfResultsRefused`, 404 `PasskeyCredentialNotFound`, 401 `PasskeyCredentialRevoked`); then
-  the slot replaces the old passphrase slot in one transaction, and the payload is not touched. 200 with the new slot.
-  This service cannot check that the new slot wraps the same data key, and a wrong one leaves the seed unopenable, so
-  a session token alone (12 hours) is not enough: a fresh passkey assertion is, as for a passkey revocation. A lost
-  password cannot be recovered: there is no reset.
+- `POST /v1/wallet/seed/password`: `{ slots: [{ secretId, slot: PassphraseSlot }], challengeId, response }`, where
+  `response` is the assertion of an active passkey of the account on that challenge, without PRF results. `slots`
+  holds one new passphrase slot (new id and salt, the same data key wrapped under the new password) for every secret of
+  the account that has a passphrase slot, the wallet seed and every import with one, and for no other secret: 1 to 21
+  entries, distinct secret ids and slot ids. The slots are checked first; then the assertion is checked and used up
+  (400 `ChallengeInvalid`, 400 `PrfResultsRefused`, 404 `PasskeyCredentialNotFound`, 401 `PasskeyCredentialRevoked`);
+  then all passphrase slots are replaced in one transaction, under the account's lock, and no payload is touched. A
+  request that does not name exactly those secrets changes nothing and answers 409 `PassphraseSlotsMismatch`, so no
+  secret stays under the old password (the device reads them with `GET /v1/wallet/seed` and
+  `GET /v1/wallet/imported-seeds`). 200 with `{ slots: [{ secretId, slot }] }`. This service cannot check that a new
+  slot wraps the same data key, and a wrong one leaves its secret unopenable, so a session token alone (12 hours) is not
+  enough: a fresh passkey assertion is, as for a passkey revocation. A lost password cannot be recovered: there is no
+  reset. A passphrase slot of an import is replaced only this way (the slot routes of the imports answer 409
+  `SlotExists` for a second one and 409 `LastSlot` for its only slot).
 
 `PassphraseSlot`: `{ v: 1, id, kind: "passphrase", kdf, nonce, wrappedKey }` with `credentialId` absent or null (answered
 as null), and `kdf` exactly `{ name: "argon2id", version: 19, memoryKiB, iterations, parallelism: 1, salt }`:
@@ -1110,8 +1116,8 @@ Each wallet account may send 30 reads and 10 writes per hour to one instance (a 
 one answers 429 `WalletSeedRateLimited` with `Retry-After`, before any database access.
 
 Errors: 400 `BadRequest` (a top-level field of the wrong JSON type), 400 `EncryptedSecretInvalid`, 400
-`KdfParametersTooWeak`, 400 `PlaintextSecretRefused`, 403 `WalletFeatureDisabled`, 404 `WalletSeedNotFound` (password
-change without a stored seed), 409 `SeedProtectionMismatch` (a seed for a `prf` account), 409 `WalletSeedExists`, 409
+`KdfParametersTooWeak`, 400 `PlaintextSecretRefused`, 403 `WalletFeatureDisabled`, 409 `PassphraseSlotsMismatch` (a
+password change that does not name exactly the secrets with a passphrase slot), 409 `SeedProtectionMismatch` (a seed for a `prf` account), 409 `WalletSeedExists`, 409
 `EncryptedSecretIdTaken` (the seed id or the slot id exists already, in any account), 429 `WalletSeedRateLimited`.
 The step-up adds: on `password/begin` 404 `PasskeyCredentialNotFound` (the account has no active passkey), 429
 `ChallengeRateLimited` (its limits, below the limits table of the passkey begins), and 503 `ChallengeLockBusy` with `Retry-After: 2` (the

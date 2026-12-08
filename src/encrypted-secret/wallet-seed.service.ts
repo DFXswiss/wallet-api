@@ -12,6 +12,7 @@ import {
   parseSlots,
 } from './encrypted-secret.format';
 import { EncryptedSecretStore, SecretRefusal, StoredSecret, StoredSlot } from './encrypted-secret.store';
+import { MAX_IMPORTED_SEEDS_PER_ACCOUNT } from './imported-seed.service';
 
 const PURPOSE = 'wallet-seed';
 
@@ -25,8 +26,8 @@ function refused(refusal: SecretRefusal): never {
     case 'id-taken':
       throw walletError(409, 'EncryptedSecretIdTaken');
     default:
-      // 'not-found': the account has no wallet seed.
-      throw walletError(404, 'WalletSeedNotFound');
+      // 'passphrase-mismatch': the password change does not name exactly the secrets with a passphrase slot.
+      throw walletError(409, 'PassphraseSlotsMismatch');
   }
 }
 
@@ -36,6 +37,31 @@ function passphraseSlot(slot: ParsedSlot): ParsedSlot {
     throw walletError(400, 'EncryptedSecretInvalid');
   }
   return slot;
+}
+
+/** The wallet seed and every import of an account: the most secrets with a passphrase slot. */
+export const MAX_PASSWORD_CHANGE_SLOTS = MAX_IMPORTED_SEEDS_PER_ACCOUNT + 1;
+
+/**
+ * `slots` of a password change: 1 to {@link MAX_PASSWORD_CHANGE_SLOTS} entries `{ secretId, slot }` with distinct
+ * secret ids and distinct slot ids, each slot a `passphrase` slot; 400 `EncryptedSecretInvalid` (or 400
+ * `KdfParametersTooWeak`) otherwise.
+ */
+function parsePasswordChange(raw: unknown): { secretId: string; slot: ParsedSlot }[] {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_PASSWORD_CHANGE_SLOTS) {
+    throw walletError(400, 'EncryptedSecretInvalid');
+  }
+  const entries = raw.map((entry: unknown) => {
+    const { secretId, slot } = (entry ?? {}) as { secretId?: unknown; slot?: unknown };
+    return { secretId: parseSecretId(secretId), slot: passphraseSlot(parseSlot(slot, ALL_SLOT_KINDS)) };
+  });
+  if (
+    new Set(entries.map((entry) => entry.secretId)).size !== entries.length ||
+    new Set(entries.map((entry) => entry.slot.id)).size !== entries.length
+  ) {
+    throw walletError(400, 'EncryptedSecretInvalid');
+  }
+  return entries;
 }
 
 export type WalletSeedState = { seedProtection: SeedProtection; walletSeed: StoredSecret | null };
@@ -48,7 +74,8 @@ export type WalletSeedState = { seedProtection: SeedProtection; walletSeed: Stor
  * password, the derived key, the data key, or the seed, and contains no code that could open what it stores.
  *
  * One wallet seed per account, and only for an account registered with seed protection `password`. Its payload is
- * never replaced: a password change replaces the passphrase slot only (the same data key, wrapped anew). This service
+ * never replaced: a password change replaces the passphrase slots only (the same data keys, wrapped anew), of the wallet
+ * seed and of every import that has one, in one request, so no secret stays under the old password. This service
  * cannot check that a new slot wraps the same data key, and a wrong one would leave the seed unopenable, so a password
  * change needs a fresh step-up assertion of a passkey of the account in the same session, not only the session token.
  */
@@ -94,13 +121,19 @@ export class WalletSeedService {
   }
 
   /**
-   * `{ slot, challengeId, response }`: the new passphrase slot is checked first, so a malformed one never uses up the
-   * assertion; then the step-up assertion is checked and used; then the slot replaces the old one.
+   * `{ slots: [{ secretId, slot }], challengeId, response }`: one new passphrase slot for every secret of the account
+   * that has one (the wallet seed and the imports). The slots are checked first, so a malformed one never uses up the
+   * assertion; then the step-up assertion is checked and used; then all slots are replaced in one transaction, or none
+   * when the request does not name exactly those secrets (409 `PassphraseSlotsMismatch`).
    */
-  async changePassword(walletAccountId: string, sessionKey: string, body: unknown): Promise<StoredSlot> {
-    const slot = passphraseSlot(parseSlot((body as { slot?: unknown } | null | undefined)?.slot, ALL_SLOT_KINDS));
+  async changePassword(
+    walletAccountId: string,
+    sessionKey: string,
+    body: unknown,
+  ): Promise<{ slots: { secretId: string; slot: StoredSlot }[] }> {
+    const entries = parsePasswordChange((body as { slots?: unknown } | null | undefined)?.slots);
     await this.passkeys.verifyStepUp(walletAccountId, sessionKey, body);
-    const stored = await this.store.replacePassphraseSlot(walletAccountId, PURPOSE, slot);
-    return typeof stored === 'string' ? refused(stored) : stored;
+    const stored = await this.store.replacePassphraseSlots(walletAccountId, entries);
+    return typeof stored === 'string' ? refused(stored) : { slots: stored };
   }
 }

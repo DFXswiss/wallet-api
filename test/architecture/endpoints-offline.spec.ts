@@ -569,14 +569,26 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/seed/password',
       session: true,
       json: {
-        slot: {
-          v: 1,
-          id: '00000000-0000-4000-8000-00000000e002',
-          kind: 'passphrase',
-          kdf: { name: 'argon2id', version: 19, memoryKiB: 65536, iterations: 3, parallelism: 1, salt: 'A'.repeat(22) },
-          nonce: 'AAAAAAAAAAAAAAAA',
-          wrappedKey: 'A'.repeat(64),
-        },
+        slots: [
+          {
+            secretId: '00000000-0000-4000-8000-00000000d001',
+            slot: {
+              v: 1,
+              id: '00000000-0000-4000-8000-00000000e002',
+              kind: 'passphrase',
+              kdf: {
+                name: 'argon2id',
+                version: 19,
+                memoryKiB: 65536,
+                iterations: 3,
+                parallelism: 1,
+                salt: 'A'.repeat(22),
+              },
+              nonce: 'AAAAAAAAAAAAAAAA',
+              wrappedKey: 'A'.repeat(64),
+            },
+          },
+        ],
       },
     },
 

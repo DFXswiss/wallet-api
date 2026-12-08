@@ -6,7 +6,7 @@ import { API_ROLE } from '../../src/database/database-roles';
 import { parsePayload, parseSlot, ALL_SLOT_KINDS } from '../../src/encrypted-secret/encrypted-secret.format';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
 import { ImportedSeedService } from '../../src/encrypted-secret/imported-seed.service';
-import { WalletSeedService } from '../../src/encrypted-secret/wallet-seed.service';
+import { MAX_PASSWORD_CHANGE_SLOTS, WalletSeedService } from '../../src/encrypted-secret/wallet-seed.service';
 import { PasswordWallet1798750000000 } from '../../src/migrations/1798750000000-PasswordWallet';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { b64, failure, kdf, passphraseSlot, payload, slot, uuid } from './fixtures';
@@ -87,9 +87,11 @@ describe('the password wallet in the database', () => {
     credential = row.id;
   });
 
-  /** A password change with the step-up `challengeId` (the stub passes `ok` only). */
-  const change = (account: string, slotBody: unknown, challengeId = 'ok') =>
-    seeds.changePassword(account, 'session-key', { slot: slotBody, challengeId, response: {} });
+  /** A password change of `entries` with the step-up `challengeId` (the stub passes `ok` only). */
+  const change = (account: string, entries: unknown, challengeId = 'ok') =>
+    seeds.changePassword(account, 'session-key', { slots: entries, challengeId, response: {} });
+  /** The entry of the wallet seed `d1` with its new slot. */
+  const seedEntry = (slotBody: unknown, secretId = uuid('d', 1)) => [{ secretId, slot: slotBody }];
 
   const body = (n: number, overrides: Record<string, unknown> = {}) => ({
     id: uuid('d', n),
@@ -194,38 +196,99 @@ describe('the password wallet in the database', () => {
         kdf: kdf({ memoryKiB: 131072, iterations: 4, salt: b64(32, 8) }),
         wrappedKey: b64(48, 9),
       });
-      const changed = await change(PASSWORD, next);
+      const { slots } = await change(PASSWORD, seedEntry(next));
       expect(stepUps).toEqual([[PASSWORD, 'session-key', 'ok']]);
-      expect(changed).toMatchObject({ id: uuid('f', 1), kind: 'passphrase', credentialId: null, kdf: next.kdf });
+      expect(slots).toHaveLength(1);
+      expect(slots[0].secretId).toBe(uuid('d', 1));
+      expect(slots[0].slot).toMatchObject({ id: uuid('f', 1), kind: 'passphrase', credentialId: null, kdf: next.kdf });
       const { walletSeed } = await seeds.get(PASSWORD);
       expect(walletSeed?.payload).toEqual(stored.payload);
-      expect(walletSeed?.slots).toEqual([changed]);
+      expect(walletSeed?.slots).toEqual([slots[0].slot]);
       expect(walletSeed!.updatedAt >= stored.updatedAt).toBe(true);
       // The other account's seed is untouched.
       expect((await seeds.get(OTHER_PASSWORD)).walletSeed?.slots.map((entry) => entry.id)).toEqual([uuid('e', 2)]);
     });
 
-    it('refuses without a stored seed, a passkey slot, a weak or taken slot', async () => {
-      expect(await failure(change(PASSWORD, passphraseSlot()))).toBe('404 WalletSeedNotFound');
-      expect(await failure(change(PRF, passphraseSlot()))).toBe('404 WalletSeedNotFound');
+    it('re-wraps the wallet seed and every import with a passphrase slot together, or nothing', async () => {
       await seeds.create(PASSWORD, body(1));
-      expect(await failure(change(PASSWORD, slot({ id: uuid('f', 2) })))).toBe('400 EncryptedSecretInvalid');
-      expect(await failure(change(PASSWORD, passphraseSlot({ kdf: kdf({ memoryKiB: 1024 }) })))).toBe(
-        '400 KdfParametersTooWeak',
-      );
-      expect(await failure(change(PASSWORD, passphraseSlot({ id: uuid('e', 1) })))).toBe('409 EncryptedSecretIdTaken');
+      // An import with a passkey slot and a passphrase slot, and one with a passkey slot only.
+      await imports.create(PASSWORD, {
+        id: uuid('a', 1),
+        payload: payload(),
+        slots: [slot({ id: uuid('b', 1) }), passphraseSlot({ id: uuid('b', 2) })],
+      });
+      await imports.create(PASSWORD, { id: uuid('a', 3), payload: payload(), slots: [slot({ id: uuid('b', 3) })] });
+      await seeds.create(OTHER_PASSWORD, body(2));
+      const seedSlot = passphraseSlot({ id: uuid('f', 1), kdf: kdf({ salt: b64(16, 21) }) });
+      const importSlot = passphraseSlot({ id: uuid('f', 2), kdf: kdf({ salt: b64(16, 22) }) });
+      const slotIds = async () =>
+        (await owner.query(`SELECT "id" FROM "encrypted_secret_slot" WHERE "kind" = 'passphrase' ORDER BY "id"`)).map(
+          (row: { id: string }) => row.id,
+        );
+      const before = await slotIds();
+      // The wallet seed alone would leave the import under the old password.
+      for (const entries of [
+        seedEntry(seedSlot),
+        [...seedEntry(seedSlot), { secretId: uuid('a', 3), slot: importSlot }],
+        [
+          ...seedEntry(seedSlot),
+          { secretId: uuid('a', 1), slot: importSlot },
+          { secretId: uuid('d', 2), slot: passphraseSlot({ id: uuid('f', 3) }) },
+        ],
+        [{ secretId: uuid('a', 1), slot: importSlot }],
+      ]) {
+        expect(await failure(change(PASSWORD, entries))).toBe('409 PassphraseSlotsMismatch');
+      }
+      expect(await slotIds()).toEqual(before);
+      const { slots } = await change(PASSWORD, [{ secretId: uuid('a', 1), slot: importSlot }, ...seedEntry(seedSlot)]);
+      expect(slots.map((entry) => [entry.secretId, entry.slot.id])).toEqual([
+        [uuid('a', 1), uuid('f', 2)],
+        [uuid('d', 1), uuid('f', 1)],
+      ]);
+      // The import keeps its passkey slot; only the passphrase slots changed.
+      const [first] = (await imports.list(PASSWORD)).items;
+      expect(first.slots.map((entry) => entry.id).sort()).toEqual([uuid('b', 1), uuid('f', 2)]);
+      expect((await seeds.get(PASSWORD)).walletSeed?.slots.map((entry) => entry.id)).toEqual([uuid('f', 1)]);
+      expect((await seeds.get(OTHER_PASSWORD)).walletSeed?.slots.map((entry) => entry.id)).toEqual([uuid('e', 2)]);
+    });
+
+    it('refuses an account without passphrase slots, and malformed, weak, duplicate or taken slots', async () => {
+      expect(await failure(change(PASSWORD, seedEntry(passphraseSlot())))).toBe('409 PassphraseSlotsMismatch');
+      expect(await failure(change(PRF, seedEntry(passphraseSlot())))).toBe('409 PassphraseSlotsMismatch');
+      await seeds.create(PASSWORD, body(1));
+      const many = Array.from({ length: MAX_PASSWORD_CHANGE_SLOTS + 1 }, (_, n) => ({
+        secretId: uuid('9', n),
+        slot: passphraseSlot({ id: uuid('8', n) }),
+      }));
+      for (const [entries, answer] of [
+        [seedEntry(slot({ id: uuid('f', 2) })), '400 EncryptedSecretInvalid'],
+        [seedEntry(passphraseSlot({ kdf: kdf({ memoryKiB: 1024 }) })), '400 KdfParametersTooWeak'],
+        [seedEntry(passphraseSlot(), 'x'), '400 EncryptedSecretInvalid'],
+        [[null], '400 EncryptedSecretInvalid'],
+        [[], '400 EncryptedSecretInvalid'],
+        ['x', '400 EncryptedSecretInvalid'],
+        [many, '400 EncryptedSecretInvalid'],
+        [
+          [...seedEntry(passphraseSlot()), ...seedEntry(passphraseSlot({ id: uuid('f', 5) }))],
+          '400 EncryptedSecretInvalid',
+        ],
+        [[...seedEntry(passphraseSlot()), ...seedEntry(passphraseSlot(), uuid('a', 1))], '400 EncryptedSecretInvalid'],
+        [seedEntry(passphraseSlot({ id: uuid('e', 1) })), '409 EncryptedSecretIdTaken'],
+      ] as const) {
+        expect(await failure(change(PASSWORD, entries))).toBe(answer);
+      }
       expect((await seeds.get(PASSWORD)).walletSeed?.slots.map((entry) => entry.id)).toEqual([uuid('e', 1)]);
     });
 
-    it('needs the step-up assertion, and checks the new slot before it uses the assertion up', async () => {
+    it('needs the step-up assertion, and checks the new slots before it uses the assertion up', async () => {
       await seeds.create(PASSWORD, body(1));
       stepUps.length = 0;
       // A session token alone changes nothing.
-      expect(await failure(change(PASSWORD, passphraseSlot({ id: uuid('f', 4) }), 'missing'))).toBe(
+      expect(await failure(change(PASSWORD, seedEntry(passphraseSlot({ id: uuid('f', 4) })), 'missing'))).toBe(
         '400 ChallengeInvalid',
       );
       // A malformed slot, or no body at all, is refused before the assertion is looked at.
-      expect(await failure(change(PASSWORD, passphraseSlot({ kdf: kdf({ iterations: 2 }) })))).toBe(
+      expect(await failure(change(PASSWORD, seedEntry(passphraseSlot({ kdf: kdf({ iterations: 2 }) }))))).toBe(
         '400 KdfParametersTooWeak',
       );
       expect(await failure(seeds.changePassword(PASSWORD, 'session-key', undefined))).toBe(
@@ -260,11 +323,11 @@ describe('the password wallet in the database', () => {
           ),
       } as unknown as DataSource);
       const taken = parseSlot(passphraseSlot({ id: uuid('e', 2) }), ALL_SLOT_KINDS);
-      expect(await blind.replacePassphraseSlot(PASSWORD, 'wallet-seed', taken)).toBe('id-taken');
+      expect(await blind.replacePassphraseSlots(PASSWORD, [{ secretId: uuid('d', 1), slot: taken }])).toBe('id-taken');
       // A slot the table refuses (a passphrase slot without its key derivation) is no refusal of the store.
       const broken = { ...parseSlot(passphraseSlot({ id: uuid('f', 3) }), ALL_SLOT_KINDS), kdf: null };
       await expect(
-        new EncryptedSecretStore(api).replacePassphraseSlot(PASSWORD, 'wallet-seed', broken),
+        new EncryptedSecretStore(api).replacePassphraseSlots(PASSWORD, [{ secretId: uuid('d', 1), slot: broken }]),
       ).rejects.toThrow(/CHK_encrypted_secret_slot_kdf/);
       expect((await seeds.get(PASSWORD)).walletSeed?.slots.map((entry) => entry.id)).toEqual([uuid('e', 1)]);
     });

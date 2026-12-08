@@ -6,9 +6,14 @@ import { ClientKeyService } from '../common/client-key.service';
 import { walletError } from '../common/wallet-error';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { retryWhenBusy } from '../passkey/passkey.controller';
-import { ImportedSeedResponseDto, ImportedSeedSlotDto } from './imported-seed.dto';
+import { ImportedSeedResponseDto } from './imported-seed.dto';
 import { assertNoPlaintextSecret } from './plaintext-secret';
-import { WalletSeedPasswordRequestDto, WalletSeedRequestDto, WalletSeedStateDto } from './wallet-seed.dto';
+import {
+  PasswordChangeResultDto,
+  WalletSeedPasswordRequestDto,
+  WalletSeedRequestDto,
+  WalletSeedStateDto,
+} from './wallet-seed.dto';
 import { WalletSeedLimiter } from './wallet-seed-limiter';
 import { WalletSeedService } from './wallet-seed.service';
 
@@ -78,7 +83,7 @@ export class WalletSeedController {
 
   @Post('password')
   @HttpCode(200)
-  @ApiOkResponse({ type: ImportedSeedSlotDto })
+  @ApiOkResponse({ type: PasswordChangeResultDto })
   changePassword(
     @Req() request: AuthenticatedRequest,
     @Body() dto: WalletSeedPasswordRequestDto,

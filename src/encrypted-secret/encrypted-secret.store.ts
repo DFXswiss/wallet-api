@@ -45,7 +45,9 @@ export type SecretRefusal =
   | 'last-slot'
   | 'payment-pending'
   /** A wallet seed for an account whose seed protection is not `password`. */
-  | 'protection-mismatch';
+  | 'protection-mismatch'
+  /** A password change that does not name exactly the account's secrets with a passphrase slot. */
+  | 'passphrase-mismatch';
 
 const UNIQUE_VIOLATION = '23505';
 
@@ -431,39 +433,60 @@ export class EncryptedSecretStore {
   }
 
   /**
-   * Replaces the `passphrase` slot of the account's one secret of `purpose` (a password change: the same data key,
-   * wrapped under the new password) in one transaction; the payload is never touched. `not-found` when the account has
-   * no such secret; `id-taken` when the new slot id exists anywhere.
+   * A password change (the same data keys, wrapped under the new password): replaces the `passphrase` slot of every
+   * secret of the account that has one (the wallet seed and the imports) in one transaction; no payload is touched.
+   * `entries` must name exactly those secrets, else `passphrase-mismatch` and nothing changes, so no secret is left
+   * under the old password. Under the account's advisory lock and a row lock of each of its secrets, so no secret
+   * gets or loses a passphrase slot meanwhile. `id-taken` when a new slot id exists anywhere.
    */
-  async replacePassphraseSlot(
+  async replacePassphraseSlots(
     walletAccountId: string,
-    purpose: EncryptedSecretPurpose,
-    slot: ParsedSlot,
-  ): Promise<StoredSlot | SecretRefusal> {
+    entries: { secretId: string; slot: ParsedSlot }[],
+  ): Promise<{ secretId: string; slot: StoredSlot }[] | SecretRefusal> {
     try {
       return await this.dataSource.transaction(async (manager) => {
-        const [secret]: { id: string }[] = await manager.query(
-          `SELECT "id" FROM "encrypted_secret" WHERE "wallet_account_id" = $1 AND "purpose" = $2 FOR UPDATE`,
-          [walletAccountId, purpose],
+        await manager.query(`SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text))`, [
+          ENCRYPTED_SECRET_ADVISORY_LOCK,
+          walletAccountId,
+        ]);
+        await manager.query(`SELECT "id" FROM "encrypted_secret" WHERE "wallet_account_id" = $1 FOR UPDATE`, [
+          walletAccountId,
+        ]);
+        const protectedSecrets: { id: string }[] = await manager.query(
+          `SELECT DISTINCT s."id" FROM "encrypted_secret" s
+           JOIN "encrypted_secret_slot" k ON k."encrypted_secret_id" = s."id" AND k."kind" = 'passphrase'
+           WHERE s."wallet_account_id" = $1`,
+          [walletAccountId],
         );
-        if (!secret) {
-          return 'not-found';
+        const named = new Set(entries.map((entry) => entry.secretId));
+        if (protectedSecrets.length !== named.size || protectedSecrets.some((secret) => !named.has(secret.id))) {
+          return 'passphrase-mismatch';
         }
-        if (await this.idsTaken(manager, undefined, [slot])) {
+        if (
+          await this.idsTaken(
+            manager,
+            undefined,
+            entries.map((entry) => entry.slot),
+          )
+        ) {
           return 'id-taken';
         }
+        const ids = entries.map((entry) => entry.secretId);
         await manager.query(
-          `DELETE FROM "encrypted_secret_slot" WHERE "encrypted_secret_id" = $1 AND "kind" = 'passphrase'`,
-          [secret.id],
+          `DELETE FROM "encrypted_secret_slot" WHERE "encrypted_secret_id" = ANY($1::uuid[]) AND "kind" = 'passphrase'`,
+          [ids],
         );
-        await this.insertSlot(manager, secret.id, slot, new Map());
-        await manager.query(`UPDATE "encrypted_secret" SET "updated_at" = now() WHERE "id" = $1`, [secret.id]);
-        const [row]: SlotRow[] = await manager.query(
+        for (const entry of entries) {
+          await this.insertSlot(manager, entry.secretId, entry.slot, new Map());
+        }
+        await manager.query(`UPDATE "encrypted_secret" SET "updated_at" = now() WHERE "id" = ANY($1::uuid[])`, [ids]);
+        const rows: SlotRow[] = await manager.query(
           `SELECT ${SLOT_COLUMNS} FROM "encrypted_secret_slot" s
-           LEFT JOIN "passkey_credential" c ON c."id" = s."credential_id" WHERE s."id" = $1`,
-          [slot.id],
+           LEFT JOIN "passkey_credential" c ON c."id" = s."credential_id" WHERE s."id" = ANY($1::uuid[])`,
+          [entries.map((entry) => entry.slot.id)],
         );
-        return slotView(row);
+        const views = new Map(rows.map((row) => [row.id, slotView(row)]));
+        return entries.map((entry) => ({ secretId: entry.secretId, slot: views.get(entry.slot.id) as StoredSlot }));
       });
     } catch (error) {
       if (isUniqueViolation(error)) {

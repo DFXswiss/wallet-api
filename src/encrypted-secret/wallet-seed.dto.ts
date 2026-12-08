@@ -1,8 +1,13 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsObject, IsString } from 'class-validator';
+import { IsArray, IsObject, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import { SEED_PROTECTIONS } from '../entities/wallet-account.entity';
-import { ImportedSeedRequestDto, ImportedSeedResponseDto, ImportedSeedSlotRequestDto } from './imported-seed.dto';
+import {
+  ImportedSeedRequestDto,
+  ImportedSeedResponseDto,
+  ImportedSeedSlotDto,
+  ImportedSeedSlotRequestDto,
+} from './imported-seed.dto';
 
 // The wallet seed has the format of an imported seed (README, section "Password wallet") with exactly one slot, of kind
 // `passphrase`. The decorators check only JSON type and presence (400 `BadRequest`); WalletSeedService checks shape,
@@ -10,10 +15,21 @@ import { ImportedSeedRequestDto, ImportedSeedResponseDto, ImportedSeedSlotReques
 
 export class WalletSeedRequestDto extends ImportedSeedRequestDto {}
 
-export class WalletSeedPasswordRequestDto {
-  @ApiProperty({ type: ImportedSeedSlotRequestDto, description: 'The new passphrase slot.' })
-  @IsObject()
+export class PasswordChangeSlotDto {
+  @ApiProperty({ format: 'uuid', description: 'The wallet seed or an import of the account with a passphrase slot.' })
+  secretId: string;
+
+  @ApiProperty({ type: ImportedSeedSlotRequestDto, description: 'Its new passphrase slot.' })
   slot: ImportedSeedSlotRequestDto;
+}
+
+export class WalletSeedPasswordRequestDto {
+  @ApiProperty({
+    type: [PasswordChangeSlotDto],
+    description: 'One new passphrase slot for every secret of the account that has one, and no other.',
+  })
+  @IsArray()
+  slots: PasswordChangeSlotDto[];
 
   @ApiPropertyOptional({ description: 'The challenge of `POST /v1/wallet/seed/password/begin`.' })
   @IsAbsentOr()
@@ -27,6 +43,19 @@ export class WalletSeedPasswordRequestDto {
   @IsAbsentOr()
   @IsObject()
   response?: Record<string, unknown>;
+}
+
+export class PasswordChangeResultSlotDto {
+  @ApiProperty({ format: 'uuid' })
+  secretId: string;
+
+  @ApiProperty({ type: ImportedSeedSlotDto })
+  slot: ImportedSeedSlotDto;
+}
+
+export class PasswordChangeResultDto {
+  @ApiProperty({ type: [PasswordChangeResultSlotDto] })
+  slots: PasswordChangeResultSlotDto[];
 }
 
 export class WalletSeedStateDto {
