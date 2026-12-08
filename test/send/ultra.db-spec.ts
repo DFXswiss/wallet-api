@@ -443,5 +443,43 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       jest.spyOn(send, 'countLive').mockResolvedValueOnce(0);
       expect(await code(ultra.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000' })))).toBe('PrepareRateLimited');
     });
+
+    it('releases an Ultra prepared payment with the cancel of the Bitcoin routes, like a single-key one', async () => {
+      await owner.query(`DELETE FROM "bitcoin_prepared_payment" WHERE "psbt" = 'x'`);
+      const cancel = new BitcoinSendService(config('loc'), send, { waitMs: 50, pollMs: 10 });
+      const prepared = await ultra.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000' }));
+      const reserved = (await owner.query(`SELECT 1 FROM "btc_utxo"`)).length;
+      const signed = cosign(cosign(prepared.psbt, a), c);
+      await expect(cancel.cancel(ACCOUNT, REGTEST, prepared.preparedId)).resolves.toBeUndefined();
+      // Released: no longer live, its signatures are of no use, and its input is free for the next prepare.
+      const [row] = await owner.query(
+        `SELECT "expires_at" <= now() AS "released", "multisig_descriptor_id" FROM "bitcoin_prepared_payment"
+         WHERE "id" = $1`,
+        [prepared.preparedId],
+      );
+      expect(row).toEqual({ released: true, multisig_descriptor_id: id });
+      expect(await code(ultra.combine(ACCOUNT, REGTEST, { preparedId: prepared.preparedId, psbts: [signed] }))).toBe(
+        'PrepareExpired',
+      );
+      expect(await code(ultra.submit(ACCOUNT, REGTEST, { preparedId: prepared.preparedId, psbt: signed }))).toBe(
+        'PrepareExpired',
+      );
+      const again = await ultra.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000' }));
+      expect(again.inputs).toEqual(prepared.inputs);
+      expect(reserved).toBeGreaterThan(0);
+      // A repeat answers the same; another account's cancel does not find it.
+      await expect(cancel.cancel(ACCOUNT, REGTEST, prepared.preparedId)).resolves.toBeUndefined();
+      expect(await code(cancel.cancel(OTHER, REGTEST, again.preparedId))).toBe('PrepareNotFound');
+      // A submitted Ultra payment is never released.
+      await ultra.submit(ACCOUNT, REGTEST, { preparedId: again.preparedId, psbt: cosign(cosign(again.psbt, b), c) });
+      expect(await code(cancel.cancel(ACCOUNT, REGTEST, again.preparedId))).toBe('PrepareAlreadySubmitted');
+      // A submitted one still combines after its expiry (for example to look at its signatures again).
+      await owner.query(`UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() - interval '1 minute' WHERE "id" = $1`, [
+        again.preparedId,
+      ]);
+      await expect(
+        ultra.combine(ACCOUNT, REGTEST, { preparedId: again.preparedId, psbts: [cosign(again.psbt, a)] }),
+      ).resolves.toMatchObject({ signatures: [1] });
+    });
   });
 });

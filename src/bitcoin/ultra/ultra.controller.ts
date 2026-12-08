@@ -28,6 +28,7 @@ import {
   UltraSubmitRequestDto,
 } from './ultra.dto';
 import { UltraService } from './ultra.service';
+import { UltraSignatureLimiter } from './ultra-signature-limiter';
 
 const BlockchainParam = () =>
   ApiParam({
@@ -61,6 +62,7 @@ export class UltraController {
     private readonly ultra: UltraService,
     private readonly accounts: AccountLimiter,
     private readonly prepares: PrepareLimiter,
+    private readonly signatures: UltraSignatureLimiter,
   ) {}
 
   /** Registers the public descriptor of a 2-of-3 account; the sync service derives and watches its addresses. */
@@ -116,6 +118,7 @@ export class UltraController {
     @Param('blockchain') blockchain: string,
     @Body() dto: UltraCombineRequestDto,
   ): Promise<UltraCombineResponseDto> {
+    this.signatures.take(request.walletAccountId as string);
     return this.ultra.combine(request.walletAccountId as string, blockchain, dto);
   }
 
@@ -130,6 +133,7 @@ export class UltraController {
     @Body() dto: UltraSubmitRequestDto,
     @Res({ passthrough: true }) response: Response,
   ): Promise<BitcoinSubmitResponseDto> {
+    this.signatures.take(request.walletAccountId as string);
     let result: SubmitResult;
     try {
       result = await this.ultra.submit(request.walletAccountId as string, blockchain, dto);

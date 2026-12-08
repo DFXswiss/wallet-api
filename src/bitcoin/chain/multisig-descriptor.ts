@@ -80,6 +80,11 @@ function parseKey(expression: string, mainnet: boolean): MultisigKey {
   if (key.depth !== BIP48_KEY_DEPTH) {
     throw new Error('descriptor key is not at the depth of a BIP-48 account key');
   }
+  // The key itself must be the script type 2h child its origin names: a 1h (P2SH-P2WSH) key under a 2h origin would
+  // derive the same addresses here but be signed by a device for another script type.
+  if (key.index !== HARDENED + BIP48_SCRIPT_TYPE_P2WSH) {
+    throw new Error('descriptor key is not the BIP-48 P2WSH (2h) account key');
+  }
   return {
     fingerprint: fingerprint.toLowerCase(),
     account: Number(account),

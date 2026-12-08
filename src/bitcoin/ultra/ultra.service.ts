@@ -355,8 +355,8 @@ export class UltraService {
 
   /**
    * Combines partially signed PSBTs of the prepared payment `preparedId` and verifies every signature. 404
-   * `PrepareNotFound`, 400 `PsbtCountInvalid`, 400 `TransactionInvalid`, 422 `TransactionMismatch` (a PSBT of another
-   * transaction), 422 `SignatureInvalid`.
+   * `PrepareNotFound`, 400 `PsbtCountInvalid`, 410 `PrepareExpired` (expired or cancelled, not submitted), 400
+   * `TransactionInvalid`, 422 `TransactionMismatch` (a PSBT of another transaction), 422 `SignatureInvalid`.
    */
   async combine(
     walletAccountId: string,
@@ -367,6 +367,11 @@ export class UltraService {
     const record = await this.findPrepared(walletAccountId, blockchain, dto.preparedId);
     if (!Array.isArray(dto.psbts) || dto.psbts.length === 0 || dto.psbts.length > MAX_COMBINE_PSBTS) {
       throw walletError(400, 'PsbtCountInvalid');
+    }
+    // Expired, or released by `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel`: its inputs are free
+    // again, so its signatures are of no use (submit answers the same).
+    if (!record.live && !record.submittedAt) {
+      throw walletError(410, 'PrepareExpired');
     }
     const { psbt, signatures, complete } = combineMultisigPsbts(record.psbt, record.txid, dto.psbts);
     return { psbt, signatures, complete };

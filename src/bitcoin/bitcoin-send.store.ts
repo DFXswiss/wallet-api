@@ -317,6 +317,28 @@ export class SpendTransaction {
   }
 
   /**
+   * Releases the account's prepared payment that was never submitted: its `expires_at` becomes the start of this
+   * transaction, so its inputs are no longer reserved ({@link spendableOutputs}), it no longer counts as live
+   * ({@link countLive}) and a submit of it answers 410 `PrepareExpired`. An expired one stays as it is. Answers
+   * `missing` when the account has no such prepared payment on this blockchain, `submitted` when it was submitted (it
+   * stays as it is), and `released` otherwise.
+   */
+  async releasePrepared(id: string, walletAccountId: string): Promise<'released' | 'submitted' | 'missing'> {
+    const locked = await this.lockPrepared(id, walletAccountId);
+    if (!locked) {
+      return 'missing';
+    }
+    if (locked.submittedAt) {
+      return 'submitted';
+    }
+    await this.runner.query(
+      `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() WHERE "id" = $1 AND "expires_at" > now()`,
+      [id],
+    );
+    return 'released';
+  }
+
+  /**
    * Queues the signed transaction, marks the prepared payment submitted, and wakes the broadcaster: the notification
    * is delivered when this transaction commits. A row of another prepared payment with the same txid does not stop it.
    * Answers false, and changes nothing, when the prepared payment has a row already.

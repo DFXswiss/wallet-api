@@ -5,6 +5,10 @@ import { AccountLimiter } from '../../src/bitcoin/account-limiter';
 import { PrepareLimiter } from '../../src/bitcoin/prepare-limiter';
 import { UltraController } from '../../src/bitcoin/ultra/ultra.controller';
 import { UltraService } from '../../src/bitcoin/ultra/ultra.service';
+import {
+  ULTRA_SIGNATURE_REQUESTS_PER_WINDOW,
+  UltraSignatureLimiter,
+} from '../../src/bitcoin/ultra/ultra-signature-limiter';
 import { walletError } from '../../src/common/wallet-error';
 
 type Method = 'registerDescriptor' | 'account' | 'prepare' | 'combine' | 'submit';
@@ -12,10 +16,12 @@ type Method = 'registerDescriptor' | 'account' | 'prepare' | 'combine' | 'submit
 function setup(service: Partial<Record<Method, jest.Mock>>) {
   const accounts = { take: jest.fn() };
   const prepares = { take: jest.fn() };
+  const signatures = new UltraSignatureLimiter();
   const controller = new UltraController(
     service as unknown as UltraService,
     accounts as unknown as AccountLimiter,
     prepares as unknown as PrepareLimiter,
+    signatures,
   );
   const headers: Record<string, string> = {};
   const response = {
@@ -30,6 +36,7 @@ function setup(service: Partial<Record<Method, jest.Mock>>) {
     controller,
     accounts,
     prepares,
+    signatures,
     headers,
     response: response as typeof response & Response,
     request: { walletAccountId: 'acc' } as AuthenticatedRequest,
@@ -50,6 +57,35 @@ describe('UltraController', () => {
       complete: false,
     });
     expect(combine).toHaveBeenCalledWith('acc', 'BitcoinRegtest', { preparedId: 'p', psbts: [] });
+  });
+
+  it('shares one budget of combine and submit per account, taken before the service runs', async () => {
+    const combine = jest.fn(async () => ({ complete: false }));
+    const submit = jest.fn(async () => ({ httpStatus: 200, body: {} }));
+    const { controller, request, response } = setup({ combine, submit });
+    for (let call = 0; call < ULTRA_SIGNATURE_REQUESTS_PER_WINDOW / 2; call++) {
+      await controller.combine(request, 'BitcoinRegtest', { preparedId: 'p', psbts: [] });
+      await controller.submit(request, 'BitcoinRegtest', { preparedId: 'p', psbt: 'x' }, response);
+    }
+    for (const run of [
+      () => controller.combine(request, 'BitcoinRegtest', { preparedId: 'p', psbts: [] }),
+      () => controller.submit(request, 'BitcoinRegtest', { preparedId: 'p', psbt: 'x' }, response),
+    ]) {
+      let refusal: unknown;
+      try {
+        await run();
+      } catch (error) {
+        refusal = error;
+      }
+      expect((refusal as HttpException).getResponse()).toMatchObject({ statusCode: 429, code: 'SignatureRateLimited' });
+    }
+    expect(combine).toHaveBeenCalledTimes(ULTRA_SIGNATURE_REQUESTS_PER_WINDOW / 2);
+    expect(submit).toHaveBeenCalledTimes(ULTRA_SIGNATURE_REQUESTS_PER_WINDOW / 2);
+    // Another account has its own budget.
+    await controller.combine({ walletAccountId: 'other' } as AuthenticatedRequest, 'BitcoinRegtest', {
+      preparedId: 'p',
+      psbts: [],
+    });
   });
 
   it('takes the prepare budget, then answers the service', async () => {

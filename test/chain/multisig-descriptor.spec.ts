@@ -153,6 +153,17 @@ describe('DFX Ultra descriptor (2-of-3 P2WSH)', () => {
         REGTEST,
       ),
     ).toThrow('depth of a BIP-48 account key');
+    // A script type 1h (P2SH-P2WSH) account key under a 2h origin: right depth, wrong child.
+    const nested = HDKey.fromMasterSeed(Buffer.alloc(32, 1), { private: 0x04358394, public: 0x043587cf }).derive(
+      "m/48'/1'/0'/1'",
+    );
+    expect(nested.depth).toBe(4);
+    expect(() =>
+      parseMultisigDescriptor(
+        wsh('2', `[${a.fingerprint}/48h/1h/0h/2h]${nested.publicExtendedKey}/<0;1>/*`, key(b), key(c)),
+        REGTEST,
+      ),
+    ).toThrow('BIP-48 P2WSH (2h) account key');
   });
 
   it('tells a multisig descriptor from a single-key one', () => {

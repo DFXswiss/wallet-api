@@ -198,6 +198,55 @@ describe('DFX Ultra PSBT', () => {
     ).toBe('SignatureInvalid');
   });
 
+  it('takes a final witness only in its exact shape, and at most three distinct signatures per input', () => {
+    const unsigned = payment();
+    const signed = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(cosign(cosign(unsigned.psbt, a), b), 'base64')));
+    const [[, first], [, second]] = signed.getInput(0).partialSig ?? [];
+    const script = ultraAddress(0, 0).witnessScript;
+    const otherScript = ultraAddress(0, 1).witnessScript;
+    const withWitness = (witness: Uint8Array[]) => {
+      const tx = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(unsigned.psbt, 'base64')));
+      tx.updateInput(0, { finalScriptWitness: witness }, true);
+      return Buffer.from(tx.toPSBT()).toString('base64');
+    };
+    const empty = new Uint8Array(0);
+    for (const witness of [
+      [empty, first, second, otherScript], // another witness script
+      [empty, first, second, second, script], // three signatures
+      [empty, script], // no signature
+      [new Uint8Array([1]), first, script], // no empty first item
+      [empty, first, Uint8Array.from([...script, 0x00])], // a longer script
+    ]) {
+      expect(code(() => combineMultisigPsbts(unsigned.storedPsbt, unsigned.txid, [withWitness(witness)]))).toBe(
+        'TransactionInvalid',
+      );
+    }
+    // One signature in the exact shape counts.
+    expect(combineMultisigPsbts(unsigned.storedPsbt, unsigned.txid, [withWitness([empty, first, script])])).toMatchObject(
+      { signatures: [1, 0] },
+    );
+    // More than three distinct signatures offered for one input: refused before any is verified.
+    const crowded = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(unsigned.psbt, 'base64')));
+    const keys = witnessScriptKeys(script);
+    crowded.updateInput(
+      0,
+      {
+        partialSig: [
+          [keys[0], first],
+          [keys[1], second],
+          [keys[2], first],
+          [stranger.account.deriveChild(0).deriveChild(0).publicKey as Uint8Array, second],
+        ],
+      },
+      true,
+    );
+    expect(
+      code(() =>
+        combineMultisigPsbts(unsigned.storedPsbt, unsigned.txid, [Buffer.from(crowded.toPSBT()).toString('base64')]),
+      ),
+    ).toBe('TransactionInvalid');
+  });
+
   it.each([
     ['no string', 42],
     ['no base64', 'not base64!'],

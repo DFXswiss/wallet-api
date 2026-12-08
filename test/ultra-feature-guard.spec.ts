@@ -7,6 +7,7 @@ import { BitcoinFamilyGuard } from '../src/bitcoin/bitcoin-family.guard';
 import { PrepareLimiter } from '../src/bitcoin/prepare-limiter';
 import { UltraController } from '../src/bitcoin/ultra/ultra.controller';
 import { UltraService } from '../src/bitcoin/ultra/ultra.service';
+import { UltraSignatureLimiter } from '../src/bitcoin/ultra/ultra-signature-limiter';
 import { walletError } from '../src/common/wallet-error';
 import { WalletExceptionFilter } from '../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../src/config/wallet-families';
@@ -53,6 +54,7 @@ describe.each<[string, WalletFamilies, boolean, string | null]>([
         { provide: UltraService, useValue: service },
         AccountLimiter,
         PrepareLimiter,
+        UltraSignatureLimiter,
         SessionGuard,
         BitcoinFamilyGuard,
         WalletFeatureGuard,

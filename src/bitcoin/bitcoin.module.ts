@@ -15,6 +15,7 @@ import { PrepareLimiter } from './prepare-limiter';
 import { UltraController } from './ultra/ultra.controller';
 import { UltraService } from './ultra/ultra.service';
 import { UltraStore } from './ultra/ultra.store';
+import { UltraSignatureLimiter } from './ultra/ultra-signature-limiter';
 
 @Module({
   imports: [AuthModule, WalletConfigModule, ChainModule],
@@ -24,6 +25,7 @@ import { UltraStore } from './ultra/ultra.store';
     BitcoinSendStore,
     UltraService,
     UltraStore,
+    UltraSignatureLimiter,
     WalletFeatureGuard,
     AccountLimiter,
     BalanceHistoryLimiter,

@@ -427,6 +427,30 @@ export class BitcoinSendService {
   }
 
   /**
+   * Releases a prepared payment the account will not submit (the user cancelled its review): its inputs are free for
+   * the next prepare at once instead of after {@link PREPARE_TTL_MS}, it leaves the cap of live prepares, and a submit
+   * of it answers 410 `PrepareExpired`. Repeating it, or releasing an expired one, answers the same. 404
+   * `PrepareNotFound` when the account has no such prepared payment on this blockchain (also another account's), 409
+   * `PrepareAlreadySubmitted` once it was submitted: a submitted payment is never released. Under the locks prepare and
+   * submit take (account, then blockchain), so it cannot release a payment while it is being queued.
+   */
+  async cancel(walletAccountId: string, blockchain: string, prepareId: string): Promise<void> {
+    chainNetwork(this.environment, blockchain);
+    if (!UUID_PATTERN.test(prepareId)) {
+      throw walletError(404, 'PrepareNotFound');
+    }
+    const outcome = await this.store.underSpendLock(blockchain, walletAccountId, (spend) =>
+      spend.releasePrepared(prepareId, walletAccountId),
+    );
+    if (outcome === 'missing') {
+      throw walletError(404, 'PrepareNotFound');
+    }
+    if (outcome === 'submitted') {
+      throw walletError(409, 'PrepareAlreadySubmitted');
+    }
+  }
+
+  /**
    * Checks the signed transaction against the prepared payment and queues it for the broadcaster (one database
    * transaction, under the spend lock). Then waits up to {@link DEFAULT_SUBMIT_TIMING} on the database for the
    * broadcaster's first result: 200 `broadcast` (or `confirmed`), 202 `queued`, 422 `BroadcastRejected`, 502
@@ -487,9 +511,9 @@ export class BitcoinSendService {
       throw walletError(410, 'PrepareExpired');
     }
     // Under the account's lock too, in the order prepare takes them (account, then blockchain): deleting an imported seed
-    // holds that lock while it checks for live payments, so this submit is either queued before that check, or it runs
-    // after the delete and judges its prepare by the time it got the lock (`live` reads `clock_timestamp()`): the delete
-    // passed only for an expired prepare, which stays expired.
+    // and `cancel` hold that lock while they release unsubmitted prepares, so this submit is either queued before them
+    // (then the delete is refused and the cancel answers 409), or it runs after them and judges its prepare by the time
+    // it got the lock (`live` reads `clock_timestamp()`): a released prepare expired at their start and stays expired.
     const queued = await this.store.underSpendLock(blockchain, walletAccountId, async (spend) => {
       const locked = await spend.lockPrepared(record.id, walletAccountId);
       if (!locked || locked.submittedAt) {
