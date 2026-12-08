@@ -11,6 +11,7 @@ import { BitcoinSendStore } from './bitcoin-send.store';
 import { BitcoinController } from './bitcoin.controller';
 import { ChainModule } from './chain/chain.module';
 import { PrepareLimiter } from './prepare-limiter';
+import { SubmitLimiter } from './submit-limiter';
 
 @Module({
   imports: [AuthModule, WalletConfigModule, ChainModule],
@@ -21,6 +22,7 @@ import { PrepareLimiter } from './prepare-limiter';
     AccountLimiter,
     BalanceHistoryLimiter,
     PrepareLimiter,
+    SubmitLimiter,
     BitcoinFamilyGuard,
   ],
 })

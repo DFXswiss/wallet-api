@@ -14,6 +14,7 @@ import {
   NewOutgoing,
   NewPrepared,
   OUTGOING_CHANNEL,
+  SpendTransaction,
 } from '../../src/bitcoin/bitcoin-send.store';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
@@ -396,6 +397,102 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     );
     await store.sweepExpired();
     expect(await owner.query('SELECT * FROM "bitcoin_prepared_payment"')).toEqual([]);
+  });
+
+  it('keeps a submitted prepare past retention, so its outbox row keeps its prepare id', async () => {
+    const [submitted, abandoned] = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => [
+      await tx.insertPrepared(prepared()),
+      await tx.insertPrepared(prepared({ txid: txid('8') })),
+    ]);
+    await store.underSpendLock(REGTEST, null, (tx) => tx.queue(outgoing({ prepareId: submitted.id })));
+    await owner.query(
+      `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() - make_interval(secs => $1::double precision / 1000 + 1)`,
+      [PREPARE_RETENTION_MS],
+    );
+    await store.sweepExpired();
+    await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.sweepExpired());
+    expect((await owner.query('SELECT "id" FROM "bitcoin_prepared_payment"')).map((r: { id: string }) => r.id)).toEqual(
+      [submitted.id],
+    );
+    expect(abandoned.id).not.toBe(submitted.id);
+    await expect(store.outgoingOfPrepare(REGTEST, submitted.id, ACCOUNT)).resolves.toMatchObject({
+      prepareId: submitted.id,
+    });
+    await expect(store.findPrepared(submitted.id, ACCOUNT, REGTEST)).resolves.toMatchObject({ live: false });
+    // The kept submitted rows stay out of the index the sweep and the reads of live prepares use.
+    const [index] = await owner.query(
+      `SELECT "indexdef" FROM pg_indexes WHERE "indexname" = 'IDX_bitcoin_prepared_payment_unsubmitted_expires'`,
+    );
+    expect(index.indexdef).toMatch(/\(expires_at\) WHERE \(submitted_at IS NULL\)$/);
+  });
+
+  it('ends an unsubmitted live prepare once, and never a submitted or expired one', async () => {
+    const [live, submitted, expired] = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => [
+      await tx.insertPrepared(prepared()),
+      await tx.insertPrepared(prepared({ txid: txid('8') })),
+      await tx.insertPrepared(prepared({ txid: txid('7'), ttlMs: -1 })),
+    ]);
+    await store.underSpendLock(REGTEST, null, (tx) => tx.queue(outgoing({ prepareId: submitted.id, txid: txid('8') })));
+    const ended = await store.underSpendLock(REGTEST, null, async (tx) => [
+      await tx.endPrepared(live.id),
+      await tx.endPrepared(live.id),
+      await tx.endPrepared(submitted.id),
+      await tx.endPrepared(expired.id),
+    ]);
+    expect(ended).toEqual([true, false, false, false]);
+    await expect(store.findPrepared(live.id, ACCOUNT, REGTEST)).resolves.toMatchObject({ live: false });
+    await expect(store.findPrepared(submitted.id, ACCOUNT, REGTEST)).resolves.toMatchObject({ live: true });
+    await expect(store.countLive(ACCOUNT)).resolves.toBe(0);
+  });
+
+  it('shows an ended prepare as not live to a transaction that began before it was ended', async () => {
+    const live = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared()));
+    // A submit's transaction begins first, then another request ends the prepare and commits.
+    const early = api.createQueryRunner();
+    await early.startTransaction();
+    try {
+      await early.query('SELECT now()');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await expect(store.underSpendLock(REGTEST, null, (tx) => tx.endPrepared(live.id))).resolves.toBe(true);
+      // The early transaction reads the row only now: by the clock of its statement the prepare is over.
+      const seen = await new SpendTransaction(early.manager, REGTEST).lockPrepared(live.id, ACCOUNT);
+      expect(seen).toMatchObject({ id: live.id, live: false, submittedAt: null });
+    } finally {
+      await early.rollbackTransaction();
+      await early.release();
+    }
+  });
+
+  it('reads the unresolved payment: the oldest queued row of the account and blockchain', async () => {
+    await expect(store.unresolvedOfAccount(ACCOUNT, REGTEST)).resolves.toBeUndefined();
+    const [first, second, other] = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => [
+      await tx.insertPrepared(prepared()),
+      await tx.insertPrepared(prepared({ txid: txid('8') })),
+      await tx.insertPrepared(prepared({ txid: txid('7'), walletAccountId: OTHER })),
+    ]);
+    await store.underSpendLock(REGTEST, null, async (tx) => {
+      await tx.queue(outgoing({ prepareId: first.id }));
+      await tx.queue(outgoing({ prepareId: second.id, txid: txid('8') }));
+      await tx.queue(outgoing({ prepareId: other.id, txid: txid('7'), walletAccountId: OTHER }));
+    });
+    await owner.query(
+      `UPDATE "btc_outgoing_transaction" SET "created_at" = now() - interval '1 minute' WHERE "prepare_id" = $1`,
+      [first.id],
+    );
+    await expect(store.unresolvedOfAccount(ACCOUNT, REGTEST)).resolves.toMatchObject({ prepareId: first.id });
+    await expect(store.unresolvedOfAccount(ACCOUNT, 'BitcoinTestnet4')).resolves.toBeUndefined();
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast' WHERE "prepare_id" = $1`, [
+      first.id,
+    ]);
+    await expect(store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.unresolved(ACCOUNT))).resolves.toMatchObject({
+      prepareId: second.id,
+      status: 'queued',
+    });
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected' WHERE "prepare_id" = $1`, [
+      second.id,
+    ]);
+    await expect(store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.unresolved(ACCOUNT))).resolves.toBeUndefined();
+    await expect(store.unresolvedOfAccount(OTHER, REGTEST)).resolves.toMatchObject({ prepareId: other.id });
   });
 
   it('queues a transaction once, marks the payment submitted, and notifies the sync service on commit', async () => {
