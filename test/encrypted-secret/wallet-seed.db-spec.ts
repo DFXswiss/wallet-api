@@ -444,13 +444,24 @@ describe('the password wallet in the database', () => {
               : `CHECK ((purpose = ANY (ARRAY[${purposes.map((purpose) => `'${purpose}'::text`).join(', ')}])))`,
         },
       ];
-      // The purpose check `WalletManagement` (1798810000000, purpose `private-key`) leaves after its up and its down.
-      const setCheck = async (name: string, purposes: string[]) => {
-        await owner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT IF EXISTS "encrypted_secret_purpose_check"`);
-        await owner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT IF EXISTS "CHK_encrypted_secret_purpose"`);
+      /**
+       * What `WalletManagement` (1798810000000, developed in parallel) does to the check: it reads the one purpose check
+       * there is, under either name, and adds (`up`) or removes (`down`) only `private-key`; the check keeps its first
+       * name only while `imported-seed` alone is left.
+       */
+      const walletManagement = async (step: 'up' | 'down') => {
+        const [{ name, definition }] = await purposeChecks();
+        const current = [...(definition as string).matchAll(/'([^']*)'/g)].map((match) => match[1]);
+        const others = current.filter((purpose) => purpose !== 'private-key');
+        const next = step === 'up' ? [...others, 'private-key'] : others;
+        const nextName =
+          next.length === 1 && next[0] === 'imported-seed'
+            ? 'encrypted_secret_purpose_check'
+            : 'CHK_encrypted_secret_purpose';
+        await owner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT "${name}"`);
         await owner.query(
-          `ALTER TABLE "encrypted_secret" ADD CONSTRAINT "${name}"
-            CHECK ("purpose" IN (${purposes.map((purpose) => `'${purpose}'`).join(', ')}))`,
+          `ALTER TABLE "encrypted_secret" ADD CONSTRAINT "${nextName}"
+            CHECK ("purpose" IN (${next.map((purpose) => `'${purpose}'`).join(', ')}))`,
         );
       };
       try {
@@ -458,23 +469,36 @@ describe('the password wallet in the database', () => {
         await migration.down(runner);
         expect(await purposeChecks()).toEqual(check('encrypted_secret_purpose_check', ['imported-seed']));
 
-        // WalletManagement first, then this migration: `private-key` stays, and the rollback removes only `wallet-seed`.
-        await setCheck('CHK_encrypted_secret_purpose', ['imported-seed', 'wallet-seed', 'private-key']);
+        // WalletManagement first, then this migration; rolled back in the reverse order.
+        await walletManagement('up');
+        expect(await purposeChecks()).toEqual(check('CHK_encrypted_secret_purpose', ['imported-seed', 'private-key']));
         await migration.up(runner);
         expect(await purposeChecks()).toEqual(
-          check('CHK_encrypted_secret_purpose', ['imported-seed', 'wallet-seed', 'private-key']),
+          check('CHK_encrypted_secret_purpose', ['imported-seed', 'private-key', 'wallet-seed']),
         );
         await migration.down(runner);
         expect(await purposeChecks()).toEqual(check('CHK_encrypted_secret_purpose', ['imported-seed', 'private-key']));
-        await setCheck('encrypted_secret_purpose_check', ['imported-seed']);
+        await walletManagement('down');
+        expect(await purposeChecks()).toEqual(check('encrypted_secret_purpose_check', ['imported-seed']));
 
-        // This migration first, then WalletManagement (its up replaces either name by the three purposes).
+        // This migration first, then WalletManagement; rolled back in the reverse order.
         await migration.up(runner);
         expect(await purposeChecks()).toEqual(check('CHK_encrypted_secret_purpose', ['imported-seed', 'wallet-seed']));
-        await setCheck('CHK_encrypted_secret_purpose', ['imported-seed', 'wallet-seed', 'private-key']);
+        await walletManagement('up');
+        expect(await purposeChecks()).toEqual(
+          check('CHK_encrypted_secret_purpose', ['imported-seed', 'wallet-seed', 'private-key']),
+        );
+        await walletManagement('down');
+        expect(await purposeChecks()).toEqual(check('CHK_encrypted_secret_purpose', ['imported-seed', 'wallet-seed']));
+        await migration.down(runner);
+        expect(await purposeChecks()).toEqual(check('encrypted_secret_purpose_check', ['imported-seed']));
+
+        // Rolled back out of order: this migration leaves `private-key` alone.
+        await migration.up(runner);
+        await walletManagement('up');
         await migration.down(runner);
         expect(await purposeChecks()).toEqual(check('CHK_encrypted_secret_purpose', ['imported-seed', 'private-key']));
-        await setCheck('encrypted_secret_purpose_check', ['imported-seed']);
+        await walletManagement('down');
         await migration.up(runner);
       } finally {
         await runner.release();

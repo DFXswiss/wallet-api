@@ -26,7 +26,7 @@ export class PasswordWallet1798750000000 implements MigrationInterface {
     await queryRunner.query(`ALTER TABLE "wallet_account" ADD COLUMN "seed_protection" text NOT NULL DEFAULT 'prf'
       CONSTRAINT "CHK_wallet_account_seed_protection" CHECK ("seed_protection" IN ('prf', 'password'))`);
     const purposes = await allowedPurposes(queryRunner);
-    await replacePurposeCheck(queryRunner, purposes.includes(WALLET_SEED) ? purposes : [...purposes, WALLET_SEED]);
+    await replacePurposeCheck(queryRunner, [...purposes.filter((purpose) => purpose !== WALLET_SEED), WALLET_SEED]);
     await queryRunner.query(
       `CREATE UNIQUE INDEX "UQ_encrypted_secret_wallet_seed" ON "encrypted_secret" ("wallet_account_id")
        WHERE "purpose" = 'wallet-seed'`,
@@ -82,15 +82,7 @@ async function allowedPurposes(queryRunner: QueryRunner): Promise<string[]> {
       ORDER BY "conname"`,
     [CHECK_NAME, FIRST_CHECK_NAME],
   );
-  const purposes: string[] = [];
-  for (const { definition } of rows) {
-    for (const [, purpose] of definition.matchAll(/'([a-z-]+)'::text/g)) {
-      if (!purposes.includes(purpose)) {
-        purposes.push(purpose);
-      }
-    }
-  }
-  return purposes;
+  return rows.flatMap(({ definition }) => [...definition.matchAll(/'([a-z-]+)'::text/g)].map(([, purpose]) => purpose));
 }
 
 /**
