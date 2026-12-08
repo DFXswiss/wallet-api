@@ -77,8 +77,9 @@ query opens a new connection, and the `database` job reports the outage on `/hea
 
 ## Configuration
 
-Environment variables only; nothing has a default that points at a server. Error messages name the variable, never its
-value.
+Environment variables, apart from the feature switches: those come from the environment file in
+`src/config/environments/` that `ENVIRONMENT` selects (CONTRIBUTING.md, "Feature configuration"). Nothing has a default
+that points at a server. Error messages name the variable, never its value.
 
 | Variable                    | Required | Meaning                                                                   |
 | --------------------------- | -------- | ------------------------------------------------------------------------- |

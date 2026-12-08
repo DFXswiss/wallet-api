@@ -1,10 +1,14 @@
 # Release of the image by hand
 
 `.github/workflows/wallet-api-prd.yml` builds `dfxswiss/wallet-api` on a push to `main` and promotes it to `latest`.
-This is the fallback for as long as GitHub Actions are switched off in this repository (they were switched off on
-2026-11-18 and run again on GitHub-hosted runners once an admin switches them on): a person with write access to
+This is the fallback for as long as the release workflows (`wallet-api-dev.yml`, `wallet-api-stg.yml`,
+`wallet-api-prd.yml`) are switched off in this repository (GitHub Actions were switched off on 2026-11-18; the checks
+of pull requests run again, the release workflows run again on GitHub-hosted runners once an admin switches them on):
+a person with write access to
 `dfxswiss/wallet-api` on Docker Hub publishes the image by hand with `scripts/release-image.sh`. The script does what
-the workflow does and checks the image before anything is published.
+the workflow does and checks the image before anything is published. This manual fallback is a deviation from the rule
+that deployments are fully automatic (CONTRIBUTING.md, "Branch flow and deployments: rule and today's deviation"); it
+ends once an admin switches the release workflows on again.
 
 ## What you need
 
@@ -76,7 +80,7 @@ docker buildx imagetools inspect dfxswiss/wallet-api@sha256:<digest> --format '{
 The tag `dfxswiss/wallet-api:<sha>` of that commit has the same digest
 (`docker buildx imagetools inspect dfxswiss/wallet-api:<sha>`).
 
-Once GitHub Actions run again, the workflow publishes as before and this is not needed.
+Once the release workflows run again, the workflow publishes as before and this is not needed.
 
 ## GitHub settings of the release workflows
 
@@ -149,14 +153,17 @@ or `develop` starts one:
    tag `latest`.
 5. Branch protection (Settings > Branches or rulesets) of `main`, `staging` and `develop` against direct pushes and
    force pushes: changes only through pull requests with at least one required approval, `develop` included. `staging`
-   is updated only by `staging-from-main.yml`, so its rule must let GitHub Actions push. The limit: a workflow run's
+   is today updated only by `staging-from-main.yml`, so its rule must let GitHub Actions push. This is a deviation
+   from the rule of the DFX development and release workflow (CONTRIBUTING.md, "Branch flow and deployments: rule and
+   today's deviation"): under the rule `staging` takes changes only through the release pull request from `develop`,
+   and its rule then lets no workflow push. Until then, the limit: a workflow run's
    `GITHUB_TOKEN` acts as the GitHub Actions app, whichever workflow it is, so a rule that lets `staging-from-main.yml`
    push lets every workflow run with `contents: write` push to `staging` as well, also a workflow that a person with
    write access adds on a branch of their own and starts with `workflow_dispatch`. GitHub offers no rule that allows
    one workflow file only. A push made with a run's `GITHUB_TOKEN` starts no `push` workflow, so such a push publishes
    `stg` only when a run with `actions: write` or a person with write access then dispatches `wallet-api-stg.yml` on
-   `staging` (as `staging-from-main.yml` does with `gh workflow run wallet-api-stg.yml --ref staging`; a person can do
-   the same by hand on the web or through the API). A `GITHUB_TOKEN` cannot push
+   `staging` (as `staging-from-main.yml` does with `gh workflow run wallet-api-stg.yml --ref staging`; a dispatch by a
+   person would be a manual step, which the rule of automatic deployments excludes). A `GITHUB_TOKEN` cannot push
    changes to workflow files (that needs the `workflows` permission, which it never has), so such a push cannot change
    the workflows that `staging` runs.
 6. Required: the image publish endpoint (`https://image-published.dfxserve.com/v1/image-published`) checks the claims
@@ -168,5 +175,7 @@ or `develop` starts one:
    `sub` becomes `repo:DFXswiss/wallet-api:environment:<environment>` instead of `repo:DFXswiss/wallet-api:ref:<ref>`:
    an endpoint still configured for the old `sub` refuses the tokens of the release jobs, so its configuration must be
    changed together with steps 1 and 2. This is a setting of the endpoint, not of GitHub.
-7. Required reviewers or a wait timer on `production` are optional. `main` itself only moves through the reviewed
-   release pull request (`main-from-develop.yml`, `release-pr-author.yml`) once step 5 is applied.
+7. No required reviewers and no wait timer on `production`, `staging` or `development`: a deployment runs without a
+   manual step or approval between the merge and the rollout (CONTRIBUTING.md, "Branch flow and deployments: rule and
+   today's deviation"). `main` itself only moves through the reviewed release pull request (`main-from-develop.yml`,
+   `release-pr-author.yml`) once step 5 is applied.
