@@ -35,7 +35,7 @@ Spark address and return destination checks and prices from its database. LNURL 
 through this service, which answers from its database; only the sync service contacts the LNURL servers (until step
 7b of docs/sync-migration-plan.md they are switched off). A pull
 request that moves the seed or the private key into this service is incomplete; the one exception is an imported seed
-as device-made ciphertext, section "Imported seeds: device-encrypted ciphertext only".
+or an imported private key as device-made ciphertext, section "Imported seeds: device-encrypted ciphertext only".
 
 ## Imported seeds: device-encrypted ciphertext only
 
@@ -44,7 +44,10 @@ stores it only as ciphertext made on the device, never in plaintext and never wi
 service can decrypt it. This is the rule for the imported seeds
 of measure M-03 part B (DFXswiss/intern `docs/systems/wallet/abgleich-endanwender-wallet-2026-12-04/massnahmen.md`),
 approved by the owner on 2026-12-07 ("alles vollständig und professionell umsetzen", including this rule change). The
-routes and the format are README.md, section "Imported seeds".
+routes and the format are README.md, section "Imported seeds". An imported private key (a `private-key` wallet of
+README.md, section "Wallets", from the owner's product requirements for the wallet, section 3: private keys and seeds
+are encrypted on the device, only encrypted secrets are stored centrally) falls under the same rule and format; only
+its public key arrives in plaintext.
 
 A pull request is incomplete when it lets a seed, a BIP-39 passphrase, a private key, a PRF output, a data key, or a key
 that wraps one reach this service in plaintext (in a request, a response, a log, the database, or a backup); when it
