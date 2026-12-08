@@ -200,7 +200,56 @@ function dfxReferences(row: DfxRow): { ref: ChainTxRef; amount: string | null; u
   return refs;
 }
 
-function dfxEntry(row: DfxRow, chain: ReadonlyMap<string, ChainTx>, used: Set<string>): MatchedEntry {
+/** Satoshis of a positive decimal coin amount with at most 8 fraction digits, else null. */
+function sats(amount: string | null): bigint | null {
+  const match = amount === null ? null : /^(\d+)(?:\.(\d{1,8}))?$/.exec(amount);
+  const value = match ? BigInt(match[1]) * SATS_PER_COIN + BigInt((match[2] ?? '').padEnd(8, '0')) : 0n;
+  return value > 0n ? value : null;
+}
+
+/**
+ * Payouts that reached the wallet before DFX named them. The wallet stores an incoming transaction within seconds, DFX
+ * names it in a later sync of the link; meanwhile an incoming chain transaction that no DFX transaction names, on the
+ * payout network, seen after the business transaction was created, with exactly its amount of the native coin, belongs
+ * to that buy, swap or referral (one being paid out or completed, the oldest first), so it is never counted twice.
+ */
+function unnamedPayouts(chain: ReadonlyMap<string, ChainTx>, rows: readonly DfxRow[]): Map<string, ChainTx> {
+  const named = new Set(rows.flatMap((row) => dfxReferences(row).map(({ ref }) => chainKey(ref.networkId, ref.txId))));
+  const payouts = new Map<string, ChainTx>();
+  const taken = new Set<string>();
+  const open = rows
+    .filter(
+      (row) =>
+        row.kind !== 'sell' &&
+        row.kind !== 'deposit' &&
+        row.outputTxId === null &&
+        row.outputAsset === NATIVE_SYMBOL &&
+        ['processing', 'completed'].includes(dfxState(row.state)),
+    )
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+  for (const row of open) {
+    const amount = sats(row.outputAmount);
+    for (const [key, tx] of chain) {
+      const fits =
+        tx.networkId === row.outputNetwork &&
+        tx.received - tx.sent === amount &&
+        (tx.blockTime ?? tx.seenAt) >= row.createdAt;
+      if (fits && !named.has(key) && !taken.has(key)) {
+        taken.add(key);
+        payouts.set(row.uid, tx);
+        break;
+      }
+    }
+  }
+  return payouts;
+}
+
+function dfxEntry(
+  row: DfxRow,
+  chain: ReadonlyMap<string, ChainTx>,
+  used: Set<string>,
+  payout: ChainTx | undefined,
+): MatchedEntry {
   const state = dfxState(row.state);
   const legs: AssetLeg[] = [];
   const fiatLegs: FiatLeg[] = [];
@@ -231,7 +280,11 @@ function dfxEntry(row: DfxRow, chain: ReadonlyMap<string, ChainTx>, used: Set<st
 
   const chainTransactions: HistoryChainTransaction[] = [];
   const fees: HistoryFee[] = [];
-  for (const reference of dfxReferences(row)) {
+  const references = dfxReferences(row);
+  if (payout !== undefined) {
+    references.push({ ref: { networkId: payout.networkId, txId: payout.txId }, amount: null, unit: null, out: false });
+  }
+  for (const reference of references) {
     const key = chainKey(reference.ref.networkId, reference.ref.txId);
     const tx = chain.get(key);
     if (chainTransactions.some((known) => chainKey(known.networkId, known.txId) === key)) {
@@ -370,7 +423,8 @@ function chainEntry(tx: ChainTx): MatchedEntry {
 export function matchHistory(chainTxs: readonly ChainTx[], dfxRows: readonly DfxRow[]): MatchedEntry[] {
   const chain = new Map(chainTxs.map((tx) => [chainKey(tx.networkId, tx.txId), tx]));
   const used = new Set<string>();
-  const entries = dfxRows.map((row) => dfxEntry(row, chain, used));
+  const payouts = unnamedPayouts(chain, dfxRows);
+  const entries = dfxRows.map((row) => dfxEntry(row, chain, used, payouts.get(row.uid)));
   for (const [key, tx] of chain) {
     if (!used.has(key)) {
       entries.push(chainEntry(tx));

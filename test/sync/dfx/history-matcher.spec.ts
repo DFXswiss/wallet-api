@@ -1,4 +1,5 @@
 import { coinAmount, dfxState, fingerprint, matchHistory } from '../../../src/sync/dfx/history-matcher';
+import type { DfxRow } from '../../../src/sync/dfx/dfx-parser';
 import { TXID, chainTx, dfxRow } from './fixtures';
 
 const T = (time: string) => new Date(`2026-12-01T${time}:00.000Z`);
@@ -184,6 +185,63 @@ describe('history matcher', () => {
       [dfxRow({ ...sell, uid: 'W2', kind: 'swap', outputAsset: 'ETH', outputNetwork: 'Ethereum', outputAmount: '2' })],
     );
     expect(unpaid.entry.legs).toEqual([{ assetId: 'Ethereum:ETH', amount: '2', direction: 'in' }]);
+  });
+
+  it('merges a payout that reached the wallet before DFX named it into its buy, and no other transaction', () => {
+    const buy = (uid: string, fields: Partial<DfxRow> = {}) =>
+      dfxRow({
+        uid,
+        kind: 'buy',
+        state: 'PayoutInProgress',
+        inputAmount: '1000',
+        inputAsset: 'CHF',
+        outputAmount: '0.1',
+        outputAsset: 'BTC',
+        outputNetwork: 'Bitcoin',
+        ...fields,
+      });
+    const entries = matchHistory(
+      [
+        // the payout of B2, still unconfirmed
+        chainTx({ txId: TXID(40), received: 10_000_000n, status: 'mempool', blockTime: null, seenAt: T('12:00') }),
+        // the same amount, but before every buy: a receive of its own
+        chainTx({ txId: TXID(41), received: 10_000_000n, blockTime: T('09:00') }),
+        // the amount of B3 on another network: a receive of its own
+        chainTx({ txId: TXID(43), networkId: 'BitcoinTestnet4', received: 100_000_000n, blockTime: T('13:00') }),
+        // the payout of B3
+        chainTx({ txId: TXID(42), received: 100_000_000n, blockTime: T('13:00') }),
+        // named by B5
+        chainTx({ txId: TXID(44), received: 10_000_000n, blockTime: T('14:00') }),
+      ],
+      [
+        buy('B3', { outputAmount: '1', createdAt: T('11:00') }),
+        buy('B2'),
+        // the amount of B2, but its payout went to the older B2, the other one is named and the third came before it
+        buy('B4', { createdAt: T('10:30') }),
+        buy('B5', { state: 'Completed', outputTxId: TXID(44) }),
+        // amounts that fit no chain transaction
+        buy('B6', { outputAmount: '0.123456789' }),
+        buy('B7', { outputAmount: '0' }),
+        buy('B8', { outputAmount: null }),
+      ],
+    );
+    const byId = new Map(entries.map((entry) => [entry.id, entry]));
+    const b2 = byId.get('d-B2')!;
+    expect(b2.entry.chainTxIds).toEqual([{ networkId: 'Bitcoin', txId: TXID(40) }]);
+    expect(b2.entry.legs).toEqual([{ assetId: 'Bitcoin:BTC', amount: '0.1', direction: 'in' }]);
+    expect(b2.detail.chainTransactions).toEqual([
+      expect.objectContaining({ txId: TXID(40), direction: 'in', amount: '0.1', synced: true, confirmed: false }),
+    ]);
+    expect(byId.get('d-B3')!.entry.chainTxIds).toEqual([{ networkId: 'Bitcoin', txId: TXID(42) }]);
+    expect(byId.get('d-B5')!.entry.chainTxIds).toEqual([{ networkId: 'Bitcoin', txId: TXID(44) }]);
+    for (const uid of ['B4', 'B6', 'B7', 'B8']) {
+      expect(byId.get(`d-${uid}`)!.entry.chainTxIds).toEqual([]);
+    }
+    const own = entries.filter((entry) => entry.dfxUid === null);
+    expect(own.map((entry) => [entry.kind, entry.entry.chainTxIds[0].txId])).toEqual([
+      ['receive', TXID(43)],
+      ['receive', TXID(41)],
+    ]);
   });
 
   it('shows a pending buy before any delivery, and an unassigned bank deposit on its own', () => {

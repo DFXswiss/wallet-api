@@ -1279,7 +1279,10 @@ Matching rules: a DFX business transaction names its chain transactions by netwo
 referral reward), and a crypto chargeback. Each named transaction that the wallet's own chain data holds becomes part of
 the DFX entry and gets no entry of its own; several DFX transactions paid out in one chain transaction each name it, and
 it is still counted once. Until DFX names the pay-in of a sell or a swap, its entry has no crypto `out` leg: the
-wallet's payment is a `send` of its own meanwhile, and a request that was never paid shows no coins leaving. The amounts of a DFX entry are the amounts of the business transaction; the wallet's own
+wallet's payment is a `send` of its own meanwhile, and a request that was never paid shows no coins leaving. A payout
+that reaches the wallet before DFX names it (a buy, swap, or referral reward being paid out or completed) is part of
+that entry as well: the incoming transaction on its network, seen after the business transaction was created, with
+exactly its amount, that no DFX transaction names (the oldest business transaction first). The amounts of a DFX entry are the amounts of the business transaction; the wallet's own
 amount and network fee of each named transaction are in the detail. A named transaction on a network the wallet does
 not sync is listed with `synced: false` and the amount DFX reported. Every other chain transaction of the wallet is an
 entry of its own: `receive`, `send` (the amount without the network fee), or `self` (only the fee left the wallet). The
