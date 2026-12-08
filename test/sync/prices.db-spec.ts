@@ -1,6 +1,8 @@
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { PriceStore } from '../../src/prices/price.store';
+import { PriceAccess, readPriceSyncConfig } from '../../src/sync/prices/price-config';
+import { priceJobs } from '../../src/sync/prices/prices.module';
 import { PriceWriter } from '../../src/sync/prices/price-writer';
 import { freshSchema, syncDatabase } from './support/database';
 
@@ -162,6 +164,50 @@ describe('price tables (step 4)', () => {
     } finally {
       await source.query(`DROP TRIGGER "refuse_13" ON "price_point"`);
       await source.query(`DROP FUNCTION "refuse_13"()`);
+      await db.close();
+    }
+  });
+
+  it('never empties a series, and fills one that a stop left behind from the source', async () => {
+    const db = syncDatabase();
+    try {
+      const writer = new PriceWriter(db);
+      const store = new PriceStore(source);
+      // Long after every point the tests above wrote; a step of 5 minutes starts here.
+      const now = 1_900_000_200;
+      const from = now - 86_400;
+      await writer.prune('usd', '1d', from, 900);
+      expect((await writer.series('usd', '1d')).map((point) => point.time)).toEqual([1_800_000_300]);
+
+      const config = readPriceSyncConfig({
+        WALLET_PRICE_URL: 'https://prices.example/simple',
+        WALLET_PRICE_HISTORY_URL: 'https://prices.example/chart?c={currency}&d={days}',
+        WALLET_PRICE_HOSTS: 'prices.example',
+      })!;
+      const source1d = Array.from({ length: 289 }, (_, index) => [(from + index * 300) * 1000, 100 + index]);
+      const client = {
+        getJson: jest.fn(async (_url: URL, _access: PriceAccess, _maxBytes: number) => ({ prices: source1d })),
+      };
+      const jobs = priceJobs(config, client, writer, () => now * 1000);
+      const history = jobs.find((job) => job.name === 'price-history-1d')!;
+
+      // The stale end keeps the current price out until the gap is filled.
+      await writer.saveQuotes([{ currency: 'usd', price: 7 }], new Date(now * 1000));
+      expect((await writer.series('usd', '1d')).map((point) => point.time)).toEqual([1_800_000_300]);
+
+      await history.run();
+      expect(client.getJson).toHaveBeenCalledTimes(3);
+      const filled = await store.series('usd', '1d');
+      expect(filled?.points).toHaveLength(288);
+      expect(filled?.points[0]).toEqual({ time: from, price: 100 });
+      expect(filled?.points[287]).toEqual({ time: now - 300, price: 387 });
+
+      await writer.saveQuotes([{ currency: 'usd', price: 7 }], new Date(now * 1000));
+      const extended = await writer.series('usd', '1d');
+      expect(extended[extended.length - 1]).toEqual({ time: now, price: 7 });
+      await history.run();
+      expect(client.getJson).toHaveBeenCalledTimes(3);
+    } finally {
       await db.close();
     }
   });

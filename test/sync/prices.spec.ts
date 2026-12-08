@@ -465,6 +465,7 @@ describe('PriceWriter', () => {
     await writer.prune('chf', '1m', T, 10_800);
     expect(db.calls[0].sql).toContain('"time" IS DISTINCT FROM (');
     expect(db.calls[0].sql).toContain('"time" >= to_timestamp($4 - $5)');
+    expect(db.calls[0].sql).toMatch(/AND "time" < \(SELECT max\("time"\) FROM "price_point"/);
     expect(db.calls[0].params).toEqual(['btc', 'chf', '1m', T, 10_800]);
   });
 });
@@ -484,6 +485,9 @@ describe('price series', () => {
     expect(headWrite(T + 299, T + 299, 300)).toEqual({ remove: null });
     expect(headWrite(T + 299, T + 300, 300)).toEqual({ remove: null });
     expect(headWrite(T + 10, T + 9, 300)).toBeNull();
+    // Up to three steps on it extends the series; further on the gap is left to the history job.
+    expect(headWrite(T, T + 3 * 300, 300)).toEqual({ remove: null });
+    expect(headWrite(T, T + 4 * 300, 300)).toBeNull();
   });
 
   it('keeps each period from its length back, and all of `all`', () => {
@@ -617,6 +621,7 @@ describe('price jobs', () => {
     await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 0 });
     expect(client.getJson).not.toHaveBeenCalled();
     expect(writer.addPoints).not.toHaveBeenCalled();
+    expect(writer.prune.mock.invocationCallOrder[0]).toBeLessThan(writer.series.mock.invocationCallOrder[0]);
     expect(writer.prune.mock.calls).toEqual([
       ['chf', '1d', NOW_S - 86_400, 900],
       ['eur', '1d', NOW_S - 86_400, 900],
@@ -665,6 +670,20 @@ describe('price jobs', () => {
     stored = covered('1w', 101);
     await job('price-history-1w').run();
     expect(client.getJson).toHaveBeenCalledTimes(6);
+  });
+
+  it('asks for a stale end on every run, and prunes and reads the series again after a fill', async () => {
+    const stale = covered('1d', 289).map((point) => ({ ...point, time: point.time - 1200 }));
+    const { client, writer, job } = setup(
+      () => chart([NOW_S - 600]),
+      () => stale,
+    );
+    await job('price-history-1d').run();
+    await job('price-history-1d').run();
+    expect(client.getJson).toHaveBeenCalledTimes(6);
+    expect(writer.addPoints).toHaveBeenLastCalledWith('usd', '1d', [{ time: NOW_S - 600, price: 1 }]);
+    expect(writer.prune).toHaveBeenCalledTimes(12);
+    expect(writer.series).toHaveBeenCalledTimes(12);
   });
 
   it('reports no lag while no series holds a point', async () => {

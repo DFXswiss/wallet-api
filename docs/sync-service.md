@@ -147,15 +147,17 @@ then the price routes answer 503 `PricesNotSynced` for it. From then on the curr
 point per step (5 minutes for `1d`, an hour for `1w` and `1m`, a day for `1y` and `all`, the resolutions CoinGecko
 `market_chart` answers for these periods). Within the step of the newest point the current price takes that point's
 place; in a later step it adds one, and the past step stays as it is. A price older than the newest point does not enter
-the series.
+the series, and neither does one for a series whose newest point is more than three steps back (after a stop): that
+series stays stale, and is answered as stale, until its history job has filled the gap.
 
 The source's series (`market_chart`, `days` 1, 7, 30, 365, or `max`) is asked only for a series with a hole
 (`src/sync/prices/price-series.ts`): it is empty, it starts more than three steps after the start of its period, two
-points are more than three steps apart, or its newest point is more than three steps old (the sync service was
-stopped). Only steps without a point are filled, never the current step; a stored point stays. A hole the source
-cannot fill either is asked for again only after a restart of the sync service or once the hole changes. Each history
-job also drops the points before the start of its period, except the newest of them when it is at most three steps
-older (a start lost in a stop is a hole); `all` keeps everything.
+points are more than three steps apart, or its newest point is more than three steps old. Only steps without a point
+are filled, never the current step; a stored point stays. A stale end is asked for on every run until it is filled;
+another hole the source cannot fill either is asked for again only after a restart of the sync service or once the
+holes change. Each history job also drops the points before the start of its period, except the newest of them when it
+is at most three steps older (a start lost in a stop is a hole), before the check and after a fill; the newest point of
+a series always stays, and `all` keeps everything.
 
 The quotes and the series points of one run are written in one database transaction. A series counts as fresh by its
 newest write, so the 30 s of the current price keep every series within its limit (60 s for the price, 5 min, 15 min,

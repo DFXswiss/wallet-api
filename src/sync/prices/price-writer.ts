@@ -105,7 +105,8 @@ export class PriceWriter {
 
   /**
    * Drops the points at or before `from` (Unix seconds) except the newest of them when it is at most `within` seconds
-   * older, so the period stays covered; a start lost in a stop shows up as a hole instead of an old point.
+   * older, so the period stays covered; a start lost in a stop shows up as a hole instead of an old point. The newest
+   * point of the series always stays, so a series is never emptied: it stays stale until its holes are filled.
    */
   async prune(currency: PriceCurrency, period: PricePeriod, from: number, within: number): Promise<void> {
     await this.db.query(
@@ -114,7 +115,8 @@ export class PriceWriter {
            SELECT max("time") FROM "price_point"
            WHERE "asset" = $1 AND "currency" = $2 AND "resolution" = $3
              AND "time" <= to_timestamp($4) AND "time" >= to_timestamp($4 - $5)
-         )`,
+         )
+         AND "time" < (SELECT max("time") FROM "price_point" WHERE "asset" = $1 AND "currency" = $2 AND "resolution" = $3)`,
       [PRICE_ASSET, currency, period, from, within],
     );
   }

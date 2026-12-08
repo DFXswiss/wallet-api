@@ -76,12 +76,19 @@ export function priceJobs(
           let points = await writer.series(currency, period);
           const holes = seriesHoles(points, period, nowSeconds);
           const known = unfillable.get(`${currency}/${period}`);
-          if (holes.some((hole) => !known?.has(hole))) {
+          // A stale end is asked for on every run: the current price does not extend the series until it is filled.
+          if (holes.some((hole) => hole.startsWith('after ') || !known?.has(hole))) {
             const url = new URL(historyUrl(config.historyTemplate, currency, HISTORY_DAYS[period]));
             const source = parseMarketChart(await client.getJson(url, config.access, HISTORY_MAX_BYTES));
             const added = missingPoints(points, source, PERIOD_STEP_SECONDS[period], nowSeconds);
             await writer.addPoints(currency, period, added);
-            points = mergeSeries(points, added);
+            if (from !== null && added.length > 0) {
+              // A point kept from before a stop is no longer the newest once the period is filled.
+              await writer.prune(currency, period, from, HOLE_STEPS * PERIOD_STEP_SECONDS[period]);
+              points = await writer.series(currency, period);
+            } else {
+              points = mergeSeries(points, added);
+            }
             unfillable.set(`${currency}/${period}`, new Set(seriesHoles(points, period, nowSeconds)));
           }
           if (points.length > 0) {
