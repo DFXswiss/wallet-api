@@ -717,9 +717,9 @@ describe('portfolio job (sync service)', () => {
       blockchains: [],
     });
     // It values the blockchains the sync service syncs, with the rules of the chain sync (only Bitcoin on prd).
-    expect(
-      readPortfolioSyncConfig({ SYNC_BITCOIN_BLOCKCHAINS: ' Bitcoin, BitcoinTestnet4 ' }, 'dev'),
-    ).toMatchObject({ blockchains: ['Bitcoin', 'BitcoinTestnet4'] });
+    expect(readPortfolioSyncConfig({ SYNC_BITCOIN_BLOCKCHAINS: ' Bitcoin, BitcoinTestnet4 ' }, 'dev')).toMatchObject({
+      blockchains: ['Bitcoin', 'BitcoinTestnet4'],
+    });
     expect(() => readPortfolioSyncConfig({ SYNC_BITCOIN_BLOCKCHAINS: 'BitcoinTestnet4' }, 'prd', () => true)).toThrow(
       'SYNC_BITCOIN_BLOCKCHAINS: BitcoinTestnet4 is not synced when ENVIRONMENT is prd',
     );

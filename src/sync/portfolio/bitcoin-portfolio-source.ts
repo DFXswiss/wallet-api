@@ -55,8 +55,8 @@ const currentRequest = (windowDays: string, activeWindowDays: string) =>
  * as `account` and `balance-history` do) and the addresses it asked for that are not expired, each address once. A
  * transaction between two of these addresses counts once, with its fee.
  *
- * Only the blockchains the sync service of the environment syncs (`blockchains`, `SYNC_BITCOIN_BLOCKCHAINS`) are
- * read: the balance of a wallet on another blockchain is never known there, so it is not part of the portfolio, as a
+ * Only the blockchains the sync service of the environment syncs (`syncedBlockchains`, from
+ * `SYNC_BITCOIN_BLOCKCHAINS`) are read: the balance of a wallet on another blockchain is never known there, so it is not part of the portfolio, as a
  * blockchain wallet-api does not know.
  *
  * The holding is not known (`data` null) while a descriptor has not been scanned to its gap limit, an address is not
@@ -69,7 +69,7 @@ export async function bitcoinHoldings(
   db: Queryable,
   walletAccountId: string,
   tips: ReadonlyMap<string, TipState>,
-  blockchains: ReadonlySet<string>,
+  syncedBlockchains: ReadonlySet<string>,
 ): Promise<HoldingInput[]> {
   const windows = [REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS];
   const blockchains = await db.query<{ blockchain: string }>(
@@ -83,7 +83,7 @@ export async function bitcoinHoldings(
   );
   const holdings: HoldingInput[] = [];
   for (const { blockchain } of blockchains) {
-    if (!bitcoinNetwork(blockchain) || !blockchains.has(blockchain)) {
+    if (!bitcoinNetwork(blockchain) || !syncedBlockchains.has(blockchain)) {
       continue;
     }
     holdings.push(await bitcoinHolding(db, walletAccountId, blockchain, tips.get(blockchain), windows));
