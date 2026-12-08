@@ -54,8 +54,10 @@ credential id, the user handle, backup eligibility, the backup flag, the AAGUID,
 service stores is an imported seed as ciphertext made on the device; it never holds the key to it and contains no code
 that could decrypt it (section "Imported seeds").
 
-Buy, sell, KYC, swaps, banking orders, and related customer account flows are outside this repository: the wallet
-places them at the DFX API through the DFX login, the exception of the architecture rule. This service stores the
+Buy, sell, KYC, swaps, banking orders, and related customer account flows are outside this repository. Of these, only
+the app's existing buy and sell flows and the banking orders of the fiat balance (exactly the four routes the
+architecture rule names) use the DFX API directly, through the DFX login, the exception of the architecture rule. This
+service stores the
 read-only credential of the DFX account a wallet linked (`dfx_link`) and shows that account's EUR and CHF balances,
 which its sync service reads with it (section "Fiat balances"). There are no claim or account-merge endpoints.
 

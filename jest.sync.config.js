@@ -1,5 +1,6 @@
 // The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
-// sending through the database, and of the central asset registry with the feature switches, with 100 % coverage of
+// sending through the database, of the central asset registry with the feature switches, and of the fiat balances
+// (endpoint side in test/fiat/, sync side in test/sync/dfx/), with 100 % coverage of
 // these modules: `npm run test:sync`. The `*.db-spec.ts` tests need a Postgres database that they wipe, named by
 // SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the `*.spec.ts` tests as well, without the database.
 module.exports = {

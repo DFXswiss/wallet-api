@@ -572,8 +572,10 @@ every merge (CONTRIBUTING.md).
   (`src/bitcoin/bitcoin-send.*`, tests in `test/send/`, as the role `wallet_api`), the database read routes
   (`src/bitcoin/chain/`, tests in `test/chain/`), the price routes (`src/prices/`), the central asset registry with
   the feature switches (`src/assets/`, `src/config/wallet-features.ts`, `src/config/wallet-feature.guard.ts`, the
-  migration `1798741200000-AssetRegistry`, tests in `test/assets/` and `test/wallet-features.spec.ts`), and the
-  receipts of chain transactions (`src/receipts/`, `src/bitcoin/receipt/`, tests in `test/receipts/`). It needs a
+  migration `1798741200000-AssetRegistry`, tests in `test/assets/` and `test/wallet-features.spec.ts`), the
+  receipts of chain transactions (`src/receipts/`, `src/bitcoin/receipt/`, tests in `test/receipts/`), and the fiat
+  balances (`src/fiat/`, the migrations `1798755000000-DfxLink` and `1798760000000-FiatBalance`, tests in `test/fiat/`
+  and `test/sync/dfx/`). It needs a
   Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and drop and recreate the roles
   `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a superuser:
 
