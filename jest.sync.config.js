@@ -1,7 +1,8 @@
-// The tests of the sync service, of the routes that read its tables, and of sending through the database, with 100 %
-// coverage of these modules: `npm run test:sync`. The `*.db-spec.ts` tests need a Postgres database that they wipe,
-// named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the `*.spec.ts` tests as well, without the
-// database.
+// The tests of the sync service, of the routes that read its tables, of sending through the database, of the wallets
+// of an account (routes, migration `1798810000000-WalletManagement`), and of the feature switches and their guard
+// (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. The `*.db-spec.ts`
+// tests need a Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test`
+// runs the `*.spec.ts` tests as well, without the database.
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
@@ -21,6 +22,10 @@ module.exports = {
     // M-03 part B: the encrypted secrets and the imported seeds on top of them.
     '<rootDir>/test/encrypted-secret/**/*.spec.ts',
     '<rootDir>/test/encrypted-secret/**/*.db-spec.ts',
+    // The feature switches and the wallets of an account (README, "Wallets").
+    '<rootDir>/test/wallet-features.spec.ts',
+    '<rootDir>/test/wallets/**/*.spec.ts',
+    '<rootDir>/test/wallets/**/*.db-spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
@@ -54,6 +59,11 @@ module.exports = {
     'src/config/wallet-lookups.ts',
     'src/lnurl/lnurl.service.ts',
     'src/ens/ens.service.ts',
+    // The feature switches and the wallets of an account (endpoint side).
+    'src/config/wallet-features.ts',
+    'src/config/wallet-feature.guard.ts',
+    'src/wallets/**/*.ts',
+    'src/migrations/1798810000000-WalletManagement.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

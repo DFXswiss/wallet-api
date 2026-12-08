@@ -12,7 +12,7 @@ import {
 
 // The decorators check only JSON type and presence (400 `BadRequest`). Formats, sizes, and counts are checked by
 // WalletsService, which answers the documented codes. Before both, PlaintextSecretGuard refuses a plaintext private
-// key, seed, or private extended key in any field (400 `PrivateKeyRefused`).
+// key, seed, or private extended key in any field (400 `PlaintextSecretRefused`).
 
 const BlockchainProperty = () =>
   ApiProperty({ enum: Object.keys(BITCOIN_NETWORKS), description: 'BitcoinRegtest only outside production.' });

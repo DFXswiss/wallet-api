@@ -156,6 +156,13 @@ export class MemorySendStore {
     return new Set(addresses.map((address) => this.imports.get(address) ?? '')).size > 1;
   }
 
+  /** Addresses of a watch-only wallet of the account (README, "Wallets"). */
+  readonly watchOnlyAddresses = new Set<string>();
+
+  async watchOnly(_blockchain: string, _walletAccountId: string, addresses: readonly string[]) {
+    return addresses.some((address) => this.watchOnlyAddresses.has(address));
+  }
+
   /** The outgoing row of a prepared payment, as the test sees it (not a copy). */
   rowOf(prepareId: string): MemoryOutgoing | undefined {
     return [...this.outbox.values()].find((row) => row.prepareId === prepareId);

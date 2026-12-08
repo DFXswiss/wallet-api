@@ -16,7 +16,7 @@ export const OpaqueBodyKeys = (...keys: string[]) => SetMetadata(OPAQUE_BODY_KEY
  * Refuses a request that carries a private key, a seed, or a private extended key in plaintext (README, "Wallets"):
  * any string of the body (keys included, at any depth, except the ciphertext fields of {@link OpaqueBodyKeys}) or of
  * the path parameters that is a WIF key, an `xprv`/`tprv` (any private extended key), a mnemonic of 12 to 24 words, or
- * 32 bytes in hex answers 400 `PrivateKeyRefused`. It runs after the session check and before validation and the
+ * 32 bytes in hex answers 400 `PlaintextSecretRefused`. It runs after the session check and before validation and the
  * route, so nothing of such a request is stored or logged. The personal password never reaches this service in any
  * field: the device derives its keys from it.
  */
@@ -28,7 +28,7 @@ export class PlaintextSecretGuard implements CanActivate {
     const request = context.switchToHttp().getRequest<Request>();
     const opaque = this.reflector.get<string[] | undefined>(OPAQUE_BODY_KEYS, context.getHandler()) ?? [];
     if (findSecret(request.body, new Set(opaque)) || findSecret(request.params)) {
-      throw walletError(400, 'PrivateKeyRefused');
+      throw walletError(400, 'PlaintextSecretRefused');
     }
     return true;
   }

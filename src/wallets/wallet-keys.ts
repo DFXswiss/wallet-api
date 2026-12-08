@@ -86,9 +86,43 @@ export function looksLikeSecret(text: string): boolean {
 const MAX_SECRET_SCAN_DEPTH = 8;
 
 /**
- * Whether any string in `value` (keys and values, at any depth) is or looks like a secret ({@link looksLikeSecret}).
- * The top-level keys in `opaque` are skipped: the device's ciphertexts (`payload`, `slots`), which are base64url and
- * checked for their format instead. A body nested deeper than {@link MAX_SECRET_SCAN_DEPTH} counts as one.
+ * Field names (lower case, letters only) that carry a secret and never belong in a body of these routes: a seed, a
+ * private key, the personal password, a PRF output, or a key that wraps one.
+ */
+const SECRET_FIELD_NAMES: ReadonlySet<string> = new Set([
+  'mnemonic',
+  'seed',
+  'seedphrase',
+  'recoveryphrase',
+  'words',
+  'entropy',
+  'privatekey',
+  'privkey',
+  'secretkey',
+  'masterkey',
+  'wif',
+  'xprv',
+  'tprv',
+  'extendedprivatekey',
+  'password',
+  'passphrase',
+  'pin',
+  'prf',
+  'prfoutput',
+  'datakey',
+  'kek',
+  'secret',
+]);
+
+function isSecretFieldName(key: string): boolean {
+  return SECRET_FIELD_NAMES.has(key.toLowerCase().replace(/[^a-z]/g, ''));
+}
+
+/**
+ * Whether `value` carries a secret: a string (key or value, at any depth) that is or looks like one
+ * ({@link looksLikeSecret}), or a field named like one (`password`, `mnemonic`, `privateKey`, ...). The top-level
+ * fields in `opaque` are skipped: the device's ciphertexts (`payload`, `slots`), which are base64url and checked for
+ * their format instead. A body nested deeper than {@link MAX_SECRET_SCAN_DEPTH} counts as one.
  */
 export function findSecret(value: unknown, opaque: ReadonlySet<string> = new Set(), depth = 0): boolean {
   if (typeof value === 'string') {
@@ -102,7 +136,8 @@ export function findSecret(value: unknown, opaque: ReadonlySet<string> = new Set
   }
   return Object.entries(value).some(
     ([key, entry]) =>
-      !(depth === 0 && opaque.has(key)) && (looksLikeSecret(key) || findSecret(entry, opaque, depth + 1)),
+      !(depth === 0 && opaque.has(key)) &&
+      (isSecretFieldName(key) || looksLikeSecret(key) || findSecret(entry, opaque, depth + 1)),
   );
 }
 

@@ -379,6 +379,17 @@ describe('prepare from the database', () => {
     expect(store.prepared.size).toBe(0);
   });
 
+  it('answers 409 WalletWatchOnly for an address of a watch-only wallet and reserves nothing', async () => {
+    const { service, store } = funded();
+    store.watchOnlyAddresses.add(RECEIVE);
+    store.locks.length = 0;
+    expect(
+      await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto({ addresses: [RECEIVE] }))),
+    ).toEqual({ status: 409, code: 'WalletWatchOnly' });
+    expect(store.locks).toEqual([]);
+    expect(store.prepared.size).toBe(0);
+  });
+
   it('answers a spending address of another account like one not synced yet and reserves nothing', async () => {
     const { service, store } = funded();
     store.owners.set(RECEIVE, ACCOUNT);

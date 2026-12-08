@@ -1,0 +1,253 @@
+import * as btc from '@scure/btc-signer';
+import { BITCOIN_NETWORKS } from '../../src/bitcoin/bitcoin-network';
+import { deriveAddress, descriptorChecksum } from '../../src/bitcoin/chain/wallet-descriptor';
+import {
+  decodeBase58Check,
+  findSecret,
+  looksLikeSecret,
+  parseExtendedKey,
+  publicKeyAddresses,
+} from '../../src/wallets/wallet-keys';
+import {
+  COMPRESSED_G,
+  MNEMONIC,
+  UNCOMPRESSED_G,
+  VERSIONS,
+  WIF_MAIN,
+  WIF_TEST,
+  WIF_UNCOMPRESSED,
+  accountKey,
+  base58check,
+  fingerprint,
+  master,
+} from './fixtures';
+
+const MAIN = BITCOIN_NETWORKS.Bitcoin;
+const REGTEST = BITCOIN_NETWORKS.BitcoinRegtest;
+
+/** The code of the wallet error `run` throws. */
+function code(run: () => unknown): string {
+  try {
+    run();
+  } catch (error) {
+    return `${(error as any).getStatus()} ${(error as any).getResponse().code}`;
+  }
+  throw new Error('Expected a refusal');
+}
+
+describe('secrets in a request', () => {
+  it.each([
+    ['a compressed WIF on mainnet', WIF_MAIN],
+    ['a compressed WIF on testnet', WIF_TEST],
+    ['an uncompressed WIF', WIF_UNCOMPRESSED],
+    ['an xprv', master('x').privateExtendedKey],
+    ['a zprv', accountKey('z', "m/84'/0'/0'").privateExtendedKey],
+    ['a tprv', accountKey('t', "m/84'/1'/0'").privateExtendedKey],
+    ['a mnemonic of 12 words', MNEMONIC],
+    ['a mnemonic of 24 words with other white space', `${MNEMONIC}\n${MNEMONIC.replace(/ /g, '\t')}`],
+    ['a mnemonic in another script', Array.from({ length: 12 }, () => 'слово').join(' ')],
+    ['a raw private key in hex', 'ab'.repeat(32)],
+    ['a raw private key with 0x', `0x${'AB'.repeat(32)}`],
+    ['a secret with white space around it', `  ${WIF_MAIN}\n`],
+  ])('finds %s', (_case, text) => {
+    expect(looksLikeSecret(text)).toBe(true);
+  });
+
+  it.each([
+    ['an address', 'bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080'],
+    ['an xpub', master('x').publicExtendedKey],
+    ['a tpub', accountKey('t', "m/84'/1'/0'").publicExtendedKey],
+    ['a UUID', '00000000-0000-4000-8000-000000000001'],
+    ['eleven words', MNEMONIC.split(' ').slice(1).join(' ')],
+    ['a compressed public key', COMPRESSED_G],
+    ['a base58 text with a wrong checksum', `${WIF_MAIN.slice(0, -1)}${WIF_MAIN.endsWith('1') ? '2' : '1'}`],
+    ['a base58check text of another version', base58check(Buffer.concat([Buffer.from([0x81]), Buffer.alloc(32, 1)]))],
+    [
+      'a WIF payload without the compression flag',
+      base58check(Buffer.concat([Buffer.from([0x80]), Buffer.alloc(33, 2)])),
+    ],
+    ['an empty text', ''],
+  ])('does not take %s for a secret', (_case, text) => {
+    expect(looksLikeSecret(text)).toBe(false);
+  });
+
+  it('decodes base58check texts and nothing else', () => {
+    expect(decodeBase58Check('')).toBeUndefined();
+    expect(decodeBase58Check('1'.repeat(121))).toBeUndefined();
+    expect(decodeBase58Check('0OIl')).toBeUndefined();
+    // Leading zeros and a too short text.
+    expect(decodeBase58Check('1111')).toBeUndefined();
+    expect(decodeBase58Check(base58check(Buffer.from([0, 0, 5])))).toEqual(Buffer.from([0, 0, 5]));
+  });
+
+  it('walks a body: values, keys, field names, depth, and the opaque fields', () => {
+    expect(findSecret(undefined)).toBe(false);
+    expect(findSecret(null)).toBe(false);
+    expect(findSecret(42)).toBe(false);
+    expect(findSecret({ blockchain: 'Bitcoin', addresses: ['a', 'b'], n: 1 })).toBe(false);
+    expect(findSecret({ addresses: ['a', WIF_MAIN] })).toBe(true);
+    expect(findSecret({ nested: { deeper: [{ value: MNEMONIC }] } })).toBe(true);
+    expect(findSecret({ [WIF_MAIN]: 1 })).toBe(true);
+    expect(findSecret({ password: 'x' })).toBe(true);
+    expect(findSecret({ private_key: 'x' })).toBe(true);
+    expect(findSecret({ Mnemonic: 'x' })).toBe(true);
+    let deep: unknown = 'leaf';
+    for (let n = 0; n < 9; n++) {
+      deep = { n: deep };
+    }
+    expect(findSecret(deep)).toBe(true);
+    // The opaque fields are skipped at the top only.
+    expect(findSecret({ payload: { ciphertext: 'ab'.repeat(32) } }, new Set(['payload']))).toBe(false);
+    expect(findSecret({ other: { payload: 'ab'.repeat(32) } }, new Set(['payload']))).toBe(true);
+    expect(findSecret({ payload: 'x', publicKey: WIF_MAIN }, new Set(['payload']))).toBe(true);
+  });
+});
+
+describe('extended public keys', () => {
+  it('turns a zpub without origin into a BIP-84 descriptor and derives the wallet addresses', () => {
+    const key = accountKey('z', "m/84'/0'/0'");
+    const { descriptor, parsed } = parseExtendedKey(MAIN, key.publicExtendedKey);
+    const xpub = accountKey('x', "m/84'/0'/0'").publicExtendedKey;
+    const body = `wpkh([00000000/84h/0h/0h]${xpub}/<0;1>/*)`;
+    expect(descriptor).toBe(`${body}#${descriptorChecksum(body)}`);
+    expect(parsed.scriptType).toBe('wpkh');
+    expect(deriveAddress(parsed, 0, 0).address).toBe(
+      btc.p2wpkh(key.deriveChild(0).deriveChild(0).publicKey as Uint8Array).address,
+    );
+  });
+
+  it.each([
+    ['ypub', MAIN, 'y', "m/49'/0'/0'", undefined, 'sh(wpkh([00000000/49h/0h/0h]'],
+    ['vpub', REGTEST, 'v', "m/84'/1'/0'", undefined, 'wpkh([00000000/84h/1h/0h]'],
+    ['upub', REGTEST, 'u', "m/49'/1'/0'", undefined, 'sh(wpkh([00000000/49h/1h/0h]'],
+    ['tpub without origin', REGTEST, 't', "m/44'/1'/0'", undefined, 'pkh([00000000/44h/1h/0h]'],
+    ['tpub with a script type', REGTEST, 't', "m/86'/1'/3'", 'tr', 'tr([00000000/86h/1h/3h]'],
+    ['zpub with the same script type', MAIN, 'z', "m/84'/0'/0'", 'wpkh', 'wpkh([00000000/84h/0h/0h]'],
+  ] as const)('reads a %s', (_case, network, prefix, path, scriptType, start) => {
+    const { descriptor } = parseExtendedKey(network, accountKey(prefix, path).publicExtendedKey, scriptType);
+    expect(descriptor.startsWith(start)).toBe(true);
+  });
+
+  it('takes the script type and the origin from an origin', () => {
+    const key = accountKey('x', "m/86'/0'/0'").publicExtendedKey;
+    const fp = fingerprint().toUpperCase();
+    const { descriptor, parsed } = parseExtendedKey(MAIN, ` [${fp}/86'/0'/0']${key} `);
+    expect(parsed.scriptType).toBe('tr');
+    expect(descriptor.startsWith(`tr([${fp.toLowerCase()}/86h/0h/0h]${key}/<0;1>/*)#`)).toBe(true);
+    // An origin also allows a key whose own child number is not hardened.
+    const unhardened = accountKey('x', "m/84'/0'/0").publicExtendedKey;
+    expect(parseExtendedKey(MAIN, `[${fp}/84h/0h/0h]${unhardened}`).parsed.scriptType).toBe('wpkh');
+  });
+
+  it.each([
+    ['an unknown script type', MAIN, accountKey('x', "m/84'/0'/0'").publicExtendedKey, 'p2wpkh'],
+    ['a zpub with another script type', MAIN, accountKey('z', "m/84'/0'/0'").publicExtendedKey, 'pkh'],
+    [
+      'an origin of another purpose than the version',
+      MAIN,
+      `[00000000/44h/0h/0h]${accountKey('z', "m/84'/0'/0'").publicExtendedKey}`,
+      undefined,
+    ],
+    [
+      'an origin of an unknown purpose',
+      MAIN,
+      `[00000000/45h/0h/0h]${accountKey('x', "m/45'/0'/0'").publicExtendedKey}`,
+      undefined,
+    ],
+    [
+      'an origin of another coin',
+      MAIN,
+      `[00000000/84h/1h/0h]${accountKey('x', "m/84'/0'/0'").publicExtendedKey}`,
+      undefined,
+    ],
+    ['a mainnet key on regtest', REGTEST, accountKey('z', "m/84'/0'/0'").publicExtendedKey, undefined],
+    ['a test key on mainnet', MAIN, accountKey('v', "m/84'/1'/0'").publicExtendedKey, undefined],
+    ['a master key', MAIN, master('x').publicExtendedKey, undefined],
+    [
+      'a key without origin and an unhardened child number',
+      MAIN,
+      accountKey('z', "m/84'/0'/0").publicExtendedKey,
+      undefined,
+    ],
+    ['a private extended key', MAIN, accountKey('z', "m/84'/0'/0'").privateExtendedKey, undefined],
+    ['a text that is no key', MAIN, 'zpub-not-a-key', undefined],
+    [
+      'a key with a wrong checksum',
+      MAIN,
+      `${accountKey('x', "m/84'/0'/0'").publicExtendedKey.slice(0, -1)}1`,
+      undefined,
+    ],
+    [
+      'a key that is no curve point',
+      MAIN,
+      base58check(
+        Buffer.concat([
+          Buffer.from('04b24746', 'hex'),
+          Buffer.from([3]),
+          Buffer.alloc(4),
+          Buffer.from('80000000', 'hex'),
+          Buffer.alloc(32, 1),
+          Buffer.from(`02${'ff'.repeat(32)}`, 'hex'),
+        ]),
+      ),
+      undefined,
+    ],
+  ])('refuses %s with 400 ExtendedKeyInvalid', (_case, network, text, scriptType) => {
+    expect(code(() => parseExtendedKey(network, text, scriptType))).toBe('400 ExtendedKeyInvalid');
+  });
+
+  it('knows the version pairs it encodes', () => {
+    expect(Object.keys(VERSIONS)).toEqual(['x', 'y', 'z', 't', 'u', 'v']);
+  });
+});
+
+describe('the addresses of a public key', () => {
+  it('gives the four script types of a compressed key with their single-key descriptors', () => {
+    const key = Buffer.from(COMPRESSED_G, 'hex');
+    const addresses = publicKeyAddresses(MAIN, COMPRESSED_G);
+    const withChecksum = (body: string) => `${body}#${descriptorChecksum(body)}`;
+    expect(addresses).toEqual([
+      {
+        address: 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4',
+        scriptType: 'wpkh',
+        descriptor: withChecksum(`wpkh(${COMPRESSED_G})`),
+      },
+      {
+        address: btc.p2tr(key.subarray(1)).address,
+        scriptType: 'tr',
+        descriptor: withChecksum(`tr(${COMPRESSED_G.slice(2)})`),
+      },
+      {
+        address: '3JvL6Ymt8MVWiCNHC7oWU6nLeHNJKLZGLN',
+        scriptType: 'sh-wpkh',
+        descriptor: withChecksum(`sh(wpkh(${COMPRESSED_G}))`),
+      },
+      {
+        address: '1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH',
+        scriptType: 'pkh',
+        descriptor: withChecksum(`pkh(${COMPRESSED_G})`),
+      },
+    ]);
+    expect(publicKeyAddresses(REGTEST, COMPRESSED_G)[0].address).toBe('bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080');
+  });
+
+  it('gives only P2PKH for an uncompressed key', () => {
+    expect(publicKeyAddresses(MAIN, UNCOMPRESSED_G)).toEqual([
+      {
+        address: '1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm',
+        scriptType: 'pkh',
+        descriptor: `pkh(${UNCOMPRESSED_G})#${descriptorChecksum(`pkh(${UNCOMPRESSED_G})`)}`,
+      },
+    ]);
+  });
+
+  it.each([
+    ['a compressed text that is no curve point', `02${'ff'.repeat(32)}`],
+    ['an uncompressed text that is no curve point', `04${'ff'.repeat(64)}`],
+    ['an x-only key', COMPRESSED_G.slice(2)],
+    ['upper case', COMPRESSED_G.toUpperCase()],
+    ['another prefix', `05${COMPRESSED_G.slice(2)}`],
+  ])('refuses %s with 400 PublicKeyInvalid', (_case, text) => {
+    expect(code(() => publicKeyAddresses(MAIN, text))).toBe('400 PublicKeyInvalid');
+  });
+});

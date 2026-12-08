@@ -21,9 +21,15 @@ export class WalletManagement1798810000000 implements MigrationInterface {
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));
     await queryRunner.query(requireRoleSql(SYNC_ROLE));
-    await queryRunner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT "encrypted_secret_purpose_check"`);
-    await queryRunner.query(`ALTER TABLE "encrypted_secret" ADD CONSTRAINT "encrypted_secret_purpose_check"
-      CHECK ("purpose" IN ('imported-seed', 'private-key'))`);
+    // The check of the purposes has its first name, or the name the wallet seed of passkeys without PRF gives it
+    // (`wallet-seed`, developed in parallel); either is replaced by one that allows every purpose, so the order in
+    // which the two migrations reach a database does not matter for this one.
+    await queryRunner.query(
+      `ALTER TABLE "encrypted_secret" DROP CONSTRAINT IF EXISTS "encrypted_secret_purpose_check"`,
+    );
+    await queryRunner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT IF EXISTS "CHK_encrypted_secret_purpose"`);
+    await queryRunner.query(`ALTER TABLE "encrypted_secret" ADD CONSTRAINT "CHK_encrypted_secret_purpose"
+      CHECK ("purpose" IN ('imported-seed', 'wallet-seed', 'private-key'))`);
     await queryRunner.query(`CREATE TABLE "account_wallet" (
       "id" uuid NOT NULL DEFAULT gen_random_uuid(),
       "wallet_account_id" uuid NOT NULL REFERENCES "wallet_account" ("id") ON DELETE CASCADE,
@@ -70,6 +76,13 @@ export class WalletManagement1798810000000 implements MigrationInterface {
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
+    // A stored private key may be the only copy of a wallet: never dropped by a rollback.
+    const [{ count }] = await queryRunner.query(
+      `SELECT count(*)::int AS "count" FROM "encrypted_secret" WHERE "purpose" = 'private-key'`,
+    );
+    if (count > 0) {
+      throw new Error('WalletManagement: private-key wallets exist; their keys would be lost, the rollback is refused');
+    }
     // The descriptors of wallets go first (their watched addresses by cascade): without the column they would turn
     // into descriptors of the passkey wallet.
     await queryRunner.query(`DELETE FROM "btc_wallet_descriptor" WHERE "wallet_id" IS NOT NULL`);
@@ -80,9 +93,8 @@ export class WalletManagement1798810000000 implements MigrationInterface {
     await queryRunner.query(`ALTER TABLE "btc_wallet_descriptor" DROP COLUMN IF EXISTS "wallet_id"`);
     await queryRunner.query(`DROP TABLE IF EXISTS "account_wallet_address"`);
     await queryRunner.query(`DROP TABLE IF EXISTS "account_wallet"`);
-    await queryRunner.query(`DELETE FROM "encrypted_secret" WHERE "purpose" = 'private-key'`);
-    await queryRunner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT "encrypted_secret_purpose_check"`);
-    await queryRunner.query(`ALTER TABLE "encrypted_secret" ADD CONSTRAINT "encrypted_secret_purpose_check"
-      CHECK ("purpose" IN ('imported-seed'))`);
+    await queryRunner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT IF EXISTS "CHK_encrypted_secret_purpose"`);
+    await queryRunner.query(`ALTER TABLE "encrypted_secret" ADD CONSTRAINT "CHK_encrypted_secret_purpose"
+      CHECK ("purpose" IN ('imported-seed', 'wallet-seed'))`);
   }
 }

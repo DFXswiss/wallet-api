@@ -1,0 +1,724 @@
+import { ConfigService } from '@nestjs/config';
+import * as btc from '@scure/btc-signer';
+import { DataSource, EntityManager } from 'typeorm';
+import { REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
+import { BitcoinSendStore, NewPrepared } from '../../src/bitcoin/bitcoin-send.store';
+import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balance-history.service';
+import { ChainService } from '../../src/bitcoin/chain/chain.service';
+import { ChainStore } from '../../src/bitcoin/chain/chain.store';
+import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
+import { parsePayload, parseSlots } from '../../src/encrypted-secret/encrypted-secret.format';
+import { WalletManagement1798810000000 } from '../../src/migrations/1798810000000-WalletManagement';
+import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
+import { SyncDatabase } from '../../src/sync/database';
+import { publicKeyAddresses } from '../../src/wallets/wallet-keys';
+import {
+  MAX_PRIVATE_KEY_WALLETS_PER_ACCOUNT,
+  MAX_WATCH_WALLETS_PER_ACCOUNT,
+  PASSKEY_WALLET_ID,
+  WalletsService,
+} from '../../src/wallets/wallets.service';
+import { WalletsStore } from '../../src/wallets/wallets.store';
+import { b64, failure, payload, slot, uuid } from '../encrypted-secret/fixtures';
+import { freshSchema, testDatabaseUrl } from '../sync/support/database';
+import { MemoryLogger } from '../sync/support/fakes';
+import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
+import { COMPRESSED_G, UNCOMPRESSED_G, accountKey, fingerprint, master } from './fixtures';
+
+const ACCOUNT = '00000000-0000-4000-8000-0000000000c1';
+const OTHER = '00000000-0000-4000-8000-0000000000c2';
+const REGTEST = 'BitcoinRegtest';
+const NETWORK = { blockchain: REGTEST, params: REGTEST_PARAMS };
+const CREDENTIAL = 'Y3JlZGVudGlhbA';
+const SECOND_CREDENTIAL = 'c2Vjb25k';
+
+function roleUrl(role: string): string {
+  const url = new URL(testDatabaseUrl());
+  url.searchParams.set('options', `-c role=${role}`);
+  return url.toString();
+}
+
+const config = { get: (key: string) => (key === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService;
+
+/** The compressed public key of the child `n` of a fixed master key, hex. */
+const childKey = (n: number) => Buffer.from(master('t').deriveChild(n).publicKey as Uint8Array).toString('hex');
+
+/** A P2WPKH and a P2PKH regtest address of the child key `n`. */
+const wpkhOf = (n: number) => btc.p2wpkh(Buffer.from(childKey(n), 'hex'), REGTEST_PARAMS).address as string;
+const pkhOf = (n: number) => btc.p2pkh(Buffer.from(childKey(n), 'hex'), REGTEST_PARAMS).address as string;
+
+/** A BIP-84 regtest account key of the test seed, as a vpub-free tpub with origin. */
+const tpub84 = (account = 0) =>
+  `[${fingerprint()}/84h/1h/${account}h]${accountKey('t', `m/84'/1'/${account}'`).publicExtendedKey}`;
+
+describe('wallets of an account in the database (README, "Wallets")', () => {
+  let owner: DataSource;
+  let api: DataSource;
+  let syncDb: SyncDatabase;
+  let store: WalletsStore;
+  let secrets: EncryptedSecretStore;
+  let service: WalletsService;
+  let chain: ChainService;
+
+  beforeAll(async () => {
+    owner = await freshSchema();
+    api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
+    await api.initialize();
+    syncDb = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
+    store = new WalletsStore(api);
+    secrets = new EncryptedSecretStore(api);
+    service = new WalletsService(config, allFamiliesOn(), store, secrets);
+    chain = new ChainService(config, new ChainStore(api), allFamiliesOn());
+  });
+
+  afterAll(async () => {
+    await syncDb?.close();
+    await api?.destroy();
+    await owner?.destroy();
+  });
+
+  beforeEach(async () => {
+    for (const table of [
+      'btc_outgoing_transaction',
+      'bitcoin_prepared_payment',
+      'btc_utxo',
+      'btc_address_transaction',
+      'btc_transaction',
+      'btc_address_request',
+      'btc_address_owner',
+      'btc_watched_address',
+      'btc_wallet_descriptor',
+      'btc_chain_tip',
+      'price_point',
+    ]) {
+      await owner.query(`DELETE FROM "${table}"`);
+    }
+    await owner.query(`TRUNCATE "wallet_account" CASCADE`);
+    await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [ACCOUNT, OTHER]);
+    for (const [account, id] of [
+      [ACCOUNT, CREDENTIAL],
+      [ACCOUNT, SECOND_CREDENTIAL],
+      [OTHER, 'b3RoZXI'],
+    ]) {
+      await owner.query(
+        `INSERT INTO "passkey_credential" ("wallet_account_id", "credential_id", "public_key", "user_handle")
+         VALUES ($1, $2, 'pk', 'handle')`,
+        [account, id],
+      );
+    }
+    await owner.query(`INSERT INTO "btc_chain_tip" VALUES ($1, 105, 'h', 105, now())`, [REGTEST]);
+  });
+
+  /** One pass of the sync service: every watched address is synced now. */
+  const syncPass = () => owner.query(`UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now()`);
+
+  const privateKeyBody = (n: number, publicKey: string, overrides: Record<string, unknown> = {}) => ({
+    id: uuid('d', n),
+    payload: payload({ ciphertext: b64(40, n % 250) }),
+    slots: [slot({ id: uuid('e', n) })],
+    blockchain: REGTEST,
+    publicKey,
+    ...overrides,
+  });
+
+  const passkeyOnly = {
+    id: PASSKEY_WALLET_ID,
+    kind: 'passkey',
+    blockchains: [],
+    watchOnly: false,
+    spendableScriptTypes: ['wpkh'],
+    readOnlyReason: null,
+    syncState: 'none',
+    descriptors: [],
+    addresses: [],
+    secret: null,
+  };
+
+  it('lists the passkey wallet alone for a new account', async () => {
+    const { items } = await service.list(ACCOUNT);
+    expect(items).toEqual([{ ...passkeyOnly, createdAt: expect.any(String) }]);
+  });
+
+  describe('address wallets', () => {
+    it('watches the addresses for the account and answers them syncing until the sync service synced them', async () => {
+      const upper = wpkhOf(1).toUpperCase();
+      const wallet = await service.createAddressWallet(ACCOUNT, {
+        blockchain: REGTEST,
+        addresses: [pkhOf(2), upper, wpkhOf(1)],
+      });
+      const sorted = [pkhOf(2), wpkhOf(1)].sort();
+      expect(wallet).toMatchObject({
+        kind: 'address',
+        blockchains: [REGTEST],
+        watchOnly: true,
+        spendableScriptTypes: [],
+        readOnlyReason: 'WatchOnly',
+        syncState: 'syncing',
+        descriptors: [],
+        secret: null,
+        addresses: sorted.map((address) => ({
+          blockchain: REGTEST,
+          address,
+          scriptType: address === wpkhOf(1) ? 'wpkh' : 'pkh',
+          descriptor: null,
+          syncing: true,
+        })),
+      });
+      expect(
+        (
+          await owner.query(`SELECT "address" FROM "btc_address_request" WHERE "wallet_account_id" = $1 ORDER BY 1`, [
+            ACCOUNT,
+          ])
+        ).map((row: { address: string }) => row.address),
+      ).toEqual(sorted);
+      // The account view answers the wallet's addresses as not synced yet: never a confirmed zero before the sync.
+      const before = await chain.account(ACCOUNT, REGTEST, { importId: wallet.id });
+      expect(before.addresses.map((row) => [row.address, row.syncing])).toEqual(sorted.map((a) => [a, true]));
+      expect(before.syncedAt).toBeNull();
+
+      await syncPass();
+      const synced = (await service.list(ACCOUNT)).items[1];
+      expect(synced).toMatchObject({ syncState: 'synced', addresses: [{ syncing: false }, { syncing: false }] });
+      const after = await chain.account(ACCOUNT, REGTEST, { importId: wallet.id });
+      expect(after.addresses.every((row) => !row.syncing)).toBe(true);
+      // `scriptType` narrows the wallet to its addresses of that type; none of a type answers 404.
+      expect(
+        (await chain.account(ACCOUNT, REGTEST, { importId: wallet.id, scriptType: 'pkh' })).addresses,
+      ).toHaveLength(1);
+      expect(await failure(chain.account(ACCOUNT, REGTEST, { importId: wallet.id, scriptType: 'tr' }))).toBe(
+        '404 DescriptorNotRegistered',
+      );
+      // Another account sees nothing of it.
+      expect(await failure(chain.account(OTHER, REGTEST, { importId: wallet.id }))).toBe('404 DescriptorNotRegistered');
+
+      await owner.query(`UPDATE "btc_watched_address" SET "status" = 'error' WHERE "address" = $1`, [wpkhOf(1)]);
+      expect((await service.list(ACCOUNT)).items[1].syncState).toBe('error');
+    });
+
+    it('answers the balance history of the wallet from its addresses', async () => {
+      await owner.query(
+        `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
+         VALUES ('btc', 'chf', '1w', now() - interval '1 day', 72000, now())`,
+      );
+      const history = new ChainBalanceHistoryService(config, new ChainStore(api));
+      const wallet = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(3)] });
+      const answer = await history.balanceHistory(ACCOUNT, REGTEST, {
+        importId: wallet.id,
+        currency: 'chf',
+        period: '1w',
+      });
+      expect(answer).toMatchObject({ blockchain: REGTEST, complete: false });
+      expect(
+        await failure(
+          history.balanceHistory(ACCOUNT, REGTEST, {
+            importId: wallet.id,
+            scriptType: 'tr',
+            currency: 'chf',
+            period: '1w',
+          }),
+        ),
+      ).toBe('404 DescriptorNotRegistered');
+    });
+
+    it.each([
+      ['no list', 'x'],
+      ['an empty list', []],
+      ['more than 50', Array.from({ length: 51 }, (_v, n) => wpkhOf(n))],
+      ['an address of another network', ['bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4']],
+      ['a text that is no address', ['nope']],
+    ])('refuses %s with 400 AddressInvalid and stores nothing', async (_case, addresses) => {
+      expect(await failure(service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses }))).toBe(
+        '400 AddressInvalid',
+      );
+      expect(await owner.query(`SELECT * FROM "account_wallet"`)).toEqual([]);
+    });
+
+    it('refuses while the bitcoin family is off and for an unknown blockchain', async () => {
+      const off = new WalletsService(config, allFamiliesOff(), store, secrets);
+      expect(await failure(off.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(1)] }))).toBe(
+        '403 WalletFamilyDisabled',
+      );
+      expect(await failure(service.createAddressWallet(ACCOUNT, { blockchain: 'Nope', addresses: [wpkhOf(1)] }))).toBe(
+        '404 EsploraNotConfigured',
+      );
+    });
+
+    it('keeps an address in one wallet of the account, while another account may watch it too', async () => {
+      await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(1)] });
+      expect(
+        await failure(service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(2), wpkhOf(1)] })),
+      ).toBe('409 AddressInOtherWallet');
+      expect(await owner.query(`SELECT count(*)::int AS "n" FROM "account_wallet"`)).toEqual([{ n: 1 }]);
+      await service.createAddressWallet(OTHER, { blockchain: REGTEST, addresses: [wpkhOf(1)] });
+    });
+
+    it('answers a parallel wallet that took the same address in the meantime as taken', async () => {
+      // A store whose check of taken addresses sees nothing, as when a parallel request commits right after it.
+      const blind = new WalletsStore({
+        transaction: (run: (manager: EntityManager) => Promise<unknown>) =>
+          api.transaction((manager) =>
+            run(
+              new Proxy(manager, {
+                get: (target, property) =>
+                  property === 'query'
+                    ? (sql: string, params?: unknown[]) =>
+                        sql.includes('SELECT 1 FROM "account_wallet_address"') ? [] : target.query(sql, params)
+                    : (target as never)[property],
+              }),
+            ),
+          ),
+      } as unknown as DataSource);
+      const entry = { address: wpkhOf(1), scriptType: 'wpkh' as const, descriptor: null };
+      await store.createAddressWallet(ACCOUNT, REGTEST, [entry], 20, 1000);
+      expect(await blind.createAddressWallet(ACCOUNT, REGTEST, [entry], 20, 1000)).toBe('address-in-wallet');
+      // Any other failure is no refusal.
+      const broken = new WalletsStore({
+        transaction: () => Promise.reject(new Error('connection lost')),
+      } as unknown as DataSource);
+      await expect(broken.createAddressWallet(ACCOUNT, REGTEST, [entry], 20, 1000)).rejects.toThrow('connection lost');
+    });
+
+    it('refuses the wallet beyond the limits of wallets and of requested addresses', async () => {
+      for (let n = 0; n < MAX_WATCH_WALLETS_PER_ACCOUNT; n++) {
+        await owner.query(
+          `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain") VALUES ($1, 'address', $2)`,
+          [ACCOUNT, REGTEST],
+        );
+      }
+      expect(await failure(service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(1)] }))).toBe(
+        '409 TooManyWallets',
+      );
+      const entries = [1, 2].map((n) => ({ address: wpkhOf(n), scriptType: 'wpkh' as const, descriptor: null }));
+      expect(await store.createAddressWallet(OTHER, REGTEST, entries, 20, 1)).toBe('too-many-addresses');
+      expect(await owner.query(`SELECT * FROM "account_wallet" WHERE "wallet_account_id" = $1`, [OTHER])).toEqual([]);
+      expect(await owner.query(`SELECT * FROM "btc_address_request"`)).toEqual([]);
+    });
+  });
+
+  describe('xpub wallets', () => {
+    it('registers the account descriptor for the sync service, apart from the passkey wallet', async () => {
+      const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      expect(wallet).toMatchObject({
+        kind: 'xpub',
+        blockchains: [REGTEST],
+        watchOnly: true,
+        readOnlyReason: 'WatchOnly',
+        syncState: 'syncing',
+        addresses: [],
+        descriptors: [{ blockchain: REGTEST, scriptType: 'wpkh', scannedAt: null }],
+      });
+      const [row] = await owner.query(`SELECT "wallet_id", "encrypted_secret_id" FROM "btc_wallet_descriptor"`);
+      expect(row).toEqual({ wallet_id: wallet.id, encrypted_secret_id: null });
+      // It is no descriptor of the passkey wallet.
+      expect(await failure(chain.account(ACCOUNT, REGTEST, {}))).toBe('404 DescriptorNotRegistered');
+
+      // The sync service derives an address and scans the gap limit.
+      const descriptorId = wallet.descriptors[0].descriptorId;
+      await owner.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
+           "derivation_index") VALUES ($1, $2, $3, $4, 0, 0)`,
+        [REGTEST, wpkhOf(9), ACCOUNT, descriptorId],
+      );
+      expect((await chain.account(ACCOUNT, REGTEST, { importId: wallet.id })).addresses.map((a) => a.address)).toEqual([
+        wpkhOf(9),
+      ]);
+      await owner.query(`UPDATE "btc_wallet_descriptor" SET "scanned_at" = now()`);
+      expect((await service.list(ACCOUNT)).items[1].syncState).toBe('syncing');
+      await syncPass();
+      expect((await service.list(ACCOUNT)).items[1]).toMatchObject({
+        syncState: 'synced',
+        descriptors: [{ scannedAt: expect.any(String) }],
+      });
+      await owner.query(`UPDATE "btc_watched_address" SET "status" = 'error'`);
+      expect((await service.list(ACCOUNT)).items[1].syncState).toBe('error');
+    });
+
+    it('stores a key once: again in the account, in another account, or as the passkey wallet', async () => {
+      await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      expect(await failure(service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() }))).toBe(
+        '409 DescriptorRegisteredInAccount',
+      );
+      expect(await failure(service.createXpubWallet(OTHER, { blockchain: REGTEST, extendedKey: tpub84() }))).toBe(
+        '409 DescriptorRegisteredElsewhere',
+      );
+      expect(await failure(chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84()}/<0;1>/*)`))).toBe(
+        '409 DescriptorRegisteredInAccount',
+      );
+      // The id of an xpub wallet is no imported seed.
+      const [{ id }] = await owner.query(`SELECT "id" FROM "account_wallet"`);
+      expect(await failure(chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84(1)}/<0;1>/*)`, id))).toBe(
+        '404 ImportedSeedNotFound',
+      );
+    });
+
+    it('refuses a key that is too long or invalid, and beyond the limit of wallets', async () => {
+      expect(
+        await failure(service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: 'x'.repeat(201) })),
+      ).toBe('400 ExtendedKeyInvalid');
+      expect(await failure(service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: 'tpub' }))).toBe(
+        '400 ExtendedKeyInvalid',
+      );
+      for (let n = 0; n < MAX_WATCH_WALLETS_PER_ACCOUNT; n++) {
+        await owner.query(
+          `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain") VALUES ($1, 'xpub', $2)`,
+          [ACCOUNT, REGTEST],
+        );
+      }
+      expect(await failure(service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() }))).toBe(
+        '409 TooManyWallets',
+      );
+      expect(await owner.query(`SELECT * FROM "btc_wallet_descriptor"`)).toEqual([]);
+    });
+  });
+
+  describe('private-key wallets', () => {
+    it('stores the device ciphertext and watches the addresses of the public key', async () => {
+      const wallet = await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(1, COMPRESSED_G.toUpperCase()));
+      const expected = publicKeyAddresses(NETWORK, COMPRESSED_G).sort((a, b) => a.address.localeCompare(b.address));
+      expect(wallet).toMatchObject({
+        id: uuid('d', 1),
+        kind: 'private-key',
+        blockchains: [REGTEST],
+        watchOnly: false,
+        spendableScriptTypes: ['wpkh'],
+        readOnlyReason: 'ScriptTypeNotSpendable',
+        syncState: 'syncing',
+        addresses: expected.map((entry) => ({ ...entry, blockchain: REGTEST, syncing: true })),
+        secret: { payload: { v: 1, alg: 'A256GCM', ciphertext: b64(40, 1) }, slots: [{ credentialId: CREDENTIAL }] },
+      });
+      const [secret] = await owner.query(`SELECT "purpose" FROM "encrypted_secret"`);
+      expect(secret).toEqual({ purpose: 'private-key' });
+      // Its P2WPKH coins are answered by the account view of the wallet.
+      const view = await chain.account(ACCOUNT, REGTEST, { importId: wallet.id, scriptType: 'wpkh' });
+      expect(view.addresses.map((row) => row.address)).toEqual([
+        expected.find((e) => e.scriptType === 'wpkh')?.address,
+      ]);
+    });
+
+    it('takes only P2PKH from an uncompressed key, which it cannot spend', async () => {
+      const wallet = await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(2, UNCOMPRESSED_G));
+      expect(wallet).toMatchObject({
+        spendableScriptTypes: [],
+        readOnlyReason: 'ScriptTypeNotSpendable',
+        addresses: [{ scriptType: 'pkh' }],
+      });
+    });
+
+    it('stores nothing for a refused key, credential, id, address, or count', async () => {
+      expect(await failure(service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(3, 'nope')))).toBe(
+        '400 PublicKeyInvalid',
+      );
+      expect(
+        await failure(
+          service.createPrivateKeyWallet(
+            ACCOUNT,
+            privateKeyBody(3, COMPRESSED_G, { slots: [slot({ id: uuid('e', 3), credentialId: 'b3RoZXI' })] }),
+          ),
+        ),
+      ).toBe('400 CredentialNotOwned');
+      await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(4, COMPRESSED_G));
+      expect(
+        await failure(
+          service.createPrivateKeyWallet(
+            ACCOUNT,
+            privateKeyBody(4, childKey(1), { slots: [slot({ id: uuid('e', 44) })] }),
+          ),
+        ),
+      ).toBe('409 EncryptedSecretIdTaken');
+      // The same key again: its addresses are in a wallet of the account already; the second secret is rolled back.
+      expect(await failure(service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(5, COMPRESSED_G)))).toBe(
+        '409 AddressInOtherWallet',
+      );
+      expect(await owner.query(`SELECT "id" FROM "encrypted_secret"`)).toEqual([{ id: uuid('d', 4) }]);
+      // Beyond the cap of requested addresses.
+      const entries = publicKeyAddresses(NETWORK, childKey(2));
+      const stored = await secrets.create(
+        ACCOUNT,
+        'private-key',
+        uuid('d', 6),
+        parsePayload(payload()),
+        parseSlots([slot({ id: uuid('e', 6) })]),
+        20,
+        (manager) => store.insertPrivateKeyWallet(manager, ACCOUNT, uuid('d', 6), REGTEST, entries, 1),
+      );
+      expect(stored).toBe('too-many-addresses');
+      expect(await owner.query(`SELECT count(*)::int AS "n" FROM "account_wallet"`)).toEqual([{ n: 1 }]);
+      // A failure that is no refusal is no answer.
+      const failing = {
+        query: (sql: string) =>
+          sql.includes('INSERT INTO "account_wallet"') ? Promise.reject(new Error('disk full')) : Promise.resolve([]),
+      } as unknown as EntityManager;
+      await expect(
+        store.insertPrivateKeyWallet(failing, ACCOUNT, uuid('d', 7), REGTEST, entries, 1000),
+      ).rejects.toThrow('disk full');
+    });
+
+    it('refuses the wallet beyond the limit of private-key wallets', async () => {
+      for (let n = 0; n < MAX_PRIVATE_KEY_WALLETS_PER_ACCOUNT; n++) {
+        await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(100 + n, childKey(100 + n)));
+      }
+      expect(await failure(service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(200, childKey(200))))).toBe(
+        '409 TooManyWallets',
+      );
+    });
+
+    it('manages the key slots of a private-key wallet and of an imported seed', async () => {
+      await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(8, COMPRESSED_G));
+      const added = await service.addSlot(
+        ACCOUNT,
+        uuid('d', 8),
+        slot({ id: uuid('e', 80), credentialId: SECOND_CREDENTIAL }),
+      );
+      expect(added).toMatchObject({ id: uuid('e', 80), credentialId: SECOND_CREDENTIAL });
+      expect(
+        await failure(
+          service.addSlot(ACCOUNT, uuid('d', 8), slot({ id: uuid('e', 81), credentialId: SECOND_CREDENTIAL })),
+        ),
+      ).toBe('409 SlotExists');
+      await service.removeSlot(ACCOUNT, uuid('d', 8), uuid('e', 80));
+      expect(await failure(service.removeSlot(ACCOUNT, uuid('d', 8), uuid('e', 8)))).toBe('409 LastSlot');
+      expect(await failure(service.removeSlot(ACCOUNT, uuid('d', 8), 'nope'))).toBe('404 SlotNotFound');
+      expect(await failure(service.addSlot(ACCOUNT, 'nope', slot({ id: uuid('e', 82) })))).toBe('404 WalletNotFound');
+      expect(await failure(service.addSlot(OTHER, uuid('d', 8), slot({ id: uuid('e', 83) })))).toBe(
+        '404 WalletNotFound',
+      );
+      // An imported seed takes slots through the same route.
+      await secrets.create(
+        ACCOUNT,
+        'imported-seed',
+        uuid('f', 1),
+        parsePayload(payload()),
+        parseSlots([slot({ id: uuid('e', 90) })]),
+        20,
+      );
+      expect(
+        await service.addSlot(ACCOUNT, uuid('f', 1), slot({ id: uuid('e', 91), credentialId: SECOND_CREDENTIAL })),
+      ).toMatchObject({
+        id: uuid('e', 91),
+      });
+    });
+  });
+
+  describe('the wallet list and the removal of a wallet', () => {
+    it('lists every wallet of the account, passkey first, then by creation, never another account', async () => {
+      await chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84(5)}/<0;1>/*)`);
+      await secrets.create(
+        ACCOUNT,
+        'imported-seed',
+        uuid('f', 2),
+        parsePayload(payload()),
+        parseSlots([slot({ id: uuid('e', 92) })]),
+        20,
+      );
+      const trKey = `[${fingerprint()}/86h/1h/0h]${accountKey('t', "m/86'/1'/0'").publicExtendedKey}/<0;1>/*`;
+      await chain.registerDescriptor(ACCOUNT, REGTEST, `tr(${trKey})`, uuid('f', 2));
+      await owner.query(`UPDATE "encrypted_secret" SET "created_at" = now() - interval '1 minute'`);
+      const address = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(4)] });
+      await service.createAddressWallet(OTHER, { blockchain: REGTEST, addresses: [wpkhOf(5)] });
+      const { items } = await service.list(ACCOUNT);
+      expect(items.map((item) => [item.kind, item.id])).toEqual([
+        ['passkey', PASSKEY_WALLET_ID],
+        ['seed', uuid('f', 2)],
+        ['address', address.id],
+      ]);
+      expect(items[0]).toMatchObject({
+        blockchains: [REGTEST],
+        syncState: 'syncing',
+        descriptors: [{ scriptType: 'wpkh' }],
+      });
+      expect(items[1]).toMatchObject({
+        spendableScriptTypes: [],
+        readOnlyReason: 'ScriptTypeNotSpendable',
+        descriptors: [{ scriptType: 'tr' }],
+        secret: { slots: [{ id: uuid('e', 92) }] },
+      });
+    });
+
+    it('orders wallets of the same creation time by id', async () => {
+      for (const id of [uuid('a', 2), uuid('a', 1)]) {
+        await owner.query(
+          `INSERT INTO "account_wallet" ("id", "wallet_account_id", "kind", "blockchain", "created_at")
+           VALUES ($1, $2, 'address', $3, '2030-01-01T00:00:00Z')`,
+          [id, ACCOUNT, REGTEST],
+        );
+      }
+      const { items } = await service.list(ACCOUNT);
+      expect(items.map((item) => item.id)).toEqual([PASSKEY_WALLET_ID, uuid('a', 1), uuid('a', 2)]);
+      expect(items[1]).toMatchObject({ syncState: 'none', blockchains: [REGTEST] });
+    });
+
+    it('answers a fixed address the account derives from its own descriptor as visible at once', async () => {
+      const wallet = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(6)] });
+      const registered = await chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84(6)}/<0;1>/*)`);
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "descriptor_id" = $1, "status" = 'synced', "synced_at" = now() - interval '1 day'`,
+        [registered.descriptorId],
+      );
+      const item = (await service.list(ACCOUNT)).items.find((entry) => entry.id === wallet.id);
+      expect(item?.addresses).toEqual([expect.objectContaining({ address: wpkhOf(6), syncing: false })]);
+    });
+
+    it('removes each kind of wallet with its rows, and nothing of another account', async () => {
+      expect(await failure(service.remove(ACCOUNT, PASSKEY_WALLET_ID))).toBe('409 PasskeyWalletNotRemovable');
+      expect(await failure(service.remove(ACCOUNT, 'nope'))).toBe('404 WalletNotFound');
+      expect(await failure(service.remove(ACCOUNT, uuid('d', 99)))).toBe('404 WalletNotFound');
+      const address = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(7)] });
+      const xpub = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(7) });
+      const key = await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(9, COMPRESSED_G));
+      await secrets.create(
+        ACCOUNT,
+        'imported-seed',
+        uuid('f', 3),
+        parsePayload(payload()),
+        parseSlots([slot({ id: uuid('e', 93) })]),
+        20,
+      );
+      expect(await failure(service.remove(OTHER, address.id))).toBe('404 WalletNotFound');
+      expect(await failure(service.remove(OTHER, key.id))).toBe('404 WalletNotFound');
+      for (const id of [address.id, xpub.id, key.id, uuid('f', 3)]) {
+        await service.remove(ACCOUNT, id);
+      }
+      expect((await service.list(ACCOUNT)).items.map((item) => item.kind)).toEqual(['passkey']);
+      for (const table of ['account_wallet', 'account_wallet_address', 'btc_wallet_descriptor', 'encrypted_secret']) {
+        expect(await owner.query(`SELECT * FROM "${table}"`)).toEqual([]);
+      }
+      // The account's requests of the fixed addresses stay and expire as usual.
+      expect((await owner.query(`SELECT count(*)::int AS "n" FROM "btc_address_request"`))[0].n).toBeGreaterThan(0);
+      // A second delete of a watch-only wallet that is gone meanwhile finds nothing to delete.
+      expect(await store.removeWatchWallet(ACCOUNT, address.id)).toBe(false);
+    });
+
+    it('refuses the removal of a private-key wallet while one of its payments is live', async () => {
+      const key = await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(10, COMPRESSED_G));
+      await owner.query(
+        `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+           "amount", "fee", "fee_rate", "expires_at", "encrypted_secret_id")
+         VALUES ($1, $2, $3, 'cHNidP8=', '[]', '[]', 1, 1, 1, now() + interval '1 minute', $4)`,
+        [ACCOUNT, REGTEST, 'ab'.repeat(32), key.id],
+      );
+      expect(await failure(service.remove(ACCOUNT, key.id))).toBe('409 WalletPaymentPending');
+    });
+  });
+
+  describe('spending', () => {
+    const prepared = (address: string, txid: string): NewPrepared => ({
+      walletAccountId: ACCOUNT,
+      blockchain: REGTEST,
+      txid,
+      psbt: 'cHNidP8=',
+      inputs: [{ txid: 'cd'.repeat(32), vout: 0, value: 1_000, address }],
+      outputs: [{ address: wpkhOf(50), value: 500, kind: 'destination' }],
+      amount: 500,
+      fee: 100,
+      feeRate: 2,
+      ttlMs: 60_000,
+    });
+
+    it('spends a private-key wallet as its own wallet and refuses a watch-only one', async () => {
+      const send = new BitcoinSendStore(api);
+      const key = await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(11, COMPRESSED_G));
+      const keyAddress = publicKeyAddresses(NETWORK, COMPRESSED_G)[0].address;
+      const watched = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(12)] });
+      const xpub = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(8) });
+      await owner.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
+           "derivation_index") VALUES ($1, $2, $3, $4, 0, 0)`,
+        [REGTEST, wpkhOf(13), ACCOUNT, xpub.descriptors[0].descriptorId],
+      );
+      const plain = wpkhOf(14);
+      expect(await send.watchOnly(REGTEST, ACCOUNT, [keyAddress, plain])).toBe(false);
+      expect(await send.watchOnly(REGTEST, ACCOUNT, [plain, wpkhOf(12)])).toBe(true);
+      expect(await send.watchOnly(REGTEST, ACCOUNT, [wpkhOf(13)])).toBe(true);
+      // Another account's watch-only wallet tells nothing.
+      expect(await send.watchOnly(REGTEST, OTHER, [wpkhOf(12), wpkhOf(13)])).toBe(false);
+      expect(await send.spansWallets(REGTEST, ACCOUNT, [keyAddress])).toBe(false);
+      expect(await send.spansWallets(REGTEST, ACCOUNT, [keyAddress, plain])).toBe(true);
+
+      const record = await send.underSpendLock(REGTEST, ACCOUNT, (tx) =>
+        tx.insertPrepared(prepared(keyAddress, 'a1'.repeat(32))),
+      );
+      const [row] = await owner.query(`SELECT "encrypted_secret_id" FROM "bitcoin_prepared_payment" WHERE "id" = $1`, [
+        record.id,
+      ]);
+      expect(row).toEqual({ encrypted_secret_id: key.id });
+      const passkey = await send.underSpendLock(REGTEST, ACCOUNT, (tx) =>
+        tx.insertPrepared(prepared(plain, 'a2'.repeat(32))),
+      );
+      expect(
+        await owner.query(`SELECT "encrypted_secret_id" FROM "bitcoin_prepared_payment" WHERE "id" = $1`, [passkey.id]),
+      ).toEqual([{ encrypted_secret_id: null }]);
+      expect(
+        await failure(
+          send.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared(wpkhOf(12), 'a3'.repeat(32)))),
+        ),
+      ).toBe('400 AddressesOfSeveralWallets');
+      void watched;
+    });
+  });
+
+  describe('the sync service', () => {
+    it('keeps the watch and the request of a fixed wallet address, and expires the rest as before', async () => {
+      await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(20)] });
+      await chain.requestAddresses(REGTEST, ACCOUNT, [wpkhOf(21)]);
+      await chain.requestAddresses(REGTEST, OTHER, [wpkhOf(20)]);
+      await owner.query(`UPDATE "btc_watched_address" SET "first_requested_at" = now() - interval '400 days',
+        "last_requested_at" = now() - interval '400 days'`);
+      await owner.query(`UPDATE "btc_address_request" SET "first_requested_at" = now() - interval '400 days',
+        "last_requested_at" = now() - interval '400 days'`);
+      await new BitcoinStore(syncDb, REGTEST).expireRequested(30, 180);
+      expect(await owner.query(`SELECT "address" FROM "btc_watched_address"`)).toEqual([{ address: wpkhOf(20) }]);
+      expect(await owner.query(`SELECT "wallet_account_id", "address" FROM "btc_address_request"`)).toEqual([
+        { wallet_account_id: ACCOUNT, address: wpkhOf(20) },
+      ]);
+    });
+  });
+
+  describe('the migration', () => {
+    it('gives the sync service only the fixed addresses and the endpoints no update', async () => {
+      const asRole = async (role: string, sql: string) => {
+        const runner = owner.createQueryRunner();
+        await runner.startTransaction();
+        try {
+          await runner.query(`SET LOCAL ROLE "${role}"`);
+          await runner.query(sql);
+          return 'ok';
+        } catch (error) {
+          return (error as Error).message;
+        } finally {
+          await runner.rollbackTransaction();
+          await runner.release();
+        }
+      };
+      expect(await asRole(SYNC_ROLE, `SELECT * FROM "account_wallet_address"`)).toBe('ok');
+      expect(await asRole(SYNC_ROLE, `SELECT * FROM "account_wallet"`)).toContain('permission denied');
+      expect(await asRole(API_ROLE, `UPDATE "account_wallet" SET "kind" = 'xpub'`)).toContain('permission denied');
+    });
+
+    it('refuses a rollback that would lose a private key, and rolls back and up again otherwise', async () => {
+      await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(12, COMPRESSED_G));
+      const migration = new WalletManagement1798810000000();
+      const runner = owner.createQueryRunner();
+      try {
+        await expect(migration.down(runner)).rejects.toThrow('the rollback is refused');
+        await owner.query(`DELETE FROM "encrypted_secret"`);
+        await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(9) });
+        await migration.down(runner);
+        expect(await owner.query(`SELECT * FROM "btc_wallet_descriptor"`)).toEqual([]);
+        expect(await owner.query(`SELECT to_regclass('account_wallet') AS t`)).toEqual([{ t: null }]);
+        // The check of the purposes may carry the name the parallel wallet-seed migration gives it.
+        await migration.up(runner);
+        expect(await owner.query(`SELECT to_regclass('account_wallet') AS t`)).toEqual([{ t: 'account_wallet' }]);
+      } finally {
+        await runner.release();
+      }
+      await expect(
+        owner.query(
+          `INSERT INTO "encrypted_secret" ("id", "wallet_account_id", "purpose", "format_version", "alg", "nonce", "ciphertext")
+           VALUES ($1, $2, 'other', 1, 'A256GCM', $3, $4)`,
+          [uuid('d', 77), ACCOUNT, Buffer.alloc(12), Buffer.alloc(40)],
+        ),
+      ).rejects.toThrow(/check constraint/);
+    });
+  });
+});
