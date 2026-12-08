@@ -263,6 +263,26 @@ function cases(context: Context): Case[] {
     },
     {
       route: `POST ${bitcoinRoute}/prepare`,
+      label: 'prepare a payment for a hardware wallet',
+      // The feature switch reaches the Nest-wired service: with hardwareWallets on, the derivation logic ran and found
+      // none for the passkey addresses (a lost WalletFeatures injection would answer 403 WalletFeatureDisabled).
+      // Refused before anything is stored, so the next case still finds the coins.
+      status: 422,
+      code: 'DerivationUnknown',
+      method: 'POST',
+      path: `${bitcoin}/prepare`,
+      session: true,
+      json: {
+        addresses: [RECEIVE, CHANGE],
+        changeAddress: CHANGE,
+        destination: DESTINATION,
+        amount: '40000',
+        feeRateSatPerVb: 2,
+        bip32Derivation: true,
+      },
+    },
+    {
+      route: `POST ${bitcoinRoute}/prepare`,
       label: 'prepare a payment',
       status: 201,
       method: 'POST',
