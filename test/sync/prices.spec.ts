@@ -495,6 +495,8 @@ describe('price series', () => {
     // Up to three steps on it extends the series; further on the gap is left to the history job.
     expect(headWrite(T, T + 3 * 300, 300)).toEqual({ remove: null });
     expect(headWrite(T, T + 4 * 300, 300)).toBeNull();
+    // Measured in seconds, as the stale end of `seriesHoles`: three steps of the step index can be almost four in time.
+    expect(headWrite(T, T + 4 * 300 - 1, 300)).toBeNull();
   });
 
   it('keeps each period from its length back, and all of `all`', () => {

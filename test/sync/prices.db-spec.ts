@@ -146,13 +146,12 @@ describe('price tables (step 4)', () => {
         [t],
       );
       expect((await store.series('usd', '1d'))?.syncedAt.getTime()).toBeGreaterThan(Date.parse('2021-01-01'));
-      const kept = (await store.series('usd', '1d'))?.points ?? [];
-      const newest = kept[kept.length - 1].time;
+      // t + 300 is the newest point of the 1d series (above).
       await source.query(
         `UPDATE "price_point" SET "synced_at" = CASE WHEN "time" = to_timestamp($1) THEN '2020-01-01T00:00:00Z'::timestamptz
            ELSE now() END
          WHERE "currency" = 'usd' AND "resolution" = '1d'`,
-        [newest],
+        [t + 300],
       );
       expect((await store.series('usd', '1d'))?.syncedAt).toEqual(new Date('2020-01-01T00:00:00Z'));
     } finally {

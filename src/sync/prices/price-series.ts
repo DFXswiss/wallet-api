@@ -38,7 +38,7 @@ export const stepOf = (time: number, step: number): number => Math.floor(time / 
  * history job fills. `remove` is the time of the point it replaces, if any.
  */
 export function headWrite(newest: number | undefined, time: number, step: number): { remove: number | null } | null {
-  if (newest === undefined || time < newest || stepOf(time, step) - stepOf(newest, step) > HOLE_STEPS) {
+  if (newest === undefined || time < newest || time - newest > HOLE_STEPS * step) {
     return null;
   }
   return { remove: time !== newest && stepOf(time, step) === stepOf(newest, step) ? newest : null };
