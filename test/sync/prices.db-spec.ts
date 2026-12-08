@@ -83,11 +83,16 @@ describe('price tables (step 4)', () => {
       const store = new PriceStore(source);
       // Starts a step of 5 minutes and of an hour.
       const t = 1_800_000_000;
-      await writer.addPoints('usd', '1d', [
-        { time: t - 600, price: 1 },
-        { time: t - 300, price: 2 },
-      ]);
-      await writer.addPoints('usd', '1w', [{ time: t - 3600, price: 7 }]);
+      await writer.addPoints(
+        'usd',
+        '1d',
+        [
+          { time: t - 600, price: 1 },
+          { time: t - 300, price: 2 },
+        ],
+        300,
+      );
+      await writer.addPoints('usd', '1w', [{ time: t - 3600, price: 7 }], 3600);
       await writer.saveQuotes([{ currency: 'usd', price: 3 }], new Date((t + 10) * 1000));
       await writer.saveQuotes([{ currency: 'usd', price: 4 }], new Date((t + 40) * 1000));
       await writer.saveQuotes([{ currency: 'usd', price: 5 }], new Date((t + 300) * 1000));
@@ -105,10 +110,17 @@ describe('price tables (step 4)', () => {
       ]);
       expect(await store.series('usd', 'all')).toBeNull();
 
-      await writer.addPoints('usd', '1d', [
-        { time: t - 900, price: 0.5 },
-        { time: t - 600, price: 99 },
-      ]);
+      // A step that holds a point takes no source point, at the same second or another one.
+      await writer.addPoints(
+        'usd',
+        '1d',
+        [
+          { time: t - 900, price: 0.5 },
+          { time: t - 600, price: 99 },
+          { time: t - 590, price: 42 },
+        ],
+        300,
+      );
       await writer.prune('usd', '1d', t - 400, 900);
       await writer.prune('usd', '1w', t - 400, 10_800);
       const kept = [
@@ -149,7 +161,7 @@ describe('price tables (step 4)', () => {
     try {
       const writer = new PriceWriter(db);
       const store = new PriceStore(source);
-      await writer.addPoints('eur', '1d', [{ time: t + 10, price: 100 }]);
+      await writer.addPoints('eur', '1d', [{ time: t + 10, price: 100 }], 300);
       await writer.saveQuotes([{ currency: 'eur', price: 100 }], new Date((t + 10) * 1000));
       await expect(writer.saveQuotes([{ currency: 'eur', price: 13 }], new Date((t + 20) * 1000))).rejects.toThrow(
         'refused',
@@ -159,7 +171,7 @@ describe('price tables (step 4)', () => {
         price: 100,
         sourceTime: new Date((t + 10) * 1000),
       });
-      await expect(writer.addPoints('eur', '1m', [{ time: t, price: -1 }])).rejects.toThrow('check constraint');
+      await expect(writer.addPoints('eur', '1m', [{ time: t, price: -1 }], 3600)).rejects.toThrow('check constraint');
       expect(await writer.series('eur', '1m')).toEqual([]);
     } finally {
       await source.query(`DROP TRIGGER "refuse_13" ON "price_point"`);
@@ -175,10 +187,15 @@ describe('price tables (step 4)', () => {
       const store = new PriceStore(source);
       // Its own state: one usd 1d point long before the period, no chf and eur 1d series.
       await source.query(`DELETE FROM "price_point" WHERE "resolution" = '1d'`);
-      await writer.addPoints('usd', '1d', [
-        { time: 1_800_000_000, price: 4 },
-        { time: 1_800_000_300, price: 5 },
-      ]);
+      await writer.addPoints(
+        'usd',
+        '1d',
+        [
+          { time: 1_800_000_000, price: 4 },
+          { time: 1_800_000_300, price: 5 },
+        ],
+        300,
+      );
       // A step of 5 minutes starts here.
       const now = 1_900_000_200;
       const from = now - 86_400;

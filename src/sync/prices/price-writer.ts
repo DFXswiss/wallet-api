@@ -89,8 +89,16 @@ export class PriceWriter {
     return rows.map((row) => ({ time: Number(row.time), price: Number(row.price) }));
   }
 
-  /** Adds points of steps that have none; a point already stored at the same time stays as it is. */
-  async addPoints(currency: PriceCurrency, period: PricePeriod, points: readonly SeriesPoint[]): Promise<void> {
+  /**
+   * Adds points of steps that have none: a point is skipped when its step of `step` seconds already holds one, also one
+   * that the current price wrote after the series was read. A stored point stays as it is.
+   */
+  async addPoints(
+    currency: PriceCurrency,
+    period: PricePeriod,
+    points: readonly SeriesPoint[],
+    step: number,
+  ): Promise<void> {
     if (points.length === 0) {
       return;
     }
@@ -98,8 +106,14 @@ export class PriceWriter {
       `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
        SELECT $1, $2, $3, to_timestamp(s."time"), s."price", now()
        FROM unnest($4::bigint[], $5::double precision[]) AS s("time", "price")
+       WHERE NOT EXISTS (
+         SELECT 1 FROM "price_point" AS p
+         WHERE p."asset" = $1 AND p."currency" = $2 AND p."resolution" = $3
+           AND p."time" >= to_timestamp(floor(s."time" / $6::double precision) * $6::double precision)
+           AND p."time" < to_timestamp((floor(s."time" / $6::double precision) + 1) * $6::double precision)
+       )
        ON CONFLICT ("asset", "currency", "resolution", "time") DO NOTHING`,
-      [PRICE_ASSET, currency, period, points.map((point) => point.time), points.map((point) => point.price)],
+      [PRICE_ASSET, currency, period, points.map((point) => point.time), points.map((point) => point.price), step],
     );
   }
 

@@ -451,14 +451,20 @@ describe('PriceWriter', () => {
 
   it('adds missing points without touching stored ones, and nothing for none', async () => {
     const { writer, db } = writerWith();
-    await writer.addPoints('usd', '1y', []);
+    await writer.addPoints('usd', '1y', [], 86_400);
     expect(db.calls).toHaveLength(0);
-    await writer.addPoints('usd', '1y', [
-      { time: 10, price: 1 },
-      { time: 20, price: 2 },
-    ]);
+    await writer.addPoints(
+      'usd',
+      '1y',
+      [
+        { time: 10, price: 1 },
+        { time: 20, price: 2 },
+      ],
+      86_400,
+    );
     expect(db.calls[0].sql).toContain('ON CONFLICT ("asset", "currency", "resolution", "time") DO NOTHING');
-    expect(db.calls[0].params).toEqual(['btc', 'usd', '1y', [10, 20], [1, 2]]);
+    expect(db.calls[0].sql).toContain('WHERE NOT EXISTS (');
+    expect(db.calls[0].params).toEqual(['btc', 'usd', '1y', [10, 20], [1, 2], 86_400]);
   });
 
   it('drops the points before the period but the newest of them close to its start', async () => {
@@ -641,10 +647,15 @@ describe('price jobs', () => {
     expect(client.getJson.mock.calls[0][1]).toBe(config.access);
     expect(client.getJson.mock.calls[0][2]).toBe(HISTORY_MAX_BYTES);
     expect(writer.prune).not.toHaveBeenCalled();
-    expect(writer.addPoints).toHaveBeenCalledWith('usd', 'all', [
-      { time: NOW_S - 86_400 * 2, price: 1 },
-      { time: NOW_S - 86_400, price: 2 },
-    ]);
+    expect(writer.addPoints).toHaveBeenCalledWith(
+      'usd',
+      'all',
+      [
+        { time: NOW_S - 86_400 * 2, price: 1 },
+        { time: NOW_S - 86_400, price: 2 },
+      ],
+      86_400,
+    );
   });
 
   it.each([
@@ -682,7 +693,7 @@ describe('price jobs', () => {
     await job('price-history-1d').run();
     await job('price-history-1d').run();
     expect(client.getJson).toHaveBeenCalledTimes(6);
-    expect(writer.addPoints).toHaveBeenLastCalledWith('usd', '1d', [{ time: NOW_S - 600, price: 1 }]);
+    expect(writer.addPoints).toHaveBeenLastCalledWith('usd', '1d', [{ time: NOW_S - 600, price: 1 }], 300);
     expect(writer.prune).toHaveBeenCalledTimes(12);
     expect(writer.series).toHaveBeenCalledTimes(12);
   });
@@ -690,7 +701,7 @@ describe('price jobs', () => {
   it('reports no lag while no series holds a point, and asks again for it on the next run', async () => {
     const { client, writer, job } = setup(() => chart([NOW_S]));
     await expect(job('price-history-all').run()).resolves.toEqual({});
-    expect(writer.addPoints).toHaveBeenCalledWith('chf', 'all', []);
+    expect(writer.addPoints).toHaveBeenCalledWith('chf', 'all', [], 86_400);
     await job('price-history-all').run();
     expect(client.getJson).toHaveBeenCalledTimes(6);
     expect(['empty', 'after 1', 'before 1', '1-2'].map(isAskedEveryRun)).toEqual([true, true, false, false]);
@@ -710,7 +721,7 @@ describe('price jobs', () => {
       'price history 1d not synced (chf: deadlock; eur: prices.example answered 429)',
     );
     expect(writer.addPoints).toHaveBeenCalledTimes(2);
-    expect(writer.addPoints).toHaveBeenLastCalledWith('usd', '1d', [{ time: NOW_S - 600, price: 1 }]);
+    expect(writer.addPoints).toHaveBeenLastCalledWith('usd', '1d', [{ time: NOW_S - 600, price: 1 }], 300);
   });
 
   it('reads the current time by default', async () => {

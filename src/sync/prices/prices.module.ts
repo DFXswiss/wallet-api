@@ -88,7 +88,7 @@ export function priceJobs(
             const url = new URL(historyUrl(config.historyTemplate, currency, HISTORY_DAYS[period]));
             const source = parseMarketChart(await client.getJson(url, config.access, HISTORY_MAX_BYTES));
             const added = missingPoints(points, source, PERIOD_STEP_SECONDS[period], nowSeconds);
-            await writer.addPoints(currency, period, added);
+            await writer.addPoints(currency, period, added, PERIOD_STEP_SECONDS[period]);
             if (from !== null && added.length > 0) {
               // A point kept from before a stop is no longer the newest once the period is filled.
               await writer.prune(currency, period, from, HOLE_STEPS * PERIOD_STEP_SECONDS[period]);
