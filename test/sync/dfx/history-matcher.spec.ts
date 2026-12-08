@@ -153,6 +153,39 @@ describe('history matcher', () => {
     ]);
   });
 
+  it('counts the payment of a sell or swap once: as a send until DFX names it, then in the business transaction', () => {
+    const payment = chainTx({ txId: TXID(4), sent: 10_010_000n, fee: 10_000n });
+    const sell = {
+      uid: 'S2',
+      kind: 'sell' as const,
+      state: 'WaitingForPayment',
+      inputAmount: '0.1',
+      inputAsset: 'BTC',
+      inputNetwork: 'Bitcoin',
+      outputAmount: '9000',
+      outputAsset: 'EUR',
+    };
+    // sent by the wallet, not yet named by DFX: the send and the waiting sell, the 0.1 BTC only once
+    const before = matchHistory([payment], [dfxRow(sell)]);
+    expect(before.map((entry) => entry.kind).sort()).toEqual(['sell', 'send']);
+    const waiting = before.find((entry) => entry.kind === 'sell')!;
+    expect(waiting.entry.legs).toEqual([]);
+    expect(waiting.entry.fiatLegs).toEqual([{ currency: 'EUR', amount: '9000', direction: 'in' }]);
+    expect(before.find((entry) => entry.kind === 'send')!.entry.legs).toEqual([
+      { assetId: 'Bitcoin:BTC', amount: '0.1', direction: 'out' },
+    ]);
+    // named by DFX: one entry with the 0.1 BTC
+    const after = matchHistory([payment], [dfxRow({ ...sell, state: 'PayoutInProgress', inputTxId: TXID(4) })]);
+    expect(after).toHaveLength(1);
+    expect(after[0].entry.legs).toEqual([{ assetId: 'Bitcoin:BTC', amount: '0.1', direction: 'out' }]);
+    // a swap request that was never paid shows no coins leaving
+    const [unpaid] = matchHistory(
+      [],
+      [dfxRow({ ...sell, uid: 'W2', kind: 'swap', outputAsset: 'ETH', outputNetwork: 'Ethereum', outputAmount: '2' })],
+    );
+    expect(unpaid.entry.legs).toEqual([{ assetId: 'Ethereum:ETH', amount: '2', direction: 'in' }]);
+  });
+
   it('shows a pending buy before any delivery, and an unassigned bank deposit on its own', () => {
     const entries = matchHistory(
       [],

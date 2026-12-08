@@ -211,7 +211,12 @@ function dfxEntry(row: DfxRow, chain: ReadonlyMap<string, ChainTx>, used: Set<st
   } else if (row.kind === 'referral') {
     leg(output, row.outputAmount, 'in', legs, fiatLegs);
   } else {
-    leg(input, row.inputAmount, 'out', legs, fiatLegs);
+    // The crypto pay-in of a sell or a swap counts only once DFX names its chain transaction. Before that, the wallet's
+    // payment (if it was sent) is an entry of its own (`send`), so the amount is never shown twice, and a request that
+    // was never paid shows no coins leaving.
+    if (input?.assetId === undefined || row.inputTxId !== null) {
+      leg(input, row.inputAmount, 'out', legs, fiatLegs);
+    }
     // Nothing arrives from a business transaction that failed or went back; its chargeback is what comes back.
     if (state !== 'failed' && state !== 'returned') {
       leg(output, row.outputAmount, 'in', legs, fiatLegs);
