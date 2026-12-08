@@ -445,11 +445,12 @@ read: a wallet on another blockchain is never synced by this sync service, so it
    15-minute step is current: only its `checked_at` moves. The series prices are the first price of each series and the
    prices it gives at the times of the grid before now (`seriesVersions`), not the time a series or a current price was
    written. The series are kept: the current price only replaces or adds the newest point of each series, which
-   normally lies after the grid times and so makes no account due (a source time that lags behind a step boundary can
-   make the accounts due once more); `price-history-<p>`, which drops old points and fills holes every 10 minutes, makes
-   the accounts due when it changes the first price of a series (as the start of a fixed period moves on, mostly at
-   every run of `1d`) or a price at a grid time. Every other account is computed again, those never computed first, then
-   those checked longest ago, at most 100 per run; with more due, the job runs again right after.
+   normally lies after the grid times and so makes no account due (while the source time lags behind a step boundary,
+   each new price written before that boundary makes the accounts due once more); `price-history-<p>`, which drops old
+   points and fills holes every 10 minutes, makes the accounts due when it changes the first price of a series (as the
+   start of a fixed period moves on, mostly at every run of `1d`) or a price at a grid time. Every other account is
+   computed again, those never computed first, then those checked longest ago, at most 100 per run; with more due, the
+   job runs again right after.
 5. Computes each due account in a database transaction of its own (repeatable read, so it sees one snapshot of the
    chain rows): its holdings, the points of every period, the totals; then writes the account and holdings rows and,
    of the points, only those that are new, changed, or gone. So a late transaction or a reorg rewrites the points from
@@ -501,9 +502,10 @@ learned of late is the same: it is counted from its block time, the earlier poin
 
 Scale: a run reads the keys of all accounts with one query over the descriptors, requests, and watched addresses, and
 computes only the due accounts. A rewritten price that changes nothing makes no account due. A new current price
-revalues the current values of all accounts in four set-based statements, without computing a series. A series price
-that moves at a grid time and the next 15-minute step make every account due, so each account is computed about every
-15 minutes; its writes stay small because only changed points are written. An instance with many accounts works through
+revalues the current values of all accounts in four set-based statements, without computing a series. The first price
+of a series that moves as a fixed period moves on (at almost every run of `price-history-1d`, every 10 minutes), a
+series price that moves at a grid time, and the next 15-minute step make every account due, so each account is computed
+about every 5 to 10 minutes; its writes stay small because only changed points are written. An instance with many accounts works through
 them in batches of 100 per run, the job running again at once while accounts are due.
 
 ## Spark

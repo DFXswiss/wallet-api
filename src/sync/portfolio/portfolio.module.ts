@@ -59,8 +59,8 @@ const sha256 = (parts: readonly string[]) => createHash('sha256').update(parts.j
 
 /**
  * The portfolio job (docs/sync-service.md, "Portfolio"). Each run reads the prices and the chain tips once, then the
- * key of every account's inputs in one query. An account whose key (with the series prices at the grid times, the
- * tips, and the current 15-minute step of the grid) is the one stored is only marked as checked; the others are
+ * key of every account's inputs in one query. An account whose key (with the first price of each series and its prices
+ * at the grid times, the tips, and the current 15-minute step of the grid) is the one stored is only marked as checked; the others are
  * computed again, those never computed first, then the ones checked longest ago, at most `batch` per run, each in a
  * database transaction of its own that sees one snapshot of its rows. A portfolio whose account has no wallet any more
  * is deleted. The current prices are not part of the key: when they change, the run revalues the current values of all
