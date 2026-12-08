@@ -16,7 +16,7 @@ export const LocEnvironment: EnvironmentConfig = {
   },
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
   walletFeatures: {
-    assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
-    dfxHistory: true, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
+    assetList: false, // GET /v1/wallet/assets: the central registry of networks and assets
+    dfxHistory: false, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
   },
 };

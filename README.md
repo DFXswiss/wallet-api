@@ -1029,8 +1029,8 @@ progress) appears with its status and is updated; an unassigned bank deposit app
 owner's order of 8 December 2026 for the wallet product requirements ("make sure everything is completed in full"),
 which also covers the DFX link below.
 
-The switch is the feature `dfxHistory` (`src/config/environments/<env>.ts`): on in `dev` and `loc`, off in `stg` and
-`prd`. While it is off, every route of this section answers 403 `WalletFeatureDisabled` before the session check,
+The switch is the feature `dfxHistory` (`src/config/environments/<env>.ts`): on in `dev`, off in `stg`, `prd`, and
+`loc` (which follows Production; the tests switch it on themselves). While it is off, every route of this section answers 403 `WalletFeatureDisabled` before the session check,
 validation, and database access, and the sync service runs none of its jobs.
 
 How it works, under the architecture rule:

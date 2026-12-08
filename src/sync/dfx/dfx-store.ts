@@ -73,7 +73,7 @@ export class DfxStore {
       }
       await tx.query(
         `UPDATE "dfx_link" SET "state" = $2, "credential" = NULL, "key_id" = NULL, "updated_at" = now(),
-           "failures" = 0, "last_error" = $3
+           "last_sync_at" = NULL, "failures" = 0, "last_error" = $3
          WHERE "wallet_account_id" = $1`,
         [link.walletAccountId, end, error],
       );

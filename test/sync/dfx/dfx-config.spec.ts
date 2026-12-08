@@ -7,9 +7,10 @@ const on = () => true;
 describe('DFX history sync configuration', () => {
   it('is off while the feature is off, whatever the variables say', () => {
     expect(readDfxSyncConfig({ SYNC_DFX_API_URL: 'nope' }, 'prd', () => false)).toEqual({ enabled: false });
-    // the environment files: off in prd and stg, on in dev and loc
+    // the environment files: off in prd, stg, and loc, on in dev
     expect(readDfxSyncConfig({}, 'prd')).toEqual({ enabled: false });
     expect(readDfxSyncConfig({}, 'stg')).toEqual({ enabled: false });
+    expect(readDfxSyncConfig({}, 'loc')).toEqual({ enabled: false });
     expect(readDfxSyncConfig({}, 'dev')).toEqual({ enabled: true, link: null });
   });
 

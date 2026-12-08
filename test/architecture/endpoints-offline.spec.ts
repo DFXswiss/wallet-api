@@ -5,6 +5,8 @@ import { DataSource } from 'typeorm';
 import { MAINNET_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import { FINAL_SEQUENCE, buildUnsignedPayment } from '../../src/bitcoin/psbt-builder';
 import { WalletFamilies } from '../../src/config/wallet-families';
+import { WalletFeatures } from '../../src/config/wallet-features';
+import { allFeaturesOn } from '../wallet-features.fixtures';
 import { p2wpkh } from '../bitcoin-fixtures';
 import {
   CHANGE,
@@ -519,7 +521,7 @@ function cases(context: Context): Case[] {
       session: true,
     },
 
-    // The DFX account link and the merged history (feature dfxHistory, on in loc): the database of this service only;
+    // The DFX account link and the merged history (feature dfxHistory, switched on here): the database of this service only;
     // the sync service reads the DFX API.
     {
       route: 'GET /v1/wallet/dfx-link',
@@ -659,6 +661,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(WalletFamilies)
       .useValue(allFamiliesOn())
+      .overrideProvider(WalletFeatures)
+      .useValue(allFeaturesOn())
       .compile();
     app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
     configureWalletApp(app, 'loc', process.env.PASSKEY_ORIGIN);

@@ -6,6 +6,9 @@ import type { ChainTx, MatchedEntry } from './history-matcher';
 /** An account is matched again at least this often, also without a change the due query sees (a reorg, for one). */
 export const REMATCH_AFTER_MINUTES = 10;
 
+/** The SQLSTATE of a serialization failure: the link changed after the snapshot of a match was taken. */
+export const SERIALIZATION_FAILURE = '40001';
+
 type ChainRow = {
   blockchain: string;
   txid: string;
@@ -91,6 +94,12 @@ export class HistoryStore {
   /**
    * Matches one account on one snapshot of the database and stores the result (see {@link replace}); `match` computes
    * the entries from what was read.
+   *
+   * The account's link row is locked `FOR SHARE` first: every change of its DFX rows (a sync, an unlink, a refusal)
+   * and every unlink or relink of wallet-api locks that row as well. A change that comes during the match waits for
+   * it and then makes the account due again; one that committed after the match's snapshot was taken fails the lock
+   * with a serialization failure ({@link SERIALIZATION_FAILURE}), nothing is written, and the account stays due. So
+   * stored entries never stay built from DFX rows that were replaced or deleted.
    */
   rematch(
     walletAccountId: string,
@@ -98,6 +107,7 @@ export class HistoryStore {
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
       await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+      await tx.query(`SELECT 1 FROM "dfx_link" WHERE "wallet_account_id" = $1 FOR SHARE`, [walletAccountId]);
       const chain = await this.chainTransactions(tx, walletAccountId);
       const dfx = await this.dfxRows(tx, walletAccountId);
       const result = match(chain, dfx);

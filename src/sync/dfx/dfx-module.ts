@@ -8,7 +8,7 @@ import { readDfxSyncConfig } from './dfx-config';
 import { parseDfxHistory } from './dfx-parser';
 import { DfxStore, DueLink } from './dfx-store';
 import { dfxState, fingerprint, matchHistory } from './history-matcher';
-import { HistoryStore } from './history-store';
+import { HistoryStore, SERIALIZATION_FAILURE } from './history-store';
 
 export const LINK_JOB = 'dfx.links';
 export const MATCH_JOB = 'history.match';
@@ -121,17 +121,26 @@ export function linkJob(
   };
 }
 
-/** The matching job: recomputes the merged history of every due account (src/sync/dfx/history-matcher.ts). */
+/**
+ * The matching job: recomputes the merged history of every due account (src/sync/dfx/history-matcher.ts). An account
+ * whose link changed during its match (a serialization failure) stays due and is matched again in the next run.
+ */
 export function matchJob(matches: Matches): SyncJob {
   return {
     name: MATCH_JOB,
     intervalMs: MATCH_INTERVAL_MS,
     run: async () => {
       for (const account of await matches.dueAccounts(MATCH_BATCH)) {
-        await matches.rematch(account, (chain, dfx) => {
-          const entries = matchHistory(chain, dfx);
-          return { entries, fingerprint: fingerprint(entries) };
-        });
+        try {
+          await matches.rematch(account, (chain, dfx) => {
+            const entries = matchHistory(chain, dfx);
+            return { entries, fingerprint: fingerprint(entries) };
+          });
+        } catch (error) {
+          if ((error as { code?: unknown })?.code !== SERIALIZATION_FAILURE) {
+            throw error;
+          }
+        }
       }
     },
   };

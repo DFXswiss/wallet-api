@@ -482,7 +482,7 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
 ## DFX history
 
 The DFX history part (`src/sync/dfx/`, README.md "DFX history") runs only while the feature `dfxHistory` of the
-environment is on (`src/config/environments/<env>.ts`: on in `dev` and `loc`, off in `stg` and `prd`). Then the job
+environment is on (`src/config/environments/<env>.ts`: on in `dev`, off in `stg`, `prd`, and `loc`). Then the job
 `history.match` always runs, and the job `dfx.links` when both variables below are set; without them the service warns
 and links stay unsynced, one without the other stops the start.
 

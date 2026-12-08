@@ -207,6 +207,24 @@ describe('history matching job', () => {
     expect(results[0].entries.map((entry) => entry.kind)).toEqual(['receive']);
     expect(results[0].fingerprint).toMatch(/^[0-9a-f]{64}$/);
   });
+
+  it('leaves an account whose link changed during its match for the next run, and fails on other errors', async () => {
+    const matches = {
+      dueAccounts: jest.fn(async () => ['a', 'b']),
+      rematch: jest.fn(async (account: string) => {
+        if (account === 'a') {
+          throw Object.assign(new Error('could not serialize access due to concurrent update'), { code: '40001' });
+        }
+        return true;
+      }),
+    };
+    await expect(matchJob(matches).run()).resolves.toBeUndefined();
+    expect(matches.rematch).toHaveBeenCalledTimes(2);
+    matches.rematch.mockRejectedValueOnce(new Error('database down'));
+    await expect(matchJob(matches).run()).rejects.toThrow('database down');
+    matches.rematch.mockRejectedValueOnce('thrown text');
+    await expect(matchJob(matches).run()).rejects.toBe('thrown text');
+  });
 });
 
 describe('DFX history module', () => {
@@ -216,7 +234,7 @@ describe('DFX history module', () => {
       log,
       context: {
         env,
-        config: { environment: 'loc', databaseUrl: 'postgres://x', health: { host: '', port: 0 }, staleAfterMs: 1 },
+        config: { environment: 'dev', databaseUrl: 'postgres://x', health: { host: '', port: 0 }, staleAfterMs: 1 },
         db: new RecordingDb() as never,
         metrics: {} as never,
         log,

@@ -362,10 +362,66 @@ describe('DFX history on the database', () => {
   });
 
   it('ends a link the DFX API refuses', async () => {
-    const client = { history: jest.fn(async () => undefined), revoke: jest.fn() };
+    const client = {
+      history: jest.fn(async (): Promise<{ body: unknown } | undefined> => ({ body: answer() })),
+      revoke: jest.fn(),
+    };
     await linkJob(new DfxStore(sync), client, box, jest.fn(), new MemoryLogger()).run();
-    expect(await service.link(A)).toMatchObject({ state: 'refused', lastError: 'credential-refused' });
+    expect((await service.link(A)).lastSyncAt).not.toBeNull();
+    await source.query(`UPDATE "dfx_link" SET "next_sync_at" = now() WHERE "wallet_account_id" = $1`, [A]);
+    client.history.mockResolvedValue(undefined);
+    await linkJob(new DfxStore(sync), client, box, jest.fn(), new MemoryLogger()).run();
+    expect(await service.link(A)).toMatchObject({
+      state: 'refused',
+      lastError: 'credential-refused',
+      lastSyncAt: null,
+    });
     expect(await service.saveLink(A, CREDENTIAL)).toMatchObject({ state: 'active', lastError: null });
+  });
+
+  it('answers no sync time of an earlier link after a relink', async () => {
+    // the link of the test before was refused after a sync and linked again
+    expect(await service.link(A)).toMatchObject({ state: 'active', lastSyncAt: null });
+  });
+
+  it('lets a change of the DFX rows during a match wait for it, so the account is matched again', async () => {
+    const history = new HistoryStore(sync);
+    const dfx = new DfxStore(sync);
+    const [row] = await source.query(`SELECT "credential", "key_id" FROM "dfx_link" WHERE "wallet_account_id" = $1`, [
+      A,
+    ]);
+    const link = {
+      walletAccountId: A,
+      credential: row.credential,
+      keyId: row.key_id,
+      failures: 0,
+      updatedAt: new Date(),
+    };
+    await source.query(`DELETE FROM "wallet_history_state"`);
+    let ended: Promise<boolean> | undefined;
+    await history.rematch(A, () => {
+      // the refusal waits for the match's lock of the link
+      ended = dfx.end(link, 'active', 'refused', 'credential-refused');
+      return { entries: [], fingerprint: 'during' };
+    });
+    expect(await ended).toBe(true);
+    expect(await history.dueAccounts(10)).toEqual([A]);
+  });
+
+  it('fails a match whose link changed after its snapshot, and leaves the account due', async () => {
+    const history = new HistoryStore(sync);
+    const runner = source.createQueryRunner();
+    await runner.startTransaction();
+    await runner.query(`UPDATE "dfx_link" SET "failures" = "failures" WHERE "wallet_account_id" = $1`, [A]);
+    const match = history.rematch(A, () => ({ entries: [], fingerprint: 'late' }));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await runner.commitTransaction();
+    await runner.release();
+    await expect(match).rejects.toMatchObject({ code: '40001' });
+    expect(await history.dueAccounts(10)).toEqual([A]);
+    // the job leaves it for the next run, which matches it
+    await matchJob(history).run();
+    expect(await history.dueAccounts(10)).toEqual([]);
   });
 
   it('answers decimals of Postgres without trailing zeros', () => {
