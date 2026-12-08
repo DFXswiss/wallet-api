@@ -154,11 +154,11 @@ describe('price tables (step 4)', () => {
     const db = syncDatabase();
     // Starts a step of 5 minutes; the failing price lands in the step of the newest point, after its removal.
     const t = 1_800_000_000;
-    await source.query(`CREATE FUNCTION "refuse_13"() RETURNS trigger LANGUAGE plpgsql AS $$
-      BEGIN IF NEW."price" = 13 THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$`);
-    await source.query(`CREATE TRIGGER "refuse_13" BEFORE INSERT ON "price_point"
-      FOR EACH ROW EXECUTE FUNCTION "refuse_13"()`);
     try {
+      await source.query(`CREATE FUNCTION "refuse_13"() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN IF NEW."price" = 13 THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$`);
+      await source.query(`CREATE TRIGGER "refuse_13" BEFORE INSERT ON "price_point"
+        FOR EACH ROW EXECUTE FUNCTION "refuse_13"()`);
       const writer = new PriceWriter(db);
       const store = new PriceStore(source);
       await writer.addPoints('eur', '1d', [{ time: t + 10, price: 100 }], 300);
@@ -174,8 +174,8 @@ describe('price tables (step 4)', () => {
       await expect(writer.addPoints('eur', '1m', [{ time: t, price: -1 }], 3600)).rejects.toThrow('check constraint');
       expect(await writer.series('eur', '1m')).toEqual([]);
     } finally {
-      await source.query(`DROP TRIGGER "refuse_13" ON "price_point"`);
-      await source.query(`DROP FUNCTION "refuse_13"()`);
+      await source.query(`DROP TRIGGER IF EXISTS "refuse_13" ON "price_point"`);
+      await source.query(`DROP FUNCTION IF EXISTS "refuse_13"()`);
       await db.close();
     }
   });

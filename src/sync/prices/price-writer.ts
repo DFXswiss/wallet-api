@@ -90,8 +90,9 @@ export class PriceWriter {
   }
 
   /**
-   * Adds points of steps that have none: a point is skipped when its step of `step` seconds already holds one, also one
-   * that the current price wrote after the series was read. A stored point stays as it is.
+   * Adds points of steps that have none: a point is skipped when its step of `step` seconds already holds a committed
+   * point, also one that the current price wrote after the series was read. A price written at the same moment can
+   * still leave a second point in that step, which the chart shows as one more point. A stored point stays.
    */
   async addPoints(
     currency: PriceCurrency,
