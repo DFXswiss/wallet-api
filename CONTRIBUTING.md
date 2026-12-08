@@ -231,8 +231,9 @@ the repository in `DISPATCH_REPO`: the DEV and STG hosts fetch `beta` and `stg` 
 only `latest` (docs/release-image.md, steps 2, 4 and 6). No step below opens a release pull request; the Auto Release PR workflow opens each of them.
 
 At the release of this setup: the default branch is `main`, and GitHub runs a `workflow_run` workflow,
-`issue_comment` and `schedule` only from the default branch. So `release-pr-status.yml` and the guard's trigger on
-"a38 pr event" take effect only once this setup is released to `main`. Until then `main` keeps the release gates of the
+`issue_comment` and `schedule` only from the default branch. So `release-pr-status.yml` takes effect only once this
+setup is released to `main`; the guard's trigger on "a38 pr event" arrives in `main` with the release pull request
+#74, which is merged first. Until then `main` keeps the release gates of the
 earlier setup: its status workflow judges pull requests into `main` only, fails "Main only from develop" for every head
 other than `develop` and posts it again at every sweep (every 10 minutes), so a status set by hand does not last.
 Nothing judges pull requests into `staging`, and the A38 guard reads `.github/pr-guard.json` from `main`, which
