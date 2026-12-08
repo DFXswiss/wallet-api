@@ -127,8 +127,8 @@ The routes per family:
 
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
   `PUT /v1/wallet/addresses` with chain `bitcoin`, and every `/v1/wallet/bitcoin/:blockchain/*` route (`account`,
-  `balance-history`, `descriptor`, `fees`, `prepare`, `submit`). The Esplora and Bitcoin routes belong to this family for
-  every blockchain id (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
+  `balance-history`, `descriptor`, `fees`, `prepare`, `prepare/:prepareId/cancel`, `submit`). The Esplora and Bitcoin
+  routes belong to this family for every blockchain id (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
   the blockchain lookup, so an unknown id answers 403 rather than 404 while the family is off.
   `GET /v1/wallet/esplora/:blockchain/*` needs no session and answers only the paths in "Esplora proxy" below, from the
   database.
@@ -494,7 +494,8 @@ A body of another content type (form bodies included), or without a content type
 body and answers 400 `BadRequest` for the missing required fields.
 
 `account`, `fees`, and `descriptor` (step 3 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)),
-`balance-history` (step 5), and `prepare` and `submit` (step 6) answer from the database of this service; the sync
+`balance-history` (step 5), and `prepare`, `prepare/:prepareId/cancel` and `submit` (step 6) answer from the database
+of this service; the sync
 service fills it and sends the transactions. They depend on no Esplora upstream.
 
 ### `POST descriptor`
@@ -913,6 +914,23 @@ Errors:
 - 503 `SpendLockBusy` (with `Retry-After: 5`): the spend lock of the blockchain was not free within 5 seconds; nothing
   was queued.
 
+### `POST prepare/:prepareId/cancel`
+
+`POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel` (no body) releases a prepared payment the user will
+not send (the review was cancelled) and answers 204 without a body. The prepared payment expires at once: its inputs
+are free for the next prepare instead of staying reserved for the 10 minutes of its life, it no longer counts towards
+the 20 live prepares, and its submit answers 410 `PrepareExpired`. A repeat, or the release of an expired one, answers
+204 as well and does not move its expiry. It takes the locks of prepare and submit (the account's, then the
+blockchain's), so it never releases a payment while that payment is being queued, and it uses no prepare budget. Like
+prepare and submit it reads and writes only the database of this service.
+
+Errors:
+
+- 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
+- 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id.
+- 409 `PrepareAlreadySubmitted`: the payment was submitted; a submitted payment is never released.
+- 503 `SpendLockBusy` (with `Retry-After: 5`): the locks were not free within 5 seconds; nothing was released.
+
 ## Spark addresses
 
 `PUT /v1/wallet/addresses` with chain `spark` stores only a Spark address that the device can have derived. The rules
@@ -970,10 +988,11 @@ wrappedKey }] }`, 1 to 10 slots with distinct ids and passkeys. Answers 201 with
   watched addresses (and so their outputs and history rows). An address another account had asked for before the
   import's descriptor covered it is watched again once that account asks for it again. A descriptor deleted while the
   sync service derives its addresses makes one round of the sync fail on the foreign key; the next round goes on.
-  Refused with 409 `ImportedSeedPaymentPending` while a payment of the import is live (prepared, not submitted and
-  not expired, or submitted and still `queued` or `broadcast`): its status follows the import's watched addresses.
-  The delete takes the account's lock that prepare and submit take as well, so no payment of the import is prepared
-  or queued meanwhile; submit judges its prepare live by the time it holds the locks.
+  Refused with 409 `ImportedSeedPaymentPending` while a payment of the import is live (submitted and still `queued`
+  or `broadcast`): its status follows the import's watched addresses. A payment of the import that was prepared and
+  never submitted does not keep it: the delete releases it as `POST prepare/:prepareId/cancel` does, so its submit
+  answers 410 `PrepareExpired`. The delete takes the account's lock that prepare and submit take as well, so no
+  payment of the import is prepared or queued meanwhile; submit judges its prepare live by the time it holds the locks.
 - `POST /v1/wallet/imported-seeds/:id/slots/:slotId/delete`: 204. The last slot of an import cannot be deleted (delete
   the import).
 
