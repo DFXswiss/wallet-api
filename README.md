@@ -154,16 +154,23 @@ the sync service resolves them through `external_lookup` (step 7b). Until then e
 stay in the database and are listed again when their family is switched on. `GET /v1/wallet/prices`,
 `GET /v1/wallet/prices/btc/history`, and `GET /v1/wallet/lists/:id` do not belong to a family.
 
-### Wallet features
+### Features
 
-Features that are deployed switched off until they are released have one switch each in `walletFeatures` of the same
-environment files (`src/config/wallet-features.ts`). Every file must set every feature to `true` or `false`; a missing
-or unknown switch or another value stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled`
-before the session check and any other work.
+A feature that is deployed before it is released has a switch of its own in each environment file,
+`walletFeatures` (src/config/wallet-features.ts). Every file must set every feature to `true` or `false`; a missing
+switch, another value, or an unknown feature stops boot. While a feature is off, its routes answer 403
+`WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
+else behaves as without the feature. `GET /v1/wallet/config` does not list the features.
 
-| Feature            | Routes                                 | `prd`   | `stg`   | `dev`  | `loc`  |
-| ------------------ | -------------------------------------- | ------- | ------- | ------ | ------ |
-| `walletManagement` | `/v1/wallet/wallets` (section Wallets) | `false` | `false` | `true` | `true` |
+| Environment (`ENVIRONMENT`) | `walletManagement` |
+| --------------------------- | ------------------ |
+| `prd`                       | `false`            |
+| `stg`                       | `false`            |
+| `dev`                       | `true`             |
+| `loc`                       | `true`             |
+
+- `walletManagement`: every route of `/v1/wallet/wallets` (section "Wallets"): the wallet list of the account,
+  watch-only wallets from addresses or extended public keys, private-key wallets, their key slots, and their removal.
 
 ## Spark
 
@@ -1045,7 +1052,7 @@ plaintext, and nothing in it can open a ciphertext. Every route below refuses a 
 anything else happens (see "Errors"). Watch-only wallets store no label: names exist only inside the device's
 ciphertexts, as the imported seeds decided; a client keeps the name of a watch-only wallet on the device.
 
-The routes belong to the feature `walletManagement` (section "Wallet features": `true` in `dev` and `loc`, `false` in
+The routes belong to the feature `walletManagement` (section "Features": `true` in `dev` and `loc`, `false` in
 `stg` and `prd`). While it is off, every route below answers 403 `WalletFeatureDisabled` before the session check and
 any other work; nothing else changes. While it is on, the checks run in this order: session (401), the
 plaintext-secret check (400 `PlaintextSecretRefused`), JSON types (400 `BadRequest`), the budget of the account (60
