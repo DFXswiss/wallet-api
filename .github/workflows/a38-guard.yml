@@ -1,7 +1,7 @@
 # A38 report guard: trusted-base audit of the author-measured local CI report.
 # Does NOT check out the pull request. Does NOT execute scripts from the PR.
 # This file follows the template of DFXswiss/agent (examples/a38-guard.yml and that repository's own
-# .github/workflows/a38-guard.yml); test/workflow-triggers.spec.ts pins its parts that must stay the template's.
+# .github/workflows/a38-guard.yml); test/workflow-runners.spec.ts pins its parts that must stay the template's.
 # The composite action is pinned to a reviewed full commit SHA of DFXswiss/agent; move the pin only through a
 # reviewed change. GitHub runs issue_comment, schedule and workflow_run only from the default branch (main): a change
 # here takes effect only once it is released to main.
