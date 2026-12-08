@@ -56,7 +56,7 @@ export class MemorySendStore {
   readonly prepared = new Map<string, MemoryPrepared>();
   /** Outgoing rows by an id of their own; several rows may have one txid. */
   readonly outbox = new Map<string, MemoryOutgoing>();
-  /** Addresses that belong to a wallet account (by descriptor or first request); others belong to the caller. */
+  /** Addresses that belong to a wallet account (by descriptor or a verified submit); others belong to the caller. */
   readonly owners = new Map<string, string>();
   readonly notifications: string[] = [];
   readonly locks: Array<[string, string | null]> = [];
@@ -149,6 +149,13 @@ export class MemorySendStore {
     return addresses.filter((address) => (this.owners.get(address) ?? walletAccountId) !== walletAccountId);
   }
 
+  /** The imported seed an address of the account belongs to (absent: the passkey wallet). */
+  readonly imports = new Map<string, string>();
+
+  async spansWallets(_blockchain: string, _walletAccountId: string, addresses: readonly string[]) {
+    return new Set(addresses.map((address) => this.imports.get(address) ?? '')).size > 1;
+  }
+
   /** The outgoing row of a prepared payment, as the test sees it (not a copy). */
   rowOf(prepareId: string): MemoryOutgoing | undefined {
     return [...this.outbox.values()].find((row) => row.prepareId === prepareId);
@@ -224,6 +231,15 @@ class MemorySpendTransaction {
 
   countLive(walletAccountId: string): Promise<number> {
     return this.store.countLive(walletAccountId);
+  }
+
+  /** Like the SQL: an address without owner becomes the account's; an owner is never replaced. */
+  async claimOwnership(walletAccountId: string, addresses: readonly string[]): Promise<void> {
+    for (const address of addresses) {
+      if (!this.store.owners.has(address)) {
+        this.store.owners.set(address, walletAccountId);
+      }
+    }
   }
 
   async sweepExpired(): Promise<void> {

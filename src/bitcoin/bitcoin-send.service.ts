@@ -484,7 +484,11 @@ export class BitcoinSendService {
     if (!record.live) {
       throw walletError(410, 'PrepareExpired');
     }
-    const queued = await this.store.underSpendLock(blockchain, null, async (spend) => {
+    // Under the account's lock too, in the order prepare takes them (account, then blockchain): deleting an imported seed
+    // holds that lock while it checks for live payments, so this submit is either queued before that check, or it runs
+    // after the delete and judges its prepare by the time it got the lock (`live` reads `clock_timestamp()`): the delete
+    // passed only for an expired prepare, which stays expired.
+    const queued = await this.store.underSpendLock(blockchain, walletAccountId, async (spend) => {
       const locked = await spend.lockPrepared(record.id, walletAccountId);
       if (!locked || locked.submittedAt) {
         // A parallel submit of the same payment was first; its row is answered below.
@@ -493,6 +497,14 @@ export class BitcoinSendService {
       if (!locked.live) {
         throw walletError(410, 'PrepareExpired');
       }
+      // The signatures of the inputs were verified above: the account presented a transaction validly signed by the key
+      // of each input address, so the addresses without owner become its own. Nothing else claims an address. This is
+      // not a proof that the account holds the key: a copy of a transaction the key holder signed outside this service
+      // passes too when prepare builds the same txid (README, `POST prepare`, "What remains").
+      await spend.claimOwnership(
+        walletAccountId,
+        locked.inputs.map((input) => input.address),
+      );
       const destination = locked.outputs.find((output) => output.kind === 'destination') as BitcoinPreparedOutput;
       return spend.queue({
         blockchain,
@@ -510,15 +522,22 @@ export class BitcoinSendService {
   }
 
   /**
-   * The account's outgoing transactions that are not final yet or became final recently, newest first. `account`
-   * reads them on its read snapshot (`db`), so they agree with its outputs.
+   * The outgoing transactions of one wallet of the account (`importId` null: the passkey wallet) that are not final yet
+   * or became final recently, newest first. `account` reads them on its read snapshot (`db`), so they agree with its
+   * outputs.
    */
-  async outgoing(walletAccountId: string, blockchain: string, db?: Queryable): Promise<BitcoinOutgoingDto[]> {
+  async outgoing(
+    walletAccountId: string,
+    blockchain: string,
+    importId: string | null,
+    db?: Queryable,
+  ): Promise<BitcoinOutgoingDto[]> {
     const rows = await this.store.outgoingOfAccount(
       walletAccountId,
       blockchain,
       OUTGOING_RECENT_MS,
       MAX_OUTGOING_IN_VIEW,
+      importId,
       db,
     );
     return rows.map(outgoingView);
@@ -568,11 +587,15 @@ export class BitcoinSendService {
   }
 
   /**
-   * Asks the sync service to watch the spending addresses and the change address, answers 403 `AddressNotOwned` when
-   * a spending address belongs to another wallet account (`BitcoinSendStore.foreignAddresses`), and 409
+   * Asks the sync service to watch the spending addresses and the change address, answers 409
    * `AccountSyncPending` while a spending address is not synced (new, not synced since the wallet account first asked
-   * for it, rolled back, or failed last time). The ownership is checked after the watch request, so an address no
-   * account asked for before becomes this account's and is answered as pending, like before.
+   * for it, rolled back, or failed last time) or the account may not spend from it (`BitcoinSendStore.foreignAddresses`:
+   * another account owns it, or a descriptor of another account derives it). Both cases get the same answer after the
+   * same reads, so, for an address no descriptor of the account derives, the first answer does not tell whether it
+   * belongs to another wallet account; after one sync pass it does, since an unclaimed address then goes on to the coin
+   * selection while an owned one stays refused. For an address of the account's own descriptor it tells at once: an
+   * unclaimed one is visible without a pass (README, `POST prepare`, "What remains"). Prepare claims no
+   * address; a submit with valid signatures claims the addresses of its inputs.
    */
   private async assertAddressesSynced(
     blockchain: string,
@@ -589,12 +612,15 @@ export class BitcoinSendService {
     if (!statuses) {
       throw walletError(409, 'TooManyAddresses');
     }
-    if ((await this.store.foreignAddresses(blockchain, walletAccountId, addresses)).length > 0) {
-      throw walletError(403, 'AddressNotOwned');
-    }
+    const foreign = await this.store.foreignAddresses(blockchain, walletAccountId, addresses);
     const synced = (address: string) => (statuses.get(address) as WatchedStatus) === 'synced';
-    if (!addresses.every(synced)) {
+    if (foreign.length > 0 || !addresses.every(synced)) {
       throw walletError(409, 'AccountSyncPending');
+    }
+    // One payment spends the coins of one wallet: the passkey wallet or one imported seed (M-03 part B). Checked only
+    // after the addresses proved to be the account's, so the answer tells nothing about another account.
+    if (await this.store.spansWallets(blockchain, walletAccountId, addresses)) {
+      throw walletError(400, 'AddressesOfSeveralWallets');
     }
   }
 

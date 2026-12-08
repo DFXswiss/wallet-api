@@ -1,3 +1,4 @@
+import { HttpException } from '@nestjs/common';
 import * as btc from '@scure/btc-signer';
 import { randomUUID } from 'node:crypto';
 import { MAX_LIVE_PREPARES, PREPARE_RETENTION_MS, PREPARE_TTL_MS } from '../../src/bitcoin/bitcoin-limits';
@@ -365,21 +366,67 @@ describe('prepare from the database', () => {
     });
   });
 
-  it('answers 403 AddressNotOwned for a spending address of another account and reserves nothing', async () => {
+  it('answers 400 AddressesOfSeveralWallets for addresses of two wallets of the account and reserves nothing', async () => {
+    const { service, store } = funded();
+    store.imports.set(RECEIVE, '00000000-0000-4000-8000-0000000000a1');
+    store.locks.length = 0;
+    expect(
+      await walletCodeAsync(() =>
+        service.prepare(ACCOUNT, REGTEST, prepareDto({ addresses: [RECEIVE, CHANGE], changeAddress: CHANGE })),
+      ),
+    ).toEqual({ status: 400, code: 'AddressesOfSeveralWallets' });
+    expect(store.locks).toEqual([]);
+    expect(store.prepared.size).toBe(0);
+  });
+
+  it('answers a spending address of another account like one not synced yet and reserves nothing', async () => {
     const { service, store } = funded();
     store.owners.set(RECEIVE, ACCOUNT);
     store.locks.length = 0;
+    /** The whole refusal: status and body. */
+    const refusal = async (account: string, addresses: string[]) => {
+      try {
+        await service.prepare(account, REGTEST, prepareDto({ addresses, changeAddress: CHANGE, amount: 'max' }));
+      } catch (error) {
+        return { status: (error as HttpException).getStatus(), body: (error as HttpException).getResponse() };
+      }
+      throw new Error('Expected a refusal');
+    };
+    const pending = {
+      status: 409,
+      body: { statusCode: 409, code: 'AccountSyncPending', message: 'AccountSyncPending' },
+    };
     for (const addresses of [[RECEIVE], [CHANGE, RECEIVE]]) {
-      expect(
-        await walletCodeAsync(() =>
-          service.prepare(OTHER_ACCOUNT, REGTEST, prepareDto({ addresses, changeAddress: CHANGE, amount: 'max' })),
-        ),
-      ).toEqual({ status: 403, code: 'AddressNotOwned' });
+      expect(await refusal(OTHER_ACCOUNT, addresses)).toEqual(pending);
     }
+    // An address nobody owns that is not synced yet: the same answer.
+    expect(await refusal(OTHER_ACCOUNT, [p2wpkh(6, REGTEST_PARAMS)])).toEqual(pending);
     expect(store.locks).toEqual([]);
     expect(store.prepared.size).toBe(0);
     // The owner still spends its outputs.
     await expect(service.prepare(ACCOUNT, REGTEST, prepareDto())).resolves.toMatchObject({ amount: 40_000 });
+  });
+
+  it('claims the input addresses only with a submit whose signatures it verified', async () => {
+    const { service, store } = funded();
+    // Neither a refused nor a passing prepare claims an address.
+    expect(await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '200000' })))).toEqual({
+      status: 422,
+      code: 'InsufficientFunds',
+    });
+    const prepared = await service.prepare(ACCOUNT, REGTEST, prepareDto());
+    expect(prepared).toMatchObject({ changeAddress: CHANGE, inputs: [{ address: RECEIVE }] });
+    expect([...store.owners]).toEqual([]);
+    // A submit without a valid signature claims nothing.
+    expect(
+      await walletCodeAsync(() =>
+        service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, psbt: prepared.psbt }),
+      ),
+    ).toEqual({ status: 400, code: 'TransactionNotSigned' });
+    expect([...store.owners]).toEqual([]);
+    // The signed submit claims the address of its input, not the change address.
+    await service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: signedHex(prepared) });
+    expect([...store.owners]).toEqual([[RECEIVE, ACCOUNT]]);
   });
 
   it('answers 409 TooManyAddresses when the account has requested its cap of addresses', async () => {
@@ -523,9 +570,10 @@ describe('submit into the outbox', () => {
       body: { txid: payment.txid, prepareId: payment.prepareId, status: 'broadcast', alreadySubmitted: false },
     });
     expect(store.notifications).toEqual([REGTEST]);
+    // Submit takes the account's lock as prepare does: a delete of the payment's import waits for it (M-03 part B).
     expect(store.locks).toEqual([
       [REGTEST, ACCOUNT],
-      [REGTEST, null],
+      [REGTEST, ACCOUNT],
     ]);
     const row = store.rowOf(payment.prepareId);
     expect(row).toMatchObject({
@@ -859,10 +907,10 @@ describe('outgoing transactions in the account view', () => {
     const { service, store } = funded();
     const payment = await service.prepare(ACCOUNT, REGTEST, prepareDto());
     await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex: signedHex(payment) });
-    expect(await service.outgoing(ACCOUNT, REGTEST)).toEqual([
+    expect(await service.outgoing(ACCOUNT, REGTEST, null)).toEqual([
       expect.objectContaining({ txid: payment.txid, status: 'broadcast', prepareId: payment.prepareId }),
     ]);
-    expect(await service.outgoing(OTHER_ACCOUNT, REGTEST)).toEqual([]);
+    expect(await service.outgoing(OTHER_ACCOUNT, REGTEST, null)).toEqual([]);
     expect(store.outbox.size).toBe(1);
   });
 });

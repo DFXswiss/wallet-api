@@ -32,15 +32,41 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads               | Writes                                                                                              |
-| ------------- | ------------------- | --------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | everything          | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows            |
-| `wallet_sync` | the tables it syncs | `sync_job_state` and the synced rows (Bitcoin, `price_quote`, `price_point`); nothing of the others |
+| Role          | Reads                                                     | Writes                                                                                                                        |
+| ------------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | everything except the sync service's own `btc_probe_turn` | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows                                      |
+| `wallet_sync` | the tables it syncs                                       | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`) and its own `btc_probe_turn`; nothing of the others |
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`); wallet-api inserts requests and renews their times only (an expired request
-starts again with a new `first_requested_at`). wallet-api records the first requester of an address once
-(`btc_address_owner`); the sync service only reads it, and nobody changes or deletes it.
+starts again with a new `first_requested_at`). wallet-api records the owner of an address once, the account whose
+submit of a signed spend of it passed the signature check first (`btc_address_owner`); the sync service only reads it,
+and nobody changes or deletes it. The one-time migration `ProvenAddressOwner1798480000000` deleted the owner rows of
+the earlier rule (the first account that asked) unless a transaction of their account that spends from the address has
+the status `broadcast` or `confirmed` (`btc_outgoing_transaction`). These statuses follow the txid, not the stored
+witness: the broadcaster counts the node's "already known" answers as broadcast, and the chain sync sets them when a
+transaction with that txid is seen. A kept row therefore shows only that a transaction with that txid, validly signed
+by the address key, reached the network: a row queued before submit verified signatures, with a junk witness and the
+txid of a transaction the key holder sent elsewhere, is kept as well (the same limit as the copy case, README,
+`POST prepare`, "What remains"). The owner decides over a
+descriptor of another account that derives the address: prepare, `account`, and `balance-history` treat such an
+address as no address of that descriptor, also while its row stays linked (an owner whose signed submit came after the
+gap extension linked the address; wallet-api may update only `last_requested_at` of `btc_watched_address`, so it
+cannot unlink a row). The last turn of each account on probation (`btc_probe_turn`, below) is the sync service's alone;
+wallet-api has no access to it.
+
+**Deploy condition of `ProvenAddressOwner1798480000000`.** The migration runs once, when the first container of the new
+image starts (`docker/entrypoint.sh`, before the API listens). Every API container of an earlier image must be stopped
+before it runs, and none may serve requests afterwards: replace the API container, with no overlap of an old and a new
+instance. An old container still writes an owner row for every address that `account`, `balance-history`, or
+`prepare` names first, and the new code treats such a row as an owner like any other, for good: a squat written in that
+window locks the key holder out of prepare until the row is removed by hand, and an address an account only asked for
+in that window is that account's. If old and new containers did overlap, run the first statement of the migration (the
+`DELETE` of the owner rows that no `broadcast` or `confirmed` transaction of their account backs) once more after the
+last old container stopped. It deletes every owner row that no `broadcast` or `confirmed` transaction of its account
+backs, also a signature-verified claim of the new code whose payment is still queued or was refused (`rejected`,
+`failed`); such an address is claimed again by its holder's next submit, and meanwhile a descriptor of another account
+can take it.
 
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the
@@ -51,8 +77,9 @@ query opens a new connection, and the `database` job reports the outage on `/hea
 
 ## Configuration
 
-Environment variables only; nothing has a default that points at a server. Error messages name the variable, never its
-value.
+Environment variables, apart from the feature switches: those come from the environment file in
+`src/config/environments/` that `ENVIRONMENT` selects (CONTRIBUTING.md, "Feature configuration"). Nothing has a default
+that points at a server. Error messages name the variable, never its value.
 
 | Variable                    | Required | Meaning                                                                   |
 | --------------------------- | -------- | ------------------------------------------------------------------------- |
@@ -125,8 +152,15 @@ Per blockchain three Electrum connections to its one server (`src/sync/bitcoin/`
 `bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, and `.broadcast`. The connection `chain` carries the tip, the fees,
 the broadcasts, and the control request of the address work; the connection `addresses` carries the subscriptions and
 reads of the confirmed addresses; the connection `probe` reads the addresses on probation, without subscriptions.
-electrs answers the requests of a connection in order, and a request that times out closes its connection, so a slow
-address never holds up the tip, the fees, a broadcast, or the confirmed addresses. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
+electrs answers the requests of a connection in order, and a request that times out closes its connection, so a
+timed-out address read never closes the connection of the tip, the fees, and the broadcasts, or that of the confirmed
+addresses. The connections do not isolate the server's work: electrs 0.12 serves all its connections one request
+after the other, so a slow lookup of an address delays the requests of every other connection and can make them time
+out. Each address read therefore costs the server one lookup before the history bound decides (see "Requested
+addresses are bounded"); a timed-out request on probation puts its address into quarantine at once, and one of a
+confirmed address waits for a decision once the server is idle again (see "Quarantine"). Full
+isolation needs a separate Electrum server for the addresses on probation; that is infrastructure outside this
+repository and not in place. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
 to Bitcoin Core, no `rpcauth` user, and no port of the node. electrs answers everything; fees, verbose transactions,
 and broadcasts it passes on to its node with its own credentials (docs/sync-migration-plan.md, 2.2). The methods used are listed in `ELECTRUM_METHODS`
 (`src/sync/bitcoin/bitcoin-chain-sync.ts`).
@@ -142,10 +176,13 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   it are lost (in an address run that fails the run), and the next connect subscribes every wanted scripthash again,
   without the one that timed out. electrs answers a connection in order, so the timer of a request starts at its turn, once every
   request before it is answered: a request is never blamed for the time of a batch. A subscription that failed among
-  others is not booked on its address: once the control request passes, the address goes back to probation without
-  counting a failure (in the same address run when it failed in that run's batch, in the next address run when it
-  failed at a connect), and the probe reads it alone and decides; when the control request fails, it is the server's
-  failure, nothing is booked, the addresses are subscribed again, and the run goes on. The backoff starts again from
+  others is not booked on its address. One the server refused goes back to probation without counting a failure once
+  the control request passes (in the same address run when it failed in that run's batch, in the next address run when
+  it failed at a connect), and the probe reads it alone and decides; when the control request fails, it is the server's
+  failure, nothing is booked, the addresses are subscribed again, and the run goes on. One that timed out makes its
+  address a suspect, without a control request (see "Quarantine"), and ends the requests of that address run; a
+  refusal of the same batch (or of the same connect) is then not decided either, because no control request is sent
+  after a timeout: the address is subscribed again by a later run, which decides on it. The backoff starts again from
   its minimum after every connect whose resubscription kept the connection.
 - **Tip and node height.** `btc_chain_tip` holds the tip of the index (`height`, `hash`) and the height of its node
   (`node_height`). Electrum has no method for the node's height, so it is measured through electrs: the coinbase of
@@ -171,7 +208,8 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
      see is sent again every 10 min.
      The sync service writes only the status columns of the outbox; wallet-api only inserts (`test/send/` checks the
      grants).
-- **Addresses.** A new or changed address is read with `blockchain.scripthash.get_history` and `.listunspent`; missing
+- **Addresses.** A new or changed address is read with `blockchain.scripthash.get_history`, then, once the history
+  bound passed, with `.listunspent`; missing
   transactions with `blockchain.transaction.get` (they are also the previous transactions of the PSBT's
   `nonWitnessUtxo`). One database transaction writes `btc_transaction` (without witness), `btc_address_transaction`
   (received and sent per address), `btc_utxo` (an output spent by an unconfirmed transaction stays, with
@@ -185,39 +223,106 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   `addresses`, and read again there when its status changes or a rollback asks for it, the longest unsynced first, before
   anything else of a run. Every other address (never synced, or failed and out of quarantine) is on probation: per round
   of a run at most `PROBE_BATCH` (20) of them are read one after the other on `probe`, derived addresses of descriptors
-  first, then those that never failed, then the most recently requested. The first timeout closes `probe` and ends the
-  round, so a run costs at most one timeout per round, whatever the number of slow addresses, and a slow read on
-  probation never closes `addresses`. An address that syncs on probation is subscribed alone on `addresses`: the server
-  taking it confirms the address (its failures are over); refusing it or not answering in time is a further failure of
-  the address, so its pause doubles. That one subscription is the only request of probation on `addresses`: when the
-  server does not answer it in time, `addresses` closes like after any timeout and subscribes the confirmed addresses
-  again when it reconnects. A run that fails after an address synced on probation but before its subscription leaves
-  it confirmed in the database; the next run loads every confirmed address and subscribes the ones that are not.
-- **Quarantine.** When the read of an address fails (an error answer or a timeout of the server; a lost connection and
-  a failing database end the run instead, see below), or its subscription alone after a read on probation, the
-  control request on `chain` decides whose failure it
-  is: the server's tip, the coinbase of its tip block from the node (`blockchain.transaction.get`), and the subscription
-  of a script nobody pays to. When it fails too, the server fails: the run fails and nothing is booked on the address, so
-  everything is tried again on the next run. Otherwise the address is marked `error` with `last_error`, counts
+  first (not bounded across accounts, descriptors per account each with its gap limit), then the requested ones by
+  failure count (never failed first), and within each failure count in turns of the accounts that asked for them
+  (every account's oldest request first, then every account's second, and so on, by first request). Within a turn the
+  accounts come in the order their turn came due: the time of the request, or the account's last read on probation
+  if that was later. Every address the probe reads (synced, failed, timed out, or refused) takes the turn of the
+  account it was read for at once (`btc_probe_turn`), so that account goes behind every account that waits from
+  before in the lists of the next rounds. An address several accounts asked for takes the earliest turn among their
+  requests, with the account and the time of that same request, so an account that asks later cannot lend an address
+  an older time; an address without a request is a turn of its own, due when it was added. So asking again moves
+  nothing ahead, and an account's never-failed first address (its oldest never-failed address on probation) waits,
+  counted from the first round that starts after it is due, after the derived addresses and the addresses without a
+  request that were due before, for at most one read of every other account whose first turn was not due later,
+  however many addresses they asked for and over any number of rounds; failed addresses come after, in turns per
+  failure count. A round reads the list it took at its start, so a round already underway when the address comes due
+  first finishes that list: up to `PROBE_BATCH` reads, possibly several of one account (when fewer accounts wait than
+  the list holds), and at most one timeout. The first timeout closes `probe` and ends the round, so a run costs at most
+  one timeout per round, whatever the number of slow addresses, and a slow read on probation never closes `addresses`.
+  The turn is taken when the read was sent and ended, before the address's confirming subscription: a read that timed
+  out takes it whether or not its timeout is booked (see "Quarantine"); an address the round did not reach (after a
+  timeout of the run, or the connection is gone), a read held while a connection resubscribes, and a read that a lost
+  connection or a failing database ended take none. An address that syncs on probation is subscribed alone on `addresses`, right after
+  its read and before the next address is read: the server taking it confirms the address (its failures are over);
+  refusing it or not answering in time is a further failure of the address, so its pause doubles, and a timeout ends
+  the round as well. That one subscription is the only request of probation on `addresses`: when the server does not
+  answer it in time, `addresses` closes like after any timeout and subscribes the confirmed addresses again when it
+  reconnects. A run that fails, or ends on a timeout, after an address synced on probation but before its subscription
+  leaves it confirmed in the database; the next run loads every confirmed address and subscribes the ones that are not
+  (also one whose subscription timed out behind an earlier timeout and was not booked). Every connection reports each
+  request that timed out to the sync before its caller learns of it, also one whose answer nobody awaits. After any
+  timeout during a run, on any of the three connections (a read, a subscription of the batch, a confirming
+  subscription, a decision on a suspect, a subscription of a reconnect, which resubscribes in batches of 100 while a
+  run may already go on, an unsubscribe of expired addresses or of an address over the history bound, a ping, the
+  handshake of a connect, the control request, the tip, the fees, a broadcast), after a subscription that timed out
+  before the run, and while a suspect is still undecided (see "Quarantine"), the run sends no further request to the
+  server: no expiry of requested addresses, no control request (so a refusal of the same batch is not booked in that
+  run; each of its four requests is sent only while no timeout is known, so a timeout reported during one of them stops
+  the rest), no decision, no subscription, no unsubscribe, no read, no probe and no further gap round. The batch subscription
+  of the confirmed addresses and the unsubscribe of expired addresses go out in batches of 100 and stop before the next
+  batch; a batch already sent cannot be withdrawn. The addresses of a stopped subscription stay unsubscribed until the
+  next run subscribes them; those of a stopped unsubscribe are no longer watched all the same. The resubscription of a
+  reconnect belongs to its connection, not to the run, and is not stopped. electrs finishes the
+  lookup that timed out, and any request behind it would time out as well. Only the first timeout of a run can be
+  booked on its address, and only when it was one of that address's own requests; a request that was already on its
+  way may time out behind it and books nothing. A descriptor address found used before the timeout triggers the next
+  run, which extends its gap. A run that ends on a timeout loses no work: the status hashes it took go back to the next
+  run, as after a failed run (a timeout of another connection leaves `addresses` open, so no resubscription would bring
+  them again), and a suspect whose decision was cut short stays a suspect.
+- **Quarantine.** electrs serves its connections one request after the other, so a control request sent after a
+  timeout waits behind the same slow lookup and times out as well; a timeout is therefore never followed by a control
+  request at once. Where a timeout is booked depends on the address:
+  - On probation, a timed-out read or confirming subscription is the address's failure at once when it is the first
+    timeout of the run. The address is not confirmed, the read is its own, and nothing of the same run waits ahead of
+    it. While a connection resubscribes after a reconnect (in batches of 100, whose timers start only at their turn on
+    their own connection, so none of them times out), no read on probation and no read of a decision is sent, also not
+    the later requests of a read already begun: the pass ends, nothing is booked, and the address waits for a later
+    run. The confirming subscription goes on `addresses`, the only connection with subscriptions, so its timer starts
+    only after that connection's own resubscriptions. What is not this run's can still be ahead of a read and then
+    costs it one pause: a lookup an earlier run abandoned, or resubscriptions that reached the server before a request
+    already on its way. After another timeout of the same run (also of a reconnect, an unsubscribe or a ping) nothing
+    is booked on it.
+  - A confirmed address whose read or subscription times out on `addresses` is not booked: it may have waited behind
+    another address's slow lookup (for example a requested address on probation). It becomes a suspect (kept in
+    memory, so a restart forgets it and the address is simply read again), the round ends (addresses an account asked
+    for after their last sync are looked at again on the next run), and the run sends no further request (see
+    "Confirmed and on probation"). Before the next run without a timeout of its own reads any confirmed address, it
+    sends the control request: when that fails or times out, the server is
+    still busy or fails, the run fails and nothing is booked. When it passes, every lookup ahead of it is done, and
+    each suspect is subscribed (when it is not) and read alone; a timeout now is its own failure. A suspect whose read
+    timed out keeps its subscription; it is not read again until the decision. It stays a suspect until it is read,
+    booked, or no confirmed address any more: a decision that a timeout behind another one, a lost connection or a
+    failing server cut short is taken again by a later run.
+
+  When the read fails otherwise (an error answer of the server; a lost connection and a failing database end the run
+  instead, see below), or its subscription alone (after a read on probation, or in a decision on a suspect) is
+  refused, the control request on `chain` decides whose failure it is: the server's tip, the coinbase of its tip block
+  from the node (`blockchain.transaction.get`), and the subscription of a script nobody pays to. When it fails too, the
+  server fails: the run fails and nothing is booked on the address, so everything is tried again on the next run.
+  Otherwise, and after every timeout booked as above, the address is marked `error` with `last_error`, counts
   `failed_attempts`, and waits until `next_retry_at`: 1 h after a timeout and 1 min after any other failure, doubling with
   every further failure up to 24 h. Meanwhile it is neither subscribed nor read (also not on a notification); a
-  successful read ends the pause, and the failures count until the server takes its subscription. A failing address is no failure of the job `.addresses`: the run fails, and books nothing on the address it was at, only when
-  `addresses` is not connected at its start, a connection is lost during a read or a subscription (the batch of the
-  confirmed addresses, or the subscription that confirms an address after its read on probation), the server fails the
-  control request after the read or the confirming subscription of an address failed (not when it fails while failed
-  batch subscriptions are handled: then nothing is booked and the run goes on), or the database fails (also while an
-  address is read or written: that is no failure of the address). A timeout closes its connection and is the failure of the address that caused it. After a timed-out read
-  the other addresses of that connection wait for the next run, and the run does not fail; a timed-out subscription
-  fails its scripthash, and the other subscriptions still open on that connection are lost, which fails the run. So one
-  address never keeps `/health` unhealthy for longer than a run. A rollback keeps an
-  address in quarantine or back on probation in that state.
+  successful read ends the pause, and the failures count until the server takes its subscription. A failing address is
+  no failure of the job `.addresses`: the run fails, and books nothing on the address it was at, only when `addresses`
+  is not connected at its start, a connection is lost during a read or a subscription (the batch of the confirmed
+  addresses, or the subscription that confirms an address after its read on probation), the server fails the control
+  request after the read or the confirming subscription of an address failed other than by a timeout (not when it
+  fails while refused batch subscriptions are handled: then nothing is booked and the run goes on), the server fails
+  the control request before the suspects are decided, or the database fails (also while an address is read or
+  written: that is no failure of the address). A timeout closes its connection. After a timed-out read or decision the
+  other addresses of that connection wait for the next run, and the run does not fail; a timed-out subscription fails
+  its scripthash, and the other subscriptions still open on that connection are lost, which fails the run. So one
+  address never keeps `/health` unhealthy for longer than a run, except while the server stays too busy to answer the
+  control request in time. A rollback keeps an address in quarantine or back on probation in that state.
   `wallet_sync_bitcoin_failing_addresses` counts the addresses whose last sync or subscription failed: in quarantine,
   or back on probation until a probe reads them (`error` with a scripthash). A row that is no address of the
   blockchain's network is marked `error` (`not an address of <blockchain>`, no scripthash), left out, and not tried
   again; it never stops the other addresses.
+
 - **Requested addresses are bounded.** Anyone can ask wallet-api to watch any address, so an address without
   descriptor whose history has more than 5000 entries (`MAX_REQUESTED_ADDRESS_HISTORY`) is marked `error`
-  (`history too long`) before any of its transactions is read, its rows of `btc_address_transaction` and `btc_utxo`
+  (`history too long`) before its unspent outputs or any of its transactions are read (one lookup at the server), its rows of `btc_address_transaction` and `btc_utxo`
   from before are deleted (no stale balance; it counts as an address without activity for every expiry), it is
   unsubscribed (`blockchain.scripthash.unsubscribe`), and
   left out (also after a restart); it does not fail the run. A descriptor that derives it syncs it again. At most once
@@ -230,24 +335,40 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   expired request again as a first request. A wallet that comes back after the window sees such an address as syncing
   for one pass. The addresses are deleted in a transaction of their own, locked in address order, and the requests of
   each account under its advisory lock, so the expiry never deadlocks with a request of wallet-api. The expiry never
-  touches `btc_address_owner`: the account that asked for an address first stays its owner for prepare, also when
-  another account asks for the address after its watch row was deleted.
+  touches `btc_address_owner`: the account whose signed spend of an address was submitted first stays its owner, also
+  when another account asks for the address after its watch row was deleted. A request waits for its first sync while it
+  was made within 24 hours and its address was not synced after it, whatever state the address's row is in, so the
+  refusal below never depends on another account's watch. wallet-api refuses new addresses (409 `TooManyAddresses`,
+  nothing written) when they would take the waiting requests of all accounts over `MAX_WAITING_REQUESTS` (1000) and
+  one of them is the account's. An account with no waiting request is not refused by it: at the cap it can add one more
+  request (up to 50 addresses). Requests admitted before stay waiting, up to the cap of 1000 per account, and accounts
+  can be registered freely, so the total is not bounded. What an account's new address waits for is the order on
+  probation (above). The waiting count reads requests and sync times only, never an owner (`btc_address_owner`), so
+  this refusal tells nothing about who owns an address.
 - **Requests after the last sync.** wallet-api answers an address as not synced to an account until the address was
-  synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so the
-  answers of `account` and `balance-history` never tell whether someone else watches it. Prepare is the exception: it
-  answers 403 `AddressNotOwned` for an address another account owns, which tells the caller that another account owns
-  it, until the device proves ownership with a descriptor. Every address run also reads again the addresses with such a
+  synced after that account's first request (`synced_at` against `btc_address_request.first_requested_at`), so, for an
+  address that no descriptor of that account derives, the answers of `account` and `balance-history` do not tell
+  whether someone else watches it, and prepare answers an address another account owns like one that is not synced
+  yet, so its first answer does not tell either; after one sync pass it does. For an address of the account's own
+  descriptor all three tell at once whether another account owns it (README, `POST prepare`, "What remains"). Every
+  address run also reads
+  again the addresses with such a
   newer request, even when Electrum reports no change; a watched and an unwatched address thereby both take one pass.
 - **Blocks and reorgs.** `btc_block` keeps hash and time per height: the newest `SYNC_BITCOIN_REORG_DEPTH` blocks
   (from `blockchain.block.headers`) and the heights of the transactions (from `blockchain.block.header`). On every tip
   run the stored hashes are compared with the server's headers from the top down; on a mismatch everything above the
   fork point is rolled back in one transaction (blocks deleted; transactions, address rows, and outputs back to
   unconfirmed) and the affected addresses are read again.
-- **Gap limit.** `btc_wallet_descriptor` holds the public BIP-84 account descriptors
-  (`wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)`, checksum checked when present, a private key refused). The
+- **Gap limit.** `btc_wallet_descriptor` holds public account descriptors, checksum checked when present, a private
+  key refused: the passkey wallet's BIP-84 descriptor (`wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)`) and,
+  for an imported seed (`encrypted_secret_id` set), one descriptor per script type: also
+  `tr([fingerprint/86h/coin h/account h]xpub/<0;1>/*)`, `sh(wpkh([fingerprint/49h/coin h/account h]xpub/<0;1>/*))`
+  and `pkh([fingerprint/44h/coin h/account h]xpub/<0;1>/*)`. Every type is scanned the same way. The
   sync derives receive (`/0/*`) and change (`/1/*`) addresses until `gap_limit` (or `SYNC_BITCOIN_GAP_LIMIT`) unused
   ones follow the last used one, and sets `scanned_at` once all of them are synced. An address wallet-api added before
-  is linked to its descriptor.
+  is linked to its descriptor, unless another wallet account owns it (`btc_address_owner`, the account that submitted
+  a signed spend of it first): such an address is neither added nor linked, since a descriptor proves no control of
+  its keys.
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an
   address write.
 
@@ -262,9 +383,36 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
   work is done. At most `SPARK_MAX_PARALLEL_OPENS` wallets build their instance at the same time; the steps of an open
   that wait for the device (the operator login when private mode is turned on, at every open) run on the wallet's own
   queue, so a device that does not answer delays only its own wallet. At most `SPARK_MAX_OPEN_WALLETS` instances exist
-  at once; accounts without failed opens are opened first, then those that have waited longest for an instance. A wallet that failed to open is tried again after a minute,
-  twice as long after each further failure in a row, at most after 30 minutes; a failure is forgotten after an hour
-  without one.
+  at once; the accounts that have waited longest for an instance are opened first. A wallet that failed to open is tried
+  again after a minute, twice as long after each further failure in a row, at most after 30 minutes; a failure is
+  forgotten after an hour without one. A failure only delays when an account is due again, never its place among the
+  waiting.
+- **Leases.** An instance is a lease, not held for the life of a session. While accounts wait for one, open wallets
+  whose lease is over are closed (as many as the waiting need, those open longest first) and their accounts wait again,
+  behind those that waited before them. The idle time is 2 minutes, or two sync intervals
+  (`SPARK_SYNC_INTERVAL_SECONDS`) if that is longer; the lease is 5 minutes, or the idle time if that is longer. A
+  wallet's lease is over when it has had no receive or send work for the idle time (a sync does not extend the hold,
+  but one that is queued or running postpones the idle close), and in any case once it has been open for the lease,
+  then also with work going on: the close waits for the work that runs, and queued requests stay in their tables for
+  the next open (within the request timeout below). A prepare that runs, and a package the wallet prepared while it
+  may still be signed or published (prepared or signed, not expired; one the device refused, or that failed or was
+  published, no longer holds it), keep the lease from ending, also past the lease, so a send the device signs in time
+  is published. A publish attempt that ends with an error before its claim (a database error, for example) leaves the
+  package held, and the next run of `spark.requests` tries again. When too few wallets can close for the accounts that wait, wallets past their lease that a prepare or
+  package holds are picked as well, those open longest first; a picked wallet starts no further prepare, also none
+  queued before (the send stays requested for the next open), and closes once nothing holds it any more. Wallets that
+  no waiting account needs go on preparing, also past their lease. A prepare whose wallet closed meanwhile (its session
+  ended) stores no package. An account that starts to wait gets an instance once the accounts that waited before it
+  have theirs: while no more accounts wait than `SPARK_MAX_OPEN_WALLETS`, within about one lease plus two runs of
+  `spark.sessions`, or longer by the one prepare running on the picked wallet at the end of its lease (which has no
+  time limit of its own: each device signature is limited by `SPARK_SIGN_TIMEOUT_SECONDS`, the SDK call as a whole is
+  not) and that package's lifetime (`SPARK_PACKAGE_LIFETIME_SECONDS`), however long the other sessions stay live; with
+  more accounts waiting, the wait grows by about one lease per `SPARK_MAX_OPEN_WALLETS` accounts ahead. Without
+  accounts waiting, nothing is closed early. A request that waits
+  for an instance still counts against `SPARK_REQUEST_TIMEOUT_SECONDS`: a receive or send request that is not taken up
+  within it fails with `no-session`, also while its session is live and its wallet waits; with more accounts waiting
+  than `SPARK_MAX_OPEN_WALLETS`, or with a pending package at the end of a lease, the wait can exceed the default
+  600 s.
 - **One instance per identity.** A session on an identity whose wallet another account holds (opening, open or
   closing), or that an earlier session of the same run took, is not opened (wallet state `failed`, `identity-in-use`);
   wallet-api already allows only one open session per identity and binds it with a proof of the identity key. Such a
@@ -313,19 +461,19 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
 - **Wire format** of SDK values in the tables: a `Uint8Array` is `{"$bytes":"<hex>"}`, a `bigint` is
   `{"$bigint":"<decimal>"}` (`src/sync/spark/spark-codec.ts`; the device uses the same).
 
-| Variable                           | Required         | Meaning                                                                |
-| ---------------------------------- | ---------------- | ---------------------------------------------------------------------- |
-| `SPARK_BREEZ_API_KEY`              | when spark is on | Breez API key; only the sync service reads it                          |
-| `SPARK_STORAGE`                    | when spark is on | `postgres://` URL of the SDK's own database, or a directory            |
-| `SPARK_MAX_PARALLEL_OPENS`         | no               | wallets that may build their instance at the same time, 4 (1 to 32)    |
-| `SPARK_MAX_OPEN_WALLETS`           | no               | SDK instances that may exist at the same time, 200 (1 to 10000)        |
-| `SPARK_SESSION_INTERVAL_SECONDS`   | no               | interval of `spark.sessions`, 5                                        |
-| `SPARK_SYNC_INTERVAL_SECONDS`      | no               | interval of `spark.sync`, 30                                           |
-| `SPARK_REQUEST_INTERVAL_SECONDS`   | no               | interval of `spark.requests`, 2                                        |
-| `SPARK_SIGN_TIMEOUT_SECONDS`       | no               | wait for the device's answer to a sign request, 60                     |
-| `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` | no               | the same for the operator login, 30 (at most 50)                       |
-| `SPARK_PACKAGE_LIFETIME_SECONDS`   | no               | how long a prepared send package may be signed and published, 300      |
-| `SPARK_REQUEST_TIMEOUT_SECONDS`    | no               | a receive or send request without a live session fails after this, 600 |
+| Variable                           | Required         | Meaning                                                                                                                                                            |
+| ---------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `SPARK_BREEZ_API_KEY`              | when spark is on | Breez API key; only the sync service reads it                                                                                                                      |
+| `SPARK_STORAGE`                    | when spark is on | `postgres://` URL of the SDK's own database, or a directory                                                                                                        |
+| `SPARK_MAX_PARALLEL_OPENS`         | no               | wallets that may build their instance at the same time, 4 (1 to 32)                                                                                                |
+| `SPARK_MAX_OPEN_WALLETS`           | no               | SDK instances that may exist at the same time, 200 (1 to 10000)                                                                                                    |
+| `SPARK_SESSION_INTERVAL_SECONDS`   | no               | interval of `spark.sessions`, 5                                                                                                                                    |
+| `SPARK_SYNC_INTERVAL_SECONDS`      | no               | interval of `spark.sync`, 30                                                                                                                                       |
+| `SPARK_REQUEST_INTERVAL_SECONDS`   | no               | interval of `spark.requests`, 2                                                                                                                                    |
+| `SPARK_SIGN_TIMEOUT_SECONDS`       | no               | wait for the device's answer to a sign request, 60                                                                                                                 |
+| `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` | no               | the same for the operator login, 30 (at most 50)                                                                                                                   |
+| `SPARK_PACKAGE_LIFETIME_SECONDS`   | no               | how long a prepared send package may be signed and published, 300                                                                                                  |
+| `SPARK_REQUEST_TIMEOUT_SECONDS`    | no               | a receive or send request not taken up by an open wallet fails after this (`no-session`), also while its session is live and its wallet waits for an instance, 600 |
 
 ## Health and metrics
 
@@ -390,7 +538,8 @@ SYNC_TEST_DATABASE_URL=postgres://wallet:wallet@127.0.0.1:55432/wallet_sync_test
 
 The Bitcoin tests of `test:sync` run against an Electrum mock (`test/sync/support/electrum-mock.ts`, a TCP server) and
 the real database, as the role `wallet_sync`: tip, node height and lag (`degraded`), the network check, fees,
-subscriptions, history, unspent outputs, spends, dropped transactions, the gap limit, reorgs, and reconnects.
+subscriptions, history, unspent outputs, spends, dropped transactions, the gap limit, reorgs, and reconnects. The mock
+answers each connection in order; with `serial` it serves all connections in one queue, as electrs 0.12 does.
 
 - `npm run test:sync:regtest` is the integration test against the regtest chain (`npm run regtest:up` first, the same
   `SYNC_TEST_DATABASE_URL`): the tip and the node height through electrs, `/health` ok, fees, payments in the mempool

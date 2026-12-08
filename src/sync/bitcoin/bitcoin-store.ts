@@ -19,6 +19,9 @@ export type WatchedAddress = {
   syncedAt: Date | null;
 };
 
+/** An address on probation, with the account whose turn it is (null: a derived address, or one without a request). */
+export type ProbationAddress = WatchedAddress & { turnAccountId: string | null };
+
 /**
  * The first pause of an address the server refused (`QUARANTINE_MIN_SECONDS`) or did not answer in time
  * (`QUARANTINE_TIMEOUT_SECONDS`: a timeout costs a whole request timeout and closes the connection); it doubles with
@@ -228,7 +231,10 @@ export class BitcoinStore {
 
   /**
    * Adds derived addresses and moves the descriptor's indexes, in one transaction. An address that wallet-api added
-   * before (without descriptor) is linked to the descriptor; one refused for its long history is synced again.
+   * before (without descriptor) is linked to the descriptor; one refused for its long history is synced again. An
+   * address another wallet account owns (`btc_address_owner`) is neither added nor linked: a descriptor proves no
+   * control of its keys, so registering another wallet's public descriptor must not take over addresses that wallet
+   * spends from already.
    */
   async addDerived(descriptorId: string, rows: readonly NewWatchedAddress[], next: [number, number]): Promise<void> {
     await this.db.transaction(async (tx) => {
@@ -236,7 +242,10 @@ export class BitcoinStore {
         await tx.query(
           `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
              "derivation_index", "scripthash")
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           SELECT $1::text, $2::text, $3::uuid, $4::uuid, $5::smallint, $6::integer, $7::text
+           WHERE NOT EXISTS (
+             SELECT 1 FROM "btc_address_owner" o
+             WHERE o."blockchain" = $1::text AND o."address" = $2::text AND o."wallet_account_id" IS DISTINCT FROM $3::uuid)
            ON CONFLICT ("blockchain", "address") DO UPDATE SET "descriptor_id" = $4, "chain" = $5,
              "derivation_index" = $6, "scripthash" = $7,
              "wallet_account_id" = COALESCE("btc_watched_address"."wallet_account_id", $3),
@@ -312,7 +321,7 @@ export class BitcoinStore {
    * when it is made, so none of them is due.
    *
    * No deadlock with wallet-api's requests (`requestWatchedAddresses`, which writes `btc_watched_address`, then
-   * `btc_address_owner`, then `btc_address_request`, each in address order, under the advisory lock of the account):
+   * `btc_address_request`, each in address order, under the advisory lock of the account):
    * the addresses are deleted in a transaction of their own that locks them in address order and touches nothing else,
    * and the requests of each account in one more under that account's advisory lock. The expiry never touches
    * `btc_address_owner`: the owner of an address stays when its watch row goes.
@@ -387,6 +396,19 @@ export class BitcoinStore {
     return this.addresses(`${CONFIRMED} AND "status" <> 'synced'`, `"synced_at", "address"`, []);
   }
 
+  /**
+   * Those of these scripthashes that still have a watched address of this blockchain, in any status. A subscribed one
+   * without a row lost it with its descriptor (an imported seed was deleted) and is no longer followed.
+   */
+  async knownScripthashes(scripthashes: readonly string[]): Promise<Set<string>> {
+    const rows = await this.db.query<{ scripthash: string }>(
+      `SELECT DISTINCT "scripthash" FROM "btc_watched_address"
+       WHERE "blockchain" = $1 AND "scripthash" = ANY($2::text[])`,
+      [this.blockchain, scripthashes],
+    );
+    return new Set(rows.map((row) => row.scripthash));
+  }
+
   /** The confirmed addresses with these scripthashes (a notification of another one is ignored). */
   addressesByScripthash(scripthashes: readonly string[]): Promise<WatchedAddress[]> {
     return this.addresses(`${CONFIRMED} AND "scripthash" = ANY($2::text[])`, `"synced_at", "address"`, [scripthashes]);
@@ -394,16 +416,69 @@ export class BitcoinStore {
 
   /**
    * Addresses on probation, at most `limit`: never synced, or failed and out of their quarantine. Derived addresses of
-   * descriptors first, then the ones that never failed, then the most recently requested. An address refused as no
-   * address of this network (`error` without scripthash) is not tried again; it stays visible as an error.
+   * descriptors first (not bounded across accounts), then the requested ones by failure count (never failed first), and
+   * within each failure count in turns of the accounts that asked for them: every account's oldest request first, then
+   * every account's second, and so on (by `first_requested_at`, which a renewed request keeps). Within a turn the
+   * accounts come in the order their turn came due: the time of the request, or the account's last read on probation
+   * (`btc_probe_turn`, see `takeTurn`) if that was later. So an account whose address was just read goes behind every
+   * account that waits from before in the lists of the next rounds, and asking again moves nothing ahead. An address
+   * several accounts asked for takes the earliest turn among their requests, with the account and the time of that same
+   * request, so an account that asks later for an address cannot lend it an older time; one without a request is a turn
+   * of its own, due at the time the address was added. What this guarantees: an account's never-failed first address
+   * (its oldest never-failed address on probation) waits, counted from the first probe round that starts after it is
+   * due, after the derived addresses and the addresses without a request that were due before, for at most one read of
+   * every other account whose first turn was not due later, however many addresses they asked for and over any number
+   * of rounds; failed addresses come after, in turns per failure count. A round reads the list it took at its start, so
+   * a round already underway when the address comes due first finishes that list: up to `limit` reads, possibly several
+   * of one account (when fewer accounts wait than the list holds), and at most one timeout. `turnAccountId` names the account whose turn the address is (null for a derived address or
+   * one without a request). An address refused as no address of this network (`error` without scripthash) is not tried
+   * again; it stays visible as an error.
    */
-  probationAddresses(limit: number): Promise<WatchedAddress[]> {
-    return this.addresses(
-      `NOT (${CONFIRMED}) AND NOT ("status" = 'error' AND "scripthash" IS NULL)
-         AND ("next_retry_at" IS NULL OR "next_retry_at" <= now())`,
-      `"descriptor_id" IS NULL, "failed_attempts", "last_requested_at" DESC NULLS LAST, "first_requested_at", "address"
+  probationAddresses(limit: number): Promise<ProbationAddress[]> {
+    return this.db.query<ProbationAddress>(
+      `WITH "probation" AS (
+         SELECT w."address", w."scripthash", w."status", w."electrum_status", w."descriptor_id", w."synced_at",
+           w."failed_attempts", w."first_requested_at"
+         FROM "btc_watched_address" w
+         WHERE w."blockchain" = $1 AND NOT (${CONFIRMED_ROW('w')}) AND NOT (w."status" = 'error' AND w."scripthash" IS NULL)
+           AND (w."next_retry_at" IS NULL OR w."next_retry_at" <= now()) AND NOT ${refused('w')}
+       ), "turns" AS (
+         -- Turn, due time, and account of one and the same request: the address's earliest turn, the earlier due on a
+         -- tie. A request is due at its time, or at its account's last read on probation if that was later.
+         SELECT DISTINCT ON (t."address") t."address", t."turn", t."due", t."wallet_account_id"
+         FROM (SELECT r."address", r."wallet_account_id", r."first_requested_at",
+                 GREATEST(r."first_requested_at", a."taken_at") AS "due",
+                 row_number() OVER (PARTITION BY r."wallet_account_id", p."failed_attempts"
+                                    ORDER BY r."first_requested_at", r."address") AS "turn"
+               FROM "btc_address_request" r JOIN "probation" p ON p."address" = r."address"
+               LEFT JOIN "btc_probe_turn" a
+                 ON a."blockchain" = r."blockchain" AND a."wallet_account_id" = r."wallet_account_id"
+               WHERE r."blockchain" = $1 AND p."descriptor_id" IS NULL) t
+         ORDER BY t."address", t."turn", t."due", t."first_requested_at", t."wallet_account_id"
+       )
+       SELECT p."address", p."scripthash", p."status", p."electrum_status" AS "electrumStatus",
+         p."descriptor_id" AS "descriptorId", p."synced_at" AS "syncedAt", t."wallet_account_id" AS "turnAccountId"
+       FROM "probation" p LEFT JOIN "turns" t ON t."address" = p."address"
+       ORDER BY p."descriptor_id" IS NULL, p."failed_attempts", COALESCE(t."turn", 1),
+         COALESCE(t."due", p."first_requested_at"), p."address"
        LIMIT $2`,
-      [limit],
+      [this.blockchain, limit],
+    );
+  }
+
+  /**
+   * The probe read an address on probation on this account's turn (whatever the result: synced, failed, timed out, or
+   * refused): its next turns are due from now on (`probationAddresses`). Nothing for a derived address or one without a
+   * request.
+   */
+  async takeTurn(walletAccountId: string | null): Promise<void> {
+    if (walletAccountId === null) {
+      return;
+    }
+    await this.db.query(
+      `INSERT INTO "btc_probe_turn" ("blockchain", "wallet_account_id", "taken_at") VALUES ($1, $2, now())
+       ON CONFLICT ("blockchain", "wallet_account_id") DO UPDATE SET "taken_at" = now()`,
+      [this.blockchain, walletAccountId],
     );
   }
 

@@ -83,8 +83,11 @@ type Case = {
   label: string;
   method: 'GET' | 'POST' | 'PUT' | 'DELETE';
   path: string;
-  /** Session of the test account (`true`) or of the account whose passkey the revoke cases revoke. */
-  session?: boolean | 'revoker';
+  /**
+   * Session of the test account (`true`), of the account whose passkey the revoke cases revoke, or a session of the
+   * test account of its own that the sign-out case ends.
+   */
+  session?: boolean | 'revoker' | 'signOut';
   /** The body, or a function that builds it right before the request (a passkey ceremony needs a fresh challenge). */
   json?: unknown | (() => Promise<unknown>);
   text?: string;
@@ -175,6 +178,14 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: '/v1/wallet/credentials',
       session: true,
+    },
+    {
+      route: 'POST /v1/wallet/logout',
+      label: 'sign out',
+      status: 204,
+      method: 'POST',
+      path: '/v1/wallet/logout',
+      session: 'signOut',
     },
 
     {
@@ -440,6 +451,74 @@ function cases(context: Context): Case[] {
       session: true,
     },
 
+    // Imported seeds (M-03 part B): the database of this service only.
+    {
+      route: 'GET /v1/wallet/imported-seeds',
+      label: 'imported seeds',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/imported-seeds',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/imported-seeds',
+      label: 'store an imported seed',
+      status: 400,
+      code: 'CredentialNotOwned',
+      method: 'POST',
+      path: '/v1/wallet/imported-seeds',
+      session: true,
+      json: {
+        id: '00000000-0000-4000-8000-00000000a001',
+        payload: { v: 1, alg: 'A256GCM', nonce: 'AAAAAAAAAAAAAAAA', ciphertext: 'A'.repeat(64) },
+        slots: [
+          {
+            v: 1,
+            id: '00000000-0000-4000-8000-00000000b001',
+            kind: 'passkey-prf',
+            credentialId: 'bm90LW1pbmU',
+            nonce: 'AAAAAAAAAAAAAAAA',
+            wrappedKey: 'A'.repeat(64),
+          },
+        ],
+      },
+    },
+    {
+      route: 'POST /v1/wallet/imported-seeds/:id/slots',
+      label: 'add a key slot',
+      status: 404,
+      code: 'ImportedSeedNotFound',
+      method: 'POST',
+      path: '/v1/wallet/imported-seeds/00000000-0000-4000-8000-00000000a001/slots',
+      session: true,
+      json: {
+        v: 1,
+        id: '00000000-0000-4000-8000-00000000b002',
+        kind: 'passkey-prf',
+        credentialId: 'bm90LW1pbmU',
+        nonce: 'AAAAAAAAAAAAAAAA',
+        wrappedKey: 'A'.repeat(64),
+      },
+    },
+    {
+      route: 'POST /v1/wallet/imported-seeds/:id/delete',
+      label: 'delete an imported seed',
+      status: 404,
+      code: 'ImportedSeedNotFound',
+      method: 'POST',
+      path: '/v1/wallet/imported-seeds/00000000-0000-4000-8000-00000000a001/delete',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/imported-seeds/:id/slots/:slotId/delete',
+      label: 'delete a key slot',
+      status: 404,
+      code: 'ImportedSeedNotFound',
+      method: 'POST',
+      path: '/v1/wallet/imported-seeds/00000000-0000-4000-8000-00000000a001/slots/00000000-0000-4000-8000-00000000b001/delete',
+      session: true,
+    },
+
     // ENS (evm family).
     {
       route: 'GET /v1/wallet/ens/address',
@@ -470,6 +549,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
   let baseUrl: string;
   let token: string;
   let revokerToken: string;
+  let signOutToken: string;
   let submitBody: unknown;
   // Two software passkeys: one signs the authenticate case, the other belongs to the account the revoke cases revoke.
   const signer = new TestAuthenticator('localhost', 'http://localhost:3000');
@@ -548,7 +628,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     await dataSource.query(
       `INSERT INTO price_point VALUES ('btc', 'chf', '1w', now() - interval '1 day', 72000, now())`,
     );
-    token = app.get(SessionService).issue(ACCOUNT_ID);
+    token = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
+    signOutToken = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     await storeSyncedChain(dataSource);
     submitBody = await storeSignedPayment(dataSource);
     await storeSparkRows(dataSource);
@@ -613,7 +694,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     const headers: Record<string, string> = {};
     let body: string | undefined;
     if (entry.session) {
-      headers.authorization = `Bearer ${entry.session === 'revoker' ? revokerToken : token}`;
+      const sessions = { revoker: revokerToken, signOut: signOutToken };
+      headers.authorization = `Bearer ${entry.session === true ? token : sessions[entry.session]}`;
     }
     if (json !== undefined) {
       headers['content-type'] = 'application/json';

@@ -13,8 +13,10 @@ import { HISTORY_TOO_LONG } from '../../src/bitcoin/chain/address-request';
 import { ChainStore, requestWatchedAddresses } from '../../src/bitcoin/chain/chain.store';
 import {
   MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+  MAX_WAITING_REQUESTS,
   REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
   REQUESTED_ADDRESSES_WINDOW_DAYS,
+  WAITING_REQUESTS_WINDOW_HOURS,
 } from '../../src/bitcoin/bitcoin-limits';
 import { descriptorChecksum } from '../../src/bitcoin/chain/wallet-descriptor';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
@@ -504,6 +506,146 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       expect(await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address"`)).toEqual([{ n: 2 }]);
     });
 
+    it(`refuses new addresses of an account with a waiting first sync beyond ${MAX_WAITING_REQUESTS} waiting requests`, async () => {
+      await tip(100, 100);
+      const [C, D] = [account.address(0, 2), account.address(0, 3)];
+      // Requests of another account that wait for their first sync, one below the backlog cap.
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id")
+         SELECT 'BitcoinRegtest', 'waiting-' || n, $1 FROM generate_series(1, $2::int) AS n`,
+        [OTHER_ACCOUNT, MAX_WAITING_REQUESTS - 1],
+      );
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id")
+         SELECT 'BitcoinRegtest', 'waiting-' || n, $1 FROM generate_series(1, $2::int) AS n`,
+        [OTHER_ACCOUNT, MAX_WAITING_REQUESTS - 1],
+      );
+      // B is watched and synced for the other account, C for nobody.
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status", "scripthash",
+           "synced_at")
+         VALUES ('BitcoinRegtest', $1, $2, 'synced', 'x', now())`,
+        [B, OTHER_ACCOUNT],
+      );
+      // An account with nothing waiting is never refused for the backlog: A is added and waits, the cap is reached.
+      const first = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A] });
+      expect(first.addresses[0].syncing).toBe(true);
+      // Now it waits itself: a new address is refused, alike for one someone else watches and one nobody watches.
+      for (const address of [B, C]) {
+        expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [address] }))).toBe(
+          '409 TooManyAddresses',
+        );
+      }
+      expect(await requests()).toBe(1);
+      // The address it asked for is still answered.
+      expect((await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [A] })).addresses[0].syncing).toBe(true);
+      // Once A synced after its request, nothing of the account waits: it gets new addresses again.
+      await source.query(
+        `UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now(), "scripthash" = 'x'
+         WHERE "address" = $1`,
+        [A],
+      );
+      await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [B] });
+      expect(await requests()).toBe(2);
+      // B waits for its pass for this account. Addresses in error still count; requests older than the window do not.
+      expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [C] }))).toBe(
+        '409 TooManyAddresses',
+      );
+      await source.query(`UPDATE "btc_watched_address" SET "status" = 'error' WHERE "address" LIKE 'waiting-%'`);
+      expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [C] }))).toBe(
+        '409 TooManyAddresses',
+      );
+      await source.query(
+        `UPDATE "btc_address_request" SET "first_requested_at" = now() - make_interval(hours => $1::int + 1)
+         WHERE "address" LIKE 'waiting-%'`,
+        [WAITING_REQUESTS_WINDOW_HOURS],
+      );
+      await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [C, D] });
+      expect(await requests()).toBe(4);
+    });
+
+    it('lets the backlog cap not tell whether someone else watches an address in error', async () => {
+      await tip(100, 100);
+      const [tooLong, quarantined, unwatched, Y] = [0, 1, 2, 3].map((index) => account.address(0, index));
+      // A full backlog but one of another account's requests waiting for their first sync.
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id")
+         SELECT 'BitcoinRegtest', 'waiting-' || n, $1 FROM generate_series(1, $2::int) AS n`,
+        [OTHER_ACCOUNT, MAX_WAITING_REQUESTS - 1],
+      );
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id")
+         SELECT 'BitcoinRegtest', 'waiting-' || n, $1 FROM generate_series(1, $2::int) AS n`,
+        [OTHER_ACCOUNT, MAX_WAITING_REQUESTS - 1],
+      );
+      // The other account watches two addresses in error: one refused for its long history, one in quarantine.
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status", "last_error",
+           "scripthash", "synced_at", "failed_attempts", "next_retry_at")
+         VALUES ('BitcoinRegtest', $1, $3, 'error', $4, 'x', NULL, 0, NULL),
+                ('BitcoinRegtest', $2, $3, 'error', 'timeout', 'y', now() - interval '1 hour', 1,
+                 now() + interval '1 hour')`,
+        [tooLong, quarantined, OTHER_ACCOUNT, HISTORY_TOO_LONG],
+      );
+      // Asking for one of them or for an address nobody watches answers the same: it waits, and the next new address
+      // is refused.
+      for (const address of [tooLong, quarantined, unwatched]) {
+        await source.query(`DELETE FROM "btc_address_request" WHERE "wallet_account_id" = $1`, [ACCOUNT]);
+        const view = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [address] });
+        expect(view.addresses[0].syncing).toBe(true);
+        expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [Y] }))).toBe(
+          '409 TooManyAddresses',
+        );
+      }
+      expect(
+        await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address" WHERE "address" = $1`, [Y]),
+      ).toEqual([{ n: 0 }]);
+    });
+
+    it('lets the backlog cap not tell whether another account owns an address', async () => {
+      await tip(100, 100);
+      const [owned, unowned, Y] = [0, 1, 2].map((index) => account.address(0, index));
+      // A full backlog but one of another account's requests waiting for their first sync.
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id")
+         SELECT 'BitcoinRegtest', 'waiting-' || n, $1 FROM generate_series(1, $2::int) AS n`,
+        [OTHER_ACCOUNT, MAX_WAITING_REQUESTS - 1],
+      );
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "address", "wallet_account_id")
+         SELECT 'BitcoinRegtest', 'waiting-' || n, $1 FROM generate_series(1, $2::int) AS n`,
+        [OTHER_ACCOUNT, MAX_WAITING_REQUESTS - 1],
+      );
+      // The other account watches two synced addresses and owns one of them (its signed spend was submitted).
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "status", "scripthash",
+           "synced_at")
+         VALUES ('BitcoinRegtest', $1, $3, 'synced', 'x', now()), ('BitcoinRegtest', $2, $3, 'synced', 'y', now())`,
+        [owned, unowned, OTHER_ACCOUNT],
+      );
+      await source.query(
+        `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id") VALUES ('BitcoinRegtest', $1, $2)`,
+        [owned, OTHER_ACCOUNT],
+      );
+      try {
+        // Asking for the owned or the unowned address answers the same: it waits, and the next new address is refused.
+        for (const address of [owned, unowned]) {
+          await source.query(`DELETE FROM "btc_address_request" WHERE "wallet_account_id" = $1`, [ACCOUNT]);
+          const view = await service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [address] });
+          expect(view.addresses[0].syncing).toBe(true);
+          expect(await failure(service.account(ACCOUNT, 'BitcoinRegtest', { addresses: [Y] }))).toBe(
+            '409 TooManyAddresses',
+          );
+        }
+        expect(
+          await source.query(`SELECT count(*)::int AS "n" FROM "btc_watched_address" WHERE "address" = $1`, [Y]),
+        ).toEqual([{ n: 0 }]);
+      } finally {
+        // The owner table is not emptied between the tests of this file.
+        await source.query(`DELETE FROM "btc_address_owner" WHERE "address" = $1`, [owned]);
+      }
+    });
+
     it('answers the same for an address someone else watches as for one nobody watches', async () => {
       await tip(100, 100);
       // A is watched for another account (synced), B for nobody.
@@ -759,12 +901,21 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       const store = new ChainStore(source);
       expect((await store.history('BitcoinRegtest', [A], 2)).map((row) => row.txid)).toEqual([txids[2], txids[1]]);
       // `alongside` reads on the same snapshot (the outbox of step 6 in the route).
-      const view = await service.account(ACCOUNT, 'BitcoinRegtest', { historyLimit: 2, addresses: [A] }, (db) =>
-        db.query(`SELECT count(*)::int AS "n" FROM "btc_transaction"`),
+      // It also learns which wallet the view answers.
+      const wallets: unknown[] = [];
+      const view = await service.account(
+        ACCOUNT,
+        'BitcoinRegtest',
+        { historyLimit: 2, addresses: [A] },
+        (db, wallet) => {
+          wallets.push(wallet);
+          return db.query(`SELECT count(*)::int AS "n" FROM "btc_transaction"`);
+        },
       );
       expect(view.history.map((entry) => entry.txid)).toEqual([txids[2], txids[1]]);
       expect(view.historyComplete).toBe(false);
       expect(view.alongside).toEqual([{ n: 3 }]);
+      expect(wallets).toEqual([{ importId: null }]);
     });
   });
 });

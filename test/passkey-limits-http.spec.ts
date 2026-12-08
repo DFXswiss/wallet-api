@@ -15,8 +15,11 @@ import {
   REGISTRATIONS_PER_WINDOW,
   RegistrationLimiter,
 } from '../src/passkey/registration-limiter';
+import { QueryFailedError } from 'typeorm';
 import {
+  CHALLENGE_RETRY_AFTER_SECONDS,
   CHALLENGE_TTL_SECONDS,
+  CLIENT_BEGINS_SQL,
   MAX_LIVE_AUTHENTICATE_CHALLENGES,
   MAX_LIVE_CHALLENGES_PER_CLIENT,
   MAX_LIVE_CHALLENGES_PER_NETWORK,
@@ -26,7 +29,9 @@ import {
   MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION,
   PasskeyService,
   MIN_EVICTABLE_CHALLENGE_AGE_SECONDS,
+  NETWORK_BEGINS_SQL,
   POOL_MAKE_ROOM_SQL,
+  RECORD_BEGIN_SQL,
 } from '../src/passkey/passkey.service';
 import { isolatedConfig } from './bitcoin-fixtures';
 
@@ -40,6 +45,8 @@ type Row = {
   expiresAt: Date;
 };
 
+type Begin = { clientKey: string; clientNetworkKey: string | null; expiresAt: Date };
+
 /**
  * The passkey_challenge table in memory, answering exactly the queries `storeChallenge` sends: the sweep of expired
  * rows and the live counts (all ceremonies or all revocations of one client key, network or account, or all live
@@ -47,6 +54,8 @@ type Row = {
  */
 function memoryChallenges() {
   const rows: Row[] = [];
+  // passkey_ceremony_begin: the recorded begins of known clients, each until its challenge would expire.
+  const begins: Begin[] = [];
   const repository = {
     createQueryBuilder: (alias?: string) => {
       if (!alias) {
@@ -104,8 +113,21 @@ function memoryChallenges() {
       rows.splice(0, rows.length, ...keep);
       return { affected };
     },
-    // `POOL_MAKE_ROOM_SQL` in memory, as test/passkey/challenge-pool.db-spec.ts checks it on Postgres.
-    query: async (sql: string, [purpose, now, bucket, evictableUntil]: [string, Date, string | null, Date]) => {
+    // The begins of a client or network, the record of a begin (as test/passkey/ceremony-begins.db-spec.ts runs them
+    // on Postgres), and `POOL_MAKE_ROOM_SQL`, as test/passkey/challenge-pool.db-spec.ts checks it on Postgres.
+    query: async (sql: string, params: unknown[]) => {
+      if (sql === CLIENT_BEGINS_SQL || sql === NETWORK_BEGINS_SQL) {
+        const [key, now] = params as [string, Date];
+        const own = (begin: Begin) => (sql === CLIENT_BEGINS_SQL ? begin.clientKey : begin.clientNetworkKey) === key;
+        return [{ n: begins.filter((begin) => own(begin) && begin.expiresAt > now).length }];
+      }
+      if (sql === RECORD_BEGIN_SQL) {
+        const [now, clientKey, clientNetworkKey, expiresAt] = params as [Date, string, string | null, Date];
+        begins.splice(0, begins.length, ...begins.filter((begin) => begin.expiresAt > now));
+        begins.push({ clientKey, clientNetworkKey, expiresAt });
+        return [];
+      }
+      const [purpose, now, bucket, evictableUntil] = params as [string, Date, string | null, Date];
       expect(sql).toBe(POOL_MAKE_ROOM_SQL);
       const bucketOf = (row: Row) => row.clientNetworkKey ?? row.clientKey ?? null;
       const live = rows.filter((row) => row.purpose === purpose && row.expiresAt > now);
@@ -142,8 +164,12 @@ function memoryChallenges() {
   const manager = { query: async () => undefined, withRepository: () => repository };
   return {
     rows,
+    begins,
     evicted,
-    dataSource: { transaction: async (run: (m: typeof manager) => Promise<unknown>) => run(manager) },
+    repository,
+    dataSource: {
+      transaction: async (run: (m: typeof manager) => Promise<unknown>): Promise<unknown> => run(manager),
+    },
   };
 }
 
@@ -174,7 +200,7 @@ async function launch(store: ReturnType<typeof memoryChallenges>): Promise<INest
         useFactory: () =>
           new PasskeyService(
             credentials as any,
-            {} as any,
+            store.repository as any,
             relyingParty as any,
             {} as any,
             store.dataSource as any,
@@ -319,7 +345,50 @@ describe('per-client limit of POST register/begin and authenticate/begin', () =>
     }
     await expect(post(app, 'authenticate/begin', client)).resolves.toMatchObject({ status: 429 });
     store.rows.forEach((row) => (row.expiresAt = new Date(Date.now() - 1)));
+    store.begins.forEach((begin) => (begin.expiresAt = new Date(Date.now() - 1)));
     await expect(post(app, 'authenticate/begin', client)).resolves.toMatchObject({ status: 200 });
+  });
+
+  it('keeps a client and its network at their limits when their challenges were used or displaced', async () => {
+    const keys = new ClientKeyService(isolatedConfig({ WALLET_SESSION_SECRET: 's'.repeat(32) }));
+    const { key, networkKey } = keys.keysOfIp('81.2.75.1');
+    // A finish used each challenge of the network, or a full pool displaced it: none of them is live any more.
+    const removeNetwork = () =>
+      store.rows.splice(0, store.rows.length, ...store.rows.filter((row) => row.clientNetworkKey !== networkKey));
+    for (let index = 0; index < MAX_LIVE_CHALLENGES_PER_CLIENT; index += 1) {
+      await expect(post(app, 'authenticate/begin', { 'cf-connecting-ip': '81.2.75.1' })).resolves.toMatchObject({
+        status: 200,
+      });
+    }
+    removeNetwork();
+    expect(store.rows.some((row) => row.clientKey === key)).toBe(false);
+    // Its begins of the challenge lifetime still count.
+    await expect(post(app, 'authenticate/begin', { 'cf-connecting-ip': '81.2.75.1' })).resolves.toEqual({
+      status: 429,
+      body: limited,
+    });
+    await expect(post(app, 'register/begin', { 'cf-connecting-ip': '81.2.75.1' })).resolves.toEqual({
+      status: 429,
+      body: limited,
+    });
+    // The other clients of its /24 begin until the network made its limit, their challenges removed as well.
+    const clients = MAX_LIVE_CHALLENGES_PER_NETWORK / MAX_LIVE_CHALLENGES_PER_CLIENT;
+    for (let client = 2; client <= clients; client += 1) {
+      for (let index = 0; index < MAX_LIVE_CHALLENGES_PER_CLIENT; index += 1) {
+        await expect(
+          post(app, 'authenticate/begin', { 'cf-connecting-ip': `81.2.75.${client}` }),
+        ).resolves.toMatchObject({ status: 200 });
+      }
+      removeNetwork();
+    }
+    await expect(post(app, 'authenticate/begin', { 'cf-connecting-ip': '81.2.75.200' })).resolves.toEqual({
+      status: 429,
+      body: limited,
+    });
+    // Another network is served.
+    await expect(post(app, 'authenticate/begin', { 'cf-connecting-ip': '81.2.76.1' })).resolves.toMatchObject({
+      status: 200,
+    });
   });
 });
 
@@ -337,6 +406,7 @@ describe('full challenge pools of POST register/begin and authenticate/begin', (
 
   beforeEach(() => {
     store.rows.splice(0, store.rows.length);
+    store.begins.splice(0, store.begins.length);
     store.evicted.splice(0, store.evicted.length);
   });
 
@@ -347,8 +417,9 @@ describe('full challenge pools of POST register/begin and authenticate/begin', (
 
   /**
    * Fills the pool of `purpose` as 20 IPv4 /24 networks do with 25 clients each at their own limits: every client and
-   * every network is exactly at its limit, and the pool is full. The rows carry the keys `ClientKeyService` gives
-   * these addresses, as if they had come through `POST <purpose>/begin`. Measured from the time the helper reads the
+   * every network is exactly at its limit, and the pool is full. The rows and the records of their begins carry the
+   * keys `ClientKeyService` gives these addresses, as if they had come through `POST <purpose>/begin`. Measured from
+   * the time the helper reads the
    * clock, the first row began `begunSecondsAgo + 20` seconds ago, each further row one millisecond later than the row
    * before, so the last (the 10,000th) began `begunSecondsAgo + 10.001` seconds ago, just over `begunSecondsAgo + 10`:
    * all of them are more than `begunSecondsAgo + 10` seconds old.
@@ -359,16 +430,17 @@ describe('full challenge pools of POST register/begin and authenticate/begin', (
       for (let client = 0; client < clientsPerNetwork; client += 1) {
         const { key, networkKey } = keys.keysOfIp(attacker(network, client));
         for (let index = 0; index < MAX_LIVE_CHALLENGES_PER_CLIENT; index += 1) {
+          // The first row begun `begunSecondsAgo + 20` seconds ago, each row one millisecond later than the row before.
+          const rowExpiresAt = new Date(expiresAt - begunSecondsAgo * 1000 - 20_000 + store.rows.length);
           store.rows.push({
             id: `flood-${network}-${client}-${index}`,
             purpose,
             walletAccountId: null,
             clientKey: key,
             clientNetworkKey: networkKey,
-            // The first row begun `begunSecondsAgo + 20` seconds ago, each row one millisecond later than the row
-            // before.
-            expiresAt: new Date(expiresAt - begunSecondsAgo * 1000 - 20_000 + store.rows.length),
+            expiresAt: rowExpiresAt,
           });
+          store.begins.push({ clientKey: key, clientNetworkKey: networkKey, expiresAt: rowExpiresAt });
         }
       }
     }
@@ -382,7 +454,7 @@ describe('full challenge pools of POST register/begin and authenticate/begin', (
     ['authenticate', MAX_LIVE_AUTHENTICATE_CHALLENGES],
     ['register', MAX_LIVE_REGISTER_CHALLENGES],
   ])(
-    'serves a fresh client at a full %s pool of old challenges, and a further flood displaces only flooding networks',
+    'serves a fresh client at a full %s pool of old challenges; the flood cannot go on after a displacement',
     async (purpose, cap) => {
       const attackerNetworks = fillPool(purpose, MIN_EVICTABLE_CHALLENGE_AGE_SECONDS + 10);
       // The flooding clients themselves are at their own limits.
@@ -396,20 +468,24 @@ describe('full challenge pools of POST register/begin and authenticate/begin', (
       const challengeId = answer.body.challengeId as string;
       expect(store.evicted).toHaveLength(1);
       expect(store.rows).toHaveLength(cap);
-      // The flood goes on from every flooding client; each begin that gets through displaces one old challenge of a
-      // flooding network.
-      let served = 0;
+      // The flood tries to go on from every flooding client. The displaced challenge no longer holds a place, but its
+      // begin still counts for its client and network until it would expire: none gets through.
       for (let round = 0; round < 3; round += 1) {
         for (let network = 0; network < networks; network += 1) {
           for (let client = 0; client < clientsPerNetwork; client += 1) {
             const flood = await post(app, `${purpose}/begin`, { 'cf-connecting-ip': attacker(network, client) });
-            expect([200, 429]).toContain(flood.status);
-            served += flood.status === 200 ? 1 : 0;
+            expect(flood).toEqual({ status: 429, body: limited });
           }
         }
       }
-      expect(served).toBeGreaterThan(0);
-      expect(store.evicted.length).toBe(served + 1);
+      expect(store.evicted).toHaveLength(1);
+      // Only clients that have not begun yet get through, from new networks; each displaces one old challenge of a
+      // flooding network.
+      for (let client = 0; client < clientsPerNetwork; client += 1) {
+        const flood = await post(app, `${purpose}/begin`, { 'cf-connecting-ip': attacker(networks, client) });
+        expect(flood).toMatchObject({ status: 200 });
+      }
+      expect(store.evicted).toHaveLength(clientsPerNetwork + 1);
       expect(store.evicted.every((row) => attackerNetworks.has(row.clientNetworkKey))).toBe(true);
       // The fresh client's challenge is still there and usable until it expires.
       const own = store.rows.find((row) => row.id === challengeId);
@@ -507,20 +583,20 @@ describe('per-client limit of POST register/finish', () => {
     });
   });
 
-  it('answers 429 to an IPv6 /48 over its network budget, whichever /64 of it asks', async () => {
-    const site = (subnet: number) => ({ 'cf-connecting-ip': `2a01:4f8:77:${subnet.toString(16)}::1` });
-    const subnets = REGISTRATIONS_PER_NETWORK_WINDOW / REGISTRATIONS_PER_WINDOW;
-    for (let subnet = 1; subnet <= subnets; subnet += 1) {
+  it('leaves the network budget of an IPv4 /24 to its other clients when finishes of ten addresses fail', async () => {
+    const hosts = REGISTRATIONS_PER_NETWORK_WINDOW / REGISTRATIONS_PER_WINDOW;
+    for (let host = 1; host <= hosts; host += 1) {
       for (let index = 0; index < REGISTRATIONS_PER_WINDOW; index += 1) {
-        await expect(post(app, 'register/finish', site(subnet))).resolves.toMatchObject({ status: 400 });
+        await expect(post(app, 'register/finish', { 'cf-connecting-ip': `81.2.73.${host}` })).resolves.toMatchObject({
+          status: 400,
+          body: { code: 'ChallengeInvalid' },
+        });
       }
     }
-    await expect(post(app, 'register/finish', site(subnets + 1))).resolves.toMatchObject({
-      status: 429,
-      body: { code: 'RegistrationRateLimited' },
-    });
-    await expect(post(app, 'register/finish', { 'cf-connecting-ip': '2a01:4f8:78::1' })).resolves.toMatchObject({
+    // A neighbour that never sent a finish reaches the service: its own finish fails on its challenge only.
+    await expect(post(app, 'register/finish', { 'cf-connecting-ip': '81.2.73.200' })).resolves.toEqual({
       status: 400,
+      body: { statusCode: 400, code: 'ChallengeInvalid', message: 'ChallengeInvalid' },
     });
   });
 
@@ -533,6 +609,85 @@ describe('per-client limit of POST register/finish', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe('per-network limit of valid POST register/finish', () => {
+  let app: INestApplication;
+  /** Clients whose finishes the service found valid and that created an account. */
+  const created: string[] = [];
+
+  beforeAll(async () => {
+    app = await launch(memoryChallenges());
+    // The service checks the challenge and the attestation; here a body `{ "valid": true }` passes both.
+    const passkeys = app.get(PasskeyService);
+    jest.spyOn(passkeys, 'finishRegistration').mockImplementation(async (body: unknown, beforeCreate?: () => void) => {
+      if ((body as { valid?: boolean }).valid !== true) {
+        throw walletError(400, 'ChallengeInvalid');
+      }
+      beforeCreate?.();
+      created.push('account');
+      return { token: 'token', accountId: `account-${created.length}` };
+    });
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  async function finish(ip: string, valid: boolean) {
+    const baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
+    const response = await fetch(`${baseUrl}/v1/wallet/register/finish`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': ip },
+      body: JSON.stringify({ valid }),
+    });
+    return { status: response.status, body: await response.json() };
+  }
+
+  it('answers 429 to an IPv6 /48 over its budget of valid finishes, whichever /64 of it asks', async () => {
+    const site = (subnet: number) => `2a01:4f8:77:${subnet.toString(16)}::1`;
+    const subnets = REGISTRATIONS_PER_NETWORK_WINDOW / REGISTRATIONS_PER_WINDOW;
+    for (let subnet = 1; subnet <= subnets; subnet += 1) {
+      for (let index = 0; index < REGISTRATIONS_PER_WINDOW; index += 1) {
+        await expect(finish(site(subnet), true)).resolves.toMatchObject({ status: 200 });
+      }
+    }
+    expect(created).toHaveLength(REGISTRATIONS_PER_NETWORK_WINDOW);
+    await expect(finish(site(subnets + 1), true)).resolves.toEqual({
+      status: 429,
+      body: { statusCode: 429, code: 'RegistrationRateLimited', message: 'RegistrationRateLimited' },
+    });
+    expect(created).toHaveLength(REGISTRATIONS_PER_NETWORK_WINDOW);
+    // A failing finish of that network is still answered by the service, and another network is served.
+    await expect(finish(site(subnets + 2), false)).resolves.toMatchObject({
+      status: 400,
+      body: { code: 'ChallengeInvalid' },
+    });
+    await expect(finish('2a01:4f8:78::1', true)).resolves.toMatchObject({ status: 200 });
+  });
+
+  it('charges the client budget for every finish and the network budget for valid ones only', async () => {
+    // Nine failing finishes and one valid one use the client budget of 10.
+    for (let index = 0; index < REGISTRATIONS_PER_WINDOW - 1; index += 1) {
+      await expect(finish('81.2.74.1', false)).resolves.toMatchObject({ status: 400 });
+    }
+    await expect(finish('81.2.74.1', true)).resolves.toMatchObject({ status: 200 });
+    await expect(finish('81.2.74.1', true)).resolves.toMatchObject({
+      status: 429,
+      body: { code: 'RegistrationRateLimited' },
+    });
+    // The network used one valid finish of its 100: 99 more valid ones of its other clients are served.
+    for (let host = 2; host <= 11; host += 1) {
+      const count = host === 11 ? 9 : REGISTRATIONS_PER_WINDOW;
+      for (let index = 0; index < count; index += 1) {
+        await expect(finish(`81.2.74.${host}`, true)).resolves.toMatchObject({ status: 200 });
+      }
+    }
+    await expect(finish('81.2.74.12', true)).resolves.toMatchObject({
+      status: 429,
+      body: { code: 'RegistrationRateLimited' },
+    });
   });
 });
 
@@ -683,5 +838,65 @@ describe('per-session limit of POST revoke/begin', () => {
     expect(store.rows.filter((row) => row.walletAccountId === 'account-a')).toHaveLength(
       thieves.length * MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION + 2,
     );
+  });
+});
+
+describe('a busy challenge lock on the begin routes', () => {
+  let app: INestApplication;
+  const store = memoryChallenges();
+  const free = store.dataSource.transaction;
+  // Every transaction runs past its lock timeout, as Postgres answers it.
+  const busy = async (): Promise<unknown> => {
+    throw new QueryFailedError('SELECT pg_advisory_xact_lock($1::bigint)', [], { code: '55P03' } as any);
+  };
+
+  beforeAll(async () => {
+    app = await launch(store);
+  });
+
+  afterEach(() => {
+    store.dataSource.transaction = free;
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  async function begin(path: string, headers: Record<string, string>) {
+    const baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
+    const response = await fetch(`${baseUrl}/v1/wallet/${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: '{}',
+    });
+    return { status: response.status, retryAfter: response.headers.get('retry-after'), body: await response.json() };
+  }
+
+  it.each([
+    ['register/begin', { 'cf-connecting-ip': '81.2.69.30' }],
+    ['authenticate/begin', { 'cf-connecting-ip': '81.2.69.31' }],
+    ['revoke/begin', { authorization: 'Bearer account-busy', 'cf-connecting-ip': '81.2.69.32' }],
+  ])('answers 503 ChallengeLockBusy with Retry-After on %s', async (path, headers) => {
+    store.dataSource.transaction = busy;
+    await expect(begin(path, headers)).resolves.toEqual({
+      status: 503,
+      retryAfter: String(CHALLENGE_RETRY_AFTER_SECONDS),
+      body: { statusCode: 503, code: 'ChallengeLockBusy', message: 'ChallengeLockBusy' },
+    });
+  });
+
+  it('answers 429 without Retry-After to a client at its limit, before any lock is waited for', async () => {
+    const client = { 'cf-connecting-ip': '81.2.69.33' };
+    for (let index = 0; index < MAX_LIVE_CHALLENGES_PER_CLIENT; index += 1) {
+      await expect(begin('authenticate/begin', client)).resolves.toMatchObject({ status: 200 });
+    }
+    // Were the transaction reached, it would answer 503; the client limit answers first.
+    store.dataSource.transaction = busy;
+    await expect(begin('register/begin', client)).resolves.toEqual({ status: 429, retryAfter: null, body: limited });
+    await expect(begin('authenticate/begin', client)).resolves.toEqual({
+      status: 429,
+      retryAfter: null,
+      body: limited,
+    });
   });
 });

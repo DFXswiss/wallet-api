@@ -1,8 +1,14 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Queryable, readSnapshot } from '../../database/read-snapshot';
-import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../bitcoin-limits';
+import {
+  MAX_WAITING_REQUESTS,
+  REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS,
+  REQUESTED_ADDRESSES_WINDOW_DAYS,
+  WAITING_REQUESTS_WINDOW_HOURS,
+} from '../bitcoin-limits';
 import { LOCK_ACCOUNT_REQUESTS, requestExpired } from './address-request';
+import { DescriptorScriptType, descriptorScriptType } from './wallet-descriptor';
 
 /**
  * First keys of the advisory locks of the read routes' writes (the second key is a hash of blockchain and account);
@@ -42,10 +48,37 @@ export type HistoryRow = {
 export type DescriptorRegistration = {
   id: string;
   walletAccountId: string | null;
+  /** The imported seed (`encrypted_secret`) the descriptor belongs to; null for the passkey wallet. */
+  importId: string | null;
   /** The stored spelling of the descriptor. */
   descriptor: string;
   scannedAt: Date | null;
 };
+
+/**
+ * One wallet of a wallet account: the passkey wallet (`importId` null) or an imported seed (M-03 part B), optionally
+ * narrowed to the descriptor of one script type.
+ */
+export type WalletSelector = { importId: string | null; scriptType?: DescriptorScriptType };
+
+/** The passkey wallet: the descriptors without an imported seed. */
+export const PASSKEY_WALLET: WalletSelector = Object.freeze({ importId: null });
+
+/** The LIKE pattern of the stored descriptors of a script type; every descriptor without one. */
+function descriptorPrefix(scriptType: DescriptorScriptType | undefined): string {
+  switch (scriptType) {
+    case 'wpkh':
+      return 'wpkh(%';
+    case 'tr':
+      return 'tr(%';
+    case 'sh-wpkh':
+      return 'sh(wpkh(%';
+    case 'pkh':
+      return 'pkh(%';
+    default:
+      return '%';
+  }
+}
 
 const number = (value: unknown): number => Number(value);
 const nullableNumber = (value: unknown): number | null => (value === null ? null : Number(value));
@@ -58,12 +91,29 @@ const nullableNumber = (value: unknown): number | null => (value === null ? null
 export type RequestedAddress = { address: string; status: AddressRow['status']; fresh: boolean; visible: boolean };
 
 /**
- * SQL: `address` (a column) is an address of the account's own registered descriptors, derived by the sync service;
- * `$1` is the blockchain, `$2` the wallet account.
+ * SQL: the watched address row `watched` (an alias of `btc_watched_address`) has no owner (`btc_address_owner`) other
+ * than the wallet account `$2`. An owner submitted a transaction validly signed by the address key, a descriptor proves
+ * nothing: a descriptor of one account may still be linked to an address another account owns (when the owner's signed
+ * submit came after the link), and that address is not the descriptor account's. The subquery's own alias (`own_owner`)
+ * is used nowhere else, so it never shadows a table of the caller.
+ */
+const notOwnedByOther = (watched: string) => `NOT EXISTS (
+  SELECT 1 FROM "btc_address_owner" own_owner
+  WHERE own_owner."blockchain" = ${watched}."blockchain" AND own_owner."address" = ${watched}."address"
+    AND own_owner."wallet_account_id" <> $2)`;
+
+/**
+ * SQL: `address` (a column of the caller) is an address of the account's own registered descriptors, derived by the
+ * sync service, that no other account owns; `$1` is the blockchain, `$2` the wallet account. The subquery's aliases
+ * (`own_watched`, `own_descriptor`) are used nowhere else: the caller's `w."address"` must not resolve to a table of the
+ * subquery, or the condition would compare the address with itself and hold for every address once the account has
+ * one descriptor address.
  */
 const ownDescriptorAddress = (address: string) => `EXISTS (
-  SELECT 1 FROM "btc_watched_address" w JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
-  WHERE w."blockchain" = $1 AND w."address" = ${address} AND d."wallet_account_id" = $2)`;
+  SELECT 1 FROM "btc_watched_address" own_watched
+  JOIN "btc_wallet_descriptor" own_descriptor ON own_descriptor."id" = own_watched."descriptor_id"
+  WHERE own_watched."blockchain" = $1 AND own_watched."address" = ${address}
+    AND own_descriptor."wallet_account_id" = $2 AND ${notOwnedByOther('own_watched')})`;
 
 /**
  * Asks the sync service to watch the addresses, inside the caller's transaction: a new address is added as `pending`
@@ -71,11 +121,15 @@ const ownDescriptorAddress = (address: string) => `EXISTS (
  * writes nothing when the account's new requests would take it over `cap` addresses of the blockchain requested within
  * the last `REQUESTED_ADDRESSES_WINDOW_DAYS` (counted from the last request). The count is the account's own
  * (`btc_address_request`): every address it asks for counts, whether or not another account or a descriptor has it
- * watched already; only the addresses of its own registered descriptors do not count. So neither the refusal nor the
- * status that `account` and `balance-history` answer tells whether someone else watches an address (prepare answers
- * 403 `AddressNotOwned` for an address another account owns, see `BitcoinSendStore.foreignAddresses`): an address is
- * answered `pending`, whatever its row holds,
- * until the sync service synced it after the account's first request of it (`synced_at` of the address not before
+ * watched already; only the addresses of its own registered descriptors do not count. It also answers `undefined` and
+ * writes nothing when the new requests would take the requests of all accounts waiting for their first sync over
+ * `MAX_WAITING_REQUESTS` and one of them is the account's; that count reads requests and sync times only, never an
+ * owner (`btc_address_owner`). So, for an address no descriptor of the account derives, neither the refusal nor the
+ * status that `account` and `balance-history` answer tells whether someone else watches it (prepare answers an address
+ * another account owns like one that is not synced yet, see `BitcoinSendStore.foreignAddresses`, so its first answer
+ * does not tell; after one sync pass it does). An address of the account's own descriptor is visible at once unless
+ * another account owns it, so for such an address all of them tell at once (README, `POST prepare`, "What remains").
+ * Otherwise an address is answered `pending`, whatever its row holds, until the sync service synced it after the account's first request of it (`synced_at` of the address not before
  * `first_requested_at` of the account's request; the sync service syncs every address with a newer request again).
  * A watched and an unwatched address thereby both need one pass of the sync service before they answer. A renewed
  * request keeps its first request time while it has not expired ({@link requestExpired}), so a returning wallet sees
@@ -110,23 +164,31 @@ export async function requestWatchedAddresses(
     if (number(counts.requested) + fresh.length > cap) {
       return undefined;
     }
+    // The backlog of first syncs of all accounts (`MAX_WAITING_REQUESTS`); an account with nothing waiting is not
+    // refused, so a flood of other accounts cannot lock it out. A request waits while its address was not synced after
+    // it (the rule of the answers), within the window: never by the current state of the address's row (in error, for
+    // example), which another account's watch could decide.
+    const [waiting] = await runner.query(
+      `SELECT count(*) AS "total", count(*) FILTER (WHERE r."wallet_account_id" = $2) AS "own"
+       FROM "btc_address_request" r
+       JOIN "btc_watched_address" w ON w."blockchain" = r."blockchain" AND w."address" = r."address"
+       WHERE r."blockchain" = $1 AND r."first_requested_at" > now() - make_interval(hours => $3::int)
+         AND NOT COALESCE(w."synced_at" >= r."first_requested_at", false)`,
+      [blockchain, walletAccountId, WAITING_REQUESTS_WINDOW_HOURS],
+    );
+    if (number(waiting.own) > 0 && number(waiting.total) + fresh.length > MAX_WAITING_REQUESTS) {
+      return undefined;
+    }
   }
-  // `btc_watched_address` first, then `btc_address_owner`, then `btc_address_request`, each in address order: the
-  // order of the sync service's expiry (`BitcoinStore.expireRequested`, which deletes watch rows, then requests, and
-  // never touches `btc_address_owner`), so the two never wait on each other in a circle.
+  // `btc_watched_address` first, then `btc_address_request`, each in address order: the order of the sync service's
+  // expiry (`BitcoinStore.expireRequested`, which deletes watch rows, then requests), so the two never wait on each
+  // other in a circle. A request claims no address (`btc_address_owner`): only a submit with valid signatures does, for
+  // the addresses of its inputs (`SpendTransaction.claimOwnership`).
   await runner.query(
     `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "first_requested_at",
        "last_requested_at")
      SELECT $1, address, $2, now(), now() FROM unnest($3::text[]) AS address ORDER BY address
      ON CONFLICT ("blockchain", "address") DO UPDATE SET "last_requested_at" = now()`,
-    [blockchain, walletAccountId, sorted],
-  );
-  // The first account to ask for an address owns it for good (`btc_address_owner`): the row is never replaced, and
-  // the sync service's expiry of the watch row leaves it.
-  await runner.query(
-    `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id")
-     SELECT $1, address, $2 FROM unnest($3::text[]) AS address ORDER BY address
-     ON CONFLICT ("blockchain", "address") DO NOTHING`,
     [blockchain, walletAccountId, sorted],
   );
   // A request that expired (by its own last request: `REQUESTED_ADDRESSES_WINDOW_DAYS`, or
@@ -205,7 +267,8 @@ export class ChainStore {
    * Asks the sync service to watch the addresses: a new one is added as `pending` for the wallet account; a known one is
    * marked requested again. Answers the addresses the sync service has not synced since the account first asked for
    * them (answered as not synced yet whatever their rows hold), or `undefined` and writes nothing when the new requests would take the wallet
-   * account over `cap` requested addresses of the blockchain. The only write of the account and balance-history routes.
+   * account over `cap` requested addresses of the blockchain or beyond the waiting-request cap (`MAX_WAITING_REQUESTS`;
+   * see `requestWatchedAddresses`). The only write of the account and balance-history routes.
    * The rows are written in address order, so two requests with the same addresses never wait on each other in a
    * circle.
    */
@@ -221,22 +284,32 @@ export class ChainStore {
     return rows && new Set(rows.filter((row) => !row.visible).map((row) => row.address));
   }
 
-  /** The addresses of the wallet account's registered descriptors, in derivation order. */
-  async descriptorAddresses(blockchain: string, walletAccountId: string): Promise<string[]> {
+  /**
+   * The addresses of the wallet account's registered descriptors of one wallet, in derivation order: the passkey
+   * wallet's (`importId` null) or one imported seed's, optionally of one script type only. Coins of different seeds are
+   * never answered together (M-03 part B). Without the addresses another account owns (see
+   * {@link notOwnedByOther}).
+   */
+  async descriptorAddresses(blockchain: string, walletAccountId: string, wallet: WalletSelector): Promise<string[]> {
     const rows = await this.db.query(
       `SELECT w."address" FROM "btc_watched_address" w
        JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
        WHERE d."blockchain" = $1 AND d."wallet_account_id" = $2
+         AND d."encrypted_secret_id" IS NOT DISTINCT FROM $3::uuid AND d."descriptor" LIKE $4
+         AND ${notOwnedByOther('w')}
        ORDER BY w."chain", w."derivation_index"`,
-      [blockchain, walletAccountId],
+      [blockchain, walletAccountId, wallet.importId, descriptorPrefix(wallet.scriptType)],
     );
     return rows.map((row: { address: string }) => row.address);
   }
 
-  async countDescriptors(blockchain: string, walletAccountId: string): Promise<number> {
+  /** The registered descriptors of one wallet of the account (see {@link descriptorAddresses}). */
+  async countDescriptors(blockchain: string, walletAccountId: string, wallet: WalletSelector): Promise<number> {
     const [row] = await this.db.query(
-      `SELECT count(*) AS "count" FROM "btc_wallet_descriptor" WHERE "blockchain" = $1 AND "wallet_account_id" = $2`,
-      [blockchain, walletAccountId],
+      `SELECT count(*) AS "count" FROM "btc_wallet_descriptor"
+       WHERE "blockchain" = $1 AND "wallet_account_id" = $2
+         AND "encrypted_secret_id" IS NOT DISTINCT FROM $3::uuid AND "descriptor" LIKE $4`,
+      [blockchain, walletAccountId, wallet.importId, descriptorPrefix(wallet.scriptType)],
     );
     return number(row.count);
   }
@@ -348,23 +421,53 @@ export class ChainStore {
     descriptor: string,
     accountKey: string,
     max: number,
-  ): Promise<DescriptorRegistration | undefined> {
+    importId: string | null,
+    scriptType: DescriptorScriptType,
+  ): Promise<DescriptorRegistration | 'import-not-found' | 'type-registered' | undefined> {
     return this.dataSource().transaction(async (manager) => {
       const lock = `SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text || ':' || $3::text))`;
       await manager.query(lock, [CHAIN_DESCRIPTOR_KEY_ADVISORY_LOCK, blockchain, accountKey]);
       await manager.query(lock, [CHAIN_DESCRIPTOR_ADVISORY_LOCK, blockchain, walletAccountId]);
+      if (importId !== null) {
+        // The imported seed must be the account's own and stays while the descriptor is inserted (FOR SHARE blocks its
+        // delete until this transaction ends; a delete that ran first leaves no row).
+        const owned = await manager.query(
+          `SELECT 1 FROM "encrypted_secret" WHERE "id" = $1 AND "wallet_account_id" = $2 AND "purpose" = 'imported-seed'
+           FOR SHARE`,
+          [importId, walletAccountId],
+        );
+        if (owned.length === 0) {
+          return 'import-not-found';
+        }
+      }
       const store = new ChainStore(manager);
       const existing = await store.findDescriptor(blockchain, accountKey);
       if (existing) {
+        // The same account key under the same import as another script type (an origin no real seed gives).
+        if (
+          importId !== null &&
+          existing.importId === importId &&
+          descriptorScriptType(existing.descriptor) !== scriptType
+        ) {
+          return 'type-registered';
+        }
         return existing;
       }
-      if ((await store.countDescriptors(blockchain, walletAccountId)) >= max) {
+      // An imported seed has one account of each script type; the `scriptType` selector relies on it.
+      if (
+        importId !== null &&
+        (await store.countDescriptors(blockchain, walletAccountId, { importId, scriptType })) > 0
+      ) {
+        return 'type-registered';
+      }
+      if ((await store.countDescriptors(blockchain, walletAccountId, { importId })) >= max) {
         return undefined;
       }
       await manager.query(
-        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
-         VALUES ($1, $2, $3, $4)`,
-        [blockchain, walletAccountId, descriptor, accountKey],
+        `INSERT INTO "btc_wallet_descriptor"
+           ("blockchain", "wallet_account_id", "descriptor", "account_key", "encrypted_secret_id")
+         VALUES ($1, $2, $3, $4, $5)`,
+        [blockchain, walletAccountId, descriptor, accountKey, importId],
       );
       return (await store.findDescriptor(blockchain, accountKey)) as DescriptorRegistration;
     });
@@ -373,12 +476,18 @@ export class ChainStore {
   /** The registered descriptor of the blockchain with this account key (`descriptorAccountKey`), whatever its spelling. */
   async findDescriptor(blockchain: string, accountKey: string): Promise<DescriptorRegistration | undefined> {
     const [row] = await this.db.query(
-      `SELECT "id", "wallet_account_id", "descriptor", "scanned_at" FROM "btc_wallet_descriptor"
+      `SELECT "id", "wallet_account_id", "encrypted_secret_id", "descriptor", "scanned_at" FROM "btc_wallet_descriptor"
        WHERE "blockchain" = $1 AND "account_key" = $2`,
       [blockchain, accountKey],
     );
     return row
-      ? { id: row.id, walletAccountId: row.wallet_account_id, descriptor: row.descriptor, scannedAt: row.scanned_at }
+      ? {
+          id: row.id,
+          walletAccountId: row.wallet_account_id,
+          importId: row.encrypted_secret_id,
+          descriptor: row.descriptor,
+          scannedAt: row.scanned_at,
+        }
       : undefined;
   }
 }
