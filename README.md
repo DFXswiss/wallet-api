@@ -881,6 +881,16 @@ Prepared payments are deleted once they expired more than 24 hours ago. The dele
 hour in each running instance, so a payment is gone at the latest about 25 hours after it expired even without further
 requests. After that, its `prepareId` answers 404 `PrepareNotFound`; its transaction stays in `outgoing`.
 
+A prepared payment the user will not send (the review was cancelled) is released with
+`POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel`, 204 without a body: it expires at once, so its inputs
+are free for the next prepare instead of staying reserved for the 10 minutes of its life, it no longer counts towards
+the 20 live prepares, and its submit answers 410 `PrepareExpired`. A repeat, or the release of an expired one, answers
+204 as well. It takes the locks of prepare and submit (the account's, then the blockchain's), so it never releases a
+payment while that payment is being queued, and it uses no prepare budget. Errors: 404 `EsploraNotConfigured` as
+above; 404 `PrepareNotFound` when `prepareId` is not a UUID, unknown, deleted, or another wallet's or another
+blockchain's id; 409 `PrepareAlreadySubmitted` once it was submitted (it is never released then); 503 `SpendLockBusy`
+with `Retry-After: 5`.
+
 Errors:
 
 - 400 `BadRequest`: `prepareId` missing or not a string; `transactionHex` or `psbt` present but not a string
@@ -961,10 +971,11 @@ wrappedKey }] }`, 1 to 10 slots with distinct ids and passkeys. Answers 201 with
   watched addresses (and so their outputs and history rows). An address another account had asked for before the
   import's descriptor covered it is watched again once that account asks for it again. A descriptor deleted while the
   sync service derives its addresses makes one round of the sync fail on the foreign key; the next round goes on.
-  Refused with 409 `ImportedSeedPaymentPending` while a payment of the import is live (prepared, not submitted and
-  not expired, or submitted and still `queued` or `broadcast`): its status follows the import's watched addresses.
-  The delete takes the account's lock that prepare and submit take as well, so no payment of the import is prepared
-  or queued meanwhile; submit judges its prepare live by the time it holds the locks.
+  Refused with 409 `ImportedSeedPaymentPending` while a payment of the import is live (submitted and still `queued`
+  or `broadcast`): its status follows the import's watched addresses. A payment of the import that was prepared and
+  never submitted does not keep it: the delete releases it as `POST prepare/:prepareId/cancel` does, so its submit
+  answers 410 `PrepareExpired`. The delete takes the account's lock that prepare and submit take as well, so no
+  payment of the import is prepared or queued meanwhile; submit judges its prepare live by the time it holds the locks.
 - `POST /v1/wallet/imported-seeds/:id/slots/:slotId/delete`: 204. The last slot of an import cannot be deleted (delete
   the import).
 

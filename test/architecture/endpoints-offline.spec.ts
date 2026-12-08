@@ -274,6 +274,16 @@ function cases(context: Context): Case[] {
       json: context.submitBody(),
     },
     {
+      route: `POST ${bitcoinRoute}/prepare/:prepareId/cancel`,
+      label: 'cancel a prepared payment',
+      // A prepared payment this account never made: the logic ran and found none.
+      status: 404,
+      code: 'PrepareNotFound',
+      method: 'POST',
+      path: `${bitcoin}/prepare/00000000-0000-4000-8000-00000000c0de/cancel`,
+      session: true,
+    },
+    {
       route: `POST ${bitcoinRoute}/balance-history`,
       label: 'balance history',
       status: 200,

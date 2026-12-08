@@ -248,6 +248,47 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     expect(confirmed.map((output) => output.txid)).toEqual([txid('a'), txid('c')]);
   });
 
+  it('releases a cancelled prepare at once: its outputs are spendable again and it is no longer live', async () => {
+    await utxo('a', 0);
+    const live = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared()));
+    const spendable = () =>
+      store.underSpendLock(REGTEST, null, (tx) => tx.spendableOutputs([ADDRESS], true, 10)).then((rows) => rows.length);
+    expect(await spendable()).toBe(0);
+    expect(await store.countLive(ACCOUNT)).toBe(1);
+
+    // Another account, or another blockchain, cannot release it.
+    expect(await store.underSpendLock(REGTEST, OTHER, (tx) => tx.releasePrepared(live.id, OTHER))).toBe('missing');
+    expect(await store.underSpendLock('BitcoinTestnet4', ACCOUNT, (tx) => tx.releasePrepared(live.id, ACCOUNT))).toBe(
+      'missing',
+    );
+    expect(await spendable()).toBe(0);
+
+    expect(await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.releasePrepared(live.id, ACCOUNT))).toBe('released');
+    expect(await spendable()).toBe(1);
+    expect(await store.countLive(ACCOUNT)).toBe(0);
+    expect((await store.findPrepared(live.id, ACCOUNT, REGTEST))?.live).toBe(false);
+    // Again, or once expired: the same answer, and the expiry does not move.
+    const [{ expires_at: released }] = await owner.query(
+      `SELECT "expires_at" FROM "bitcoin_prepared_payment" WHERE "id" = $1`,
+      [live.id],
+    );
+    expect(await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.releasePrepared(live.id, ACCOUNT))).toBe('released');
+    expect(await owner.query(`SELECT "expires_at" FROM "bitcoin_prepared_payment" WHERE "id" = $1`, [live.id])).toEqual(
+      [{ expires_at: released }],
+    );
+
+    // A submitted one is never released.
+    const sent = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+      const row = await tx.insertPrepared(prepared({ txid: txid('7') }));
+      await tx.queue(outgoing({ txid: txid('7'), prepareId: row.id }));
+      return row;
+    });
+    expect(await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.releasePrepared(sent.id, ACCOUNT))).toBe(
+      'submitted',
+    );
+    expect((await store.findPrepared(sent.id, ACCOUNT, REGTEST))?.live).toBe(true);
+  });
+
   it('reads the spendable outputs largest value first, at most the limit', async () => {
     await utxo('a', 0);
     await utxo('b', 0);
