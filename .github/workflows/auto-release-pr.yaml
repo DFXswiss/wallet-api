@@ -1,7 +1,8 @@
 # Opens the two release pull requests as github-actions[bot]: a push to develop opens develop -> staging, a push to
 # staging opens staging -> main. Nobody else opens them, no person and no AI agent. develop -> staging is merged by an
 # AI agent or a person once every merge condition of CONTRIBUTING.md is met; staging -> main only by the owner. This
-# workflow never merges.
+# workflow never merges. Both open as drafts; whoever merges develop -> staging marks it ready once every other
+# condition is met.
 name: Auto Release PR
 
 on:
@@ -97,7 +98,8 @@ jobs:
               '<details>' \
               '<summary>Details</summary>' \
               '' \
-              'develop deploys DEV (tag beta); the merge into staging deploys STG (tag stg) without a manual step.' \
+              'Nothing takes this pull request out of draft by itself: the AI agent or person who merges it marks it ready once every other condition is met.' \
+              'develop builds the tag beta for DEV; the merge into staging builds the tag stg for STG. The DEV and STG hosts fetch their tag themselves, without a manual step.' \
               'When this merge reaches staging, the workflow opens the release pull request from staging into main.' \
               'This workflow does not merge the pull request.' \
               '' \

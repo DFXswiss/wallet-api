@@ -40,13 +40,15 @@ request that moves the seed or the private key into this service is incomplete.
 ## Branches and release
 
 The branch flow is feature branch -> `develop` -> `staging` -> `main`. Each of the three branches deploys exactly one
-environment, fully automatically: a push builds and publishes its image tag and rolls it out, with no manual step and no
-approval between the merge and the rollout.
+environment, fully automatically, with no manual step and no approval between the merge and the rollout. Each branch
+has one image build: a push builds the image of the pushed commit and points the branch's tag at it.
 
 - `develop` is the integration branch. Every pull request targets it. It deploys DEV only (host `dfxcoredev`): every
-  push publishes the image tag `beta` (`wallet-api-dev.yml`).
+  push publishes the image tag `beta` (`wallet-api-dev.yml`), and the DEV host fetches `beta` itself.
 - `staging` is the release candidate for production. It deploys STG only (host `dfxcorestg`): every push publishes the
-  image tag `stg` (`wallet-api-stg.yml`). It changes only through the release pull request from `develop`.
+  image tag `stg` (`wallet-api-stg.yml`), and the STG host fetches `stg` itself. It changes only through the release
+  pull request from `develop`.
+- The DEV and STG workflows only build and tag the image: they deploy nothing, connect to no host and notify nothing.
 - `main` is production: every push publishes the image tag `latest` (`wallet-api-prd.yml`). It changes only through
   the release pull request from `staging`.
 
@@ -60,12 +62,14 @@ Merging: an AI agent may merge a pull request into `develop`, and the release pu
 - every required check and status is green on that head (a failed, cancelled, skipped or missing one is not green): the
   checks of `wallet-api-ci.yml` and `A38 / report (develop)` into `develop`, "Release PR from the bot" and "Staging only
   from develop" into `staging`;
-- the pull request is out of draft and GitHub reports it mergeable, without a conflict with its base;
+- the pull request is out of draft and GitHub reports it mergeable, without a conflict with its base. The release
+  pull request into `staging` opens as a draft and nothing takes it out of draft by itself (the A38 guard excludes
+  it): the AI agent or person who merges it marks it ready once every other condition is met;
 - every commit of the pull request is signed and verified by GitHub;
 - no review comment of the pull request is left unanswered.
 
-It merges with one explicit merge of exactly that head, never with auto-merge, and then checks that the pull request is
-merged. If a condition cannot be met, it does not merge and reports what is missing. A person may merge into `develop`
+For the release pull request into `staging` it first marks it ready, as above. It merges with one explicit merge of
+exactly that head, never with auto-merge, and then checks that the pull request is merged. If a condition cannot be met, it does not merge and reports what is missing. A person may merge into `develop`
 and `staging` under the same conditions; nobody merges a pull request whose reviews or checks are missing or failing.
 Only the owner merges the release pull request from `staging` into `main`; no AI agent merges into `main`.
 
@@ -141,7 +145,8 @@ The time limits keep every run of a pull request or a push, waiting included, un
 - `a38-guard.yml`: 4 minutes for a pull request event, a comment or a finished CI run, so an event that waits for the
   run of the same head still ends within 8 minutes. The scheduled sweep of all open pull requests may take 45 minutes;
   it is no pull request or push run.
-- `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml`: build 5 minutes, then promote 2 minutes. Promote
+- `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml`: build 5 minutes, then promote 2 minutes (the DEV
+  and STG promote only moves the tag; the PRD promote also notifies the infrastructure). Promote
   queues behind the promote of the same tag, so build, wait and promote end within 9 minutes.
 - `auto-release-pr.yaml` queues behind its own previous run of the same branch: 4 minutes, so wait and run end within 8
   minutes. The other workflows have one job of 5 minutes and no queue.
@@ -205,9 +210,10 @@ no check run of a required name the merge stays blocked.
 
 One-time steps of this setup. Order: the release pull request from `develop` into `main` of the earlier setup is merged
 first; then the pull request that brings this setup is merged into `develop`. The environment `staging` keeps the
-deployment branch `staging` and the image publish endpoint keeps the claim `refs/heads/staging` for `stg`
-([docs/release-image.md](docs/release-image.md), steps 1 and 6): STG deploys `staging` in the earlier setup and in this
-one. No step below opens a release pull request; the Auto Release PR workflow opens each of them.
+deployment branch `staging` ([docs/release-image.md](docs/release-image.md), step 1): STG deploys `staging` in the
+earlier setup and in this one. With this setup the DEV and STG workflows no longer notify the image publish endpoint or
+the repository in `DISPATCH_REPO`: the DEV and STG hosts fetch `beta` and `stg` themselves, and the endpoint accepts
+only `latest` (docs/release-image.md, steps 2, 4 and 6). No step below opens a release pull request; the Auto Release PR workflow opens each of them.
 
 At the release of this setup: the default branch is `main`, and GitHub runs a `workflow_run` workflow,
 `issue_comment` and `schedule` only from the default branch. So `release-pr-status.yml` and the guard's trigger on

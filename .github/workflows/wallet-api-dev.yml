@@ -1,7 +1,9 @@
-# Every job that reads a secret or requests an identity token runs in the environment `development`. Its deployment
-# branch policy (develop only) and its secrets are GitHub settings; the claims the image publish endpoint requires are
-# settings of that endpoint. Neither is in this file: docs/release-image.md, "GitHub settings of the release
-# workflows". The branch check below stays as a second guard.
+# DEV follows develop: every push to develop builds the image of the pushed commit once and points the tag beta at the
+# image of the develop head. Nothing deploys from here and nothing is notified: the DEV host fetches beta itself. STG
+# builds its own image from staging (wallet-api-stg.yml).
+# Every job that reads a secret runs in the environment `development`. Its deployment branch policy (develop only) and
+# its secrets are GitHub settings, not in this file: docs/release-image.md, "GitHub settings of the release workflows".
+# The branch check below stays as a second guard.
 name: wallet-api DEV
 
 on:
@@ -63,7 +65,6 @@ jobs:
     environment: development
     permissions:
       contents: read
-      id-token: write
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 2
     concurrency:
@@ -133,67 +134,3 @@ jobs:
         run: |
           set -euo pipefail
           docker buildx imagetools create --tag "${IMAGE}:${TAG}" "${IMAGE}:${HEAD_SHA}"
-
-      - name: Notify image publish endpoint
-        if: steps.image.outputs.promote == 'true' && github.event_name == 'push' && steps.head.outputs.sha == github.sha
-        env:
-          IMAGE: ${{ env.IMAGE }}
-          TAG: ${{ env.TAG }}
-        run: |
-          set -euo pipefail
-          image_digest="$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{json .Manifest}}' | jq -er '.digest')" || {
-            echo "::error::could not read the digest of ${IMAGE}:${TAG}"
-            exit 1
-          }
-          digest_re='^sha256:[0-9a-f]{64}$'
-          if [[ ! "${image_digest}" =~ ${digest_re} ]]; then
-            echo "::error::image digest is missing or malformed"
-            exit 1
-          fi
-          audience='https://image-published.dfxserve.com/v1/image-published'
-          oidc_token="$(curl --silent --connect-timeout 10 --max-time 60 --fail \
-            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${audience}" \
-            | jq -er '.value' 2>/dev/null)" || {
-            echo "::error::failed to request identity token"
-            exit 1
-          }
-          if [ -z "${oidc_token}" ]; then
-            echo "::error::failed to request identity token"
-            exit 1
-          fi
-          body="$(jq -nc --arg image "${IMAGE}" --arg tag "${TAG}" --arg digest "${image_digest}" '{image:$image,tag:$tag,digest:$digest}')"
-          http_code="$(curl --silent --connect-timeout 10 --max-time 60 --output /dev/null --write-out '%{http_code}' \
-            -X POST \
-            -H "Authorization: Bearer ${oidc_token}" \
-            -H "Content-Type: application/json" \
-            --data "${body}" \
-            "${audience}")" || {
-            echo "::error::image publish request failed"
-            exit 1
-          }
-          case "${http_code}" in
-            2[0-9][0-9]) ;;
-            *)
-              echo "::error::image publish request failed"
-              exit 1
-              ;;
-          esac
-
-      - name: Notify infrastructure
-        if: steps.image.outputs.promote == 'true' && github.event_name != 'push'
-        env:
-          GH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}
-          DISPATCH_REPO: ${{ secrets.DISPATCH_REPO }}
-          HEAD_SHA: ${{ steps.head.outputs.sha }}
-        run: |
-          set -euo pipefail
-          if [ -z "${GH_TOKEN}" ] || [ -z "${DISPATCH_REPO}" ]; then
-            echo "::error::DISPATCH_TOKEN or DISPATCH_REPO is missing in this environment; the image-published notification was not sent"
-            exit 1
-          fi
-          gh api "repos/${DISPATCH_REPO}/dispatches" \
-            -f event_type=image-published \
-            -f "client_payload[image]=${IMAGE}" \
-            -f "client_payload[tag]=${TAG}" \
-            -f "client_payload[sha]=${HEAD_SHA}"

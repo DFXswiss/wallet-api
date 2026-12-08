@@ -836,15 +836,18 @@ only through the release pull requests below.
 - `main` is production: every push publishes the image tag `latest`. It changes only through the release pull request
   from `staging`.
 
-Every deployment runs by itself after the merge, with no manual step or approval before the rollout.
+Every deployment runs by itself after the merge, with no manual step or approval before the rollout. Each branch has one
+image build; the DEV and STG workflows only build and tag the image, and the DEV and STG hosts fetch their tag
+themselves.
 
 Release path: `develop` -> `staging` -> `main`. Only the Auto Release PR workflow opens the release pull requests, as
 `github-actions[bot]`: a push to `develop` opens `Release: develop -> staging`, a push to `staging` opens
 `Release: staging -> main`. No person and no AI agent opens one. An AI agent may merge a pull request into `develop`
 and the release pull request into `staging` once every merge condition of [CONTRIBUTING.md](CONTRIBUTING.md)
 ("Branches and release") is met on its current head: the required reviews passed with no blocking finding, the A38
-report where required, all required checks green, mergeable, signed commits, no unanswered review comment. Only the
-owner merges the release pull request into `main`. A push to `main` creates `develop` and `staging` when they are
+report where required, all required checks green, mergeable, signed commits, no unanswered review comment. The release
+pull request into `staging` opens as a draft and nothing takes it out of draft by itself: the AI agent or person who
+merges it marks it ready once every other condition is met. Only the owner merges the release pull request into `main`. A push to `main` creates `develop` and `staging` when they are
 absent.
 
 ## Development
@@ -870,11 +873,12 @@ The container image is `dfxswiss/wallet-api`. `develop` publishes the tag `beta`
 and `main` the tag `latest` (PRD). Every run pushes the commit SHA tag; each run
 points the channel tag at the image of the
 branch's current head once that image exists;
-a manual run publishes only from the channel's own branch. The publishing jobs run in the GitHub environments
+a manual run publishes only from the channel's own branch. The DEV and STG runs stop there: the DEV and STG hosts fetch
+`beta` and `stg` themselves. Only the PRD run notifies the infrastructure (image publish endpoint, `image-published`). The publishing jobs run in the GitHub environments
 `development`, `staging` and `production`. These protect the release secrets only once the settings in
 [docs/release-image.md](docs/release-image.md), "GitHub settings of the release workflows", are applied: the
 environments with their branch policy and secrets, the repository secrets deleted, separate credentials per
-environment and branch protection by an admin of this repository, the check of `image-published` per tag by the owner
+environment and branch protection by an admin of this repository, the check of `image-published` (tag `latest`) by the owner
 of the repository in `DISPATCH_REPO`, and the required claim check by the operator of the image publish endpoint;
 until then the
 `environment:` lines alone protect nothing. Separate credentials keep the `staging` and `development` jobs from

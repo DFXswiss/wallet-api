@@ -156,22 +156,22 @@
     {
       "workflow": ".github/workflows/wallet-api-dev.yml",
       "job": "build-and-push",
-      "reason": "Publishes the develop container image by its commit SHA in the environment development. It is not an author test."
+      "reason": "Builds the one develop container image and publishes it by its commit SHA in the environment development. It is not an author test."
     },
     {
       "workflow": ".github/workflows/wallet-api-dev.yml",
       "job": "promote",
-      "reason": "Points the beta tag at the image of the current develop head in the environment development. It is not an author test."
+      "reason": "Points the beta tag at the image of the current develop head in the environment development; it deploys and notifies nothing, the DEV host fetches beta itself. It is not an author test."
     },
     {
       "workflow": ".github/workflows/wallet-api-stg.yml",
       "job": "build-and-push",
-      "reason": "Publishes the staging container image for STG by its commit SHA in the environment staging. It is not an author test."
+      "reason": "Builds the one staging container image for STG and publishes it by its commit SHA in the environment staging. It is not an author test."
     },
     {
       "workflow": ".github/workflows/wallet-api-stg.yml",
       "job": "promote",
-      "reason": "Points the stg tag at the image of the current staging head in the environment staging. It is not an author test."
+      "reason": "Points the stg tag at the image of the current staging head in the environment staging; it deploys and notifies nothing, the STG host fetches stg itself. It is not an author test."
     },
     {
       "workflow": ".github/workflows/wallet-api-prd.yml",

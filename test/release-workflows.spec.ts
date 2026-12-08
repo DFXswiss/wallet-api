@@ -451,4 +451,55 @@ describe('release workflows', () => {
     expect(first.env).toEqual({ REF: '${{ github.ref }}' });
     expect(first.run).toContain(`if [ "\${REF}" != "refs/heads/${branch}" ]; then`);
   });
+
+  // One image build per branch: DEV and STG only build the image and move their tag. The DEV and STG hosts fetch the
+  // tag themselves, so neither workflow deploys, connects to a host, requests an identity token or notifies anything.
+  const testWorkflows = releaseWorkflows.filter(({ file }) => file !== 'wallet-api-prd.yml');
+  const deployOrNotify = /dispatch|image-published|id-token|ssh|scp|cloudflared|deploy_|curl|gh api|gh workflow/i;
+
+  it.each(testWorkflows)('$file only builds and tags its image, with no deploy or notify step', ({ file }) => {
+    const jobs = jobsOf(readWorkflow(file));
+    expect(jobs.map((job) => job.id).sort()).toEqual(['build-and-push', 'promote']);
+    const offending = jobs.flatMap((job) =>
+      stringsOf(job.body, job.id)
+        .filter(([path, text]) => !path.endsWith('{key}') && deployOrNotify.test(text))
+        .map(([path, text]) => `${path}: ${text.split('\n')[0]}`),
+    );
+    expect(offending).toEqual([]);
+    for (const job of jobs) expect(grantsIdentityToken(job.body.permissions)).toBe(false);
+    const promote = jobs.find((job) => job.id === 'promote') as Job;
+    const steps = (promote.body.steps as Mapping[]).map((step) => step.name);
+    expect(steps[steps.length - 1]).toBe('Promote channel tag');
+  });
+
+  // Nothing takes the release pull request into staging out of draft (the A38 guard excludes it): whoever merges it
+  // marks it ready once every other condition is met. The body of that pull request and both documents say so.
+  it('tells who marks the release pull request into staging ready', () => {
+    const flat = (text: string): string => text.replace(/\s+/g, ' ');
+    const root = join(__dirname, '..');
+    const body = readWorkflow('auto-release-pr.yaml');
+    expect(body).toContain(
+      "'Nothing takes this pull request out of draft by itself: the AI agent or person who merges it marks it ready once every other condition is met.'",
+    );
+    expect(flat(readFileSync(join(root, 'CONTRIBUTING.md'), 'utf8'))).toContain(
+      'nothing takes it out of draft by itself (the A38 guard excludes it): the AI agent or person who merges it marks it ready once every other condition is met',
+    );
+    expect(flat(readFileSync(join(root, 'README.md'), 'utf8'))).toContain(
+      'nothing takes it out of draft by itself: the AI agent or person who merges it marks it ready once every other condition is met',
+    );
+  });
+
+  it('detects a deploy or notify step in a test environment workflow', () => {
+    for (const text of [
+      'gh api "repos/${DISPATCH_REPO}/dispatches"',
+      "audience='https://image-published.example/v1/image-published'",
+      'ssh -i "$key" user@host dfx-api',
+      'id-token',
+    ]) {
+      expect(deployOrNotify.test(text)).toBe(true);
+    }
+    expect(deployOrNotify.test('docker buildx imagetools create --tag "${IMAGE}:${TAG}" "${IMAGE}:${HEAD_SHA}"')).toBe(
+      false,
+    );
+  });
 });
