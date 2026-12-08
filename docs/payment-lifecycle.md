@@ -44,6 +44,11 @@ is known to the service. While an account has a `queued` payment on a blockchain
   status.
 - `POST account` names it in `unresolvedPayment`.
 
+The queued payment may belong to any wallet of the account: the passkey wallet or an imported seed. The refusal is
+account-wide on purpose: it is decided before the selected inputs say which wallet a payment spends from, and it can
+only refuse too much, never too little. So `unresolvedPayment` is the same in the view of every wallet of the account,
+while `outgoing` lists the payments of the wallet the view answers.
+
 Both checks run under the spend lock of the blockchain, which every submit holds while it queues, so two requests can
 never both pass. Once the node accepted the payment, a further payment is a legitimate second payment and is not
 refused.

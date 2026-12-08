@@ -307,8 +307,6 @@ export class ChainStore {
   }
 
   /**
-   * The addresses of the wallet account's registered descriptors, in derivation order, without the addresses another
-   * account owns (see {@link notOwnedByOther}).
    * The addresses of the wallet account's registered descriptors of one wallet, in derivation order: the passkey
    * wallet's (`importId` null) or one imported seed's, optionally of one script type only. Coins of different seeds are
    * never answered together (M-03 part B). Without the addresses another account owns (see

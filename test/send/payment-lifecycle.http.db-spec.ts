@@ -245,7 +245,7 @@ describe('payment life cycle over HTTP (Postgres)', () => {
         code: 'PaymentUnresolved',
         message: 'PaymentUnresolved',
         userMessage:
-          'Another payment from this wallet is still being sent. Please wait until it is sent or has failed.',
+          'Another payment from your account is still being sent. Please wait until it is sent or has failed.',
         retryable: true,
         prepareId: first.prepareId,
       },

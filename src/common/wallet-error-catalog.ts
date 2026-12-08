@@ -10,7 +10,7 @@ export type WalletErrorEntry = { userMessage: string; retryable: boolean };
 export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = {
   // The life cycle of a payment.
   PaymentUnresolved: {
-    userMessage: 'Another payment from this wallet is still being sent. Please wait until it is sent or has failed.',
+    userMessage: 'Another payment from your account is still being sent. Please wait until it is sent or has failed.',
     retryable: true,
   },
   PaymentNotSubmitted: {

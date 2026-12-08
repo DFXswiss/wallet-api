@@ -595,7 +595,9 @@ fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, re
   `failed` (not sent within 24 hours); `reason` is the node's reason for `rejected` and `failed`. Show a `queued` or
   `broadcast` transaction as pending until `history` has it: its inputs are reserved, and prepare does not spend them.
 - `unresolvedPayment`: the account's oldest `queued` transaction of this blockchain, in the shape of `outgoing[]`, or
-  null. While there is one, `prepare` (and `submit` of another prepared payment) answers 409 `PaymentUnresolved`.
+  null. While there is one, `prepare` (and `submit` of another prepared payment) answers 409 `PaymentUnresolved`. It may
+  belong to any wallet of the account (the passkey wallet or an imported seed): the refusal is account-wide, so the
+  view of every wallet names it, while `outgoing` lists the payments of the wallet the view answers.
 
 Errors:
 
