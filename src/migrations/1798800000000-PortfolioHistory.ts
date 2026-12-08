@@ -38,7 +38,7 @@ export class PortfolioHistory1798800000000 implements MigrationInterface {
     )`);
     await queryRunner.query(`CREATE TABLE "portfolio_holding" (
       "wallet_account_id" uuid NOT NULL,
-      "asset_id" text NOT NULL CHECK ("asset_id" ~ '^[A-Za-z0-9]+:[A-Za-z0-9]+$'),
+      "asset_id" text NOT NULL CHECK ("asset_id" ~ '^[A-Z][A-Za-z0-9]{0,63}:[A-Za-z0-9][A-Za-z0-9.]{0,15}$'),
       "source" text NOT NULL CHECK ("source" ~ '^[a-z][a-z0-9-]*$'),
       "state" text NOT NULL CHECK ("state" IN ('synced', 'syncing', 'stale')),
       "balance" numeric(78, 0) NULL CHECK ("balance" >= 0),
@@ -46,7 +46,7 @@ export class PortfolioHistory1798800000000 implements MigrationInterface {
       "value_chf" double precision NULL,
       "value_eur" double precision NULL,
       "value_usd" double precision NULL,
-      "decimals" smallint NOT NULL CHECK ("decimals" BETWEEN 0 AND 30),
+      "decimals" smallint NOT NULL CHECK ("decimals" BETWEEN 0 AND 36),
       "price_asset" text NULL,
       CONSTRAINT "PK_portfolio_holding" PRIMARY KEY ("wallet_account_id", "asset_id", "source"),
       CONSTRAINT "CHK_portfolio_holding_syncing" CHECK (("state" = 'syncing') = ("balance" IS NULL)),

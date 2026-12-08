@@ -607,18 +607,23 @@ describe('portfolio job (sync service)', () => {
 
   it('refuses a balance that is known while syncing, a negative one, and an asset key of another shape', async () => {
     await source.query(`INSERT INTO "portfolio_account" VALUES ($1, 'k', 'k', now(), now(), 0, 0, 0)`, [A]);
-    const holding = (asset: string, state: string, balance: string) =>
+    const holding = (asset: string, state: string, balance: string, decimals = 8) =>
       asRole(
         source,
         SYNC_ROLE,
         `INSERT INTO "portfolio_holding" VALUES ('${A}', '${asset}', 'chain', '${state}', ${balance}, false, 1, 1, 1,
-           8, 'btc')`,
+           ${decimals}, 'btc')`,
       );
     expect(await holding('Bitcoin:BTC', 'syncing', '1')).toContain('check constraint');
     expect(await holding('Bitcoin:BTC', 'synced', 'NULL')).toContain('check constraint');
     expect(await holding('Bitcoin:BTC', 'synced', '-1')).toContain('check constraint');
     expect(await holding('bitcoin btc', 'synced', '1')).toContain('check constraint');
+    expect(await holding('bitcoin:BTC', 'synced', '1')).toContain('check constraint');
+    expect(await holding('Ethereum:ETH', 'synced', '1', 37)).toContain('check constraint');
     expect(await holding('Bitcoin:BTC', 'synced', '1')).toBe('ok');
+    // Every key and number of decimals the asset registry accepts (1798741200000-AssetRegistry) is stored as well.
+    expect(await holding('Polygon:USDC.e', 'synced', '1', 6)).toBe('ok');
+    expect(await holding('Ethereum:ETH', 'synced', '1', 36)).toBe('ok');
   });
 
   it('runs only while the feature portfolioHistory is on', async () => {
