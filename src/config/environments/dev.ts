@@ -16,5 +16,6 @@ export const DevEnvironment: EnvironmentConfig = {
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
   walletFeatures: {
     assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
+    lastPasskeyConfirmation: true, // revoke/finish refuses the last passkey without confirmLast (M-05)
   },
 };

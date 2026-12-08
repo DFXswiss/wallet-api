@@ -4,11 +4,14 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 
 // The features of wallet-api that are deployed switched off until they are released, one boolean switch each:
 // - `assetList`: `GET /v1/wallet/assets`, the central registry of networks and assets (README.md, "Assets").
+// - `lastPasskeyConfirmation`: `POST /v1/wallet/revoke/finish` refuses the last active passkey of an account without
+//   `confirmLast: true` (409 `LastCredential`, measure M-05). It has no route of its own: while it is off, the
+//   revocation behaves as without the feature.
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
 // (WalletFeatureGuard).
-export const WALLET_FEATURES = ['assetList'] as const;
+export const WALLET_FEATURES = ['assetList', 'lastPasskeyConfirmation'] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];
 

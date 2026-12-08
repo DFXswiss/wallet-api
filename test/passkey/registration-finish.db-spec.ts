@@ -56,6 +56,7 @@ describe('the network budget hook of register/finish on Postgres', () => {
           };
         },
       } as any,
+      {} as any,
     );
   }, 60_000);
 

@@ -16,5 +16,6 @@ export const PrdEnvironment: EnvironmentConfig = {
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
   walletFeatures: {
     assetList: false, // GET /v1/wallet/assets: the central registry of networks and assets
+    lastPasskeyConfirmation: false, // revoke/finish refuses the last passkey without confirmLast (M-05)
   },
 };

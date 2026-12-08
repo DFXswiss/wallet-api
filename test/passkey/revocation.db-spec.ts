@@ -8,7 +8,9 @@ import { PasskeyCredential } from '../../src/entities/passkey-credential.entity'
 import { PasskeyDiagnostic } from '../../src/entities/passkey-diagnostic.entity';
 import { WalletAccount } from '../../src/entities/wallet-account.entity';
 import { PasskeyService } from '../../src/passkey/passkey.service';
+import { WalletFeatures } from '../../src/config/wallet-features';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
+import { allFeaturesOn } from '../wallet-features.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000005a1';
 
@@ -21,6 +23,8 @@ const ACCOUNT = '00000000-0000-4000-8000-0000000005a1';
 describe('revoking the last passkey on Postgres', () => {
   let source: DataSource;
   let service: PasskeyService;
+  // The same service with the feature lastPasskeyConfirmation off, as deployed until it is released.
+  let serviceOff: PasskeyService;
 
   beforeAll(async () => {
     await (await freshSchema()).destroy();
@@ -38,14 +42,18 @@ describe('revoking the last passkey on Postgres', () => {
       extra: { max: 4 },
     });
     await source.initialize();
-    service = new PasskeyService(
-      source.getRepository(PasskeyCredential),
-      source.getRepository(PasskeyChallenge),
-      { assertConfigured: () => ({ rpId: 'localhost', origin: 'http://localhost:3000' }) } as any,
-      {} as any,
-      source,
-      { verifyAuthentication: async () => ({ verified: true }) } as any,
-    );
+    const build = (features: WalletFeatures) =>
+      new PasskeyService(
+        source.getRepository(PasskeyCredential),
+        source.getRepository(PasskeyChallenge),
+        { assertConfigured: () => ({ rpId: 'localhost', origin: 'http://localhost:3000' }) } as any,
+        {} as any,
+        source,
+        { verifyAuthentication: async () => ({ verified: true }) } as any,
+        features,
+      );
+    service = build(allFeaturesOn());
+    serviceOff = build(new WalletFeatures({ assetList: true, lastPasskeyConfirmation: false }));
   }, 60_000);
 
   afterAll(async () => {
@@ -128,6 +136,15 @@ describe('revoking the last passkey on Postgres', () => {
       ACCOUNT,
     ]);
     expect(account.session_valid_after).not.toBeNull();
+  });
+
+  it('revokes the last passkey without the confirmation while the feature is off', async () => {
+    await addPasskey('only');
+    await expect(serviceOff.finishRevocation(ACCOUNT, await ceremony('only'))).resolves.toEqual({
+      revokedAt: expect.any(String),
+    });
+    expect(await active()).toEqual([]);
+    expect(await liveRevokeChallenges()).toBe(0);
   });
 
   it('revokes one of two passkeys without the confirmation and refuses the other one afterwards', async () => {

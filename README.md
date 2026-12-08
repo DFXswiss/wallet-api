@@ -164,14 +164,17 @@ else behaves as without the feature. `GET /v1/wallet/config` does not list the f
 off in `stg` and `prd` until it is released; `loc` follows Production (CONTRIBUTING.md, "Feature configuration", point
 7), so the tests of a feature switch it on themselves.
 
-| Environment (`ENVIRONMENT`) | `assetList` |
-| --------------------------- | ----------- |
-| `prd`                       | `false`     |
-| `stg`                       | `false`     |
-| `dev`                       | `true`      |
-| `loc`                       | `false`     |
+| Environment (`ENVIRONMENT`) | `assetList` | `lastPasskeyConfirmation` |
+| --------------------------- | ----------- | ------------------------- |
+| `prd`                       | `false`     | `false`                   |
+| `stg`                       | `false`     | `false`                   |
+| `dev`                       | `true`      | `true`                    |
+| `loc`                       | `false`     | `false`                   |
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
+- `lastPasskeyConfirmation`: `POST /v1/wallet/revoke/finish` refuses the last active passkey without `confirmLast`
+  (the revocation notes of the passkey routes, measure M-05). It has no route of its own; while it is off, the last
+  passkey is revoked as any other.
 
 ## Assets
 
@@ -367,8 +370,9 @@ RP ids and origin hosts are compared exactly, in lower case and without a traili
 The stg and dev hosts are not under `app.dfx.swiss`, so script on them cannot claim the production RP id. The former
 hosts `stg.app.dfx.swiss` and `dev.app.dfx.swiss` are under `app.dfx.swiss` and are accepted in no environment.
 
-`POST revoke/finish` refuses to revoke the last active passkey of an account unless its body carries
-`"confirmLast": true` (only the JSON value `true` counts). Without it the answer is 409 `LastCredential`: the passkey
+While the feature `lastPasskeyConfirmation` is on (section "Features"), `POST revoke/finish` refuses to revoke the last
+active passkey of an account unless its body carries `"confirmLast": true` (only the JSON value `true` counts); while it
+is off, the last passkey is revoked as any other. Without the confirmation the answer is 409 `LastCredential`: the passkey
 stays active and the challenge is used up, so it does not hold one of the account's live revoke challenges; the client
 shows its warning and starts a new ceremony with the confirmation. After the last passkey is revoked, nothing opens that
 wallet account any more; the recovery words still open the funds in another wallet. Revocations of one account run one

@@ -74,7 +74,7 @@ describe('the central asset registry', () => {
         WalletFeatureGuard,
         { provide: DataSource, useValue: source },
         { provide: WalletFamilies, useValue: new WalletFamilies(families) },
-        { provide: WalletFeatures, useValue: new WalletFeatures({ assetList }) },
+        { provide: WalletFeatures, useValue: new WalletFeatures({ assetList, lastPasskeyConfirmation: false }) },
         // A stub, not `new ConfigService(...)`: ConfigService prefers process.env, where CI may set ENVIRONMENT.
         {
           provide: ConfigService,

@@ -23,16 +23,17 @@ const BASE_ENV = {
 // The switches each environment file must carry: on in dev, off in stg and prd until released, and off in loc, which
 // follows Production (CONTRIBUTING.md, "Feature configuration", point 7).
 const EXPECTED = {
-  prd: { assetList: false },
-  stg: { assetList: false },
-  dev: { assetList: true },
-  loc: { assetList: false },
+  prd: { assetList: false, lastPasskeyConfirmation: false },
+  stg: { assetList: false, lastPasskeyConfirmation: false },
+  dev: { assetList: true, lastPasskeyConfirmation: true },
+  loc: { assetList: false, lastPasskeyConfirmation: false },
 } as const;
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the asset list', () => {
-    expect([...WALLET_FEATURES]).toEqual(['assetList']);
+  it('knows exactly the asset list and the confirmation of the last passkey', () => {
+    expect([...WALLET_FEATURES]).toEqual(['assetList', 'lastPasskeyConfirmation']);
     expect(isWalletFeature('assetList')).toBe(true);
+    expect(isWalletFeature('lastPasskeyConfirmation')).toBe(true);
     expect(isWalletFeature('__proto__')).toBe(false);
     expect(isWalletFeature(1)).toBe(false);
   });
@@ -44,6 +45,7 @@ describe('wallet feature configuration', () => {
     const config = { get: (key: string) => (key === 'ENVIRONMENT' ? environment : undefined) } as ConfigService;
     const features = createWalletFeatures(config);
     expect(features.isEnabled('assetList')).toBe(EXPECTED[environment].assetList);
+    expect(features.isEnabled('lastPasskeyConfirmation')).toBe(EXPECTED[environment].lastPasskeyConfirmation);
   });
 
   it.each([
@@ -51,6 +53,7 @@ describe('wallet feature configuration', () => {
     ['a string', { assetList: 'true' }, 'walletFeatures.assetList must be true or false'],
     ['a number', { assetList: 1 }, 'walletFeatures.assetList must be true or false'],
     ['null as value', { assetList: null }, 'walletFeatures.assetList must be true or false'],
+    ['a missing second feature', { assetList: true }, 'walletFeatures.lastPasskeyConfirmation must be true or false'],
     ['an unknown feature', { assetList: true, teleport: true }, 'unknown wallet features teleport'],
     ['an inherited key only', Object.create({ assetList: true }), 'walletFeatures.assetList must be true or false'],
     ['an array', [true], 'walletFeatures must be an object'],
@@ -62,9 +65,9 @@ describe('wallet feature configuration', () => {
   });
 
   it('returns a frozen copy', () => {
-    const switches = parseWalletFeatureSwitches({ assetList: true }, 'test');
+    const switches = parseWalletFeatureSwitches({ assetList: true, lastPasskeyConfirmation: false }, 'test');
     expect(Object.isFrozen(switches)).toBe(true);
-    expect(switches).toEqual({ assetList: true });
+    expect(switches).toEqual({ assetList: true, lastPasskeyConfirmation: false });
   });
 
   it('stops boot when an environment file has an invalid switch', () => {
@@ -85,7 +88,7 @@ describe('wallet feature configuration', () => {
     } finally {
       config.walletFeatures = original;
     }
-    expect(readWalletFeatures('prd')).toEqual({ assetList: false });
+    expect(readWalletFeatures('prd')).toEqual({ assetList: false, lastPasskeyConfirmation: false });
   });
 
   it('has no configuration for an unknown environment', () => {
@@ -93,9 +96,11 @@ describe('wallet feature configuration', () => {
   });
 
   it('refuses a feature that is off with 403 WalletFeatureDisabled', () => {
-    expect(() => new WalletFeatures({ assetList: true }).assertEnabled('assetList')).not.toThrow();
+    const on = new WalletFeatures({ assetList: true, lastPasskeyConfirmation: false });
+    expect(() => on.assertEnabled('assetList')).not.toThrow();
+    const off = new WalletFeatures({ assetList: false, lastPasskeyConfirmation: true });
     try {
-      new WalletFeatures({ assetList: false }).assertEnabled('assetList');
+      off.assertEnabled('assetList');
       throw new Error('Expected a refusal');
     } catch (error) {
       expect((error as any).getStatus()).toBe(403);
@@ -137,7 +142,10 @@ describe('WalletFeatureGuard over HTTP', () => {
     await app?.close();
     const moduleRef = await Test.createTestingModule({
       controllers: [ProbeController, UnmarkedController],
-      providers: [WalletFeatureGuard, { provide: WalletFeatures, useValue: new WalletFeatures({ assetList }) }],
+      providers: [
+        WalletFeatureGuard,
+        { provide: WalletFeatures, useValue: new WalletFeatures({ assetList, lastPasskeyConfirmation: false }) },
+      ],
     }).compile();
     app = moduleRef.createNestApplication({ logger: false });
     app.setGlobalPrefix('v1');
