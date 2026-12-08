@@ -167,7 +167,8 @@ export class PortfolioService {
     // Taken from the stored states, so a wallet added or removed meanwhile does not move it.
     const staleHolding = holdings.some((holding) => holding.state === 'stale');
     const syncedAt = staleHolding ? account.computedAt : account.checkedAt;
-    if (account.walletsKey !== walletsKey) {
+    const walletsChanged = account.walletsKey !== walletsKey;
+    if (walletsChanged) {
       // A wallet was added or removed since the stored data was computed: no stored balance is known to be the
       // balance of the account's wallets now, so every asset syncs until the sync service has computed it again.
       holdings = holdings.map((holding): PortfolioHoldingRow => ({
@@ -178,7 +179,8 @@ export class PortfolioService {
       }));
     }
     let state: PortfolioState = 'synced';
-    if (holdings.some((holding) => holding.state === 'syncing')) {
+    // Changed wallets sync also when the stored portfolio has no holding at all (its stored total of 0 leaves them out).
+    if (walletsChanged || holdings.some((holding) => holding.state === 'syncing')) {
       state = 'syncing';
     } else if (now - account.checkedAt.getTime() > PORTFOLIO_STALE_AFTER_MS || staleHolding) {
       state = 'stale';

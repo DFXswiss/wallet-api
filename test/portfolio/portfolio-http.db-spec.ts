@@ -256,6 +256,31 @@ describe('portfolio routes over HTTP', () => {
     });
   });
 
+  it('never answers a 0 for new wallets of an account whose stored portfolio holds nothing', async () => {
+    await prices();
+    // Only an expired request: the job stores the account with no holding and a total of 0.
+    await source.query(
+      `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+         "last_requested_at")
+       VALUES ($1, $2, 'old', now() - interval '400 days', now() - interval '400 days')`,
+      [CHAIN, A],
+    );
+    await job(Date.now());
+    const [stored] = await source.query(`SELECT "total_chf" FROM "portfolio_account" WHERE "wallet_account_id" = $1`, [
+      A,
+    ]);
+    expect(stored).toEqual({ total_chf: 0 });
+    expect((await get('?currency=chf', A)).body).toMatchObject({ state: 'synced', total: 0, assets: [] });
+
+    // A wallet the job has not computed yet.
+    await wallet(A, 'a1', 100_000_000);
+    expect((await get('?currency=chf', A)).body).toMatchObject({ state: 'syncing', total: null, assets: [] });
+    const history = (await get('/history?currency=chf&period=1w', A)).body;
+    expect(history.state).toBe('syncing');
+    expect(history.points.length).toBeGreaterThan(0);
+    expect(history.points.every((point: { value: number | null }) => point.value === null)).toBe(true);
+  });
+
   it('answers stale while the sync service is behind, with the last values', async () => {
     await prices();
     await wallet(A, 'a1', 100_000_000);
