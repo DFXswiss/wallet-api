@@ -188,17 +188,20 @@ describe('PriceStore', () => {
     expect(query).toHaveBeenCalledWith(expect.stringContaining('FROM "price_quote"'), ['btc']);
   });
 
-  it('reads one series, oldest first, with the time its oldest row was synced', async () => {
+  it('reads one series, oldest first, with the time its newest point was written', async () => {
     const { query, store: prices } = store([
-      { time: '1700000000', price: 1, synced_at: new Date(NOW_MS) },
-      { time: 1_700_000_300, price: 2, synced_at: new Date(NOW_MS - 1000) },
+      { time: '1700000000', price: 1, synced_at: new Date(NOW_MS - 1000) },
+      { time: 1_700_000_300, price: 2, synced_at: new Date(NOW_MS) },
+      { time: 1_700_000_600, price: 3, synced_at: new Date(NOW_MS - 2000) },
     ]);
     await expect(prices.series('eur', '1m')).resolves.toEqual({
       points: [
         { time: 1_700_000_000, price: 1 },
         { time: 1_700_000_300, price: 2 },
+        { time: 1_700_000_600, price: 3 },
       ],
-      syncedAt: new Date(NOW_MS - 1000),
+      // A fill of an older point (synced last) does not make the series fresh.
+      syncedAt: new Date(NOW_MS - 2000),
     });
     expect(query).toHaveBeenCalledWith(expect.stringContaining('FROM "price_point"'), ['btc', 'eur', '1m']);
   });

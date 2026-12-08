@@ -322,13 +322,15 @@ parameters are required and are compared exactly, in lower case. Response 200 is
 ```
 
 `time` is Unix seconds, `price` the price of 1 BTC in `currency`. The series is read from `price_point`, which the
-sync service keeps per (currency, period), and downsampled on this server to at most 120 points, evenly spaced by
-index, always with the first and the last point. The route reaches nothing outside the database.
+sync service keeps per (currency, period) and extends with the current price, and downsampled on this server to at most
+120 points, evenly spaced by index, always with the first and the last point. The route reaches nothing outside the
+database.
 
-How fresh the series is: `Last-Modified` is the time the sync service wrote it. A series counts as fresh for 5 minutes
-(`1d`), 15 minutes (`1w`), or 1 hour (`1m`, `1y`, `all`). A fresh series carries `Cache-Control: public,
-max-age=<seconds>`, what is left of that time, so the CDN may keep it that long; an older one is still answered, with
-`Cache-Control: no-cache`. Error answers carry `Cache-Control: no-store`.
+How fresh the series is: `Last-Modified` is the write time of its newest point, a point filled from the source counting
+at its own time (the current price extends every series, see [docs/sync-service.md](docs/sync-service.md)). A series
+counts as fresh for 5 minutes (`1d`), 15 minutes (`1w`), or 1 hour (`1m`, `1y`, `all`). A fresh series carries
+`Cache-Control: public, max-age=<seconds>`, what is left of that time, so the CDN may keep it that long; an older one is
+still answered, with `Cache-Control: no-cache`. Error answers carry `Cache-Control: no-store`.
 
 Errors:
 
@@ -749,9 +751,10 @@ Response 200:
 - `syncedAt` and `complete` as in `account`: `complete` is `false` while an address is not synced (a new one is
   answered with what is known, at first nothing), while the tip is older than 60 seconds or the chain index more than
   2 blocks behind its node, or while a confirmed transaction has no block time yet (it is then left out).
-- `pricesSyncedAt` is when the sync service last wrote the price series of `currency` and `period`, and `pricesStale`
-  is `true` once that series is older than its limit for the period (the same limits and values as `freshness` of
-  "BTC price history"). A stale series is still used for `fiat`; `complete` is about the chain only.
+- `pricesSyncedAt` is the write time of the newest point of the price series of `currency` and `period` (a point filled
+  from the source counts at its own time), and `pricesStale` is `true` once that series is older than its limit for the
+  period (the same limits and values as `freshness` of "BTC price history"). A stale series is still used for `fiat`;
+  `complete` is about the chain only.
 - `testValue` is `true` on `BitcoinTestnet4` and `BitcoinRegtest`: their coins have no market value, and `fiat` uses
   the BTC mainnet price. It is `false` on `Bitcoin`.
 - The answer carries `Cache-Control: no-store`.
@@ -815,12 +818,12 @@ of the database only, read in one read-only snapshot: the transaction (`btc_tran
   addresses the amount moved and the fee; then the net change of the wallet. Each line with its fiat value in
   `currency`;
 - the valuation: the exchange rate and the time of the price it uses: the stored price nearest to the block time from
-  the finest series of `price_point` that has one within one step of that series (10 minutes for `1d`, an hour for
-  `1w` and `1m`, a day for `1y` and `all`). Without such a price the receipt states no fiat value and says why; it never
-  estimates one. A pending transaction, a confirmed one whose block time is not known yet, and a transaction on
-  `BitcoinTestnet4` or `BitcoinRegtest` (no market value) get no fiat value either, each with its reason. The rate is
-  the stored price rounded half up to cents, and fiat values are the amounts times exactly that rate, rounded half up
-  to cents;
+  the finest series of `price_point` that has one within the tolerance of that series (10 minutes, two steps, for `1d`,
+  an hour for `1w` and `1m`, a day for `1y` and `all`). Without such a price the receipt states no fiat value and says
+  why; it never estimates one. A pending transaction, a confirmed one whose block time is not known yet, and a
+  transaction on `BitcoinTestnet4` or `BitcoinRegtest` (no market value) get no fiat value either, each with its reason.
+  The rate is the stored price rounded half up to cents, and fiat values are the amounts times exactly that rate,
+  rounded half up to cents;
 - the chain transaction: its id, block, block hash, and confirmations.
 
 The transaction must be one of the chosen wallet's addresses on that blockchain: an address of one of the wallet's

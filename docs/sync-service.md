@@ -137,17 +137,33 @@ Without both URLs, in every environment including
 `PricesNotSynced`. One URL without the other stops the start. Requests carry only the asset, the currency, and the period, never
 customer data; they follow no redirect and have a time and size limit.
 
-| Job                   | Interval | Writes                                                                  |
-| --------------------- | -------- | ----------------------------------------------------------------------- |
-| `price-quotes`        | 30 s     | `price_quote`: the price per currency, the source time, `synced_at`     |
-| `price-history-1d`    | 2 min    | `price_point` of resolution `1d` for chf, eur, usd, replaced atomically |
-| `price-history-1w`    | 5 min    | the same for `1w`                                                       |
-| `price-history-1m/1y` | 20 min   | the same for `1m` and `1y`                                              |
-| `price-history-all`   | 20 min   | the same for `all`                                                      |
+| Job                 | Interval | Writes                                                                                    |
+| ------------------- | -------- | ----------------------------------------------------------------------------------------- |
+| `price-quotes`      | 30 s     | `price_quote` per currency, and the newest point of every series of `price_point`         |
+| `price-history-<p>` | 10 min   | per period `1d`, `1w`, `1m`, `1y`, `all`: drops points older than the period, fills holes |
 
-Each table is read at least twice within its freshness limit (60 s for the price, 5 min, 15 min, and 1 h for the
-series). A malformed answer stores nothing; a failing currency does not keep the others stale. wallet-api answers the
-stored rows with their age (`syncedAt`, `ageSeconds`, `stale`, or `Last-Modified`), see README.md.
+A past price does not change, so a series is kept, not fetched again. Its history job starts it from the source; until
+then the price routes answer 503 `PricesNotSynced` for it. From then on the current price extends every series: one
+point per step (5 minutes for `1d`, an hour for `1w` and `1m`, a day for `1y` and `all`, the resolutions CoinGecko
+`market_chart` answers for these periods). Within the step of the newest point the current price takes that point's
+place; in a later step it adds one, and the past step stays as it is. A price older than the newest point does not enter
+the series, and neither does one for a series whose newest point is more than three steps back (after a stop): that
+series stays stale, and is answered as stale, until its history job has filled the gap.
+
+The source's series (`market_chart`, `days` 1, 7, 30, 365, or `max`) is asked only for a series with a hole
+(`src/sync/prices/price-series.ts`): it is empty, it starts more than three steps after the start of its period, two
+points are more than two steps apart (so every time stays within a step of a point, as receipts need), or its newest
+point is more than three steps old. Only steps without a point are filled, never the current step; a stored point
+stays. An empty series and a stale end are asked for on every run; another hole the source cannot fill either is asked
+for again only after a restart of the sync service or once the holes change. Each history job also drops the points
+before the start of its period, except the newest of them when it is at most three steps older (a start lost in a stop
+is a hole), before the check and after a fill; the newest point of a series always stays, and `all` keeps everything.
+
+The quotes and the series points of one run are written in one database transaction. A series counts as fresh by the
+write of its newest point (a point filled from the source counts at its own time), so the 30 s of the current price keep
+every series within its limit (60 s for the price, 5 min, 15 min, and 1 h for the series). A malformed answer stores
+nothing; a failing currency does not keep the others' holes open. wallet-api answers the stored rows with their age
+(`syncedAt`, `ageSeconds`, `stale`, or `Last-Modified`), see README.md.
 
 ## Bitcoin
 
