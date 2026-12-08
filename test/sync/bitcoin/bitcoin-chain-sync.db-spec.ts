@@ -396,6 +396,64 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect(metrics.get('wallet_sync_bitcoin_watched_addresses', { blockchain: 'BitcoinRegtest' })).toBe(2 * GAP);
     });
 
+    it('stops following the addresses of a descriptor deleted with its imported seed', async () => {
+      const settle = async () => {
+        await sync.syncAddresses();
+        await sync.syncAddresses();
+        expect(connection.watched()).toHaveLength(2 * GAP);
+      };
+      const id = await addDescriptor();
+      await connect();
+      await settle();
+      // Deleting an imported seed cascades to its descriptor and their watched addresses. Without a notification the
+      // hourly pass ends their subscriptions.
+      await source.query(`DELETE FROM "btc_wallet_descriptor" WHERE "id" = $1`, [id]);
+      await sync.syncAddresses();
+      expect(connection.watched()).toHaveLength(2 * GAP);
+      (sync as unknown as { nextExpiry: number }).nextExpiry = 0;
+      await sync.syncAddresses();
+      expect(connection.watched()).toEqual([]);
+      expect(log.messages('info')).toContain('addresses without row unsubscribed');
+
+      // A new descriptor of the same key is derived and followed again; a notification of one of its addresses after
+      // the next deletion finds no row and books nothing, and the next hourly pass ends the subscriptions.
+      const again = await addDescriptor();
+      await settle();
+      await source.query(`DELETE FROM "btc_wallet_descriptor" WHERE "id" = $1`, [again]);
+      await setAddress(hashOf(0, 0), [], []);
+      await sync.syncAddresses();
+      expect(connection.isSubscribed(hashOf(0, 0))).toBe(true);
+      expect(await source.query(`SELECT 1 FROM "btc_watched_address"`)).toEqual([]);
+      (sync as unknown as { nextExpiry: number }).nextExpiry = 0;
+      await sync.syncAddresses();
+      expect(connection.watched()).toEqual([]);
+    });
+
+    it('sends no unsubscribe of addresses without row after a timeout of the run or while a reconnect resubscribes', async () => {
+      const id = await addDescriptor();
+      await connect();
+      await sync.syncAddresses();
+      await source.query(`DELETE FROM "btc_wallet_descriptor" WHERE "id" = $1`, [id]);
+      const state = sync as unknown as { nextExpiry: number; runTimedOut: boolean };
+      const resubscribing = jest.spyOn(connection, 'resubscribing', 'get').mockReturnValue(true);
+      try {
+        state.nextExpiry = 0;
+        await sync.syncAddresses();
+        expect(connection.watched()).toHaveLength(2 * GAP);
+      } finally {
+        resubscribing.mockRestore();
+      }
+      const orphans = (
+        sync as unknown as { unsubscribeOrphans(hashes: readonly string[]): Promise<void> }
+      ).unsubscribeOrphans.bind(sync);
+      state.runTimedOut = true;
+      await orphans(connection.watched());
+      expect(connection.watched()).toHaveLength(2 * GAP);
+      state.runTimedOut = false;
+      await orphans(connection.watched());
+      expect(connection.watched()).toEqual([]);
+    });
+
     it('follows a payment from the mempool into a block, then a spend, and extends the gap', async () => {
       await addDescriptor();
       await connect();
@@ -753,7 +811,8 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       await connect();
       await sync.syncAddresses();
       expect(await one(`SELECT "last_error" FROM "btc_wallet_descriptor" WHERE "id" = $1`, [bad])).toEqual({
-        last_error: expect.stringContaining('not a BIP-84 account descriptor'),
+        // The sync service reads all four script types an imported seed registers (M-03 part B).
+        last_error: expect.stringContaining('not an account descriptor of the types wpkh, tr, sh-wpkh, pkh'),
       });
       expect(log.messages('warn')).toContain('descriptor refused');
       expect((await one<{ count: string }>(`SELECT count(*) FROM "btc_watched_address"`)).count).toBe(String(2 * GAP));
@@ -1458,11 +1517,14 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect(await watched(account.address(0, 0))).toMatchObject({ status: 'synced' });
       expect(connection.isSubscribed(hashOf(0, 13))).toBe(false);
       expect(connection.isSubscribed(hashOf(0, 14))).toBe(false);
+      // `never` lost its scripthash in its row after it was subscribed: no row names that scripthash any more, so the
+      // same pass ends its subscription as well.
+      expect(connection.isSubscribed(hashOf(0, 12))).toBe(false);
       expect(
         method('blockchain.scripthash.unsubscribe')
           .map((call) => call.params[0])
           .sort(),
-      ).toEqual([hashOf(0, 13), hashOf(0, 14)].sort());
+      ).toEqual([hashOf(0, 12), hashOf(0, 13), hashOf(0, 14)].sort());
       // The expired requests of the deleted addresses go; the one of `used` stays with its first request time.
       expect(await source.query(`SELECT "address" FROM "btc_address_request" ORDER BY "address"`)).toEqual(
         [current, used].sort().map((address) => ({ address })),

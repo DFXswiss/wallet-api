@@ -54,42 +54,98 @@ const VERSIONS = {
   test: { private: 0x04358394, public: 0x043587cf },
 };
 
+/**
+ * The script type of an account descriptor: `wpkh` BIP-84 (P2WPKH), `tr` BIP-86 (P2TR, key path only), `sh-wpkh`
+ * BIP-49 (P2SH-P2WPKH), `pkh` BIP-44 (P2PKH). The passkey wallet registers `wpkh` only; an imported seed (M-03 part B)
+ * registers one descriptor of each type.
+ */
+export type DescriptorScriptType = 'wpkh' | 'tr' | 'sh-wpkh' | 'pkh';
+
+/** Every script type, in the order an imported seed registers them. */
+export const DESCRIPTOR_SCRIPT_TYPES: readonly DescriptorScriptType[] = Object.freeze(['wpkh', 'tr', 'sh-wpkh', 'pkh']);
+
 export type WalletDescriptor = {
   /** The account key, `xpub` or `tpub`. */
   key: HDKey;
   network: BitcoinNetwork;
+  scriptType: DescriptorScriptType;
 };
 
 /** 0: receive addresses (`/0/*`), 1: change addresses (`/1/*`). */
 export type AddressChain = 0 | 1;
 
+/** The BIP-44 purpose of each script type, the first step of its account path. */
+const PURPOSE: Readonly<Record<DescriptorScriptType, number>> = Object.freeze({
+  wpkh: 84,
+  tr: 86,
+  'sh-wpkh': 49,
+  pkh: 44,
+});
+
+/** The descriptor function around the key expression of each script type. */
+const WRAPPER: Readonly<Record<DescriptorScriptType, [string, string]>> = Object.freeze({
+  wpkh: ['wpkh(', ')'],
+  tr: ['tr(', ')'],
+  'sh-wpkh': ['sh(wpkh(', '))'],
+  pkh: ['pkh(', ')'],
+});
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[()]/g, '\\$&');
+}
+
 /** Groups: 1 fingerprint, 2 coin type, 3 account, 4 account key. */
-const PATTERN =
-  /^wpkh\(\[([0-9a-fA-F]{8})\/84['hH]\/([0-9]+)['hH]\/([0-9]+)['hH]\]([1-9A-HJ-NP-Za-km-z]{100,120})\/<0;1>\/\*\)$/;
+const PATTERNS: Readonly<Record<DescriptorScriptType, RegExp>> = Object.freeze(
+  Object.fromEntries(
+    DESCRIPTOR_SCRIPT_TYPES.map((type) => {
+      const [open, close] = WRAPPER[type];
+      const key = `\\[([0-9a-fA-F]{8})\\/${PURPOSE[type]}['hH]\\/([0-9]+)['hH]\\/([0-9]+)['hH]\\]([1-9A-HJ-NP-Za-km-z]{100,120})\\/<0;1>\\/\\*`;
+      return [type, new RegExp(`^${escapeRegExp(open)}${key}${escapeRegExp(close)}$`)];
+    }),
+  ) as Record<DescriptorScriptType, RegExp>,
+);
 
 /** Hardened indexes are below 2^31. */
 const MAX_HARDENED_INDEX = 0x7fffffff;
 
+/** The script type of a descriptor text by its outer function, or `undefined` for any other text. */
+export function descriptorScriptType(descriptor: string): DescriptorScriptType | undefined {
+  const body = descriptor.trim();
+  if (body.startsWith('sh(wpkh(')) {
+    return 'sh-wpkh';
+  }
+  return DESCRIPTOR_SCRIPT_TYPES.find((type) => type !== 'sh-wpkh' && body.startsWith(WRAPPER[type][0]));
+}
+
 /**
- * Parses the public BIP-84 account descriptor a wallet registers: `wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)`
- * with an optional `#checksum` (checked when present). One descriptor covers receive (`/0/*`) and change (`/1/*`).
- * The origin is required and must be the BIP-84 path of the network: coin type 0 on mainnet, 1 on the test networks;
- * the key must be at its depth (3). Only public keys: a private key is refused.
+ * Parses a public account descriptor for receive (`/0/*`) and change (`/1/*`) with an optional `#checksum` (checked
+ * when present): `wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)` (BIP-84) and, where `allowed` lists them,
+ * `tr([…/86h/…]xpub/<0;1>/*)` (BIP-86), `sh(wpkh([…/49h/…]xpub/<0;1>/*))` (BIP-49), `pkh([…/44h/…]xpub/<0;1>/*)`
+ * (BIP-44). `allowed` defaults to `wpkh` alone, the passkey wallet. The origin is required and must be the account path
+ * of the script type on the network: coin type 0 on mainnet, 1 on the test networks; the key must be at its depth (3).
+ * Only public keys: a private key is refused.
  */
-export function parseWalletDescriptor(descriptor: string, network: BitcoinNetwork): WalletDescriptor {
+export function parseWalletDescriptor(
+  descriptor: string,
+  network: BitcoinNetwork,
+  allowed: readonly DescriptorScriptType[] = ['wpkh'],
+): WalletDescriptor {
   const [body, checksum, ...rest] = descriptor.trim().split('#');
   if (rest.length > 0 || (checksum !== undefined && descriptorChecksum(body) !== checksum)) {
     throw new Error('descriptor checksum does not match');
   }
-  const match = PATTERN.exec(body);
-  if (!match) {
+  const scriptType = descriptorScriptType(body);
+  const match = scriptType && allowed.includes(scriptType) ? PATTERNS[scriptType].exec(body) : null;
+  if (!scriptType || !match) {
     throw new Error(
-      'descriptor is not a BIP-84 account descriptor wpkh([fingerprint/84h/coin h/account h]KEY/<0;1>/*)',
+      allowed.length === 1 && allowed[0] === 'wpkh'
+        ? 'descriptor is not a BIP-84 account descriptor wpkh([fingerprint/84h/coin h/account h]KEY/<0;1>/*)'
+        : `descriptor is not an account descriptor of the types ${allowed.join(', ')}`,
     );
   }
   const mainnet = network.params.bech32 === 'bc';
   if (Number(match[2]) !== (mainnet ? 0 : 1) || Number(match[3]) > MAX_HARDENED_INDEX) {
-    throw new Error('descriptor path is not the BIP-84 account path of this network');
+    throw new Error(`descriptor path is not the BIP-${PURPOSE[scriptType]} account path of this network`);
   }
   let key: HDKey;
   try {
@@ -101,9 +157,9 @@ export function parseWalletDescriptor(descriptor: string, network: BitcoinNetwor
     throw new Error('descriptor holds a private key');
   }
   if (key.depth !== 3) {
-    throw new Error('descriptor key is not at the depth of a BIP-84 account key');
+    throw new Error(`descriptor key is not at the depth of a BIP-${PURPOSE[scriptType]} account key`);
   }
-  return { key, network };
+  return { key, network, scriptType };
 }
 
 /**
@@ -117,7 +173,9 @@ export function normalizedDescriptor(descriptor: string): string {
     .trim()
     .split('#')[0]
     .replace(/(\/[0-9]+)['H]/g, '$1h')
-    .replace(/^wpkh\(\[([0-9a-fA-F]{8})/, (_match, fingerprint: string) => `wpkh([${fingerprint.toLowerCase()}`);
+    .replace(/^((?:sh\()?[a-z]+\(\[)([0-9a-fA-F]{8})/, (_match, prefix: string, fingerprint: string) => {
+      return `${prefix}${fingerprint.toLowerCase()}`;
+    });
   return `${body}#${descriptorChecksum(body)}`;
 }
 
@@ -135,9 +193,27 @@ export function descriptorAccountKey(descriptor: WalletDescriptor): string {
 
 export type DerivedAddress = { chain: AddressChain; index: number; address: string; script: Buffer };
 
-/** The P2WPKH address of `chain/index` below the account key. */
+/**
+ * The address of `chain/index` below the account key, of the descriptor's script type: P2WPKH, P2TR with the BIP-86
+ * key-path tweak (no script tree), P2SH-P2WPKH, or P2PKH.
+ */
 export function deriveAddress(descriptor: WalletDescriptor, chain: AddressChain, index: number): DerivedAddress {
   const child = descriptor.key.deriveChild(chain).deriveChild(index);
-  const payment = btc.p2wpkh(child.publicKey as Uint8Array, descriptor.network.params);
+  const publicKey = child.publicKey as Uint8Array;
+  const params = descriptor.network.params;
+  let payment: { address?: string; script: Uint8Array };
+  switch (descriptor.scriptType) {
+    case 'tr':
+      payment = btc.p2tr(publicKey.subarray(1), undefined, params);
+      break;
+    case 'sh-wpkh':
+      payment = btc.p2sh(btc.p2wpkh(publicKey, params), params);
+      break;
+    case 'pkh':
+      payment = btc.p2pkh(publicKey, params);
+      break;
+    default:
+      payment = btc.p2wpkh(publicKey, params);
+  }
   return { chain, index, address: payment.address as string, script: Buffer.from(payment.script) };
 }

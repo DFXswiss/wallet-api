@@ -20,6 +20,9 @@ module.exports = {
     // The passkey database tests: full challenge pools and revocation on Postgres (the passkey modules are covered by
     // `npm test`, not here).
     '<rootDir>/test/passkey/**/*.db-spec.ts',
+    // M-03 part B: the encrypted secrets and the imported seeds on top of them.
+    '<rootDir>/test/encrypted-secret/**/*.spec.ts',
+    '<rootDir>/test/encrypted-secret/**/*.db-spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
@@ -40,6 +43,9 @@ module.exports = {
     'src/migrations/1798450000000-BtcAddressRequest.ts',
     'src/migrations/1798480000000-ProvenAddressOwner.ts',
     'src/migrations/1798490000000-BtcProbeTurn.ts',
+    // M-03 part B: the encrypted secrets (endpoint side).
+    'src/migrations/1798730000000-EncryptedSecret.ts',
+    'src/encrypted-secret/**/*.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
