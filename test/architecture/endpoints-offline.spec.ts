@@ -27,6 +27,7 @@ import {
   ultraAddress,
   ultraDescriptor,
 } from '../ultra.fixtures';
+import { allFeaturesOn } from '../wallet-features.fixtures';
 import { KNOWN_ENDPOINT_VIOLATIONS } from './known-violations';
 import { NetworkGuard } from './network-guard';
 import { TestAuthenticator } from './test-authenticator';
@@ -106,7 +107,7 @@ type Case = {
   status: number;
   /** The `code` of the error body, for a case whose endpoint answers with an error. */
   code?: string;
-  /** A feature of `walletFeatures` switched off for this case only (the test environment `loc` has it on). */
+  /** A feature of `walletFeatures` switched off for this case only (the test switches every feature on). */
   featureOff?: WalletFeature;
 };
 
@@ -624,6 +625,9 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: `/v1/wallet/ens/name?address=0x${'ab'.repeat(20)}`,
     },
+
+    // The central registry of networks and assets (feature assetList, switched on for this test).
+    { route: 'GET /v1/wallet/assets', label: 'asset list', status: 200, method: 'GET', path: '/v1/wallet/assets' },
   ];
 }
 
@@ -713,6 +717,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(WalletFamilies)
       .useValue(allFamiliesOn())
+      .overrideProvider(WalletFeatures)
+      .useValue(allFeaturesOn())
       .compile();
     app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
     configureWalletApp(app, 'loc', process.env.PASSKEY_ORIGIN);

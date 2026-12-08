@@ -1,8 +1,8 @@
 import { EnvironmentConfig } from './environment-config';
 
 // LOC: the configuration of local development and the test suite, selected by ENVIRONMENT=loc. It matches the
-// deployed environments, so a local run shows what the app shows in production; the features of `walletFeatures` are on,
-// as in DEV, until they are released.
+// deployed environments, so a local run shows what the app shows in production; the feature `ultra` of `walletFeatures`
+// is on, as in DEV, until it is released.
 export const LocEnvironment: EnvironmentConfig = {
   // Owner decision 2026-11-27: the wallet starts with Bitcoin on-chain only; Spark and EVM are not offered.
   walletFamilies: {
@@ -15,8 +15,9 @@ export const LocEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
-  // Features deployed switched off until they are released (src/config/wallet-features.ts).
+  // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
   walletFeatures: {
+    assetList: false, // GET /v1/wallet/assets: the central registry of networks and assets
     ultra: true, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
   },
 };

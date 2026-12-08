@@ -49,7 +49,7 @@ describe.each<[string, WalletFamilies, boolean, string | null]>([
       controllers: [UltraController],
       providers: [
         { provide: WalletFamilies, useValue: families },
-        { provide: WalletFeatures, useValue: new WalletFeatures({ ultra }) },
+        { provide: WalletFeatures, useValue: new WalletFeatures({ assetList: !ultra, ultra }) },
         { provide: SessionAccountService, useValue: accounts },
         { provide: UltraService, useValue: service },
         AccountLimiter,

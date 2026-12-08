@@ -3,6 +3,7 @@ import type { WalletEnvironment } from './environment';
 import { ENVIRONMENT_CONFIGS } from './environments';
 
 // The features of wallet-api that are deployed switched off until they are released, one boolean switch each:
+// - `assetList`: `GET /v1/wallet/assets`, the central registry of networks and assets (README.md, "Assets").
 // - `ultra`: the DFX Ultra 2-of-3 multisig account, the routes `/v1/wallet/ultra/:blockchain/*` (README.md, "DFX
 //   Ultra").
 //
@@ -10,7 +11,7 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
 // (WalletFeatureGuard); a feature that is part of a route of another feature refuses its own request field with the
 // same answer (`assertEnabled`) and leaves everything else of the route as it is.
-export const WALLET_FEATURES = ['ultra'] as const;
+export const WALLET_FEATURES = ['assetList', 'ultra'] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];
 

@@ -156,6 +156,84 @@ the sync service resolves them through `external_lookup` (step 7b). Until then e
 stay in the database and are listed again when their family is switched on. `GET /v1/wallet/prices`,
 `GET /v1/wallet/prices/btc/history`, and `GET /v1/wallet/lists/:id` do not belong to a family.
 
+### Features
+
+A feature that is deployed before it is released has a switch of its own in each environment file,
+`walletFeatures` (src/config/wallet-features.ts). Every file must set every feature to `true` or `false`; a missing
+switch, another value, or an unknown feature stops boot. While a feature is off, its routes answer 403
+`WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
+else behaves as without the feature. `GET /v1/wallet/config` does not list the features. A feature is on in `dev` and
+off in `stg` and `prd` until it is released; `loc` follows Production (CONTRIBUTING.md, "Feature configuration", point
+7), so the tests of a feature switch it on themselves. The exception is `ultra`, which is on in `loc` as in `dev`.
+
+| Environment (`ENVIRONMENT`) | `assetList` | `ultra` |
+| --------------------------- | ----------- | ------- |
+| `prd`                       | `false`     | `false` |
+| `stg`                       | `false`     | `false` |
+| `dev`                       | `true`      | `true`  |
+| `loc`                       | `false`     | `true`  |
+
+- `assetList`: `GET /v1/wallet/assets` (section "Assets").
+- `ultra`: the five `/v1/wallet/ultra/:blockchain/*` routes (section "DFX Ultra").
+
+## Assets
+
+The wallet supports a fixed list of networks and assets, kept centrally in the database of this service
+(`wallet_network`, `wallet_asset`, and the time of their last change in `wallet_registry_state`). The list is binding:
+the app shows exactly what `GET /v1/wallet/assets` returns. An asset cannot be added at run time, neither by a user
+(no own tokens by contract address) nor by a route or a sync: only a reviewed migration of this repository changes the
+list, and the database role `wallet_api` may only read it. Anything that is not in the list does not exist for the
+wallet.
+
+`GET /v1/wallet/assets` needs no session and reads only the database. Response 200:
+
+```json
+{
+  "networks": [{ "id": "Bitcoin", "name": "Bitcoin", "family": "bitcoin", "testnet": false }],
+  "assets": [
+    {
+      "id": "Bitcoin:BTC",
+      "network": "Bitcoin",
+      "family": "bitcoin",
+      "symbol": "BTC",
+      "name": "Bitcoin",
+      "decimals": 8,
+      "type": "native",
+      "contractAddress": null,
+      "send": true,
+      "receive": true,
+      "sortOrder": 10
+    }
+  ],
+  "updatedAt": "2026-12-07T00:00:00.000Z"
+}
+```
+
+- `networks[].id` is the blockchain id of the Bitcoin routes (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`);
+  `family` is the wallet family of "Wallet families"; `testnet` marks a test network.
+- `assets[].id` is the stable key `<network id>:<symbol>`, for example `Bitcoin:BTC`. Other tables and clients store
+  exactly this text to name an asset.
+- `type` is `native` (the coin of the network, `contractAddress` null; at most one per network) or `token` (with its
+  `contractAddress`). `decimals` is the number of decimal places of the smallest unit.
+- `send` and `receive` say whether the wallet can send or receive the asset.
+- Both lists are sorted for display (assets by `sortOrder`); show them in this order.
+- `updatedAt` is the time the registry last changed: an entry added, changed, or removed (also one that is not
+  returned). A family switched on or off by a deploy changes the lists without moving it, so a client that keeps the
+  list reads it again at every start instead of relying on `updatedAt` alone.
+
+Left out of the answer: every network and asset of a family that is off (they stay stored and are returned once the
+family is switched on), and the test networks with their assets on `prd`, where the sync service syncs Bitcoin mainnet
+only. There is no route that adds, changes, or removes an entry. While the feature `assetList` is off (section
+"Features"), the route answers 403 `WalletFeatureDisabled`.
+
+The list today: BTC on `Bitcoin`, `BitcoinTestnet4`, and `BitcoinRegtest`, with send and receive. Stored for the
+families that are off, without send and receive until the service supports them: ETH on `Ethereum` (`evm`) and BTC on
+`Spark` (`spark`).
+
+`GET /v1/wallet/chains` is unchanged: it answers the address chains (`bitcoin`, `ethereum`, `spark`) of
+`PUT /v1/wallet/addresses` from `src/wallet/data/chains.json`, a key space of its own; a test keeps every entry of it
+backed by a mainnet network of the registry with the same name and family.
+
 ## Spark
 
 The Breez SDK runs in the sync service; the device only signs ([docs/spark-spike.md](docs/spark-spike.md)). These
