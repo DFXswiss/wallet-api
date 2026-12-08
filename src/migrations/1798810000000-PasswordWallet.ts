@@ -18,8 +18,8 @@ import { API_ROLE, requireRoleSql } from '../database/database-roles';
  * Only shapes and sizes are checked; nothing in this service can open a ciphertext or a wrapped key. The grants of
  * `wallet_api` on these tables stay as they are.
  */
-export class PasswordWallet1798750000000 implements MigrationInterface {
-  name = 'PasswordWallet1798750000000';
+export class PasswordWallet1798810000000 implements MigrationInterface {
+  name = 'PasswordWallet1798810000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));

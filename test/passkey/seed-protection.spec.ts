@@ -1,6 +1,6 @@
 import { Logger } from '@nestjs/common';
 import { Request } from 'express';
-import { WalletFeatures } from '../../src/config/wallet-features';
+import { featuresWith } from '../wallet-features.fixtures';
 import { PasskeyController } from '../../src/passkey/passkey.controller';
 import { failure } from '../encrypted-secret/fixtures';
 
@@ -25,7 +25,7 @@ describe('seedProtection of register/finish', () => {
       passkeys as never,
       { keysOf: () => client } as never,
       registrations as never,
-      new WalletFeatures({ passwordWallet }),
+      featuresWith({ passwordWallet }),
     );
 
   beforeEach(() => {

@@ -11,6 +11,7 @@ import { FeeRates, feeRatesFromEstimates } from '../fee-estimates';
 import { ChainAccountView, buildChainAccountView } from './chain-account';
 import { chainNetwork } from './chain-networks';
 import { ChainStore, PASSKEY_WALLET, WalletSelector } from './chain.store';
+import { ReceiveState, nextUnused, receiveState, receiveWindow } from './receive-scan';
 import { parseImportId, parseWalletSelector } from './wallet-selector';
 import {
   DESCRIPTOR_SCRIPT_TYPES,
@@ -75,26 +76,46 @@ export class ChainService {
   async account<T = undefined>(
     walletAccountId: string,
     blockchain: string,
-    request: { addresses?: unknown; historyLimit?: number; importId?: unknown; scriptType?: unknown },
+    request: {
+      addresses?: unknown;
+      receiveAddresses?: unknown;
+      historyLimit?: number;
+      importId?: unknown;
+      scriptType?: unknown;
+    },
     alongside?: (db: Queryable, wallet: WalletSelector) => Promise<T>,
     now: number = Date.now(),
-  ): Promise<ChainAccountView & { alongside: T | undefined }> {
+  ): Promise<ChainAccountView & { alongside: T | undefined; receive?: ReceiveState }> {
     const network = chainNetwork(this.environment, blockchain);
     const historyLimit = request.historyLimit ?? DEFAULT_HISTORY_LIMIT;
     if (!Number.isInteger(historyLimit) || historyLimit < 1 || historyLimit > MAX_HISTORY_LIMIT) {
       throw walletError(400, 'HistoryLimitInvalid');
     }
     const wallet = parseWalletSelector(request);
+    const hasAddresses = request.addresses !== undefined && request.addresses !== null;
+    const hasReceive = request.receiveAddresses !== undefined && request.receiveAddresses !== null;
+    if (hasAddresses && hasReceive) {
+      throw walletError(400, 'AddressInvalid');
+    }
+    // Given addresses, and the receive scan, are the passkey wallet's: an imported seed answers from its descriptors.
+    if ((hasAddresses || hasReceive) && wallet !== PASSKEY_WALLET) {
+      throw walletError(400, 'WalletSelectorInvalid');
+    }
     let given: string[] | null = null;
     let fresh = new Set<string>();
-    if (request.addresses !== undefined && request.addresses !== null) {
-      if (wallet !== PASSKEY_WALLET) {
-        throw walletError(400, 'WalletSelectorInvalid');
-      }
+    let ordered: string[] | null = null;
+    if (hasReceive) {
+      // The gap-limit scan: only the receive addresses up to the gap after the last one the account sees as used are
+      // watched and answered; the others are neither stored nor counted.
+      ordered = decodeWalletAddresses(network, request.receiveAddresses).map((decoded) => decoded.address);
+      const used = await this.store.visibleUsed(blockchain, walletAccountId, ordered);
+      given = ordered.slice(0, receiveWindow(ordered.length, nextUnused(ordered, used)));
+      fresh = await this.requestAddresses(blockchain, walletAccountId, given);
+    } else if (hasAddresses) {
       given = decodeWalletAddresses(network, request.addresses).map((decoded) => decoded.address);
       fresh = await this.requestAddresses(blockchain, walletAccountId, given);
     }
-    return this.store.snapshot(async (chain, db) => {
+    const view = await this.store.snapshot(async (chain, db) => {
       let addresses: string[];
       if (given) {
         addresses = given;
@@ -113,6 +134,13 @@ export class ChainService {
       const view = buildChainAccountView({ blockchain, addresses, tip, rows, utxos, history, historyLimit, now });
       return { ...view, alongside: extra };
     });
+    if (!ordered) {
+      return view;
+    }
+    const used = new Set(view.addresses.filter((entry) => entry.used).map((entry) => entry.address));
+    const receive = receiveState(ordered, view.addresses.length, used);
+    // A used address at the end of the window (found since the window was chosen) needs a wider one: ask again.
+    return { ...view, complete: view.complete && receive.windowComplete, receive };
   }
 
   /**

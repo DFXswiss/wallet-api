@@ -95,7 +95,9 @@ slow job faster instead of raising its `timeout-minutes`.
   [docs/architecture-rule.md](docs/architecture-rule.md)).
 - `npm run test:sync` passes (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
-  database, of the price routes, and of the encrypted secrets (imported seeds), among them the grants of the two
+  database, of the price routes, of the encrypted secrets (imported seeds), of the asset registry with the feature
+  switches (`test/wallet-features.spec.ts`), of the receipts of chain transactions, and of the pre-computed portfolio
+  (its sync job, its routes, and the migration `1798800000000-PortfolioHistory`), among them the grants of the two
   database roles, and 100 % coverage of their modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
@@ -112,15 +114,20 @@ The time limits keep every run of a pull request or a push, waiting included, un
 - `main-pr-status.yml`: 3 minutes. Its runs share one concurrency group, so a run waits at most 3 minutes for the one
   before it and ends within 6 minutes; signal and status end within 7 minutes after GitHub starts the signal run. Its
   sweep every 10 minutes is no pull request or push run and has the same 3-minute limit.
-- `a38-guard.yml`: 4 minutes for a pull request event, a comment or a finished CI run, so an event that waits for the
-  run of the same head still ends within 8 minutes. The scheduled sweep of all open pull requests may take 45 minutes;
-  it is no pull request or push run.
+- `a38-guard.yml`: 4 minutes for a pull request event, a comment or a finished CI run; the runs of one pull request
+  share one concurrency group, so a run that waits for the run of the same pull request before it still ends within 8
+  minutes. The sweep of all open pull requests (schedule, or manual dispatch with `all_open`) may take 45 minutes; it
+  is no pull request or push run.
 - `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml`: build 5 minutes, then promote 2 minutes. Promote
   queues behind the promote of the same tag, so build, wait and promote end within 9 minutes.
 - `staging-from-main.yml` and `auto-release-pr.yaml` queue behind their own previous run: 4 minutes each, so wait and
   run end within 8 minutes. The other workflows have one job of 5 minutes and no queue.
 
-The workflows use GitHub-hosted runners only, never self-hosted ones. Pull requests from forks get no secret: the checks
+The workflows use GitHub-hosted runners only, never self-hosted ones: `test/workflow-runners.spec.ts` (part of
+`npm test`) fails on a `runs-on` that is not one of its GitHub-hosted labels, because a job whose label no runner serves
+waits in the queue without an error. The same test pins the parts of `a38-guard.yml` that must stay those of the
+template in DFXswiss/agent (triggers, concurrency, job condition, time limit, action inputs, and a pin equal to the one
+of the standard below). Pull requests from forks get no secret: the checks
 of a pull request read none, its token is read-only, and nothing is built for deployment or published from a pull
 request; images are published only on a push to `develop`, `staging` or `main` or by `workflow_dispatch`. Every action
 from outside this repository is pinned to a full commit SHA.
@@ -172,10 +179,12 @@ and no check run of a required name the merge stays blocked.
 
 One-time step at the release of this setup: the default branch is `main`, and GitHub runs a `workflow_run` workflow,
 `issue_comment` and `schedule` only from the default branch. So `main-pr-status.yml` and the guard's trigger on
-"a38 pr event" take effect only once the change is released to `main`. Until then the guard reacts to comments, the
-schedule, manual dispatch and finished runs of Wallet API CI, but not to "a38 pr event" (its old `pull_request_target`
-trigger on `main` fails at start), and the old checks "Release PR from the
-bot" and "Main only from develop" on `main` fail at start as well. The release pull request that carries the change can
+"a38 pr event" take effect only once the change is released to `main`. Until then the guard of `main` does not run at
+all: it asks for the runner `[self-hosted, dfxci-bot]`, which no longer serves this repository, so its runs for
+comments, the schedule, manual dispatch and finished runs of Wallet API CI wait in the queue, and its old
+`pull_request_target` trigger fails at start. The old checks "Release PR from the bot" and "Main only from develop" on
+`main` fail at start as well. This holds for every later change of `a38-guard.yml` too: a change on `develop` does
+nothing until the next release reaches `main`. The release pull request that carries the change can
 therefore get the two statuses from no workflow. For that one release pull request an admin checks its author
 (`github-actions[bot]`) and head (`DFXswiss/wallet-api@develop`) and either sets the two commit statuses "Release PR from
 the bot" and "Main only from develop" on its head once, or merges it with a bypass of the branch rule. At that moment the
@@ -314,10 +323,10 @@ Follow-up work, not part of this file:
 The feature configuration of this repository is in `src/config/environments/`: `dev.ts`, `stg.ts`, `prd.ts`, and
 `loc.ts` (local development and the test suite), one per value of `ENVIRONMENT`, of the type `EnvironmentConfig`
 (`environment-config.ts`) and listed in `index.ts`. Today it has three sections: `walletFamilies` (`bitcoin`, `spark`,
-`evm`, each `true` or `false`), `walletLookups` (`lnurl`, `ens`, each only `false` until step 7b of
-[docs/sync-migration-plan.md](docs/sync-migration-plan.md)), and `walletFeatures` (one switch per feature that is
-deployed switched off until it is released, each `true` or `false`; README.md, "Features"). Feature switches live only
-in these files; no environment
+`evm`, each `true` or `false`), `walletFeatures` (one switch per feature that is deployed before it is released, the
+list `WALLET_FEATURES` of `src/config/wallet-features.ts`, each `true` or `false`; README.md, "Features"), and
+`walletLookups` (`lnurl`, `ens`, each only `false` until step 7b of
+[docs/sync-migration-plan.md](docs/sync-migration-plan.md)). Feature switches live only in these files; no environment
 variable sets one (README.md, "Wallet families"; the Bitcoin sync is the exception named in point 5 below). Secrets
 and connection settings stay in environment variables. A new switch is a key of `EnvironmentConfig` or of one of its
 sections, and all four files set it.
@@ -335,17 +344,17 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    boolean switches; secrets and connection settings stay in environment variables. Met.
 2. The key set is a type over one list of features, so a missing or extra key fails the build; a test checks that every
    file has exactly the keys and only booleans, and that an unknown environment name is refused. Met:
-   `Record<WalletFamily, boolean>` over `WALLET_FAMILIES`, `Record<WalletLookup, false>` over `WALLET_LOOKUPS`, and
-   `Record<WalletFeature, boolean>` over `WALLET_FEATURES`; `test/environment-configs.spec.ts`,
-   `test/wallet-families.spec.ts`, `test/wallet-lookups.spec.ts`, and `test/wallet-features.spec.ts`.
+   `Record<WalletFamily, boolean>` over `WALLET_FAMILIES`, `Record<WalletFeature, boolean>` over `WALLET_FEATURES`, and
+   `Record<WalletLookup, false>` over `WALLET_LOOKUPS`; `test/environment-configs.spec.ts`,
+   `test/wallet-families.spec.ts`, `test/wallet-features.spec.ts`, and `test/wallet-lookups.spec.ts`.
 3. The environment is selected once at boot by `ENVIRONMENT`; a missing or unknown value stops boot and never falls
    back to a default. Met (`src/config/environment.ts`).
 4. Code reads a switch only through one accessor, never the file directly. Partly met: the files are read only by one
    module per section, `src/config/wallet-families.ts` (`readWalletFamilies`, `WalletFamilies`),
-   `src/config/wallet-lookups.ts` (`readWalletLookups`, `WalletLookups`), and `src/config/wallet-features.ts`
-   (`readWalletFeatures`, `WalletFeatures`), and `test/environment-configs.spec.ts` fails when any other module of
-   `src/` imports an environment file, by a relative path or by a `src/` path. Deviation: three accessor modules instead
-   of one. Recommendation: one accessor over the whole `EnvironmentConfig` that all three modules use, in a pull request
+   `src/config/wallet-features.ts` (`readWalletFeatures`, `WalletFeatures`), and `src/config/wallet-lookups.ts`
+   (`readWalletLookups`, `WalletLookups`), and `test/environment-configs.spec.ts` fails when any other module of `src/`
+   imports an environment file, by a relative path or by a `src/` path. Deviation: three accessor modules instead of
+   one. Recommendation: one accessor over the whole `EnvironmentConfig` that the three modules use, in a pull request
    of its own.
 5. A switched-off feature is off everywhere: its routes refuse before validation, database access, and outbound
    requests (`PUT /v1/wallet/addresses` after its session check, README.md "Wallet families"), its sync jobs do not
@@ -359,7 +368,10 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    would keep running with `bitcoin` off; so would the timer of wallet-api that removes expired prepared Bitcoin
    payments from its database (`src/bitcoin/bitcoin-send.store.ts`). Recommendation: a follow-up that starts both only
    while `bitcoin` is on, with tests of both positions. The lookups have only the off position until their sync exists,
-   so only that position is tested.
+   so only that position is tested. Met for the wallet features: while a feature is off, its routes answer 403
+   `WalletFeatureDisabled` before the session check, validation, and database access (`WalletFeatureGuard`, which
+   fails closed for a guarded route without a feature), a sync job of a feature is registered only while its switch is
+   on, and `test/wallet-features.spec.ts` and the tests of each feature cover both positions.
 6. Runtime overrides may only switch further off, never on. Met for the switches of the files: there is no runtime
    override; they are read once at boot and do not change while the process runs. The Bitcoin sync of point 5 is the
    exception: a deployment variable starts it whatever the `bitcoin` switch says.
@@ -370,17 +382,17 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    which comes first; the lookups cannot be on before their sync exists. Recommendation: record them as explicit
    exceptions for Develop, or switch them on in `dev` by an isolated configuration pull request on a person's order
    once the architecture rule allows it. `loc.ts` matches Production ("a local run shows what the app shows in
-   production"), so a new feature that is on only in `dev` is off in a local run and in the test suite. Deviation:
-   `walletFeatures.passwordWallet` is on in `loc` as well as in `dev`, by the owner's order for that feature.
-   Recommendation: a person decides whether `loc` follows Develop or Production.
+   production"), so a new feature that is on only in `dev` is off in a local run and in the test suite.
+   Recommendation: a person decides whether `loc` follows Develop or Production. The wallet features follow this point
+   as it stands: each is on in `dev` and off in `stg`, `prd`, and `loc`, and a test that needs a feature switches it
+   on itself (`test/wallet-features.fixtures.ts`).
 
 A missing configuration does not pass:
 
 - an environment without its file, or a file without a key of `EnvironmentConfig` or of one of its sections, does not
   compile (`npm run build`, `npm test`);
 - a missing, unknown, or non-boolean switch of `walletFamilies` or `walletFeatures`, and a missing or unknown switch of
-  `walletLookups` or
-  one that is not `false`, stops boot;
+  `walletLookups` or one that is not `false`, stops boot;
 - `test/environment-configs.spec.ts` (part of `npm test`) fails for an optional key of `EnvironmentConfig` or of one of
   its sections, for a section that a file does not set, for a value that is not a boolean, and for a key or type that
   differs from `prd.ts`.

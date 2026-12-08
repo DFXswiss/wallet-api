@@ -12,7 +12,7 @@ import {
 import { ImportedSeedService } from '../../src/encrypted-secret/imported-seed.service';
 import { EncryptedSecretModule } from '../../src/encrypted-secret/encrypted-secret.module';
 import { WalletSeedController } from '../../src/encrypted-secret/wallet-seed.controller';
-import { WalletFeatures } from '../../src/config/wallet-features';
+import { featuresWith } from '../wallet-features.fixtures';
 import { failure } from './fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000f1';
@@ -37,8 +37,8 @@ describe('imported-seed routes (M-03 part B)', () => {
     }
   });
 
-  const off = new WalletFeatures({ passwordWallet: false });
-  const on = new WalletFeatures({ passwordWallet: true });
+  const off = featuresWith({ passwordWallet: false });
+  const on = featuresWith({ passwordWallet: true });
 
   it('passes the session account and the body to the service', async () => {
     const controller = new ImportedSeedController(service, new ImportedSeedLimiter(), off);

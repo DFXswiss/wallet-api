@@ -175,6 +175,15 @@ export class MemorySendStore {
       .filter((row) => row.walletAccountId === walletAccountId && row.blockchain === blockchain)
       .reverse();
   }
+
+  /** Like the SQL: the account's oldest `queued` row of the blockchain. */
+  async unresolvedOfAccount(walletAccountId: string, blockchain: string): Promise<OutgoingRow | undefined> {
+    const row = [...this.outbox.values()].find(
+      (entry) =>
+        entry.walletAccountId === walletAccountId && entry.blockchain === blockchain && entry.status === 'queued',
+    );
+    return row && { ...row };
+  }
 }
 
 class MemorySpendTransaction {
@@ -233,6 +242,10 @@ class MemorySpendTransaction {
     return this.store.countLive(walletAccountId);
   }
 
+  unresolved(walletAccountId: string): Promise<OutgoingRow | undefined> {
+    return this.store.unresolvedOfAccount(walletAccountId, this.blockchain);
+  }
+
   /** Like the SQL: an address without owner becomes the account's; an owner is never replaced. */
   async claimOwnership(walletAccountId: string, addresses: readonly string[]): Promise<void> {
     for (const address of addresses) {
@@ -245,7 +258,8 @@ class MemorySpendTransaction {
   async sweepExpired(): Promise<void> {
     this.store.sweeps++;
     for (const [id, row] of this.store.prepared) {
-      if (row.expiresAt.getTime() <= this.store.now() - PREPARE_RETENTION_MS) {
+      // Like the SQL: a submitted prepared payment stays.
+      if (!row.submittedAt && row.expiresAt.getTime() <= this.store.now() - PREPARE_RETENTION_MS) {
         this.store.prepared.delete(id);
       }
     }
@@ -272,8 +286,33 @@ class MemorySpendTransaction {
     return { id, expiresAt };
   }
 
+  /** Like the SQL: ends an unsubmitted live prepared payment now. */
+  async endPrepared(id: string): Promise<boolean> {
+    const row = this.store.prepared.get(id) as MemoryPrepared;
+    if (row.submittedAt || !this.store.live(row)) {
+      return false;
+    }
+    row.expiresAt = new Date(this.store.now());
+    return true;
+  }
+
   async lockPrepared(id: string, walletAccountId: string): Promise<PreparedRow | undefined> {
     return this.store.findPrepared(id, walletAccountId, this.blockchain);
+  }
+
+  /** Like the SQL: the account's unsubmitted prepare expires now; an expired one keeps its expiry. */
+  async releasePrepared(id: string, walletAccountId: string): Promise<'released' | 'submitted' | 'missing'> {
+    const row = this.store.prepared.get(id);
+    if (!row || row.walletAccountId !== walletAccountId || row.blockchain !== this.blockchain) {
+      return 'missing';
+    }
+    if (row.submittedAt) {
+      return 'submitted';
+    }
+    if (this.store.live(row)) {
+      row.expiresAt = new Date(this.store.now());
+    }
+    return 'released';
   }
 
   async queue(outgoing: NewOutgoing): Promise<boolean> {

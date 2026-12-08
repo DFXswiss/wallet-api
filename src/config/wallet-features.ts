@@ -3,14 +3,19 @@ import type { WalletEnvironment } from './environment';
 import { ENVIRONMENT_CONFIGS } from './environments';
 
 // The features of wallet-api that are deployed switched off until they are released, one boolean switch each:
+// - `assetList`: `GET /v1/wallet/assets`, the central registry of networks and assets (README.md, "Assets").
+// - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
+//   transaction of the wallet (README.md, "GET transactions/:txid/receipt").
 // - `passwordWallet`: the wallet seed of a passkey without PRF, stored as device-made ciphertext under a personal
 //   password (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password[/begin]`, `seedProtection` of
 //   `POST /v1/wallet/register/finish`, and `passphrase` key slots of imported seeds; README.md, "Password wallet").
+// - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history`, the pre-computed total value
+//   of the account and its history, and the sync job that computes them (README.md, "Portfolio").
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
 // (WalletFeatureGuard).
-export const WALLET_FEATURES = ['passwordWallet'] as const;
+export const WALLET_FEATURES = ['assetList', 'chainReceipts', 'passwordWallet', 'portfolioHistory'] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];
 

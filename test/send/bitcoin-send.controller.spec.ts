@@ -4,13 +4,16 @@ import { AuthenticatedRequest } from '../../src/auth/session.guard';
 import { BitcoinSendController } from '../../src/bitcoin/bitcoin-send.controller';
 import { BitcoinSendService, RETRY_LATER_CODES } from '../../src/bitcoin/bitcoin-send.service';
 import { PrepareLimiter } from '../../src/bitcoin/prepare-limiter';
+import { SubmitLimiter } from '../../src/bitcoin/submit-limiter';
 import { walletError } from '../../src/common/wallet-error';
 
-function setup(service: Partial<Record<'prepare' | 'submit', jest.Mock>>) {
+function setup(service: Partial<Record<'prepare' | 'submit' | 'cancel', jest.Mock>>) {
   const limiter = { take: jest.fn() };
+  const submits = { take: jest.fn() };
   const controller = new BitcoinSendController(
     service as unknown as BitcoinSendService,
     limiter as unknown as PrepareLimiter,
+    submits as unknown as SubmitLimiter,
   );
   const headers: Record<string, string> = {};
   const response = {
@@ -21,7 +24,8 @@ function setup(service: Partial<Record<'prepare' | 'submit', jest.Mock>>) {
       return this;
     },
   };
-  return { controller, limiter, headers, response, request: { walletAccountId: 'acc' } as AuthenticatedRequest };
+  const request = { walletAccountId: 'acc' } as AuthenticatedRequest;
+  return { controller, limiter, submits, headers, response, request };
 }
 
 describe('BitcoinSendController', () => {
@@ -66,12 +70,49 @@ describe('BitcoinSendController', () => {
   it('answers submit with the status code of the result', async () => {
     const body = { txid: 't', prepareId: 'p', status: 'queued', alreadySubmitted: false };
     const submit = jest.fn(async () => ({ httpStatus: 202, body }));
-    const { controller, request, response } = setup({ submit });
+    const { controller, limiter, submits, request, response } = setup({ submit });
     await expect(
       controller.submit(request, 'BitcoinRegtest', { prepareId: 'p' }, response as unknown as Response),
     ).resolves.toBe(body);
     expect(response.statusCode).toBe(202);
     expect(submit).toHaveBeenCalledWith('acc', 'BitcoinRegtest', { prepareId: 'p' });
+    expect(submits.take).toHaveBeenCalledWith('acc');
+    expect(limiter.take).not.toHaveBeenCalled();
+  });
+
+  it('does not reach the service for a submit beyond the budget', async () => {
+    const submit = jest.fn();
+    const { controller, submits, request, response } = setup({ submit });
+    const refused = walletError(429, 'SubmitRateLimited');
+    submits.take.mockImplementation(() => {
+      throw refused;
+    });
+    await expect(
+      controller.submit(request, 'BitcoinRegtest', { prepareId: 'p' }, response as unknown as Response),
+    ).rejects.toBe(refused);
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('cancels a prepared payment without the prepare budget', async () => {
+    const cancel = jest.fn(async () => undefined);
+    const { controller, limiter, request, response, headers } = setup({ cancel });
+    await expect(
+      controller.cancel(request, 'BitcoinRegtest', 'p', response as unknown as Response),
+    ).resolves.toBeUndefined();
+    expect(cancel).toHaveBeenCalledWith('acc', 'BitcoinRegtest', 'p');
+    expect(limiter.take).not.toHaveBeenCalled();
+    expect(headers).toEqual({});
+  });
+
+  it.each<[unknown, Record<string, string>]>([
+    [walletError(503, 'SpendLockBusy'), { 'Retry-After': '5' }],
+    [walletError(409, 'PrepareAlreadySubmitted'), {}],
+  ])('adds Retry-After to a cancel only when it may be tried again (%#)', async (error, expected) => {
+    const { controller, request, response, headers } = setup({ cancel: jest.fn(async () => Promise.reject(error)) });
+    await expect(controller.cancel(request, 'BitcoinRegtest', 'p', response as unknown as Response)).rejects.toBe(
+      error,
+    );
+    expect(headers).toEqual(expected);
   });
 
   it.each<[unknown, Record<string, string>]>([

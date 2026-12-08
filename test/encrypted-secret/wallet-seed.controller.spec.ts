@@ -11,6 +11,7 @@ import { walletError } from '../../src/common/wallet-error';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../../src/common/wallet-exception.filter';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFeatures } from '../../src/config/wallet-features';
+import { featuresWith } from '../wallet-features.fixtures';
 import { ImportedSeedSlotRequestDto } from '../../src/encrypted-secret/imported-seed.dto';
 import { WalletSeedController } from '../../src/encrypted-secret/wallet-seed.controller';
 import {
@@ -59,7 +60,7 @@ describe('wallet-seed routes over HTTP', () => {
         WalletSeedLimiter,
         WalletFeatureGuard,
         SessionGuard,
-        { provide: WalletFeatures, useValue: new WalletFeatures({ passwordWallet }) },
+        { provide: WalletFeatures, useValue: featuresWith({ passwordWallet }) },
         {
           provide: SessionAccountService,
           useValue: {

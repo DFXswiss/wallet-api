@@ -1,13 +1,13 @@
 import { DataSource, EntityManager } from 'typeorm';
 import { walletError } from '../../src/common/wallet-error';
-import { WalletFeatures } from '../../src/config/wallet-features';
+import { featuresWith } from '../wallet-features.fixtures';
 import { PasskeyService } from '../../src/passkey/passkey.service';
 import { API_ROLE } from '../../src/database/database-roles';
 import { parsePayload, parseSlot, ALL_SLOT_KINDS } from '../../src/encrypted-secret/encrypted-secret.format';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
 import { ImportedSeedService } from '../../src/encrypted-secret/imported-seed.service';
 import { MAX_PASSWORD_CHANGE_SLOTS, WalletSeedService } from '../../src/encrypted-secret/wallet-seed.service';
-import { PasswordWallet1798750000000 } from '../../src/migrations/1798750000000-PasswordWallet';
+import { PasswordWallet1798810000000 } from '../../src/migrations/1798810000000-PasswordWallet';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { b64, failure, kdf, passphraseSlot, payload, slot, uuid } from './fixtures';
 
@@ -64,7 +64,7 @@ describe('the password wallet in the database', () => {
       },
     } as unknown as PasskeyService;
     seeds = new WalletSeedService(new EncryptedSecretStore(api), passkeys);
-    imports = new ImportedSeedService(new EncryptedSecretStore(api), new WalletFeatures({ passwordWallet: true }));
+    imports = new ImportedSeedService(new EncryptedSecretStore(api), featuresWith({ passwordWallet: true }));
   });
 
   afterAll(async () => {
@@ -405,7 +405,7 @@ describe('the password wallet in the database', () => {
     });
 
     it('refuses to migrate down while a password wallet exists, and migrates down and up without one', async () => {
-      const migration = new PasswordWallet1798750000000();
+      const migration = new PasswordWallet1798810000000();
       const runner = owner.createQueryRunner();
       try {
         await expect(migration.down(runner)).rejects.toThrow(/rollback is refused/);
@@ -428,7 +428,7 @@ describe('the password wallet in the database', () => {
     });
 
     it('keeps the purpose of the parallel WalletManagement migration, whichever of the two runs first', async () => {
-      const migration = new PasswordWallet1798750000000();
+      const migration = new PasswordWallet1798810000000();
       const runner = owner.createQueryRunner();
       const purposeChecks = () =>
         owner.query(
