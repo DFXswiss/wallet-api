@@ -564,7 +564,7 @@ network (`bc1q`, `tb1q`, `bcrt1q`); bech32 addresses are accepted in all lower o
 lower case. All amounts are integer sats.
 
 Errors have the shape `{ statusCode, code, message }`. For the codes listed below, `message` repeats `code`. The codes that `account`,
-`prepare`, and `submit` raise themselves are in the catalog `src/common/wallet-error-catalog.ts`; on every route that
+`prepare`, `prepare/:prepareId/cancel` and `submit` raise themselves are in the catalog `src/common/wallet-error-catalog.ts`; on every route that
 raises one of them the answer adds `userMessage` (a sentence meant for the user) and `retryable` (whether the same
 request can succeed when it is sent again). `BadRequest`, `PayloadTooLarge`, the session codes and
 `WalletFamilyDisabled` are not in the catalog. The life cycle of a payment is
@@ -1127,6 +1127,8 @@ Errors:
 - 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id.
 - 409 `PrepareAlreadySubmitted`: the payment was submitted; a submitted payment is never released.
 - 503 `SpendLockBusy` (with `Retry-After: 5`): the locks were not free within 5 seconds; nothing was released.
+
+These codes are in the catalog: the answers add `userMessage` and `retryable`, as on prepare and submit.
 
 ## Spark addresses
 

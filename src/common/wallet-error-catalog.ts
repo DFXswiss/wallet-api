@@ -1,5 +1,6 @@
 /**
- * The codes of the payment routes (`POST account`, `prepare`, `submit` of `/v1/wallet/bitcoin/:blockchain/`) with the
+ * The codes of the payment routes (`POST account`, `prepare`, `prepare/:prepareId/cancel`, `submit` of
+ * `/v1/wallet/bitcoin/:blockchain/`) with the
  * sentence the user sees (`userMessage`) and whether the same request can succeed when it is sent again (`retryable`).
  * The client shows `userMessage` (the passkey app uses the English sentence as its translation key) and offers a retry
  * only when `retryable` is true; it never has to show a code or guess. `message` stays the code, as released clients
@@ -22,7 +23,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   PrepareAlreadySubmitted: {
-    userMessage: 'This payment was already sent to the Bitcoin network and can no longer be cancelled.',
+    userMessage: 'This payment was already submitted and can no longer be cancelled.',
     retryable: false,
   },
   PrepareNotFound: {
