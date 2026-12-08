@@ -456,14 +456,14 @@ synchronization never blocks a route: registering a wallet writes request rows o
 descriptor whose gap grew is scanned again (`scanned_at` null). When the account still has the wallets it was computed
 with (`wallets_key`) and a holding stored as `synced` or `stale` has such a wallet, the job keeps the stored portfolio
 of the account as it is (balance, values, points, totals; nothing is deleted, nothing becomes 0 or null), marks every
-holding of the account `stale` (none is computed again meanwhile, also one on another blockchain), and moves only
-`inputs_key` and `checked_at`; a new current price still revalues its current values.
+`synced` holding of the account `stale` (none is computed again meanwhile, also one on another blockchain; a holding
+still in its initial synchronization stays `syncing`), and moves only `inputs_key` and `checked_at`; a new current price still revalues its current values.
 Once the wallets are synced again, their key changes and the account is computed again. A new wallet (other
 `wallets_key`) is an initial synchronization: `syncing` as above.
 
 **Reorgs and late transactions.** The chain sync rolls back above the fork point and reads the affected addresses
-again (section "Bitcoin"). While they are not synced again, the holdings of the account keep their stored points,
-`stale` (above). Once they are synced, their key changes, the account is computed again in the next run, and only the points
+again (section "Bitcoin"). While they are not synced again, the computed holdings of the account keep their stored
+points, `stale` (above). Once they are synced, their key changes, the account is computed again in the next run, and only the points
 from the first changed block time on are written; the points before the fork stay the same rows. A transaction
 learned of late is the same: it is counted from its block time, the earlier points stay.
 

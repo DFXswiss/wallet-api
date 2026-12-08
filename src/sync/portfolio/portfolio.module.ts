@@ -104,8 +104,9 @@ export function portfolioJob(
           const inputs = await readHoldings(tx, account, tips);
           // With the same wallets as stored, a holding computed before that syncs again (a reorg, an address back to
           // pending or in error, a descriptor scanned again after its gap grew) is no initial synchronization: its
-          // stored portfolio stays until its wallets are synced again, and every holding of the account is marked stale,
-          // since none of them is computed meanwhile. A new wallet syncs from the start.
+          // stored portfolio stays until its wallets are synced again, and every synced holding of the account is marked
+          // stale, since none of them is computed meanwhile (one still syncing stays so). A new wallet syncs from the
+          // start.
           const states = await store.holdingStates(tx, account, keys.walletsKey);
           const resyncing = inputs.some(
             (input) =>

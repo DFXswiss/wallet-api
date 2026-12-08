@@ -354,6 +354,30 @@ describe('portfolio job (sync service)', () => {
     ]);
   });
 
+  it('keeps a holding in its initial synchronization syncing while another holding re-syncs', async () => {
+    const OTHER = 'BitcoinTestnet4';
+    await tip(OTHER, 300, 300, NOW + 1000);
+    const id = await descriptor(A);
+    await watched('a1', id, 100_000_000);
+    await moved('a1', 'tx1', 100_000_000, 0, NOW - 2 * DAY, 160);
+    await descriptor(A, false, OTHER);
+    await run();
+    expect(await holdings(A)).toEqual([
+      expect.objectContaining({ asset_id: `${CHAIN}:BTC`, state: 'synced' }),
+      expect.objectContaining({ asset_id: `${OTHER}:BTC`, state: 'syncing', balance: null }),
+    ]);
+
+    // a1 re-syncs: the computed holding turns stale, the one never computed stays syncing with no balance, and the
+    // run completes (it would break the constraint that a stale holding has a balance).
+    expect(await new BitcoinStore(db, CHAIN).rollback(150)).toBe(1);
+    await run(NOW + 60);
+    expect(await holdings(A)).toEqual([
+      expect.objectContaining({ asset_id: `${CHAIN}:BTC`, state: 'stale', balance: '100000000', value_chf: 50_000 }),
+      expect.objectContaining({ asset_id: `${OTHER}:BTC`, state: 'syncing', balance: null, value_chf: null }),
+    ]);
+    expect(await account(A)).toMatchObject({ checked: String(NOW + 60), total_chf: null });
+  });
+
   it('revalues only the current values when the current price alone changes', async () => {
     const id = await descriptor(A);
     await watched('a1', id, 100_000_000);

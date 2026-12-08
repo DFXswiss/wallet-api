@@ -981,8 +981,9 @@ the same wallet.
 - `stale`: the data is known, but the sync service is behind: it has not looked at the account within 2 minutes, the
   chain tip was not confirmed within the last minute or the index is more than 2 blocks behind its node, a confirmed
   transaction has no block time yet, or a wallet computed before is being synced again (after a reorg, an address
-  read again or paused after errors, a descriptor scanned again after its gap grew; then every asset of the account is
-  `stale`, since none is computed again until that wallet is synced). The routes answer the last computed values and
+  read again or paused after errors, a descriptor scanned again after its gap grew; then every computed asset of the
+  account is `stale`, since none is computed again until that wallet is synced; an asset still in its initial
+  synchronization stays `syncing`). The routes answer the last computed values and
   points, with `syncedAt`.
 - `synced`: otherwise; the routes answer the values.
 
@@ -998,8 +999,8 @@ first computation of the account.
 - **A late transaction.** A transaction that the sync service learns of after its block (its address is read again) is
   counted from its block time: the stored points from that time on are written again, the earlier ones stay.
 - **A reorg.** The sync service rolls the chain data back to the fork point (the transactions above it become
-  unconfirmed) and reads the affected addresses again. While they are synced again, every asset of the account is
-  `stale`: the last computed balances, values, and points stay as they are (never 0, never removed). Once they are synced, the next
+  unconfirmed) and reads the affected addresses again. While they are synced again, every computed asset of the account
+  is `stale`: the last computed balances, values, and points stay as they are (never 0, never removed). Once they are synced, the next
   portfolio run (by default within 30 seconds) computes the account again and writes the points from the first changed
   block time on; the earlier points stay.
 - **A new price.** A new current price changes `value`, `total`, and the last point of every period at the next run;

@@ -197,15 +197,15 @@ export class PortfolioStore {
 
   /**
    * Keeps the stored portfolio of an account while holdings it computed before sync again (a reorg, or an address
-   * back to `pending` or `error`): every balance, value, and point stays as it is, and every holding of the account is
-   * marked `stale`, because none of them is computed again until then (also a holding on another blockchain whose
-   * balance may have moved); only the key of the inputs and `checked_at` move. Nothing is deleted, nothing becomes 0 or
-   * null. Once the addresses are synced again their key changes and the account is computed again, from the first
-   * changed point on.
+   * back to `pending` or `error`): every balance, value, and point stays as it is, and every `synced` holding of the
+   * account is marked `stale`, because none of them is computed again until then (also a holding on another blockchain
+   * whose balance may have moved); a holding still in its initial synchronization stays `syncing` with its balance
+   * null. Only the key of the inputs and `checked_at` move. Nothing is deleted, nothing becomes 0 or null. Once the
+   * addresses are synced again their key changes and the account is computed again, from the first changed point on.
    */
   async keepResyncing(db: Queryable, walletAccountId: string, inputsKey: string, now: number): Promise<void> {
     await db.query(
-      `UPDATE "portfolio_holding" SET "state" = 'stale' WHERE "wallet_account_id" = $1 AND "state" <> 'stale'`,
+      `UPDATE "portfolio_holding" SET "state" = 'stale' WHERE "wallet_account_id" = $1 AND "state" = 'synced'`,
       [walletAccountId],
     );
     await db.query(
