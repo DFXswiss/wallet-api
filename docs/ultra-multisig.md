@@ -7,7 +7,7 @@ service ([architecture-rule.md](architecture-rule.md)). The sync service syncs t
 its payments.
 
 The feature switch `ultra` (`walletFeatures` in `src/config/environments/`, `src/config/wallet-features.ts`) is on in
-`loc` and `dev` and off in `stg` and `prd`. While it is off, every Ultra route answers 403 `WalletFeatureDisabled`
+`dev` and off in `stg`, `prd` and `loc` (`loc` follows Production; the tests switch it on themselves). While it is off, every Ultra route answers 403 `WalletFeatureDisabled`
 (WalletFeatureGuard, after the bitcoin family guard and before the session). The sync service keeps syncing Ultra
 descriptors stored while it was on (CONTRIBUTING.md, "Feature configuration", point 5). Switching it on is a configuration pull
 request of its own, on the order of a person (CONTRIBUTING.md, "Development and release workflow").
@@ -35,7 +35,8 @@ request of its own, on the order of a person (CONTRIBUTING.md, "Development and 
 - **Sync.** The sync service parses every stored descriptor with `parseRegisteredDescriptor`
   (`src/bitcoin/chain/registered-descriptor.ts`). It derives, watches, and gap-scans the Ultra addresses like the
   single-key descriptors (`SYNC_BITCOIN_GAP_LIMIT`). No new job and no new grant were needed.
-- **Prepare.** The PSBT is built from the synced outputs, largest first. The coin selection uses the P2WSH 2-of-3 input
+- **Prepare.** The PSBT is built from the synced confirmed outputs only (no request field spends unconfirmed ones),
+  largest first. The coin selection uses the P2WSH 2-of-3 input
   size (105 vB per input, `P2WSH_MULTISIG_SPEND`). Change goes to the first unused change address (chain 1). Every input
   carries:
   - `witnessUtxo` and `nonWitnessUtxo`;

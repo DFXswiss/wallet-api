@@ -22,12 +22,12 @@ const BASE_ENV = {
 };
 
 // The switches each environment file must carry: on in dev, off in stg and prd until released, and off in loc, which
-// follows Production, except `ultra`, which is on in loc as in dev (CONTRIBUTING.md, "Feature configuration", point 7).
+// follows Production (CONTRIBUTING.md, "Feature configuration", point 7).
 const EXPECTED = {
   prd: { assetList: false, chainReceipts: false, ultra: false },
   stg: { assetList: false, chainReceipts: false, ultra: false },
   dev: { assetList: true, chainReceipts: true, ultra: true },
-  loc: { assetList: false, chainReceipts: false, ultra: true },
+  loc: { assetList: false, chainReceipts: false, ultra: false },
 } as const;
 
 // Every feature set to the same value.

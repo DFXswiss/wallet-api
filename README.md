@@ -165,14 +165,14 @@ switch, another value, or an unknown feature stops boot. While a feature is off,
 `WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
 else behaves as without the feature. `GET /v1/wallet/config` does not list the features. A feature is on in `dev` and
 off in `stg` and `prd` until it is released; `loc` follows Production (CONTRIBUTING.md, "Feature configuration", point
-7), so the tests of a feature switch it on themselves. The exception is `ultra`, which is on in `loc` as in `dev`.
+7), so the tests of a feature switch it on themselves.
 
 | Environment (`ENVIRONMENT`) | `assetList` | `chainReceipts` | `ultra` |
 | --------------------------- | ----------- | --------------- | ------- |
 | `prd`                       | `false`     | `false`         | `false` |
 | `stg`                       | `false`     | `false`         | `false` |
 | `dev`                       | `true`      | `true`          | `true`  |
-| `loc`                       | `false`     | `false`         | `true`  |
+| `loc`                       | `false`     | `false`         | `false` |
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
 - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
@@ -1095,7 +1095,7 @@ Errors:
 A watch-only 2-of-3 multisig account: two hardware devices of the customer and the DFX co-signer
 ([docs/ultra-multisig.md](docs/ultra-multisig.md)). Only public keys reach this service; it never signs. The routes
 `POST /v1/wallet/ultra/:blockchain/...` need a wallet session, the `bitcoin` family and the feature `ultra` switched on
-(`walletFeatures.ultra` in `src/config/environments/`: on in `loc` and `dev`, off in `stg` and `prd`). While the
+(`walletFeatures.ultra` in `src/config/environments/`: on in `dev`, off in `stg`, `prd` and `loc`). While the
 family is off they answer 403 `WalletFamilyDisabled`, while the feature is off 403 `WalletFeatureDisabled`, both before
 the session check and the body. Each one answers from the database only.
 
@@ -1108,7 +1108,8 @@ the session check and the body. Each one answers from the database only.
   addresses (receive, then change), balance, UTXOs, history, `syncedAt`, `complete`. It also has `outgoing`, the
   account's transactions from the outbox. 404 `DescriptorNotRegistered`.
 - `prepare` `{ id, destination, amount | sendAll: true, feeRate? }`: `amount` is integer sats as a string; `feeRate` is
-  `fast`, `normal` (the default), `slow`, or integer sat/vB. Answer 201 with these fields:
+  `fast`, `normal` (the default), `slow`, or integer sat/vB. It spends confirmed outputs only. Answer 201 with these
+  fields:
   - `preparedId`, `txid`, `expiresAt`;
   - `psbt`: every input with `witnessUtxo`, `nonWitnessUtxo`, `witnessScript`, and the BIP-32 derivations of all three
     keys, and the change output (change chain 1) with its witness script and derivations;

@@ -373,9 +373,7 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    production"), so a new feature that is on only in `dev` is off in a local run and in the test suite.
    Recommendation: a person decides whether `loc` follows Develop or Production. The wallet features follow this point
    as it stands: each is on in `dev` and off in `stg`, `prd`, and `loc`, and a test that needs a feature switches it
-   on itself (`test/wallet-features.fixtures.ts`). Exception: `ultra` is on in `loc` as in `dev`, as the DFX API runs
-   the co-signer of DFX Ultra in local runs and Develop only (the owner's order for DFX Ultra), so the test suite runs
-   it switched on and its tests set the off position explicitly.
+   on itself (`test/wallet-features.fixtures.ts`).
 
 A missing configuration does not pass:
 

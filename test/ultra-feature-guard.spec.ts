@@ -102,4 +102,50 @@ describe.each<[string, WalletFamilies, boolean, string | null]>([
     expect(response.status).toBe(route === 'descriptor' || route === 'prepare' ? 201 : 200);
     expect(accounts.requireAccountId).toHaveBeenCalledWith(VALID_TOKEN);
   });
+
+  // A body each route's validation refuses.
+  const INVALID_BODIES: Record<string, unknown> = {
+    descriptor: { descriptor: 42 },
+    account: { id: 42 },
+    prepare: { id: 42, destination: 'x' },
+    combine: { preparedId: 'p', psbts: 'x' },
+    submit: { preparedId: 42, psbt: 'x' },
+  };
+
+  it.each(ROUTES)('POST %s with an invalid session: the switches first, then 401 SessionInvalid', async (route) => {
+    const response = await fetch(`${baseUrl}/v1/wallet/ultra/BitcoinRegtest/${route}`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer another-token', 'content-type': 'application/json' },
+      body: JSON.stringify(INVALID_BODIES[route]),
+    });
+    const body = await response.json();
+    expect(response.status).toBe(refusal === null ? 401 : 403);
+    expect(body.code).toBe(refusal ?? 'SessionInvalid');
+    if (refusal !== null) {
+      expect(accounts.requireAccountId).not.toHaveBeenCalled();
+    }
+    for (const method of Object.values(service)) {
+      expect(method).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each(ROUTES)('POST %s with an invalid body: the switches and the session first, then 400', async (route) => {
+    const response = await fetch(`${baseUrl}/v1/wallet/ultra/BitcoinRegtest/${route}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${VALID_TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify(INVALID_BODIES[route]),
+    });
+    const body = await response.json();
+    if (refusal !== null) {
+      expect(response.status).toBe(403);
+      expect(body.code).toBe(refusal);
+      expect(accounts.requireAccountId).not.toHaveBeenCalled();
+    } else {
+      expect(response.status).toBe(400);
+      expect(accounts.requireAccountId).toHaveBeenCalledWith(VALID_TOKEN);
+    }
+    for (const method of Object.values(service)) {
+      expect(method).not.toHaveBeenCalled();
+    }
+  });
 });
