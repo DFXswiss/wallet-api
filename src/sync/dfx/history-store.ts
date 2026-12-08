@@ -6,6 +6,14 @@ import type { ChainTx, MatchedEntry } from './history-matcher';
 /** An account is matched again at least this often, also without a change the due query sees (a reorg, for one). */
 export const REMATCH_AFTER_MINUTES = 10;
 
+/**
+ * A write of another job takes its time stamp (`now()`) when its database transaction starts, and a match does not see
+ * it while that transaction has not committed. A chain transaction or link written up to this long before the start of
+ * a match therefore makes the account due once more when this margin has passed; the writes it covers (an address sync,
+ * a link or unlink) write the database only and commit within it.
+ */
+export const COMMIT_MARGIN_SECONDS = 60;
+
 /** The SQLSTATE of a serialization failure: the link changed after the snapshot of a match was taken. */
 export const SERIALIZATION_FAILURE = '40001';
 
@@ -68,25 +76,35 @@ export class HistoryStore {
 
   /**
    * Accounts with descriptors or a DFX link whose history is due: never matched, its DFX rows changed (the DFX store
-   * deletes the state), a chain transaction of its addresses stored after the last match, or the last match older than
-   * {@link REMATCH_AFTER_MINUTES}. The longest unmatched first.
+   * marks the state `due`), the last match older than {@link REMATCH_AFTER_MINUTES}, or a chain transaction of its
+   * addresses or its link (a link or unlink of wallet-api, an end by the link job) written after the last match. A write
+   * that started shortly before the last match and committed after its snapshot has an older time stamp: it makes the
+   * account due once more after {@link COMMIT_MARGIN_SECONDS}. The longest unmatched first.
    */
   async dueAccounts(limit: number): Promise<string[]> {
+    const margin = 'make_interval(secs => $3::int)';
+    const written = (column: string) =>
+      `(${column} > s."matched_at"
+        OR (${column} > s."matched_at" - ${margin} AND ${column} <= now() - ${margin}))`;
     const rows = await this.db.query<{ id: string }>(
       `WITH "accounts" AS (${ACCOUNTS})
        SELECT a."id" FROM "accounts" a
        LEFT JOIN "wallet_history_state" s ON s."wallet_account_id" = a."id"
        WHERE s."wallet_account_id" IS NULL
+          OR s."due"
+          OR s."matched_at" IS NULL
           OR s."matched_at" < now() - make_interval(mins => $2::int)
           OR EXISTS (
             SELECT 1 FROM "btc_wallet_descriptor" d
             JOIN "btc_watched_address" w ON w."descriptor_id" = d."id"
             JOIN "btc_address_transaction" x ON x."blockchain" = w."blockchain" AND x."address" = w."address"
             JOIN "btc_transaction" t ON t."blockchain" = x."blockchain" AND t."txid" = x."txid"
-            WHERE d."wallet_account_id" = a."id" AND t."synced_at" > s."matched_at")
+            WHERE d."wallet_account_id" = a."id" AND ${written('t."synced_at"')})
+          OR EXISTS (
+            SELECT 1 FROM "dfx_link" l WHERE l."wallet_account_id" = a."id" AND ${written('l."updated_at"')})
        ORDER BY s."matched_at" NULLS FIRST, a."id"
        LIMIT $1`,
-      [limit, REMATCH_AFTER_MINUTES],
+      [limit, REMATCH_AFTER_MINUTES, COMMIT_MARGIN_SECONDS],
     );
     return rows.map((row) => row.id);
   }
@@ -98,8 +116,10 @@ export class HistoryStore {
    * The account's link row is locked `FOR SHARE` first: every change of its DFX rows (a sync, an unlink, a refusal)
    * and every unlink or relink of wallet-api locks that row as well. A change that comes during the match waits for
    * it and then makes the account due again; one that committed after the match's snapshot was taken fails the lock
-   * with a serialization failure ({@link SERIALIZATION_FAILURE}), nothing is written, and the account stays due. So
-   * stored entries never stay built from DFX rows that were replaced or deleted.
+   * with a serialization failure ({@link SERIALIZATION_FAILURE}), nothing is written, and the account stays due. An
+   * account without a link row at the snapshot has nothing to lock: a first link and its first sync that commit during
+   * the match mark the state row `due`, and the match's own write of that row then fails the same way. So stored
+   * entries never stay built from DFX rows that were replaced or deleted.
    */
   rematch(
     walletAccountId: string,
@@ -178,8 +198,9 @@ export class HistoryStore {
 
   /**
    * Replaces the account's entries when their fingerprint changed, and records the match with the start time of the
-   * transaction (a chain transaction stored during the match is newer and makes the account due again). True when the
-   * entries were rewritten.
+   * transaction and clears `due` (a chain transaction stored during the match makes the account due again, see
+   * {@link dueAccounts}). Under REPEATABLE READ the write of the state row fails with a serialization failure when
+   * another transaction wrote that row after the snapshot. True when the entries were rewritten.
    */
   private async replace(
     tx: Queryable,
@@ -204,8 +225,10 @@ export class HistoryStore {
       );
     }
     await tx.query(
-      `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint") VALUES ($1, now(), $2)
-       ON CONFLICT ("wallet_account_id") DO UPDATE SET "matched_at" = now(), "fingerprint" = EXCLUDED."fingerprint"`,
+      `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint", "due")
+       VALUES ($1, now(), $2, false)
+       ON CONFLICT ("wallet_account_id") DO UPDATE SET "matched_at" = now(), "fingerprint" = EXCLUDED."fingerprint",
+         "due" = false`,
       [walletAccountId, fingerprint],
     );
     return changed;

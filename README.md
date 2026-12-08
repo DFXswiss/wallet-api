@@ -1050,8 +1050,8 @@ How it works, under the architecture rule:
    key is deleted, and the link becomes `refused`.
 3. **Matching.** The sync service joins them with the wallet's chain transactions (`history.match`,
    `src/sync/dfx/history-matcher.ts`) and stores the result in `wallet_history_entry`. Matching runs whenever the DFX
-   rows of an account change or a chain transaction of its addresses is stored after its last match, and at least
-   every 10 minutes.
+   rows of an account change, a chain transaction of its addresses is stored or its link changes after its last match
+   (once more a minute later for a write that committed during the match), and at least every 10 minutes.
 4. **Answers.** The routes answer the stored entries; they never ask the DFX API or a chain.
 
 Matching rules: a DFX business transaction names its chain transactions by network and transaction id: its pay-in
@@ -1110,10 +1110,12 @@ Tables (other parts of the wallet, the fiat balance and the accounting, read the
   (`buy`, `sell`, `swap`, `referral`, `deposit`), the DFX `state` and `reason`, `input_*` and `output_*` (amount as
   numeric, asset, network as the DFX blockchain name or null for fiat, payment method, transaction id), `output_date`,
   `exchange_rate`, `rate`, `fees` (jsonb, decimal strings of `dfx`, `network`, `bank`, `platform`, `total` in the unit
-  of the input), `chargeback_*`, `created_at` (the DFX date), and `synced_at`. Only the sync service writes it; it is
-  empty while the account has no active link.
+  of the input), `chargeback_*`, `created_at` (the DFX date), and `synced_at`. Only the sync service writes it. Its
+  rows stay while the link is `active` or `revoking` and are deleted when the link ends (`revoked`, `refused`); a
+  reader that shows the linked account's transactions joins `dfx_link` with `state = 'active'`, as the matching does.
 - `wallet_history_entry`: the merged entries (`entry` and `detail` as the routes answer them); `wallet_history_state`:
-  the last match per account. Only the sync service writes them.
+  the last match per account (`matched_at` null before the first) and `due` once the DFX rows changed after it. Only
+  the sync service writes them.
 
 ## Database
 

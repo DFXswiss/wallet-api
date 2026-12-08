@@ -19,7 +19,8 @@ import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles'
  * - `wallet_history_entry`: the merged history the routes answer, one row per business transaction: a DFX transaction
  *   with every chain transaction it caused, or a chain transaction that belongs to no DFX transaction. The sync service
  *   computes it (src/sync/dfx/history-matcher.ts) and replaces the rows of an account in one database transaction.
- * - `wallet_history_state`: per account the time and fingerprint of the last matching run (sync service only).
+ * - `wallet_history_state`: per account the time and fingerprint of the last matching run (`matched_at` null before
+ *   the first one), and `due` once the DFX rows of the account changed after it (sync service only).
  *
  * Grants: wallet-api writes the link (link, relink, unlink) and reads everything else; the sync service writes the
  * synced and matched rows and the sync columns of the link.
@@ -93,8 +94,9 @@ export class DfxHistory1798900000000 implements MigrationInterface {
 
     await queryRunner.query(`CREATE TABLE "wallet_history_state" (
       "wallet_account_id" uuid NOT NULL REFERENCES "wallet_account" ("id") ON DELETE CASCADE,
-      "matched_at" timestamptz NOT NULL,
+      "matched_at" timestamptz NULL,
       "fingerprint" text NOT NULL,
+      "due" boolean NOT NULL DEFAULT false,
       CONSTRAINT "PK_wallet_history_state" PRIMARY KEY ("wallet_account_id")
     )`);
 

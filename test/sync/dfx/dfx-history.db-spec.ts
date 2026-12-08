@@ -5,6 +5,7 @@ import { DfxHistoryService } from '../../../src/dfx-history/dfx-history.service'
 import { DfxHistoryStore } from '../../../src/dfx-history/dfx-history.store';
 import { CredentialBox } from '../../../src/sync/dfx/credential-box';
 import { linkJob, matchJob } from '../../../src/sync/dfx/dfx-module';
+import { parseDfxHistory } from '../../../src/sync/dfx/dfx-parser';
 import { DfxStore } from '../../../src/sync/dfx/dfx-store';
 import { HistoryStore, plainDecimal } from '../../../src/sync/dfx/history-store';
 import { SyncDatabase } from '../../../src/sync/database';
@@ -422,6 +423,155 @@ describe('DFX history on the database', () => {
     // the job leaves it for the next run, which matches it
     await matchJob(history).run();
     expect(await history.dueAccounts(10)).toEqual([]);
+  });
+
+  it('matches again a minute later when a chain transaction stored before a match commits after its snapshot', async () => {
+    const history = new HistoryStore(sync);
+    // only what this test writes is recent
+    await source.query(`UPDATE "btc_transaction" SET "synced_at" = now() - interval '1 hour'`);
+    await source.query(`UPDATE "dfx_link" SET "updated_at" = now() - interval '1 hour'`);
+    await source.query(`UPDATE "wallet_history_state" SET "due" = true WHERE "wallet_account_id" = $1`, [A]);
+    // an address sync starts before the match and commits after the match's snapshot
+    const runner = source.createQueryRunner();
+    await runner.startTransaction();
+    await runner.query(
+      `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "vsize", "status", "synced_at")
+       VALUES ('Bitcoin', $1, '00', 100, 'mempool', now())`,
+      [TXID(5)],
+    );
+    await runner.query(
+      `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent")
+       VALUES ('Bitcoin', $1, $2, 30000, 0)`,
+      [ADDRESS, TXID(5)],
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await matchJob(history).run();
+    await runner.commitTransaction();
+    await runner.release();
+    const id = `c-Bitcoin-${TXID(5)}`;
+    expect((await service.page(A, undefined, undefined)).entries.map((entry) => entry.id)).not.toContain(id);
+    // its time stamp is older than the match: not due at once, but once the commit margin has passed
+    expect(await history.dueAccounts(10)).toEqual([]);
+    await source.query(
+      `UPDATE "btc_transaction" SET "synced_at" = "synced_at" - interval '61 seconds' WHERE "txid" = $1`,
+      [TXID(5)],
+    );
+    await source.query(
+      `UPDATE "wallet_history_state" SET "matched_at" = "matched_at" - interval '61 seconds' WHERE "wallet_account_id" = $1`,
+      [A],
+    );
+    expect(await history.dueAccounts(10)).toEqual([A]);
+    await matchJob(history).run();
+    expect((await service.page(A, undefined, undefined)).entries.map((entry) => entry.id)).toContain(id);
+    expect(await history.dueAccounts(10)).toEqual([]);
+  });
+
+  it('matches again when the link is written after the last match, and a minute later for a write older than it', async () => {
+    const history = new HistoryStore(sync);
+    expect(await history.dueAccounts(10)).toEqual([]);
+    await source.query(
+      `UPDATE "dfx_link" SET "updated_at" = (SELECT "matched_at" FROM "wallet_history_state" WHERE "wallet_account_id" = $1)
+         - interval '1 second' WHERE "wallet_account_id" = $1`,
+      [A],
+    );
+    expect(await history.dueAccounts(10)).toEqual([]);
+    await source.query(
+      `UPDATE "dfx_link" SET "updated_at" = "updated_at" - interval '61 seconds' WHERE "wallet_account_id" = $1`,
+      [A],
+    );
+    await source.query(
+      `UPDATE "wallet_history_state" SET "matched_at" = "matched_at" - interval '61 seconds' WHERE "wallet_account_id" = $1`,
+      [A],
+    );
+    expect(await history.dueAccounts(10)).toEqual([A]);
+    await matchJob(history).run();
+    expect(await history.dueAccounts(10)).toEqual([]);
+    // an unlink or relink after the last match makes the account due at once
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await source.query(`UPDATE "dfx_link" SET "updated_at" = now() WHERE "wallet_account_id" = $1`, [A]);
+    expect(await history.dueAccounts(10)).toEqual([A]);
+    await matchJob(history).run();
+    expect(await history.dueAccounts(10)).toEqual([]);
+  });
+
+  it('keeps an account due whose first link and first sync commit during its match', async () => {
+    const history = new HistoryStore(sync);
+    const dfx = new DfxStore(sync);
+    expect(await history.dueAccounts(10)).not.toContain(B);
+    // B has no link and no state row; a write of that row that is still open holds the match before it stores
+    const holder = source.createQueryRunner();
+    await holder.startTransaction();
+    await holder.query(
+      `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint") VALUES ($1, now(), 'held')`,
+      [B],
+    );
+    let seen = -1;
+    const match = history.rematch(B, (chain, rows) => {
+      seen = rows.length;
+      return { entries: [], fingerprint: 'chain only' };
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    // the first link and its first sync, both after the match's snapshot
+    await service.saveLink(B, CREDENTIAL);
+    const [row] = await source.query(
+      `SELECT "credential", "key_id", "updated_at" FROM "dfx_link" WHERE "wallet_account_id" = $1`,
+      [B],
+    );
+    const link = {
+      walletAccountId: B,
+      credential: row.credential,
+      keyId: row.key_id,
+      failures: 0,
+      updatedAt: row.updated_at,
+    };
+    const saved = dfx.saveHistory(link, parseDfxHistory(answer()).rows, new Date(Date.now() + 60_000));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await holder.rollbackTransaction();
+    await holder.release();
+    expect(await saved).toBe(true);
+    // whichever of the two writes the state row first, the match's result does not stay
+    expect(['stored', '40001']).toContain(
+      await match.then(
+        () => 'stored',
+        (error) => error.code,
+      ),
+    );
+    expect(seen).toBe(0);
+    // the link's own time stamp does not decide it here
+    await source.query(
+      `UPDATE "dfx_link" SET "updated_at" = now() - interval '1 hour' WHERE "wallet_account_id" = $1`,
+      [B],
+    );
+    expect(await history.dueAccounts(10)).toContain(B);
+    await matchJob(history).run();
+    expect(await history.dueAccounts(10)).not.toContain(B);
+    expect((await service.page(B, undefined, undefined)).entries.map((entry) => entry.id)).toContain('d-B1');
+  });
+
+  it('answers no match time for an account whose DFX rows changed before its first match', async () => {
+    const history = new HistoryStore(sync);
+    const dfx = new DfxStore(sync);
+    await source.query(`DELETE FROM "wallet_history_state" WHERE "wallet_account_id" = $1`, [B]);
+    const [row] = await source.query(
+      `SELECT "credential", "key_id", "updated_at" FROM "dfx_link" WHERE "wallet_account_id" = $1`,
+      [B],
+    );
+    const link = {
+      walletAccountId: B,
+      credential: row.credential,
+      keyId: row.key_id,
+      failures: 0,
+      updatedAt: row.updated_at,
+    };
+    expect(await dfx.saveHistory(link, [], new Date(Date.now() + 60_000))).toBe(true);
+    expect(
+      await source.query(`SELECT "matched_at", "due" FROM "wallet_history_state" WHERE "wallet_account_id" = $1`, [B]),
+    ).toEqual([{ matched_at: null, due: true }]);
+    expect((await service.page(B, undefined, undefined)).matchedAt).toBeNull();
+    expect(await history.dueAccounts(10)).toContain(B);
+    await matchJob(history).run();
+    expect((await service.page(B, undefined, undefined)).matchedAt).not.toBeNull();
+    expect(await history.dueAccounts(10)).not.toContain(B);
   });
 
   it('answers decimals of Postgres without trailing zeros', () => {

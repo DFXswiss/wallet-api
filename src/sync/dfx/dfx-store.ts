@@ -26,10 +26,18 @@ const toLink = (row: LinkRow): DueLink => ({
 });
 
 /**
+ * Marks the account's history as due: a write that changes its DFX rows sets `due` of its `wallet_history_state` (and
+ * creates the row when the account was never matched). A match whose snapshot was taken before this write cannot store
+ * its result over the mark: its own write of that row fails with a serialization failure (history-store.ts).
+ */
+const MARK_DUE = `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint", "due")
+  VALUES ($1, NULL, '', true) ON CONFLICT ("wallet_account_id") DO UPDATE SET "due" = true`;
+
+/**
  * The sync service's side of `dfx_link` and `dfx_transaction`. Every write names the sealed credential it read, so a
  * relink of the user meanwhile (a new credential) is never overwritten, ended, or filled with the old account's rows.
- * A write that changes the DFX rows of an account deletes its `wallet_history_state`, so the matching job takes it up
- * at once.
+ * A write that changes the DFX rows of an account marks its `wallet_history_state` as due, so the matching job takes it
+ * up at once.
  */
 export class DfxStore {
   constructor(private readonly db: TransactionalDb) {}
@@ -78,7 +86,7 @@ export class DfxStore {
         [link.walletAccountId, end, error],
       );
       await tx.query(`DELETE FROM "dfx_transaction" WHERE "wallet_account_id" = $1`, [link.walletAccountId]);
-      await tx.query(`DELETE FROM "wallet_history_state" WHERE "wallet_account_id" = $1`, [link.walletAccountId]);
+      await tx.query(MARK_DUE, [link.walletAccountId]);
       return true;
     });
   }
@@ -138,7 +146,7 @@ export class DfxStore {
          WHERE "wallet_account_id" = $1`,
         [link.walletAccountId, nextSyncAt],
       );
-      await tx.query(`DELETE FROM "wallet_history_state" WHERE "wallet_account_id" = $1`, [link.walletAccountId]);
+      await tx.query(MARK_DUE, [link.walletAccountId]);
       return true;
     });
   }

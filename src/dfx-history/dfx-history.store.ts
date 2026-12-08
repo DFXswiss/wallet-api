@@ -83,13 +83,13 @@ export class DfxHistoryStore {
        ORDER BY "time" DESC, "id" DESC LIMIT $4`,
       [walletAccountId, cursor?.time ?? null, cursor?.id ?? null, limit],
     );
-    const [state] = await this.db.query(
+    const [state]: { matched_at: Date | null }[] = await this.db.query(
       `SELECT "matched_at" FROM "wallet_history_state" WHERE "wallet_account_id" = $1`,
       [walletAccountId],
     );
     return {
       entries: rows.map((row) => row.entry),
-      matchedAt: state ? (state.matched_at as Date).toISOString() : null,
+      matchedAt: state?.matched_at?.toISOString() ?? null,
     };
   }
 
