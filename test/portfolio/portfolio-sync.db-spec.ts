@@ -1,5 +1,6 @@
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { PORTFOLIO_STALE_AFTER_MS } from '../../src/portfolio/portfolio-model';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
 import { SyncMetrics } from '../../src/sync/metrics';
@@ -7,6 +8,7 @@ import { bitcoinHoldings } from '../../src/sync/portfolio/bitcoin-portfolio-sour
 import {
   PORTFOLIO_BATCH,
   PORTFOLIO_JOB,
+  PORTFOLIO_MAX_INTERVAL_SECONDS,
   portfolioJob,
   portfolioModule,
   readPortfolioSyncConfig,
@@ -635,7 +637,16 @@ describe('portfolio job (sync service)', () => {
       intervalMs: 10_000,
     });
     expect(() => readPortfolioSyncConfig({ SYNC_PORTFOLIO_INTERVAL_SECONDS: '1' }, 'dev')).toThrow(
-      'SYNC_PORTFOLIO_INTERVAL_SECONDS must be an integer between 5 and 3600',
+      'SYNC_PORTFOLIO_INTERVAL_SECONDS must be an integer between 5 and 30',
+    );
+    // At most a quarter of the time after which the routes answer an account stale, so a healthy job never makes one
+    // stale.
+    expect(PORTFOLIO_MAX_INTERVAL_SECONDS * 1000 * 4).toBe(PORTFOLIO_STALE_AFTER_MS);
+    expect(readPortfolioSyncConfig({ SYNC_PORTFOLIO_INTERVAL_SECONDS: '30' }, 'dev')).toMatchObject({
+      intervalMs: 30_000,
+    });
+    expect(() => readPortfolioSyncConfig({ SYNC_PORTFOLIO_INTERVAL_SECONDS: '31' }, 'dev')).toThrow(
+      'SYNC_PORTFOLIO_INTERVAL_SECONDS must be an integer between 5 and 30',
     );
 
     const triggers: string[] = [];

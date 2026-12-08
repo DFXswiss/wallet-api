@@ -382,8 +382,9 @@ of it for the chart, so that `GET /v1/wallet/portfolio` and `GET /v1/wallet/port
 (README.md, "Portfolio"). It runs only while the feature `portfolioHistory` of the environment is on
 (`src/config/environments/<env>.ts`; on in `dev`, off in `stg`, `prd`, and `loc`); while it is off the module has no
 job, the tables stay as they are, and the routes answer 403. It reads only the database: the Bitcoin rows the chain
-sync keeps and the prices of the price jobs. `SYNC_PORTFOLIO_INTERVAL_SECONDS` (optional, 5 to 3600, default 30) is
-the pause between two runs of the job `portfolio`.
+sync keeps and the prices of the price jobs. `SYNC_PORTFOLIO_INTERVAL_SECONDS` (optional, 5 to 30, default 30) is
+the pause between two runs of the job `portfolio`; at most 30, because the routes answer an account `stale` after 2
+minutes without a look of the job, which allows four missed runs.
 
 Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes them, wallet-api reads them):
 

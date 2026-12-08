@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { WalletEnvironment } from '../../config/environment';
 import { readWalletFeatures } from '../../config/wallet-features';
+import { PORTFOLIO_STALE_AFTER_MS } from '../../portfolio/portfolio-model';
 import { Env, integerVariable } from '../config';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
@@ -15,11 +16,17 @@ export const PORTFOLIO_JOB = 'portfolio';
 /** Accounts one run computes at most; with more due, the job runs again right after the run. */
 export const PORTFOLIO_BATCH = 100;
 
+/**
+ * The longest interval of the job: the routes answer an account `stale` once the job has not looked at it for
+ * `PORTFOLIO_STALE_AFTER_MS`, which allows four missed runs, so a healthy job never makes an account stale.
+ */
+export const PORTFOLIO_MAX_INTERVAL_SECONDS = PORTFOLIO_STALE_AFTER_MS / 4 / 1000;
+
 export type PortfolioSyncConfig = { enabled: false } | { enabled: true; intervalMs: number; batch: number };
 
 /**
  * Reads the configuration of the portfolio job. It runs only while the feature `portfolioHistory` of the environment
- * is on (src/config/environments/<env>.ts); `SYNC_PORTFOLIO_INTERVAL_SECONDS` sets its interval (default 30 s).
+ * is on (src/config/environments/<env>.ts); `SYNC_PORTFOLIO_INTERVAL_SECONDS` sets its interval (default and at most 30 s).
  */
 export function readPortfolioSyncConfig(
   env: Env,
@@ -29,7 +36,8 @@ export function readPortfolioSyncConfig(
   if (!enabled(environment)) {
     return { enabled: false };
   }
-  const intervalMs = integerVariable(env, 'SYNC_PORTFOLIO_INTERVAL_SECONDS', 30, 5, 3600) * 1000;
+  const intervalMs =
+    integerVariable(env, 'SYNC_PORTFOLIO_INTERVAL_SECONDS', 30, 5, PORTFOLIO_MAX_INTERVAL_SECONDS) * 1000;
   return { enabled: true, intervalMs, batch: PORTFOLIO_BATCH };
 }
 
