@@ -262,10 +262,13 @@ export class EncryptedSecretStore {
 
   /**
    * Deletes a secret of the account with its slots and, by the cascade, the descriptors of an imported seed with their
-   * watched addresses, except the fixed addresses of wallets, which stay watched without descriptor. Refused (`payment-pending`) while a payment of the secret is live: a prepared payment that is not
-   * submitted and not expired, or an outgoing transaction that is `queued` or `broadcast`. The status of such a payment
-   * follows the chain through the watched addresses the delete would take with it. Under the prepare lock of the
-   * account, which prepare and submit hold, so no payment of the secret starts while it is deleted.
+   * watched addresses, except the fixed addresses of wallets, which stay watched without descriptor. Refused
+   * (`payment-pending`) while a payment of the secret is live: an outgoing transaction that
+   * is `queued` or `broadcast`, whose status follows the chain through the watched addresses the delete would take with
+   * it. A prepared payment that was never submitted is no payment yet: the delete releases it (its `expires_at` becomes
+   * the start of this transaction, as `POST prepare/:prepareId/cancel` does), so its inputs are free and a later submit
+   * of it answers 410 `PrepareExpired`. Under the prepare lock of the account, which prepare and submit hold, so no
+   * payment of the secret starts or is queued while it is deleted.
    */
   async remove(walletAccountId: string, purpose: EncryptedSecretPurpose, id: string): Promise<true | SecretRefusal> {
     return this.dataSource.transaction(async (manager) => {
@@ -276,15 +279,18 @@ export class EncryptedSecretStore {
       const pending: unknown[] = await manager.query(
         `SELECT 1 FROM "encrypted_secret" s
          WHERE s."id" = $1 AND s."wallet_account_id" = $2 AND s."purpose" = $3
-           AND (EXISTS (SELECT 1 FROM "btc_outgoing_transaction" o
-                        WHERE o."encrypted_secret_id" = s."id" AND o."status" IN ('queued', 'broadcast'))
-             OR EXISTS (SELECT 1 FROM "bitcoin_prepared_payment" p
-                        WHERE p."encrypted_secret_id" = s."id" AND p."submitted_at" IS NULL AND p."expires_at" > now()))`,
+           AND EXISTS (SELECT 1 FROM "btc_outgoing_transaction" o
+                       WHERE o."encrypted_secret_id" = s."id" AND o."status" IN ('queued', 'broadcast'))`,
         [id, walletAccountId, purpose],
       );
       if (pending.length > 0) {
         return 'payment-pending';
       }
+      await manager.query(
+        `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now()
+         WHERE "encrypted_secret_id" = $1 AND "wallet_account_id" = $2 AND "submitted_at" IS NULL AND "expires_at" > now()`,
+        [id, walletAccountId],
+      );
       // A fixed address of a wallet (`account_wallet_address`, of any account, README "Wallets") that a descriptor of
       // this seed derived stays watched with its history: its watch row is detached from the descriptor first instead
       // of going with it, so the wallet that holds the address sees no change. The lock of each descriptor's watch rows

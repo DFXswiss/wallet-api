@@ -939,10 +939,10 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     it('refuses the removal of a private-key wallet while one of its payments is live', async () => {
       const key = await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(10, COMPRESSED_G));
       await owner.query(
-        `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
-           "amount", "fee", "fee_rate", "expires_at", "encrypted_secret_id")
-         VALUES ($1, $2, $3, 'cHNidP8=', '[]', '[]', 1, 1, 1, now() + interval '1 minute', $4)`,
-        [ACCOUNT, REGTEST, 'ab'.repeat(32), key.id],
+        `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs",
+           "amount", "fee", "destination", "status", "encrypted_secret_id")
+         VALUES ($1, $2, $3, '00', '[]', 1, 1, 'x', 'queued', $4)`,
+        [REGTEST, 'ab'.repeat(32), ACCOUNT, key.id],
       );
       expect(await failure(service.remove(ACCOUNT, key.id))).toBe('409 WalletPaymentPending');
     });
