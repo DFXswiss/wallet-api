@@ -118,6 +118,20 @@ describe('DFX Ultra PSBT', () => {
     expect(estimateVsize(2, [22, 34], P2WSH_MULTISIG_SPEND)).toBeGreaterThanOrEqual(Math.ceil(weight / 4));
   });
 
+  it('answers the combined PSBT without previous transactions, so devices can be combined one at a time', () => {
+    const unsigned = payment();
+    const byC = cosign(unsigned.psbt, c);
+    const first = combineMultisigPsbts(unsigned.storedPsbt, unsigned.txid, [byC]);
+    const answered = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(first.psbt, 'base64')));
+    for (let index = 0; index < answered.inputsLength; index++) {
+      expect(answered.getInput(index).nonWitnessUtxo).toBeUndefined();
+    }
+    expect(first.psbt.length).toBeLessThan(byC.length);
+    // The answer of the first combine and the second device's PSBT complete the payment in a second combine.
+    const second = combineMultisigPsbts(unsigned.storedPsbt, unsigned.txid, [first.psbt, cosign(unsigned.psbt, a)]);
+    expect(second).toMatchObject({ signatures: [2, 2], complete: true });
+  });
+
   it('takes the signatures of an input a device finalized', () => {
     const unsigned = payment();
     const signed = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(cosign(cosign(unsigned.psbt, b), c), 'base64')));

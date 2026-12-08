@@ -347,7 +347,13 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and do not read the `bitcoin` switch, so they
    would keep running with `bitcoin` off; so would the timer of wallet-api that removes expired prepared Bitcoin
    payments from its database (`src/bitcoin/bitcoin-send.store.ts`). Recommendation: a follow-up that starts both only
-   while `bitcoin` is on, with tests of both positions. The lookups have only the off position until their sync exists,
+   while `bitcoin` is on, with tests of both positions. Met for the routes of `ultra` (403 `WalletFeatureDisabled`,
+   `test/ultra-feature-guard.spec.ts`, `test/wallet-features.spec.ts`). Deviation: the sync service derives, scans
+   and watches every stored `wsh(` descriptor whatever `ultra` says, and
+   `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel` releases an Ultra prepared payment while `ultra` is
+   off. While it is off no descriptor can be registered, so this concerns only descriptors stored while it was on.
+   Recommendation: in the same follow-up, the sync leaves out `wsh(` descriptors and the cancel route leaves out Ultra
+   prepared payments while `ultra` is off, with tests of both positions. The lookups have only the off position until their sync exists,
    so only that position is tested.
 6. Runtime overrides may only switch further off, never on. Met for the switches of the files: there is no runtime
    override; they are read once at boot and do not change while the process runs. The Bitcoin sync of point 5 is the

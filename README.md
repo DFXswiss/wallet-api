@@ -119,7 +119,8 @@ lookups, database access, and outbound requests. `PUT /v1/wallet/addresses` chec
 session it answers 401. After the session check, the refusal comes before body validation, lookups, database access,
 and outbound requests. The `/v1/wallet/bitcoin/:blockchain/*` routes check the family first: while `bitcoin` is off
 they answer 403 even without a session or with an invalid one, and no session lookup happens. The
-`/v1/wallet/spark/*` routes do the same while `spark` is off. The JSON body parser runs before any of these checks. On every route, a JSON (`application/json`) body
+`/v1/wallet/ultra/:blockchain/*` routes do the same while `bitcoin` is off, and answer 403 `WalletFeatureDisabled`
+while the feature `ultra` is off ("DFX Ultra" below). The `/v1/wallet/spark/*` routes do the same while `spark` is off. The JSON body parser runs before any of these checks. On every route, a JSON (`application/json`) body
 that cannot be parsed is answered with 400, and one larger than 1 MB with 413 `PayloadTooLarge`. JSON is the only body
 format: there is no form parser, so a form (`application/x-www-form-urlencoded`) body, a body of any other content type,
 or one without a content type is not read and gets neither answer, whatever its size; the route sees an empty body.
@@ -127,8 +128,9 @@ The routes per family:
 
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
   `PUT /v1/wallet/addresses` with chain `bitcoin`, and every `/v1/wallet/bitcoin/:blockchain/*` route (`account`,
-  `balance-history`, `descriptor`, `fees`, `prepare`, `prepare/:prepareId/cancel`, `submit`). The Esplora and Bitcoin
-  routes belong to this family for every blockchain id (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
+  `balance-history`, `descriptor`, `fees`, `prepare`, `prepare/:prepareId/cancel`, `submit`), and every
+  `/v1/wallet/ultra/:blockchain/*` route (`descriptor`, `account`, `prepare`, `combine`, `submit`). The Esplora, Bitcoin
+  and Ultra routes belong to this family for every blockchain id (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
   the blockchain lookup, so an unknown id answers 403 rather than 404 while the family is off.
   `GET /v1/wallet/esplora/:blockchain/*` needs no session and answers only the paths in "Esplora proxy" below, from the
   database.
@@ -967,7 +969,10 @@ the session check and the body. Each one answers from the database only.
   PSBT of another transaction), 422 `SignatureInvalid` (a key outside the witness script, or a signature that does not
   verify), 410 `PrepareExpired` (expired or cancelled before it was submitted). An input offers at most 3 distinct
   signatures; a finalized input is taken only as `[empty, 1 or 2 signatures, the stored witness script]`; anything
-  else answers 400 `TransactionInvalid`.
+  else answers 400 `TransactionInvalid`. The whole body must fit the 1 MB body limit (413 `PayloadTooLarge` otherwise).
+  A device PSBT carries the previous transactions of `prepare` and can come close to that limit alone, so a client
+  combines the devices one at a time: it sends the first device's PSBT, then the `psbt` of that answer, which carries
+  no previous transactions, together with the second device's PSBT.
 - `submit` `{ preparedId, psbt }`: finalizes a PSBT with two valid signatures on every input (400 `TransactionNotSigned`
   otherwise) and queues the transaction for the broadcaster of the sync service. It answers like `POST submit` of the
   Bitcoin routes.

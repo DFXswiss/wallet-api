@@ -8,7 +8,8 @@ its payments.
 
 The feature switch `ultra` (`walletFeatures` in `src/config/environments/`, `src/config/wallet-features.ts`) is on in
 `loc` and `dev` and off in `stg` and `prd`. While it is off, every Ultra route answers 403 `WalletFeatureDisabled`
-(WalletFeatureGuard, after the bitcoin family guard and before the session). Switching it on is a configuration pull
+(WalletFeatureGuard, after the bitcoin family guard and before the session). The sync service keeps syncing Ultra
+descriptors stored while it was on (CONTRIBUTING.md, "Feature configuration", point 5). Switching it on is a configuration pull
 request of its own, on the order of a person (CONTRIBUTING.md, "Development and release workflow").
 
 ## Bitcoin (built)
@@ -47,7 +48,8 @@ request of its own, on the order of a person (CONTRIBUTING.md, "Development and 
 - **Combine.** It merges the `partialSig` entries of PSBTs of exactly the prepared unsigned transaction. It also takes
   the signatures of an input that a device finalized. Every signature is verified (BIP-143, `SIGHASH_ALL`, strict DER,
   low `s`) against the stored spent output and witness script. The answer gives the valid signatures per input and
-  `complete`.
+  `complete`. Its PSBT carries no previous transactions, so a client combines the devices one at a time and stays
+  within the 1 MB body limit (README.md, "DFX Ultra").
 - **Submit.** Two valid signatures per input are put into the witness in the order of their keys in the witness script.
   The transaction is checked against the prepared txid and queued in `btc_outgoing_transaction`. The broadcaster of the
   sync service sends it.
