@@ -18,6 +18,7 @@ import { BtcProbeTurn1798490000000 } from '../migrations/1798490000000-BtcProbeT
 import { PasskeyCeremonyBegin1798720000000 } from '../migrations/1798720000000-PasskeyCeremonyBegin';
 import { EncryptedSecret1798730000000 } from '../migrations/1798730000000-EncryptedSecret';
 import { WalletSession1798740000000 } from '../migrations/1798740000000-WalletSession';
+import { AssetRegistry1798741200000 } from '../migrations/1798741200000-AssetRegistry';
 import { DfxLink1798750000000 } from '../migrations/1798750000000-DfxLink';
 import { FiatBalance1798760000000 } from '../migrations/1798760000000-FiatBalance';
 
@@ -43,6 +44,7 @@ export const WALLET_MIGRATIONS = [
   PasskeyCeremonyBegin1798720000000,
   EncryptedSecret1798730000000,
   WalletSession1798740000000,
+  AssetRegistry1798741200000,
   DfxLink1798750000000,
   FiatBalance1798760000000,
 ];

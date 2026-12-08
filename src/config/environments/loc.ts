@@ -14,10 +14,11 @@ export const LocEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
-  // The one exception to "matches the deployed environments": fiatBalances is on here as on Develop, by the owner's
-  // order for this feature, so a local run and the test suite exercise it (CONTRIBUTING.md, "Feature configuration",
-  // point 7).
+  // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off. The one exception to
+  // "matches the deployed environments": fiatBalances is on here as on Develop, by the owner's order for this feature,
+  // so a local run and the test suite exercise it (CONTRIBUTING.md, "Feature configuration", point 7).
   walletFeatures: {
-    fiatBalances: true, // EUR and CHF balances of the linked DFX account (403 WalletFeatureDisabled while off)
+    assetList: false, // GET /v1/wallet/assets: the central registry of networks and assets
+    fiatBalances: true, // EUR and CHF balances of the linked DFX account
   },
 };

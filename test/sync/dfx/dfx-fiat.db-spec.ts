@@ -362,6 +362,55 @@ describe('fiat balances in the database', () => {
     }
   });
 
+  it('records no failure for a link deleted while it is written', async () => {
+    // A concurrent transaction deletes the link of B and holds the row until it commits: the failure sees the link,
+    // its foreign key waits for the row, then refuses it once the delete commits; nothing is recorded and nothing fails.
+    const deleter = source.createQueryRunner();
+    await deleter.startTransaction();
+    try {
+      await deleter.query(`DELETE FROM "dfx_link" WHERE "wallet_account_id" = $1`, [B]);
+      const failure = new DfxFiatStore(db).recordFailure(B, 'http-500', t('2026-12-07T10:05:00Z'));
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const [{ n }] = await source.query(
+          `SELECT count(*)::int AS "n" FROM pg_stat_activity
+           WHERE "wait_event_type" = 'Lock' AND "query" LIKE '%INSERT INTO "fiat_sync_state"%'`,
+        );
+        if (n > 0) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      await deleter.commitTransaction();
+      await expect(failure).resolves.toBeUndefined();
+    } finally {
+      if (deleter.isTransactionActive) {
+        await deleter.rollbackTransaction();
+      }
+      await deleter.release();
+    }
+    expect(
+      await source.query(`SELECT count(*)::int AS "n" FROM "fiat_sync_state" WHERE "wallet_account_id" = $1`, [B]),
+    ).toEqual([{ n: 0 }]);
+  });
+
+  it('passes on every other database error of a sync or a failure', async () => {
+    const boom = Object.assign(new Error('connection lost'), { code: '08006' });
+    const otherKey = Object.assign(new Error('other key'), { code: '23503', constraint: 'FK_other' });
+    for (const error of [boom, otherKey]) {
+      const failing: TransactionalDb = {
+        query: async () => {
+          throw error;
+        },
+        transaction: async () => {
+          throw error;
+        },
+      };
+      const store = new DfxFiatStore(failing);
+      await expect(store.save(A, balances([1n, 0n, 0n]), [], t('2026-12-07T10:05:00Z'))).rejects.toBe(error);
+      await expect(store.recordFailure(A, 'http-500', t('2026-12-07T10:05:00Z'))).rejects.toBe(error);
+    }
+  });
+
   it('values a fiat holding at available + reserved and counts a buy from the balance once', async () => {
     // 150.00 deposited; 50.00 reserved for a buy (value unchanged); 30.00 of it settled (leaves the fiat balance, the
     // crypto arrives on chain); 20.00 released. Pending sale proceeds of 5.00 are not counted.

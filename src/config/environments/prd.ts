@@ -13,8 +13,9 @@ export const PrdEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
-  // New features are off on Staging and Production until a configuration pull request switches them on.
+  // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
   walletFeatures: {
-    fiatBalances: false, // EUR and CHF balances of the linked DFX account (403 WalletFeatureDisabled while off)
+    assetList: false, // GET /v1/wallet/assets: the central registry of networks and assets
+    fiatBalances: false, // EUR and CHF balances of the linked DFX account
   },
 };

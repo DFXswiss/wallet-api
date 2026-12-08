@@ -13,8 +13,10 @@ export const DevEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
-  // A new feature is on for Develop (CONTRIBUTING.md, "Feature configuration", point 7).
+  // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off. A new feature is on
+  // for Develop (CONTRIBUTING.md, "Feature configuration", point 7).
   walletFeatures: {
-    fiatBalances: true, // EUR and CHF balances of the linked DFX account (403 WalletFeatureDisabled while off)
+    assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
+    fiatBalances: true, // EUR and CHF balances of the linked DFX account
   },
 };

@@ -1,7 +1,7 @@
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { WalletConfigModule } from '../config/config.module';
-import { FiatBalancesGuard } from './fiat-balances.guard';
+import { WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { FiatController } from './fiat.controller';
 import { FiatService } from './fiat.service';
 import { FiatStore } from './fiat.store';
@@ -13,6 +13,6 @@ import { FiatStore } from './fiat.store';
 @Module({
   imports: [AuthModule, WalletConfigModule],
   controllers: [FiatController],
-  providers: [FiatStore, FiatService, FiatBalancesGuard],
+  providers: [FiatStore, FiatService, WalletFeatureGuard],
 })
 export class FiatModule {}

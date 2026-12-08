@@ -3,8 +3,8 @@ import { Test } from '@nestjs/testing';
 import { SessionAccountService } from '../../src/auth/session-account.service';
 import { SessionGuard } from '../../src/auth/session.guard';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
+import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFeatures } from '../../src/config/wallet-features';
-import { FiatBalancesGuard } from '../../src/fiat/fiat-balances.guard';
 import { FiatController } from '../../src/fiat/fiat.controller';
 import { FiatModule } from '../../src/fiat/fiat.module';
 import { FiatStore } from '../../src/fiat/fiat.store';
@@ -19,12 +19,12 @@ async function start(enabled: boolean, store: Pick<FiatStore, 'account'>) {
   const moduleRef = await Test.createTestingModule({
     controllers: [FiatController],
     providers: [
-      { provide: WalletFeatures, useValue: new WalletFeatures({ fiatBalances: enabled }) },
+      { provide: WalletFeatures, useValue: new WalletFeatures({ assetList: false, fiatBalances: enabled }) },
       { provide: SessionAccountService, useValue: accounts },
       { provide: FiatStore, useValue: store },
       FiatService,
       SessionGuard,
-      FiatBalancesGuard,
+      WalletFeatureGuard,
     ],
   }).compile();
   const app: INestApplication = moduleRef.createNestApplication();

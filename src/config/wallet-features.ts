@@ -3,12 +3,14 @@ import type { WalletEnvironment } from './environment';
 import { ENVIRONMENT_CONFIGS } from './environments';
 
 // The features of wallet-api that are deployed switched off until they are released, one boolean switch each:
+// - `assetList`: `GET /v1/wallet/assets`, the central registry of networks and assets (README.md, "Assets").
 // - `fiatBalances`: `GET /v1/wallet/fiat`, the EUR and CHF balances of the linked DFX account, and the sync jobs that
 //   read them from the DFX API and derive their exchange rates (README.md, "Fiat balances").
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
-// stops boot. `GET /v1/wallet/config` answers every switch under `features`.
-export const WALLET_FEATURES = ['fiatBalances'] as const;
+// stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
+// (WalletFeatureGuard). `GET /v1/wallet/config` answers every switch under `features`.
+export const WALLET_FEATURES = ['assetList', 'fiatBalances'] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];
 
@@ -61,7 +63,7 @@ export class WalletFeatures {
     return this.switches[feature] === true;
   }
 
-  // Refuses a request of a feature that is off with 403 `WalletFeatureDisabled` (for `fiatBalances`: FiatBalancesGuard).
+  // Refuses a request of a feature that is off with 403 `WalletFeatureDisabled`.
   assertEnabled(feature: WalletFeature): void {
     if (!this.isEnabled(feature)) {
       throw walletError(403, 'WalletFeatureDisabled');
