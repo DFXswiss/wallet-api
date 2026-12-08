@@ -1,5 +1,6 @@
 import { HttpException } from '@nestjs/common';
 import * as btc from '@scure/btc-signer';
+import { WALLET_ERROR_CATALOG } from '../../src/common/wallet-error-catalog';
 import { randomUUID } from 'node:crypto';
 import { MAX_LIVE_PREPARES, PREPARE_RETENTION_MS, PREPARE_TTL_MS } from '../../src/bitcoin/bitcoin-limits';
 import {
@@ -20,7 +21,7 @@ import {
   storedEstimates,
 } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
-import { BitcoinSendStore, OutgoingRow } from '../../src/bitcoin/bitcoin-send.store';
+import { BitcoinSendStore, OutgoingRow, PreparedRow } from '../../src/bitcoin/bitcoin-send.store';
 import { FINAL_SEQUENCE, RBF_SEQUENCE, serializeWithoutWitness } from '../../src/bitcoin/psbt-builder';
 import { p2wpkhSighashPreimage, parseRawTransaction } from '../../src/bitcoin/raw-transaction';
 import {
@@ -394,7 +395,13 @@ describe('prepare from the database', () => {
     };
     const pending = {
       status: 409,
-      body: { statusCode: 409, code: 'AccountSyncPending', message: 'AccountSyncPending' },
+      body: {
+        statusCode: 409,
+        code: 'AccountSyncPending',
+        message: 'AccountSyncPending',
+        userMessage: WALLET_ERROR_CATALOG.AccountSyncPending.userMessage,
+        retryable: true,
+      },
     };
     for (const addresses of [[RECEIVE], [CHANGE, RECEIVE]]) {
       expect(await refusal(OTHER_ACCOUNT, addresses)).toEqual(pending);
@@ -500,9 +507,10 @@ describe('prepare from the database', () => {
       transactionHex: signedHex(second),
     });
     expect(result.body.status).toBe('queued');
+    // While it is queued the payment is unresolved: a further prepare is refused before it reads any output.
     expect(await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto()))).toEqual({
-      status: 422,
-      code: 'InsufficientFunds',
+      status: 409,
+      code: 'PaymentUnresolved',
     });
     const row = store.rowOf(second.prepareId) as OutgoingRow;
     row.status = 'broadcast';
@@ -782,15 +790,16 @@ describe('submit into the outbox', () => {
       status: 404,
       code: 'EsploraNotConfigured',
     });
-    for (const dto of [
-      { prepareId: payment.prepareId },
-      { prepareId: payment.prepareId, transactionHex, psbt: payment.psbt },
-    ]) {
-      expect(await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, dto))).toEqual({
-        status: 400,
-        code: 'SubmitPayloadInvalid',
-      });
-    }
+    // Both payloads are refused; none at all asks for the stored outcome (here: never submitted).
+    expect(
+      await walletCodeAsync(() =>
+        service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex, psbt: payment.psbt }),
+      ),
+    ).toEqual({ status: 400, code: 'SubmitPayloadInvalid' });
+    expect(await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId }))).toEqual({
+      status: 409,
+      code: 'PaymentNotSubmitted',
+    });
     expect(
       await walletCodeAsync(() =>
         service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, psbt: 'A'.repeat(1_000_004) }),
@@ -823,7 +832,126 @@ describe('submit into the outbox', () => {
       httpStatus: 200,
       body: { txid: payment.txid, prepareId: payment.prepareId, status: 'broadcast', alreadySubmitted: true },
     });
+    // By its id alone as well.
+    await expect(service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId })).resolves.toEqual({
+      httpStatus: 200,
+      body: { txid: payment.txid, prepareId: payment.prepareId, status: 'broadcast', alreadySubmitted: true },
+    });
     expect(store.outbox.size).toBe(0);
+  });
+
+  it('refuses a further payment while a queued row of an earlier prepare without id is unresolved', async () => {
+    const { service, store, payment, transactionHex } = await prepared();
+    store.onQueue = () => undefined;
+    await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex });
+    // A row whose prepare was deleted before submitted prepares were kept: it still blocks, and names no payment.
+    (store.rowOf(payment.prepareId) as OutgoingRow).prepareId = null;
+    store.fund(100_000, 'c');
+    const refusal = await service.prepare(ACCOUNT, REGTEST, prepareDto()).catch((error: HttpException) => error);
+    expect((refusal as HttpException).getResponse()).toEqual({
+      statusCode: 409,
+      code: 'PaymentUnresolved',
+      message: 'PaymentUnresolved',
+      userMessage: WALLET_ERROR_CATALOG.PaymentUnresolved.userMessage,
+      retryable: true,
+    });
+  });
+
+  it('answers the outcome by the prepare id alone, without a signed transaction', async () => {
+    const { service, store, payment, transactionHex } = await prepared();
+    store.onQueue = () => undefined;
+    expect(await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: randomUUID() }))).toEqual({
+      status: 404,
+      code: 'PrepareNotFound',
+    });
+    expect(await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId }))).toEqual({
+      status: 409,
+      code: 'PaymentNotSubmitted',
+    });
+    // That answer ended the payment: its signed transaction, arriving late, can no longer send it.
+    expect(
+      await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex })),
+    ).toEqual({ status: 410, code: 'PrepareExpired' });
+    expect(store.outbox.size).toBe(0);
+    expect(await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId }))).toEqual({
+      status: 410,
+      code: 'PrepareExpired',
+    });
+    // Its inputs are free again: the next payment spends them.
+    const next = await service.prepare(ACCOUNT, REGTEST, prepareDto());
+    expect(next.inputs).toEqual(payment.inputs);
+    await service.submit(ACCOUNT, REGTEST, { prepareId: next.prepareId, transactionHex: signedHex(next) });
+    await expect(service.submit(ACCOUNT, REGTEST, { prepareId: next.prepareId })).resolves.toMatchObject({
+      httpStatus: 202,
+      body: { status: 'queued', alreadySubmitted: true },
+    });
+    await expect(service.unresolved(ACCOUNT, REGTEST)).resolves.toMatchObject({
+      prepareId: next.prepareId,
+      status: 'queued',
+    });
+    await expect(service.unresolved(OTHER_ACCOUNT, REGTEST)).resolves.toBeNull();
+    // Another account cannot read it.
+    expect(await walletCodeAsync(() => service.submit(OTHER_ACCOUNT, REGTEST, { prepareId: next.prepareId }))).toEqual({
+      status: 404,
+      code: 'PrepareNotFound',
+    });
+    // Expired after it was submitted: still answered.
+    (store.prepared.get(next.prepareId) as { expiresAt: Date }).expiresAt = new Date(
+      Date.now() - PREPARE_RETENTION_MS * 2,
+    );
+    (store.rowOf(next.prepareId) as OutgoingRow).status = 'confirmed';
+    await expect(service.submit(ACCOUNT, REGTEST, { prepareId: next.prepareId })).resolves.toMatchObject({
+      httpStatus: 200,
+      body: { status: 'confirmed', alreadySubmitted: true },
+    });
+    await expect(service.unresolved(ACCOUNT, REGTEST)).resolves.toBeNull();
+  });
+
+  it('answers by the prepare id alone what a signed submit of the same payment queued in the meantime', async () => {
+    const { service, store, payment, transactionHex } = await prepared();
+    store.onQueue = () => undefined;
+    await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex });
+    // This lookup read no row before the signed submit queued it; under the lock it finds the payment submitted.
+    jest.spyOn(store, 'outgoingOfPrepare').mockResolvedValueOnce(undefined);
+    jest.spyOn(store, 'findPrepared').mockResolvedValueOnce({
+      ...((await store.findPrepared(payment.prepareId, ACCOUNT, REGTEST)) as PreparedRow),
+      submittedAt: null,
+    });
+    await expect(service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId })).resolves.toMatchObject({
+      httpStatus: 202,
+      body: { status: 'queued', alreadySubmitted: true },
+    });
+    expect((store.prepared.get(payment.prepareId) as { expiresAt: Date }).expiresAt.getTime()).toBeGreaterThan(
+      Date.now(),
+    );
+  });
+
+  it('answers a signed submit 404 when its prepare was swept while it waited for the lock, and queues nothing', async () => {
+    const { service, store, payment, transactionHex } = await prepared();
+    const live = await store.findPrepared(payment.prepareId, ACCOUNT, REGTEST);
+    jest.spyOn(store, 'findPrepared').mockResolvedValueOnce(live).mockResolvedValueOnce(undefined);
+    expect(
+      await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex })),
+    ).toEqual({ status: 404, code: 'PrepareNotFound' });
+    expect(store.outbox.size).toBe(0);
+  });
+
+  it('answers by the prepare id alone 410 or 404 when the payment expired or was swept before the lock', async () => {
+    const { service, store, payment } = await prepared();
+    const live = await store.findPrepared(payment.prepareId, ACCOUNT, REGTEST);
+    // Read as live, expired by the time the lock is held.
+    (store.prepared.get(payment.prepareId) as { expiresAt: Date }).expiresAt = new Date(Date.now() - 1);
+    jest.spyOn(store, 'findPrepared').mockResolvedValueOnce(live);
+    expect(await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId }))).toEqual({
+      status: 410,
+      code: 'PrepareExpired',
+    });
+    // Read, then swept before the lock.
+    jest.spyOn(store, 'findPrepared').mockResolvedValueOnce(live).mockResolvedValueOnce(undefined);
+    expect(await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId }))).toEqual({
+      status: 404,
+      code: 'PrepareNotFound',
+    });
   });
 
   it('answers the row of a parallel submit that took the lock first', async () => {
@@ -841,17 +969,18 @@ describe('submit into the outbox', () => {
     });
   });
 
-  it('answers 202 when the prepared payment vanished under the lock and nothing was queued', async () => {
+  it('answers a payment sent before the outbox existed as broadcast also when only the lock shows it submitted', async () => {
     const { service, store, payment, transactionHex } = await prepared({ timing: { waitMs: 20, pollMs: 5 } });
-    const live = await store.findPrepared(payment.prepareId, ACCOUNT, REGTEST);
-    store.prepared.delete(payment.prepareId);
-    jest.spyOn(store, 'findPrepared').mockResolvedValueOnce(live);
-    await expect(
-      service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex }),
-    ).resolves.toMatchObject({
-      httpStatus: 202,
-      body: { status: 'queued', alreadySubmitted: true },
-    });
+    const unsubmitted = await store.findPrepared(payment.prepareId, ACCOUNT, REGTEST);
+    (store.prepared.get(payment.prepareId) as { submittedAt: Date | null }).submittedAt = new Date();
+    for (const dto of [{ prepareId: payment.prepareId, transactionHex }, { prepareId: payment.prepareId }]) {
+      jest.spyOn(store, 'findPrepared').mockResolvedValueOnce(unsubmitted);
+      await expect(service.submit(ACCOUNT, REGTEST, dto)).resolves.toEqual({
+        httpStatus: 200,
+        body: { txid: payment.txid, prepareId: payment.prepareId, status: 'broadcast', alreadySubmitted: true },
+      });
+    }
+    expect(store.outbox.size).toBe(0);
   });
 
   it('queues its own row when another account’s row with the same txid failed, and answers only its own', async () => {
