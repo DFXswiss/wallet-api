@@ -1,7 +1,7 @@
-// The tests of the sync service, of the routes that read its tables, of sending through the database, and of the
-// central asset registry with the feature switches, with 100 % coverage of these modules: `npm run test:sync`. The
-// `*.db-spec.ts` tests need a Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md).
-// `npm test` runs the `*.spec.ts` tests as well, without the database.
+// The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
+// sending through the database, and of the central asset registry with the feature switches, with 100 % coverage of
+// these modules: `npm run test:sync`. The `*.db-spec.ts` tests need a Postgres database that they wipe, named by
+// SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the `*.spec.ts` tests as well, without the database.
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
@@ -23,6 +23,9 @@ module.exports = {
     '<rootDir>/test/encrypted-secret/**/*.db-spec.ts',
     // The central asset registry and the feature switches.
     '<rootDir>/test/assets/**/*.db-spec.ts',
+    // The PDF receipts of chain transactions.
+    '<rootDir>/test/receipts/**/*.spec.ts',
+    '<rootDir>/test/receipts/**/*.db-spec.ts',
     '<rootDir>/test/wallet-features.spec.ts',
     // The fiat balances of the linked DFX account (endpoint side; the sync side is in test/sync/dfx/).
     '<rootDir>/test/fiat/**/*.spec.ts',
@@ -50,6 +53,7 @@ module.exports = {
     // M-03 part B: the encrypted secrets (endpoint side).
     'src/migrations/1798730000000-EncryptedSecret.ts',
     'src/encrypted-secret/**/*.ts',
+    'src/migrations/1798750000000-PreparedPaymentUnsubmittedIndex.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
@@ -63,10 +67,13 @@ module.exports = {
     // The central asset registry and the feature switches.
     'src/assets/**/*.ts',
     'src/migrations/1798741200000-AssetRegistry.ts',
+    // The PDF receipts of chain transactions (from the database).
+    'src/receipts/**/*.ts',
+    'src/bitcoin/receipt/**/*.ts',
     'src/config/wallet-features.ts',
     'src/config/wallet-feature.guard.ts',
     // The fiat balances: the link of the DFX account, the tables, and the route.
-    'src/migrations/1798750000000-DfxLink.ts',
+    'src/migrations/1798755000000-DfxLink.ts',
     'src/migrations/1798760000000-FiatBalance.ts',
     'src/fiat/**/*.ts',
   ],

@@ -6,6 +6,7 @@ import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
 import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balance-history.service';
 import { ChainService } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore, PASSKEY_WALLET } from '../../src/bitcoin/chain/chain.store';
+import { WALLET_ERROR_CATALOG } from '../../src/common/wallet-error-catalog';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
@@ -58,7 +59,16 @@ async function refusal(run: () => Promise<unknown>): Promise<{ status: number; b
   throw new Error('Expected a refusal');
 }
 
-const PENDING = { status: 409, body: { statusCode: 409, code: 'AccountSyncPending', message: 'AccountSyncPending' } };
+const PENDING = {
+  status: 409,
+  body: {
+    statusCode: 409,
+    code: 'AccountSyncPending',
+    message: 'AccountSyncPending',
+    userMessage: WALLET_ERROR_CATALOG.AccountSyncPending.userMessage,
+    retryable: true,
+  },
+};
 
 describe('ownership of the addresses prepare spends from (Postgres, roles wallet_api and wallet_sync)', () => {
   let owner: DataSource;
@@ -403,7 +413,13 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
     expect(await refusal(probe([RECEIVE]))).toEqual(PENDING);
     expect(await refusal(probe([unclaimed]))).toEqual({
       status: 422,
-      body: { statusCode: 422, code: 'InsufficientFunds', message: 'InsufficientFunds' },
+      body: {
+        statusCode: 422,
+        code: 'InsufficientFunds',
+        message: 'InsufficientFunds',
+        userMessage: WALLET_ERROR_CATALOG.InsufficientFunds.userMessage,
+        retryable: false,
+      },
     });
   });
 

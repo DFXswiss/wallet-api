@@ -17,6 +17,7 @@ export const DevEnvironment: EnvironmentConfig = {
   // for Develop (CONTRIBUTING.md, "Feature configuration", point 7).
   walletFeatures: {
     assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
+    chainReceipts: true, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
     fiatBalances: true, // EUR and CHF balances of the linked DFX account
   },
 };

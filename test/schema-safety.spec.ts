@@ -19,7 +19,7 @@ const migrations = [
   'src/migrations/1798730000000-EncryptedSecret.ts',
   'src/migrations/1798740000000-WalletSession.ts',
   'src/migrations/1798741200000-AssetRegistry.ts',
-  'src/migrations/1798750000000-DfxLink.ts',
+  'src/migrations/1798755000000-DfxLink.ts',
   'src/migrations/1798760000000-FiatBalance.ts',
 ];
 const files = [

@@ -5,6 +5,7 @@ import { AddressesModule } from './addresses/addresses.module';
 import { AssetsModule } from './assets/assets.module';
 import { AuthModule } from './auth/auth.module';
 import { BitcoinModule } from './bitcoin/bitcoin.module';
+import { BitcoinReceiptModule } from './bitcoin/receipt/bitcoin-receipt.module';
 import { WalletConfigModule } from './config/config.module';
 import { validateEnvironment } from './config/environment';
 import { DiagnosticsModule } from './diagnostics/diagnostics.module';
@@ -67,6 +68,7 @@ import { WalletModule } from './wallet/wallet.module';
     EncryptedSecretModule,
     AssetsModule,
     FiatModule,
+    BitcoinReceiptModule,
   ],
 })
 export class AppModule {}

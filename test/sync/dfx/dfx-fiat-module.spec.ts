@@ -27,9 +27,16 @@ describe('fiat balance module of the sync service', () => {
     expect(log.entries).toEqual([]);
   });
 
+  it('reads the switch of the environment by default: off in loc, which follows Production', async () => {
+    const { ctx, log } = context({ SYNC_DFX_API_URL: 'https://api.example' });
+    const module = await dfxFiatModule()(ctx);
+    expect(module.jobs).toEqual([]);
+    expect(log.entries).toEqual([]);
+  });
+
   it('has no jobs and warns while the feature is on without the DFX API', async () => {
     const { ctx, log } = context({});
-    const module = await dfxFiatModule()(ctx);
+    const module = await dfxFiatModule({ enabled: () => true })(ctx);
     expect(module.jobs).toEqual([]);
     expect(log.entries).toEqual([
       { level: 'warn', message: 'fiat balance sync not configured: SYNC_DFX_API_URL is unset', fields: {} },
@@ -40,7 +47,9 @@ describe('fiat balance module of the sync service', () => {
     const { ctx, trigger } = context({ SYNC_DFX_API_URL: 'http://127.0.0.1:1', SYNC_DFX_FIAT_BATCH: '1' });
     const db = ctx.db as unknown as RecordingDb;
     // Two due accounts and a batch of one: the first fails at the unreachable DFX API, the second waits for the next run.
-    const module = await dfxFiatModule({ fetch: async () => Promise.reject(new Error('down')) })(ctx);
+    const module = await dfxFiatModule({ enabled: () => true, fetch: async () => Promise.reject(new Error('down')) })(
+      ctx,
+    );
     expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([
       [FIAT_BALANCES_JOB, 60_000],
       [FIAT_RATES_JOB, 60_000],

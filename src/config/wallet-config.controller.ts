@@ -18,6 +18,12 @@ class WalletFeaturesDto {
   @ApiProperty({ description: 'Central registry of networks and assets (GET /v1/wallet/assets)', example: false })
   assetList: boolean;
 
+  @ApiProperty({
+    description: 'PDF receipt of a chain transaction (GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt)',
+    example: false,
+  })
+  chainReceipts: boolean;
+
   @ApiProperty({ description: 'EUR and CHF balances of the linked DFX account (GET /v1/wallet/fiat)', example: false })
   fiatBalances: boolean;
 }

@@ -481,7 +481,7 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
 ## Fiat balances
 
 The fiat balance part (`src/sync/dfx/`) runs only while the feature `fiatBalances` of the environment is on
-(`src/config/environments/<env>.ts`: `dev` and `loc`). While it is off it has no jobs, reads none of its variables, and
+(`src/config/environments/<env>.ts`: `dev` only). While it is off it has no jobs, reads none of its variables, and
 logs nothing. While it is on without `SYNC_DFX_API_URL` it has no jobs and warns once; the route then answers
 `notSynced` for every linked account.
 
@@ -570,9 +570,10 @@ every merge (CONTRIBUTING.md).
 - `npm run test:sync` runs them together with the database tests (`*.db-spec.ts`, the proof of the grants) and
   requires 100 % coverage of `src/sync/`, `src/database/`, the sync migrations, the endpoint side of sending
   (`src/bitcoin/bitcoin-send.*`, tests in `test/send/`, as the role `wallet_api`), the database read routes
-  (`src/bitcoin/chain/`, tests in `test/chain/`), the price routes (`src/prices/`), and the central asset registry
-  with the feature switches (`src/assets/`, `src/config/wallet-features.ts`, `src/config/wallet-feature.guard.ts`, the
-  migration `1798741200000-AssetRegistry`, tests in `test/assets/` and `test/wallet-features.spec.ts`). It needs a
+  (`src/bitcoin/chain/`, tests in `test/chain/`), the price routes (`src/prices/`), the central asset registry with
+  the feature switches (`src/assets/`, `src/config/wallet-features.ts`, `src/config/wallet-feature.guard.ts`, the
+  migration `1798741200000-AssetRegistry`, tests in `test/assets/` and `test/wallet-features.spec.ts`), and the
+  receipts of chain transactions (`src/receipts/`, `src/bitcoin/receipt/`, tests in `test/receipts/`). It needs a
   Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and drop and recreate the roles
   `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a superuser:
 

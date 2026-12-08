@@ -11,8 +11,8 @@ import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles'
  * `state`: `linked`, `failing` (the DFX API refused the credential or failed; kept until the wallet links again or
  * unlinks), or `revoked` (the wallet unlinked on the DFX side; nothing is synced with it).
  */
-export class DfxLink1798750000000 implements MigrationInterface {
-  name = 'DfxLink1798750000000';
+export class DfxLink1798755000000 implements MigrationInterface {
+  name = 'DfxLink1798755000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));

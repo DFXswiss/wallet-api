@@ -287,7 +287,7 @@ describe('GET /v1/wallet/config', () => {
     expect(response.headers.get('content-type')).toContain('application/json');
     await expect(response.json()).resolves.toEqual({
       families: { bitcoin: true, spark: false, evm: false },
-      features: { assetList: false, fiatBalances: true },
+      features: { assetList: false, chainReceipts: false, fiatBalances: false },
     });
   });
 

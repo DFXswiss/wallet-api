@@ -97,7 +97,7 @@ export type RequestedAddress = { address: string; status: AddressRow['status']; 
  * submit came after the link), and that address is not the descriptor account's. The subquery's own alias (`own_owner`)
  * is used nowhere else, so it never shadows a table of the caller.
  */
-const notOwnedByOther = (watched: string) => `NOT EXISTS (
+export const notOwnedByOther = (watched: string) => `NOT EXISTS (
   SELECT 1 FROM "btc_address_owner" own_owner
   WHERE own_owner."blockchain" = ${watched}."blockchain" AND own_owner."address" = ${watched}."address"
     AND own_owner."wallet_account_id" <> $2)`;
@@ -282,6 +282,28 @@ export class ChainStore {
       requestWatchedAddresses(manager, blockchain, walletAccountId, addresses, cap),
     );
     return rows && new Set(rows.filter((row) => !row.visible).map((row) => row.address));
+  }
+
+  /**
+   * The addresses of `addresses` the wallet account sees as used, read without writing: an address of its own
+   * descriptor, or one it requested (a request that has not expired) that the sync service synced after that request
+   * (the visibility rule of `requestWatchedAddresses`), with at least one transaction. Another account's request of an
+   * address tells nothing, so the receive scan cannot learn whether someone else uses an address.
+   */
+  async visibleUsed(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<Set<string>> {
+    const rows: { address: string }[] = await this.db.query(
+      `SELECT w."address" FROM "btc_watched_address" w
+       LEFT JOIN "btc_address_request" r
+         ON r."blockchain" = w."blockchain" AND r."wallet_account_id" = $2 AND r."address" = w."address"
+       WHERE w."blockchain" = $1 AND w."address" = ANY($3::text[])
+         AND (${ownDescriptorAddress('w."address"')}
+              OR (r."address" IS NOT NULL AND NOT ${requestExpired('r', '$4', '$5')}
+                  AND w."synced_at" >= r."first_requested_at"))
+         AND EXISTS (SELECT 1 FROM "btc_address_transaction" a
+                     WHERE a."blockchain" = w."blockchain" AND a."address" = w."address")`,
+      [blockchain, walletAccountId, addresses, REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS],
+    );
+    return new Set(rows.map((row) => row.address));
   }
 
   /**

@@ -134,8 +134,9 @@ The routes per family:
 
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
   `PUT /v1/wallet/addresses` with chain `bitcoin`, and every `/v1/wallet/bitcoin/:blockchain/*` route (`account`,
-  `balance-history`, `descriptor`, `fees`, `prepare`, `prepare/:prepareId/cancel`, `submit`). The Esplora and Bitcoin
-  routes belong to this family for every blockchain id (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
+  `balance-history`, `descriptor`, `fees`, `prepare`, `prepare/:prepareId/cancel`, `submit`,
+  `transactions/:txid/receipt`). The Esplora and Bitcoin routes belong to this family for every blockchain id
+  (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
   the blockchain lookup, so an unknown id answers 403 rather than 404 while the family is off.
   `GET /v1/wallet/esplora/:blockchain/*` needs no session and answers only the paths in "Esplora proxy" below, from the
   database.
@@ -169,18 +170,21 @@ switch, another value, or an unknown feature stops boot. While a feature is off,
 `WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
 else behaves as without the feature. `GET /v1/wallet/config` lists every feature with its switch under `features`. A
 feature is on in `dev` and off in `stg` and `prd` until it is released; `loc` follows Production (CONTRIBUTING.md,
-"Feature configuration", point 7), so the tests of a feature switch it on themselves. The one exception is
-`fiatBalances`, which is on in `loc` as in `dev` by the owner's order for that feature.
+"Feature configuration", point 7), so the tests of a feature switch it on themselves.
 
-| Environment (`ENVIRONMENT`) | `assetList` | `fiatBalances` |
-| --------------------------- | ----------- | -------------- |
-| `prd`                       | `false`     | `false`        |
-| `stg`                       | `false`     | `false`        |
-| `dev`                       | `true`      | `true`         |
-| `loc`                       | `false`     | `true`         |
+| Environment (`ENVIRONMENT`) | `assetList` | `chainReceipts` | `fiatBalances` |
+| --------------------------- | ----------- | --------------- | -------------- |
+| `prd`                       | `false`     | `false`         | `false`        |
+| `stg`                       | `false`     | `false`         | `false`        |
+| `dev`                       | `true`      | `true`          | `true`         |
+| `loc`                       | `false`     | `false`         | `false`        |
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
-- `fiatBalances`: `GET /v1/wallet/fiat` and the fiat sync jobs (section "Fiat balances").
+- `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
+  transaction (section "`GET transactions/:txid/receipt`"). The route belongs to the family `bitcoin`, which it checks
+  first: while the family is off it answers 403 `WalletFamilyDisabled`.
+- `fiatBalances`: `GET /v1/wallet/fiat` and the fiat sync jobs (section "Fiat balances"). Switching it on in `stg` or
+  `prd` needs the regulatory and contractual check of customer fiat balances first.
 
 ## Assets
 
@@ -568,7 +572,12 @@ answers 503 `ChainSyncStale`. Wallet addresses must be P2WPKH on that
 network (`bc1q`, `tb1q`, `bcrt1q`); bech32 addresses are accepted in all lower or all upper case and are returned in
 lower case. All amounts are integer sats.
 
-Errors have the shape `{ statusCode, code, message }`. For the codes listed below, `message` repeats `code`. The
+Errors have the shape `{ statusCode, code, message }`. For the codes listed below, `message` repeats `code`. The codes that `account`,
+`prepare`, `prepare/:prepareId/cancel` and `submit` raise themselves are in the catalog `src/common/wallet-error-catalog.ts`; on every route that
+raises one of them the answer adds `userMessage` (a sentence meant for the user) and `retryable` (whether the same
+request can succeed when it is sent again). `BadRequest`, `PayloadTooLarge`, the session codes and
+`WalletFamilyDisabled` are not in the catalog. The life cycle of a payment is
+[docs/payment-lifecycle.md](docs/payment-lifecycle.md). The
 request body is checked in two steps. First, the JSON types: a missing required field, or a field of the wrong JSON
 type (for example a number for `amount`, a string for `historyLimit`, or a non-string entry in `addresses`), answers
 400 `BadRequest`, and `message` is then an array of validation messages. An optional field may be left out, but JSON
@@ -582,7 +591,7 @@ body and answers 400 `BadRequest` for the missing required fields.
 `account`, `fees`, and `descriptor` (step 3 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)),
 `balance-history` (step 5), and `prepare`, `prepare/:prepareId/cancel` and `submit` (step 6) answer from the database
 of this service; the sync
-service fills it and sends the transactions. They depend on no Esplora upstream.
+service fills it and sends the transactions. They depend on no Esplora upstream. So does `transactions/:txid/receipt`.
 
 ### `POST descriptor`
 
@@ -615,11 +624,22 @@ the passkey wallet; an import never reaches it, its fifth descriptor repeats a t
 
 ### `POST account`
 
-Request: `{ "addresses"?: string[1..50], "historyLimit"?: 1..100, "importId"?: string, "scriptType"?: string }`
-(default 50). Without `addresses` the account answers from the addresses of the registered descriptors (`POST
+Request: `{ "addresses"?: string[1..50], "receiveAddresses"?: string[1..50], "historyLimit"?: 1..100, "importId"?: string,
+"scriptType"?: string }` (default 50), at most one of `addresses` and `receiveAddresses` (both answer 400
+`AddressInvalid`). Without either the account answers from the addresses of the registered descriptors (`POST
 descriptor`) of one wallet: without `importId` the passkey wallet's, with `importId` only that imported seed's, and with
 `scriptType` (`wpkh`, `tr`, `sh-wpkh`, `pkh`; only with `importId`) only its descriptor of that type. Coins of different
-seeds are never answered together. `importId` and `scriptType` do not go with `addresses`. Duplicate addresses (also the same
+seeds are never answered together. `importId` and `scriptType` do not go with `addresses` or `receiveAddresses`.
+
+`receiveAddresses` are the device's BIP-84 receive addresses in derivation order from index 0. The service then runs
+the gap-limit scan: it reads which of them the account already sees as used (only addresses the account requested and
+the sync service synced after that, as below), and treats only the first `max(5, last used index + 1 + 5)` of them
+like given `addresses`; the others are not stored, not watched, and not counted. The answer is the account of those
+addresses plus `receiveIndex` (the first index after the last used one, at most the last address sent),
+`receiveAddress`, and `receiveAddressReused` (every address sent is used). `complete` stays false while an address of
+the window syncs or a used address at its end needs a wider window on the next request.
+
+Duplicate addresses (also the same
 bech32 address in upper and lower case) are merged. Given addresses the sync service does not watch yet are added
 for it. An address the wallet account asks for the first time (or again after its request expired: 30 days after
 its last request, 180 for an address with transactions) is answered as `syncing` with no balance, whether or not
@@ -674,18 +694,23 @@ fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, re
   reorg removes the block), `rejected` (the node refused it, for example because its inputs were spent elsewhere), or
   `failed` (not sent within 24 hours); `reason` is the node's reason for `rejected` and `failed`. Show a `queued` or
   `broadcast` transaction as pending until `history` has it: its inputs are reserved, and prepare does not spend them.
+- `unresolvedPayment`: the account's oldest `queued` transaction of this blockchain, in the shape of `outgoing[]`, or
+  null. While there is one, `prepare` (and `submit` of another prepared payment) answers 409 `PaymentUnresolved`. It may
+  belong to any wallet of the account (the passkey wallet or an imported seed): the refusal is account-wide, so the
+  view of every wallet names it, while `outgoing` lists the payments of the wallet the view answers.
 
 Errors:
 
-- 400 `BadRequest`: `addresses` not an array of strings (including `null`); `historyLimit` not a number (including
-  `null`); `importId` or `scriptType` not a string (including `null`).
-- 400 `AddressInvalid`: no address, more than 50, or one that is not P2WPKH on the network (including a wrong length).
+- 400 `BadRequest`: `addresses` or `receiveAddresses` not an array of strings (including `null`); `historyLimit` not a
+  number (including `null`); `importId` or `scriptType` not a string (including `null`).
+- 400 `AddressInvalid`: `addresses` or `receiveAddresses` with no address, more than 50, or one that is not P2WPKH on
+  the network (including a wrong length); both fields in one request.
 - 400 `HistoryLimitInvalid`: `historyLimit` not an integer from 1 to 100 (for example `0`, `101`, `1.5`).
 - 400 `ImportIdInvalid`: `importId` not a lower-case UUID.
 - 400 `WalletSelectorInvalid`: `scriptType` without `importId` or not one of the four types, or `importId` together
-  with `addresses`.
-- 404 `DescriptorNotRegistered`: no `addresses` and no registered descriptor of the wallet (also for an `importId` that
-  is not the account's).
+  with `addresses` or `receiveAddresses`.
+- 404 `DescriptorNotRegistered`: no `addresses`, no `receiveAddresses` and no registered descriptor of the wallet (also
+  for an `importId` that is not the account's).
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 409 `TooManyAddresses`: the addresses new to the wallet account would take it over 1000 addresses of the
   blockchain it requested within the last 30 days, or would take the requests of all accounts waiting for their first
@@ -764,6 +789,81 @@ Errors:
 - 409 `TooManyAddresses`: as for `account`.
 - 429 `BalanceHistoryRateLimited`: the account sent 10 requests in the last minute to this instance.
 - 503 `PricesNotSynced`: the price series is not in the database yet.
+
+### `GET transactions/:txid/receipt`
+
+The PDF receipt of one transaction of the wallet, for download from the transaction detail. Behind the wallet feature
+`chainReceipts` (section "Features"): while it is off the route answers 403 `WalletFeatureDisabled`. Request:
+`GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt?currency=chf|eur|usd&language=de|en|fr|it&importId=<id>`
+with the wallet session. `currency` is required; `language` is optional, English without it. `importId` is optional
+and chooses the wallet as for `account`: without it the passkey wallet, with it that imported seed (section "Imported
+seeds"); coins of different seeds are never answered together, so a payment between two wallets of the account is
+outgoing for the one and incoming for the other. Nothing else of the request is read: no other query parameter, header,
+or body reaches the receipt, and the route needs no key, seed, or password of the wallet and accepts none. `:txid` must be 64 hex digits: a WIF key, an extended key, or a mnemonic in its place
+answers 400 before anything is read; any 64-hex value is only ever looked up as a transaction id of the account, never
+read as a key.
+
+Response 200: `application/pdf`, `Content-Disposition: attachment; filename="transaction-receipt-<blockchain>-<first
+16 digits of the txid>-<language>.pdf"`, `Cache-Control: no-store`. The PDF is rendered in this process from the rows
+of the database only, read in one read-only snapshot: the transaction (`btc_transaction`), the wallet's part in it
+(`btc_address_transaction` of the wallet's addresses), the tip (`btc_chain_tip`), and the price series
+(`price_point`). It uses the PDF standard fonts only; nothing is loaded or fetched. It states:
+
+- the receipt number (`<blockchain>-<first 16 digits of the txid>-<first 8 digits of the wallet reference>`), the
+  time of issue, and the status: `Confirmed`, or `Pending (not confirmed yet)` for a transaction in the mempool;
+- the wallet reference (the first 16 hex digits of the SHA-256 of the wallet account id, for an imported seed of
+  `<wallet account id>:<importId>`, never an id), the network, the asset as the asset registry names it
+  (`Bitcoin:BTC`), the type (incoming, outgoing, or a transfer between own addresses of this wallet, as `direction` of
+  `account` with the same `importId`), and the block time: `Not in a block yet` while pending, and
+  `Block time not known yet` for a confirmed transaction whose block time is not stored yet;
+- the amounts from the wallet's point of view, in BTC with all 8 decimals: for an incoming payment what each wallet
+  address received; for an outgoing one each output to another wallet (at most 20 one by one, the rest as one line;
+  an output without an address as `OP_RETURN` or its script) and the network fee, but only when the wallet funded
+  every input (what its addresses sent is the outputs plus the fee); otherwise, or while the fee is not known, what
+  each wallet address sent and received, without recipients and fee, with a note saying so; for a transfer between own
+  addresses the amount moved and the fee; then the net change of the wallet. Each line with its fiat value in
+  `currency`;
+- the valuation: the exchange rate and the time of the price it uses: the stored price nearest to the block time from
+  the finest series of `price_point` that has one within one step of that series (10 minutes for `1d`, an hour for
+  `1w` and `1m`, a day for `1y` and `all`). Without such a price the receipt states no fiat value and says why; it never
+  estimates one. A pending transaction, a confirmed one whose block time is not known yet, and a transaction on
+  `BitcoinTestnet4` or `BitcoinRegtest` (no market value) get no fiat value either, each with its reason. The rate is
+  the stored price rounded half up to cents, and fiat values are the amounts times exactly that rate, rounded half up
+  to cents;
+- the chain transaction: its id, block, block hash, and confirmations.
+
+The transaction must be one of the chosen wallet's addresses on that blockchain: an address of one of the wallet's
+registered descriptors (of the passkey wallet, or with `importId` of that imported seed), or, for the passkey wallet
+only, an address the account asked for (`account`, `balance-history`, `prepare`) whose request has not expired and
+that the sync service synced after the account's first request of it; in either case not an address another account
+owns (`btc_address_owner`). Any other transaction, also one of another wallet of the account or of another account,
+answers 404 `TransactionNotFound`, the same as a transaction the database does not hold and as an `importId` of no
+import of the account.
+
+Each wallet account may ask for 10 receipts per minute (a sliding window in the memory of each running instance); the
+next request answers 429 `ReceiptRateLimited` before anything is checked or read. Every request that passes the
+session check uses the budget, also one that is then refused.
+
+The checks run in this order: family (403 `WalletFamilyDisabled`), feature (403 `WalletFeatureDisabled`), session
+(401), the per-account budget, blockchain, `txid`, `currency`, `language`, `importId`; then the database.
+
+Errors:
+
+- 400 `TxidInvalid`: `:txid` is not 64 hex digits.
+- 400 `CurrencyInvalid`: `currency` missing, given twice, or not exactly `chf`, `eur`, or `usd`.
+- 400 `LanguageInvalid`: `language` given twice or not exactly `de`, `en`, `fr`, or `it`.
+- 400 `ImportIdInvalid`: `importId` given twice or not a lower-case UUID.
+- 403 `WalletFeatureDisabled`: the feature `chainReceipts` is off in this environment.
+- 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
+- 404 `TransactionNotFound`: no transaction of the chosen wallet with this id on this blockchain.
+- 409 `TransactionDropped`: the transaction left the mempool without a block; there is nothing to give a receipt for.
+- 429 `ReceiptRateLimited`: the account asked for 10 receipts in the last minute to this instance.
+- 503 `PricesNotSynced`: on `Bitcoin`, for a confirmed transaction with a known block time, no price of `currency` is
+  in the database yet (a pending transaction needs none).
+
+The document model and the renderer (`src/receipts/`) do not depend on the kind of transaction: a receipt of another
+kind (a buy, a sell, a swap, a fiat deposit, a bank payout) builds a `ReceiptDocument` from its own rows and renders it
+with `renderReceiptPdf`; see [docs/receipts.md](docs/receipts.md).
 
 ### `GET fees`
 
@@ -925,6 +1025,8 @@ Errors:
 - 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet or the wallet account may not
   spend from it (see above; prepare no longer answers 403 `AddressNotOwned`), or a stored previous transaction does
   not match its output.
+- 409 `PaymentUnresolved` (with `Retry-After` and `prepareId`): the account has a `queued` payment on this blockchain
+  (`unresolvedPayment` of `account`); its outcome is not known yet. Checked under the spend lock.
 - 409 `TooManyAddresses`: as for `account` (prepare asks the sync service to watch its addresses as well).
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`, `PsbtTooLarge` (the
@@ -941,8 +1043,15 @@ Errors:
 
 ### `POST submit`
 
-Request: `{ "prepareId": uuid }` and exactly one of `transactionHex` (the signed transaction) and `psbt` (the signed
+Request: `{ "prepareId": uuid }` and at most one of `transactionHex` (the signed transaction) and `psbt` (the signed
 PSBT in base64, finalized or not; this service finalizes it, which needs no key).
+
+Without either, submit answers the stored outcome of the prepared payment, for a client that lost the answer or the
+signed transaction (a reload, a new login): the answers of a repeated submit below, or 409 `PaymentNotSubmitted` when
+this service never received its signed transaction, 410 `PrepareExpired` when it expired so, 404 `PrepareNotFound`
+when there is no such payment. `PaymentNotSubmitted` is answered under the spend lock and ends the prepared payment
+(`expires_at` = now), so it stays true: a signed submit of it that arrives later answers 410 and sends nothing, and its
+inputs are free again.
 
 The signed transaction must have the prepared `txid`. P2WPKH signatures sit in the witness, which the txid does not
 cover, so the txid is equal exactly when the transaction spends the prepared inputs to the prepared outputs with the
@@ -973,15 +1082,19 @@ or a rejected or failed earlier one) neither answers it nor keeps it from being 
 incomplete witness answers 400 `TransactionNotSigned`, and one with an invalid signature 422 `SignatureInvalid`, never
 `alreadySubmitted: true`.
 
-Prepared payments are deleted once they expired more than 24 hours ago. The delete runs in every prepare and once an
-hour in each running instance, so a payment is gone at the latest about 25 hours after it expired even without further
-requests. After that, its `prepareId` answers 404 `PrepareNotFound`; its transaction stays in `outgoing`.
+While the account has a `queued` payment of this blockchain other than this one, submit answers 409
+`PaymentUnresolved` (with `prepareId` of the queued one) and queues nothing; the check runs under the spend lock.
+
+Unsubmitted prepared payments are deleted once they expired more than 24 hours ago. The delete runs in every prepare
+and once an hour in each running instance, so such a payment is gone at the latest about 25 hours after it expired even
+without further requests; after that, its `prepareId` answers 404 `PrepareNotFound`. A submitted prepared payment is
+kept, so its outcome is answered by its `prepareId` at any time.
 
 Errors:
 
 - 400 `BadRequest`: `prepareId` missing or not a string; `transactionHex` or `psbt` present but not a string
   (including `null`).
-- 400 `SubmitPayloadInvalid`: none or both of `transactionHex` and `psbt`.
+- 400 `SubmitPayloadInvalid`: both `transactionHex` and `psbt`.
 - 400 `TransactionInvalid`: the hex or PSBT cannot be decoded, is too large (`transactionHex` over 800,000
   characters, `psbt` over 1,000,000 characters, or a transaction over 400,000 bytes), or is no valid transaction.
 - 400 `TransactionNotSigned`: an input is no complete P2WPKH spend of the prepared input (no witness, a witness not of
@@ -989,6 +1102,8 @@ Errors:
   prepared input's address), also on a repeat after a successful submit; or the PSBT cannot be finalized.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id.
+- 409 `PaymentNotSubmitted`: without a signed transaction, for a payment whose signed transaction never arrived.
+- 409 `PaymentUnresolved` (with `Retry-After` and `prepareId`): another payment of the account is `queued`.
 - 410 `PrepareExpired`: the prepared payment expired before it was submitted.
 - 413 `PayloadTooLarge`: JSON request body larger than 1 MB.
 - 422 `TransactionMismatch`: the transaction's txid differs from the prepared one.
@@ -997,6 +1112,11 @@ Errors:
   with another sighash type), also on a repeat after a successful submit. Nothing is queued and the inputs stay
   reserved only by the prepared payment.
 - 422 `BroadcastRejected`, 502 `BroadcastFailed`: see above.
+- 429 `SubmitRateLimited`: the account sent 30 submits in the last minute to this instance (with or without a signed
+  transaction, repeats and refused ones included). The budget applies after the guards and the type check of the body
+  and before any database read, and is kept in the memory of each running instance: a submit may wait for the spend
+  lock of its blockchain, which the prepares and submits of every account share. Nothing was queued by the refused
+  request; a payment queued earlier is unaffected.
 - 503 `SpendLockBusy` (with `Retry-After: 5`): the spend lock of the blockchain was not free within 5 seconds; nothing
   was queued.
 
@@ -1016,6 +1136,8 @@ Errors:
 - 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id.
 - 409 `PrepareAlreadySubmitted`: the payment was submitted; a submitted payment is never released.
 - 503 `SpendLockBusy` (with `Retry-After: 5`): the locks were not free within 5 seconds; nothing was released.
+
+These codes are in the catalog: the answers add `userMessage` and `retryable`, as on prepare and submit.
 
 ## Spark addresses
 
@@ -1127,7 +1249,10 @@ The EUR and CHF balances of the DFX account a wallet linked, behind the feature 
 | `prd`                       | `false`        |
 | `stg`                       | `false`        |
 | `dev`                       | `true`         |
-| `loc`                       | `true`         |
+| `loc`                       | `false`        |
+
+`loc` follows Production (section "Features"); the tests of the feature switch it on themselves. Switching it on in
+`stg` or `prd` needs the regulatory and contractual check of customer fiat balances first.
 
 While it is off, `GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` before the session check (as every switched-off
 feature), and the sync service has no fiat jobs and logs nothing about them.

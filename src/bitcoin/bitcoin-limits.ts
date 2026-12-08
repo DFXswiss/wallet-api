@@ -1,6 +1,14 @@
 /** Addresses per account or prepare request (receive and change together). */
 export const MAX_WALLET_ADDRESSES = 50;
 
+/**
+ * Gap limit of the receive scan of `POST account` with `receiveAddresses`: the service watches the receive addresses up
+ * to this many unused ones after the last used one (at least this many), as the passkey app's own loop did
+ * (`ADDRESS_GAP`). The app shows only the first unused address and pays its change there, so its used addresses form a
+ * prefix; the gap covers a few addresses used out of order (the same seed in another wallet).
+ */
+export const RECEIVE_ADDRESS_GAP = 5;
+
 /** Shortest and longest Bitcoin address string accepted before decoding. */
 export const MIN_ADDRESS_LENGTH = 14;
 export const MAX_ADDRESS_LENGTH = 90;
@@ -9,9 +17,10 @@ export const MAX_ADDRESS_LENGTH = 90;
 export const PREPARE_TTL_MS = 10 * 60 * 1000;
 
 /**
- * Prepared payments are deleted once they expired this long ago; a repeat submit within that window is answered.
- * The delete runs in every prepare, before every submit lookup, and every {@link PREPARE_SWEEP_INTERVAL_MS} in each
- * running instance (BitcoinPaymentStore).
+ * Unsubmitted prepared payments are deleted once they expired this long ago; until then a submit of one answers 410
+ * `PrepareExpired`, afterwards 404 `PrepareNotFound`. A submitted one is kept, so its outcome is answered at any time.
+ * The delete runs in every prepare and every {@link PREPARE_SWEEP_INTERVAL_MS} in each running instance
+ * (BitcoinSendStore).
  */
 export const PREPARE_RETENTION_MS = 24 * 60 * 60 * 1000;
 
@@ -139,3 +148,15 @@ export const PREPARE_REQUESTS_PER_WINDOW = 10;
 export const PREPARE_WINDOW_MS = 60 * 1000;
 /** Accounts tracked by the prepare limiter of one instance; the least recently used one is dropped beyond. */
 export const PREPARE_LIMITER_MAX_ACCOUNTS = 100_000;
+
+/**
+ * `submit` requests per wallet account and minute, in each running instance. A submit of a payment that is not queued
+ * yet (with the signed transaction, or by its `prepareId` alone) waits for the spend lock of its blockchain, which
+ * every prepare and submit of every account needs, so one account must not be able to ask for it without a bound. A
+ * client sends at most a few submits per payment (the wallet package tries a signed payment six times), so 30 leaves
+ * room for several payments and their repeats.
+ */
+export const SUBMIT_REQUESTS_PER_WINDOW = 30;
+export const SUBMIT_WINDOW_MS = 60 * 1000;
+/** Accounts tracked by the submit limiter of one instance; the least recently used one is dropped beyond. */
+export const SUBMIT_LIMITER_MAX_ACCOUNTS = 100_000;

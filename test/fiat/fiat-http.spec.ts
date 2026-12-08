@@ -9,6 +9,7 @@ import { FiatController } from '../../src/fiat/fiat.controller';
 import { FiatModule } from '../../src/fiat/fiat.module';
 import { FiatStore } from '../../src/fiat/fiat.store';
 import { FiatService, answer } from '../../src/fiat/fiat.service';
+import { featuresWith } from '../wallet-features.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000f1';
 const NOW = Date.UTC(2026, 11, 8, 12, 0, 0);
@@ -19,7 +20,7 @@ async function start(enabled: boolean, store: Pick<FiatStore, 'account'>) {
   const moduleRef = await Test.createTestingModule({
     controllers: [FiatController],
     providers: [
-      { provide: WalletFeatures, useValue: new WalletFeatures({ assetList: false, fiatBalances: enabled }) },
+      { provide: WalletFeatures, useValue: featuresWith({ fiatBalances: enabled }) },
       { provide: SessionAccountService, useValue: accounts },
       { provide: FiatStore, useValue: store },
       FiatService,
