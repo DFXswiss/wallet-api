@@ -104,9 +104,10 @@ The time limits keep every run of a pull request or a push, waiting included, un
 - `main-pr-status.yml`: 3 minutes. Its runs share one concurrency group, so a run waits at most 3 minutes for the one
   before it and ends within 6 minutes; signal and status end within 7 minutes after GitHub starts the signal run. Its
   sweep every 10 minutes is no pull request or push run and has the same 3-minute limit.
-- `a38-guard.yml`: 4 minutes for a pull request event, a comment or a finished CI run, so an event that waits for the
-  run of the same head still ends within 8 minutes. The scheduled sweep of all open pull requests may take 45 minutes;
-  it is no pull request or push run.
+- `a38-guard.yml`: 4 minutes for a pull request event, a comment or a finished CI run; the runs of one pull request
+  share one concurrency group, so a run that waits for the run of the same pull request before it still ends within 8
+  minutes. The sweep of all open pull requests (schedule, or manual dispatch with `all_open`) may take 45 minutes; it
+  is no pull request or push run.
 - `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml`: build 5 minutes, then promote 2 minutes. Promote
   queues behind the promote of the same tag, so build, wait and promote end within 9 minutes.
 - `staging-from-main.yml` and `auto-release-pr.yaml` queue behind their own previous run: 4 minutes each, so wait and
@@ -168,9 +169,9 @@ and no check run of a required name the merge stays blocked.
 
 One-time step at the release of this setup: the default branch is `main`, and GitHub runs a `workflow_run` workflow,
 `issue_comment` and `schedule` only from the default branch. So `main-pr-status.yml` and the guard's trigger on
-"a38 pr event" take effect only once the change is released to `main`. Until then the guard of `main` runs: it asks for
-the runner `[self-hosted, dfxci-bot]`, which no longer serves this repository, so its runs for comments, the schedule,
-manual dispatch and finished runs of Wallet API CI wait in the queue and none of them runs, and its old
+"a38 pr event" take effect only once the change is released to `main`. Until then the guard of `main` does not run at
+all: it asks for the runner `[self-hosted, dfxci-bot]`, which no longer serves this repository, so its runs for
+comments, the schedule, manual dispatch and finished runs of Wallet API CI wait in the queue, and its old
 `pull_request_target` trigger fails at start. The old checks "Release PR from the bot" and "Main only from develop" on
 `main` fail at start as well. This holds for every later change of `a38-guard.yml` too: a change on `develop` does
 nothing until the next release reaches `main`. The release pull request that carries the change can
