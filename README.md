@@ -34,19 +34,24 @@ The device holds the seed, derives an address from that seed, signs the WebAuthn
 payment. It returns the signed payment. For Bitcoin and EVM, submitting that payment belongs in this service.
 
 Spark is merged and switched off by configuration. This service does not read `WALLET_BREEZ_API_KEY`, and the seed
-never reaches this process. Spark is completed rule-conforming: the device signs, but its network traffic (preparing,
+never reaches this process (the one exception: an imported seed as device-made ciphertext, section "Imported seeds").
+Spark is completed rule-conforming: the device signs, but its network traffic (preparing,
 submitting, balance, history) runs through this service and the sync service, not from the device to the Spark
 operators or to Breez. This service may store the Spark address and return destination checks and prices from its
 database. LNURL and Lightning-address lookups go through this service, which answers from its database; only the sync
 service contacts the LNURL servers (until step 7b of the plan they are switched off, 403 `LookupDisabled`). The payment after that lookup follows the Bitcoin rule or the Spark rule above.
 
 Wallet API is the public, non-custodial wallet HTTP API. It stores passkey credentials, one-time WebAuthn challenges,
-wallet addresses, diagnostics, and prepared Bitcoin payments (unsigned PSBT, inputs with their wallet addresses,
-outputs, amount, fee, txid) in a Postgres database owned by this service. A wallet session issued by this API is a
+wallet addresses, diagnostics, prepared Bitcoin payments (unsigned PSBT, inputs with their wallet addresses,
+outputs, amount, fee, txid), and imported seeds encrypted on the device (ciphertexts and wrapped keys only, section
+"Imported seeds") in a Postgres database owned by this service. With imported seeds one wallet account holds the
+descriptors and addresses of several seeds, kept apart per import. A wallet session issued by this API is a
 session for Wallet API only; it is not a customer session or a token for any other service.
 
 The seed and the passkey private key never reach this process. Registration stores the COSE public key, the WebAuthn
-credential id, the user handle, backup eligibility, the backup flag, the AAGUID, and the transports.
+credential id, the user handle, backup eligibility, the backup flag, the AAGUID, and the transports. The only seed this
+service stores is an imported seed as ciphertext made on the device; it never holds the key to it and contains no code
+that could decrypt it (section "Imported seeds").
 
 Buy, sell, KYC, swaps, banking, and related customer account flows are outside this repository. There are no claim,
 link, or account-merge endpoints.
@@ -455,7 +460,8 @@ ones set here. Moving CORS to the forwarding host would need a change in both re
 
 This service prepares Bitcoin payments; the device signs them. The device derives its BIP-84 addresses (P2WPKH), sends
 them with each request, signs the returned PSBT with the key of each input's address, and returns the signed payment.
-Seeds and private keys never reach this service.
+Seeds and private keys never reach this service; the one exception is an imported seed, stored only as device-made
+ciphertext (section "Imported seeds").
 
 Every route is `/v1/wallet/bitcoin/:blockchain/...` and belongs to the `bitcoin` wallet family: while it is off, after the
 JSON body parser (a JSON body that cannot be parsed answers 400, one over 1 MB answers 413 `PayloadTooLarge`;
@@ -484,7 +490,8 @@ service fills it and sends the transactions. They depend on no Esplora upstream.
 
 ### `POST descriptor`
 
-Request: `{ "descriptor": string }`, the wallet's public BIP-84 account descriptor for receive and change:
+Request: `{ "descriptor": string, "importId"?: string }`. Without `importId` it is the passkey wallet's public BIP-84
+account descriptor for receive and change (with `importId` see the paragraph on imported seeds below):
 `wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)` (`tpub` on testnet and regtest), checksum optional and checked
 when given. The origin is required and is the BIP-84 account path of the network (coin type 0 on `Bitcoin`, 1 on
 `BitcoinTestnet4` and `BitcoinRegtest`), and the key is at its depth (3). Never a private key. Response 201:
@@ -494,14 +501,29 @@ service derives the addresses and keeps 20 unused ones after the last used one p
 by the chain code and public key of its account key: registering the same key again, also with another origin or with
 the key encoded with another parent fingerprint or child number, answers its registration.
 
-Errors: 400 `BadRequest` (no string), 400 `DescriptorInvalid`, 404 `EsploraNotConfigured`, 409
-`DescriptorRegisteredElsewhere` (another wallet account registered it), 409 `TooManyDescriptors` (5 per account and
-blockchain).
+An imported seed (section "Imported seeds") registers its descriptors with `"importId"`: the id of one of the account's
+imported seeds. Its descriptors may also be `tr([fingerprint/86h/coin h/account h]xpub/<0;1>/*)` (BIP-86, P2TR key path),
+`sh(wpkh([fingerprint/49h/coin h/account h]xpub/<0;1>/*))` (BIP-49, P2SH-P2WPKH), and
+`pkh([fingerprint/44h/coin h/account h]xpub/<0;1>/*)` (BIP-44, P2PKH), with the same rules for origin, depth, and
+checksum; at most one of each type, 4 per import. Without `importId` only the BIP-84 form is accepted (the passkey
+wallet). The sync service derives and watches the addresses of every type with the same gap limit. Deleting the import
+deletes its descriptors and their watched addresses; the sync service ends their Electrum subscriptions within an hour
+(not after a timeout of its run or while it resubscribes; a notification meanwhile finds no row and books nothing).
+
+Errors: 400 `BadRequest` (no string), 400 `DescriptorInvalid`, 400 `ImportIdInvalid` (`importId` not a lower-case UUID),
+404 `EsploraNotConfigured`, 404 `ImportedSeedNotFound` (no imported seed of this account with that id), 409
+`DescriptorRegisteredElsewhere` (another wallet account registered it), 409 `DescriptorRegisteredInAccount` (the same
+account key is already a wallet of this account: the passkey wallet or another import), 409 `DescriptorTypeRegistered`
+(the import has a descriptor of this script type already), 409 `TooManyDescriptors` (5 per account and blockchain for
+the passkey wallet; an import never reaches it, its fifth descriptor repeats a type).
 
 ### `POST account`
 
-Request: `{ "addresses"?: string[1..50], "historyLimit"?: 1..100 }` (default 50). Without `addresses` the account
-answers from the addresses of the registered descriptors (`POST descriptor`). Duplicate addresses (also the same
+Request: `{ "addresses"?: string[1..50], "historyLimit"?: 1..100, "importId"?: string, "scriptType"?: string }`
+(default 50). Without `addresses` the account answers from the addresses of the registered descriptors (`POST
+descriptor`) of one wallet: without `importId` the passkey wallet's, with `importId` only that imported seed's, and with
+`scriptType` (`wpkh`, `tr`, `sh-wpkh`, `pkh`; only with `importId`) only its descriptor of that type. Coins of different
+seeds are never answered together. `importId` and `scriptType` do not go with `addresses`. Duplicate addresses (also the same
 bech32 address in upper and lower case) are merged. Given addresses the sync service does not watch yet are added
 for it. An address the wallet account asks for the first time (or again after its request expired: 30 days after
 its last request, 180 for an address with transactions) is answered as `syncing` with no balance, whether or not
@@ -547,8 +569,10 @@ read-only snapshot of the database, so balances, outputs, history, and tip are o
 - `tipHeight` (the tip of the chain index), `historyLimit`, and `historyComplete`. History is bounded, not paginated:
   the newest `historyLimit` transactions of the addresses are read. `historyComplete` is `false` when older
   transactions exist.
-- `outgoing[]`: the wallet account's submitted transactions of this blockchain (from the database), those not final
-  yet and those that became final in the last 7 days, newest first, at most 50: `{ txid, prepareId, status, amount,
+- `outgoing[]`: the submitted transactions of this blockchain (from the database) of the wallet the view answers
+  (with `importId` those of that imported seed, otherwise those of the passkey wallet; the wallet is recorded when the
+  transaction is queued and stays when the import is deleted once its payments are final),
+  those not final yet and those that became final in the last 7 days, newest first, at most 50: `{ txid, prepareId, status, amount,
 fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, reason }`. `status` is `queued` (the
   sync service has not sent it yet), `broadcast` (the node took it), `confirmed` (in a block; back to `broadcast` if a
   reorg removes the block), `rejected` (the node refused it, for example because its inputs were spent elsewhere), or
@@ -558,10 +582,14 @@ fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, re
 Errors:
 
 - 400 `BadRequest`: `addresses` not an array of strings (including `null`); `historyLimit` not a number (including
-  `null`).
+  `null`); `importId` or `scriptType` not a string (including `null`).
 - 400 `AddressInvalid`: no address, more than 50, or one that is not P2WPKH on the network (including a wrong length).
 - 400 `HistoryLimitInvalid`: `historyLimit` not an integer from 1 to 100 (for example `0`, `101`, `1.5`).
-- 404 `DescriptorNotRegistered`: no `addresses` and no registered descriptor.
+- 400 `ImportIdInvalid`: `importId` not a lower-case UUID.
+- 400 `WalletSelectorInvalid`: `scriptType` without `importId` or not one of the four types, or `importId` together
+  with `addresses`.
+- 404 `DescriptorNotRegistered`: no `addresses` and no registered descriptor of the wallet (also for an `importId` that
+  is not the account's).
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 409 `TooManyAddresses`: the addresses new to the wallet account would take it over 1000 addresses of the
   blockchain it requested within the last 30 days, or would take the requests of all accounts waiting for their first
@@ -573,10 +601,11 @@ Errors:
 ### `POST balance-history`
 
 The total balance of the wallet over time, valued in fiat, for the wallet chart. Request:
-`{ "addresses"?: string[1..50], "currency": "chf" | "eur" | "usd", "period": "1d" | "1w" | "1m" | "1y" | "all" }`.
+`{ "addresses"?: string[1..50], "importId"?: string, "scriptType"?: "wpkh" | "tr" | "sh-wpkh" | "pkh", "currency": "chf" | "eur" | "usd", "period": "1d" | "1w" | "1m" | "1y" | "all" }`.
 `addresses` follows the rules of `account` (P2WPKH on the network, duplicates merged); without `addresses` the
-history is of the addresses of the registered descriptors (`POST descriptor`). Given addresses the sync service does
-not watch yet are added for it, as in `account`. Response 200:
+history is of the addresses of the registered descriptors (`POST descriptor`) of one wallet, chosen with `importId` and
+`scriptType` as in `account`. Given addresses the sync service does not watch yet are added for it, as in `account`.
+Response 200:
 
 ```json
 {
@@ -621,18 +650,20 @@ with several instances an account can get up to 10 per minute from each, and it 
 request that passes the session check and the JSON type check uses the budget, also one that is then refused with 400
 or 404.
 
-The checks run in this order: the per-account budget, blockchain, `addresses`, `currency`, `period`; then the
+The checks run in this order: the per-account budget, blockchain, `importId` and `scriptType`, `addresses`, `currency`,
+`period`; then the
 database: the registered descriptors when no `addresses` are given, the stored price series. A failure answers an
 error and no points.
 
 Errors:
 
 - 400 `BadRequest`: `addresses` not an array of strings (including `null`); `currency` or `period` missing or not a
-  string (including `null`).
+  string (including `null`); `importId` or `scriptType` not a string (including `null`).
 - 400 `AddressInvalid`: as for `account`.
 - 400 `CurrencyInvalid`: `currency` is not exactly `chf`, `eur`, or `usd`.
 - 400 `PeriodInvalid`: `period` is not exactly `1d`, `1w`, `1m`, `1y`, or `all`.
-- 404 `DescriptorNotRegistered`: no `addresses` and no registered descriptor.
+- 400 `ImportIdInvalid`, 400 `WalletSelectorInvalid`: as for `account`.
+- 404 `DescriptorNotRegistered`: no `addresses` and no registered descriptor of the wallet.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 409 `TooManyAddresses`: as for `account`.
 - 429 `BalanceHistoryRateLimited`: the account sent 10 requests in the last minute to this instance.
@@ -790,6 +821,10 @@ Errors:
 - 400 `FeeRateChoiceInvalid`: none or both of `feeRate` and `feeRateSatPerVb`, a `feeRate` other than `fast`,
   `normal`, `slow` (for example `"instant"`), or a `feeRateSatPerVb` that is not an integer from 1 to 1000 (for
   example `0`, `1001`, `1.5`).
+- 400 `AddressesOfSeveralWallets`: `addresses` belong to more than one wallet of the account (the passkey wallet and
+  an imported seed, or two imported seeds; an address derived from a descriptor of an imported seed of this account
+  belongs to that import, any other to the passkey wallet, also one another account's descriptor derives). A payment
+  spends one wallet; its outgoing row records which.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet or the wallet account may not
   spend from it (see above; prepare no longer answers 403 `AddressNotOwned`), or a stored previous transaction does
@@ -888,6 +923,85 @@ A valid address is stored only with a proof that the device holds its identity k
 challenge with purpose `address` (section 9 of [docs/spark-spike.md](docs/spark-spike.md)); without them the route
 answers 400 `SparkIdentityProofRequired`, with a proof that does not hold 403 `SparkIdentityProofInvalid`. Every
 request takes its challenge, also a refused one.
+
+## Imported seeds
+
+A user can add existing BIP-39 seeds (recovery words of other wallets) to the passkey wallet as further wallets
+(measure M-03 part B of DFXswiss/intern `docs/systems/wallet/abgleich-endanwender-wallet-2026-12-04/massnahmen.md`;
+decision of the product owner of 2026-12-04, rule change approved by the owner on 2026-12-07: "alles vollständig und
+professionell umsetzen"). The rule is CONTRIBUTING.md, section "Imported seeds: device-encrypted ciphertext only":
+seeds and private keys never reach this service; the one exception is an imported seed, stored only as ciphertext made
+on the device, never in plaintext and never with its key, and nothing in this service can decrypt it.
+
+How the device encrypts (DFXswiss/packages, `@dfx.swiss/wallet`): the words, an optional BIP-39 passphrase, and the
+name of the import are encrypted with AES-256-GCM under a random 256-bit data key (`payload`); the data key is wrapped
+with AES-256-GCM once per key slot (`slots`). A `passkey-prf` slot's key is derived on the device with HKDF-SHA-256
+from the PRF output of one passkey of the account, with a PRF input of its own (not the one the passkey wallet derives
+its seed from). The associated data binds the format version, the purpose, the wallet account, the import id, and for a
+slot its id, kind, and passkey. The
+device chooses the import id and the slot ids (lower-case UUIDs) before it encrypts. This service never sees a word, a
+passphrase, a name, a PRF output, a data key, or a slot key; after the loss of every passkey of the account nothing can
+open the stored imports, and the user adds the words again (no account recovery, decision E-33).
+
+The storage is generic (`encrypted_secret` with a `purpose`, `encrypted_secret_slot`), so the separate project for
+passkeys without PRF can use it with the reserved slot kind `passphrase`; until that project enables it, the routes
+answer that kind with 400 `SlotKindNotSupported`.
+
+Every route requires a wallet session and reads and writes only the database of this service. Binary fields are
+base64url without padding.
+
+- `GET /v1/wallet/imported-seeds`: `{ items: [{ id, createdAt, updatedAt, payload, slots }] }`, oldest first.
+  `payload` is `{ v: 1, alg: "A256GCM", nonce, ciphertext }`; each slot `{ v: 1, id, kind, credentialId, kdf, nonce,
+wrappedKey, createdAt }`, `credentialId` the WebAuthn credential id of its passkey.
+- `POST /v1/wallet/imported-seeds`: `{ id, payload, slots: [{ v: 1, id, kind: "passkey-prf", credentialId, nonce,
+wrappedKey }] }`, 1 to 10 slots with distinct ids and passkeys. Answers 201 with the stored import.
+- `POST /v1/wallet/imported-seeds/:id/slots`: one more slot (for example for another passkey of the account). 201 with
+  the slot.
+- `POST /v1/wallet/imported-seeds/:id/delete`: 204. Deletes the import, its slots, and its descriptors with their
+  watched addresses (and so their outputs and history rows). An address another account had asked for before the
+  import's descriptor covered it is watched again once that account asks for it again. A descriptor deleted while the
+  sync service derives its addresses makes one round of the sync fail on the foreign key; the next round goes on.
+  Refused with 409 `ImportedSeedPaymentPending` while a payment of the import is live (prepared, not submitted and
+  not expired, or submitted and still `queued` or `broadcast`): its status follows the import's watched addresses.
+  The delete takes the account's lock that prepare and submit take as well, so no payment of the import is prepared
+  or queued meanwhile; submit judges its prepare live by the time it holds the locks.
+- `POST /v1/wallet/imported-seeds/:id/slots/:slotId/delete`: 204. The last slot of an import cannot be deleted (delete
+  the import).
+
+Deletes are `POST` routes, because CORS allows no `DELETE`. Limits: `nonce` exactly 12 bytes, `ciphertext` 32 to 4096
+bytes, `wrappedKey` exactly 48 bytes, `credentialId` at most 1366 characters (1024 bytes), at most 10 slots per import,
+at most 20 imports per wallet account (counted under an advisory lock of the account, so parallel requests cannot pass it).
+Each wallet account may send 30 writes and 120 lists per hour to one instance (a sliding window in its memory); the next
+one answers 429 `ImportedSeedRateLimited` with `Retry-After` (seconds until the oldest counted request leaves the
+window), before any database access. When a passkey is revoked, its slots are deleted in the same transaction; an import
+that loses its last slot stays stored but cannot be opened (the app warns before). Deleting the wallet account deletes
+everything.
+
+Errors:
+
+- 400 `BadRequest`: a top-level field of the wrong JSON type (including `null`): `id`, `payload` (not an object),
+  `slots` (not an array), and the fields of the body of the slot route.
+- 400 `EncryptedSecretInvalid`: an id that is not a lower-case UUID, another version or algorithm, a size outside the
+  limits, a field that is not canonical base64url, no slot, more than 10, two slots with the same id or passkey, a
+  `kdf` on a `passkey-prf` slot, or a field inside `payload` or `slots[]` of the wrong type (including `null`).
+- 400 `SlotKindNotSupported`: a `passphrase` slot.
+- 400 `CredentialNotOwned`: a slot's passkey is not an active (not revoked) passkey of this account.
+- 404 `ImportedSeedNotFound`: no import of this account with that id (also another account's id).
+- 404 `SlotNotFound`: no slot with that id in the import.
+- 409 `EncryptedSecretIdTaken`: the import id or a slot id exists already (in any account); nothing is overwritten.
+- 409 `TooManyImportedSeeds`: the account has 20 imports.
+- 409 `SlotExists`: the passkey has a slot in the import already.
+- 409 `TooManySlots`: the import has 10 slots.
+- 409 `LastSlot`: the slot is the import's last one.
+- 409 `ImportedSeedPaymentPending`: the import has a live payment (see the delete route).
+- 429 `ImportedSeedRateLimited`.
+
+The addresses of an import are watched by the sync service from its registered descriptors (`POST descriptor` with
+`importId`, all four script types), and `account` and `balance-history` answer one import at a time (`importId`,
+`scriptType`). `prepare` spends the wallet addresses the device sends, which today are P2WPKH only: an import spends its
+BIP-84 coins; its BIP-86, BIP-49, and BIP-44 coins are shown, not spent (the device moves them with another wallet
+until spending of those types is built). The login seed check stays on `passkey_address`; imports never write there.
+Buy and sell stay with the passkey wallet.
 
 ## Database
 

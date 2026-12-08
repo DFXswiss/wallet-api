@@ -119,8 +119,10 @@ describe('ElectrumConnection (Electrum mock)', () => {
     connection.start();
     await until(() => connection.connected);
     await connection.subscribe(['aa', 'bb']);
+    expect(connection.watched()).toEqual(['aa', 'bb']);
     await connection.unsubscribe(['aa']);
     expect(connection.isSubscribed('aa')).toBe(false);
+    expect(connection.watched()).toEqual(['bb']);
     expect(connection.subscribed).toBe(1);
     expect(
       metrics.get('wallet_sync_electrum_subscriptions', { blockchain: 'BitcoinRegtest', connection: 'chain' }),
