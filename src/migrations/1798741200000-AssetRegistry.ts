@@ -17,7 +17,9 @@ import { API_ROLE, requireRoleSql } from '../database/database-roles';
  *
  * `updated_at` of a row follows every update of it (row trigger). `wallet_registry_state` holds one row whose
  * `changed_at` moves forward with every insert, update, delete, or truncate of either table (statement trigger), so the
- * route can say when the registry last changed, removals included; that row can be neither deleted nor truncated.
+ * route can say when the registry last changed, removals included; that row can be neither deleted nor truncated. The
+ * trigger functions are created with `CREATE OR REPLACE`, because a database wiped by dropping its tables (TypeORM's
+ * `dropDatabase()`, as the architecture test does) keeps its functions.
  *
  * Seed: what the service supports today, Bitcoin on Bitcoin, BitcoinTestnet4 and BitcoinRegtest (send and receive),
  * and the native coins of the families that exist but are switched off (Ethereum for `evm`, Spark for `spark`), stored
@@ -67,7 +69,7 @@ export class AssetRegistry1798741200000 implements MigrationInterface {
     )`);
     await queryRunner.query(`INSERT INTO "wallet_registry_state" DEFAULT VALUES`);
     // The route reads this row; it can be neither deleted nor truncated, so it always exists.
-    await queryRunner.query(`CREATE FUNCTION "wallet_registry_keep"() RETURNS trigger LANGUAGE plpgsql AS $$
+    await queryRunner.query(`CREATE OR REPLACE FUNCTION "wallet_registry_keep"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
         RAISE EXCEPTION 'wallet_registry_state keeps its one row';
       END
@@ -76,7 +78,7 @@ export class AssetRegistry1798741200000 implements MigrationInterface {
       `CREATE TRIGGER "wallet_registry_state_keep" BEFORE DELETE OR TRUNCATE ON "wallet_registry_state"
        FOR EACH STATEMENT EXECUTE FUNCTION "wallet_registry_keep"()`,
     );
-    await queryRunner.query(`CREATE FUNCTION "wallet_registry_touch"() RETURNS trigger LANGUAGE plpgsql AS $$
+    await queryRunner.query(`CREATE OR REPLACE FUNCTION "wallet_registry_touch"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
         NEW."updated_at" := now();
         RETURN NEW;
@@ -84,7 +86,7 @@ export class AssetRegistry1798741200000 implements MigrationInterface {
     $$`);
     // Every insert, update, delete, or truncate of the registry moves `changed_at` forward, also when the clock does
     // not, by at least one millisecond: the route answers it in milliseconds (ISO), so a smaller step would not show.
-    await queryRunner.query(`CREATE FUNCTION "wallet_registry_changed"() RETURNS trigger LANGUAGE plpgsql AS $$
+    await queryRunner.query(`CREATE OR REPLACE FUNCTION "wallet_registry_changed"() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
         UPDATE "wallet_registry_state"
         SET "changed_at" = date_trunc('milliseconds', greatest(now(), "changed_at" + interval '1 millisecond'));
