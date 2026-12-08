@@ -137,7 +137,9 @@ export function fiatRateJob(db: TransactionalDb, intervalMs: number): SyncJob {
           if (!other) {
             continue;
           }
-          const sourceTime = new Date(Math.min(new Date(base.source_time).getTime(), new Date(other.source_time).getTime()));
+          const sourceTime = new Date(
+            Math.min(new Date(base.source_time).getTime(), new Date(other.source_time).getTime()),
+          );
           await db.query(
             `INSERT INTO "price_quote" ("asset", "currency", "price", "source_time", "synced_at")
              VALUES ($1, $2, $3, $4, now())
@@ -169,7 +171,10 @@ export function fiatRateJob(db: TransactionalDb, intervalMs: number): SyncJob {
             if (!base || !target) {
               continue;
             }
-            const points = target.map((point) => ({ time: point.time, price: point.price / priceAt(base, point.time) }));
+            const points = target.map((point) => ({
+              time: point.time,
+              price: point.price / priceAt(base, point.time),
+            }));
             const key = `${asset}:${currency}:${period}`;
             const content = JSON.stringify(points);
             if (written.get(key) === content) {

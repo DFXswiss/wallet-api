@@ -24,7 +24,10 @@ async function code(promise: Promise<unknown>): Promise<string> {
 describe('DFX API fiat client', () => {
   it('reads the balances with the credential, no redirect, and a time limit', async () => {
     const fetch = jest.fn(async () =>
-      json({ balances: [{ currency: 'EUR', available: '1.00', reserved: '0', pending: '0' }], updated: '2026-12-08T10:00:00Z' }),
+      json({
+        balances: [{ currency: 'EUR', available: '1.00', reserved: '0', pending: '0' }],
+        updated: '2026-12-08T10:00:00Z',
+      }),
     );
     const client = new DfxFiatClient(BASE, fetch);
     const answer = await client.balances(CREDENTIAL);

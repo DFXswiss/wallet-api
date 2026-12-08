@@ -5,6 +5,28 @@ import type { FiatBalancesAnswer, FiatMovement } from './dfx-fiat-parsers';
 /** A linked account whose fiat balances are due, with the credential to read them. */
 export type DueFiatAccount = { walletAccountId: string; credential: string };
 
+const FOREIGN_KEY_VIOLATION = '23503';
+
+/** The foreign keys from the `fiat_*` tables to `dfx_link` (migration FiatBalance1798760000000). */
+const LINK_FOREIGN_KEYS: ReadonlySet<string> = new Set([
+  'FK_fiat_sync_state_dfx_link',
+  'FK_fiat_balance_dfx_link',
+  'FK_fiat_balance_movement_dfx_link',
+]);
+
+/**
+ * True for the error of a row whose link was deleted while it was written: the foreign key to `dfx_link` refused it.
+ * The sync role may not lock a `dfx_link` row (that needs a write privilege), so the foreign key is the check.
+ */
+export function isLinkGone(error: unknown): boolean {
+  const failure = error as { code?: unknown; constraint?: unknown } | null;
+  return (
+    failure?.code === FOREIGN_KEY_VIOLATION &&
+    typeof failure.constraint === 'string' &&
+    LINK_FOREIGN_KEYS.has(failure.constraint)
+  );
+}
+
 /**
  * The reads and writes of the fiat balance job: it reads `dfx_link` (wallet-api's), and writes `fiat_sync_state`,
  * `fiat_balance`, and `fiat_balance_movement`, which wallet-api only reads.
@@ -41,7 +63,9 @@ export class DfxFiatStore {
 
   /**
    * Stores one sync of an account in one database transaction: both balances, the movements (each once; one read again
-   * is updated), and the sync time. Answers false and stores nothing when the link was deleted or revoked meanwhile.
+   * is updated), and the sync time. Answers false and stores nothing when the link was deleted or revoked before the
+   * sync, or deleted while it is stored (the foreign keys of the `fiat_*` tables refuse the rows; no row lock on
+   * `dfx_link`, which the sync role may only read).
    */
   async save(
     walletAccountId: string,
@@ -49,11 +73,26 @@ export class DfxFiatStore {
     movements: readonly FiatMovement[],
     at: Date,
   ): Promise<boolean> {
+    try {
+      return await this.saveLinked(walletAccountId, answer, movements, at);
+    } catch (error) {
+      if (isLinkGone(error)) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  private saveLinked(
+    walletAccountId: string,
+    answer: FiatBalancesAnswer,
+    movements: readonly FiatMovement[],
+    at: Date,
+  ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
-      const link = await tx.query(
-        `SELECT 1 FROM "dfx_link" WHERE "wallet_account_id" = $1 AND "state" <> 'revoked' FOR KEY SHARE`,
-        [walletAccountId],
-      );
+      const link = await tx.query(`SELECT 1 FROM "dfx_link" WHERE "wallet_account_id" = $1 AND "state" <> 'revoked'`, [
+        walletAccountId,
+      ]);
       if (link.length === 0) {
         return false;
       }
@@ -116,14 +155,23 @@ export class DfxFiatStore {
     });
   }
 
-  /** Records a failed sync of an account: the attempt and its short code; the last synced rows stay. */
+  /**
+   * Records a failed sync of an account: the attempt and its short code; the last synced rows stay. Records nothing
+   * when the link is gone, also when it is deleted while this is written.
+   */
   async recordFailure(walletAccountId: string, code: string, at: Date): Promise<void> {
-    await this.db.query(
-      `INSERT INTO "fiat_sync_state" ("wallet_account_id", "synced_at", "attempted_at", "error")
-       SELECT $1, NULL, $2, $3 WHERE EXISTS (SELECT 1 FROM "dfx_link" WHERE "wallet_account_id" = $1)
-       ON CONFLICT ("wallet_account_id") DO UPDATE SET "attempted_at" = EXCLUDED."attempted_at",
-         "error" = EXCLUDED."error"`,
-      [walletAccountId, at, code],
-    );
+    try {
+      await this.db.query(
+        `INSERT INTO "fiat_sync_state" ("wallet_account_id", "synced_at", "attempted_at", "error")
+         SELECT $1, NULL, $2, $3 WHERE EXISTS (SELECT 1 FROM "dfx_link" WHERE "wallet_account_id" = $1)
+         ON CONFLICT ("wallet_account_id") DO UPDATE SET "attempted_at" = EXCLUDED."attempted_at",
+           "error" = EXCLUDED."error"`,
+        [walletAccountId, at, code],
+      );
+    } catch (error) {
+      if (!isLinkGone(error)) {
+        throw error;
+      }
+    }
   }
 }

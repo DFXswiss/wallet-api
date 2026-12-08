@@ -41,9 +41,9 @@ describe('fiat balance sync configuration', () => {
     });
     const defaults = readDfxFiatSyncConfig({ SYNC_DFX_API_URL: 'https://api.example' }, 'dev', on);
     expect(defaults).toMatchObject({ balanceIntervalMs: 60_000, rateIntervalMs: 60_000, batch: 50 });
-    expect(() => readDfxFiatSyncConfig({ SYNC_DFX_API_URL: 'https://api.example', SYNC_DFX_FIAT_BATCH: '0' }, 'dev', on)).toThrow(
-      'SYNC_DFX_FIAT_BATCH must be an integer between 1 and 1000',
-    );
+    expect(() =>
+      readDfxFiatSyncConfig({ SYNC_DFX_API_URL: 'https://api.example', SYNC_DFX_FIAT_BATCH: '0' }, 'dev', on),
+    ).toThrow('SYNC_DFX_FIAT_BATCH must be an integer between 1 and 1000');
   });
 
   it('accepts https everywhere and http only on loc, with a path prefix ending in a slash', () => {
@@ -56,7 +56,9 @@ describe('fiat balance sync configuration', () => {
   it.each(['https://user:secret@api.example', 'https://api.example/?key=1', 'https://api.example/#x'])(
     'refuses %s without naming its value',
     (url) => {
-      expect(() => parseDfxApiUrl(url, 'prd')).toThrow('SYNC_DFX_API_URL must carry no credentials, query, or fragment');
+      expect(() => parseDfxApiUrl(url, 'prd')).toThrow(
+        'SYNC_DFX_API_URL must carry no credentials, query, or fragment',
+      );
     },
   );
 

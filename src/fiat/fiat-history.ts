@@ -97,7 +97,9 @@ export function fiatHistoryEntries(
         state: STATE[last.type],
         time: first.created.toISOString(),
         legs: [],
-        fiatLegs: [{ currency: first.currency, amount: formatCents(absolute(first.amount)), direction: DIRECTION[type] }],
+        fiatLegs: [
+          { currency: first.currency, amount: formatCents(absolute(first.amount)), direction: DIRECTION[type] },
+        ],
         chainTxIds: [],
         dfxReference: first.orderId ?? first.transactionUid,
         movementIds: group.map((movement) => movement.id),

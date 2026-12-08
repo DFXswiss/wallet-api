@@ -62,7 +62,9 @@ export class DfxFiatClient {
     }
     if (response.status !== 200) {
       await discard(response.body);
-      throw new DfxApiError(response.status === 401 || response.status === 403 ? 'unauthorized' : `http-${response.status}`);
+      throw new DfxApiError(
+        response.status === 401 || response.status === 403 ? 'unauthorized' : `http-${response.status}`,
+      );
     }
     const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
     if (!/^application\/json(\s*;|$)/.test(contentType)) {

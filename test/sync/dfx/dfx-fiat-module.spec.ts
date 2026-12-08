@@ -49,7 +49,9 @@ describe('fiat balance module of the sync service', () => {
       { wallet_account_id: 'a', credential: 'x' },
       { wallet_account_id: 'b', credential: 'y' },
     ];
-    jest.spyOn(db, 'query').mockImplementation(async (sql: string) => (sql.includes('FROM "dfx_link" l') ? due : []) as never);
+    jest
+      .spyOn(db, 'query')
+      .mockImplementation(async (sql: string) => (sql.includes('FROM "dfx_link" l') ? due : []) as never);
     await expect(module.jobs[0].run()).rejects.toThrow('fiat balances not synced (unreachable)');
     expect(trigger).toHaveBeenCalledWith(FIAT_BALANCES_JOB);
   });

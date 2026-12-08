@@ -339,7 +339,7 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    (`readWalletFeatures`, `WalletFeatures`), and `test/environment-configs.spec.ts` fails when any other module of
    `src/` imports an environment file, by a relative path or by a `src/` path. Deviation: three accessor modules
    instead of one. Recommendation: one accessor over the whole `EnvironmentConfig`
-   that both modules use, in a pull request of its own.
+   that all three modules use, in a pull request of its own.
 5. A switched-off feature is off everywhere: its routes refuse before validation, database access, and outbound
    requests (`PUT /v1/wallet/addresses` after its session check, README.md "Wallet families"), its sync jobs do not
    run, and nothing calls its client; tests cover both positions. Met for `spark` (the Spark sync runs only while it is

@@ -816,9 +816,10 @@ async function storeFiatRows(dataSource: DataSource): Promise<void> {
   await dataSource.query(`INSERT INTO dfx_link (wallet_account_id, credential) VALUES ($1, 'architecture-test')`, [
     ACCOUNT_ID,
   ]);
-  await dataSource.query(`INSERT INTO fiat_sync_state (wallet_account_id, synced_at, attempted_at) VALUES ($1, now(), now())`, [
-    ACCOUNT_ID,
-  ]);
+  await dataSource.query(
+    `INSERT INTO fiat_sync_state (wallet_account_id, synced_at, attempted_at) VALUES ($1, now(), now())`,
+    [ACCOUNT_ID],
+  );
   await dataSource.query(
     `INSERT INTO fiat_balance (wallet_account_id, currency, available, reserved, pending, source_updated_at, synced_at)
      VALUES ($1, 'EUR', 100, 20, 5, now(), now()), ($1, 'CHF', 0, 0, 0, now(), now())`,

@@ -2,7 +2,12 @@ import { StoredFiatMovement, fiatHistoryEntries, fiatMovementsByReference } from
 
 const at = (minute: number) => new Date(Date.UTC(2026, 11, 1, 10, minute));
 
-function movement(id: string, type: StoredFiatMovement['type'], minute: number, extra: Partial<StoredFiatMovement> = {}) {
+function movement(
+  id: string,
+  type: StoredFiatMovement['type'],
+  minute: number,
+  extra: Partial<StoredFiatMovement> = {},
+) {
   return {
     id,
     type,
@@ -33,7 +38,16 @@ describe('fiat entries of the merged DFX history', () => {
       ],
       new Set(),
     );
-    expect(entries.map(({ id, type, kind, state, dfxReference, movementIds }) => [id, type, kind, state, dfxReference, movementIds])).toEqual([
+    expect(
+      entries.map(({ id, type, kind, state, dfxReference, movementIds }) => [
+        id,
+        type,
+        kind,
+        state,
+        dfxReference,
+        movementIds,
+      ]),
+    ).toEqual([
       ['fiat:order:FiatPayout:pay-3', 'FiatPayout', 'payout', 'completed', 'pay-3', ['m10', 'm11']],
       ['fiat:order:FiatPayout:pay-2', 'FiatPayout', 'payout', 'returned', 'pay-2', ['m8', 'm9']],
       ['fiat:order:FiatBuy:buy-2', 'FiatBuy', 'buy', 'failed', 'buy-2', ['m6', 'm7']],
@@ -59,11 +73,17 @@ describe('fiat entries of the merged DFX history', () => {
 
   it('answers the amount of a leg without its sign', () => {
     const [entry] = fiatHistoryEntries([movement('p', 'PayoutSent', 1, { amount: -500n })], new Set());
-    expect(entry).toMatchObject({ state: 'completed', fiatLegs: [{ currency: 'EUR', amount: '5.00', direction: 'out' }] });
+    expect(entry).toMatchObject({
+      state: 'completed',
+      fiatLegs: [{ currency: 'EUR', amount: '5.00', direction: 'out' }],
+    });
   });
 
   it('orders entries of the same time by id, and an entry without references has none', () => {
-    const entries = fiatHistoryEntries([movement('b', 'DepositCredited', 1), movement('a', 'DepositCredited', 1)], new Set());
+    const entries = fiatHistoryEntries(
+      [movement('b', 'DepositCredited', 1), movement('a', 'DepositCredited', 1)],
+      new Set(),
+    );
     expect(entries.map((entry) => [entry.id, entry.dfxReference])).toEqual([
       ['fiat:movement:a', null],
       ['fiat:movement:b', null],

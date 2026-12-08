@@ -1,3 +1,4 @@
+import { Pool } from 'pg';
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { FiatStore } from '../../../src/fiat/fiat.store';
@@ -6,8 +7,9 @@ import { FiatBalanceJobConfig, fiatBalanceJob, fiatRateJob } from '../../../src/
 import type { FiatBalancesAnswer, FiatHistoryPage, FiatMovement } from '../../../src/sync/dfx/dfx-fiat-parsers';
 import { DfxFiatStore } from '../../../src/sync/dfx/dfx-fiat-store';
 import { fiatHoldings } from '../../../src/sync/dfx/fiat-portfolio-source';
-import type { SyncDatabase } from '../../../src/sync/database';
-import { freshSchema, syncDatabase } from '../support/database';
+import { SyncDatabase } from '../../../src/sync/database';
+import type { TransactionalDb } from '../../../src/sync/prices/price-writer';
+import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 
 const A = '00000000-0000-4000-8000-0000000000d1';
@@ -273,6 +275,91 @@ describe('fiat balances in the database', () => {
     ]);
     expect(await source.query(`SELECT count(*)::int AS "n" FROM "fiat_balance_movement"`)).toEqual([{ n: 4 }]);
     expect(log.entries).toEqual([]);
+  });
+
+  it('syncs an account as the sync role, and stores nothing for a link deleted while it is stored', async () => {
+    // The database role of the sync service in production, not the owner of the tables.
+    const roleDb = SyncDatabase.connect(
+      testDatabaseUrl(),
+      new MemoryLogger(),
+      (config) => new Pool({ ...config, options: `-c role=${SYNC_ROLE}` }),
+    );
+    try {
+      expect(await roleDb.query(`SELECT current_user AS "role"`)).toEqual([{ role: SYNC_ROLE }]);
+      const api = fakeApi({
+        'cred-a': {
+          balances: balances([10_000n, 0n, 0n], [700n, 0n, 0n]),
+          movements: [mv('d1', 'DepositCredited', '2026-12-01T10:00:00Z', 10_000n, 0n)],
+        },
+        'cred-b': { balances: balances([0n, 0n, 0n]), movements: [] },
+      });
+      const now = t('2026-12-07T10:05:00Z');
+      const log = new MemoryLogger();
+      await fiatBalanceJob(roleDb, api, CONFIG, jest.fn(), log, () => now).run();
+      expect(log.entries).toEqual([]);
+      expect(
+        await source.query(`SELECT "wallet_account_id", "synced_at", "error" FROM "fiat_sync_state" ORDER BY 1`),
+      ).toEqual([
+        { wallet_account_id: A, synced_at: now, error: null },
+        { wallet_account_id: B, synced_at: now, error: null },
+      ]);
+      expect(
+        await source.query(
+          `SELECT "currency", "available"::text FROM "fiat_balance" WHERE "wallet_account_id" = $1 ORDER BY 1`,
+          [A],
+        ),
+      ).toEqual([
+        { currency: 'CHF', available: '7.00' },
+        { currency: 'EUR', available: '100.00' },
+      ]);
+      expect(await source.query(`SELECT "id" FROM "fiat_balance_movement"`)).toEqual([{ id: 'd1' }]);
+
+      // A failure is recorded under the sync role as well.
+      const store = new DfxFiatStore(roleDb);
+      await store.recordFailure(B, 'http-500', now);
+      expect(await source.query(`SELECT "error" FROM "fiat_sync_state" WHERE "wallet_account_id" = $1`, [B])).toEqual([
+        { error: 'http-500' },
+      ]);
+
+      // The link is deleted after the check and before the rows are written: the foreign keys refuse them, and the
+      // sync answers false instead of failing.
+      const racing: TransactionalDb = {
+        query: (sql, params) => roleDb.query(sql, params),
+        transaction: (work) =>
+          roleDb.transaction(async (tx) => {
+            let checked = false;
+            return work({
+              query: async (sql, params) => {
+                const rows = await tx.query(sql, params);
+                if (!checked) {
+                  checked = true;
+                  await source.query(`DELETE FROM "dfx_link" WHERE "wallet_account_id" = $1`, [A]);
+                }
+                return rows as never;
+              },
+            });
+          }),
+      };
+      expect(
+        await new DfxFiatStore(racing).save(
+          A,
+          balances([1n, 0n, 0n]),
+          [mv('d2', 'DepositCredited', '2026-12-02T10:00:00Z', 1n, 0n)],
+          now,
+        ),
+      ).toBe(false);
+      for (const table of ['fiat_sync_state', 'fiat_balance', 'fiat_balance_movement']) {
+        expect(
+          await source.query(`SELECT count(*)::int AS "n" FROM "${table}" WHERE "wallet_account_id" = $1`, [A]),
+        ).toEqual([{ n: 0 }]);
+      }
+      await store.recordFailure(A, 'http-500', now);
+      expect(
+        await source.query(`SELECT count(*)::int AS "n" FROM "fiat_sync_state" WHERE "wallet_account_id" = $1`, [A]),
+      ).toEqual([{ n: 0 }]);
+    } finally {
+      await roleDb.close();
+    }
   });
 
   it('values a fiat holding at available + reserved and counts a buy from the balance once', async () => {
