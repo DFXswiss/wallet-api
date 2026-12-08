@@ -121,13 +121,15 @@ export async function walletFixedAddresses(
   walletAccountId: string,
   wallet: WalletSelector,
 ): Promise<string[] | null> {
-  if (wallet.importId !== null) {
-    const id = wallet.importId;
-    await store.inTransaction((runner) =>
-      topUpXpubWallet(runner, walletAccountId, id, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT),
-    );
+  // The passkey wallet has no fixed addresses.
+  const id = wallet.importId;
+  if (id === null) {
+    return null;
   }
-  const fixed = await store.fixedAddresses(blockchain, walletAccountId, wallet);
+  await store.inTransaction((runner) =>
+    topUpXpubWallet(runner, walletAccountId, id, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT),
+  );
+  const fixed = await store.fixedAddresses(blockchain, walletAccountId, { ...wallet, importId: id });
   if (fixed === undefined) {
     return null;
   }

@@ -337,17 +337,14 @@ export class ChainStore {
   /**
    * The fixed addresses of the selected wallet of the blockchain when it is a wallet of `account_wallet` of the account
    * (an address, private-key, or `xpub` wallet, README "Wallets"), the derived ones of an `xpub` wallet in derivation
-   * order, narrowed to one script type when the selector names one; `undefined` for every other wallet (the passkey
-   * wallet, an imported seed, or an id that is no wallet of the account), whose addresses come from descriptors.
+   * order, narrowed to one script type when the selector names one; `undefined` for every other wallet (an imported
+   * seed, or an id that is no wallet of the account), whose addresses come from descriptors.
    */
   async fixedAddresses(
     blockchain: string,
     walletAccountId: string,
-    wallet: WalletSelector,
+    wallet: WalletSelector & { importId: string },
   ): Promise<string[] | undefined> {
-    if (wallet.importId === null) {
-      return undefined;
-    }
     const rows: { address: string | null }[] = await this.db.query(
       `SELECT f."address" FROM "account_wallet" aw
        LEFT JOIN "account_wallet_address" f
