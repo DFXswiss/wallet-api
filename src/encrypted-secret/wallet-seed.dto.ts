@@ -1,14 +1,33 @@
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { IsObject, IsString } from 'class-validator';
+import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import { SEED_PROTECTIONS } from '../entities/wallet-account.entity';
 import { ImportedSeedRequestDto, ImportedSeedResponseDto, ImportedSeedSlotRequestDto } from './imported-seed.dto';
 
 // The wallet seed has the format of an imported seed (README, section "Password wallet") with exactly one slot, of kind
-// `passphrase`. The decorators of the imported-seed DTOs check only JSON type and presence (400 `BadRequest`);
-// WalletSeedService checks shape, sizes, and the key derivation.
+// `passphrase`. The decorators check only JSON type and presence (400 `BadRequest`); WalletSeedService checks shape,
+// sizes, and the key derivation, and PasskeyService the step-up assertion.
 
 export class WalletSeedRequestDto extends ImportedSeedRequestDto {}
 
-export class WalletSeedPasswordRequestDto extends ImportedSeedSlotRequestDto {}
+export class WalletSeedPasswordRequestDto {
+  @ApiProperty({ type: ImportedSeedSlotRequestDto, description: 'The new passphrase slot.' })
+  @IsObject()
+  slot: ImportedSeedSlotRequestDto;
+
+  @ApiPropertyOptional({ description: 'The challenge of `POST /v1/wallet/seed/password/begin`.' })
+  @IsAbsentOr()
+  @IsString()
+  challengeId?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'The WebAuthn assertion (AuthenticationResponseJSON) of a passkey of the account, without PRF results.',
+  })
+  @IsAbsentOr()
+  @IsObject()
+  response?: Record<string, unknown>;
+}
 
 export class WalletSeedStateDto {
   @ApiProperty({

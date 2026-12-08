@@ -1,12 +1,17 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import { json } from 'express';
+import { createHash } from 'node:crypto';
 import { SessionAccountService } from '../../src/auth/session-account.service';
 import { SessionGuard } from '../../src/auth/session.guard';
+import { ClientKeyService } from '../../src/common/client-key.service';
 import { walletError } from '../../src/common/wallet-error';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../../src/common/wallet-exception.filter';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFeatures } from '../../src/config/wallet-features';
+import { ImportedSeedSlotRequestDto } from '../../src/encrypted-secret/imported-seed.dto';
 import { WalletSeedController } from '../../src/encrypted-secret/wallet-seed.controller';
 import {
   WALLET_SEED_READS_PER_HOUR,
@@ -17,16 +22,23 @@ import { WalletSeedService } from '../../src/encrypted-secret/wallet-seed.servic
 import { passphraseSlot, payload, slot } from './fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000f7';
+const SESSION_KEY = createHash('sha256').update('good').digest('hex');
+const CLIENT = { key: 'client', networkKey: 'network' };
 
 /**
  * The wallet-seed routes over HTTP (feature `passwordWallet`), with the service replaced: the feature switch before the
- * session, the validation pipe, the per-account budget, and the plaintext guard on the raw body.
+ * session, the validation pipe, the per-account budget, the plaintext guard on the raw body, and what the routes hand
+ * to the service (the session key and the client keys of the step-up).
  */
 describe('wallet-seed routes over HTTP', () => {
   const calls: unknown[][] = [];
   const service = {
     get: async (...args: unknown[]) => (calls.push(['get', ...args]), { seedProtection: 'password', walletSeed: null }),
     create: async (...args: unknown[]) => (calls.push(['create', ...args]), { id: 'x' }),
+    beginPasswordChange: async (...args: unknown[]) => (
+      calls.push(['beginPasswordChange', ...args]),
+      { options: { challenge: 'c', allowCredentials: [] }, challengeId: 'step-up-id' }
+    ),
     changePassword: async (...args: unknown[]) => (calls.push(['changePassword', ...args]), { id: 's' }),
   };
   let app: INestApplication | undefined;
@@ -38,6 +50,7 @@ describe('wallet-seed routes over HTTP', () => {
       controllers: [WalletSeedController],
       providers: [
         { provide: WalletSeedService, useValue: service },
+        { provide: ClientKeyService, useValue: { keysOf: () => CLIENT } },
         WalletSeedLimiter,
         WalletFeatureGuard,
         SessionGuard,
@@ -70,14 +83,17 @@ describe('wallet-seed routes over HTTP', () => {
       method,
       headers: {
         'content-type': 'application/json',
+        origin: 'https://wallet.example',
         ...(token ? { authorization: `Bearer ${token}` } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const text = await response.text();
+    const parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
     return {
       status: response.status,
-      code: text ? (JSON.parse(text) as { code?: string }).code : undefined,
+      code: parsed.code,
+      body: parsed,
       retryAfter: response.headers.get('retry-after'),
     };
   }
@@ -86,6 +102,12 @@ describe('wallet-seed routes over HTTP', () => {
     id: '00000000-0000-4000-8000-0000000000d1',
     payload: payload(),
     slots: [passphraseSlot()],
+    ...overrides,
+  });
+  const change = (overrides: Record<string, unknown> = {}) => ({
+    slot: passphraseSlot(),
+    challengeId: '00000000-0000-4000-8000-0000000000aa',
+    response: { id: 'Y3JlZGVudGlhbA', response: { clientDataJSON: 'e30' } },
     ...overrides,
   });
 
@@ -102,7 +124,8 @@ describe('wallet-seed routes over HTTP', () => {
     for (const [method, path, body] of [
       ['GET', '', undefined],
       ['POST', '', seed()],
-      ['POST', '/password', passphraseSlot()],
+      ['POST', '/password/begin', {}],
+      ['POST', '/password', change()],
     ] as const) {
       expect(await call(method, path, body, null)).toMatchObject({ status: 403, code: 'WalletFeatureDisabled' });
       expect(await call(method, path, body)).toMatchObject({ status: 403, code: 'WalletFeatureDisabled' });
@@ -114,29 +137,43 @@ describe('wallet-seed routes over HTTP', () => {
     await start(true);
     expect(await call('GET', '', undefined, null)).toMatchObject({ status: 401, code: 'SessionRequired' });
     expect(await call('POST', '', seed(), 'stolen')).toMatchObject({ status: 401, code: 'SessionInvalid' });
+    expect(await call('POST', '/password/begin', {}, null)).toMatchObject({ status: 401, code: 'SessionRequired' });
     expect(calls).toEqual([]);
   });
 
-  it('passes the session account and the validated body to the service', async () => {
+  it('passes the session account, its session key, and the validated body to the service', async () => {
     await start(true);
     expect(await call('GET', '')).toMatchObject({ status: 200 });
     expect(await call('POST', '', seed())).toMatchObject({ status: 201 });
-    // A passphrase slot has no credentialId; the pipe lets it through.
-    expect(await call('POST', '/password', passphraseSlot())).toMatchObject({ status: 200 });
-    expect(await call('POST', '/password', passphraseSlot({ credentialId: null }))).toMatchObject({ status: 200 });
+    const begin = await call('POST', '/password/begin', {});
+    expect(begin).toMatchObject({
+      status: 200,
+      body: { challenge: 'c', allowCredentials: [], challengeId: 'step-up-id' },
+    });
+    expect(await call('POST', '/password', change())).toMatchObject({ status: 200 });
     expect(calls.map((entry) => entry.slice(0, 2))).toEqual([
       ['get', ACCOUNT],
       ['create', ACCOUNT],
-      ['changePassword', ACCOUNT],
+      ['beginPasswordChange', ACCOUNT],
       ['changePassword', ACCOUNT],
     ]);
-    expect(calls[2][2]).toMatchObject({ kind: 'passphrase', kdf: passphraseSlot().kdf });
+    expect(calls[2].slice(2)).toEqual([SESSION_KEY, CLIENT, 'https://wallet.example']);
+    expect(calls[3][2]).toBe(SESSION_KEY);
+    expect(calls[3][3]).toMatchObject({
+      slot: { kind: 'passphrase', kdf: passphraseSlot().kdf },
+      challengeId: change().challengeId,
+    });
   });
 
-  it('refuses wrong JSON types with 400 BadRequest, also a passkey slot without its credential', async () => {
+  it('refuses wrong JSON types with 400 BadRequest', async () => {
     await start(true);
     expect(await call('POST', '', seed({ slots: 'x' }))).toMatchObject({ status: 400, code: 'BadRequest' });
-    expect(await call('POST', '/password', slot({ credentialId: undefined }))).toMatchObject({
+    expect(await call('POST', '/password', change({ slot: 'x' }))).toMatchObject({ status: 400, code: 'BadRequest' });
+    expect(await call('POST', '/password', change({ challengeId: 7 }))).toMatchObject({
+      status: 400,
+      code: 'BadRequest',
+    });
+    expect(await call('POST', '/password', change({ response: 'x' }))).toMatchObject({
       status: 400,
       code: 'BadRequest',
     });
@@ -151,8 +188,9 @@ describe('wallet-seed routes over HTTP', () => {
       ['', seed({ payload: payload({ ciphertext: phrase }) })],
       ['', seed({ password: 'correct horse battery staple' })],
       ['', { ...seed(), privateKey: '11'.repeat(32) }],
-      ['/password', passphraseSlot({ passphrase: 'hunter2' })],
-      ['/password', passphraseSlot({ wrappedKey: 'ab'.repeat(32) })],
+      ['/password', change({ slot: passphraseSlot({ passphrase: 'hunter2' }) })],
+      ['/password', change({ slot: passphraseSlot({ wrappedKey: 'ab'.repeat(32) }) })],
+      ['/password', change({ newPassword: 'x' })],
     ] as const) {
       expect(await call('POST', path, body)).toMatchObject({ status: 400, code: 'PlaintextSecretRefused' });
     }
@@ -162,10 +200,10 @@ describe('wallet-seed routes over HTTP', () => {
   it('answers 429 with Retry-After once an account used its budget', async () => {
     await start(true);
     for (let n = 0; n < WALLET_SEED_WRITES_PER_HOUR; n++) {
-      await call('POST', '/password', passphraseSlot());
+      await call('POST', n % 2 === 0 ? '/password/begin' : '/password', n % 2 === 0 ? {} : change());
     }
     expect(await call('POST', '', seed())).toMatchObject({ status: 429, code: 'WalletSeedRateLimited' });
-    const limited = await call('POST', '/password', passphraseSlot());
+    const limited = await call('POST', '/password/begin', {});
     expect(limited).toMatchObject({ status: 429, code: 'WalletSeedRateLimited' });
     expect(Number(limited.retryAfter)).toBeGreaterThan(3500);
     // Reads have a budget of their own.
@@ -173,5 +211,18 @@ describe('wallet-seed routes over HTTP', () => {
       expect(await call('GET', '')).toMatchObject({ status: 200 });
     }
     expect(await call('GET', '')).toMatchObject({ status: 429, code: 'WalletSeedRateLimited' });
+  });
+});
+
+describe('the key slot body of the slot routes', () => {
+  const errors = async (body: Record<string, unknown>) =>
+    (await validate(plainToInstance(ImportedSeedSlotRequestDto, body))).map((error) => error.property);
+
+  it('needs a credentialId on a passkey slot, not on a passphrase slot', async () => {
+    expect(await errors(slot())).toEqual([]);
+    expect(await errors(passphraseSlot())).toEqual([]);
+    expect(await errors(passphraseSlot({ credentialId: null }))).toEqual([]);
+    expect(await errors(slot({ credentialId: undefined }))).toEqual(['credentialId']);
+    expect(await errors(slot({ credentialId: null }))).toEqual(['credentialId']);
   });
 });

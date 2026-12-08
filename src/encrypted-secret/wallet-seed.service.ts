@@ -1,6 +1,8 @@
 import { Injectable } from '@nestjs/common';
+import { ClientKeys } from '../common/client-key.service';
 import { walletError } from '../common/wallet-error';
 import { SeedProtection } from '../entities/wallet-account.entity';
+import { AuthenticateBeginResult, PasskeyService } from '../passkey/passkey.service';
 import {
   ALL_SLOT_KINDS,
   ParsedSlot,
@@ -46,11 +48,16 @@ export type WalletSeedState = { seedProtection: SeedProtection; walletSeed: Stor
  * password, the derived key, the data key, or the seed, and contains no code that could open what it stores.
  *
  * One wallet seed per account, and only for an account registered with seed protection `password`. Its payload is
- * never replaced: a password change replaces the passphrase slot only (the same data key, wrapped anew).
+ * never replaced: a password change replaces the passphrase slot only (the same data key, wrapped anew). This service
+ * cannot check that a new slot wraps the same data key, and a wrong one would leave the seed unopenable, so a password
+ * change needs a fresh step-up assertion of a passkey of the account in the same session, not only the session token.
  */
 @Injectable()
 export class WalletSeedService {
-  constructor(private readonly store: EncryptedSecretStore) {}
+  constructor(
+    private readonly store: EncryptedSecretStore,
+    private readonly passkeys: PasskeyService,
+  ) {}
 
   async get(walletAccountId: string): Promise<WalletSeedState> {
     const seedProtection = await this.store.seedProtection(walletAccountId);
@@ -76,8 +83,23 @@ export class WalletSeedService {
     return typeof stored === 'string' ? refused(stored) : stored;
   }
 
-  async changePassword(walletAccountId: string, body: unknown): Promise<StoredSlot> {
-    const slot = passphraseSlot(parseSlot(body, ALL_SLOT_KINDS));
+  /** The step-up challenge of a password change, bound to the account and the session (`PasskeyService`). */
+  beginPasswordChange(
+    walletAccountId: string,
+    sessionKey: string,
+    client: ClientKeys | null,
+    origin?: string,
+  ): Promise<AuthenticateBeginResult> {
+    return this.passkeys.beginStepUp(walletAccountId, sessionKey, client, origin);
+  }
+
+  /**
+   * `{ slot, challengeId, response }`: the new passphrase slot is checked first, so a malformed one never uses up the
+   * assertion; then the step-up assertion is checked and used; then the slot replaces the old one.
+   */
+  async changePassword(walletAccountId: string, sessionKey: string, body: unknown): Promise<StoredSlot> {
+    const slot = passphraseSlot(parseSlot((body as { slot?: unknown } | null | undefined)?.slot, ALL_SLOT_KINDS));
+    await this.passkeys.verifyStepUp(walletAccountId, sessionKey, body);
     const stored = await this.store.replacePassphraseSlot(walletAccountId, PURPOSE, slot);
     return typeof stored === 'string' ? refused(stored) : stored;
   }

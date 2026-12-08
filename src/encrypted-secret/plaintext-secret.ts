@@ -11,28 +11,30 @@ import { walletError } from '../common/wallet-error';
 
 /** Field names (lower case, letters only) that carry a secret and never belong in a body of these routes. */
 const SECRET_FIELD_NAMES: ReadonlySet<string> = new Set([
-  'mnemonic',
   'seed',
-  'seedphrase',
-  'recoveryphrase',
   'words',
   'entropy',
-  'privatekey',
   'privkey',
-  'secretkey',
   'masterkey',
   'wif',
   'xprv',
-  'extendedprivatekey',
-  'password',
-  'passphrase',
   'pin',
   'prf',
-  'prfoutput',
-  'datakey',
   'kek',
   'secret',
 ]);
+/** Words that name a secret also inside a longer field name (`newPassword`, `walletMnemonic`, `seedPhraseWords`). */
+const SECRET_FIELD_WORDS = [
+  'mnemonic',
+  'seedphrase',
+  'recoveryphrase',
+  'privatekey',
+  'secretkey',
+  'password',
+  'passphrase',
+  'prfoutput',
+  'datakey',
+];
 
 /** A recovery phrase: twelve or more words of letters (any script) separated by white space. */
 const PHRASE = /^\p{L}+(?:\s+\p{L}+){11,}$/u;
@@ -86,7 +88,8 @@ export function looksLikePlaintextSecret(text: string): boolean {
 
 /** True when a field name names a secret (case, digits, and separators ignored). */
 export function isSecretFieldName(name: string): boolean {
-  return SECRET_FIELD_NAMES.has(name.toLowerCase().replace(/[^a-z]/g, ''));
+  const letters = name.toLowerCase().replace(/[^a-z]/g, '');
+  return SECRET_FIELD_NAMES.has(letters) || SECRET_FIELD_WORDS.some((word) => letters.includes(word));
 }
 
 /**

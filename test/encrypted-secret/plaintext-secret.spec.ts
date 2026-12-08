@@ -46,13 +46,48 @@ describe('the plaintext guard of the password wallet', () => {
   });
 
   it('refuses a field named like a secret at any depth, in any spelling', () => {
-    for (const name of ['mnemonic', 'Mnemonic', 'seed_phrase', 'private-key', 'PASSWORD', 'wif', 'xprv', 'dataKey']) {
+    for (const name of [
+      'mnemonic',
+      'Mnemonic',
+      'seed_phrase',
+      'private-key',
+      'PASSWORD',
+      'wif',
+      'xprv',
+      'dataKey',
+      'newPassword',
+      'old_password',
+      'walletMnemonic',
+      'userPassphrase',
+      'btcPrivateKey',
+    ]) {
       expect(isSecretFieldName(name)).toBe(true);
       expect(refused({ [name]: 1 })).toBe('PlaintextSecretRefused');
     }
     expect(refused({ slots: [passphraseSlot({ kdf: { password: 'x' } })] })).toBe('PlaintextSecretRefused');
     expect(refused([{ payload: { nested: [{ passphrase: null }] } }])).toBe('PlaintextSecretRefused');
-    for (const name of ['id', 'payload', 'slots', 'kind', 'kdf', 'salt', 'wrappedKey', 'credentialId', 'nonce']) {
+    // The fields of the bodies, and those of a WebAuthn assertion (the step-up of a password change).
+    for (const name of [
+      'id',
+      'payload',
+      'slots',
+      'slot',
+      'kind',
+      'kdf',
+      'salt',
+      'wrappedKey',
+      'credentialId',
+      'nonce',
+      'challengeId',
+      'response',
+      'rawId',
+      'clientDataJSON',
+      'authenticatorData',
+      'signature',
+      'userHandle',
+      'clientExtensionResults',
+      'authenticatorAttachment',
+    ]) {
       expect(isSecretFieldName(name)).toBe(false);
     }
   });

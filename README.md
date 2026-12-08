@@ -174,7 +174,8 @@ else behaves as without the feature. `GET /v1/wallet/config` does not list the f
 | `loc`                       | `true`           |
 
 - `passwordWallet`: the wallet seed of a passkey without PRF under a personal password (section "Password wallet"):
-  `GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password`, the field `seedProtection` of
+  `GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password/begin` and `POST /v1/wallet/seed/password`, the
+  field `seedProtection` of
   `POST /v1/wallet/register/finish` (while off, a request that carries it answers 403 `WalletFeatureDisabled`), and the
   `passphrase` key slots and plaintext guard of the imported-seed writes.
 
@@ -1067,9 +1068,17 @@ another value answers 400 `SeedProtectionInvalid`. The response is unchanged.
 - `POST /v1/wallet/seed`: `{ id, payload, slots: [PassphraseSlot] }`, exactly one slot. 201 with the stored seed. One
   seed per account, only for a `password` account; it is never replaced or deleted through a route (deleting the account
   deletes it).
-- `POST /v1/wallet/seed/password`: a new `PassphraseSlot` (new id and salt, the same data key wrapped under the new
-  password). 200 with the new slot. It replaces the old passphrase slot in one transaction; the payload is not touched.
-  A lost password cannot be recovered: there is no reset.
+- `POST /v1/wallet/seed/password/begin`: the step-up of a password change. 200 with WebAuthn request options for the
+  account's active passkeys (`userVerification: "required"`) and a `challengeId`, bound to the account and the session
+  (counted like revoke challenges, per session and per client and network of the account, under their own purpose).
+- `POST /v1/wallet/seed/password`: `{ slot: PassphraseSlot, challengeId, response }`, where `response` is the
+  assertion of an active passkey of the account on that challenge, without PRF results. The new slot (new id and salt,
+  the same data key wrapped under the new password) is checked first; then the assertion is checked and used up (400
+  `ChallengeInvalid`, 400 `PrfResultsRefused`, 404 `PasskeyCredentialNotFound`, 401 `PasskeyCredentialRevoked`); then
+  the slot replaces the old passphrase slot in one transaction, and the payload is not touched. 200 with the new slot.
+  This service cannot check that the new slot wraps the same data key, and a wrong one leaves the seed unopenable, so
+  a session token alone (12 hours) is not enough: a fresh passkey assertion is, as for a passkey revocation. A lost
+  password cannot be recovered: there is no reset.
 
 `PassphraseSlot`: `{ v: 1, id, kind: "passphrase", kdf, nonce, wrappedKey }` with `credentialId` absent or null (answered
 as null), and `kdf` exactly `{ name: "argon2id", version: 19, memoryKiB, iterations, parallelism: 1, salt }`:
@@ -1103,6 +1112,10 @@ change without a stored seed), 409 `SeedProtectionMismatch` (a seed for a `prf` 
 
 - The ciphertext is released only to a session of its own account, and a session needs a passkey sign-in with user
   verification. Another account's seed is never answered.
+- The one change that could cost the user the seed, the password change, needs a fresh passkey assertion of the
+  account in the same session. Storing the seed needs only the session: an attacker who holds the session of a new
+  `password` account before its device stored the seed can store one the user cannot open; no funds are at stake then
+  (the device shows no address before its seed is stored), and the user registers again.
 - A guess at the password needs the ciphertext: an attacker needs the user's passkey (or a live session) or a copy of
   the database, and then guesses offline at the cost of Argon2id. The per-account limit bounds how often a session can
   fetch it, not the offline guessing; the Argon2id floor and a strong password do that.

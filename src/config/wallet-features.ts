@@ -4,7 +4,7 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 
 // The features of wallet-api that are deployed switched off until they are released, one boolean switch each:
 // - `passwordWallet`: the wallet seed of a passkey without PRF, stored as device-made ciphertext under a personal
-//   password (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password`, `seedProtection` of
+//   password (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password[/begin]`, `seedProtection` of
 //   `POST /v1/wallet/register/finish`, and `passphrase` key slots of imported seeds; README.md, "Password wallet").
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key

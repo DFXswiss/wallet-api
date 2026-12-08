@@ -1,5 +1,7 @@
 import { DataSource, EntityManager } from 'typeorm';
+import { walletError } from '../../src/common/wallet-error';
 import { WalletFeatures } from '../../src/config/wallet-features';
+import { PasskeyService } from '../../src/passkey/passkey.service';
 import { API_ROLE } from '../../src/database/database-roles';
 import { parsePayload, parseSlot, ALL_SLOT_KINDS } from '../../src/encrypted-secret/encrypted-secret.format';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
@@ -35,6 +37,8 @@ describe('the password wallet in the database', () => {
   let seeds: WalletSeedService;
   let imports: ImportedSeedService;
   let credential: string;
+  /** The step-up checks the service asked for: account, session key, challenge id. */
+  const stepUps: unknown[][] = [];
 
   beforeAll(async () => {
     owner = await freshSchema();
@@ -46,7 +50,20 @@ describe('the password wallet in the database', () => {
     await owner.query(`GRANT "${API_ROLE}" TO "${LOGIN}"`);
     await owner.query(`GRANT CONNECT ON DATABASE "${new URL(testDatabaseUrl()).pathname.slice(1)}" TO "${LOGIN}"`);
     api = await apiSource();
-    seeds = new WalletSeedService(new EncryptedSecretStore(api));
+    // The passkey step-up is tested on its own (test/passkey/step-up.db-spec.ts); here it passes `ok` only.
+    const passkeys = {
+      beginStepUp: async (account: string, sessionKey: string, _client: unknown, origin?: string) => ({
+        options: {},
+        challengeId: `begin:${account}:${sessionKey}:${origin}`,
+      }),
+      verifyStepUp: async (account: string, sessionKey: string, stepUp: { challengeId?: unknown }) => {
+        stepUps.push([account, sessionKey, stepUp.challengeId]);
+        if (stepUp.challengeId !== 'ok') {
+          throw walletError(400, 'ChallengeInvalid');
+        }
+      },
+    } as unknown as PasskeyService;
+    seeds = new WalletSeedService(new EncryptedSecretStore(api), passkeys);
     imports = new ImportedSeedService(new EncryptedSecretStore(api), new WalletFeatures({ passwordWallet: true }));
   });
 
@@ -56,6 +73,7 @@ describe('the password wallet in the database', () => {
   });
 
   beforeEach(async () => {
+    stepUps.length = 0;
     await owner.query(`TRUNCATE "wallet_account" CASCADE`);
     await owner.query(
       `INSERT INTO "wallet_account" ("id", "seed_protection") VALUES ($1, 'password'), ($2, 'password'), ($3, 'prf')`,
@@ -68,6 +86,10 @@ describe('the password wallet in the database', () => {
     );
     credential = row.id;
   });
+
+  /** A password change with the step-up `challengeId` (the stub passes `ok` only). */
+  const change = (account: string, slotBody: unknown, challengeId = 'ok') =>
+    seeds.changePassword(account, 'session-key', { slot: slotBody, challengeId, response: {} });
 
   const body = (n: number, overrides: Record<string, unknown> = {}) => ({
     id: uuid('d', n),
@@ -172,7 +194,8 @@ describe('the password wallet in the database', () => {
         kdf: kdf({ memoryKiB: 131072, iterations: 4, salt: b64(32, 8) }),
         wrappedKey: b64(48, 9),
       });
-      const changed = await seeds.changePassword(PASSWORD, next);
+      const changed = await change(PASSWORD, next);
+      expect(stepUps).toEqual([[PASSWORD, 'session-key', 'ok']]);
       expect(changed).toMatchObject({ id: uuid('f', 1), kind: 'passphrase', credentialId: null, kdf: next.kdf });
       const { walletSeed } = await seeds.get(PASSWORD);
       expect(walletSeed?.payload).toEqual(stored.payload);
@@ -183,19 +206,39 @@ describe('the password wallet in the database', () => {
     });
 
     it('refuses without a stored seed, a passkey slot, a weak or taken slot', async () => {
-      expect(await failure(seeds.changePassword(PASSWORD, passphraseSlot()))).toBe('404 WalletSeedNotFound');
-      expect(await failure(seeds.changePassword(PRF, passphraseSlot()))).toBe('404 WalletSeedNotFound');
+      expect(await failure(change(PASSWORD, passphraseSlot()))).toBe('404 WalletSeedNotFound');
+      expect(await failure(change(PRF, passphraseSlot()))).toBe('404 WalletSeedNotFound');
       await seeds.create(PASSWORD, body(1));
-      expect(await failure(seeds.changePassword(PASSWORD, slot({ id: uuid('f', 2) })))).toBe(
-        '400 EncryptedSecretInvalid',
-      );
-      expect(await failure(seeds.changePassword(PASSWORD, passphraseSlot({ kdf: kdf({ memoryKiB: 1024 }) })))).toBe(
+      expect(await failure(change(PASSWORD, slot({ id: uuid('f', 2) })))).toBe('400 EncryptedSecretInvalid');
+      expect(await failure(change(PASSWORD, passphraseSlot({ kdf: kdf({ memoryKiB: 1024 }) })))).toBe(
         '400 KdfParametersTooWeak',
       );
-      expect(await failure(seeds.changePassword(PASSWORD, passphraseSlot({ id: uuid('e', 1) })))).toBe(
-        '409 EncryptedSecretIdTaken',
-      );
+      expect(await failure(change(PASSWORD, passphraseSlot({ id: uuid('e', 1) })))).toBe('409 EncryptedSecretIdTaken');
       expect((await seeds.get(PASSWORD)).walletSeed?.slots.map((entry) => entry.id)).toEqual([uuid('e', 1)]);
+    });
+
+    it('needs the step-up assertion, and checks the new slot before it uses the assertion up', async () => {
+      await seeds.create(PASSWORD, body(1));
+      stepUps.length = 0;
+      // A session token alone changes nothing.
+      expect(await failure(change(PASSWORD, passphraseSlot({ id: uuid('f', 4) }), 'missing'))).toBe(
+        '400 ChallengeInvalid',
+      );
+      // A malformed slot, or no body at all, is refused before the assertion is looked at.
+      expect(await failure(change(PASSWORD, passphraseSlot({ kdf: kdf({ iterations: 2 }) })))).toBe(
+        '400 KdfParametersTooWeak',
+      );
+      expect(await failure(seeds.changePassword(PASSWORD, 'session-key', undefined))).toBe(
+        '400 EncryptedSecretInvalid',
+      );
+      expect(await failure(seeds.changePassword(PASSWORD, 'session-key', null))).toBe('400 EncryptedSecretInvalid');
+      expect(stepUps).toEqual([[PASSWORD, 'session-key', 'missing']]);
+      expect((await seeds.get(PASSWORD)).walletSeed?.slots.map((entry) => entry.id)).toEqual([uuid('e', 1)]);
+      // The begin is the passkey step-up of the account and session.
+      expect(await seeds.beginPasswordChange(PASSWORD, 'session-key', null, 'https://wallet.example')).toEqual({
+        options: {},
+        challengeId: `begin:${PASSWORD}:session-key:https://wallet.example`,
+      });
     });
 
     it('answers a slot id stored between the check and the insert as taken, and passes other errors on', async () => {

@@ -2,6 +2,7 @@ import { Body, Controller, Get, HttpCode, Post, Req, Res, UseGuards } from '@nes
 import { ApiBearerAuth, ApiCreatedResponse, ApiOkResponse, ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { ClientKeyService } from '../common/client-key.service';
 import { walletError } from '../common/wallet-error';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { ImportedSeedResponseDto, ImportedSeedSlotDto } from './imported-seed.dto';
@@ -13,7 +14,8 @@ import { WalletSeedService } from './wallet-seed.service';
 /**
  * `/v1/wallet/seed` (feature `passwordWallet`). Order: WalletFeatureGuard (403 `WalletFeatureDisabled` while off),
  * SessionGuard, the ValidationPipe (JSON types only), the per-account budget, the plaintext guard on the raw body, then
- * the service, which checks shape and sizes and reads and writes only this service's database.
+ * the service, which checks shape and sizes and reads and writes only this service's database. A password change needs
+ * a step-up assertion of a passkey of the account in the same session (`password/begin`, then `password`).
  */
 @ApiTags('wallet-seed')
 @ApiBearerAuth()
@@ -24,6 +26,7 @@ export class WalletSeedController {
   constructor(
     private readonly seeds: WalletSeedService,
     private readonly limiter: WalletSeedLimiter,
+    private readonly clients: ClientKeyService,
   ) {}
 
   private budget(kind: 'read' | 'write', request: AuthenticatedRequest, response: Response): string {
@@ -55,6 +58,20 @@ export class WalletSeedController {
     return this.seeds.create(walletAccountId, dto);
   }
 
+  /** The step-up challenge of a password change: WebAuthn request options for the account's active passkeys. */
+  @Post('password/begin')
+  @HttpCode(200)
+  async beginPasswordChange(@Req() request: AuthenticatedRequest, @Res({ passthrough: true }) response: Response) {
+    const walletAccountId = this.budget('write', request, response);
+    const result = await this.seeds.beginPasswordChange(
+      walletAccountId,
+      request.walletSessionKey as string,
+      this.clients.keysOf(request),
+      request.headers.origin,
+    );
+    return { ...result.options, challengeId: result.challengeId };
+  }
+
   @Post('password')
   @HttpCode(200)
   @ApiOkResponse({ type: ImportedSeedSlotDto })
@@ -65,6 +82,6 @@ export class WalletSeedController {
   ) {
     const walletAccountId = this.budget('write', request, response);
     assertNoPlaintextSecret(request.body);
-    return this.seeds.changePassword(walletAccountId, dto);
+    return this.seeds.changePassword(walletAccountId, request.walletSessionKey as string, dto);
   }
 }

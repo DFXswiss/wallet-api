@@ -549,20 +549,34 @@ function cases(context: Context): Case[] {
       },
     },
     {
+      // The session's account of these cases has no passkey: the begin finds none to offer.
+      route: 'POST /v1/wallet/seed/password/begin',
+      label: 'step-up of a password change',
+      status: 404,
+      code: 'PasskeyCredentialNotFound',
+      method: 'POST',
+      path: '/v1/wallet/seed/password/begin',
+      session: true,
+      json: {},
+    },
+    {
+      // Without a step-up assertion the change stops at the challenge.
       route: 'POST /v1/wallet/seed/password',
       label: 'change the wallet password',
-      status: 404,
-      code: 'WalletSeedNotFound',
+      status: 400,
+      code: 'ChallengeInvalid',
       method: 'POST',
       path: '/v1/wallet/seed/password',
       session: true,
       json: {
-        v: 1,
-        id: '00000000-0000-4000-8000-00000000e002',
-        kind: 'passphrase',
-        kdf: { name: 'argon2id', version: 19, memoryKiB: 65536, iterations: 3, parallelism: 1, salt: 'A'.repeat(22) },
-        nonce: 'AAAAAAAAAAAAAAAA',
-        wrappedKey: 'A'.repeat(64),
+        slot: {
+          v: 1,
+          id: '00000000-0000-4000-8000-00000000e002',
+          kind: 'passphrase',
+          kdf: { name: 'argon2id', version: 19, memoryKiB: 65536, iterations: 3, parallelism: 1, salt: 'A'.repeat(22) },
+          nonce: 'AAAAAAAAAAAAAAAA',
+          wrappedKey: 'A'.repeat(64),
+        },
       },
     },
 

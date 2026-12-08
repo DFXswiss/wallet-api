@@ -1,6 +1,8 @@
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
+import { ClientKeyService } from '../common/client-key.service';
 import { WalletConfigModule } from '../config/config.module';
+import { PasskeyModule } from '../passkey/passkey.module';
 import { WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { EncryptedSecretStore } from './encrypted-secret.store';
 import { ImportedSeedController } from './imported-seed.controller';
@@ -16,9 +18,11 @@ import { WalletSeedService } from './wallet-seed.service';
  * (docs/architecture-rule.md).
  */
 @Module({
-  imports: [AuthModule, WalletConfigModule],
+  // PasskeyModule: the step-up assertion of a password change.
+  imports: [AuthModule, WalletConfigModule, PasskeyModule],
   controllers: [ImportedSeedController, WalletSeedController],
   providers: [
+    ClientKeyService,
     EncryptedSecretStore,
     ImportedSeedService,
     ImportedSeedLimiter,

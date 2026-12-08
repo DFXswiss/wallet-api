@@ -1,7 +1,11 @@
 import { Column, Entity, Index, JoinColumn, ManyToOne, PrimaryGeneratedColumn } from 'typeorm';
 import { WalletAccount } from './wallet-account.entity';
 
-export type PasskeyChallengePurpose = 'register' | 'authenticate' | 'revoke';
+/**
+ * `revoke` and `step-up` belong to one session of one account: `revoke` before a passkey is revoked, `step-up` before a
+ * change that could cost the user the wallet seed (the password change, README "Password wallet").
+ */
+export type PasskeyChallengePurpose = 'register' | 'authenticate' | 'revoke' | 'step-up';
 
 @Entity('passkey_challenge')
 @Index('IDX_passkey_challenge_client_key', ['clientKey', 'expiresAt'])
@@ -40,7 +44,7 @@ export class PasskeyChallenge {
   @Column({ name: 'client_network_key', type: 'text', nullable: true })
   clientNetworkKey: string | null;
 
-  /** SHA-256 of the session token that began a revocation; null for register and authenticate ceremonies. */
+  /** SHA-256 of the session token that began a revocation or step-up; null for register and authenticate ceremonies. */
   @Column({ name: 'session_key', type: 'text', nullable: true })
   sessionKey: string | null;
 }
