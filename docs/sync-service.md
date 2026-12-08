@@ -505,8 +505,8 @@ computes only the due accounts. A rewritten price that changes nothing makes no 
 revalues the current values of all accounts in four set-based statements, without computing a series. The first price
 of a series that moves as a fixed period moves on (at almost every run of `price-history-1d`, every 10 minutes), a
 series price that moves at a grid time, and the next 15-minute step make every account due, so each account is computed
-about every 5 to 10 minutes; its writes stay small because only changed points are written. An instance with many accounts works through
-them in batches of 100 per run, the job running again at once while accounts are due.
+about every 5 to 10 minutes; its writes stay small because only changed points are written. An instance with many
+accounts works through them in batches of 100 per run, the job running again at once while accounts are due.
 
 ## Spark
 
