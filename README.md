@@ -1310,17 +1310,19 @@ The time of the last sync of a linked account, its last attempt, and the short c
 `fiat_sync_state` only (`FiatStore.syncState`, for the link routes once they exist); the link (`dfx_link`) carries no
 sync time.
 
-### In the portfolio and the history
+### For the portfolio and the history
 
-The fiat balances are holdings of the pre-computed portfolio with the source `fiat` and the assets `fiat:EUR` and
-`fiat:CHF` (`fiatHoldings`, `src/sync/dfx/fiat-portfolio-source.ts`), in the current and in the historic total value:
-the value is `available + reserved`, `pending` is not counted, and every movement counts with what it moved of
+The pre-computed portfolio and the merged DFX history are not in this repository yet; this section describes the
+inputs prepared for them, which nothing calls until they come. For the portfolio, the fiat balances
+are holdings with the source `fiat` and the assets `fiat:EUR` and `fiat:CHF` (`fiatHoldings`,
+`src/sync/dfx/fiat-portfolio-source.ts`), for the current and the historic total value: the value is
+`available + reserved`, `pending` is not counted, and every movement counts with what it moved of
 `available + reserved`. A transfer between fiat and crypto therefore counts once on each side: a buy from the balance
 leaves the fiat balance when it settles and arrives as an on-chain transaction; a sale leaves the chain and arrives as
 credited sale proceeds. Their values in CHF, EUR, and USD use the rates the sync service derives from the stored BTC
 prices (price assets `eur` and `chf`).
 
-In the merged DFX history the movements are the entries `FiatDeposit`, `FiatBuy`, `FiatSell`, and `FiatPayout`
+For the merged DFX history, the movements become the entries `FiatDeposit`, `FiatBuy`, `FiatSell`, and `FiatPayout`
 (`fiatHistoryEntries`, `src/fiat/fiat-history.ts`): the movements of one order are one entry, and an order the history
 already shows as a DFX business transaction keeps that merged entry, with the movements in its detail.
 

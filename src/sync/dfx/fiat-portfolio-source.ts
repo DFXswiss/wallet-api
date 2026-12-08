@@ -9,9 +9,9 @@ import {
 import type { Queryable } from '../database';
 
 /**
- * One holding of the pre-computed portfolio as a source gives it. The same shape as `HoldingInput` of the portfolio job
- * (src/sync/portfolio/portfolio-series.ts of the portfolio history): balances in the smallest unit (cents here), the
- * ledger of confirmed changes, and `complete` false while the source is behind.
+ * One holding as a source gives it to the pre-computed portfolio, which is not in this repository yet (nothing calls
+ * this module until it comes): balances in the smallest unit (cents here), the ledger of confirmed changes, and
+ * `complete` false while the source is behind.
  */
 export type FiatHoldingInput = {
   assetId: string;

@@ -15,8 +15,9 @@ export type StoredFiatMovement = {
 export type FiatEntryType = 'FiatDeposit' | 'FiatBuy' | 'FiatSell' | 'FiatPayout';
 
 /**
- * One entry of the merged DFX history (the `Entry` of the history routes) made of fiat balance movements: the fields of
- * `Entry`, plus `type`, which names the fiat entry, and `movementIds`, the movements it is made of.
+ * One entry for the merged DFX history made of fiat balance movements: the fields of the history's `Entry`, plus
+ * `type`, which names the fiat entry, and `movementIds`, the movements it is made of. The merged history and its routes
+ * are not in this repository yet; nothing calls this module until they come.
  */
 export type FiatHistoryEntry = {
   id: string;

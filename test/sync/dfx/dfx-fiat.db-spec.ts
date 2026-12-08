@@ -690,6 +690,30 @@ describe('fiat balances in the database', () => {
     transaction.mockRestore();
   });
 
+  it('gives a derived rate the older synced_at of its two BTC quotes, so a stalled sync never looks fresh', async () => {
+    await source.query(`DELETE FROM "price_quote"`);
+    await source.query(
+      `INSERT INTO "price_quote" VALUES ('btc', 'chf', 90000, '2026-12-07T10:00:00Z', '2026-12-07T10:00:05Z'),
+       ('btc', 'eur', 100000, '2026-12-07T10:00:00Z', now())`,
+    );
+    await fiatRateJob(db, 60_000).run();
+    const quotes = await source.query(
+      `SELECT "asset", "currency", "synced_at" FROM "price_quote" WHERE "asset" <> 'btc' ORDER BY 1, 2`,
+    );
+    const stale = t('2026-12-07T10:00:05Z');
+    expect(quotes.map((row: { asset: string; currency: string }) => [row.asset, row.currency])).toEqual([
+      ['chf', 'chf'],
+      ['chf', 'eur'],
+      ['eur', 'chf'],
+      ['eur', 'eur'],
+    ]);
+    // Every rate that uses the stale BTC/CHF quote keeps its sync time; only EUR in EUR uses the fresh quote alone.
+    expect(quotes[0].synced_at).toEqual(stale);
+    expect(quotes[1].synced_at).toEqual(stale);
+    expect(quotes[2].synced_at).toEqual(stale);
+    expect(new Date(quotes[3].synced_at).getTime()).toBeGreaterThan(stale.getTime());
+  });
+
   it('migrates down and up again', async () => {
     while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'DfxLink%'`)).length > 0) {
       await source.undoLastMigration();

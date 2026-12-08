@@ -106,15 +106,16 @@ export function fiatBalanceJob(
   };
 }
 
-type QuoteRow = { currency: string; price: number; source_time: Date };
+type QuoteRow = { currency: string; price: number; source_time: Date; synced_at: Date };
 type PointRow = { currency: string; resolution: string; time: string; price: number };
 
 /**
  * `dfx.fiat-rates`: the value of one EUR and one CHF in `chf`, `eur`, and `usd`, derived from the stored BTC prices
  * (BTC in the currency divided by BTC in EUR or CHF), as `price_quote` and `price_point` rows of the assets `eur` and
- * `chf`. The pre-computed portfolio values a fiat holding with them like any other asset; no further source is asked.
- * A rate whose BTC prices are missing is not written (the holding's value in that currency stays unknown). A series is
- * written again only when it changed since the last run of this process.
+ * `chf`, so a reader of the price tables (the pre-computed portfolio, once it is in this repository) can value a fiat
+ * holding like any other asset; no further source is asked. A rate whose BTC prices are missing is not written (the
+ * holding's value in that currency stays unknown); a rate carries the older `source_time` and `synced_at` of its two
+ * BTC quotes. A series is written again only when it changed since the last run of this process.
  */
 export function fiatRateJob(db: TransactionalDb, intervalMs: number): SyncJob {
   const written = new Map<string, string>();
@@ -123,7 +124,7 @@ export function fiatRateJob(db: TransactionalDb, intervalMs: number): SyncJob {
     intervalMs,
     run: async () => {
       const quotes = await db.query<QuoteRow>(
-        `SELECT "currency", "price", "source_time" FROM "price_quote" WHERE "asset" = $1`,
+        `SELECT "currency", "price", "source_time", "synced_at" FROM "price_quote" WHERE "asset" = $1`,
         [PRICE_ASSET],
       );
       const quote = new Map(quotes.map((row) => [row.currency, row]));
@@ -140,12 +141,15 @@ export function fiatRateJob(db: TransactionalDb, intervalMs: number): SyncJob {
           const sourceTime = new Date(
             Math.min(new Date(base.source_time).getTime(), new Date(other.source_time).getTime()),
           );
+          // The derived rate is only as fresh as the older of its two BTC quotes, so a stalled price sync never makes
+          // it look fresh (readers judge a quote by `synced_at`).
+          const syncedAt = new Date(Math.min(new Date(base.synced_at).getTime(), new Date(other.synced_at).getTime()));
           await db.query(
             `INSERT INTO "price_quote" ("asset", "currency", "price", "source_time", "synced_at")
-             VALUES ($1, $2, $3, $4, now())
+             VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT ("asset", "currency") DO UPDATE SET "price" = EXCLUDED."price",
                "source_time" = EXCLUDED."source_time", "synced_at" = EXCLUDED."synced_at"`,
-            [fiatPriceAsset(fiat), currency, Number(other.price) / Number(base.price), sourceTime],
+            [fiatPriceAsset(fiat), currency, Number(other.price) / Number(base.price), sourceTime, syncedAt],
           );
         }
       }
