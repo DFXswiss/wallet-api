@@ -62,14 +62,16 @@ function fakeApi(data: Record<string, { balances: FiatBalancesAnswer; movements:
   };
   return {
     balances: jest.fn(async (credential: string) => byCredential(credential).balances),
-    history: jest.fn(async (credential: string, currency: string, from: Date, limit: number): Promise<FiatHistoryPage> => {
-      const movements = byCredential(credential)
-        .movements.filter((item) => item.currency === currency && item.created >= from)
-        .sort((a, b) => a.created.getTime() - b.created.getTime())
-        .slice(0, limit);
-      const newest = movements.length === 0 ? null : movements[movements.length - 1].created;
-      return { movements, entries: movements.length, newest };
-    }),
+    history: jest.fn(
+      async (credential: string, currency: string, from: Date, limit: number): Promise<FiatHistoryPage> => {
+        const movements = byCredential(credential)
+          .movements.filter((item) => item.currency === currency && item.created >= from)
+          .sort((a, b) => a.created.getTime() - b.created.getTime())
+          .slice(0, limit);
+        const newest = movements.length === 0 ? null : movements[movements.length - 1].created;
+        return { movements, entries: movements.length, newest };
+      },
+    ),
   };
 }
 
@@ -99,6 +101,70 @@ describe('fiat balances in the database', () => {
        ($2, 'cred-b', 'failing'), ($3, 'cred-c', 'revoked')`,
       [A, B, C],
     );
+  });
+
+  it('lets wallet-api write the credential but never read it, and the sync service read but never write it', async () => {
+    const denied = 'permission denied';
+    // wallet-api: link, renew, unlink, and read the columns that are no secret.
+    const fresh = '00000000-0000-4000-8000-0000000000ef';
+    await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [fresh]);
+    expect(
+      await asRole(
+        source,
+        API_ROLE,
+        `INSERT INTO "dfx_link" ("wallet_account_id", "credential") VALUES ('${fresh}', 'x')`,
+      ),
+    ).toBe('ok');
+    expect(
+      await asRole(
+        source,
+        API_ROLE,
+        `INSERT INTO "dfx_link" ("wallet_account_id", "credential") VALUES ('${A}', 'renewed')
+         ON CONFLICT ("wallet_account_id") DO UPDATE SET "credential" = EXCLUDED."credential", "state" = 'linked'`,
+      ),
+      // An upsert reads the credential through EXCLUDED, so it is refused: a renewal is a plain UPDATE.
+    ).toContain(denied);
+    expect(
+      await asRole(source, API_ROLE, `UPDATE "dfx_link" SET "credential" = 'y' WHERE "wallet_account_id" = '${A}'`),
+    ).toBe('ok');
+    expect(await asRole(source, API_ROLE, `DELETE FROM "dfx_link" WHERE "wallet_account_id" = '${A}'`)).toBe('ok');
+    expect(await asRole(source, API_ROLE, `SELECT "wallet_account_id", "state", "linked_at" FROM "dfx_link"`)).toBe(
+      'ok',
+    );
+    // ... but never the credential: not selected, not with *, not returned, not in a condition.
+    for (const sql of [
+      `SELECT "credential" FROM "dfx_link"`,
+      `SELECT * FROM "dfx_link"`,
+      `SELECT count(*) FROM "dfx_link" WHERE "credential" = 'cred-a'`,
+      `UPDATE "dfx_link" SET "state" = 'linked' WHERE "wallet_account_id" = '${A}' RETURNING "credential"`,
+      `DELETE FROM "dfx_link" WHERE "wallet_account_id" = '${A}' RETURNING *`,
+    ]) {
+      expect(await asRole(source, API_ROLE, sql)).toContain(denied);
+    }
+    // The sync service reads it, and writes nothing of the link.
+    expect(await asRole(source, SYNC_ROLE, `SELECT "credential" FROM "dfx_link"`)).toBe('ok');
+    expect(await asRole(source, SYNC_ROLE, `UPDATE "dfx_link" SET "credential" = 'z'`)).toContain(denied);
+    expect(await asRole(source, SYNC_ROLE, `DELETE FROM "dfx_link"`)).toContain(denied);
+    expect(
+      await asRole(
+        source,
+        SYNC_ROLE,
+        `INSERT INTO "dfx_link" ("wallet_account_id", "credential") VALUES ('${fresh}', 'x')`,
+      ),
+    ).toContain(denied);
+
+    // The route's reads need nothing more than the API role has.
+    const runner = source.createQueryRunner();
+    await runner.startTransaction();
+    try {
+      await runner.query(`SET LOCAL ROLE "${API_ROLE}"`);
+      const store = new FiatStore(runner);
+      expect(await store.account(B)).toEqual({ link: { state: 'failing', syncedAt: null }, balances: [] });
+      expect(await store.movements(B)).toEqual([]);
+    } finally {
+      await runner.rollbackTransaction();
+      await runner.release();
+    }
   });
 
   it('lets wallet-api keep the link and read the fiat rows, and only the sync service write them', async () => {
@@ -171,9 +237,9 @@ describe('fiat balances in the database', () => {
       { currency: 'EUR', available: '100.00', reserved: '20.00', pending: '5.00' },
     ]);
     expect(
-      (await source.query(`SELECT "id" FROM "fiat_balance_movement" WHERE "wallet_account_id" = $1 ORDER BY "id"`, [A])).map(
-        (row: { id: string }) => row.id,
-      ),
+      (
+        await source.query(`SELECT "id" FROM "fiat_balance_movement" WHERE "wallet_account_id" = $1 ORDER BY "id"`, [A])
+      ).map((row: { id: string }) => row.id),
     ).toEqual(['c1', 'd1', 'r1', 's1']);
 
     // The endpoint reads the account and its movements.
@@ -304,9 +370,9 @@ describe('fiat balances in the database', () => {
     await expect(
       fiatBalanceJob(db, down, CONFIG, jest.fn(), new MemoryLogger(), () => t('2026-12-07T10:06:00Z')).run(),
     ).rejects.toThrow('fiat balances not synced (http-503)');
-    expect(await source.query(`SELECT "synced_at", "error" FROM "fiat_sync_state" WHERE "wallet_account_id" = $1`, [A])).toEqual([
-      { synced_at: now, error: 'http-503' },
-    ]);
+    expect(
+      await source.query(`SELECT "synced_at", "error" FROM "fiat_sync_state" WHERE "wallet_account_id" = $1`, [A]),
+    ).toEqual([{ synced_at: now, error: 'http-503' }]);
 
     // A database error is the run's failure, not the account's.
     const broken = {
@@ -345,9 +411,7 @@ describe('fiat balances in the database', () => {
         : { movements: [], entries: 0, newest: null },
     );
     await fiatBalanceJob(db, stuck, CONFIG, jest.fn(), new MemoryLogger()).run();
-    expect(
-      await source.query(`SELECT "wallet_account_id", "error" FROM "fiat_sync_state" ORDER BY 1`),
-    ).toEqual([
+    expect(await source.query(`SELECT "wallet_account_id", "error" FROM "fiat_sync_state" ORDER BY 1`)).toEqual([
       { wallet_account_id: A, error: 'history-stuck' },
       { wallet_account_id: B, error: null },
     ]);
@@ -368,29 +432,34 @@ describe('fiat balances in the database', () => {
     });
     stuck.history.mockClear();
     await fiatBalanceJob(db, stuck, { ...CONFIG, maxHistoryPages: 2 }, jest.fn(), new MemoryLogger()).run();
-    expect(stuck.history.mock.calls.filter(([credential, currency]) => credential === 'cred-a' && currency === 'EUR')).toHaveLength(2);
+    expect(
+      stuck.history.mock.calls.filter(([credential, currency]) => credential === 'cred-a' && currency === 'EUR'),
+    ).toHaveLength(2);
     expect(await source.query(`SELECT "error" FROM "fiat_sync_state" WHERE "wallet_account_id" = $1`, [A])).toEqual([
       { error: null },
     ]);
 
     await source.query(`DELETE FROM "dfx_link" WHERE "wallet_account_id" = $1`, [A]);
     expect(await store.save(A, balances([1n, 0n, 0n]), [], new Date())).toBe(false);
-    expect(await source.query(`SELECT count(*)::int AS "n" FROM "fiat_balance" WHERE "wallet_account_id" = $1`, [A])).toEqual([
-      { n: 0 },
-    ]);
+    expect(
+      await source.query(`SELECT count(*)::int AS "n" FROM "fiat_balance" WHERE "wallet_account_id" = $1`, [A]),
+    ).toEqual([{ n: 0 }]);
   });
 
   it('deletes the synced rows with the link', async () => {
     const api = fakeApi({
-      'cred-a': { balances: balances([100n, 0n, 0n]), movements: [mv('d', 'DepositCredited', '2026-12-01T00:00:00Z', 100n, 0n)] },
+      'cred-a': {
+        balances: balances([100n, 0n, 0n]),
+        movements: [mv('d', 'DepositCredited', '2026-12-01T00:00:00Z', 100n, 0n)],
+      },
       'cred-b': { balances: balances([0n, 0n, 0n]), movements: [] },
     });
     await fiatBalanceJob(db, api, CONFIG, jest.fn(), new MemoryLogger()).run();
     await source.query(`DELETE FROM "dfx_link" WHERE "wallet_account_id" = $1`, [A]);
     for (const table of ['fiat_sync_state', 'fiat_balance', 'fiat_balance_movement']) {
-      expect(await source.query(`SELECT count(*)::int AS "n" FROM "${table}" WHERE "wallet_account_id" = $1`, [A])).toEqual([
-        { n: 0 },
-      ]);
+      expect(
+        await source.query(`SELECT count(*)::int AS "n" FROM "${table}" WHERE "wallet_account_id" = $1`, [A]),
+      ).toEqual([{ n: 0 }]);
     }
   });
 
@@ -402,9 +471,9 @@ describe('fiat balances in the database', () => {
     // With BTC in CHF only, only the rate of CHF in CHF is known.
     await source.query(`INSERT INTO "price_quote" VALUES ('btc', 'chf', 90000, '2026-12-07T10:00:00Z', now())`);
     await job.run();
-    expect(await source.query(`SELECT "asset", "currency", "price" FROM "price_quote" WHERE "asset" <> 'btc'`)).toEqual([
-      { asset: 'chf', currency: 'chf', price: 1 },
-    ]);
+    expect(await source.query(`SELECT "asset", "currency", "price" FROM "price_quote" WHERE "asset" <> 'btc'`)).toEqual(
+      [{ asset: 'chf', currency: 'chf', price: 1 }],
+    );
     await source.query(`DELETE FROM "price_quote"`);
 
     await source.query(
@@ -422,7 +491,9 @@ describe('fiat balances in the database', () => {
     const quotes = await source.query(
       `SELECT "asset", "currency", "price", "source_time" FROM "price_quote" WHERE "asset" <> 'btc' ORDER BY 1, 2`,
     );
-    expect(quotes.map((row: { asset: string; currency: string; price: number }) => [row.asset, row.currency, row.price])).toEqual([
+    expect(
+      quotes.map((row: { asset: string; currency: string; price: number }) => [row.asset, row.currency, row.price]),
+    ).toEqual([
       ['chf', 'chf', 1],
       ['chf', 'eur', 100000 / 90000],
       ['chf', 'usd', 110000 / 90000],
@@ -435,7 +506,14 @@ describe('fiat balances in the database', () => {
       `SELECT "asset", "currency", extract(epoch FROM "time")::int AS "time", "price" FROM "price_point"
        WHERE "asset" <> 'btc' ORDER BY 1, 2, 3`,
     );
-    expect(points.map((row: { asset: string; currency: string; time: number; price: number }) => [row.asset, row.currency, row.time, row.price])).toEqual([
+    expect(
+      points.map((row: { asset: string; currency: string; time: number; price: number }) => [
+        row.asset,
+        row.currency,
+        row.time,
+        row.price,
+      ]),
+    ).toEqual([
       ['chf', 'chf', 1000, 1],
       ['chf', 'chf', 2500, 1],
       ['chf', 'eur', 1000, 100000 / 90000],

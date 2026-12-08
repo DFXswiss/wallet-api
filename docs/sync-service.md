@@ -32,10 +32,10 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads                                                     | Writes                                                                                                                        |
-| ------------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | everything except the sync service's own `btc_probe_turn` | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `dfx_link`), request rows                                       |
-| `wallet_sync` | the tables it syncs, and `dfx_link`                       | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`, `fiat_*`) and its own `btc_probe_turn`; nothing of the others |
+| Role          | Reads                                                                               | Writes                                                                                                                                  |
+| ------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | everything except the sync service's own `btc_probe_turn` and `dfx_link.credential` | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `dfx_link`), request rows                                    |
+| `wallet_sync` | the tables it syncs, and `dfx_link`                                                 | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`, `fiat_*`) and its own `btc_probe_turn`; nothing of the others |
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`); wallet-api inserts requests and renews their times only (an expired request
@@ -483,10 +483,10 @@ logs nothing. While it is on without `SYNC_DFX_API_URL` it has no jobs and warns
 `notSynced` for every linked account.
 
 - **Source.** The DFX API, with the read-only credential each wallet stored when it linked its DFX account
-  (`dfx_link`, readable by `wallet_sync`, written only by wallet-api): `GET /v1/fiat-balance`
+  (`dfx_link`; only `wallet_sync` reads the column `credential`, wallet-api writes it and may not select it): `GET /v1/fiat-balance`
   (`{ balances: [{ currency, available, reserved, pending }], updated }`) and
   `GET /v1/fiat-balance/history?currency&from&limit` (an array of `{ id, type, currency, amount, availableDelta,
-  reservedDelta, orderId?, transactionUid?, created }`, `type` one of `DepositCredited`, `BuyReserved`,
+reservedDelta, orderId?, transactionUid?, created }`, `type` one of `DepositCredited`, `BuyReserved`,
   `BuyReservationReleased`, `BuySettled`, `SaleProceedsCredited`, `PayoutReserved`, `PayoutSent`, `PayoutReturned`).
   GET only, no redirect, 15 s and 1 MiB per answer. Amounts are decimals with at most two places; another answer stores
   nothing. Requests carry the credential of one account and nothing of another; errors are stored as short codes,
@@ -509,12 +509,12 @@ logs nothing. While it is on without `SYNC_DFX_API_URL` it has no jobs and warns
   movement with what it moved of `available + reserved`, and an opening entry for what the stored movements do not
   explain.
 
-| Variable                              | Required             | Meaning                                                      |
-| ------------------------------------- | -------------------- | ------------------------------------------------------------ |
-| `SYNC_DFX_API_URL`                    | when fiatBalances on | `https://` URL of the DFX API (`http://` only on `loc`)      |
-| `SYNC_DFX_FIAT_INTERVAL_SECONDS`      | no                   | interval of `dfx.fiat-balances`, 60 (10 to 3600)             |
-| `SYNC_DFX_FIAT_RATE_INTERVAL_SECONDS` | no                   | interval of `dfx.fiat-rates`, 60 (10 to 3600)                |
-| `SYNC_DFX_FIAT_BATCH`                 | no                   | linked accounts one run of `dfx.fiat-balances` syncs, 50     |
+| Variable                              | Required             | Meaning                                                  |
+| ------------------------------------- | -------------------- | -------------------------------------------------------- |
+| `SYNC_DFX_API_URL`                    | when fiatBalances on | `https://` URL of the DFX API (`http://` only on `loc`)  |
+| `SYNC_DFX_FIAT_INTERVAL_SECONDS`      | no                   | interval of `dfx.fiat-balances`, 60 (10 to 3600)         |
+| `SYNC_DFX_FIAT_RATE_INTERVAL_SECONDS` | no                   | interval of `dfx.fiat-rates`, 60 (10 to 3600)            |
+| `SYNC_DFX_FIAT_BATCH`                 | no                   | linked accounts one run of `dfx.fiat-balances` syncs, 50 |
 
 ## Health and metrics
 

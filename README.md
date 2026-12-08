@@ -1032,7 +1032,7 @@ While it is off, `GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` befor
 feature), and the sync service has no fiat jobs and logs nothing about them.
 
 Balances and their history come only from this service's database. The sync service reads them from the DFX API with
-the read-only credential of the linked account (`dfx_link`, kept by the link routes of the DFX history) and writes
+the read-only credential of the linked account (`dfx_link`, kept by the link routes of the DFX history; the API role may write the credential but not select it, only the sync service reads it) and writes
 `fiat_balance`, `fiat_balance_movement`, and `fiat_sync_state` (docs/sync-service.md, "Fiat balances"). Placing an
 order (deposit instructions, buy from the balance, sell into the balance, payout) goes from the wallet to the DFX API
 through the DFX login, the exception of the architecture rule; it shows here once the sync service has read it.
