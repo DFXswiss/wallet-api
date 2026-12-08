@@ -22,6 +22,7 @@ import {
 } from './chain-data';
 import {
   AddressChain,
+  DESCRIPTOR_SCRIPT_TYPES,
   WalletDescriptor,
   deriveAddress,
   parseWalletDescriptor,
@@ -43,6 +44,8 @@ export type ElectrumApi = {
   unsubscribe(scripthashes: readonly string[], stop?: () => boolean): Promise<void>;
   isSubscribed(scripthash: string): boolean;
   unwatch(scripthash: string): void;
+  /** Every scripthash the connection keeps subscribed (and subscribes again after a reconnect). */
+  watched(): string[];
 };
 
 /** What the reads of one address use of a connection. */
@@ -641,6 +644,25 @@ export class BitcoinChainSync {
       // No further batch after a timeout of this run; the rest is unwatched all the same.
       await this.addressElectrum.unsubscribe(scripthashes, () => this.runTimedOut);
       this.log.info('requested addresses expired', { blockchain: this.blockchain, addresses: scripthashes.length });
+    }
+    // Addresses whose rows went with their descriptor (a deleted imported seed) are no longer followed.
+    await this.unsubscribeOrphans(this.addressElectrum.watched());
+  }
+
+  /**
+   * Unsubscribes the scripthashes that no longer have a watched address; the rest stay as they are. Like every request
+   * of a run, nothing is sent after a timeout of this run (`runTimedOut`) or while a reconnect resubscribes; a later
+   * sweep unsubscribes them. A notification of such an address meanwhile finds no row and books nothing.
+   */
+  private async unsubscribeOrphans(scripthashes: readonly string[]): Promise<void> {
+    if (scripthashes.length === 0 || this.runTimedOut || this.addressElectrum.resubscribing) {
+      return;
+    }
+    const known = await this.store.knownScripthashes(scripthashes);
+    const orphans = scripthashes.filter((hash) => !known.has(hash));
+    if (orphans.length > 0) {
+      await this.addressElectrum.unsubscribe(orphans, () => this.runTimedOut);
+      this.log.info('addresses without row unsubscribed', { blockchain: this.blockchain, addresses: orphans.length });
     }
   }
 
@@ -1278,11 +1300,16 @@ export class BitcoinChainSync {
 
   /** Derives receive and change addresses of every descriptor until `gap_limit` unused ones follow the last used. */
   private async extendGaps(): Promise<void> {
-    for (const row of await this.store.descriptors()) {
+    const rows = await this.store.descriptors();
+    // A descriptor deleted with its imported seed leaves the cache as well.
+    const current = new Set(rows.map((row) => row.id));
+    [...this.descriptors.keys()].filter((id) => !current.has(id)).forEach((id) => this.descriptors.delete(id));
+    for (const row of rows) {
       let descriptor = this.descriptors.get(row.id);
       if (!descriptor) {
         try {
-          descriptor = parseWalletDescriptor(row.descriptor, this.chain.network);
+          // wallet-api accepts `wpkh` for the passkey wallet and all four types for an imported seed (M-03 part B).
+          descriptor = parseWalletDescriptor(row.descriptor, this.chain.network, DESCRIPTOR_SCRIPT_TYPES);
         } catch (error) {
           this.log.warn('descriptor refused', { blockchain: this.blockchain, descriptorId: row.id, error });
           await this.store.markDescriptorError(row.id, error);

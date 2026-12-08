@@ -5,7 +5,7 @@ import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
 import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balance-history.service';
 import { ChainService } from '../../src/bitcoin/chain/chain.service';
-import { ChainStore } from '../../src/bitcoin/chain/chain.store';
+import { ChainStore, PASSKEY_WALLET } from '../../src/bitcoin/chain/chain.store';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
@@ -235,7 +235,9 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
       await owner.query(`SELECT "descriptor_id" FROM "btc_watched_address" WHERE "address" = $1`, [RECEIVE]),
     ).toEqual([{ descriptor_id: id }]);
     // Before the holder's submit, RECEIVE is an unclaimed address of the other account's descriptor.
-    await expect(new ChainStore(api).descriptorAddresses(REGTEST, INTRUDER)).resolves.toEqual([RECEIVE]);
+    await expect(new ChainStore(api).descriptorAddresses(REGTEST, INTRUDER, PASSKEY_WALLET)).resolves.toEqual([
+      RECEIVE,
+    ]);
     await expect(
       service.submit(HOLDER, REGTEST, { prepareId: prepared.prepareId, transactionHex: signedHex(prepared) }),
     ).resolves.toMatchObject({ httpStatus: 202 });
@@ -247,7 +249,7 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
   // The owner decides over the descriptor: the holder spends, the other account is refused.
   it('lets the owner spend an address that another account’s descriptor linked before the owner’s submit', async () => {
     await linkedBeforeHolderSubmit();
-    await expect(new ChainStore(api).descriptorAddresses(REGTEST, INTRUDER)).resolves.toEqual([]);
+    await expect(new ChainStore(api).descriptorAddresses(REGTEST, INTRUDER, PASSKEY_WALLET)).resolves.toEqual([]);
     await expect(holderPrepare()).resolves.toMatchObject({ amount: 50_000, inputs: [{ address: RECEIVE }] });
     await owner.query('DELETE FROM "bitcoin_prepared_payment"');
     const intruder = () =>
@@ -331,7 +333,9 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
       ],
       [1, 0],
     );
-    await expect(new ChainStore(api).descriptorAddresses(REGTEST, INTRUDER)).resolves.toEqual([derived]);
+    await expect(new ChainStore(api).descriptorAddresses(REGTEST, INTRUDER, PASSKEY_WALLET)).resolves.toEqual([
+      derived,
+    ]);
     return unclaimed;
   }
 
@@ -386,7 +390,9 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
     );
     await syncPass();
     // `account` in descriptor mode lists the unclaimed address and leaves the owned one out.
-    await expect(new ChainStore(api).descriptorAddresses(REGTEST, INTRUDER)).resolves.toEqual([unclaimed]);
+    await expect(new ChainStore(api).descriptorAddresses(REGTEST, INTRUDER, PASSKEY_WALLET)).resolves.toEqual([
+      unclaimed,
+    ]);
     // Asked for the first time: the owned address is masked, the unclaimed one of its own descriptor is not.
     await expect(new ChainStore(api).requestAddresses(REGTEST, INTRUDER, [RECEIVE, unclaimed], 1_000)).resolves.toEqual(
       new Set([RECEIVE]),

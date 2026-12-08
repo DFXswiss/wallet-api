@@ -16,6 +16,7 @@ import { BtcAddressRequest1798450000000 } from '../migrations/1798450000000-BtcA
 import { ProvenAddressOwner1798480000000 } from '../migrations/1798480000000-ProvenAddressOwner';
 import { BtcProbeTurn1798490000000 } from '../migrations/1798490000000-BtcProbeTurn';
 import { PasskeyCeremonyBegin1798720000000 } from '../migrations/1798720000000-PasskeyCeremonyBegin';
+import { EncryptedSecret1798730000000 } from '../migrations/1798730000000-EncryptedSecret';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -37,4 +38,5 @@ export const WALLET_MIGRATIONS = [
   ProvenAddressOwner1798480000000,
   BtcProbeTurn1798490000000,
   PasskeyCeremonyBegin1798720000000,
+  EncryptedSecret1798730000000,
 ];
