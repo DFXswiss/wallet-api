@@ -166,9 +166,11 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
 - **Configuration.** Per blockchain the sync service gets one Electrum endpoint, set in the infrastructure repository;
   on `prd` only DFX's own index (2.2). No credentials: it has no RPC user.
   `ESPLORA_BASE_URLS` and `ESPLORA_REGTEST_URL` are dropped with the forwarding routes; `EVM_RPC_URLS`,
-  `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, and `WALLET_PRICE_HISTORY_URL` move to the sync service. wallet-api gets the
-  list of its blockchains per environment in `src/config/environments/<env>.ts`, like the wallet families, and stops
-  reading these variables.
+  `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, and `WALLET_PRICE_HISTORY_URL` move to the sync service, and wallet-api
+  stops reading these variables. The blockchains allowed per environment are set in code, for the sync service in
+  `src/sync/bitcoin/bitcoin-config.ts` and for the routes of wallet-api in `src/bitcoin/chain/chain-networks.ts`, not in
+  `src/config/environments/<env>.ts`, which holds only boolean feature switches (CONTRIBUTING.md, "Feature
+  configuration").
 - **Health.** `sync_job_state` holds per job the last run, the last success, the last error, and the lag. wallet-api
   answers `syncedAt` from the data rows; the health route may report a stalled job from `sync_job_state` (a database
   read). The sync service's own `/health` is `unhealthy` (503) while a job stalls and `degraded` (200, with the lag)
@@ -429,7 +431,9 @@ and accepted (2.2) and the sync service at the tip.
   (the `spark` family is `false` in every environment). A task of its own completes it with low priority and makes it
   rule-conforming: its traffic runs through wallet-api and the sync service (requests and answers as rows; interactive
   signing rounds need a transport hook in the SDK) instead of from the device to the Spark operators and Breez. Until
-  then the loader is known violation C7 in DFXswiss/packages; that task removes it and only then switches Spark on.
+  then the loader is known violation C7 in DFXswiss/packages; that task removes it. Only after that is Spark switched
+  on, by a configuration pull request of its own on a person's explicit order (CONTRIBUTING.md, "Development and
+  release workflow").
 - **D5 Customer-data rule for the Electrum queries (decided 2026-12-01, final version of the day).** dfxnode is DFX's
   internal, secured infrastructure; addresses (scripthashes) may go there, with no further customer-data rule for that
   path. On `prd`, nodes and indexes run only on dfxnode; the customer-data host runs no node and no index, and on the

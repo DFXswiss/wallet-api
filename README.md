@@ -1190,10 +1190,14 @@ itself can run as a member of the `wallet_api` role, which may not change the sc
 
 ## Branch model
 
+This is the flow of today. The rule of the DFX development and release workflow differs: feature branch -> `develop`
+-> `staging` -> `main`, each branch deploying only its own environment, automatic deployments, and release pull
+requests only from the release automation (CONTRIBUTING.md, "Branch flow and deployments: rule and today's deviation").
+
 - `develop` is the integration branch. Pull requests target `develop` once that branch exists.
 - `staging` is the pre-production line. The `staging-from-main.yml` workflow moves it, and nothing else does: every
   new `main` head is fast-forwarded onto `staging`, and that run then starts the `stg` build even when `staging`
-  already points at that head. Pull requests never target `staging`.
+  already points at that head. Today pull requests never target `staging`.
 - `main` is the release line. A push to `main` creates `develop` when it is absent.
 
 ## Development
@@ -1216,9 +1220,11 @@ caller sets its own `User-Agent`. Some upstreams, CoinGecko among them, refuse r
 ## Image
 
 The container image is `dfxswiss/wallet-api`. `develop` publishes the tag `beta`, the `staging`
-branch publishes the tag `stg`, and `main` publishes the tag `latest`. The `staging-from-main.yml` workflow keeps
+branch publishes the tag `stg`, and `main` publishes the tag `latest`. Today the `staging-from-main.yml` workflow keeps
 `staging` at every new `main` head as a fast-forward and starts the `stg` build for it, including when `staging`
-already points at the head. Every run pushes the commit SHA tag; each run points the channel tag at the image of the
+already points at the head. This is a deviation from the rule of the DFX development and release workflow, under which
+`staging` moves only through the release pull request from `develop` and never follows `main` (CONTRIBUTING.md,
+"Branch flow and deployments: rule and today's deviation"). Every run pushes the commit SHA tag; each run points the channel tag at the image of the
 branch's current head once that image exists;
 a manual run publishes only from the channel's own branch. The publishing jobs run in the GitHub environments
 `development`, `staging` and `production`. These protect the release secrets only once the settings in
