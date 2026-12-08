@@ -122,6 +122,11 @@ type Context = {
   sparkSessionBody: () => Promise<unknown>;
   /** The body of combine (two PSBTs, each signed by one key) or submit (one PSBT with both signatures). */
   ultraBody: (route: 'combine' | 'submit') => Promise<unknown>;
+  /**
+   * The body of the Ultra prepare, after the payment the submit case queued was broadcast: no broadcaster runs here,
+   * and a queued payment of the account refuses every further prepare (409 `PaymentUnresolved`).
+   */
+  ultraPrepareBody: () => Promise<unknown>;
 };
 
 function cases(context: Context): Case[] {
@@ -352,7 +357,7 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: `${ultra}/prepare`,
       session: true,
-      json: { id: ULTRA_ID, destination: DESTINATION, amount: '40000', feeRate: 2 },
+      json: () => context.ultraPrepareBody(),
     },
     {
       route: `POST ${ultraRoute}/combine`,
@@ -702,6 +707,16 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       return route === 'combine'
         ? { preparedId: prepared.id, psbts: [cosign(prepared.psbt, a), cosign(prepared.psbt, b)] }
         : { preparedId: prepared.id, psbt: cosign(cosign(prepared.psbt, a), b) };
+    },
+    // What the broadcaster of the sync service writes once the node took the queued payment.
+    ultraPrepareBody: async () => {
+      await app
+        .get(DataSource)
+        .query(
+          `UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast' WHERE "wallet_account_id" = $1 AND "status" = 'queued'`,
+          [ACCOUNT_ID],
+        );
+      return { id: ULTRA_ID, destination: DESTINATION, amount: '40000', feeRate: 2 };
     },
   });
 
