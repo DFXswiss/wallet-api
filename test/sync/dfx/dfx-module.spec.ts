@@ -4,6 +4,7 @@ import {
   LINK_JOB,
   MATCH_JOB,
   OPEN_SYNC_MS,
+  OPEN_WINDOW_MS,
   RETRY_MAX_MS,
   RETRY_MIN_MS,
   REVOKE_GIVE_UP_MS,
@@ -72,11 +73,16 @@ describe('DFX link job', () => {
     expect(trigger).toHaveBeenCalledWith(MATCH_JOB);
   });
 
-  it('deletes a credential it cannot open without asking the DFX API', async () => {
-    const { calls, client, job } = fakes({ revocations: [link('a', { credential: Buffer.from('x') })] });
+  it('deletes a credential it cannot open without asking the DFX API, and says so in the link', async () => {
+    const { calls, client, job } = fakes({
+      revocations: [link('a', { credential: Buffer.from('x') }), link('b', { keyId: 'other' })],
+    });
     await job.run();
     expect(client.revoke).not.toHaveBeenCalled();
-    expect(calls).toEqual([['end', expect.anything(), 'revoking', 'revoked', null]]);
+    expect(calls).toEqual([
+      ['end', expect.anything(), 'revoking', 'revoked', 'credential-unreadable'],
+      ['end', expect.anything(), 'revoking', 'revoked', 'credential-unreadable'],
+    ]);
   });
 
   it('tries a failed revocation again later, and deletes the credential after a day', async () => {
@@ -92,15 +98,28 @@ describe('DFX link job', () => {
     expect(log.messages('warn')).toEqual(['DFX credential not revoked at the DFX API, deleted']);
   });
 
-  it('stores the history of a due link; soon again while a business transaction is open', async () => {
+  it('stores the history of a due link; an unassigned deposit keeps the idle schedule', async () => {
     const { calls, client, log, trigger, job } = fakes({ links: [link('a')] });
     await job.run();
     expect(client.history).toHaveBeenCalledWith(CREDENTIAL);
-    // DFX_ANSWER holds an unassigned deposit, which is open
-    expect(calls).toEqual([['save', link('a'), expect.any(Array), new Date(NOW + OPEN_SYNC_MS)]]);
+    // DFX_ANSWER holds completed transactions and an unassigned deposit: nothing is about to change
+    expect(calls).toEqual([['save', link('a'), expect.any(Array), new Date(NOW + IDLE_SYNC_MS)]]);
     expect((calls[0][2] as DfxRow[]).map((row) => row.uid)).toEqual(['T3', 'T1A2B3C4D5']);
     expect(log.messages('warn')).toEqual(['DFX history entries of unknown types left out']);
     expect(trigger).toHaveBeenCalledWith(MATCH_JOB);
+  });
+
+  it.each([
+    ['a business transaction of the last day is open', 'KycRequired', NOW - 1000, OPEN_SYNC_MS],
+    ['a payment is awaited since just now', 'WaitingForPayment', NOW, OPEN_SYNC_MS],
+    ['the open business transaction is older than a day', 'KycRequired', NOW - OPEN_WINDOW_MS, IDLE_SYNC_MS],
+    ['the recent business transaction is final', 'Failed', NOW - 1000, IDLE_SYNC_MS],
+  ])('syncs the link again by its schedule when %s', async (_case, state, created, delay) => {
+    const { links, client, job } = fakes({ links: [link('a')] });
+    const entry = { uid: 'B1', type: 'Buy', state, date: new Date(created).toISOString() };
+    client.history.mockResolvedValue({ body: { transactions: [entry], unassigned: [] } });
+    await job.run();
+    expect(links.saveHistory.mock.calls[0][2]).toEqual(new Date(NOW + delay));
   });
 
   it('syncs a link without open business transactions every few minutes', async () => {
@@ -200,7 +219,7 @@ describe('history matching job', () => {
         },
       ),
     };
-    const job = matchJob(matches);
+    const job = matchJob(matches, new MemoryLogger());
     expect(job.name).toBe(MATCH_JOB);
     await job.run();
     expect(matches.rematch.mock.calls.map(([account]) => account)).toEqual(['a', 'b']);
@@ -208,7 +227,8 @@ describe('history matching job', () => {
     expect(results[0].fingerprint).toMatch(/^[0-9a-f]{64}$/);
   });
 
-  it('leaves an account whose link changed during its match for the next run, and fails on other errors', async () => {
+  it('leaves an account whose link changed during its match for the next run', async () => {
+    const log = new MemoryLogger();
     const matches = {
       dueAccounts: jest.fn(async () => ['a', 'b']),
       rematch: jest.fn(async (account: string) => {
@@ -218,12 +238,24 @@ describe('history matching job', () => {
         return true;
       }),
     };
-    await expect(matchJob(matches).run()).resolves.toBeUndefined();
+    await expect(matchJob(matches, log).run()).resolves.toBeUndefined();
     expect(matches.rematch).toHaveBeenCalledTimes(2);
-    matches.rematch.mockRejectedValueOnce(new Error('database down'));
-    await expect(matchJob(matches).run()).rejects.toThrow('database down');
-    matches.rematch.mockRejectedValueOnce('thrown text');
-    await expect(matchJob(matches).run()).rejects.toBe('thrown text');
+    expect(log.messages('warn')).toEqual([]);
+  });
+
+  it('matches the other accounts when one fails, and fails the run after them', async () => {
+    const log = new MemoryLogger();
+    const matches = {
+      dueAccounts: jest.fn(async () => ['a', 'b', 'c']),
+      rematch: jest.fn(async (_account: string) => true),
+    };
+    matches.rematch
+      .mockRejectedValueOnce(Object.assign(new Error('secret text'), { code: '23505' }))
+      .mockRejectedValueOnce('thrown text');
+    await expect(matchJob(matches, log).run()).rejects.toThrow('History match failed for 2 account(s)');
+    expect(matches.rematch.mock.calls.map(([account]) => account)).toEqual(['a', 'b', 'c']);
+    expect(log.messages('warn')).toEqual(['History match of an account failed', 'History match of an account failed']);
+    expect(log.entries.map((entry) => entry.fields)).toEqual([{ code: '23505' }, { code: 'unknown' }]);
   });
 });
 

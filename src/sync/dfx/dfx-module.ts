@@ -17,16 +17,21 @@ export const MATCH_INTERVAL_MS = 10_000;
 /** Links and accounts per run. */
 export const LINK_BATCH = 20;
 export const MATCH_BATCH = 50;
-/** The next sync of a link: soon while a business transaction is open, else every 5 minutes. */
+/**
+ * The next sync of a link: soon while a business transaction created within the last day is open, else every 5 minutes.
+ * An unassigned deposit and an older open transaction (one waiting for KYC, for example) keep the 5-minute schedule.
+ */
 export const OPEN_SYNC_MS = 30_000;
 export const IDLE_SYNC_MS = 5 * 60_000;
+export const OPEN_WINDOW_MS = 24 * 60 * 60_000;
 /** After a failure: 1 minute, doubling with every further failure, at most 1 hour. */
 export const RETRY_MIN_MS = 60_000;
 export const RETRY_MAX_MS = 60 * 60_000;
 /** An unlinked credential the DFX API did not take back within this time is deleted all the same. */
 export const REVOKE_GIVE_UP_MS = 24 * 60 * 60_000;
 
-const FINAL_STATES = new Set(['completed', 'failed', 'returned']);
+/** States in which a business transaction waits for nothing the next minutes. */
+const IDLE_STATES = new Set(['completed', 'failed', 'returned', 'unassigned']);
 
 type Client = Pick<DfxHistoryClient, 'history' | 'revoke'>;
 type Links = Pick<DfxStore, 'dueRevocations' | 'dueLinks' | 'end' | 'defer' | 'saveHistory'>;
@@ -75,7 +80,10 @@ export function linkJob(
             tried += 1;
             await client.revoke(credential);
           }
-          changed = (await links.end(link, 'revoking', 'revoked', null)) || changed;
+          // A credential this service cannot open (a new key pair) may still be valid at the DFX API: the link ends with
+          // `credential-unreadable`, so the app can tell the user to revoke it there.
+          const error = credential === undefined ? 'credential-unreadable' : null;
+          changed = (await links.end(link, 'revoking', 'revoked', error)) || changed;
         } catch (error) {
           failed += 1;
           if (now() - link.updatedAt.getTime() >= REVOKE_GIVE_UP_MS) {
@@ -103,7 +111,9 @@ export function linkJob(
           if (history.skipped > 0) {
             log.warn('DFX history entries of unknown types left out', { skipped: history.skipped });
           }
-          const pending = history.rows.some((row) => !FINAL_STATES.has(dfxState(row.state)));
+          const pending = history.rows.some(
+            (row) => !IDLE_STATES.has(dfxState(row.state)) && now() - row.createdAt.getTime() < OPEN_WINDOW_MS,
+          );
           const next = new Date(now() + (pending ? OPEN_SYNC_MS : IDLE_SYNC_MS));
           changed = (await links.saveHistory(link, history.rows, next)) || changed;
         } catch (error) {
@@ -123,13 +133,16 @@ export function linkJob(
 
 /**
  * The matching job: recomputes the merged history of every due account (src/sync/dfx/history-matcher.ts). An account
- * whose link changed during its match (a serialization failure) stays due and is matched again in the next run.
+ * whose link changed during its match (a serialization failure) stays due and is matched again in the next run. Any
+ * other failure of one account is logged and does not stop the others; the run fails after the loop, so `/health`
+ * shows it.
  */
-export function matchJob(matches: Matches): SyncJob {
+export function matchJob(matches: Matches, log: SyncLogger): SyncJob {
   return {
     name: MATCH_JOB,
     intervalMs: MATCH_INTERVAL_MS,
     run: async () => {
+      let failed = 0;
       for (const account of await matches.dueAccounts(MATCH_BATCH)) {
         try {
           await matches.rematch(account, (chain, dfx) => {
@@ -137,10 +150,15 @@ export function matchJob(matches: Matches): SyncJob {
             return { entries, fingerprint: fingerprint(entries) };
           });
         } catch (error) {
-          if ((error as { code?: unknown })?.code !== SERIALIZATION_FAILURE) {
-            throw error;
+          const code = (error as { code?: unknown })?.code;
+          if (code !== SERIALIZATION_FAILURE) {
+            failed += 1;
+            log.warn('History match of an account failed', { code: typeof code === 'string' ? code : 'unknown' });
           }
         }
+      }
+      if (failed > 0) {
+        throw new Error(`History match failed for ${failed} account(s)`);
       }
     },
   };
@@ -157,7 +175,7 @@ export const dfxModule =
     if (!dfx.enabled) {
       return { jobs: [] };
     }
-    const jobs = [matchJob(new HistoryStore(db))];
+    const jobs = [matchJob(new HistoryStore(db), log)];
     if (dfx.link === null) {
       log.warn('DFX link sync not configured: SYNC_DFX_API_URL and SYNC_DFX_CREDENTIAL_KEY are unset');
     } else {

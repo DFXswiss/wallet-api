@@ -505,7 +505,8 @@ again.
 | `dfx.links`     | 10 s     | First the unlinked accounts (`revoking`): revokes the credential at the DFX API (`DELETE /v1/history-grant/current`), then deletes it and the account's DFX rows. Then up to 20 due links (`active`): reads `GET /v1/history-grant/transactions` with the credential (header `DFX-HISTORY-TOKEN`) and replaces the account's `dfx_transaction` rows in one transaction. |
 | `history.match` | 10 s     | Up to 50 due accounts: reads the account's chain transactions and DFX rows on one snapshot and replaces its `wallet_history_entry` rows when the result changed.                                                                                                                                                                                                        |
 
-- **Schedule.** A link is read again after 30 s while one of its business transactions is open, else after 5 minutes.
+- **Schedule.** A link is read again after 30 s while one of its business transactions created within the last day is
+  open, else after 5 minutes (an unassigned deposit, or a transaction that waits longer, for KYC for example).
   A failure (no answer, a status other than 200, 401, or 403, a malformed answer) waits 1 minute, doubling up to 1 hour,
   and is stored as a short code in `dfx_link.last_error` (`unreachable`, `http-<status>`, `malformed`), never as text of
   the answer. A failing link does not stop the others; the run fails, so `/health` shows it, only when the DFX API
@@ -515,7 +516,12 @@ again.
   credential and the account's DFX rows are deleted.
 - **Revocation.** The DFX API answering 200, 204, 401, 403, or 404 counts as revoked. A revocation that keeps failing is
   retried with the same backoff and given up after a day (`revoke-failed`); the credential and the rows are deleted all
-  the same, and the user can revoke the credential at the DFX API.
+  the same, and the user can revoke the credential at the DFX API. A credential that does not open with the configured
+  key is deleted without asking the DFX API and ends the link with `credential-unreadable`, as it may still be valid
+  there.
+- **Matching failures.** An account whose match fails for another reason than a serialization failure is logged with
+  the database's error code only; the other accounts of the run are matched, and the run fails after them, so
+  `/health` shows it.
 - **Relinks.** Every write of the job names the sealed credential it read (`FOR UPDATE` of the link), so a relink of the
   user meanwhile is never overwritten, ended, or filled with the rows of the old credential.
 - **Due accounts.** An account with descriptors or a link is matched when it never was, when its DFX rows changed (the

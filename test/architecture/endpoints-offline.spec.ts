@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import { HDKey } from '@scure/bip32';
 import { Test } from '@nestjs/testing';
@@ -79,6 +80,8 @@ const UPSTREAMS = {
   WALLET_PRICE_PROXY_ORIGIN: 'http://10.206.0.30:8080',
   WALLET_PRICE_HISTORY_URL:
     'https://prices.example/api/v3/coins/bitcoin/market_chart?vs_currency={currency}&days={days}',
+  // The sync service's public key, so linking a DFX account runs its whole logic (seal, store) offline.
+  WALLET_DFX_CREDENTIAL_PUBLIC_KEY: generateKeyPairSync('x25519').publicKey.export({ format: 'jwk' }).x as string,
 };
 
 type Case = {
@@ -547,8 +550,7 @@ function cases(context: Context): Case[] {
     {
       route: 'PUT /v1/wallet/dfx-link',
       label: 'link a DFX account',
-      status: 503,
-      code: 'DfxLinkNotConfigured',
+      status: 200,
       method: 'PUT',
       path: '/v1/wallet/dfx-link',
       session: true,

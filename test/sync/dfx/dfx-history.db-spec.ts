@@ -228,7 +228,7 @@ describe('DFX history on the database', () => {
     const history = new HistoryStore(sync);
     // B has neither a descriptor nor a link: nothing to match
     expect(await history.dueAccounts(10)).toEqual([A]);
-    await matchJob(history).run();
+    await matchJob(history, new MemoryLogger()).run();
     expect(await history.dueAccounts(10)).toEqual([]);
 
     const page = await service.page(A, undefined, undefined);
@@ -278,7 +278,7 @@ describe('DFX history on the database', () => {
       },
     });
     await linkJob(new DfxStore(sync), client, box, trigger, new MemoryLogger()).run();
-    await matchJob(history).run();
+    await matchJob(history, new MemoryLogger()).run();
     expect((await service.entry(A, 'd-P1')).state).toBe('completed');
   });
 
@@ -287,7 +287,7 @@ describe('DFX history on the database', () => {
     expect(await history.dueAccounts(10)).toEqual([]);
     await source.query(`UPDATE "btc_transaction" SET "synced_at" = now() WHERE "txid" = $1`, [TXID(3)]);
     expect(await history.dueAccounts(10)).toEqual([A]);
-    await matchJob(history).run();
+    await matchJob(history, new MemoryLogger()).run();
     // a match whose fingerprint did not change keeps the rows
     expect(await history.dueAccounts(10)).toEqual([]);
     await source.query(
@@ -298,11 +298,11 @@ describe('DFX history on the database', () => {
     expect(await history.rematch(A, () => ({ entries: [], fingerprint: 'same' }))).toBe(true);
     expect(await history.rematch(A, () => ({ entries: [], fingerprint: 'same' }))).toBe(false);
     expect((await service.page(A, undefined, undefined)).entries).toEqual([]);
-    await matchJob(history).run();
+    await matchJob(history, new MemoryLogger()).run();
     expect(await history.dueAccounts(10)).toEqual([]);
     // restore the computed history
     await source.query(`DELETE FROM "wallet_history_state"`);
-    await matchJob(history).run();
+    await matchJob(history, new MemoryLogger()).run();
     expect((await service.page(A, undefined, undefined)).entries).toHaveLength(5);
   });
 
@@ -354,7 +354,7 @@ describe('DFX history on the database', () => {
     expect(link).toEqual({ credential: null, key_id: null });
     expect(await source.query(`SELECT * FROM "dfx_transaction" WHERE "wallet_account_id" = $1`, [A])).toEqual([]);
 
-    await matchJob(new HistoryStore(sync)).run();
+    await matchJob(new HistoryStore(sync), new MemoryLogger()).run();
     const page = await service.page(A, undefined, undefined);
     expect(page.entries.map((entry) => entry.kind).sort()).toEqual(['receive', 'receive', 'send']);
 
@@ -421,7 +421,7 @@ describe('DFX history on the database', () => {
     await expect(match).rejects.toMatchObject({ code: '40001' });
     expect(await history.dueAccounts(10)).toEqual([A]);
     // the job leaves it for the next run, which matches it
-    await matchJob(history).run();
+    await matchJob(history, new MemoryLogger()).run();
     expect(await history.dueAccounts(10)).toEqual([]);
   });
 
@@ -445,7 +445,7 @@ describe('DFX history on the database', () => {
       [ADDRESS, TXID(5)],
     );
     await new Promise((resolve) => setTimeout(resolve, 20));
-    await matchJob(history).run();
+    await matchJob(history, new MemoryLogger()).run();
     await runner.commitTransaction();
     await runner.release();
     const id = `c-Bitcoin-${TXID(5)}`;
@@ -461,7 +461,7 @@ describe('DFX history on the database', () => {
       [A],
     );
     expect(await history.dueAccounts(10)).toEqual([A]);
-    await matchJob(history).run();
+    await matchJob(history, new MemoryLogger()).run();
     expect((await service.page(A, undefined, undefined)).entries.map((entry) => entry.id)).toContain(id);
     expect(await history.dueAccounts(10)).toEqual([]);
   });
@@ -484,13 +484,13 @@ describe('DFX history on the database', () => {
       [A],
     );
     expect(await history.dueAccounts(10)).toEqual([A]);
-    await matchJob(history).run();
+    await matchJob(history, new MemoryLogger()).run();
     expect(await history.dueAccounts(10)).toEqual([]);
     // an unlink or relink after the last match makes the account due at once
     await new Promise((resolve) => setTimeout(resolve, 20));
     await source.query(`UPDATE "dfx_link" SET "updated_at" = now() WHERE "wallet_account_id" = $1`, [A]);
     expect(await history.dueAccounts(10)).toEqual([A]);
-    await matchJob(history).run();
+    await matchJob(history, new MemoryLogger()).run();
     expect(await history.dueAccounts(10)).toEqual([]);
   });
 
@@ -543,7 +543,7 @@ describe('DFX history on the database', () => {
       [B],
     );
     expect(await history.dueAccounts(10)).toContain(B);
-    await matchJob(history).run();
+    await matchJob(history, new MemoryLogger()).run();
     expect(await history.dueAccounts(10)).not.toContain(B);
     expect((await service.page(B, undefined, undefined)).entries.map((entry) => entry.id)).toContain('d-B1');
   });
@@ -569,7 +569,7 @@ describe('DFX history on the database', () => {
     ).toEqual([{ matched_at: null, due: true }]);
     expect((await service.page(B, undefined, undefined)).matchedAt).toBeNull();
     expect(await history.dueAccounts(10)).toContain(B);
-    await matchJob(history).run();
+    await matchJob(history, new MemoryLogger()).run();
     expect((await service.page(B, undefined, undefined)).matchedAt).not.toBeNull();
     expect(await history.dueAccounts(10)).not.toContain(B);
   });
