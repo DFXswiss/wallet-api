@@ -7,8 +7,8 @@ Changes to Wallet API come through a draft pull request against `develop`. Pull 
 ## Architecture rule
 
 Every endpoint reads and writes only the database of this service; only the separate sync service reaches providers
-and other programs; the passkey wallet talks to this service only, except the DFX login for buy and sell that the
-rule names (wallet data never comes through it). The rule is
+and other programs; the passkey wallet talks to this service only, except the DFX login for buy and sell and for
+granting the read-only DFX history credential, which the rule names (wallet data never comes through it). The rule is
 [docs/architecture-rule.md](docs/architecture-rule.md). It is binding and comes before every other section here. A pull
 request that adds an outbound call (HTTP, RPC, websocket, forwarding) to an endpoint, imports a network client outside
 `src/sync/`, or lets endpoint code call the sync service is rejected.
@@ -50,7 +50,11 @@ routes and the format are README.md, section "Imported seeds".
 A pull request is incomplete when it lets a seed, a BIP-39 passphrase, a private key, a PRF output, a data key, or a key
 that wraps one reach this service in plaintext (in a request, a response, a log, the database, or a backup); when it
 adds code that could decrypt a stored ciphertext or wrapped key (`test/encrypted-secret/imported-seed.controller.spec.ts`
-checks `src/` for it); or when it logs a stored ciphertext or wrapped key.
+checks `src/` for it); or when it logs a stored ciphertext or wrapped key. The one file that decrypts is the sync
+service's box of the DFX history credential, `src/sync/dfx/credential-box.ts` (README.md, section "DFX history"): it
+opens only a credential that wallet-api sealed to the sync service's own key, reads no table, and cannot open an
+imported seed, whose keys never reach the service; the same test fails for any other file that decrypts and for a
+change of this file that reads a table.
 
 The repository starts with `main` only. The `ensure-branches.yml` workflow creates `develop` when that ref is absent.
 The `staging-from-main.yml` workflow owns `staging`, and nothing else does: it creates `staging` when absent,
@@ -87,8 +91,8 @@ slow job faster instead of raising its `timeout-minutes`.
   [docs/architecture-rule.md](docs/architecture-rule.md)).
 - `npm run test:sync` passes (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
-  database, of the price routes, and of the encrypted secrets (imported seeds), among them the grants of the two
-  database roles, and 100 % coverage of their modules.
+  database, of the price routes, of the encrypted secrets (imported seeds), and of the DFX history, among them the
+  grants of the two database roles, and 100 % coverage of their modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
 
@@ -179,7 +183,11 @@ Reviews follow [REVIEW.md](REVIEW.md).
 Commits must be signed.
 
 Keep changes scoped to this service. Wallet API owns its database and its session tokens; it does not implement customer
-identity verification, purchasing, selling, or account linking for another service.
+identity verification, purchasing, or selling for another service. Its one link to an account of another service is the
+read-only DFX history link (README.md, section "DFX history"): the user grants it, the sync service reads the business
+transactions of the DFX account with it, and nothing in this service can buy, sell, change, or refund through it. This
+rule follows the owner's order of 8 December 2026 for the wallet product requirements ("make sure everything is
+completed in full").
 
 ## Development and release workflow
 

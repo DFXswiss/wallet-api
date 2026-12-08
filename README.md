@@ -8,8 +8,8 @@ exception for Spark.
 
 **Every endpoint of wallet-api reads and writes only the database of wallet-api. No endpoint reaches an external
 service or another program while it answers a request. Only a separate sync service talks to providers and other
-programs, and the passkey wallet talks to wallet-api only (the one exception, the DFX login for buy and sell, is
-named in the rule; wallet data never comes through it).**
+programs, and the passkey wallet talks to wallet-api only (the one exception, the DFX login for buy and sell and for
+granting the read-only history credential, is named in the rule; wallet data never comes through it).**
 
 The rule, its reasons, and its checks are in [docs/architecture-rule.md](docs/architecture-rule.md). It takes
 precedence over every other section of this README. With steps 1 to 8 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md) no endpoint reaches outside the
@@ -53,8 +53,10 @@ credential id, the user handle, backup eligibility, the backup flag, the AAGUID,
 service stores is an imported seed as ciphertext made on the device; it never holds the key to it and contains no code
 that could decrypt it (section "Imported seeds").
 
-Buy, sell, KYC, swaps, banking, and related customer account flows are outside this repository. There are no claim,
-link, or account-merge endpoints.
+Buy, sell, KYC, swaps, banking, and related customer account flows run in the DFX API, outside this repository. This
+service only shows their business transactions in the merged history (section "DFX history"), which the sync service
+reads with a read-only credential the user grants; through it nothing can be bought, sold, changed, or refunded. Apart
+from that DFX link there are no claim, link, or account-merge endpoints.
 
 ## Requirements
 
@@ -79,6 +81,9 @@ Optional variables:
   (finish) is exactly this value runs against `localhost`, every other ceremony against `PASSKEY_RP_ID`. Passkeys made
   on localhost are separate passkeys with their own wallets; they never reach a passkey of the environment's app host.
   The origin is also allowed by CORS. Any value on `prd` or `loc`, and any other value, turns passkeys off (503).
+- `WALLET_DFX_CREDENTIAL_PUBLIC_KEY`: the public X25519 key (32 bytes, base64url) of the sync service that the DFX
+  history credentials are sealed to (section "DFX history"); its private key is `SYNC_DFX_CREDENTIAL_KEY` of the sync
+  service. Without it `PUT /v1/wallet/dfx-link` answers 503 `DfxLinkNotConfigured`; a malformed value stops boot.
 - `ESPLORA_BASE_URLS` and `ESPLORA_REGTEST_URL` are no longer read: no route forwards to Esplora (steps 3, 5, and 6
   of docs/sync-migration-plan.md). `BitcoinRegtest` is answered on `stg`, `dev`, and `loc` and answers 404
   `EsploraNotConfigured` on `prd`; the sync service reads the chain over Electrum (docs/sync-service.md).
@@ -1011,6 +1016,103 @@ The addresses of an import are watched by the sync service from its registered d
 BIP-84 coins; its BIP-86, BIP-49, and BIP-44 coins are shown, not spent (the device moves them with another wallet
 until spending of those types is built). The login seed check stays on `passkey_address`; imports never write there.
 Buy and sell stay with the passkey wallet.
+
+## DFX history
+
+The wallet shows one history of business transactions: the chain transactions of the wallet and the business
+transactions of the user's DFX account (buys, sells, swaps, referral rewards, waiting orders, unassigned bank deposits)
+merged into one entry per business transaction, without double counting. A buy is one entry with the bank payment,
+the fiat amount paid, the BTC received and its status, not a bare incoming 0.1 BTC; a sell is the outgoing chain
+transaction together with the sale and the bank payout; a swap of 1 BTC to 22 ETH is exactly one entry (-1 BTC,
++22 ETH). A business transaction without a chain transaction yet (a buy waiting for the payment, a payout in
+progress) appears with its status and is updated; an unassigned bank deposit appears on its own. The decision is the
+owner's order of 8 December 2026 for the wallet product requirements ("make sure everything is completed in full"),
+which also covers the DFX link below.
+
+The switch is the feature `dfxHistory` (`src/config/environments/<env>.ts`): on in `dev` and `loc`, off in `stg` and
+`prd`. While it is off, every route of this section answers 403 `WalletFeatureDisabled` before the session check,
+validation, and database access, and the sync service runs none of its jobs.
+
+How it works, under the architecture rule:
+
+1. **Link.** The app is signed in to the DFX API through the DFX login (the one exception of the rule). With that login
+   it asks the DFX API for a read-only history credential of the user's DFX account (`dfxh_` and 43 base64url
+   characters; the user can revoke it at the DFX API) and hands it to this service with `PUT /v1/wallet/dfx-link`.
+   This service never receives the DFX login itself. It seals the credential at once to the public X25519 key of the
+   sync service (`WALLET_DFX_CREDENTIAL_PUBLIC_KEY`; ECDH with a fresh key, HKDF-SHA-256, AES-256-GCM, bound to the
+   wallet account, `src/dfx-history/credential-seal.ts`) and stores only the sealed bytes (`dfx_link`). This service
+   cannot open them again; only the sync service holds the private key (`src/sync/dfx/credential-box.ts`, the one file
+   of the repository that decrypts, and only this format).
+2. **Sync.** The sync service reads the account's business transactions from the DFX API with the credential
+   (`dfx.links`, every 30 s while a business transaction is open, else every 5 minutes) and replaces the account's
+   rows of `dfx_transaction`. A credential the DFX API refuses (401, 403) or that does not open with the sync service's
+   key is deleted, and the link becomes `refused`.
+3. **Matching.** The sync service joins them with the wallet's chain transactions (`history.match`,
+   `src/sync/dfx/history-matcher.ts`) and stores the result in `wallet_history_entry`. Matching runs whenever the DFX
+   rows of an account change or a chain transaction of its addresses is stored after its last match, and at least
+   every 10 minutes.
+4. **Answers.** The routes answer the stored entries; they never ask the DFX API or a chain.
+
+Matching rules: a DFX business transaction names its chain transactions by network and transaction id: its pay-in
+(the wallet's outgoing transaction of a sell or swap), its payout (the incoming transaction of a buy, a swap, or a
+referral reward), and a crypto chargeback. Each named transaction that the wallet's own chain data holds becomes part of
+the DFX entry and gets no entry of its own; several DFX transactions paid out in one chain transaction each name it, and
+it is still counted once. The amounts of a DFX entry are the amounts of the business transaction; the wallet's own
+amount and network fee of each named transaction are in the detail. A named transaction on a network the wallet does
+not sync is listed with `synced: false` and the amount DFX reported. Every other chain transaction of the wallet is an
+entry of its own: `receive`, `send` (the amount without the network fee), or `self` (only the fee left the wallet). The
+chain transactions are those of the addresses of the account's registered descriptors (the passkey wallet and its
+imported seeds) that no other account owns, today on the Bitcoin networks.
+
+States: `pending` (DFX `Created`, `WaitingForPayment`; a transaction in the mempool), `processing` (every other open
+DFX state, for example `KycRequired` or `PayoutInProgress`; the DFX state itself is in the detail), `completed`,
+`failed` (DFX `Failed`, `Stopped`; a dropped transaction), `returned`, `unassigned`. A failed or returned business
+transaction shows what was paid and what came back, never what it would have delivered.
+
+Every route requires a wallet session. Amounts are positive decimal strings, `direction` is `in` (the wallet or the
+user's DFX account gains) or `out`. Asset ids are `<network id>:<symbol>` (for example `Bitcoin:BTC`,
+`Ethereum:ETH`), fiat currencies their ISO code.
+
+- `GET /v1/wallet/dfx-link`: `{ state, linkedAt, lastSyncAt, lastError }`. `state` is `none`, `active`, `revoking`
+  (unlinked, the sync service revokes the credential), `refused`, or `revoked`; `lastError` a short code of the last
+  failure (`credential-refused`, `credential-unreadable`, `unreachable`, `malformed`, `http-<status>`,
+  `revoke-failed`) or null.
+- `PUT /v1/wallet/dfx-link` `{ credential }`: links the DFX account. 200 with the link. 400 `BadRequest` for a body
+  without a string `credential`, 400 `DfxCredentialInvalid` for a string that is not such a credential, 409
+  `DfxLinkActive` while a link is `active` or `revoking` (unlink first), 503 `DfxLinkNotConfigured` without
+  `WALLET_DFX_CREDENTIAL_PUBLIC_KEY`.
+- `POST /v1/wallet/dfx-link/delete`: 204. Unlinks: the sync service revokes the credential at the DFX API, deletes it
+  and the account's DFX rows, and the history keeps only the chain transactions. A credential the DFX API does not
+  take back within a day is deleted all the same. Without an active link nothing changes.
+- `GET /v1/wallet/history?limit=1..100&cursor=`: `{ entries, nextCursor, matchedAt }`, newest first (default 50).
+  `nextCursor` is passed as `cursor` for the next page and is null on the last one; `matchedAt` is the last match of
+  the account, null before the first. Each entry: `{ id, kind, state, time, legs: [{ assetId, amount, direction }],
+fiatLegs: [{ currency, amount, direction }], chainTxIds: [{ networkId, txId }], dfxReference }`. `kind` is `buy`,
+  `sell`, `swap`, `deposit` (an unassigned bank deposit), `send`, `receive`, `self`, or `referral`; `id` is
+  `d-<DFX uid>` or `c-<network id>-<txid>`; `dfxReference` is the DFX uid or null. 400 `HistoryLimitInvalid`, 400
+  `HistoryCursorInvalid`.
+- `GET /v1/wallet/history/:id`: the entry and its detail: `fees` (`[{ kind, amount, assetId? , currency? }]`, `kind`
+  `network` for the wallet's own network fee, `dfx`, `payoutNetwork`, `bank`, `platform` for the fees DFX charged in
+  the unit of the input), `rates` (`[{ from, to, rate, kind }]`, `exchange` and `final` with fees, units of `from` per
+  unit of `to`), `paymentMethod` (`bank`, `instant`, `card`, `crypto`, or null), `times` (`created`, `updated`,
+  `completed`), `chainTransactions` (`[{ networkId, txId, direction, assetId, amount, synced, confirmed, blockTime }]`),
+  and `dfx` (`{ uid, state, reason }` of DFX, or null). 404 `HistoryEntryNotFound`, also for another account's id.
+
+Each wallet account may send 20 link writes and 1200 reads per hour to one instance; the next one answers 429
+`DfxHistoryRateLimited` with `Retry-After`, before any database access.
+
+Tables (other parts of the wallet, the fiat balance and the accounting, read them as they are):
+
+- `dfx_link`: per wallet account the state, the sealed credential (exactly while `active` or `revoking`), its key id,
+  and the sync times and last failure. wallet-api writes the link, the sync service its sync columns.
+- `dfx_transaction`: per wallet account and DFX uid one business transaction as the DFX API reported it: `kind`
+  (`buy`, `sell`, `swap`, `referral`, `deposit`), the DFX `state` and `reason`, `input_*` and `output_*` (amount as
+  numeric, asset, network as the DFX blockchain name or null for fiat, payment method, transaction id), `output_date`,
+  `exchange_rate`, `rate`, `fees` (jsonb, decimal strings of `dfx`, `network`, `bank`, `platform`, `total` in the unit
+  of the input), `chargeback_*`, `created_at` (the DFX date), and `synced_at`. Only the sync service writes it; it is
+  empty while the account has no active link.
+- `wallet_history_entry`: the merged entries (`entry` and `detail` as the routes answer them); `wallet_history_state`:
+  the last match per account. Only the sync service writes them.
 
 ## Database
 
