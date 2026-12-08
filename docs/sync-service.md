@@ -34,8 +34,8 @@ CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 
 | Role          | Reads                                                     | Writes                                                                                                                        |
 | ------------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | everything except the sync service's own `btc_probe_turn` | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows                                      |
-| `wallet_sync` | the tables it syncs                                       | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`) and its own `btc_probe_turn`; nothing of the others |
+| `wallet_api`  | everything except the sync service's own `btc_probe_turn` | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`, `dfx_link`), request rows                                       |
+| `wallet_sync` | the tables it syncs, and `dfx_link`                       | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`, `fiat_*`) and its own `btc_probe_turn`; nothing of the others |
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`); wallet-api inserts requests and renews their times only (an expired request
@@ -474,6 +474,47 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
 | `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` | no               | the same for the operator login, 30 (at most 50)                                                                                                                   |
 | `SPARK_PACKAGE_LIFETIME_SECONDS`   | no               | how long a prepared send package may be signed and published, 300                                                                                                  |
 | `SPARK_REQUEST_TIMEOUT_SECONDS`    | no               | a receive or send request not taken up by an open wallet fails after this (`no-session`), also while its session is live and its wallet waits for an instance, 600 |
+
+## Fiat balances
+
+The fiat balance part (`src/sync/dfx/`) runs only while the feature `fiatBalances` of the environment is on
+(`src/config/environments/<env>.ts`: `dev` and `loc`). While it is off it has no jobs, reads none of its variables, and
+logs nothing. While it is on without `SYNC_DFX_API_URL` it has no jobs and warns once; the route then answers
+`notSynced` for every linked account.
+
+- **Source.** The DFX API, with the read-only credential each wallet stored when it linked its DFX account
+  (`dfx_link`, readable by `wallet_sync`, written only by wallet-api): `GET /v1/fiat-balance`
+  (`{ balances: [{ currency, available, reserved, pending }], updated }`) and
+  `GET /v1/fiat-balance/history?currency&from&limit` (an array of `{ id, type, currency, amount, availableDelta,
+  reservedDelta, orderId?, transactionUid?, created }`, `type` one of `DepositCredited`, `BuyReserved`,
+  `BuyReservationReleased`, `BuySettled`, `SaleProceedsCredited`, `PayoutReserved`, `PayoutSent`, `PayoutReturned`).
+  GET only, no redirect, 15 s and 1 MiB per answer. Amounts are decimals with at most two places; another answer stores
+  nothing. Requests carry the credential of one account and nothing of another; errors are stored as short codes,
+  never with the credential or an answer.
+- **`dfx.fiat-balances`** (`SYNC_DFX_FIAT_INTERVAL_SECONDS`, 60 s): per run at most `SYNC_DFX_FIAT_BATCH` (50) linked
+  accounts (not `revoked`) that were not tried within the interval, never tried first. Per account the balances, then
+  per currency the movements created at or after the newest stored one (pages of 100, the next page from the newest
+  time of the page before, at most 20 pages per run), stored in one transaction with `fiat_sync_state.synced_at`;
+  nothing is stored for a link deleted meanwhile. A failure of the DFX API for one account (`unauthorized`,
+  `http-<status>`, `no-json`, `too-large`, `malformed`, `unreachable`, `history-stuck`) is recorded on it
+  (`fiat_sync_state.error`, last synced rows kept) and does not stop the others; the run fails only when the database
+  fails or every account it tried failed for another reason than `unauthorized`. With more accounts due than the
+  batch, the job runs again at once.
+- **`dfx.fiat-rates`** (`SYNC_DFX_FIAT_RATE_INTERVAL_SECONDS`, 60 s): the value of one EUR and one CHF in `chf`,
+  `eur`, and `usd`, derived from the stored BTC prices (BTC in the currency divided by BTC in EUR or CHF), written as
+  `price_quote` and `price_point` rows of the assets `eur` and `chf`. No further source is asked. The pre-computed
+  portfolio values the fiat holdings with them.
+- **Portfolio source.** `fiatHoldings` (`src/sync/dfx/fiat-portfolio-source.ts`) gives the holdings `fiat:EUR` and
+  `fiat:CHF` (source `fiat`, cents) with their ledger: value `available + reserved`, `pending` never counted, each
+  movement with what it moved of `available + reserved`, and an opening entry for what the stored movements do not
+  explain.
+
+| Variable                              | Required             | Meaning                                                      |
+| ------------------------------------- | -------------------- | ------------------------------------------------------------ |
+| `SYNC_DFX_API_URL`                    | when fiatBalances on | `https://` URL of the DFX API (`http://` only on `loc`)      |
+| `SYNC_DFX_FIAT_INTERVAL_SECONDS`      | no                   | interval of `dfx.fiat-balances`, 60 (10 to 3600)             |
+| `SYNC_DFX_FIAT_RATE_INTERVAL_SECONDS` | no                   | interval of `dfx.fiat-rates`, 60 (10 to 3600)                |
+| `SYNC_DFX_FIAT_BATCH`                 | no                   | linked accounts one run of `dfx.fiat-balances` syncs, 50     |
 
 ## Health and metrics
 

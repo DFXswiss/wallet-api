@@ -7,8 +7,8 @@ Changes to Wallet API come through a draft pull request against `develop`. Pull 
 ## Architecture rule
 
 Every endpoint reads and writes only the database of this service; only the separate sync service reaches providers
-and other programs; the passkey wallet talks to this service only, except the DFX login for buy and sell that the
-rule names (wallet data never comes through it). The rule is
+and other programs; the passkey wallet talks to this service only, except the DFX login for buy, sell, and the banking
+orders of the fiat balance that the rule names (wallet data, balances and history included, never comes through it). The rule is
 [docs/architecture-rule.md](docs/architecture-rule.md). It is binding and comes before every other section here. A pull
 request that adds an outbound call (HTTP, RPC, websocket, forwarding) to an endpoint, imports a network client outside
 `src/sync/`, or lets endpoint code call the sync service is rejected.
@@ -87,8 +87,8 @@ slow job faster instead of raising its `timeout-minutes`.
   [docs/architecture-rule.md](docs/architecture-rule.md)).
 - `npm run test:sync` passes (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
-  database, of the price routes, and of the encrypted secrets (imported seeds), among them the grants of the two
-  database roles, and 100 % coverage of their modules.
+  database, of the price routes, of the encrypted secrets (imported seeds), and of the fiat balances (route, tables,
+  feature switches), among them the grants of the two database roles, and 100 % coverage of their modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
 
@@ -179,7 +179,10 @@ Reviews follow [REVIEW.md](REVIEW.md).
 Commits must be signed.
 
 Keep changes scoped to this service. Wallet API owns its database and its session tokens; it does not implement customer
-identity verification, purchasing, selling, or account linking for another service.
+identity verification, purchasing, selling, or banking orders for another service. It stores the read-only credential
+of the DFX account a wallet linked (`dfx_link`), and its sync service reads that account's fiat balances with it
+(README.md, "Fiat balances"); the orders themselves go from the wallet to the DFX API through the DFX login, the
+exception of the architecture rule.
 
 ## Development and release workflow
 
@@ -305,9 +308,9 @@ Follow-up work, not part of this file:
 
 The feature configuration of this repository is in `src/config/environments/`: `dev.ts`, `stg.ts`, `prd.ts`, and
 `loc.ts` (local development and the test suite), one per value of `ENVIRONMENT`, of the type `EnvironmentConfig`
-(`environment-config.ts`) and listed in `index.ts`. Today it has two sections: `walletFamilies` (`bitcoin`, `spark`,
-`evm`, each `true` or `false`) and `walletLookups` (`lnurl`, `ens`, each only `false` until step 7b of
-[docs/sync-migration-plan.md](docs/sync-migration-plan.md)). Feature switches live only in these files; no environment
+(`environment-config.ts`) and listed in `index.ts`. Today it has three sections: `walletFamilies` (`bitcoin`, `spark`,
+`evm`, each `true` or `false`), `walletLookups` (`lnurl`, `ens`, each only `false` until step 7b of
+[docs/sync-migration-plan.md](docs/sync-migration-plan.md)), and `walletFeatures` (`fiatBalances`, `true` or `false`). Feature switches live only in these files; no environment
 variable sets one (README.md, "Wallet families"; the Bitcoin sync is the exception named in point 5 below). Secrets
 and connection settings stay in environment variables. A new switch is a key of `EnvironmentConfig` or of one of its
 sections, and all four files set it.
@@ -325,20 +328,25 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    boolean switches; secrets and connection settings stay in environment variables. Met.
 2. The key set is a type over one list of features, so a missing or extra key fails the build; a test checks that every
    file has exactly the keys and only booleans, and that an unknown environment name is refused. Met:
-   `Record<WalletFamily, boolean>` over `WALLET_FAMILIES` and `Record<WalletLookup, false>` over `WALLET_LOOKUPS`;
-   `test/environment-configs.spec.ts`, `test/wallet-families.spec.ts`, and `test/wallet-lookups.spec.ts`.
+   `Record<WalletFamily, boolean>` over `WALLET_FAMILIES`, `Record<WalletLookup, false>` over `WALLET_LOOKUPS`, and
+   `Record<WalletFeature, boolean>` over `WALLET_FEATURES`; `test/environment-configs.spec.ts`,
+   `test/wallet-families.spec.ts`, `test/wallet-lookups.spec.ts`, and `test/wallet-features.spec.ts`.
 3. The environment is selected once at boot by `ENVIRONMENT`; a missing or unknown value stops boot and never falls
    back to a default. Met (`src/config/environment.ts`).
 4. Code reads a switch only through one accessor, never the file directly. Partly met: the files are read only by one
-   module per section, `src/config/wallet-families.ts` (`readWalletFamilies`, `WalletFamilies`) and
-   `src/config/wallet-lookups.ts` (`readWalletLookups`, `WalletLookups`), and `test/environment-configs.spec.ts`
-   fails when any other module of `src/` imports an environment file, by a relative path or by a `src/` path.
-   Deviation: two accessor modules instead of one. Recommendation: one accessor over the whole `EnvironmentConfig`
+   module per section, `src/config/wallet-families.ts` (`readWalletFamilies`, `WalletFamilies`),
+   `src/config/wallet-lookups.ts` (`readWalletLookups`, `WalletLookups`), and `src/config/wallet-features.ts`
+   (`readWalletFeatures`, `WalletFeatures`), and `test/environment-configs.spec.ts` fails when any other module of
+   `src/` imports an environment file, by a relative path or by a `src/` path. Deviation: three accessor modules
+   instead of one. Recommendation: one accessor over the whole `EnvironmentConfig`
    that both modules use, in a pull request of its own.
 5. A switched-off feature is off everywhere: its routes refuse before validation, database access, and outbound
    requests (`PUT /v1/wallet/addresses` after its session check, README.md "Wallet families"), its sync jobs do not
    run, and nothing calls its client; tests cover both positions. Met for `spark` (the Spark sync runs only while it is
-   on, `src/sync/spark/spark-config.ts`) and for `evm` (there is no EVM sync); the family switch is tested in both
+   on, `src/sync/spark/spark-config.ts`), for `evm` (there is no EVM sync), and for `fiatBalances` (`GET
+   /v1/wallet/fiat` answers 404 `FIAT_BALANCES_DISABLED` before the session check; the fiat sync jobs exist only while
+   it is on, `src/sync/dfx/dfx-fiat-config.ts`, and log nothing while it is off; `test/fiat/fiat-http.spec.ts`,
+   `test/sync/dfx/dfx-fiat-module.spec.ts`); the family switch is tested in both
    positions for routes of all three families (`test/wallet-families.spec.ts`, `test/bitcoin-family-guard.spec.ts`,
    `test/addresses-family-guard.spec.ts`, `test/spark/spark-http.spec.ts`). Deviation: the Bitcoin sync jobs start from
    `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and do not read the `bitcoin` switch, so they
@@ -356,7 +364,8 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    which comes first; the lookups cannot be on before their sync exists. Recommendation: record them as explicit
    exceptions for Develop, or switch them on in `dev` by an isolated configuration pull request on a person's order
    once the architecture rule allows it. `loc.ts` matches Production ("a local run shows what the app shows in
-   production"), so a new feature that is on only in `dev` is off in a local run and in the test suite.
+   production"), so a new feature that is on only in `dev` is off in a local run and in the test suite. The one
+   exception is `fiatBalances`, which is on in `loc` as in `dev` by the owner's order for that feature.
    Recommendation: a person decides whether `loc` follows Develop or Production.
 
 A missing configuration does not pass:

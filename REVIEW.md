@@ -31,9 +31,12 @@ Check every pull request for each of these points; each one that is not met is a
    answers when the request reaches its logic. A pull request that adds a route adds its case.
 8. Client changes (`@dfx.swiss/core`, `@dfx.swiss/wallet`, the app) address only wallet-api (`<api>/v1/wallet/`), never
    a provider or another service. The only exception is the one named in rule 1: the DFX login
-   (`passkey-dfx-account.ts` of the app) and the app's existing buy and sell flows may use the DFX API; wallet data
-   never comes through it, and DFX API use in the wallet outside that login and those flows (a new swap or banking
-   flow, for example) is not covered. There is no
+   (`passkey-dfx-account.ts` of the app), the app's existing buy and sell flows, and the banking orders of the fiat
+   balance placed through that login (deposit instructions, buy from the balance, sell into the balance, payout, on
+   `/v1/fiat-balance/*` of the DFX API) may use the DFX API directly. Wallet data never comes through it: balances and
+   history, the fiat balances and their history included, come only from wallet-api. DFX API use in the wallet outside
+   that login, those flows, and those orders (a new swap flow, or reading a balance or history from the DFX API, for
+   example) is not covered. There is no
    exception for Spark: it stays off by configuration until its traffic runs through wallet-api and the sync service; a
    change that switches it on before that is a defect.
 9. A document that contradicts the rule is corrected in the same pull request.

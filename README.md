@@ -8,8 +8,9 @@ exception for Spark.
 
 **Every endpoint of wallet-api reads and writes only the database of wallet-api. No endpoint reaches an external
 service or another program while it answers a request. Only a separate sync service talks to providers and other
-programs, and the passkey wallet talks to wallet-api only (the one exception, the DFX login for buy and sell, is
-named in the rule; wallet data never comes through it).**
+programs, and the passkey wallet talks to wallet-api only (the one exception, the DFX login for buy, sell, and the
+banking orders of the fiat balance, is named in the rule; wallet data, balances and history included, never comes
+through it).**
 
 The rule, its reasons, and its checks are in [docs/architecture-rule.md](docs/architecture-rule.md). It takes
 precedence over every other section of this README. With steps 1 to 8 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md) no endpoint reaches outside the
@@ -53,8 +54,10 @@ credential id, the user handle, backup eligibility, the backup flag, the AAGUID,
 service stores is an imported seed as ciphertext made on the device; it never holds the key to it and contains no code
 that could decrypt it (section "Imported seeds").
 
-Buy, sell, KYC, swaps, banking, and related customer account flows are outside this repository. There are no claim,
-link, or account-merge endpoints.
+Buy, sell, KYC, swaps, banking orders, and related customer account flows are outside this repository: the wallet
+places them at the DFX API through the DFX login, the exception of the architecture rule. This service stores the
+read-only credential of the DFX account a wallet linked (`dfx_link`) and shows that account's EUR and CHF balances,
+which its sync service reads with it (section "Fiat balances"). There are no claim or account-merge endpoints.
 
 ## Requirements
 
@@ -96,10 +99,11 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
 `GET /v1/wallet/config` returns. The route needs no session:
 
 ```json
-{ "families": { "bitcoin": true, "spark": false, "evm": false } }
+{ "families": { "bitcoin": true, "spark": false, "evm": false }, "features": { "fiatBalances": false } }
 ```
 
-Every family is always present, as `true` (offered) or `false` (not offered). There is no other field.
+Every family is always present, as `true` (offered) or `false` (not offered), and so is every feature switch of
+`walletFeatures` (section "Fiat balances"). There is no other field.
 
 The switches are not environment variables. Each environment has its own file in this repository,
 `src/config/environments/<env>.ts`, selected by `ENVIRONMENT`. The process reads the file at boot. Every file must
@@ -1011,6 +1015,79 @@ The addresses of an import are watched by the sync service from its registered d
 BIP-84 coins; its BIP-86, BIP-49, and BIP-44 coins are shown, not spent (the device moves them with another wallet
 until spending of those types is built). The login seed check stays on `passkey_address`; imports never write there.
 Buy and sell stay with the passkey wallet.
+
+## Fiat balances
+
+The EUR and CHF balances of the DFX account a wallet linked, behind the feature switch `fiatBalances` of
+`walletFeatures` (`src/config/environments/<env>.ts`; `GET /v1/wallet/config` answers it under `features`):
+
+| Environment (`ENVIRONMENT`) | `fiatBalances` |
+| --------------------------- | -------------- |
+| `prd`                       | `false`        |
+| `stg`                       | `false`        |
+| `dev`                       | `true`         |
+| `loc`                       | `true`         |
+
+While it is off, `GET /v1/wallet/fiat` answers 404 `FIAT_BALANCES_DISABLED` before the session check, and the sync
+service has no fiat jobs and logs nothing about them.
+
+Balances and their history come only from this service's database. The sync service reads them from the DFX API with
+the read-only credential of the linked account (`dfx_link`, kept by the link routes of the DFX history) and writes
+`fiat_balance`, `fiat_balance_movement`, and `fiat_sync_state` (docs/sync-service.md, "Fiat balances"). Placing an
+order (deposit instructions, buy from the balance, sell into the balance, payout) goes from the wallet to the DFX API
+through the DFX login, the exception of the architecture rule; it shows here once the sync service has read it.
+
+### `GET /v1/wallet/fiat`
+
+Session required.
+
+```json
+{
+  "syncedAt": "2026-12-08T10:00:00.000Z",
+  "state": "ok",
+  "balances": [
+    {
+      "currency": "EUR",
+      "available": "120.50",
+      "reserved": "30.00",
+      "pending": "0.00",
+      "total": "150.50",
+      "state": "ok",
+      "syncedAt": "2026-12-08T10:00:00.000Z"
+    },
+    {
+      "currency": "CHF",
+      "available": "0.00",
+      "reserved": "0.00",
+      "pending": "12.40",
+      "total": "0.00",
+      "state": "ok",
+      "syncedAt": "2026-12-08T10:00:00.000Z"
+    }
+  ]
+}
+```
+
+- Amounts are decimal strings with two places. `total` is `available + reserved`: a reservation (a buy or a payout
+  from the balance that is not settled yet) is part of the balance, not a second one. `pending` (sale proceeds not
+  credited yet) is shown and never counted.
+- `state`: `notLinked` (no linked DFX account, or a revoked link) and `notSynced` (linked, not synced yet) answer
+  `syncedAt` null and no balances; `ok` once synced, `stale` once the last sync is older than five minutes, with the
+  last synced amounts. Each balance carries its own `state` (`ok` or `stale`) and `syncedAt`.
+
+### In the portfolio and the history
+
+The fiat balances are holdings of the pre-computed portfolio with the source `fiat` and the assets `fiat:EUR` and
+`fiat:CHF` (`fiatHoldings`, `src/sync/dfx/fiat-portfolio-source.ts`), in the current and in the historic total value:
+the value is `available + reserved`, `pending` is not counted, and every movement counts with what it moved of
+`available + reserved`. A transfer between fiat and crypto therefore counts once on each side: a buy from the balance
+leaves the fiat balance when it settles and arrives as an on-chain transaction; a sale leaves the chain and arrives as
+credited sale proceeds. Their values in CHF, EUR, and USD use the rates the sync service derives from the stored BTC
+prices (price assets `eur` and `chf`).
+
+In the merged DFX history the movements are the entries `FiatDeposit`, `FiatBuy`, `FiatSell`, and `FiatPayout`
+(`fiatHistoryEntries`, `src/fiat/fiat-history.ts`): the movements of one order are one entry, and an order the history
+already shows as a DFX business transaction keeps that merged entry, with the movements in its detail.
 
 ## Database
 

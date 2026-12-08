@@ -18,8 +18,10 @@ The rule, as it applies here (German wording binding, English translation below)
 
 1. Die Passkey-Wallet (App und packages/wallet) spricht ausschliesslich mit wallet-api. Es gibt keinen direkten Aufruf
    eines anderen Dienstes aus dem Client: kein Esplora, kein mempool.space, kein CoinGecko, kein RPC. Einzige Ausnahme
-   (Owner-Entscheid vom 2026-12-01): der DFX-Login (`passkey-dfx-account.ts` der App) und die bestehenden Kauf- und
-   Verkaufsflüsse der App dürfen die DFX API nutzen; Wallet-Daten kommen nie von dort (siehe „Exceptions“).
+   (Owner-Entscheide vom 2026-12-01 und vom 2026-12-08): der DFX-Login (`passkey-dfx-account.ts` der App), die
+   bestehenden Kauf- und Verkaufsflüsse der App und das Erteilen von Bankaufträgen aus der Wallet (Einzahlungsanweisung,
+   Kauf aus dem Guthaben, Verkauf ins Guthaben, Auszahlung über `/v1/fiat-balance/*`) dürfen die DFX API direkt über die
+   bestehende DFX-Anmeldung nutzen; Wallet-Daten (auch Guthaben und Verlauf) kommen nie von dort (siehe „Exceptions“).
 2. Jeder Endpunkt von wallet-api liest und schreibt ausschliesslich die interne Datenbank von wallet-api. Kein Endpunkt
    greift während einer Anfrage auf einen externen Dienst oder ein anderes Programm zu: kein HTTP, kein RPC, kein
    Websocket, keine Weiterleitung.
@@ -30,9 +32,11 @@ The rule, as it applies here (German wording binding, English translation below)
 In English:
 
 1. The passkey wallet (the app and packages/wallet) talks to wallet-api only. The client calls no other service
-   directly: no Esplora, no mempool.space, no CoinGecko, no RPC. The one exception (owner decision of 2026-12-01): the
-   DFX login (`passkey-dfx-account.ts` of the app) and the app's existing buy and sell flows may use the DFX API; wallet
-   data never comes from there (see "Exceptions").
+   directly: no Esplora, no mempool.space, no CoinGecko, no RPC. The one exception (owner decisions of 2026-12-01 and
+   2026-12-08): the DFX login (`passkey-dfx-account.ts` of the app), the app's existing buy and sell flows, and placing
+   banking orders from the wallet (deposit instructions, buy from the balance, sell into the balance, payout, through
+   `/v1/fiat-balance/*`) may use the DFX API directly through the existing DFX login; wallet data (balances and history
+   included) never comes from there (see "Exceptions").
 2. Every endpoint of wallet-api reads and writes only the internal database of wallet-api. No endpoint reaches an
    external service or another program while it answers a request: no HTTP, no RPC, no websocket, no forwarding.
 3. Only a separate sync service reaches external providers and other programs. It synchronises the internal database
@@ -70,13 +74,19 @@ In English:
 
 ## Exceptions
 
-There is exactly one exception, decided by the owner on 2026-12-01 and narrowly drawn:
+There is exactly one exception, decided by the owner on 2026-12-01, extended on 2026-12-08, and narrowly drawn:
 
-- **DFX login for buy and sell (app).** The DFX API is DFX's own core service, not a wallet data source. The app may
-  sign in to it with the wallet key (`src/components/home/wallet/passkey-dfx-account.ts` in DFXswiss/app) and run its
-  existing buy and sell flows against it. Nothing else: wallet data (balances, history, prices, fees, the blocklist,
-  addresses, transactions) never comes through the DFX API, only from wallet-api. Code of `@dfx.swiss/wallet` that
-  reads wallet data through a DFX API client (`WalletDataApi`, `ChainApi`, `DfxApiClient`) stays a violation.
+- **DFX login for buy, sell, and banking orders (app).** The DFX API is DFX's own core service, not a wallet data
+  source. The app may sign in to it with the wallet key (`src/components/home/wallet/passkey-dfx-account.ts` in
+  DFXswiss/app) and, through that login, run its existing buy and sell flows and place the banking orders of the fiat
+  balance against it: deposit instructions, a buy from the balance, a sale into the balance, and a payout
+  (`/v1/fiat-balance/*` of the DFX API). The extension to banking orders is the owner's instruction of 2026-12-08 that
+  the function is completed in full. Nothing else: wallet data (balances,
+  the fiat balances and their history included, history, prices, fees, the blocklist, addresses, transactions) never
+  comes through the DFX API, only from wallet-api, which the sync service fills (the fiat balances with the read-only
+  credential of the linked DFX account, `dfx_link`). An order placed this way shows in the wallet only once the sync
+  service has read it into wallet-api's database. Code of `@dfx.swiss/wallet` that reads wallet data through a DFX API
+  client (`WalletDataApi`, `ChainApi`, `DfxApiClient`) stays a violation.
 
 There is **no exception for Spark** (owner decision of 2026-12-01). Spark is merged (DFXswiss/packages#275, the Breez
 SDK on the device) and **switched off by configuration** in every environment (the `spark` wallet family is `false`).
