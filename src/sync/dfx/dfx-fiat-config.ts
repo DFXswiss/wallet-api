@@ -22,7 +22,7 @@ export type DfxFiatSyncConfig =
       rateIntervalMs: number;
       /** Linked accounts one run syncs at most; with more due, the job runs again right after the run. */
       batch: number;
-      /** Entries per page of the movement history, and the pages one account reads at most per run. */
+      /** Entries per page of the movement history, and the pages one account reads at most per currency and run. */
       historyPageSize: number;
       maxHistoryPages: number;
     };

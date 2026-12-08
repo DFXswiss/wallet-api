@@ -498,7 +498,7 @@ reservedDelta, orderId?, transactionUid?, created }`, `type` one of `DepositCred
 - **`dfx.fiat-balances`** (`SYNC_DFX_FIAT_INTERVAL_SECONDS`, 60 s): per run at most `SYNC_DFX_FIAT_BATCH` (50) linked
   accounts (not `revoked`) that were not tried within the interval, never tried first. Per account the balances, then
   per currency the movements created at or after the newest stored one (pages of 100, the next page from the newest
-  time of the page before, at most 20 pages per run), stored in one transaction with `fiat_sync_state.synced_at`;
+  time of the page before, at most 20 pages per currency and run), stored in one transaction with `fiat_sync_state.synced_at`;
   nothing is stored for a link deleted meanwhile. A failure of the DFX API for one account (`unauthorized`,
   `http-<status>`, `no-json`, `too-large`, `malformed`, `unreachable`, `history-stuck`) is recorded on it
   (`fiat_sync_state.error`, last synced rows kept) and does not stop the others; the run fails only when the database
