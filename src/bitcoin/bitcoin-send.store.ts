@@ -279,6 +279,33 @@ export class SpendTransaction {
     return row;
   }
 
+  /**
+   * Stores a prepared payment of a DFX Ultra account (`multisig_descriptor_id`): it spends only that account's
+   * addresses, so no other wallet is decided from its inputs.
+   */
+  async insertMultisigPrepared(payment: NewPrepared, multisigDescriptorId: string): Promise<PreparedRecord> {
+    const [row] = await this.runner.query(
+      `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+         "amount", "fee", "fee_rate", "expires_at", "multisig_descriptor_id")
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(secs => $10::double precision / 1000), $11)
+       RETURNING "id", "expires_at" AS "expiresAt"`,
+      [
+        payment.walletAccountId,
+        payment.blockchain,
+        payment.txid,
+        payment.psbt,
+        JSON.stringify(payment.inputs),
+        JSON.stringify(payment.outputs),
+        payment.amount,
+        payment.fee,
+        payment.feeRate,
+        payment.ttlMs,
+        multisigDescriptorId,
+      ],
+    );
+    return row;
+  }
+
   /** The account's prepared payment, locked for the submit. */
   async lockPrepared(id: string, walletAccountId: string): Promise<PreparedRow | undefined> {
     const [row] = await this.runner.query(
@@ -299,9 +326,10 @@ export class SpendTransaction {
     // is deleted later.
     const inserted = await this.runner.query(
       `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "prepare_id", "wallet_account_id", "raw_hex",
-         "inputs", "amount", "fee", "destination", "encrypted_secret_id")
+         "inputs", "amount", "fee", "destination", "encrypted_secret_id", "multisig_descriptor_id")
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
-         (SELECT "encrypted_secret_id" FROM "bitcoin_prepared_payment" WHERE "id" = $3))
+         (SELECT "encrypted_secret_id" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
+         (SELECT "multisig_descriptor_id" FROM "bitcoin_prepared_payment" WHERE "id" = $3))
        ON CONFLICT DO NOTHING RETURNING "id"`,
       [
         outgoing.blockchain,
@@ -491,7 +519,7 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
        WHERE "wallet_account_id" = $1 AND "blockchain" = $2
          AND ("status" IN ('queued', 'broadcast')
               OR "updated_at" > now() - make_interval(secs => $3::double precision / 1000))
-         AND "encrypted_secret_id" IS NOT DISTINCT FROM $5::uuid
+         AND "encrypted_secret_id" IS NOT DISTINCT FROM $5::uuid AND "multisig_descriptor_id" IS NULL
        ORDER BY "created_at" DESC, "txid" LIMIT $4`,
       [walletAccountId, blockchain, recentMs, limit, importId],
     );

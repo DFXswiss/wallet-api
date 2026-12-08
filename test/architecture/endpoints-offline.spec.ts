@@ -18,6 +18,14 @@ import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { signSparkMessage } from '../spark-identity-proof.fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
+import {
+  cosign,
+  cosigners,
+  previousTransactionTo,
+  ultraAccountKey,
+  ultraAddress,
+  ultraDescriptor,
+} from '../ultra.fixtures';
 import { KNOWN_ENDPOINT_VIOLATIONS } from './known-violations';
 import { NetworkGuard } from './network-guard';
 import { TestAuthenticator } from './test-authenticator';
@@ -48,6 +56,8 @@ import { TestAuthenticator } from './test-authenticator';
  */
 
 const ACCOUNT_ID = '00000000-0000-4000-8000-0000000000a1';
+/** The test account's DFX Ultra account (stored before the cases run). */
+const ULTRA_ID = '00000000-0000-4000-8000-0000000007a1';
 
 // Spark rows the cases below act on, stored directly in the database before the cases run.
 const SPARK_IDENTITY = (decodeSparkAddress(VALID_SPARK_ADDRESS) as { identityPublicKey: string }).identityPublicKey;
@@ -103,11 +113,15 @@ type Context = {
   authenticateBody: () => Promise<unknown>;
   revokeBody: () => Promise<unknown>;
   sparkSessionBody: () => Promise<unknown>;
+  /** The body of combine (two PSBTs, each signed by one key) or submit (one PSBT with both signatures). */
+  ultraBody: (route: 'combine' | 'submit') => Promise<unknown>;
 };
 
 function cases(context: Context): Case[] {
   const bitcoin = '/v1/wallet/bitcoin/BitcoinRegtest';
   const bitcoinRoute = '/v1/wallet/bitcoin/:blockchain';
+  const ultra = '/v1/wallet/ultra/BitcoinRegtest';
+  const ultraRoute = '/v1/wallet/ultra/:blockchain';
   return [
     { route: 'GET /v1/wallet/health', label: 'health', status: 200, method: 'GET', path: '/v1/wallet/health' },
     { route: 'GET /v1/wallet/config', label: 'wallet families', status: 200, method: 'GET', path: '/v1/wallet/config' },
@@ -292,6 +306,55 @@ function cases(context: Context): Case[] {
       path: `${bitcoin}/balance-history`,
       session: true,
       json: { addresses: [RECEIVE, CHANGE], currency: 'chf', period: '1w' },
+    },
+
+    // DFX Ultra 2-of-3 account: the descriptor of the test keys, then a payment from the output stored for it,
+    // signed by two of the keys in the test, combined and queued.
+    {
+      route: `POST ${ultraRoute}/descriptor`,
+      label: 'register an Ultra descriptor',
+      status: 201,
+      method: 'POST',
+      path: `${ultra}/descriptor`,
+      session: true,
+      json: { descriptor: ultraDescriptor() },
+    },
+    {
+      route: `POST ${ultraRoute}/account`,
+      label: 'Ultra account view',
+      status: 200,
+      method: 'POST',
+      path: `${ultra}/account`,
+      session: true,
+      json: { id: ULTRA_ID },
+    },
+    {
+      route: `POST ${ultraRoute}/prepare`,
+      label: 'prepare an Ultra payment',
+      status: 201,
+      method: 'POST',
+      path: `${ultra}/prepare`,
+      session: true,
+      json: { id: ULTRA_ID, destination: DESTINATION, amount: '40000', feeRate: 2 },
+    },
+    {
+      route: `POST ${ultraRoute}/combine`,
+      label: 'combine Ultra signatures',
+      status: 200,
+      method: 'POST',
+      path: `${ultra}/combine`,
+      session: true,
+      json: () => context.ultraBody('combine'),
+    },
+    {
+      route: `POST ${ultraRoute}/submit`,
+      label: 'submit an Ultra payment',
+      // Queued in the outbox; the broadcaster of the sync service does not run here.
+      status: 202,
+      method: 'POST',
+      path: `${ultra}/submit`,
+      session: true,
+      json: () => context.ultraBody('submit'),
     },
 
     // Prices.
@@ -585,6 +648,18 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         signature: signSparkMessage(1n, issued.message),
       };
     },
+    // The payment the prepare case stored; two of the test keys sign it, as two devices would.
+    ultraBody: async (route) => {
+      const [prepared] = await app.get(DataSource).query(
+        `SELECT "id", "psbt" FROM "bitcoin_prepared_payment" WHERE "multisig_descriptor_id" = $1
+           ORDER BY "created_at" DESC LIMIT 1`,
+        [ULTRA_ID],
+      );
+      const [a, b] = cosigners();
+      return route === 'combine'
+        ? { preparedId: prepared.id, psbts: [cosign(prepared.psbt, a), cosign(prepared.psbt, b)] }
+        : { preparedId: prepared.id, psbt: cosign(cosign(prepared.psbt, a), b) };
+    },
   });
 
   beforeAll(async () => {
@@ -631,6 +706,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     token = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     signOutToken = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     await storeSyncedChain(dataSource);
+    await storeUltraAccount(dataSource);
     submitBody = await storeSignedPayment(dataSource);
     await storeSparkRows(dataSource);
     await registerPasskey(signer);
@@ -844,6 +920,39 @@ async function storeSyncedChain(dataSource: DataSource): Promise<void> {
       utxo.value,
       Buffer.from(decodeWalletAddress(network, RECEIVE).script).toString('hex'),
     ],
+  );
+}
+
+/**
+ * Stores what the sync service would have synced for the test account's DFX Ultra account on BitcoinRegtest: its
+ * descriptor scanned, its first receive and change address synced, one confirmed 100,000-sat output of the receive
+ * address and its previous transaction. The Ultra prepare case thereby runs its whole path.
+ */
+async function storeUltraAccount(dataSource: DataSource): Promise<void> {
+  await dataSource.query(
+    `INSERT INTO btc_wallet_descriptor (id, blockchain, wallet_account_id, descriptor, account_key, scanned_at)
+     VALUES ($1, 'BitcoinRegtest', $2, $3, $4, now())`,
+    [ULTRA_ID, ACCOUNT_ID, ultraDescriptor(), ultraAccountKey(ultraDescriptor())],
+  );
+  for (const chain of [0, 1] as const) {
+    await dataSource.query(
+      `INSERT INTO btc_watched_address (blockchain, address, wallet_account_id, descriptor_id, chain, derivation_index,
+         status, synced_at, synced_tip_height)
+       VALUES ('BitcoinRegtest', $1, $2, $3, $4, 0, 'synced', now(), 200)`,
+      [ultraAddress(chain, 0).address, ACCOUNT_ID, ULTRA_ID, chain],
+    );
+  }
+  const receive = ultraAddress(0, 0);
+  const previous = previousTransactionTo(receive.script, 100_000, 0x55);
+  await dataSource.query(
+    `INSERT INTO btc_transaction (blockchain, txid, raw_hex, block_height, vsize, status, synced_at)
+     VALUES ('BitcoinRegtest', $1, $2, 100, $3, 'confirmed', now())`,
+    [previous.txid, previous.hex, previous.hex.length / 2],
+  );
+  await dataSource.query(
+    `INSERT INTO btc_utxo (blockchain, txid, vout, address, value, script, block_height, synced_at)
+     VALUES ('BitcoinRegtest', $1, 0, $2, 100000, $3, 100, now())`,
+    [previous.txid, receive.address, receive.script.toString('hex')],
   );
 }
 

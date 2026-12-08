@@ -913,6 +913,43 @@ Errors:
 - 503 `SpendLockBusy` (with `Retry-After: 5`): the spend lock of the blockchain was not free within 5 seconds; nothing
   was queued.
 
+## DFX Ultra
+
+A watch-only 2-of-3 multisig account: two hardware devices of the customer and the DFX co-signer
+([docs/ultra-multisig.md](docs/ultra-multisig.md)). Only public keys reach this service; it never signs. The routes
+`POST /v1/wallet/ultra/:blockchain/...` need a wallet session and the `bitcoin` family switched on, in the guard order
+of the Bitcoin routes. Each one answers from the database only.
+
+- `descriptor` `{ descriptor }`: registers `wsh(sortedmulti(2,K1,K2,K3))`, with each key
+  `[fingerprint/48h/coin h/account h/2h]xpub/<0;1>/*` and an optional `#checksum`; up to 5 per account and blockchain.
+  Answer 201 `{ id, descriptor, firstAddress }`. The same key set again, in any order or spelling, answers the stored
+  registration. 400 `DescriptorInvalid`, 409 `DescriptorRegisteredElsewhere`, 409 `TooManyDescriptors`.
+- `account` `{ id?, historyLimit? }`: answers `{ wallets: [...] }`, each Ultra account of the wallet account (or the one
+  of `id`). Each entry has `id`, `descriptor`, `scannedAt`, and the account view of `POST account` of the Bitcoin routes:
+  addresses (receive, then change), balance, UTXOs, history, `syncedAt`, `complete`. It also has `outgoing`, the
+  account's transactions from the outbox. 404 `DescriptorNotRegistered`.
+- `prepare` `{ id, destination, amount | sendAll: true, feeRate? }`: `amount` is integer sats as a string; `feeRate` is
+  `fast`, `normal` (the default), `slow`, or integer sat/vB. Answer 201 with these fields:
+  - `preparedId`, `txid`, `expiresAt`;
+  - `psbt`: every input with `witnessUtxo`, `nonWitnessUtxo`, `witnessScript`, and the BIP-32 derivations of all three
+    keys, and the change output (change chain 1) with its witness script and derivations;
+  - `fee`, `feeRate`, `vsize`;
+  - `change`, `changeAddress`;
+  - `amount`, `destination`;
+  - `inputs`, `outputs`.
+
+  409 `AccountSyncPending` (with `Retry-After`) until the sync service scanned the account and synced its addresses.
+  The other answers are those of `POST prepare` of the Bitcoin routes.
+
+- `combine` `{ preparedId, psbts }`: 1 to 3 partially signed PSBTs of that prepared payment. Answer 200
+  `{ psbt, signatures, complete }`: `signatures` counts the valid signatures per input, and `complete` is true when every
+  input has two. 404 `PrepareNotFound`, 400 `PsbtCountInvalid`, 400 `TransactionInvalid`, 422 `TransactionMismatch` (a
+  PSBT of another transaction), 422 `SignatureInvalid` (a key outside the witness script, or a signature that does not
+  verify).
+- `submit` `{ preparedId, psbt }`: finalizes a PSBT with two valid signatures on every input (400 `TransactionNotSigned`
+  otherwise) and queues the transaction for the broadcaster of the sync service. It answers like `POST submit` of the
+  Bitcoin routes.
+
 ## Spark addresses
 
 `PUT /v1/wallet/addresses` with chain `spark` stores only a Spark address that the device can have derived. The rules

@@ -26,7 +26,7 @@ import {
   CoinSelectionRequest,
   MAX_INPUTS,
   MAX_MONEY_SATS,
-  P2WPKH_INPUT_VBYTES,
+  P2WPKH_SPEND,
   SelectableUtxo,
   compareUtxos,
   estimateVsize,
@@ -153,7 +153,8 @@ function leftOutByLargestPrevious(
   for (;;) {
     while (
       total <
-      request.amount + estimateVsize(selected.length, [request.destinationScriptLength]) * request.feeRate
+      request.amount +
+        estimateVsize(selected.length, [request.destinationScriptLength], request.spend) * request.feeRate
     ) {
       if (next === ordered.length || selected.length === MAX_INPUTS) {
         return leftOut;
@@ -212,7 +213,8 @@ export function selectWithinPreviousBytes(
   request: Omit<CoinSelectionRequest, 'utxos'>,
   budget: number = MAX_PREVIOUS_TRANSACTIONS_BYTES,
 ): { selection: CoinSelection; oversized: number } {
-  const ordered = utxos.filter((utxo) => utxo.value > P2WPKH_INPUT_VBYTES * request.feeRate).sort(compareUtxos);
+  const inputVbytes = (request.spend ?? P2WPKH_SPEND).inputVbytes;
+  const ordered = utxos.filter((utxo) => utxo.value > inputVbytes * request.feeRate).sort(compareUtxos);
 
   /** One selection without `leftOut`; undefined when it fails (422) after a UTXO was left out. */
   const attempt = (leftOut: Set<SelectableUtxo>) => {
@@ -543,8 +545,11 @@ export class BitcoinSendService {
     return rows.map(outgoingView);
   }
 
-  /** Waits for the broadcaster's first result, then maps the row to the answer of submit. */
-  private async answer(blockchain: string, record: PreparedRow, alreadySubmitted: boolean): Promise<SubmitResult> {
+  /**
+   * Waits for the broadcaster's first result, then maps the row to the answer of submit; the DFX Ultra submit
+   * (`src/bitcoin/ultra/`) answers the same way.
+   */
+  async answer(blockchain: string, record: PreparedRow, alreadySubmitted: boolean): Promise<SubmitResult> {
     const row = await this.waitForResult(blockchain, record);
     const status = row?.status ?? 'queued';
     if (status === 'rejected') {

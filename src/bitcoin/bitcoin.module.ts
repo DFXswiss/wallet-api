@@ -11,13 +11,18 @@ import { BitcoinSendStore } from './bitcoin-send.store';
 import { BitcoinController } from './bitcoin.controller';
 import { ChainModule } from './chain/chain.module';
 import { PrepareLimiter } from './prepare-limiter';
+import { UltraController } from './ultra/ultra.controller';
+import { UltraService } from './ultra/ultra.service';
+import { UltraStore } from './ultra/ultra.store';
 
 @Module({
   imports: [AuthModule, WalletConfigModule, ChainModule],
-  controllers: [BitcoinController, BitcoinSendController, BitcoinBalanceHistoryController],
+  controllers: [BitcoinController, BitcoinSendController, BitcoinBalanceHistoryController, UltraController],
   providers: [
     BitcoinSendService,
     BitcoinSendStore,
+    UltraService,
+    UltraStore,
     AccountLimiter,
     BalanceHistoryLimiter,
     PrepareLimiter,

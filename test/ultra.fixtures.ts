@@ -66,14 +66,26 @@ export function previousTransactionTo(
   marker: number,
   vout = 0,
 ): { txid: string; hex: string } {
-  const tx = new btc.Transaction({ version: 2, allowUnknownOutputs: true });
-  tx.addInput({ txid: new Uint8Array(32).fill(marker), index: 0, finalScriptSig: new Uint8Array([0x51]) });
-  for (let index = 0; index < vout; index++) {
-    tx.addOutput({ script: new Uint8Array([0x6a]), amount: 0n });
-  }
-  tx.addOutput({ script, amount: BigInt(value) });
-  const hex = Buffer.from(tx.toBytes(true, false)).toString('hex');
-  return { txid: parseRawTransaction(Buffer.from(hex, 'hex')).txid, hex };
+  const output = (amount: number, bytes: Uint8Array) => {
+    const value = Buffer.alloc(8);
+    value.writeBigUInt64LE(BigInt(amount));
+    return Buffer.concat([value, Buffer.from([bytes.length]), Buffer.from(bytes)]);
+  };
+  // Version 2, one input (an outpoint of `marker` bytes with the script `OP_1`), `vout` empty OP_RETURN outputs before
+  // the payment, lock time 0.
+  const raw = Buffer.concat([
+    Buffer.from('02000000', 'hex'),
+    Buffer.from([1]),
+    Buffer.alloc(32, marker),
+    Buffer.from('00000000', 'hex'),
+    Buffer.from([1, 0x51]),
+    Buffer.from('ffffffff', 'hex'),
+    Buffer.from([vout + 1]),
+    ...Array.from({ length: vout }, () => output(0, new Uint8Array([0x6a]))),
+    output(value, script),
+    Buffer.from('00000000', 'hex'),
+  ]);
+  return { txid: parseRawTransaction(raw).txid, hex: raw.toString('hex') };
 }
 
 /**
