@@ -127,8 +127,8 @@ The routes per family:
 
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
   `PUT /v1/wallet/addresses` with chain `bitcoin`, and every `/v1/wallet/bitcoin/:blockchain/*` route (`account`,
-  `balance-history`, `descriptor`, `fees`, `prepare`, `submit`). The Esplora and Bitcoin routes belong to this family for
-  every blockchain id (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
+  `balance-history`, `descriptor`, `fees`, `prepare`, `prepare/:prepareId/cancel`, `submit`). The Esplora and Bitcoin
+  routes belong to this family for every blockchain id (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
   the blockchain lookup, so an unknown id answers 403 rather than 404 while the family is off.
   `GET /v1/wallet/esplora/:blockchain/*` needs no session and answers only the paths in "Esplora proxy" below, from the
   database.
@@ -485,7 +485,8 @@ A body of another content type (form bodies included), or without a content type
 body and answers 400 `BadRequest` for the missing required fields.
 
 `account`, `fees`, and `descriptor` (step 3 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)),
-`balance-history` (step 5), and `prepare` and `submit` (step 6) answer from the database of this service; the sync
+`balance-history` (step 5), and `prepare`, `prepare/:prepareId/cancel` and `submit` (step 6) answer from the database
+of this service; the sync
 service fills it and sends the transactions. They depend on no Esplora upstream.
 
 ### `POST descriptor`
@@ -881,16 +882,6 @@ Prepared payments are deleted once they expired more than 24 hours ago. The dele
 hour in each running instance, so a payment is gone at the latest about 25 hours after it expired even without further
 requests. After that, its `prepareId` answers 404 `PrepareNotFound`; its transaction stays in `outgoing`.
 
-A prepared payment the user will not send (the review was cancelled) is released with
-`POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel`, 204 without a body: it expires at once, so its inputs
-are free for the next prepare instead of staying reserved for the 10 minutes of its life, it no longer counts towards
-the 20 live prepares, and its submit answers 410 `PrepareExpired`. A repeat, or the release of an expired one, answers
-204 as well. It takes the locks of prepare and submit (the account's, then the blockchain's), so it never releases a
-payment while that payment is being queued, and it uses no prepare budget. Errors: 404 `EsploraNotConfigured` as
-above; 404 `PrepareNotFound` when `prepareId` is not a UUID, unknown, deleted, or another wallet's or another
-blockchain's id; 409 `PrepareAlreadySubmitted` once it was submitted (it is never released then); 503 `SpendLockBusy`
-with `Retry-After: 5`.
-
 Errors:
 
 - 400 `BadRequest`: `prepareId` missing or not a string; `transactionHex` or `psbt` present but not a string
@@ -913,6 +904,23 @@ Errors:
 - 422 `BroadcastRejected`, 502 `BroadcastFailed`: see above.
 - 503 `SpendLockBusy` (with `Retry-After: 5`): the spend lock of the blockchain was not free within 5 seconds; nothing
   was queued.
+
+### `POST prepare/:prepareId/cancel`
+
+`POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel` (no body) releases a prepared payment the user will
+not send (the review was cancelled) and answers 204 without a body. The prepared payment expires at once: its inputs
+are free for the next prepare instead of staying reserved for the 10 minutes of its life, it no longer counts towards
+the 20 live prepares, and its submit answers 410 `PrepareExpired`. A repeat, or the release of an expired one, answers
+204 as well and does not move its expiry. It takes the locks of prepare and submit (the account's, then the
+blockchain's), so it never releases a payment while that payment is being queued, and it uses no prepare budget. Like
+prepare and submit it reads and writes only the database of this service.
+
+Errors:
+
+- 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
+- 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id.
+- 409 `PrepareAlreadySubmitted`: the payment was submitted; a submitted payment is never released.
+- 503 `SpendLockBusy` (with `Retry-After: 5`): the locks were not free within 5 seconds; nothing was released.
 
 ## Spark addresses
 
