@@ -13,8 +13,17 @@ export const PERIOD_STEP_SECONDS: Readonly<Record<PricePeriod, number>> = Object
   all: 24 * 60 * 60,
 });
 
-/** Points further apart than this many steps leave a hole; the source's own spacing varies by a little. */
+/**
+ * A series that starts or ends more than this many steps from where it should has a hole; the source's own spacing
+ * varies by a little.
+ */
 export const HOLE_STEPS = 3;
+
+/**
+ * Two points further apart than this many steps leave a hole. Within a shorter gap every time is at most one step from
+ * a point, the distance at which a receipt still takes a series' price (`src/receipts/receipt-price.store.ts`).
+ */
+export const GAP_STEPS = 2;
 
 /** The step a time (Unix seconds) falls in. */
 export const stepOf = (time: number, step: number): number => Math.floor(time / step);
@@ -25,7 +34,8 @@ export const stepOf = (time: number, step: number): number => Math.floor(time / 
  * later step it is added, and the step before stays as it is. Not written (null): a price older than the newest point;
  * a series without a point, which the history job starts from the source; and a series whose newest point is more
  * than `HOLE_STEPS` steps back (after a stop), which stays stale, and is answered as stale, until the history job has
- * filled that gap. `remove` is the time of the point it replaces, if any.
+ * filled that gap. A shorter gap the price is written after is a hole between two points (`GAP_STEPS`) that the
+ * history job fills. `remove` is the time of the point it replaces, if any.
  */
 export function headWrite(newest: number | undefined, time: number, step: number): { remove: number | null } | null {
   if (newest === undefined || time < newest || stepOf(time, step) - stepOf(newest, step) > HOLE_STEPS) {
@@ -42,7 +52,7 @@ export function keepFrom(period: PricePeriod, now: number): number | null {
 
 /**
  * Where a stored series (oldest first) lacks points: all of it when it is empty, the start of its period when the
- * oldest point is more than `HOLE_STEPS` steps after it, every gap of more than `HOLE_STEPS` steps between two points,
+ * oldest point is more than `HOLE_STEPS` steps after it, every gap of more than `GAP_STEPS` steps between two points,
  * and the end when the newest point is more than `HOLE_STEPS` steps old (the sync service was stopped). Each hole has
  * a key that stays the same while the hole does.
  */
@@ -56,8 +66,9 @@ export function seriesHoles(points: readonly SeriesPoint[], period: PricePeriod,
   if (from !== null && points[0].time - from > limit) {
     holes.push(`before ${points[0].time}`);
   }
+  const gap = GAP_STEPS * PERIOD_STEP_SECONDS[period];
   for (let index = 1; index < points.length; index++) {
-    if (points[index].time - points[index - 1].time > limit) {
+    if (points[index].time - points[index - 1].time > gap) {
       holes.push(`${points[index - 1].time}-${points[index].time}`);
     }
   }

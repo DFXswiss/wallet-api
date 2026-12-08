@@ -152,15 +152,15 @@ series stays stale, and is answered as stale, until its history job has filled t
 
 The source's series (`market_chart`, `days` 1, 7, 30, 365, or `max`) is asked only for a series with a hole
 (`src/sync/prices/price-series.ts`): it is empty, it starts more than three steps after the start of its period, two
-points are more than three steps apart, or its newest point is more than three steps old. Only steps without a point
-are filled, never the current step; a stored point stays. An empty series and a stale end are asked for on every run;
-another hole the source cannot fill either is asked for again only after a restart of the sync service or once the
-holes change. Each history job also drops the points before the start of its period, except the newest of them when it
-is at most three steps older (a start lost in a stop is a hole), before the check and after a fill; the newest point of
-a series always stays, and `all` keeps everything.
+points are more than two steps apart (so every time stays within a step of a point, as receipts need), or its newest
+point is more than three steps old. Only steps without a point are filled, never the current step; a stored point
+stays. An empty series and a stale end are asked for on every run; another hole the source cannot fill either is asked
+for again only after a restart of the sync service or once the holes change. Each history job also drops the points
+before the start of its period, except the newest of them when it is at most three steps older (a start lost in a stop
+is a hole), before the check and after a fill; the newest point of a series always stays, and `all` keeps everything.
 
-The quotes and the series points of one run are written in one database transaction. A series counts as fresh by its
-newest write, so the 30 s of the current price keep every series within its limit (60 s for the price, 5 min, 15 min,
+The quotes and the series points of one run are written in one database transaction. A series counts as fresh by the write
+of its newest point, so the 30 s of the current price keep every series within its limit (60 s for the price, 5 min, 15 min,
 and 1 h for the series). A malformed answer stores nothing; a failing currency does not keep the others' holes open.
 wallet-api answers the stored rows with their age (`syncedAt`, `ageSeconds`, `stale`, or `Last-Modified`), see
 README.md.

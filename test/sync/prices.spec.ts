@@ -515,6 +515,31 @@ describe('price series', () => {
     expect(seriesHoles([...full.slice(0, 10), ...full.slice(14)], '1d', now)).toEqual([
       `${from + 2700}-${from + 4200}`,
     ]);
+    // Two points up to two steps apart leave every time within a step of a point; three steps apart is a hole.
+    expect(seriesHoles([...full.slice(0, 10), ...full.slice(11)], '1d', now)).toEqual([]);
+    expect(seriesHoles([...full.slice(0, 10), ...full.slice(12)], '1d', now)).toEqual([
+      `${from + 2700}-${from + 3600}`,
+    ]);
+    expect(
+      seriesHoles(
+        [
+          { time: now - 2 * 86_400 - 60, price: 1 },
+          { time: now - 60, price: 1 },
+        ],
+        'all',
+        now,
+      ),
+    ).toEqual([]);
+    expect(
+      seriesHoles(
+        [
+          { time: now - 3 * 86_400, price: 1 },
+          { time: now - 60, price: 1 },
+        ],
+        'all',
+        now,
+      ),
+    ).toEqual([`${now - 3 * 86_400}-${now - 60}`]);
     expect(seriesHoles(full.slice(0, 285), '1d', now)).toEqual([`after ${now - 1200}`]);
     expect(
       seriesHoles(

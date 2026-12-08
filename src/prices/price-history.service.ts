@@ -15,7 +15,7 @@ import { PriceStore } from './price.store';
 export type PriceSeries = {
   /** The whole stored series, oldest first, not downsampled. */
   points: PricePoint[];
-  /** When the sync service last wrote the series. */
+  /** When the sync service last wrote the newest point of the series. */
   syncedAt: Date;
 };
 
