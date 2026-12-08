@@ -13,4 +13,9 @@ export const StgEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
+  // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
+  walletFeatures: {
+    assetList: false, // GET /v1/wallet/assets: the central registry of networks and assets
+    dfxHistory: false, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
+  },
 };

@@ -1,6 +1,7 @@
 import { bitcoinModule } from './bitcoin/bitcoin-module';
 import { Env, SyncConfig, readSyncConfig } from './config';
 import { SyncDatabase } from './database';
+import { dfxModule } from './dfx/dfx-module';
 import { HealthCheck, HealthServer } from './health-server';
 import { JobRunner, SyncJob } from './job-runner';
 import { JobStateStore } from './job-state.store';
@@ -55,7 +56,7 @@ export type SyncDependencies = {
 export const defaultDependencies = (): SyncDependencies => ({
   connect: (url, log) => SyncDatabase.connect(url, log),
   log: new JsonLogger(),
-  modules: [coreModule, pricesModule, bitcoinModule(), sparkModule()],
+  modules: [coreModule, pricesModule, bitcoinModule(), sparkModule(), dfxModule()],
 });
 
 export type RunningSync = {

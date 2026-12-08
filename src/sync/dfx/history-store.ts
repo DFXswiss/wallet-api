@@ -1,0 +1,203 @@
+import type { Queryable } from '../database';
+import type { TransactionalDb } from '../prices/price-writer';
+import type { DfxRow } from './dfx-parser';
+import type { ChainTx, MatchedEntry } from './history-matcher';
+
+/** An account is matched again at least this often, also without a change the due query sees (a reorg, for one). */
+export const REMATCH_AFTER_MINUTES = 10;
+
+type ChainRow = {
+  blockchain: string;
+  txid: string;
+  received: string;
+  sent: string;
+  fee: string | null;
+  status: ChainTx['status'];
+  block_time: Date | null;
+  synced_at: Date;
+};
+
+type DfxTransactionRow = {
+  uid: string;
+  kind: DfxRow['kind'];
+  state: string;
+  reason: string | null;
+  input_amount: string | null;
+  input_asset: string | null;
+  input_network: string | null;
+  input_payment_method: string | null;
+  input_tx_id: string | null;
+  output_amount: string | null;
+  output_asset: string | null;
+  output_network: string | null;
+  output_payment_method: string | null;
+  output_tx_id: string | null;
+  output_date: Date | null;
+  exchange_rate: string | null;
+  rate: string | null;
+  fees: DfxRow['fees'];
+  chargeback_amount: string | null;
+  chargeback_asset: string | null;
+  chargeback_tx_id: string | null;
+  chargeback_date: Date | null;
+  created_at: Date;
+};
+
+/** A numeric of Postgres as a plain decimal string (Postgres may answer trailing zeros: `0.10000000`). */
+export function plainDecimal(value: string | null): string | null {
+  if (value === null) {
+    return null;
+  }
+  return value.includes('.') ? value.replace(/0+$/, '').replace(/\.$/, '') : value;
+}
+
+const ACCOUNTS = `SELECT DISTINCT "wallet_account_id" AS "id" FROM "btc_wallet_descriptor" WHERE "wallet_account_id" IS NOT NULL
+  UNION SELECT "wallet_account_id" FROM "dfx_link"`;
+
+/**
+ * The sync service's side of the merged history: what the matching job reads (the account's chain transactions and its
+ * DFX rows) and writes (`wallet_history_entry`, `wallet_history_state`). The chain transactions of an account are those
+ * of the addresses of its registered descriptors that no other account owns (`btc_address_owner`, the rule of the
+ * Bitcoin routes), summed per transaction, so a transfer between two of its addresses is one transaction.
+ */
+export class HistoryStore {
+  constructor(private readonly db: TransactionalDb) {}
+
+  /**
+   * Accounts with descriptors or a DFX link whose history is due: never matched, its DFX rows changed (the DFX store
+   * deletes the state), a chain transaction of its addresses stored after the last match, or the last match older than
+   * {@link REMATCH_AFTER_MINUTES}. The longest unmatched first.
+   */
+  async dueAccounts(limit: number): Promise<string[]> {
+    const rows = await this.db.query<{ id: string }>(
+      `WITH "accounts" AS (${ACCOUNTS})
+       SELECT a."id" FROM "accounts" a
+       LEFT JOIN "wallet_history_state" s ON s."wallet_account_id" = a."id"
+       WHERE s."wallet_account_id" IS NULL
+          OR s."matched_at" < now() - make_interval(mins => $2::int)
+          OR EXISTS (
+            SELECT 1 FROM "btc_wallet_descriptor" d
+            JOIN "btc_watched_address" w ON w."descriptor_id" = d."id"
+            JOIN "btc_address_transaction" x ON x."blockchain" = w."blockchain" AND x."address" = w."address"
+            JOIN "btc_transaction" t ON t."blockchain" = x."blockchain" AND t."txid" = x."txid"
+            WHERE d."wallet_account_id" = a."id" AND t."synced_at" > s."matched_at")
+       ORDER BY s."matched_at" NULLS FIRST, a."id"
+       LIMIT $1`,
+      [limit, REMATCH_AFTER_MINUTES],
+    );
+    return rows.map((row) => row.id);
+  }
+
+  /**
+   * Matches one account on one snapshot of the database and stores the result (see {@link replace}); `match` computes
+   * the entries from what was read.
+   */
+  rematch(
+    walletAccountId: string,
+    match: (chain: ChainTx[], dfx: DfxRow[]) => { entries: MatchedEntry[]; fingerprint: string },
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+      const chain = await this.chainTransactions(tx, walletAccountId);
+      const dfx = await this.dfxRows(tx, walletAccountId);
+      const result = match(chain, dfx);
+      return this.replace(tx, walletAccountId, result.entries, result.fingerprint);
+    });
+  }
+
+  private async chainTransactions(tx: Queryable, walletAccountId: string): Promise<ChainTx[]> {
+    const rows = await tx.query<ChainRow>(
+      `SELECT x."blockchain", x."txid", sum(x."received")::text AS "received", sum(x."sent")::text AS "sent",
+         t."fee"::text AS "fee", t."status", t."block_time", t."synced_at"
+       FROM "btc_wallet_descriptor" d
+       JOIN "btc_watched_address" w ON w."descriptor_id" = d."id"
+       JOIN "btc_address_transaction" x ON x."blockchain" = w."blockchain" AND x."address" = w."address"
+       JOIN "btc_transaction" t ON t."blockchain" = x."blockchain" AND t."txid" = x."txid"
+       WHERE d."wallet_account_id" = $1
+         AND NOT EXISTS (SELECT 1 FROM "btc_address_owner" o
+           WHERE o."blockchain" = w."blockchain" AND o."address" = w."address" AND o."wallet_account_id" <> $1)
+       GROUP BY x."blockchain", x."txid", t."fee", t."status", t."block_time", t."synced_at"`,
+      [walletAccountId],
+    );
+    return rows.map((row) => ({
+      networkId: row.blockchain,
+      txId: row.txid,
+      received: BigInt(row.received),
+      sent: BigInt(row.sent),
+      fee: row.fee === null ? null : BigInt(row.fee),
+      status: row.status,
+      blockTime: row.block_time,
+      seenAt: row.synced_at,
+    }));
+  }
+
+  /** The DFX rows of the account while its link is active; none otherwise. */
+  private async dfxRows(tx: Queryable, walletAccountId: string): Promise<DfxRow[]> {
+    const rows = await tx.query<DfxTransactionRow>(
+      `SELECT t.* FROM "dfx_transaction" t
+       JOIN "dfx_link" l ON l."wallet_account_id" = t."wallet_account_id" AND l."state" = 'active'
+       WHERE t."wallet_account_id" = $1`,
+      [walletAccountId],
+    );
+    return rows.map((row) => ({
+      uid: row.uid,
+      kind: row.kind,
+      state: row.state,
+      reason: row.reason,
+      inputAmount: plainDecimal(row.input_amount),
+      inputAsset: row.input_asset,
+      inputNetwork: row.input_network,
+      inputPaymentMethod: row.input_payment_method,
+      inputTxId: row.input_tx_id,
+      outputAmount: plainDecimal(row.output_amount),
+      outputAsset: row.output_asset,
+      outputNetwork: row.output_network,
+      outputPaymentMethod: row.output_payment_method,
+      outputTxId: row.output_tx_id,
+      outputDate: row.output_date,
+      exchangeRate: plainDecimal(row.exchange_rate),
+      rate: plainDecimal(row.rate),
+      fees: row.fees,
+      chargebackAmount: plainDecimal(row.chargeback_amount),
+      chargebackAsset: row.chargeback_asset,
+      chargebackTxId: row.chargeback_tx_id,
+      chargebackDate: row.chargeback_date,
+      createdAt: row.created_at,
+    }));
+  }
+
+  /**
+   * Replaces the account's entries when their fingerprint changed, and records the match with the start time of the
+   * transaction (a chain transaction stored during the match is newer and makes the account due again). True when the
+   * entries were rewritten.
+   */
+  private async replace(
+    tx: Queryable,
+    walletAccountId: string,
+    entries: readonly MatchedEntry[],
+    fingerprint: string,
+  ): Promise<boolean> {
+    const [state] = await tx.query<{ fingerprint: string }>(
+      `SELECT "fingerprint" FROM "wallet_history_state" WHERE "wallet_account_id" = $1`,
+      [walletAccountId],
+    );
+    const changed = state?.fingerprint !== fingerprint;
+    if (changed) {
+      await tx.query(`DELETE FROM "wallet_history_entry" WHERE "wallet_account_id" = $1`, [walletAccountId]);
+      await tx.query(
+        `INSERT INTO "wallet_history_entry" ("wallet_account_id", "id", "kind", "state", "time", "entry", "detail",
+           "dfx_uid")
+         SELECT $1, e."id", e."kind", e."state", e."time", e."entry", e."detail", e."dfxUid"
+         FROM jsonb_to_recordset($2::jsonb) AS e("id" text, "kind" text, "state" text, "time" timestamptz,
+           "entry" jsonb, "detail" jsonb, "dfxUid" text)`,
+        [walletAccountId, JSON.stringify(entries)],
+      );
+    }
+    await tx.query(
+      `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint") VALUES ($1, now(), $2)
+       ON CONFLICT ("wallet_account_id") DO UPDATE SET "matched_at" = now(), "fingerprint" = EXCLUDED."fingerprint"`,
+      [walletAccountId, fingerprint],
+    );
+    return changed;
+  }
+}

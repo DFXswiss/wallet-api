@@ -101,25 +101,46 @@ describe('sliding window retry time', () => {
  * The service stores ciphertexts it must never be able to open (README, section "Imported seeds"): no source file
  * decrypts. AES-GCM decryption in Node needs `createDecipheriv` or WebCrypto's `subtle.decrypt`/`unwrapKey`; the
  * cipher libraries would have to be imported.
+ *
+ * The one file that decrypts is the sync service's box of the DFX history credential (README, section "DFX history"):
+ * it opens only that format, sealed by wallet-api to the sync service's own key, and it reads no table; the keys of an
+ * imported seed never reach the service, so it cannot open one.
  */
+const DFX_CREDENTIAL_BOX = 'src/sync/dfx/credential-box.ts';
+
 describe('no decryption in the service', () => {
+  const root = join(__dirname, '../..');
   const files = (dir: string): string[] =>
     readdirSync(dir).flatMap((entry) => {
       const path = join(dir, entry);
       return statSync(path).isDirectory() ? files(path) : path.endsWith('.ts') ? [path] : [];
     });
+  const sources = () =>
+    files(join(root, 'src')).map((file) => ({
+      path: file.slice(root.length + 1).replace(/\\/g, '/'),
+      text: readFileSync(file, 'utf8'),
+    }));
 
   it('has no code that could open an encrypted secret', () => {
     const forbidden = [
       /createDecipher/,
+      /privateDecrypt/,
       /subtle\s*\.\s*(decrypt|unwrapKey|deriveKey|deriveBits)/,
       /@noble\/ciphers/,
       /node-forge|crypto-js|tweetnacl|libsodium|sjcl/,
     ];
-    const offenders = files(join(__dirname, '../../src')).filter((file) => {
-      const text = readFileSync(file, 'utf8');
-      return forbidden.some((pattern) => pattern.test(text));
-    });
-    expect(offenders).toEqual([]);
+    const offenders = sources()
+      .filter(({ text }) => forbidden.some((pattern) => pattern.test(text)))
+      .map(({ path }) => path);
+    expect(offenders).toEqual([DFX_CREDENTIAL_BOX]);
+  });
+
+  it('opens the DFX credential only in the sync service, never a table of secrets', () => {
+    const box = readFileSync(join(root, DFX_CREDENTIAL_BOX), 'utf8');
+    expect(box).not.toMatch(/encrypted_secret|SELECT|query\(/);
+    const importers = sources()
+      .filter(({ text }) => /credential-box['"]/.test(text))
+      .map(({ path }) => path);
+    expect(importers.every((path) => path.startsWith('src/sync/dfx/'))).toBe(true);
   });
 });
