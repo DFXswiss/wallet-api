@@ -1,0 +1,94 @@
+# DFX Ultra: watch-only 2-of-3 multisig
+
+The DFX Ultra account is a 2-of-3 multisig of three keys: two on hardware devices of the customer and one of the DFX
+co-signer. This service holds only the public keys. It never signs, and no private key, seed, or password reaches it.
+The routes are in README.md, section "DFX Ultra". Like every endpoint, they read and write only the database of this
+service ([architecture-rule.md](architecture-rule.md)). The sync service syncs the account's addresses and broadcasts
+its payments.
+
+## Bitcoin (built)
+
+- **Descriptor.** `wsh(sortedmulti(2,K1,K2,K3))` with each key `[fingerprint/48h/coin h/account h/2h]xpub/<0;1>/*`
+  (BIP-48, script type 2: native segwit P2WSH). The rules:
+  - an optional BIP-380 checksum is checked when present;
+  - exactly three keys and threshold 2;
+  - coin type 0 on `Bitcoin` and 1 on `BitcoinTestnet4` and `BitcoinRegtest`;
+  - every key is an extended public key of the route's network at depth 4;
+  - a private key and a key given twice are refused.
+
+  Parser and derivation: `src/bitcoin/chain/multisig-descriptor.ts`. Each address is P2WSH of
+  `OP_2 <k1> <k2> <k3> OP_3 OP_CHECKMULTISIG`, with the three child keys `KEY/chain/index` sorted (BIP-67), chain 0
+  receive and chain 1 change.
+
+- **Storage.** The descriptor is a row of `btc_wallet_descriptor` (migration `UltraMultisig1798750000000`). Its
+  `account_key` is `wsh:` followed by the three account keys (chain code and public key), sorted. The same key set
+  registered again is the same registration, whatever the key order or the spelling of the origins. The selectors of
+  the single-key wallets (the passkey wallet and the imported seeds) leave `wsh(` descriptors out. The prepared payments
+  and the outbox rows of an Ultra account carry `multisig_descriptor_id`, and the passkey wallet's outbox view leaves
+  them out.
+- **Sync.** The sync service parses every stored descriptor with `parseRegisteredDescriptor`
+  (`src/bitcoin/chain/registered-descriptor.ts`). It derives, watches, and gap-scans the Ultra addresses like the
+  single-key descriptors (`SYNC_BITCOIN_GAP_LIMIT`). No new job and no new grant were needed.
+- **Prepare.** The PSBT is built from the synced outputs, largest first. The coin selection uses the P2WSH 2-of-3 input
+  size (105 vB per input, `P2WSH_MULTISIG_SPEND`). Change goes to the first unused change address (chain 1). Every input
+  carries:
+  - `witnessUtxo` and `nonWitnessUtxo`;
+  - `witnessScript`;
+  - the `bip32Derivation` of all three keys (fingerprint and full path).
+
+  The change output carries its `witnessScript` and the three derivations. The inputs are reserved like those of the
+  single-key prepare.
+
+- **Combine.** It merges the `partialSig` entries of PSBTs of exactly the prepared unsigned transaction. It also takes
+  the signatures of an input that a device finalized. Every signature is verified (BIP-143, `SIGHASH_ALL`, strict DER,
+  low `s`) against the stored spent output and witness script. The answer gives the valid signatures per input and
+  `complete`.
+- **Submit.** Two valid signatures per input are put into the witness in the order of their keys in the witness script.
+  The transaction is checked against the prepared txid and queued in `btc_outgoing_transaction`. The broadcaster of the
+  sync service sends it.
+
+Sale: prepare with the DFX deposit address as the destination, one device signs, the DFX co-signer adds its signature,
+then combine and submit. Transfer: prepare, both devices sign, then combine and submit.
+
+## Ethereum: Safe 2-of-3 (finding, not built)
+
+What exists in this service today:
+
+- The `evm` wallet family switch, `false` in every environment (`src/config/environments/`). While it is off, its
+  routes answer 403 `WalletFamilyDisabled`.
+- `PUT /v1/wallet/addresses` stores an Ethereum address of the account when `evm` is on.
+- The ENS lookup routes. They are switched off (`walletLookups.ens` is `false`) until their sync exists.
+- A Keccak-256 implementation (`src/ens/keccak.ts`), the hash that EIP-712 needs.
+
+What is missing for a Safe 2-of-3 account:
+
+1. **No EVM chain data in the database.** There are no tables and no sync jobs for EVM: no blocks, nonces, balances,
+   token balances, or receipts. The EVM JSON-RPC passthrough was removed in step 8 of
+   [sync-migration-plan.md](sync-migration-plan.md). Decision D2 there says EVM gets named endpoints over tables like
+   Bitcoin's, not a passthrough.
+2. **No sync of a Safe.** The sync service has no EVM client. A Safe account needs these from the chain, written to
+   tables:
+   - the Safe's ETH and token balances;
+   - its `nonce`, `getOwners`, `getThreshold`, and version;
+   - its executed transactions (`ExecutionSuccess` and `ExecutionFailure` events).
+3. **No SafeTx preparation.** No route builds a SafeTx with the EIP-712 domain (`chainId`, `verifyingContract` = the
+   Safe) and the type `SafeTx(to, value, data, operation, safeTxGas, baseGas, gasPrice, gasToken, refundReceiver, nonce)`
+   from the synced nonce. Nothing answers the `safeTxHash` that the devices sign.
+4. **No signature collection.** Nothing stores the owners' EIP-712 signatures per prepared SafeTx. Nothing checks them:
+   recovering each signer, checking that it is an owner from the synced `getOwners`, ordering the signatures by owner
+   address as `checkSignatures` needs, and reporting `complete` at the threshold.
+5. **No execution through the sync service.** There is no EVM outbox. `execTransaction` with the packed signatures must
+   be sent by an executor account that pays the gas. That account's key and funding are an open decision: it is a
+   secret of the sync service, and it must never reach this service. Its status must follow the receipts.
+
+Recommendation: build it in the same way as Bitcoin, in this order:
+
+1. EVM chain tables and an EVM sync in `src/sync/` (decision D2).
+2. A Safe registration (`POST /v1/wallet/ultra/:chainId/safe` with the Safe address, its owners, and its threshold,
+   checked against the synced `getOwners` and `getThreshold`).
+3. `prepare` answering the SafeTx and its `safeTxHash` from the synced nonce.
+4. `combine`, which verifies the signatures with secp256k1 recovery and Keccak.
+5. `submit`, which queues `execTransaction` in an EVM outbox for an executor in the sync service.
+
+Each step is one pull request. Each step is switched on only when the `evm` family is switched on, by an order of a
+person. Until then the app shows the Ultra account for Bitcoin only.

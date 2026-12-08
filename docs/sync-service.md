@@ -363,7 +363,9 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   key refused: the passkey wallet's BIP-84 descriptor (`wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)`) and,
   for an imported seed (`encrypted_secret_id` set), one descriptor per script type: also
   `tr([fingerprint/86h/coin h/account h]xpub/<0;1>/*)`, `sh(wpkh([fingerprint/49h/coin h/account h]xpub/<0;1>/*))`
-  and `pkh([fingerprint/44h/coin h/account h]xpub/<0;1>/*)`. Every type is scanned the same way. The
+  and `pkh([fingerprint/44h/coin h/account h]xpub/<0;1>/*)`; for a DFX Ultra account the 2-of-3 multisig
+  `wsh(sortedmulti(2,[fingerprint/48h/coin h/account h/2h]xpub/<0;1>/*,...))` with three keys, whose P2WSH addresses
+  are derived with the child keys sorted ([ultra-multisig.md](ultra-multisig.md)). Every type is scanned the same way. The
   sync derives receive (`/0/*`) and change (`/1/*`) addresses until `gap_limit` (or `SYNC_BITCOIN_GAP_LIMIT`) unused
   ones follow the last used one, and sets `scanned_at` once all of them are synced. An address wallet-api added before
   is linked to its descriptor, unless another wallet account owns it (`btc_address_owner`, the account that submitted
