@@ -85,8 +85,8 @@ export function portfolioJob(
       const started = now();
       const prices = await store.prices();
       const tips = await readTips(db, started);
-      // A series price at a grid time, a new block or a tip that turns stale, the next step of the grid, and another set
-      // of synced blockchains change every account.
+      // The first price of a series or its price at a grid time, a new block or a tip that turns stale, the next step of
+      // the grid, and another set of synced blockchains change every account.
       const globalKey = sha256([
         ...seriesVersions(prices.series, Math.floor(started / 1000)),
         ...[...tips].map(([chain, tip]) => `tip:${chain}:${tip.height}:${tip.hash}:${tip.current}`),
