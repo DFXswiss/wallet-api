@@ -1097,8 +1097,10 @@ re-wraps the data key with the current parameters. Sizes as for imported seeds: 
 
 Plaintext guard: the writes of this section, and those of the imported seeds while the feature is on, refuse a raw body
 with 400 `PlaintextSecretRefused` when a field at any depth is named like a secret (for example `mnemonic`, `seed`,
-`privateKey`, `wif`, `xprv`, `password`, `passphrase`, `dataKey`) or a text is shaped like one (a phrase of twelve or
-more words, a WIF or extended private key, a 32-byte key in lower-case or `0x` hex). Nothing is stored.
+`privateKey`, `wif`, `xprv`, `password`, `passphrase`, `dataKey`, also inside a longer name such as `newPassword`) or a
+text is shaped like one (a phrase of twelve or more words, a WIF or extended private key, a 32-byte key in lower-case or
+`0x` hex). Nothing is stored. The WebAuthn assertion (`response`) of a password change is left to the passkey check,
+which refuses PRF results with 400 `PrfResultsRefused` as on the other ceremonies; it is never stored.
 
 Each wallet account may send 30 reads and 10 writes per hour to one instance (a sliding window in its memory); the next
 one answers 429 `WalletSeedRateLimited` with `Retry-After`, before any database access.

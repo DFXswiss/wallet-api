@@ -197,6 +197,31 @@ describe('wallet-seed routes over HTTP', () => {
     expect(calls).toEqual([]);
   });
 
+  it('leaves the WebAuthn assertion of a password change to the passkey check', async () => {
+    await start(true);
+    const assertion = (clientExtensionResults: unknown) => ({
+      id: 'Y3JlZGVudGlhbA',
+      response: { clientDataJSON: 'e30' },
+      clientExtensionResults,
+    });
+    // PRF results go on to the service, whose passkey check answers 400 PrfResultsRefused (test/passkey/step-up);
+    // an empty prf entry of a passkey without PRF is no secret at all.
+    for (const extensions of [{ prf: { results: { first: 'AAAA' } } }, { prf: {} }]) {
+      expect(await call('POST', '/password', change({ response: assertion(extensions) }))).toMatchObject({
+        status: 200,
+      });
+    }
+    expect(calls.map((entry) => entry[0])).toEqual(['changePassword', 'changePassword']);
+    expect(calls[0][3]).toMatchObject({
+      response: { clientExtensionResults: { prf: { results: { first: 'AAAA' } } } },
+    });
+    // Every other field is screened.
+    expect(await call('POST', '/password', change({ response: assertion({ prf: {} }), mnemonic: 'x' }))).toMatchObject({
+      status: 400,
+      code: 'PlaintextSecretRefused',
+    });
+  });
+
   it('answers 429 with Retry-After once an account used its budget', async () => {
     await start(true);
     for (let n = 0; n < WALLET_SEED_WRITES_PER_HOUR; n++) {

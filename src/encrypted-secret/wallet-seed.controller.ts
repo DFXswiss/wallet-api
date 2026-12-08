@@ -81,7 +81,11 @@ export class WalletSeedController {
     @Res({ passthrough: true }) response: Response,
   ) {
     const walletAccountId = this.budget('write', request, response);
-    assertNoPlaintextSecret(request.body);
+    // Every field but the WebAuthn assertion: its PRF results are answered 400 `PrfResultsRefused` by the passkey
+    // check, as on the other ceremonies, and it is never stored.
+    const screened = { ...(request.body as Record<string, unknown>) };
+    delete screened.response;
+    assertNoPlaintextSecret(screened);
     return this.seeds.changePassword(walletAccountId, request.walletSessionKey as string, dto);
   }
 }
