@@ -1,0 +1,394 @@
+import { Injectable } from '@nestjs/common';
+import { DataSource, EntityManager } from 'typeorm';
+import { BITCOIN_PREPARE_ADVISORY_LOCK } from '../bitcoin/bitcoin-send.store';
+import {
+  ENCRYPTED_SECRET_ALG,
+  ENCRYPTED_SECRET_FORMAT_VERSION,
+  EncryptedSecretPurpose,
+  ParsedPayload,
+  ParsedSlot,
+  SlotKind,
+} from './encrypted-secret.format';
+
+/** One key slot as the routes answer it; binary fields base64url. */
+export type StoredSlot = {
+  v: 1;
+  id: string;
+  kind: SlotKind;
+  /** The WebAuthn credential id of a `passkey-prf` slot; null for other kinds. */
+  credentialId: string | null;
+  kdf: Record<string, unknown> | null;
+  nonce: string;
+  wrappedKey: string;
+  createdAt: string;
+};
+
+/** One encrypted secret as the routes answer it; binary fields base64url. */
+export type StoredSecret = {
+  id: string;
+  createdAt: string;
+  updatedAt: string;
+  payload: { v: 1; alg: 'A256GCM'; nonce: string; ciphertext: string };
+  slots: StoredSlot[];
+};
+
+/** Why a write stored nothing. */
+export type SecretRefusal =
+  | 'id-taken'
+  | 'too-many'
+  | 'credential-not-owned'
+  | 'not-found'
+  | 'slot-exists'
+  | 'too-many-slots'
+  | 'slot-not-found'
+  | 'last-slot'
+  | 'payment-pending';
+
+const UNIQUE_VIOLATION = '23505';
+
+/** First key of the advisory lock that serialises the stores of one wallet account (the 20-import limit). */
+export const ENCRYPTED_SECRET_ADVISORY_LOCK = 481201010;
+
+type SecretRow = {
+  id: string;
+  nonce: Buffer;
+  ciphertext: Buffer;
+  created_at: Date;
+  updated_at: Date;
+};
+
+type SlotRow = {
+  id: string;
+  encrypted_secret_id: string;
+  kind: SlotKind;
+  credential: string | null;
+  kdf: Record<string, unknown> | null;
+  nonce: Buffer;
+  wrapped_key: Buffer;
+  created_at: Date;
+};
+
+function slotView(row: SlotRow): StoredSlot {
+  return {
+    v: 1,
+    id: row.id,
+    kind: row.kind,
+    credentialId: row.credential,
+    kdf: row.kdf,
+    nonce: row.nonce.toString('base64url'),
+    wrappedKey: row.wrapped_key.toString('base64url'),
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+function secretView(row: SecretRow, slots: SlotRow[]): StoredSecret {
+  return {
+    id: row.id,
+    createdAt: row.created_at.toISOString(),
+    updatedAt: row.updated_at.toISOString(),
+    payload: {
+      v: ENCRYPTED_SECRET_FORMAT_VERSION,
+      alg: ENCRYPTED_SECRET_ALG,
+      nonce: row.nonce.toString('base64url'),
+      ciphertext: row.ciphertext.toString('base64url'),
+    },
+    slots: slots.filter((slot) => slot.encrypted_secret_id === row.id).map(slotView),
+  };
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  return (error as { code?: unknown })?.code === UNIQUE_VIOLATION;
+}
+
+const SLOT_COLUMNS = `s."id", s."encrypted_secret_id", s."kind", c."credential_id" AS "credential", s."kdf", s."nonce",
+  s."wrapped_key", s."created_at"`;
+
+/**
+ * The encrypted secrets of a wallet account in the database of this service, generic over `purpose` (M-03 part B,
+ * E-32): the imported seeds use it now; the project for passkeys without PRF can use it with a `passphrase` slot. Only
+ * bytes go in and out; nothing here can open them.
+ */
+@Injectable()
+export class EncryptedSecretStore {
+  constructor(private readonly dataSource: DataSource) {}
+
+  /** The account's secrets of `purpose`, oldest first, with their slots. */
+  async list(walletAccountId: string, purpose: EncryptedSecretPurpose): Promise<StoredSecret[]> {
+    const secrets: SecretRow[] = await this.dataSource.query(
+      `SELECT "id", "nonce", "ciphertext", "created_at", "updated_at" FROM "encrypted_secret"
+       WHERE "wallet_account_id" = $1 AND "purpose" = $2 ORDER BY "created_at", "id"`,
+      [walletAccountId, purpose],
+    );
+    if (secrets.length === 0) {
+      return [];
+    }
+    const slots: SlotRow[] = await this.dataSource.query(
+      `SELECT ${SLOT_COLUMNS} FROM "encrypted_secret_slot" s
+       LEFT JOIN "passkey_credential" c ON c."id" = s."credential_id"
+       WHERE s."encrypted_secret_id" = ANY($1::uuid[]) ORDER BY s."created_at", s."id"`,
+      [secrets.map((secret) => secret.id)],
+    );
+    return secrets.map((secret) => secretView(secret, slots));
+  }
+
+  /**
+   * Stores a secret with its first slots, inside one transaction under an advisory lock of the wallet account, so parallel
+   * requests of one account can neither pass `max` together nor store one id twice. The ids are the device's; an id
+   * that exists anywhere (another account's included) is refused, never overwritten. Every `passkey-prf` slot must name
+   * an active passkey of this account; the passkeys are locked against a parallel revocation until the commit.
+   */
+  async create(
+    walletAccountId: string,
+    purpose: EncryptedSecretPurpose,
+    id: string,
+    payload: ParsedPayload,
+    slots: ParsedSlot[],
+    max: number,
+  ): Promise<StoredSecret | SecretRefusal> {
+    try {
+      return await this.dataSource.transaction(async (manager) => {
+        // An advisory lock of the account, not a row lock: a passkey revocation locks its credential and then updates
+        // the account row, so a row lock here (taken before the credentials) could deadlock with it.
+        await manager.query(`SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text))`, [
+          ENCRYPTED_SECRET_ADVISORY_LOCK,
+          walletAccountId,
+        ]);
+        if (await this.idsTaken(manager, id, slots)) {
+          return 'id-taken';
+        }
+        const [{ count }] = await manager.query(
+          `SELECT count(*)::int AS "count" FROM "encrypted_secret" WHERE "wallet_account_id" = $1 AND "purpose" = $2`,
+          [walletAccountId, purpose],
+        );
+        if (count >= max) {
+          return 'too-many';
+        }
+        const credentials = await this.ownCredentials(manager, walletAccountId, slots);
+        if (!credentials) {
+          return 'credential-not-owned';
+        }
+        await manager.query(
+          `INSERT INTO "encrypted_secret" ("id", "wallet_account_id", "purpose", "format_version", "alg", "nonce",
+             "ciphertext") VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [
+            id,
+            walletAccountId,
+            purpose,
+            ENCRYPTED_SECRET_FORMAT_VERSION,
+            ENCRYPTED_SECRET_ALG,
+            payload.nonce,
+            payload.ciphertext,
+          ],
+        );
+        for (const slot of slots) {
+          await this.insertSlot(manager, id, slot, credentials.get(slot.credentialId) as string);
+        }
+        return this.read(manager, walletAccountId, purpose, id);
+      });
+    } catch (error) {
+      // A parallel request of another account stored the same id between the check and the insert.
+      if (isUniqueViolation(error)) {
+        return 'id-taken';
+      }
+      throw error;
+    }
+  }
+
+  /** Adds a slot to a secret of the account (for example for another passkey of the same account). */
+  async addSlot(
+    walletAccountId: string,
+    purpose: EncryptedSecretPurpose,
+    id: string,
+    slot: ParsedSlot,
+    maxSlots: number,
+  ): Promise<StoredSlot | SecretRefusal> {
+    try {
+      return await this.dataSource.transaction(async (manager) => {
+        if (!(await this.lockSecret(manager, walletAccountId, purpose, id))) {
+          return 'not-found';
+        }
+        if (await this.idsTaken(manager, undefined, [slot])) {
+          return 'id-taken';
+        }
+        const credentials = await this.ownCredentials(manager, walletAccountId, [slot]);
+        if (!credentials) {
+          return 'credential-not-owned';
+        }
+        const credential = credentials.get(slot.credentialId) as string;
+        const existing: { credential_id: string | null }[] = await manager.query(
+          `SELECT "credential_id" FROM "encrypted_secret_slot" WHERE "encrypted_secret_id" = $1`,
+          [id],
+        );
+        if (existing.some((row) => row.credential_id === credential)) {
+          return 'slot-exists';
+        }
+        if (existing.length >= maxSlots) {
+          return 'too-many-slots';
+        }
+        await this.insertSlot(manager, id, slot, credential);
+        await manager.query(`UPDATE "encrypted_secret" SET "updated_at" = now() WHERE "id" = $1`, [id]);
+        const [row]: SlotRow[] = await manager.query(
+          `SELECT ${SLOT_COLUMNS} FROM "encrypted_secret_slot" s
+           LEFT JOIN "passkey_credential" c ON c."id" = s."credential_id" WHERE s."id" = $1`,
+          [slot.id],
+        );
+        return slotView(row);
+      });
+    } catch (error) {
+      if (isUniqueViolation(error)) {
+        return 'id-taken';
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Deletes a secret of the account with its slots and, by the cascade, the descriptors of an imported seed with their
+   * watched addresses. Refused (`payment-pending`) while a payment of the secret is live: a prepared payment that is not
+   * submitted and not expired, or an outgoing transaction that is `queued` or `broadcast`. The status of such a payment
+   * follows the chain through the watched addresses the delete would take with it. Under the prepare lock of the
+   * account, which prepare and submit hold, so no payment of the secret starts while it is deleted.
+   */
+  async remove(walletAccountId: string, purpose: EncryptedSecretPurpose, id: string): Promise<true | SecretRefusal> {
+    return this.dataSource.transaction(async (manager) => {
+      await manager.query('SELECT pg_advisory_xact_lock($1::integer, hashtext($2))', [
+        BITCOIN_PREPARE_ADVISORY_LOCK,
+        walletAccountId,
+      ]);
+      const pending: unknown[] = await manager.query(
+        `SELECT 1 FROM "encrypted_secret" s
+         WHERE s."id" = $1 AND s."wallet_account_id" = $2 AND s."purpose" = $3
+           AND (EXISTS (SELECT 1 FROM "btc_outgoing_transaction" o
+                        WHERE o."encrypted_secret_id" = s."id" AND o."status" IN ('queued', 'broadcast'))
+             OR EXISTS (SELECT 1 FROM "bitcoin_prepared_payment" p
+                        WHERE p."encrypted_secret_id" = s."id" AND p."submitted_at" IS NULL AND p."expires_at" > now()))`,
+        [id, walletAccountId, purpose],
+      );
+      if (pending.length > 0) {
+        return 'payment-pending';
+      }
+      // TypeORM answers a DELETE on Postgres as [rows, count].
+      const [, count]: [unknown[], number] = await manager.query(
+        `DELETE FROM "encrypted_secret" WHERE "id" = $1 AND "wallet_account_id" = $2 AND "purpose" = $3`,
+        [id, walletAccountId, purpose],
+      );
+      return count > 0 ? true : 'not-found';
+    });
+  }
+
+  /** Deletes one slot of a secret of the account; the last slot stays (delete the secret instead). */
+  async removeSlot(
+    walletAccountId: string,
+    purpose: EncryptedSecretPurpose,
+    id: string,
+    slotId: string,
+  ): Promise<true | SecretRefusal> {
+    return this.dataSource.transaction(async (manager) => {
+      if (!(await this.lockSecret(manager, walletAccountId, purpose, id))) {
+        return 'not-found';
+      }
+      const slots: { id: string }[] = await manager.query(
+        `SELECT "id" FROM "encrypted_secret_slot" WHERE "encrypted_secret_id" = $1`,
+        [id],
+      );
+      if (!slots.some((slot) => slot.id === slotId)) {
+        return 'slot-not-found';
+      }
+      if (slots.length === 1) {
+        return 'last-slot';
+      }
+      await manager.query(`DELETE FROM "encrypted_secret_slot" WHERE "id" = $1`, [slotId]);
+      await manager.query(`UPDATE "encrypted_secret" SET "updated_at" = now() WHERE "id" = $1`, [id]);
+      return true;
+    });
+  }
+
+  /**
+   * Deletes every slot of a passkey, inside the caller's transaction: the revocation of the passkey (a soft delete of
+   * its row) takes its key slots with it. A secret that loses its last slot stays stored but no device can open it.
+   */
+  static async removeSlotsOfCredential(manager: EntityManager, passkeyCredentialId: string): Promise<void> {
+    await manager
+      .createQueryBuilder()
+      .delete()
+      .from('encrypted_secret_slot')
+      .where('credential_id = :credential', { credential: passkeyCredentialId })
+      .execute();
+  }
+
+  private async lockSecret(
+    manager: EntityManager,
+    walletAccountId: string,
+    purpose: EncryptedSecretPurpose,
+    id: string,
+  ): Promise<boolean> {
+    const rows: unknown[] = await manager.query(
+      `SELECT 1 FROM "encrypted_secret" WHERE "id" = $1 AND "wallet_account_id" = $2 AND "purpose" = $3 FOR UPDATE`,
+      [id, walletAccountId, purpose],
+    );
+    return rows.length > 0;
+  }
+
+  private async idsTaken(manager: EntityManager, secretId: string | undefined, slots: ParsedSlot[]): Promise<boolean> {
+    if (secretId !== undefined) {
+      const secrets: unknown[] = await manager.query(`SELECT 1 FROM "encrypted_secret" WHERE "id" = $1`, [secretId]);
+      if (secrets.length > 0) {
+        return true;
+      }
+    }
+    const taken: unknown[] = await manager.query(`SELECT 1 FROM "encrypted_secret_slot" WHERE "id" = ANY($1::uuid[])`, [
+      slots.map((slot) => slot.id),
+    ]);
+    return taken.length > 0;
+  }
+
+  /**
+   * The row ids of the slots' passkeys, by WebAuthn credential id, when every one is an active passkey of the account;
+   * undefined otherwise. The rows stay locked (FOR SHARE) until the commit, so a parallel revocation waits.
+   */
+  private async ownCredentials(
+    manager: EntityManager,
+    walletAccountId: string,
+    slots: ParsedSlot[],
+  ): Promise<Map<string, string> | undefined> {
+    const wanted = [...new Set(slots.map((slot) => slot.credentialId))];
+    const rows: { id: string; credential_id: string }[] = await manager.query(
+      `SELECT "id", "credential_id" FROM "passkey_credential"
+       WHERE "wallet_account_id" = $1 AND "credential_id" = ANY($2::text[]) AND "revoked_at" IS NULL FOR SHARE`,
+      [walletAccountId, wanted],
+    );
+    if (rows.length !== wanted.length) {
+      return undefined;
+    }
+    return new Map(rows.map((row) => [row.credential_id, row.id]));
+  }
+
+  private async insertSlot(manager: EntityManager, secretId: string, slot: ParsedSlot, credential: string) {
+    await manager.query(
+      `INSERT INTO "encrypted_secret_slot" ("id", "encrypted_secret_id", "kind", "credential_id", "nonce", "wrapped_key")
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [slot.id, secretId, slot.kind, credential, slot.nonce, slot.wrappedKey],
+    );
+  }
+
+  private async read(
+    manager: EntityManager,
+    walletAccountId: string,
+    purpose: EncryptedSecretPurpose,
+    id: string,
+  ): Promise<StoredSecret> {
+    // Called right after the insert in the same transaction: the row is there.
+    const [secret]: SecretRow[] = await manager.query(
+      `SELECT "id", "nonce", "ciphertext", "created_at", "updated_at" FROM "encrypted_secret"
+       WHERE "id" = $1 AND "wallet_account_id" = $2 AND "purpose" = $3`,
+      [id, walletAccountId, purpose],
+    );
+    const slots: SlotRow[] = await manager.query(
+      `SELECT ${SLOT_COLUMNS} FROM "encrypted_secret_slot" s
+       LEFT JOIN "passkey_credential" c ON c."id" = s."credential_id"
+       WHERE s."encrypted_secret_id" = $1 ORDER BY s."created_at", s."id"`,
+      [id],
+    );
+    return secretView(secret, slots);
+  }
+}

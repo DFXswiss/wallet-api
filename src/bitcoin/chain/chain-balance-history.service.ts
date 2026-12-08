@@ -16,7 +16,8 @@ import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
 import { decodeWalletAddresses } from '../bitcoin-network';
 import { syncState } from './chain-account';
 import { chainNetwork } from './chain-networks';
-import { ChainStore } from './chain.store';
+import { parseWalletSelector } from './wallet-selector';
+import { ChainStore, PASSKEY_WALLET } from './chain.store';
 
 /** The only network whose coins have a market value; every other one is valued with its price and flagged. */
 const MAINNET_BLOCKCHAIN = 'Bitcoin';
@@ -62,14 +63,18 @@ export class ChainBalanceHistoryService {
   async balanceHistory(
     walletAccountId: string,
     blockchain: string,
-    request: { addresses?: unknown; currency: unknown; period: unknown },
+    request: { addresses?: unknown; currency: unknown; period: unknown; importId?: unknown; scriptType?: unknown },
     now: number = Date.now(),
   ): Promise<ChainBalanceHistory> {
     const network = chainNetwork(this.config.get<string>('ENVIRONMENT'), blockchain);
-    const given =
-      request.addresses === undefined || request.addresses === null
-        ? null
-        : decodeWalletAddresses(network, request.addresses).map((decoded) => decoded.address);
+    const wallet = parseWalletSelector(request);
+    const withAddresses = request.addresses !== undefined && request.addresses !== null;
+    if (withAddresses && wallet !== PASSKEY_WALLET) {
+      throw walletError(400, 'WalletSelectorInvalid');
+    }
+    const given = withAddresses
+      ? decodeWalletAddresses(network, request.addresses).map((decoded) => decoded.address)
+      : null;
     const currency = parseCurrency(request.currency);
     const period = parsePeriod(request.period);
     const fresh = given
@@ -85,10 +90,10 @@ export class ChainBalanceHistoryService {
       let addresses: string[];
       if (given) {
         addresses = given;
-      } else if ((await chain.countDescriptors(blockchain, walletAccountId)) === 0) {
+      } else if ((await chain.countDescriptors(blockchain, walletAccountId, wallet)) === 0) {
         throw walletError(404, 'DescriptorNotRegistered');
       } else {
-        addresses = await chain.descriptorAddresses(blockchain, walletAccountId);
+        addresses = await chain.descriptorAddresses(blockchain, walletAccountId, wallet);
       }
       const series = await new PriceStore(db).series(currency, period);
       if (!series) {

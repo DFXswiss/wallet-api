@@ -119,6 +119,11 @@ export class ElectrumConnection {
     return this.subscriptions.has(scripthash);
   }
 
+  /** Every scripthash this connection keeps (subscribed now, or again at the next connect). */
+  watched(): string[] {
+    return [...this.wanted];
+  }
+
   start(): void {
     this.stopped = false;
     void this.connect();

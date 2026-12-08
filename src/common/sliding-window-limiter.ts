@@ -37,6 +37,19 @@ export class SlidingWindowLimiter {
     return true;
   }
 
+  /**
+   * Milliseconds until `take` for the key can succeed again: 0 while the key has fewer than `limit` events in the
+   * window, else the time until its oldest counted event leaves the window.
+   */
+  retryAfterMs(key: string): number {
+    const since = this.now() - this.windowMs;
+    const recent = (this.events.get(key) ?? []).filter((time) => time > since);
+    if (recent.length < this.limit) {
+      return 0;
+    }
+    return recent[recent.length - this.limit] - since;
+  }
+
   /** Drops the least recently used keys (the front of the Map) until at most `maxKeys` remain. */
   private evict(): void {
     for (const key of this.events.keys()) {

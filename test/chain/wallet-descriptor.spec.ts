@@ -1,9 +1,12 @@
 import { HDKey } from '@scure/bip32';
 import { BITCOIN_NETWORKS } from '../../src/bitcoin/bitcoin-network';
 import {
+  DESCRIPTOR_SCRIPT_TYPES,
   descriptorAccountKey,
   descriptorChecksum,
+  descriptorScriptType,
   deriveAddress,
+  normalizedDescriptor,
   parseWalletDescriptor,
 } from '../../src/bitcoin/chain/wallet-descriptor';
 import { TEST_VERSIONS, testAccount } from '../sync/support/chain-fixtures';
@@ -128,5 +131,96 @@ describe('wallet descriptor', () => {
     expect(() => parseWalletDescriptor(`wpkh([deadbeef/84h/1h/0h]${xprv}/<0;1>/*)`, regtest)).toThrow(
       'descriptor holds a private key',
     );
+  });
+});
+
+describe('account descriptors of an imported seed (M-03 part B)', () => {
+  // The BIP-39 seed of "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+  // without passphrase, the mnemonic of the test vectors of BIP-44, BIP-49, BIP-84, and BIP-86.
+  const SEED = Buffer.from(
+    '5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4',
+    'hex',
+  );
+  const testnet = BITCOIN_NETWORKS.BitcoinTestnet4;
+  const master = HDKey.fromMasterSeed(SEED);
+  const testMaster = HDKey.fromMasterSeed(SEED, TEST_VERSIONS);
+  const fingerprint = master.fingerprint.toString(16).padStart(8, '0');
+  const xpub = (path: string) => master.derive(path).publicExtendedKey;
+  const tpub = (path: string) => testMaster.derive(path).publicExtendedKey;
+
+  it.each([
+    // BIP-84 test vector.
+    [
+      `wpkh([${fingerprint}/84h/0h/0h]${xpub("m/84'/0'/0'")}/<0;1>/*)`,
+      'wpkh',
+      ['bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu', 'bc1q8c6fshw2dlwun7ekn9qwf37cu2rn755upcp6el'],
+    ],
+    // BIP-86 test vector.
+    [
+      `tr([${fingerprint}/86h/0h/0h]${xpub("m/86'/0'/0'")}/<0;1>/*)`,
+      'tr',
+      [
+        'bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr',
+        'bc1p3qkhfews2uk44qtvauqyr2ttdsw7svhkl9nkm9s9c3x4ax5h60wqwruhk7',
+      ],
+    ],
+    // BIP-44: the first receive address of the mnemonic.
+    [`pkh([${fingerprint}/44h/0h/0h]${xpub("m/44'/0'/0'")}/<0;1>/*)`, 'pkh', ['1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA']],
+  ])('derives the vectors of %s', (text, scriptType, [receive, change]) => {
+    const descriptor = parseWalletDescriptor(text, mainnet, DESCRIPTOR_SCRIPT_TYPES);
+    expect(descriptor.scriptType).toBe(scriptType);
+    expect(descriptorScriptType(text)).toBe(scriptType);
+    expect(deriveAddress(descriptor, 0, 0).address).toBe(receive);
+    if (change) {
+      expect(deriveAddress(descriptor, 1, 0).address).toBe(change);
+    }
+  });
+
+  it('derives the BIP-49 test vector (testnet)', () => {
+    const text = `sh(wpkh([${fingerprint}/49h/1h/0h]${tpub("m/49'/1'/0'")}/<0;1>/*))`;
+    const descriptor = parseWalletDescriptor(text, testnet, DESCRIPTOR_SCRIPT_TYPES);
+    expect(descriptor.scriptType).toBe('sh-wpkh');
+    expect(descriptorScriptType(text)).toBe('sh-wpkh');
+    expect(deriveAddress(descriptor, 0, 0).address).toBe('2Mww8dCYPUpKHofjgcXcBCEGmniw9CoaiD2');
+  });
+
+  it('keeps the passkey wallet to BIP-84 unless the caller allows more', () => {
+    const tr = `tr([${fingerprint}/86h/0h/0h]${xpub("m/86'/0'/0'")}/<0;1>/*)`;
+    expect(() => parseWalletDescriptor(tr, mainnet)).toThrow('not a BIP-84 account descriptor');
+    expect(() => parseWalletDescriptor(tr, mainnet, ['wpkh', 'pkh'])).toThrow(
+      'not an account descriptor of the types wpkh, pkh',
+    );
+  });
+
+  it.each([
+    ['the BIP-84 purpose under tr', `tr([deadbeef/84h/0h/0h]KEY/<0;1>/*)`, "m/84'/0'/0'"],
+    ['the BIP-49 purpose under pkh', `pkh([deadbeef/49h/0h/0h]KEY/<0;1>/*)`, "m/49'/0'/0'"],
+    ['wpkh without sh for BIP-49', `wpkh([deadbeef/49h/0h/0h]KEY/<0;1>/*)`, "m/49'/0'/0'"],
+    ['sh without wpkh', `sh([deadbeef/49h/0h/0h]KEY/<0;1>/*)`, "m/49'/0'/0'"],
+  ])('refuses %s', (_name, template, path) => {
+    expect(() => parseWalletDescriptor(template.replace('KEY', xpub(path)), mainnet, DESCRIPTOR_SCRIPT_TYPES)).toThrow(
+      'not an account descriptor',
+    );
+  });
+
+  it('names the purpose of the type in the path and depth errors', () => {
+    expect(() =>
+      parseWalletDescriptor(`tr([deadbeef/86h/1h/0h]${xpub("m/86'/0'/0'")}/<0;1>/*)`, mainnet, DESCRIPTOR_SCRIPT_TYPES),
+    ).toThrow('not the BIP-86 account path');
+    expect(() =>
+      parseWalletDescriptor(`pkh([deadbeef/44h/0h/0h]${xpub("m/44'/0'")}/<0;1>/*)`, mainnet, DESCRIPTOR_SCRIPT_TYPES),
+    ).toThrow('not at the depth of a BIP-44 account key');
+  });
+
+  it('knows no type of another text', () => {
+    expect(descriptorScriptType('raw(deadbeef)')).toBeUndefined();
+  });
+
+  it('stores every type with a lower-case fingerprint, h steps, and its checksum', () => {
+    const key = xpub("m/49'/0'/0'");
+    const stored = normalizedDescriptor(`sh(wpkh([DEADBEEF/49'/0'/0']${key}/<0;1>/*))`);
+    const body = `sh(wpkh([deadbeef/49h/0h/0h]${key}/<0;1>/*))`;
+    expect(stored).toBe(`${body}#${descriptorChecksum(body)}`);
+    expect(() => parseWalletDescriptor(stored, mainnet, DESCRIPTOR_SCRIPT_TYPES)).not.toThrow();
   });
 });
