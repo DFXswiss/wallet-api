@@ -14,7 +14,8 @@ export const LocEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
-  // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
+  // Features deployed switched off until they are released. While off, the routes of a feature answer 403
+  // WalletFeatureDisabled; lastPasskeyConfirmation has no route: while off, revoke/finish revokes the last passkey.
   walletFeatures: {
     assetList: false, // GET /v1/wallet/assets: the central registry of networks and assets
     chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
