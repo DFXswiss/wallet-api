@@ -138,8 +138,8 @@ export function fiatValue(amount: bigint, decimals: number, price: number): numb
  * What the stored points of all accounts depend on in the price series: per series its first price and its price at
  * every time of the grid before `now` (Unix seconds) - the step times of the fixed periods, and every multiple of
  * {@link ALL_MIN_STEP_SECONDS} from the series' start for `all`, whose steps are such multiples. The current point is
- * valued with the current price, not with a series. A rewritten series that moves no stored point gives the same
- * versions, so it makes no account due.
+ * valued with the current price, not with a series. A write to a kept series that changes neither its first price nor
+ * a price at a grid time gives the same versions, so it makes no account due.
  */
 export function seriesVersions(series: PortfolioPrices['series'], now: number): string[] {
   const versions: string[] = [];
