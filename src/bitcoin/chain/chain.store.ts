@@ -64,6 +64,12 @@ export type WalletSelector = { importId: string | null; scriptType?: DescriptorS
 /** The passkey wallet: the descriptors without an imported seed. */
 export const PASSKEY_WALLET: WalletSelector = Object.freeze({ importId: null });
 
+/**
+ * The LIKE pattern of the DFX Ultra descriptors (`wsh(sortedmulti(2,...))`, `src/bitcoin/ultra/`). They are wallets of
+ * their own: the selectors of the single-key wallets (passkey wallet, imported seeds) never include them.
+ */
+export const MULTISIG_DESCRIPTOR_PREFIX = 'wsh(%';
+
 /** The LIKE pattern of the stored descriptors of a script type; every descriptor without one. */
 function descriptorPrefix(scriptType: DescriptorScriptType | undefined): string {
   switch (scriptType) {
@@ -296,6 +302,7 @@ export class ChainStore {
        JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
        WHERE d."blockchain" = $1 AND d."wallet_account_id" = $2
          AND d."encrypted_secret_id" IS NOT DISTINCT FROM $3::uuid AND d."descriptor" LIKE $4
+         AND d."descriptor" NOT LIKE '${MULTISIG_DESCRIPTOR_PREFIX}'
          AND ${notOwnedByOther('w')}
        ORDER BY w."chain", w."derivation_index"`,
       [blockchain, walletAccountId, wallet.importId, descriptorPrefix(wallet.scriptType)],
@@ -308,7 +315,8 @@ export class ChainStore {
     const [row] = await this.db.query(
       `SELECT count(*) AS "count" FROM "btc_wallet_descriptor"
        WHERE "blockchain" = $1 AND "wallet_account_id" = $2
-         AND "encrypted_secret_id" IS NOT DISTINCT FROM $3::uuid AND "descriptor" LIKE $4`,
+         AND "encrypted_secret_id" IS NOT DISTINCT FROM $3::uuid AND "descriptor" LIKE $4
+         AND "descriptor" NOT LIKE '${MULTISIG_DESCRIPTOR_PREFIX}'`,
       [blockchain, walletAccountId, wallet.importId, descriptorPrefix(wallet.scriptType)],
     );
     return number(row.count);

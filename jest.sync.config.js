@@ -44,6 +44,9 @@ module.exports = {
     // M-03 part B: the encrypted secrets (endpoint side).
     'src/migrations/1798730000000-EncryptedSecret.ts',
     'src/encrypted-secret/**/*.ts',
+    // The DFX Ultra account (endpoint side; its descriptors are in `src/bitcoin/chain/`).
+    'src/migrations/1798750000000-UltraMultisig.ts',
+    'src/bitcoin/ultra/**/*.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
