@@ -366,6 +366,19 @@ describe('prepare from the database', () => {
     });
   });
 
+  it('answers 400 AddressesOfSeveralWallets for addresses of two wallets of the account and reserves nothing', async () => {
+    const { service, store } = funded();
+    store.imports.set(RECEIVE, '00000000-0000-4000-8000-0000000000a1');
+    store.locks.length = 0;
+    expect(
+      await walletCodeAsync(() =>
+        service.prepare(ACCOUNT, REGTEST, prepareDto({ addresses: [RECEIVE, CHANGE], changeAddress: CHANGE })),
+      ),
+    ).toEqual({ status: 400, code: 'AddressesOfSeveralWallets' });
+    expect(store.locks).toEqual([]);
+    expect(store.prepared.size).toBe(0);
+  });
+
   it('answers a spending address of another account like one not synced yet and reserves nothing', async () => {
     const { service, store } = funded();
     store.owners.set(RECEIVE, ACCOUNT);
@@ -557,9 +570,10 @@ describe('submit into the outbox', () => {
       body: { txid: payment.txid, prepareId: payment.prepareId, status: 'broadcast', alreadySubmitted: false },
     });
     expect(store.notifications).toEqual([REGTEST]);
+    // Submit takes the account's lock as prepare does: a delete of the payment's import waits for it (M-03 part B).
     expect(store.locks).toEqual([
       [REGTEST, ACCOUNT],
-      [REGTEST, null],
+      [REGTEST, ACCOUNT],
     ]);
     const row = store.rowOf(payment.prepareId);
     expect(row).toMatchObject({
@@ -893,10 +907,10 @@ describe('outgoing transactions in the account view', () => {
     const { service, store } = funded();
     const payment = await service.prepare(ACCOUNT, REGTEST, prepareDto());
     await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex: signedHex(payment) });
-    expect(await service.outgoing(ACCOUNT, REGTEST)).toEqual([
+    expect(await service.outgoing(ACCOUNT, REGTEST, null)).toEqual([
       expect.objectContaining({ txid: payment.txid, status: 'broadcast', prepareId: payment.prepareId }),
     ]);
-    expect(await service.outgoing(OTHER_ACCOUNT, REGTEST)).toEqual([]);
+    expect(await service.outgoing(OTHER_ACCOUNT, REGTEST, null)).toEqual([]);
     expect(store.outbox.size).toBe(1);
   });
 });

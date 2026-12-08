@@ -13,6 +13,7 @@ import {
 import { ClientKeys } from '../common/client-key.service';
 import { walletError } from '../common/wallet-error';
 import { RelyingPartyService } from '../config/relying-party.service';
+import { EncryptedSecretStore } from '../encrypted-secret/encrypted-secret.store';
 import { PasskeyChallenge } from '../entities/passkey-challenge.entity';
 import { PasskeyCredential } from '../entities/passkey-credential.entity';
 import { WalletAccount } from '../entities/wallet-account.entity';
@@ -493,6 +494,8 @@ export class PasskeyService {
           ...changedBackup(fresh.backedUp, verified.backedUp),
         },
       );
+      // The key slots of imported seeds wrapped for this passkey go with it (M-03 part B).
+      await EncryptedSecretStore.removeSlotsOfCredential(manager, credential.id);
       const account = await manager.update(WalletAccount, { id: walletAccountId }, { sessionValidAfter: stampedAt });
       if (!account.affected) {
         throw walletError(401, 'SessionInvalid');

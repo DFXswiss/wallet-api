@@ -451,6 +451,74 @@ function cases(context: Context): Case[] {
       session: true,
     },
 
+    // Imported seeds (M-03 part B): the database of this service only.
+    {
+      route: 'GET /v1/wallet/imported-seeds',
+      label: 'imported seeds',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/imported-seeds',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/imported-seeds',
+      label: 'store an imported seed',
+      status: 400,
+      code: 'CredentialNotOwned',
+      method: 'POST',
+      path: '/v1/wallet/imported-seeds',
+      session: true,
+      json: {
+        id: '00000000-0000-4000-8000-00000000a001',
+        payload: { v: 1, alg: 'A256GCM', nonce: 'AAAAAAAAAAAAAAAA', ciphertext: 'A'.repeat(64) },
+        slots: [
+          {
+            v: 1,
+            id: '00000000-0000-4000-8000-00000000b001',
+            kind: 'passkey-prf',
+            credentialId: 'bm90LW1pbmU',
+            nonce: 'AAAAAAAAAAAAAAAA',
+            wrappedKey: 'A'.repeat(64),
+          },
+        ],
+      },
+    },
+    {
+      route: 'POST /v1/wallet/imported-seeds/:id/slots',
+      label: 'add a key slot',
+      status: 404,
+      code: 'ImportedSeedNotFound',
+      method: 'POST',
+      path: '/v1/wallet/imported-seeds/00000000-0000-4000-8000-00000000a001/slots',
+      session: true,
+      json: {
+        v: 1,
+        id: '00000000-0000-4000-8000-00000000b002',
+        kind: 'passkey-prf',
+        credentialId: 'bm90LW1pbmU',
+        nonce: 'AAAAAAAAAAAAAAAA',
+        wrappedKey: 'A'.repeat(64),
+      },
+    },
+    {
+      route: 'POST /v1/wallet/imported-seeds/:id/delete',
+      label: 'delete an imported seed',
+      status: 404,
+      code: 'ImportedSeedNotFound',
+      method: 'POST',
+      path: '/v1/wallet/imported-seeds/00000000-0000-4000-8000-00000000a001/delete',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/imported-seeds/:id/slots/:slotId/delete',
+      label: 'delete a key slot',
+      status: 404,
+      code: 'ImportedSeedNotFound',
+      method: 'POST',
+      path: '/v1/wallet/imported-seeds/00000000-0000-4000-8000-00000000a001/slots/00000000-0000-4000-8000-00000000b001/delete',
+      session: true,
+    },
+
     // ENS (evm family).
     {
       route: 'GET /v1/wallet/ens/address',
