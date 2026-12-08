@@ -159,16 +159,18 @@ stay in the database and are listed again when their family is switched on. `GET
 A feature that is deployed before it is released has a switch of its own in each environment file,
 `walletFeatures` (src/config/wallet-features.ts). Every file must set every feature to `true` or `false`; a missing
 switch, another value, or an unknown feature stops boot. While a feature is off, its routes answer 403
-`WalletFeatureDisabled` before any other work (no session check, no validation, no database access); a feature that is
-a request field of a route of its own family refuses that field with the same answer, and everything else behaves as
-without the feature. `GET /v1/wallet/config` does not list the features.
+`WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
+else behaves as without the feature. `GET /v1/wallet/config` does not list the features. A feature is on in `dev` and
+off in `stg` and `prd` until it is released; `loc` follows Production (CONTRIBUTING.md, "Feature configuration", point
+7), so the tests of a feature switch it on themselves. A feature that is a request field of a route refuses that field
+with the same answer, as named below.
 
 | Environment (`ENVIRONMENT`) | `hardwareWallets` |
 | --------------------------- | ----------------- |
 | `prd`                       | `false`           |
 | `stg`                       | `false`           |
 | `dev`                       | `true`            |
-| `loc`                       | `true`            |
+| `loc`                       | `false`           |
 
 - `hardwareWallets`: `bip32Derivation: true` of `POST /v1/wallet/bitcoin/:blockchain/prepare` (section "Hardware
   wallets"). While it is off, `bip32Derivation: true` answers 403 `WalletFeatureDisabled` after the session check and

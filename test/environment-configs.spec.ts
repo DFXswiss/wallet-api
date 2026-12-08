@@ -13,7 +13,7 @@ type RequiredSections<T> = { [K in keyof T]-?: Required<T[K]> };
 const NO_OPTIONAL_KEY: Equal<EnvironmentConfig, RequiredSections<EnvironmentConfig>> = true;
 
 // Fails to compile while a section of EnvironmentConfig is missing here or this list names one it does not have.
-const SECTIONS = { walletFamilies: true, walletLookups: true, walletFeatures: true } satisfies Record<
+const SECTIONS = { walletFamilies: true, walletFeatures: true, walletLookups: true } satisfies Record<
   keyof EnvironmentConfig,
   true
 >;

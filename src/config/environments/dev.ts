@@ -13,7 +13,7 @@ export const DevEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
-  // Features deployed switched off until they are released (src/config/wallet-features.ts).
+  // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
   walletFeatures: {
     hardwareWallets: true, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
   },

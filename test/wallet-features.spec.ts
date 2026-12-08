@@ -20,12 +20,13 @@ const BASE_ENV = {
   WALLET_SESSION_SECRET: 'a-session-secret-with-at-least-32-characters',
 };
 
-// The switches each environment file must carry: on in dev and loc, off in stg and prd until released.
+// The switches each environment file must carry: on in dev, off in stg and prd until released, and off in loc, which
+// follows Production (CONTRIBUTING.md, "Feature configuration", point 7).
 const EXPECTED = {
   prd: { hardwareWallets: false },
   stg: { hardwareWallets: false },
   dev: { hardwareWallets: true },
-  loc: { hardwareWallets: true },
+  loc: { hardwareWallets: false },
 } as const;
 
 describe('wallet feature configuration', () => {
