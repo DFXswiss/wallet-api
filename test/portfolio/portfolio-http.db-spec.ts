@@ -273,6 +273,37 @@ describe('portfolio routes over HTTP', () => {
     expect((await get('?currency=chf', A)).body.pricesStale).toBe(true);
   });
 
+  it('answers the time of the last computation as syncedAt while a wallet syncs again', async () => {
+    await prices();
+    await wallet(A, 'a1', 100_000_000);
+    const computed = Date.now() - 60_000;
+    await job(computed);
+    // Synced: the time the job last looked at the account (here the computation itself).
+    expect((await get('?currency=chf', A)).body).toMatchObject({
+      state: 'synced',
+      syncedAt: new Date(computed).toISOString(),
+    });
+    // `computed_at` is stored in whole seconds.
+    const computedAt = new Date(Math.floor(computed / 1000) * 1000).toISOString();
+
+    // The address is read again (as after a reorg): the job only looks at the account, twice, and computes nothing.
+    await source.query(`UPDATE "btc_watched_address" SET "status" = 'pending' WHERE "address" = 'a1'`);
+    await job(computed + 30_000);
+    await job(computed + 50_000);
+    const [row] = await source.query(`SELECT "checked_at" FROM "portfolio_account"`);
+    expect(new Date(row.checked_at).getTime()).toBe(computed + 50_000);
+    expect((await get('?currency=chf', A)).body).toMatchObject({
+      state: 'stale',
+      syncedAt: computedAt,
+      total: 50_000,
+      assets: [expect.objectContaining({ state: 'stale', balance: '100000000' })],
+    });
+    expect((await get('/history?currency=chf&period=1d', A)).body).toMatchObject({
+      state: 'stale',
+      syncedAt: computedAt,
+    });
+  });
+
   it('never reads the data of another account', async () => {
     await prices();
     await wallet(A, 'a1', 100_000_000);

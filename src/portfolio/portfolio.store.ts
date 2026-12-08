@@ -6,7 +6,10 @@ import { PortfolioCurrency, PortfolioPeriod, PortfolioState, WALLETS_KEY_SQL, va
 
 export type PortfolioAccountRow = {
   walletsKey: string;
+  /** When the sync service last looked at the account (also during a re-sync, which computes nothing). */
   checkedAt: Date;
+  /** When the sync service computed the stored values and points. */
+  computedAt: Date;
   total: number | null;
 };
 
@@ -47,12 +50,17 @@ export class PortfolioStore {
 
   async account(walletAccountId: string, currency: PortfolioCurrency): Promise<PortfolioAccountRow | undefined> {
     const [row] = await this.db.query(
-      `SELECT "wallets_key", "checked_at", "total_${currency}" AS "total" FROM "portfolio_account"
+      `SELECT "wallets_key", "checked_at", "computed_at", "total_${currency}" AS "total" FROM "portfolio_account"
        WHERE "wallet_account_id" = $1`,
       [walletAccountId],
     );
     return row
-      ? { walletsKey: row.wallets_key, checkedAt: new Date(row.checked_at), total: nullableNumber(row.total) }
+      ? {
+          walletsKey: row.wallets_key,
+          checkedAt: new Date(row.checked_at),
+          computedAt: new Date(row.computed_at),
+          total: nullableNumber(row.total),
+        }
       : undefined;
   }
 

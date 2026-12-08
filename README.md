@@ -989,7 +989,8 @@ the same wallet.
 
 The answer is `syncing` when any asset syncs, else `stale` when any asset is stale or the account was not looked at in
 time, else `synced`. `syncedAt` is when the sync service last found the stored portfolio current, `null` before its
-first computation of the account.
+first computation of the account: the time it last looked at the account, or, while any asset is `stale`, the time it
+computed the stored values (a re-sync moves neither the values nor `syncedAt`).
 
 - **A new wallet.** Registering a descriptor or asking for an address writes only the request rows, as before; the
   routes never wait for the sync. The sync service syncs the addresses (their order on probation, docs/sync-service.md),

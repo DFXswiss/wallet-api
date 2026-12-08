@@ -29,7 +29,10 @@ export type PortfolioAsset = {
 type Header = {
   currency: PortfolioCurrency;
   state: PortfolioState;
-  /** When the sync service last found the stored portfolio current (ISO), or null before its first run. */
+  /**
+   * When the sync service last found the stored portfolio current (ISO): its last look at the account, or, while an
+   * asset is stale, the computation of the stored values; null before its first run.
+   */
   syncedAt: string | null;
   /** When the sync service wrote the prices (ISO). */
   pricesSyncedAt: string;
@@ -169,15 +172,16 @@ export class PortfolioService {
         value: null,
       }));
     }
+    const staleHolding = holdings.some((holding) => holding.state === 'stale');
     let state: PortfolioState = 'synced';
     if (holdings.some((holding) => holding.state === 'syncing')) {
       state = 'syncing';
-    } else if (
-      now - account.checkedAt.getTime() > PORTFOLIO_STALE_AFTER_MS ||
-      holdings.some((holding) => holding.state === 'stale')
-    ) {
+    } else if (now - account.checkedAt.getTime() > PORTFOLIO_STALE_AFTER_MS || staleHolding) {
       state = 'stale';
     }
-    return { state, syncedAt: account.checkedAt.toISOString(), holdings, account, empty: false };
+    // While an asset is stale (a wallet synced again, or data not complete), looking at the account confirms nothing:
+    // the stored values are those of the last computation, so that is the time they were last found current.
+    const syncedAt = staleHolding ? account.computedAt : account.checkedAt;
+    return { state, syncedAt: syncedAt.toISOString(), holdings, account, empty: false };
   }
 }
