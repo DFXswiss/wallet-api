@@ -247,10 +247,20 @@ describe('prepare and submit for a hardware wallet', () => {
     'refuses bip32Derivation with 403 WalletFeatureDisabled while the feature is %s, before any read',
     async (_case, features) => {
       const { service, store } = hardwareSetup(features);
-      const watch = jest.spyOn(store as MemorySendStore, 'watch');
+      // Every method of the store, so a read moved before the switch check (live count, fees, chain tip) fails here.
+      const methods = Object.getOwnPropertyNames(MemorySendStore.prototype).filter(
+        (name) =>
+          name !== 'constructor' &&
+          typeof Object.getOwnPropertyDescriptor(MemorySendStore.prototype, name)?.value === 'function',
+      ) as (keyof MemorySendStore)[];
+      expect(methods).toEqual(expect.arrayContaining(['countLive', 'feeEstimates', 'chainTip', 'watch']));
+      const spies = methods.map((name) => jest.spyOn(store as MemorySendStore, name as never));
       expect(await refusal(service.prepare(ACCOUNT, REGTEST, hardwareDto()))).toEqual([403, 'WalletFeatureDisabled']);
-      expect(watch).not.toHaveBeenCalled();
+      for (const spy of spies) {
+        expect(spy).not.toHaveBeenCalled();
+      }
       expect(store.locks).toEqual([]);
+      expect(store.derivationReads).toEqual([]);
       // Without the field the prepare is the same as before the feature.
       const prepared = await service.prepare(ACCOUNT, REGTEST, hardwareDto({ bip32Derivation: undefined }));
       expect(decode(prepared.psbt).getInput(0).bip32Derivation).toBeUndefined();
@@ -314,6 +324,9 @@ describe('paymentDerivations', () => {
     ['a descriptor that does not parse', [RECEIVE_0], [{ ...row(RECEIVE_0, 0, 0), descriptor: 'wpkh(nothing)' }]],
     ['a descriptor of another network', [RECEIVE_0], [{ ...row(RECEIVE_0, 0, 0), descriptor: mainnetDescriptor() }]],
     ['a chain other than 0 and 1', [RECEIVE_0], [row(RECEIVE_0, 2, 0)]],
+    ['a negative stored index', [RECEIVE_0], [{ ...row(RECEIVE_0, 0, 0), index: -1 }]],
+    ['a hardened stored index', [RECEIVE_0], [{ ...row(RECEIVE_0, 0, 0), index: H(0) }]],
+    ['a stored index that is no integer', [RECEIVE_0], [{ ...row(RECEIVE_0, 0, 0), index: 0.5 }]],
     ['a stored index that derives another address', [RECEIVE_0], [row(RECEIVE_0, 0, 1)]],
     ['a stored chain that derives another address', [CHANGE_0], [row(CHANGE_0, 0, 0)]],
   ])('answers undefined for %s', (_case, addresses, stored) => {

@@ -1,6 +1,7 @@
 import type { BitcoinNetwork } from './bitcoin-network';
 import {
   DESCRIPTOR_SCRIPT_TYPES,
+  HARDENED_OFFSET,
   WalletDescriptor,
   deriveAddress,
   parseWalletDescriptor,
@@ -55,17 +56,19 @@ export function paymentDerivations(
       }
       descriptorId = row.descriptorId;
     }
-    if (row.chain !== 0 && row.chain !== 1) {
+    // The stored index has no CHECK in the database: one outside the non-hardened range derives nothing.
+    const { chain, index } = row;
+    if ((chain !== 0 && chain !== 1) || !Number.isInteger(index) || index < 0 || index >= HARDENED_OFFSET) {
       return undefined;
     }
-    const derived = deriveAddress(descriptor, row.chain, row.index);
+    const derived = deriveAddress(descriptor, chain, index);
     if (derived.address !== address) {
       return undefined;
     }
     derivations.set(address, {
       publicKey: derived.publicKey,
       fingerprint: descriptor.origin.fingerprint,
-      path: [...descriptor.origin.path, row.chain, row.index],
+      path: [...descriptor.origin.path, chain, index],
     });
   }
   return derivations;
