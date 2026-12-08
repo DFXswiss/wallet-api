@@ -11,6 +11,7 @@ import { BitcoinSendService } from '../src/bitcoin/bitcoin-send.service';
 import { BitcoinController } from '../src/bitcoin/bitcoin.controller';
 import { ChainService } from '../src/bitcoin/chain/chain.service';
 import { PrepareLimiter } from '../src/bitcoin/prepare-limiter';
+import { SubmitLimiter } from '../src/bitcoin/submit-limiter';
 import { MAX_PSBT_BASE64_LENGTH } from '../src/bitcoin/raw-transaction';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../src/config/wallet-families';
@@ -18,10 +19,11 @@ import { emptyChainService } from './bitcoin-fixtures';
 import { ACCOUNT, CHANGE, DESTINATION, FOREIGN, RECEIVE, signedHex } from './bitcoin-service.fixtures';
 import { sendSetup } from './send/send.fixtures';
 import { allFamiliesOn } from './wallet-families.fixtures';
+import { errorBody } from './wallet-error.fixtures';
 
 const VALID_TOKEN = 'valid-session-token';
 
-const error = (statusCode: number, code: string) => ({ statusCode, code, message: code });
+const error = errorBody;
 
 // The /v1/wallet/bitcoin routes over HTTP with the real ChainService (empty database) and BitcoinSendService
 // (memory store), and the same global ValidationPipe, filter, and 1 MB JSON body limit as src/main.ts. The DTOs check only
@@ -45,6 +47,7 @@ describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
         { provide: BitcoinSendService, useValue: send.service },
         // The per-account prepare budget has its own spec (prepare-limit-http); here it never answers.
         { provide: PrepareLimiter, useValue: { take: () => undefined } },
+        { provide: SubmitLimiter, useValue: { take: () => undefined } },
         SessionGuard,
         BitcoinFamilyGuard,
       ],
@@ -215,11 +218,17 @@ describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
       });
     });
 
-    it('answers 400 SubmitPayloadInvalid without transactionHex and psbt', async () => {
+    it('answers 404 PrepareNotFound without transactionHex and psbt for an unknown payment', async () => {
       await expect(call('POST', 'BitcoinRegtest/submit', { prepareId: randomUUID() })).resolves.toEqual({
-        status: 400,
-        body: error(400, 'SubmitPayloadInvalid'),
+        status: 404,
+        body: error(404, 'PrepareNotFound'),
       });
+    });
+
+    it('answers 400 SubmitPayloadInvalid with both transactionHex and psbt', async () => {
+      await expect(
+        call('POST', 'BitcoinRegtest/submit', { prepareId: randomUUID(), transactionHex: '00', psbt: 'AA==' }),
+      ).resolves.toEqual({ status: 400, body: error(400, 'SubmitPayloadInvalid') });
     });
 
     it('answers 400 TransactionInvalid for a transactionHex that is not hex', async () => {

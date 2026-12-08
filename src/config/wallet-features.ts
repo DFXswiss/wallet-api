@@ -1,4 +1,4 @@
-import { walletError } from '../common/wallet-error';
+import { WalletErrors } from '../common/wallet-error';
 import type { WalletEnvironment } from './environment';
 import { ENVIRONMENT_CONFIGS } from './environments';
 
@@ -69,7 +69,7 @@ export class WalletFeatures {
   // Refuses a request of a feature that is off with 403 `WalletFeatureDisabled`.
   assertEnabled(feature: WalletFeature): void {
     if (!this.isEnabled(feature)) {
-      throw walletError(403, 'WalletFeatureDisabled');
+      throw WalletErrors.walletFeatureDisabled();
     }
   }
 }
