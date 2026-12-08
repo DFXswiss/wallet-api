@@ -128,6 +128,25 @@ describe('prepare and submit for a hardware wallet', () => {
     expect(stored.getInput(0).nonWitnessUtxo).toBeUndefined();
   });
 
+  it('never puts a derivation on the destination, also when it is an own derived address', async () => {
+    const { service } = hardwareSetup();
+    const prepared = await service.prepare(
+      ACCOUNT,
+      REGTEST,
+      hardwareDto({ destination: RECEIVE_0, amount: '10000', allowOwnDestination: true }),
+    );
+    const tx = decode(prepared.psbt);
+    const outputs = prepared.outputs.map((output, index) => ({ ...output, psbt: tx.getOutput(index) }));
+    const destination = outputs.find((output) => output.kind === 'destination');
+    const change = outputs.find((output) => output.kind === 'change');
+    expect(destination?.address).toBe(RECEIVE_0);
+    expect(destination?.psbt.bip32Derivation).toBeUndefined();
+    expect(change?.address).toBe(CHANGE_0);
+    expect(change?.psbt.bip32Derivation).toEqual([
+      [device.key(1, 0).publicKey, { fingerprint: device.fingerprint, path: [H(84), H(1), H(0), 1, 0] }],
+    ]);
+  });
+
   it.each([
     ['partially signed', false],
     ['finalized', true],
