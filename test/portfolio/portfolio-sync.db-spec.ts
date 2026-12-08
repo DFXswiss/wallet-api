@@ -24,6 +24,8 @@ const DAY = 24 * 60 * 60;
 // Unix seconds of the job's clock; the stored rows use the database clock only where the sync service does.
 const NOW = 1_800_000_123;
 const CHAIN = 'BitcoinRegtest';
+// The blockchains of `SYNC_BITCOIN_BLOCKCHAINS` the job values, unless a test names others.
+const SYNCED = ['Bitcoin', 'BitcoinTestnet4', CHAIN];
 
 const at = (seconds: number) => new Date(seconds * 1000);
 
@@ -79,9 +81,10 @@ describe('portfolio job (sync service)', () => {
   };
 
   /** One run of the job with its clock at `now` (Unix seconds). */
-  async function run(now = NOW, batch = PORTFOLIO_BATCH, database: SyncDatabase = db) {
+  async function run(now = NOW, batch = PORTFOLIO_BATCH, database: SyncDatabase = db, blockchains = SYNCED) {
     const clock = () => now * 1000;
-    const job = portfolioJob(database, { intervalMs: 30_000, batch }, countTrigger, log, bitcoinHoldings, clock);
+    const config = { intervalMs: 30_000, batch, blockchains };
+    const job = portfolioJob(database, config, countTrigger, log, bitcoinHoldings, clock);
     await job.run();
   }
 
@@ -167,7 +170,8 @@ describe('portfolio job (sync service)', () => {
   async function account(id: string) {
     const [row] = await source.query(
       `SELECT "total_chf", "total_eur", "total_usd", extract(epoch FROM "checked_at")::bigint AS "checked",
-         extract(epoch FROM "computed_at")::bigint AS "computed", "wallets_key"
+         extract(epoch FROM "computed_at")::bigint AS "computed", extract(epoch FROM "synced_at")::bigint AS "synced",
+         "wallets_key"
        FROM "portfolio_account" WHERE "wallet_account_id" = $1`,
       [id],
     );
@@ -216,6 +220,7 @@ describe('portfolio job (sync service)', () => {
       total_usd: 80_000,
       checked: String(NOW),
       computed: String(NOW),
+      synced: String(NOW),
     });
     const week = await points(A, '1w');
     expect(week).toHaveLength(85);
@@ -388,7 +393,7 @@ describe('portfolio job (sync service)', () => {
     let clock = NOW;
     const job = portfolioJob(
       db,
-      { intervalMs: 30_000, batch: PORTFOLIO_BATCH },
+      { intervalMs: 30_000, batch: PORTFOLIO_BATCH, blockchains: SYNCED },
       countTrigger,
       log,
       bitcoinHoldings,
@@ -517,6 +522,8 @@ describe('portfolio job (sync service)', () => {
     await tip(CHAIN, 200, 205, NOW - 5);
     await run();
     expect((await holdings(A))[0]).toMatchObject({ state: 'stale', value_chf: 50_000 });
+    // Computed now, but current only up to the last confirmation of the tip that is behind.
+    expect(await account(A)).toMatchObject({ computed: String(NOW), synced: String(NOW - 5) });
 
     await tip(CHAIN, 200, null, NOW - 5);
     await run(NOW + 60);
@@ -528,12 +535,15 @@ describe('portfolio job (sync service)', () => {
     await watched('a1', id, 100_000_000);
     await run(NOW + 120);
     expect((await holdings(A))[0].state).toBe('stale');
+    // The chain is current; only a block time is missing: current as of the computation.
+    expect((await account(A)).synced).toBe(String(NOW + 120));
 
     // Old tip: the sync service has not confirmed it within the last minute.
     await source.query(`DELETE FROM "btc_address_transaction"`);
     await watched('a1', id, 100_000_000);
     await run(NOW + 600);
     expect((await holdings(A))[0].state).toBe('stale');
+    expect(await account(A)).toMatchObject({ computed: String(NOW + 600), synced: String(NOW + 100) });
   });
 
   it('values mainnet as such, skips an unknown blockchain, and has no tip for a chain without one', async () => {
@@ -544,6 +554,74 @@ describe('portfolio job (sync service)', () => {
     expect(await holdings(A)).toEqual([
       expect.objectContaining({ asset_id: 'Bitcoin:BTC', test_value: false, state: 'stale', value_chf: 50_000 }),
     ]);
+  });
+
+  it('values only the blockchains the sync service syncs, so a wallet on another one never keeps the total unknown', async () => {
+    const id = await descriptor(A);
+    await watched('a1', id, 100_000_000);
+    // A wallet on a blockchain wallet-api accepts but this sync service never syncs (on prd: every test network).
+    await descriptor(A, true, 'BitcoinTestnet4');
+    await request(A, 't1', 1, 'BitcoinTestnet4');
+    await run(NOW, PORTFOLIO_BATCH, db, [CHAIN]);
+    expect(await holdings(A)).toEqual([
+      expect.objectContaining({ asset_id: `${CHAIN}:BTC`, state: 'synced', balance: '100000000' }),
+    ]);
+    expect(await account(A)).toMatchObject({ total_chf: 50_000 });
+    expect((await totals(A, '1w')).every((row: { value_chf: number | null }) => row.value_chf !== null)).toBe(true);
+
+    // The same wallets once the sync service syncs that blockchain (the account is due at once): its holding syncs
+    // until its wallets are synced.
+    await run(NOW + 60, PORTFOLIO_BATCH, db, ['BitcoinTestnet4', CHAIN]);
+    expect(await holdings(A)).toEqual([
+      expect.objectContaining({ asset_id: `${CHAIN}:BTC`, state: 'synced' }),
+      expect.objectContaining({ asset_id: 'BitcoinTestnet4:BTC', state: 'syncing', balance: null }),
+    ]);
+  });
+
+  it('computes the account with a holding syncing while a requested address is refused for its long history', async () => {
+    const OTHER = 'BitcoinTestnet4';
+    await tip(OTHER, 300, 300, NOW + 1000);
+    const id = await descriptor(A);
+    await watched('a1', id, 100_000_000);
+    await watched('r1', null, 5_000);
+    await request(A, 'r1');
+    const other = await descriptor(A, true, OTHER);
+    await watched('t1', other, 7_000, 0, 'synced', OTHER);
+    await run();
+    expect(await holdings(A)).toEqual([
+      expect.objectContaining({ asset_id: `${CHAIN}:BTC`, state: 'synced', balance: '100005000' }),
+      expect.objectContaining({ asset_id: `${OTHER}:BTC`, state: 'synced', balance: '7000' }),
+    ]);
+
+    // The sync service refuses r1 for its long history: it is never read again while the request lives. That is no
+    // re-sync of the computed holding, which would keep the whole account stale on its old values: the account is
+    // computed, the holding with r1 syncs (its balance unknown, never 0, its points dropped), and the other holding
+    // moves on.
+    await source.query(
+      `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = 'history too long' WHERE "address" = 'r1'`,
+    );
+    await watched('t1', other, 9_000, 0, 'synced', OTHER);
+    await run(NOW + 60);
+    expect(await holdings(A)).toEqual([
+      expect.objectContaining({ asset_id: `${CHAIN}:BTC`, state: 'syncing', balance: null, value_chf: null }),
+      expect.objectContaining({ asset_id: `${OTHER}:BTC`, state: 'synced', balance: '9000' }),
+    ]);
+    expect(await account(A)).toMatchObject({ computed: String(NOW + 60), total_chf: null });
+    expect(await points(A, '1w')).toEqual([]);
+    expect((await points(A, '1w', `${OTHER}:BTC`)).at(-1)).toMatchObject({ balance: '9000' });
+
+    // An address in error for another reason is a re-sync as before: the stored portfolio stays, stale.
+    await source.query(`UPDATE "btc_watched_address" SET "status" = 'synced', "last_error" = NULL`);
+    await watched('r1', null, 5_000);
+    await run(NOW + 120);
+    expect((await holdings(A))[0]).toMatchObject({ state: 'synced', balance: '100005000' });
+    await source.query(`UPDATE "btc_watched_address" SET "status" = 'error' WHERE "address" = 'r1'`);
+    await run(NOW + 180);
+    expect(await holdings(A)).toEqual([
+      expect.objectContaining({ asset_id: `${CHAIN}:BTC`, state: 'stale', balance: '100005000' }),
+      expect.objectContaining({ asset_id: `${OTHER}:BTC`, state: 'stale', balance: '9000' }),
+    ]);
+    expect((await account(A)).computed).toBe(String(NOW + 120));
   });
 
   it('deletes the portfolio of an account that has no wallet any more', async () => {
@@ -602,13 +680,13 @@ describe('portfolio job (sync service)', () => {
       expect(await asRole(source, API_ROLE, `DELETE FROM "${table}"`)).toContain('permission denied');
       expect(await asRole(source, SYNC_ROLE, `DELETE FROM "${table}"`)).toBe('ok');
     }
-    const insert = `INSERT INTO "portfolio_account" VALUES ('${A}', 'k', 'k', now(), now(), 0, 0, 0)`;
+    const insert = `INSERT INTO "portfolio_account" VALUES ('${A}', 'k', 'k', now(), now(), now(), 0, 0, 0)`;
     expect(await asRole(source, API_ROLE, insert)).toContain('permission denied');
     expect(await asRole(source, SYNC_ROLE, insert)).toBe('ok');
   });
 
   it('refuses a balance that is known while syncing, a negative one, and an asset key of another shape', async () => {
-    await source.query(`INSERT INTO "portfolio_account" VALUES ($1, 'k', 'k', now(), now(), 0, 0, 0)`, [A]);
+    await source.query(`INSERT INTO "portfolio_account" VALUES ($1, 'k', 'k', now(), now(), now(), 0, 0, 0)`, [A]);
     const holding = (asset: string, state: string, balance: string, decimals = 8) =>
       asRole(
         source,
@@ -632,7 +710,19 @@ describe('portfolio job (sync service)', () => {
     // On in dev only; loc follows Production (CONTRIBUTING.md, "Feature configuration", point 7).
     expect(readPortfolioSyncConfig({}, 'prd')).toEqual({ enabled: false });
     expect(readPortfolioSyncConfig({}, 'loc')).toEqual({ enabled: false });
-    expect(readPortfolioSyncConfig({}, 'dev')).toEqual({ enabled: true, intervalMs: 30_000, batch: PORTFOLIO_BATCH });
+    expect(readPortfolioSyncConfig({}, 'dev')).toEqual({
+      enabled: true,
+      intervalMs: 30_000,
+      batch: PORTFOLIO_BATCH,
+      blockchains: [],
+    });
+    // It values the blockchains the sync service syncs, with the rules of the chain sync (only Bitcoin on prd).
+    expect(
+      readPortfolioSyncConfig({ SYNC_BITCOIN_BLOCKCHAINS: ' Bitcoin, BitcoinTestnet4 ' }, 'dev'),
+    ).toMatchObject({ blockchains: ['Bitcoin', 'BitcoinTestnet4'] });
+    expect(() => readPortfolioSyncConfig({ SYNC_BITCOIN_BLOCKCHAINS: 'BitcoinTestnet4' }, 'prd', () => true)).toThrow(
+      'SYNC_BITCOIN_BLOCKCHAINS: BitcoinTestnet4 is not synced when ENVIRONMENT is prd',
+    );
     expect(readPortfolioSyncConfig({ SYNC_PORTFOLIO_INTERVAL_SECONDS: '10' }, 'stg', () => true)).toMatchObject({
       intervalMs: 10_000,
     });
@@ -651,7 +741,7 @@ describe('portfolio job (sync service)', () => {
 
     const triggers: string[] = [];
     const context = (environment: 'prd' | 'loc' | 'dev'): SyncContext => ({
-      env: {},
+      env: { SYNC_BITCOIN_BLOCKCHAINS: environment === 'prd' ? 'Bitcoin' : CHAIN },
       config: { environment, databaseUrl: testDatabaseUrl(), health: { host: '127.0.0.1', port: 0 }, staleAfterMs: 1 },
       db,
       metrics: new SyncMetrics(),
@@ -672,7 +762,7 @@ describe('portfolio job (sync service)', () => {
   it("starts the module's job again at once while more accounts are due than one run computes", async () => {
     const triggers: string[] = [];
     const { jobs } = await portfolioModule({
-      env: {},
+      env: { SYNC_BITCOIN_BLOCKCHAINS: CHAIN },
       config: {
         environment: 'dev',
         databaseUrl: testDatabaseUrl(),

@@ -1,6 +1,6 @@
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
 import { bitcoinNetwork } from '../../bitcoin/bitcoin-network';
-import { requestExpired } from '../../bitcoin/chain/address-request';
+import { refusedForHistory, requestExpired } from '../../bitcoin/chain/address-request';
 import { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS } from '../../bitcoin/chain/chain-account';
 import { CHAIN_SOURCE } from '../../portfolio/portfolio-model';
 import { PRICE_ASSET } from '../../prices/price-periods';
@@ -16,8 +16,11 @@ export const BITCOIN_DECIMALS = 8;
 /** The asset key of the registry for BTC on a Bitcoin blockchain, for example `Bitcoin:BTC`. */
 export const bitcoinAssetId = (blockchain: string) => `${blockchain}:BTC`;
 
-/** What the portfolio needs of `btc_chain_tip`: whether the chain data of the blockchain is current. */
-export type TipState = { height: number; hash: string; current: boolean };
+/**
+ * What the portfolio needs of `btc_chain_tip`: whether the chain data of the blockchain is current, and when the sync
+ * service last confirmed the tip (Unix milliseconds).
+ */
+export type TipState = { height: number; hash: string; current: boolean; syncedAt: number };
 
 /**
  * The tips of every blockchain; a tip is current while the sync service confirmed it within the last minute and the
@@ -29,9 +32,10 @@ export async function readTips(db: Queryable, now: number): Promise<Map<string, 
   );
   const tips = new Map<string, TipState>();
   for (const row of rows) {
-    const fresh = now - new Date(row.synced_at).getTime() <= MAX_TIP_AGE_MS;
+    const syncedAt = new Date(row.synced_at).getTime();
+    const fresh = now - syncedAt <= MAX_TIP_AGE_MS;
     const indexCurrent = row.node_height !== null && row.node_height - row.height <= MAX_INDEX_LAG_BLOCKS;
-    tips.set(row.blockchain, { height: row.height, hash: row.hash, current: fresh && indexCurrent });
+    tips.set(row.blockchain, { height: row.height, hash: row.hash, current: fresh && indexCurrent, syncedAt });
   }
   return tips;
 }
@@ -51,14 +55,21 @@ const currentRequest = (windowDays: string, activeWindowDays: string) =>
  * as `account` and `balance-history` do) and the addresses it asked for that are not expired, each address once. A
  * transaction between two of these addresses counts once, with its fee.
  *
+ * Only the blockchains the sync service of the environment syncs (`blockchains`, `SYNC_BITCOIN_BLOCKCHAINS`) are
+ * read: the balance of a wallet on another blockchain is never known there, so it is not part of the portfolio, as a
+ * blockchain wallet-api does not know.
+ *
  * The holding is not known (`data` null) while a descriptor has not been scanned to its gap limit, an address is not
  * synced, or a requested address was not synced since the account first asked for it: the rule by which `account`
- * answers an address as syncing.
+ * answers an address as syncing. A requested address the sync service refused for its long history
+ * (`HISTORY_TOO_LONG`) is never synced while its request lives: its holding is not known either, and `refused` says
+ * that no re-sync of it is under way.
  */
 export async function bitcoinHoldings(
   db: Queryable,
   walletAccountId: string,
   tips: ReadonlyMap<string, TipState>,
+  blockchains: ReadonlySet<string>,
 ): Promise<HoldingInput[]> {
   const windows = [REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS];
   const blockchains = await db.query<{ blockchain: string }>(
@@ -72,7 +83,7 @@ export async function bitcoinHoldings(
   );
   const holdings: HoldingInput[] = [];
   for (const { blockchain } of blockchains) {
-    if (!bitcoinNetwork(blockchain)) {
+    if (!bitcoinNetwork(blockchain) || !blockchains.has(blockchain)) {
       continue;
     }
     holdings.push(await bitcoinHolding(db, walletAccountId, blockchain, tips.get(blockchain), windows));
@@ -102,6 +113,7 @@ async function bitcoinHolding(
   const addresses = await db.query<{
     address: string;
     status: string | null;
+    refused: boolean | null;
     confirmed_balance: string | null;
     unconfirmed_balance: string | null;
     visible: boolean;
@@ -117,7 +129,8 @@ async function bitcoinHolding(
        SELECT r."address", r."first_requested_at" FROM "btc_address_request" r
        WHERE r."blockchain" = $1 AND r."wallet_account_id" = $2 AND ${currentRequest('$3', '$4')}
      )
-     SELECT a."address", w."status", w."confirmed_balance", w."unconfirmed_balance",
+     SELECT a."address", w."status", ${refusedForHistory('w')} AS "refused", w."confirmed_balance",
+       w."unconfirmed_balance",
        (EXISTS (SELECT 1 FROM "own" o WHERE o."address" = a."address")
         OR COALESCE(w."synced_at" >= q."first_requested_at", false)) AS "visible"
      FROM (SELECT "address" FROM "own" UNION SELECT "address" FROM "requested") a
@@ -128,7 +141,7 @@ async function bitcoinHolding(
   );
   const unsynced = addresses.some((row) => !row.visible || row.status !== 'synced');
   if (Number(descriptors.unscanned) > 0 || unsynced) {
-    return { ...holding, data: null };
+    return { ...holding, data: null, refused: addresses.some((row) => row.refused === true) };
   }
   const nets = await db.query<{ net: string; time: string | null }>(
     `SELECT sum("received" - "sent")::text AS "net", min(extract(epoch FROM "block_time"))::bigint AS "time"
@@ -146,6 +159,12 @@ async function bitcoinHolding(
   );
   return {
     ...holding,
-    data: { balance, ledger, complete: tip?.current === true && ledger.length === nets.length },
+    data: {
+      balance,
+      ledger,
+      complete: tip?.current === true && ledger.length === nets.length,
+      // Behind with the chain: the data is current as of the tip's last confirmation, not as of this computation.
+      ...(tip && !tip.current ? { currentAt: tip.syncedAt } : {}),
+    },
   };
 }

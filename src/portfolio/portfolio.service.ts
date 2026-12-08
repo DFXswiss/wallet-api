@@ -31,7 +31,8 @@ type Header = {
   state: PortfolioState;
   /**
    * When the sync service last found the stored portfolio current (ISO): its last look at the account, or, while an
-   * asset is stale, the computation of the stored values; null before it first computed the account.
+   * asset is stale, the computation of the stored values (or the last confirmation of a chain tip that was behind
+   * then); null before it first computed the account.
    */
   syncedAt: string | null;
   /** When the sync service wrote the prices (ISO). */
@@ -163,10 +164,11 @@ export class PortfolioService {
     }
     let holdings = await store.holdings(walletAccountId, currency);
     // While a stored asset is stale (a wallet synced again, or data not complete), looking at the account confirms
-    // nothing: the stored values are those of the last computation, so that is the time they were last found current.
-    // Taken from the stored states, so a wallet added or removed meanwhile does not move it.
+    // nothing: the stored values are those of the last computation, current up to its time, or up to the last
+    // confirmation of a chain tip that was behind then. Taken from the stored states, so a wallet added or removed
+    // meanwhile does not move it.
     const staleHolding = holdings.some((holding) => holding.state === 'stale');
-    const syncedAt = staleHolding ? account.computedAt : account.checkedAt;
+    const syncedAt = staleHolding ? account.syncedAt : account.checkedAt;
     const walletsChanged = account.walletsKey !== walletsKey;
     if (walletsChanged) {
       // A wallet was added or removed since the stored data was computed: no stored balance is known to be the

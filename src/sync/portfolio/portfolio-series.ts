@@ -30,6 +30,11 @@ export type HoldingInput = {
    * stored data it keeps as `stale`.
    */
   data: HoldingData | null;
+  /**
+   * With `data` null: a wallet of the holding is never synced while it stays (an address refused for its long
+   * history), so the holding is no re-sync of one computed before; the job computes the account with it `syncing`.
+   */
+  refused?: boolean;
 };
 
 /** What a source knows of a holding once every wallet of it is synced. */
@@ -40,6 +45,11 @@ export type HoldingData = {
   ledger: readonly LedgerEntry[];
   /** False while the source is behind (see `stale` of `PortfolioState`). */
   complete: boolean;
+  /**
+   * While the source is behind with its chain: when it was last current (Unix milliseconds, the last confirmation of
+   * the tip). Absent while the source is current, or behind for another reason.
+   */
+  currentAt?: number;
 };
 
 /** The prices the sync service keeps, keyed by {@link quoteKey} and {@link seriesKey}. */

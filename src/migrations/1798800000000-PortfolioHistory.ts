@@ -14,8 +14,10 @@ const RESOLUTION_CHECK = `CHECK ("resolution" IN ('1d', '1w', '1m', '1y', 'all')
  * writes them; wallet-api only reads them. An asset is named by the text key of the asset registry
  * (`<network id>:<symbol>`) without a foreign key, and a source by a short name (`chain` today), so a new asset or a
  * new source adds rows, not columns. A value that is not known is null, never 0. `computed_at` is the time of the
- * current points; a holding keeps its decimals and the asset of its price, so a new current price revalues the current
- * values in SQL.
+ * current points, `checked_at` the last time the sync service looked at the account, and `synced_at` the time up to
+ * which the computed values are known current (the computation, or the last confirmation of a chain tip that was
+ * behind); a holding keeps its decimals and the asset of its price, so a new current price revalues the current values
+ * in SQL.
  */
 export class PortfolioHistory1798800000000 implements MigrationInterface {
   name = 'PortfolioHistory1798800000000';
@@ -29,6 +31,7 @@ export class PortfolioHistory1798800000000 implements MigrationInterface {
       "inputs_key" text NOT NULL,
       "computed_at" timestamptz NOT NULL,
       "checked_at" timestamptz NOT NULL,
+      "synced_at" timestamptz NOT NULL,
       "total_chf" double precision NULL,
       "total_eur" double precision NULL,
       "total_usd" double precision NULL,

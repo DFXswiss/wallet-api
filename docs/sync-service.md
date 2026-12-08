@@ -390,7 +390,9 @@ Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes
 
 - `portfolio_account`, one row per wallet account: the total value per currency, the md5 of the wallets it was
   computed from (`wallets_key`), the key of all its inputs (`inputs_key`), `computed_at` (the time of the current
-  points), and `checked_at`.
+  points), `checked_at` (the job's last look at the account), and `synced_at` (up to when the computed values are known
+  current: the time of the computation, or the last confirmation of a chain tip that was behind then; the routes answer
+  it as `syncedAt` while a holding is `stale`).
 - `portfolio_holding`, per account, `asset_id`, and `source`: `state`, the current `balance` (smallest unit,
   `numeric`; null exactly while `syncing`), `test_value`, the value per currency, and the `decimals` and `price_asset`
   that value it.
@@ -410,7 +412,8 @@ descriptor or asked for an address, one holding of BTC (`<blockchain>:BTC`) over
 (`requestExpired`), each address once. Its current balance is the confirmed plus unconfirmed balance of the addresses;
 its history is the net change per confirmed transaction of these addresses together (a transaction between two of
 them counts once, with its fee) at its block time. Test networks are valued with the BTC price and flagged
-(`test_value`), as in `balance-history`.
+(`test_value`), as in `balance-history`. Only the blockchains of `SYNC_BITCOIN_BLOCKCHAINS` (section "Bitcoin") are
+read: a wallet on another blockchain is never synced by this sync service, so it has no holding.
 
 **A run.**
 
@@ -467,7 +470,9 @@ of the account as it is (balance, values, points, totals; nothing is deleted, no
 `synced` holding of the account `stale` (none is computed again meanwhile, also one on another blockchain; a holding
 still in its initial synchronization stays `syncing`), and moves only `inputs_key` and `checked_at`; a new current price still revalues its current values.
 Once the wallets are synced again, their key changes and the account is computed again. A new wallet (other
-`wallets_key`) is an initial synchronization: `syncing` as above.
+`wallets_key`) is an initial synchronization: `syncing` as above. A requested address refused for its long history
+(`error`, `history too long`) is not synced again while its request lives, so it is no such re-sync: the account is
+computed with that holding `syncing` (its balance null, its points dropped), and its other holdings stay current.
 
 **Reorgs and late transactions.** The chain sync rolls back above the fork point and reads the affected addresses
 again (section "Bitcoin"). While they are not synced again, the computed holdings of the account keep their stored

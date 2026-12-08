@@ -77,7 +77,7 @@ describe('portfolio routes over HTTP', () => {
     const log = new MemoryLogger();
     await portfolioJob(
       sync,
-      { intervalMs: 30_000, batch: 100 },
+      { intervalMs: 30_000, batch: 100, blockchains: [CHAIN] },
       () => undefined,
       log,
       bitcoinHoldings,
@@ -311,6 +311,28 @@ describe('portfolio routes over HTTP', () => {
     expect((await get('?currency=chf', A)).body.pricesStale).toBe(true);
   });
 
+  it('answers the last confirmation of a chain tip that is behind as syncedAt, not the computation', async () => {
+    await prices();
+    await wallet(A, 'a1', 100_000_000);
+    await source.query(`UPDATE "btc_chain_tip" SET "synced_at" = now() - interval '6 hours'`);
+    const [tip] = await source.query(`SELECT "synced_at" FROM "btc_chain_tip"`);
+    // The job computes the account now, from chain data last confirmed 6 hours ago: the asset is stale, valued all the
+    // same, and current only up to the tip's last confirmation.
+    await job(Date.now());
+    expect((await get('?currency=chf', A)).body).toMatchObject({
+      state: 'stale',
+      syncedAt: new Date(tip.synced_at).toISOString(),
+      total: 50_000,
+      assets: [expect.objectContaining({ state: 'stale', balance: '100000000' })],
+    });
+    // A later computation at the next step with the tip still behind does not move it.
+    await job(Date.now() + 15 * 60_000);
+    expect((await get('/history?currency=chf&period=1d', A)).body).toMatchObject({
+      state: 'stale',
+      syncedAt: new Date(tip.synced_at).toISOString(),
+    });
+  });
+
   it('answers the time of the last computation as syncedAt while a wallet syncs again', async () => {
     await prices();
     await wallet(A, 'a1', 100_000_000);
@@ -321,8 +343,8 @@ describe('portfolio routes over HTTP', () => {
       state: 'synced',
       syncedAt: new Date(computed).toISOString(),
     });
-    // `computed_at` is stored in whole seconds.
-    const computedAt = new Date(Math.floor(computed / 1000) * 1000).toISOString();
+    // `synced_at` keeps the time of the computation.
+    const computedAt = new Date(computed).toISOString();
 
     // The address is read again (as after a reorg): the job only looks at the account, twice, and computes nothing.
     await source.query(`UPDATE "btc_watched_address" SET "status" = 'pending' WHERE "address" = 'a1'`);

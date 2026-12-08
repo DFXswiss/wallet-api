@@ -1146,7 +1146,9 @@ address (`account`, `balance-history`, `prepare`): the addresses of its descript
 account owns, as in `account`) and the addresses it asked for that have not expired, each address once. A transaction
 between two of these addresses counts once, with its fee. Each asset of each source is one holding (`assetId`, the key
 of the asset registry, and `source`, `chain` today); a further asset or source adds holdings, never a second count of
-the same wallet.
+the same wallet. Only the blockchains the sync service of the environment syncs are valued (`SYNC_BITCOIN_BLOCKCHAINS`,
+docs/sync-service.md; on `prd` only `Bitcoin`): the balance of a wallet on another blockchain is never known there, so
+it is not part of the portfolio and the answer has no asset for it.
 
 ### `GET portfolio`
 
@@ -1222,7 +1224,9 @@ the same wallet.
   are `null`; `total` is `null`; `points` has every stored point with `value` `null`, and is empty while nothing of
   the account is computed yet; the other assets keep their values. While the account's wallets differ from those the
   stored data was computed from (a wallet added or removed), every asset is `syncing` with `balance` and `value`
-  `null`. Never a confirmed 0.
+  `null`. An address the account asked for that the sync service refused for its long history is never synced while
+  the request lives: its asset stays `syncing` (no balance is known, never 0), and the other assets are computed and
+  kept current as usual. Never a confirmed 0.
 - `stale`: the data is known, but the sync service is behind: it has not looked at the account within 2 minutes, the
   chain tip was not confirmed within the last minute or the index is more than 2 blocks behind its node, a confirmed
   transaction has no block time yet, or a wallet computed before is being synced again (after a reorg, an address
@@ -1235,8 +1239,9 @@ the same wallet.
 The answer is `syncing` when any asset syncs, else `stale` when any asset is stale or the account was not looked at in
 time, else `synced`. `syncedAt` is when the sync service last found the stored portfolio current, `null` before its
 first computation of the account: the time it last looked at the account, or, while any stored asset is `stale`, the
-time it computed the stored values (a re-sync moves neither the values nor `syncedAt`, also while a wallet added or
-removed meanwhile is not computed yet).
+time it computed the stored values, or, when a chain tip was behind at that computation, the time the sync service
+last confirmed that tip (a re-sync moves neither the values nor `syncedAt`, also while a wallet added or removed
+meanwhile is not computed yet).
 
 - **A new wallet.** Registering a descriptor or asking for an address writes only the request rows, as before; the
   routes never wait for the sync. The sync service syncs the addresses (their order on probation, docs/sync-service.md),

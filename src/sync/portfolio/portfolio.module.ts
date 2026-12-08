@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { WalletEnvironment } from '../../config/environment';
 import { readWalletFeatures } from '../../config/wallet-features';
 import { PORTFOLIO_STALE_AFTER_MS } from '../../portfolio/portfolio-model';
+import { syncedBitcoinBlockchains } from '../bitcoin/bitcoin-config';
 import { Env, integerVariable } from '../config';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
@@ -22,11 +23,15 @@ export const PORTFOLIO_BATCH = 100;
  */
 export const PORTFOLIO_MAX_INTERVAL_SECONDS = PORTFOLIO_STALE_AFTER_MS / 4 / 1000;
 
-export type PortfolioSyncConfig = { enabled: false } | { enabled: true; intervalMs: number; batch: number };
+/** What the job needs: its interval, the accounts per run, and the blockchains the sync service syncs. */
+export type PortfolioJobConfig = { intervalMs: number; batch: number; blockchains: readonly string[] };
+
+export type PortfolioSyncConfig = { enabled: false } | ({ enabled: true } & PortfolioJobConfig);
 
 /**
  * Reads the configuration of the portfolio job. It runs only while the feature `portfolioHistory` of the environment
  * is on (src/config/environments/<env>.ts); `SYNC_PORTFOLIO_INTERVAL_SECONDS` sets its interval (default and at most 30 s).
+ * It values the blockchains the sync service syncs (`SYNC_BITCOIN_BLOCKCHAINS`).
  */
 export function readPortfolioSyncConfig(
   env: Env,
@@ -38,7 +43,8 @@ export function readPortfolioSyncConfig(
   }
   const intervalMs =
     integerVariable(env, 'SYNC_PORTFOLIO_INTERVAL_SECONDS', 30, 5, PORTFOLIO_MAX_INTERVAL_SECONDS) * 1000;
-  return { enabled: true, intervalMs, batch: PORTFOLIO_BATCH };
+  const blockchains = syncedBitcoinBlockchains(env, environment);
+  return { enabled: true, intervalMs, batch: PORTFOLIO_BATCH, blockchains };
 }
 
 /** What the job reads per account: the holdings of every source (Bitcoin on-chain today). */
@@ -46,6 +52,7 @@ export type HoldingReader = (
   db: Parameters<typeof bitcoinHoldings>[0],
   walletAccountId: string,
   tips: ReadonlyMap<string, TipState>,
+  blockchains: ReadonlySet<string>,
 ) => Promise<HoldingInput[]>;
 
 const sha256 = (parts: readonly string[]) => createHash('sha256').update(parts.join('\n')).digest('hex');
@@ -61,13 +68,14 @@ const sha256 = (parts: readonly string[]) => createHash('sha256').update(parts.j
  */
 export function portfolioJob(
   db: TransactionalDb,
-  config: { intervalMs: number; batch: number },
+  config: PortfolioJobConfig,
   trigger: () => void,
   log: SyncLogger,
   readHoldings: HoldingReader = bitcoinHoldings,
   now: () => number = Date.now,
 ): SyncJob {
   const store = new PortfolioStore(db);
+  const blockchains = new Set(config.blockchains);
   // The current prices the stored current values were last revalued with; unknown after a start.
   let revalued: string | undefined;
   return {
@@ -77,12 +85,13 @@ export function portfolioJob(
       const started = now();
       const prices = await store.prices();
       const tips = await readTips(db, started);
-      // A series price at a grid time, a new block or a tip that turns stale, and the next step of the grid change
-      // every account.
+      // A series price at a grid time, a new block or a tip that turns stale, the next step of the grid, and another set
+      // of synced blockchains change every account.
       const globalKey = sha256([
         ...seriesVersions(prices.series, Math.floor(started / 1000)),
         ...[...tips].map(([chain, tip]) => `tip:${chain}:${tip.height}:${tip.hash}:${tip.current}`),
         `step:${Math.floor(started / 1000 / 900)}`,
+        `blockchains:${[...blockchains].sort().join(',')}`,
       ]);
       const live = await store.accountKeys();
       const stored = await store.storedAccounts();
@@ -109,23 +118,30 @@ export function portfolioJob(
           }
           const at = now();
           const inputsKey = sha256([globalKey, keys.inputsKey]);
-          const inputs = await readHoldings(tx, account, tips);
+          const inputs = await readHoldings(tx, account, tips, blockchains);
           // With the same wallets as stored, a holding computed before that syncs again (a reorg, an address back to
           // pending or in error, a descriptor scanned again after its gap grew) is no initial synchronization: its
           // stored portfolio stays until its wallets are synced again, and every synced holding of the account is marked
           // stale, since none of them is computed meanwhile (one still syncing stays so). A new wallet syncs from the
-          // start.
+          // start. A holding with an address refused for its long history never syncs again while the address stays:
+          // the account is computed with that holding syncing, so the other holdings stay current.
           const states = await store.holdingStates(tx, account, keys.walletsKey);
           const resyncing = inputs.some(
             (input) =>
-              input.data === null && (states.get(`${input.assetId}|${input.source}`) ?? 'syncing') !== 'syncing',
+              input.data === null &&
+              input.refused !== true &&
+              (states.get(`${input.assetId}|${input.source}`) ?? 'syncing') !== 'syncing',
           );
           if (resyncing) {
             await store.keepResyncing(tx, account, inputsKey, at);
             return;
           }
           const time = Math.floor(at / 1000);
-          await store.save(tx, account, computePortfolio(inputs, prices, time), { ...keys, inputsKey }, time, at);
+          // The time up to which the computed values are known current: the computation, or the last confirmation of a
+          // chain tip that is behind.
+          const syncedAt = Math.min(at, ...inputs.map((input) => input.data?.currentAt ?? at));
+          const portfolio = computePortfolio(inputs, prices, time);
+          await store.save(tx, account, portfolio, { ...keys, inputsKey }, { time, now: at, syncedAt });
         });
       }
       // The current prices alone revalue the current values of every account, once per change of a price.

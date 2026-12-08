@@ -266,30 +266,32 @@ export class PortfolioStore {
    * of its period) are deleted, and a point is written only where its balance or a value differs, so a late
    * transaction rewrites the points from its block time on and a new price series only the points it moves.
    * `computed_at` is `time`, the time of the current points (Unix seconds), so `revalue` finds them; `checked_at` is
-   * `now` (Unix milliseconds).
+   * `now` and `synced_at` is `syncedAt`, the time up to which the computed values are known current (both Unix
+   * milliseconds; `syncedAt` is `now` unless a chain tip is behind).
    */
   async save(
     db: Queryable,
     walletAccountId: string,
     portfolio: ComputedPortfolio,
     keys: AccountKeys,
-    time: number,
-    now: number,
+    times: { time: number; now: number; syncedAt: number },
   ): Promise<void> {
     await db.query(
       `INSERT INTO "portfolio_account" ("wallet_account_id", "wallets_key", "inputs_key", "computed_at", "checked_at",
-         "total_chf", "total_eur", "total_usd")
-       VALUES ($1, $2, $3, to_timestamp($4), to_timestamp($5::double precision / 1000), $6, $7, $8)
+         "synced_at", "total_chf", "total_eur", "total_usd")
+       VALUES ($1, $2, $3, to_timestamp($4), to_timestamp($5::double precision / 1000),
+         to_timestamp($6::double precision / 1000), $7, $8, $9)
        ON CONFLICT ("wallet_account_id") DO UPDATE SET "wallets_key" = EXCLUDED."wallets_key",
          "inputs_key" = EXCLUDED."inputs_key", "computed_at" = EXCLUDED."computed_at",
-         "checked_at" = EXCLUDED."checked_at", "total_chf" = EXCLUDED."total_chf",
+         "checked_at" = EXCLUDED."checked_at", "synced_at" = EXCLUDED."synced_at", "total_chf" = EXCLUDED."total_chf",
          "total_eur" = EXCLUDED."total_eur", "total_usd" = EXCLUDED."total_usd"`,
       [
         walletAccountId,
         keys.walletsKey,
         keys.inputsKey,
-        time,
-        now,
+        times.time,
+        times.now,
+        times.syncedAt,
         ...PORTFOLIO_CURRENCIES.map((c) => portfolio.totals[c]),
       ],
     );
