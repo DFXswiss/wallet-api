@@ -804,13 +804,18 @@ describe('single-use passkey challenges', () => {
             };
             return builder;
           }
+          // The revoke deletes the challenge and, with the passkey, its key slots of imported seeds (M-03 part B).
+          let target: unknown;
           const deleted = {
             delete: () => deleted,
-            from: () => deleted,
+            from: (from: unknown) => {
+              target = from;
+              return deleted;
+            },
             where: () => deleted,
             andWhere: () => deleted,
             execute: async () => {
-              deletes.push(challengeId);
+              deletes.push(target === 'encrypted_secret_slot' ? 'encrypted_secret_slot' : challengeId);
               return { affected: 1 };
             },
           };
@@ -879,7 +884,7 @@ describe('single-use passkey challenges', () => {
       await expect(service.finishRevocation(accountId, body({ confirmLast: true }))).resolves.toEqual({
         revokedAt: expect.any(String),
       });
-      expect(deletes).toEqual([challengeId]);
+      expect(deletes).toEqual([challengeId, 'encrypted_secret_slot']);
       expect(updates).toEqual([{ revokedAt: expect.any(Date) }, { sessionValidAfter: expect.any(Date) }]);
     });
 
