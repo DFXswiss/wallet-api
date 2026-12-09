@@ -113,6 +113,10 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'The wallet addresses are not valid for this network.',
     retryable: false,
   },
+  DerivationUnknown: {
+    userMessage: 'Your hardware wallet cannot sign this payment. Please send from one account of the device.',
+    retryable: false,
+  },
   FeeRateChoiceInvalid: {
     userMessage: 'Please choose a valid network fee.',
     retryable: false,
