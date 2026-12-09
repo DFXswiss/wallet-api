@@ -25,7 +25,7 @@ export function isBusinessKind(kind: HistoryKind): kind is BusinessKind {
 /** Only a business transaction in one of these states has final amounts and gets fiat values. */
 export const VALUED_STATES: readonly HistoryState[] = ['completed', 'returned'];
 
-/** The asset whose stored price (`price_point`, asset `btc`) values an amount: BTC on the Bitcoin main network. */
+/** The asset whose stored price (`price_tick` and `price_point`, asset `btc`) values an amount: BTC on the Bitcoin main network. */
 export const STORED_PRICE_ASSET_ID = 'Bitcoin:BTC';
 
 /** The time a business transaction is valued at: when it was completed (or returned), else when it was created. */

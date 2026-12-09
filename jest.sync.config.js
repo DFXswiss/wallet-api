@@ -1,12 +1,12 @@
 // The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
-// sending through the database, of the central asset registry, of the pre-computed portfolio (sync job, routes,
-// migration `1798800000000-PortfolioHistory`), of the DFX history (migration `1798950000000-DfxHistory`) and its
-// business receipts and CoinTracking export, of the wallets of an account (routes, migration
-// `1799010000000-WalletManagement`), of the fiat balances (endpoint side in test/fiat/, sync side in test/sync/dfx/,
-// migration `1799100000000-FiatBalance`), and of the feature switches and their guard
-// (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. The `*.db-spec.ts` tests
-// need a Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the
-// `*.spec.ts` tests as well, without the database.
+// the stored current prices (migration `1799110000000-PriceTick`), of sending through the database, of the central
+// asset registry, of the pre-computed portfolio (sync job, routes, migration `1798800000000-PortfolioHistory`), of the
+// DFX history (migration `1798950000000-DfxHistory`) and its business receipts and CoinTracking export, of the wallets
+// of an account (routes, migration `1799010000000-WalletManagement`), of the fiat balances (endpoint side in
+// test/fiat/, sync side in test/sync/dfx/, migration `1799100000000-FiatBalance`), and of the feature switches and
+// their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. The
+// `*.db-spec.ts` tests need a Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md).
+// `npm test` runs the `*.spec.ts` tests as well, without the database.
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
