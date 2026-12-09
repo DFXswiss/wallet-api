@@ -477,6 +477,9 @@ describe('release workflows', () => {
     expect(status).toContain('for pair in staging:develop main:staging; do');
     expect(status).toContain('"Release source branch"');
     expect(status).toContain('"Release PR from the bot"');
+    expect(status).toContain('compare/main...${sha}');
+    expect(status).toContain('compare/develop...${sha}');
+    expect(status).not.toMatch(/actions\/checkout/);
     for (const removed of ['staging-from-main.yml', 'main-from-develop.yml', 'main-pr-status.yml']) {
       expect(workflowFiles()).not.toContain(removed);
     }

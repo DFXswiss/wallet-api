@@ -1,14 +1,12 @@
 # Release of the image by hand
 
 `.github/workflows/wallet-api-prd.yml` builds `dfxswiss/wallet-api` on a push to `main` and promotes it to `latest`.
-This is the fallback for as long as the release workflows (`wallet-api-dev.yml`, `wallet-api-stg.yml`,
-`wallet-api-prd.yml`) are switched off in this repository (GitHub Actions were switched off on 2026-11-18; the checks
-of pull requests run again, the release workflows run again on GitHub-hosted runners once an admin switches them on):
-a person with write access to
-`dfxswiss/wallet-api` on Docker Hub publishes the image by hand with `scripts/release-image.sh`. The script does what
-the workflow does and checks the image before anything is published. This manual fallback is a deviation from the rule
-that deployments are fully automatic (CONTRIBUTING.md, "Branch flow and deployments"); it
-ends once an admin switches the release workflows on again.
+This is the fallback for as long as `wallet-api-prd.yml` is switched off in the Actions settings of this repository
+(`wallet-api-dev.yml` and `wallet-api-stg.yml` run on GitHub-hosted runners; CONTRIBUTING.md, "Branch flow and
+deployments"): a person with write access to
+`dfxswiss/wallet-api` on Docker Hub publishes the production image by hand with `scripts/release-image.sh`. The script
+does what the workflow does and checks the image before anything is published. This manual fallback is a deviation
+from the rule that deployments are fully automatic; it ends once an admin switches `wallet-api-prd.yml` on again.
 
 ## What you need
 
@@ -80,7 +78,7 @@ docker buildx imagetools inspect dfxswiss/wallet-api@sha256:<digest> --format '{
 The tag `dfxswiss/wallet-api:<sha>` of that commit has the same digest
 (`docker buildx imagetools inspect dfxswiss/wallet-api:<sha>`).
 
-Once the release workflows run again, the workflow publishes as before and this is not needed.
+Once `wallet-api-prd.yml` runs again, the workflow publishes as before and this is not needed.
 
 ## GitHub settings of the release workflows
 

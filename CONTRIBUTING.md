@@ -85,8 +85,8 @@ A38 is the review and local CI standard. The job inventory is `.github/a38.json`
 `.github/pr-guard.json`. The guard enforces A38 on pull requests into `develop`. `staging` and `main` are excluded: their
 only pull requests are the release pull requests, which carry changes that already passed A38 on `develop`, so the
 bot-opened release pull requests get no A38 review comments. The guard reads `.github/pr-guard.json` from the default
-branch: while that is `main`, the exclusion of `staging` takes effect only once this file reaches `main`; once the
-default branch is `develop`, it takes effect with the merge into `develop`.
+branch, so the exclusion of `staging` needs the default branch `develop` (switch-over steps in the section on the two
+gates below).
 
 The standard is pinned at
 <https://github.com/DFXswiss/agent/blob/3528240c62d72e8f50f8ec5ddda0c4d213f0f04a/docs/a38.md>.
@@ -193,13 +193,23 @@ names, "Release PR from the bot" and "Release source branch", and accept them as
 the signal jobs have other names, and with no status and no check run of a required name the merge stays blocked.
 
 The default branch decides which definition runs: GitHub runs a `workflow_run` workflow, `issue_comment` and `schedule`
-only from the default branch. While the default branch is `main`, `release-pr-status.yml` and every later change of it
-or of `a38-guard.yml` take effect only once they reach `main`; until then `main` still runs its older status workflow,
-which knows only pull requests into `main` and the old status name "Main only from develop". Once the default branch is
-`develop`, they take effect with the merge into `develop`. Until `release-pr-status.yml` runs from the default branch,
-no workflow posts the two statuses on a pull request into `staging`: for that time an admin checks the author
-(`github-actions[bot]`) and head (`DFXswiss/wallet-api@develop`) of the release pull request and either sets the two
-commit statuses on its head once or merges it with a bypass of the branch rule.
+only from the default branch, and the A38 guard reads `.github/pr-guard.json` from there. The default branch must
+therefore be `develop`. While it is still `main`, the old files of `main` run: the first release pull request
+`develop` -> `staging` is held by A38 (the old `pr-guard.json` of `main` does not exclude `staging`) and gets no
+"Release source branch" status, and the first `staging` -> `main` gets the failing old status "Main only from develop"
+from the old `main-pr-status.yml` of `main`.
+
+Required admin steps of the switch-over, after this change is merged into `develop` and before the first release pull
+request is merged:
+
+1. Set the default branch to `develop`. This starts `release-pr-status.yml` and makes the guard read the new
+   `pr-guard.json`.
+2. Branch rule of `main`: require "Release PR from the bot" and "Release source branch" instead of "Main only from
+   develop" (and no longer "Full-stack E2E").
+3. Branch rule of `staging`: require "Release PR from the bot", "Release source branch" and the checks of
+   `wallet-api-ci.yml`.
+4. Close the old release pull request `develop` -> `main`; it fails "Release source branch" and is replaced by
+   `develop` -> `staging`.
 
 Reviews follow [REVIEW.md](REVIEW.md).
 
@@ -310,16 +320,11 @@ Where this repository still differs from the rule:
 - Deployments are not fully automatic today. `wallet-api-prd.yml` is switched off in the Actions settings of this
   repository, so the production image is published by hand ([docs/release-image.md](docs/release-image.md)), and
   which server runs a tag is set outside this repository.
-- The default branch of this repository is still `main`. GitHub runs `release-pr-status.yml` (schedule, workflow_run)
-  and the guard's `workflow_run` trigger only from the default branch, and the guard reads `.github/pr-guard.json`
-  from there, so the statuses of pull requests into `staging` and their exclusion from A38 come only once these files
-  are on the default branch (section on the two gates above). Switching the default branch
-  to `develop` removes that delay.
+- Until an admin has made the switch-over steps of the section on the two gates above (default branch `develop`, the
+  new required statuses of `main` and `staging`), the release flow does not work: no release pull request is merged
+  before them.
 
-Settings outside the files of this repository: the default branch `develop`; the branch rules of `staging` and `main`
-requiring the commit statuses "Release PR from the bot" and "Release source branch" (instead of "Main only from
-develop") and the checks of `wallet-api-ci.yml`, and no longer "Full-stack E2E"; merge commits allowed for the release
-pull requests; `wallet-api-prd.yml` switched on again; no required reviewers and no wait timer on the environments; and
+Further settings outside the files of this repository: merge commits allowed for the release pull requests; `wallet-api-prd.yml` switched on again; no required reviewers and no wait timer on the environments; and
 the rollout of each tag to its host without a manual step.
 
 ### Feature configuration

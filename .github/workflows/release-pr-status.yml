@@ -1,7 +1,8 @@
 # Posts the commit statuses "Release PR from the bot" and "Release source branch" on the head of every open pull
 # request into staging or main. The branch rules of staging and main require both names.
 # The release path is develop -> staging -> main: the expected head of a pull request into staging is this
-# repository's develop, of one into main this repository's staging.
+# repository's develop, of one into main this repository's staging, and that staging head must not carry a non-merge
+# commit that is neither on main nor on develop (read through the compare API).
 # Every run judges every open pull request into staging and main, whatever started it:
 # - workflow_run of a signal ("Release PR author", "Release source branch", "a38 pr event") for speed;
 # - schedule every 10 minutes and workflow_dispatch, which a pull request cannot remove or rename, so a pull request
@@ -83,6 +84,19 @@ jobs:
               if [ "${head_repo}" != "${REPO}" ] || [ "${head_ref}" != "${expected}" ]; then
                 source_state[${sha}]=failure
                 source_note[${sha}]="#${number} into ${base} comes from ${head_repo:-a deleted repository}:${head_ref}; only ${REPO}@${expected}."
+              elif [ "${base}" = "main" ]; then
+                # staging may only carry what came from develop: a non-merge commit of the head that is neither on
+                # main nor on develop (a commit made on staging, a squash or rebase of the release) fails. Read
+                # through the compare API only; nothing of the pull request is checked out.
+                not_main=$(gh api --paginate "repos/${REPO}/compare/main...${sha}?per_page=100" \
+                  --jq '.commits[] | select(.parents | length == 1) | .sha' | sort -u)
+                not_develop=$(gh api --paginate "repos/${REPO}/compare/develop...${sha}?per_page=100" \
+                  --jq '.commits[] | select(.parents | length == 1) | .sha' | sort -u)
+                extra=$(comm -12 <(printf '%s\n' "${not_main}") <(printf '%s\n' "${not_develop}") | grep -c . || true)
+                if [ "${extra}" != "0" ]; then
+                  source_state[${sha}]=failure
+                  source_note[${sha}]="#${number}: staging has ${extra} commit(s) on neither main nor develop; recreate staging from main or go through develop."
+                fi
               fi
             done <<< "${prs}"
           done
