@@ -34,7 +34,8 @@ The device holds the seed, derives an address from that seed, signs the WebAuthn
 payment. It returns the signed payment. For Bitcoin and EVM, submitting that payment belongs in this service.
 
 Spark is merged and switched off by configuration. This service does not read `WALLET_BREEZ_API_KEY`, and the seed
-never reaches this process (the one exception: an imported seed as device-made ciphertext, section "Imported seeds").
+never reaches this process in plaintext (a seed is stored only as device-made ciphertext, sections "Imported seeds" and
+"Password wallet").
 Spark is completed rule-conforming: the device signs, but its network traffic (preparing,
 submitting, balance, history) runs through this service and the sync service, not from the device to the Spark
 operators or to Breez. This service may store the Spark address and return destination checks and prices from its
@@ -43,15 +44,18 @@ service contacts the LNURL servers (until step 7b of the plan they are switched 
 
 Wallet API is the public, non-custodial wallet HTTP API. It stores passkey credentials, one-time WebAuthn challenges,
 wallet addresses, diagnostics, prepared Bitcoin payments (unsigned PSBT, inputs with their wallet addresses,
-outputs, amount, fee, txid), and imported seeds encrypted on the device (ciphertexts and wrapped keys only, section
-"Imported seeds") in a Postgres database owned by this service. With imported seeds one wallet account holds the
-descriptors and addresses of several seeds, kept apart per import. A wallet session issued by this API is a
-session for Wallet API only; it is not a customer session or a token for any other service.
+outputs, amount, fee, txid), imported seeds encrypted on the device (ciphertexts and wrapped keys only, section
+"Imported seeds"), and the wallet seed of a passkey without PRF, encrypted on the device under the user's password
+(section "Password wallet"), in a Postgres database owned by this service. With imported seeds one wallet account holds
+the descriptors and addresses of several seeds, kept apart per import. A wallet session issued by this API is a session
+for Wallet API only; it is not a customer session or a token for any other service.
 
-The seed and the passkey private key never reach this process. Registration stores the COSE public key, the WebAuthn
-credential id, the user handle, backup eligibility, the backup flag, the AAGUID, and the transports. The only seed this
-service stores is an imported seed as ciphertext made on the device; it never holds the key to it and contains no code
-that could decrypt it (section "Imported seeds").
+The seed and the passkey private key never reach this process in plaintext. Registration stores the COSE public key,
+the WebAuthn credential id, the user handle, backup eligibility, the backup flag, the AAGUID, the transports, and the
+account's seed protection (`prf` or `password`). The only seeds this service stores are ciphertexts made on the device:
+imported seeds, and the wallet's own seed of a `password` account; it never holds the key to them, never receives the
+password, and contains no code that could decrypt them or derive a key from a password (sections "Imported seeds" and
+"Password wallet").
 
 Buy, sell, KYC, swaps, banking, and related customer account flows run in the DFX API, outside this repository. This
 service only shows their business transactions in the merged history (section "DFX history"), which the sync service
@@ -168,15 +172,16 @@ switch, another value, or an unknown feature stops boot. While a feature is off,
 `WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
 else behaves as without the feature. `GET /v1/wallet/config` does not list the features. A feature is on in `dev` and
 off in `stg` and `prd` until it is released; `loc` follows Production (CONTRIBUTING.md, "Feature configuration", point
-7), so the tests of a feature switch it on themselves. A feature that is a request field of a route refuses that field
-with the same answer, as named below.
+7), so the tests of a feature switch it on themselves. A feature that is a request field or value of a route that stays
+on refuses it while off as named below, with the same answer or, for a `passphrase` slot, with 400
+`SlotKindNotSupported`.
 
-| Environment (`ENVIRONMENT`) | `assetList` | `chainReceipts` | `dfxHistory` | `hardwareWallets` | `portfolioHistory` |
-| --------------------------- | ----------- | --------------- | ------------ | ----------------- | ------------------ |
-| `prd`                       | `false`     | `false`         | `false`      | `false`           | `false`            |
-| `stg`                       | `false`     | `false`         | `false`      | `false`           | `false`            |
-| `dev`                       | `true`      | `true`          | `true`       | `true`            | `true`             |
-| `loc`                       | `false`     | `false`         | `false`      | `false`           | `false`            |
+| Environment (`ENVIRONMENT`) | `assetList` | `chainReceipts` | `dfxHistory` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` |
+| --------------------------- | ----------- | --------------- | ------------ | ----------------- | ---------------- | ------------------ |
+| `prd`                       | `false`     | `false`         | `false`      | `false`           | `false`          | `false`            |
+| `stg`                       | `false`     | `false`         | `false`      | `false`           | `false`          | `false`            |
+| `dev`                       | `true`      | `true`          | `true`       | `true`            | `true`           | `true`             |
+| `loc`                       | `false`     | `false`         | `false`      | `false`           | `false`          | `false`            |
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
 - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
@@ -189,6 +194,15 @@ with the same answer, as named below.
   session check, the JSON type check, and the prepare budget (429 `PrepareRateLimited`), before every check of the
   payment and before any database read of it; a prepare without it, or with `false`, is the same as
   before the feature.
+- `passwordWallet`: the wallet seed of a passkey without PRF under a personal password (section "Password wallet"):
+  `GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password/begin` and `POST /v1/wallet/seed/password`, the
+  field `seedProtection` of `POST /v1/wallet/register/finish` (while off, a request that carries it answers 403
+  `WalletFeatureDisabled`), and the `passphrase` key slots and plaintext guard of the imported-seed writes that take a
+  key slot. While it is off, a `passphrase` slot of `POST /v1/wallet/imported-seeds` or
+  `POST /v1/wallet/imported-seeds/:id/slots` answers 400 `SlotKindNotSupported` after the session check, the JSON type
+  check, and the write budget (429 `ImportedSeedRateLimited`), so it counts against the budget. On the slot route the
+  JSON type check no longer asks such a slot for a `credentialId`; before the feature, one without it answered 400
+  `BadRequest` there, before the budget.
 - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history` (section "Portfolio"), and
   the portfolio job of the sync service, which does not run while the switch is off.
 
@@ -406,6 +420,10 @@ described below:
 | Per account and client                         | `POST revoke/begin`                              | 20 live revoke challenges  |
 | Per account and network of the client          | `POST revoke/begin`                              | 100 live revoke challenges |
 
+`POST /v1/wallet/seed/password/begin` (the step-up of a password change, section "Password wallet") has the three
+limits of `revoke/begin`, counted apart under its own purpose `step-up`: 5 live step-up challenges per session (the
+oldest one is replaced), 20 per account and client, 100 per account and network of the client.
+
 The client and network limits of register and authenticate count every begin of the last 5 minutes (the challenge
 lifetime) that stored a challenge (`passkey_ceremony_begin`), also when a finish used that challenge or a full pool
 displaced it since: removing a challenge does not give the budget back, so a client cannot renew its budget as fast
@@ -567,8 +585,8 @@ ones set here. Moving CORS to the forwarding host would need a change in both re
 
 This service prepares Bitcoin payments; the device signs them. The device derives its BIP-84 addresses (P2WPKH), sends
 them with each request, signs the returned PSBT with the key of each input's address, and returns the signed payment.
-Seeds and private keys never reach this service; the one exception is an imported seed, stored only as device-made
-ciphertext (section "Imported seeds").
+Seeds and private keys never reach this service in plaintext; a seed is stored only as device-made ciphertext (sections
+"Imported seeds" and "Password wallet").
 
 Every route is `/v1/wallet/bitcoin/:blockchain/...` and belongs to the `bitcoin` wallet family: while it is off, after the
 JSON body parser (a JSON body that cannot be parsed answers 400, one over 1 MB answers 413 `PayloadTooLarge`;
@@ -1389,11 +1407,10 @@ request takes its challenge, also a refused one.
 ## Imported seeds
 
 A user can add existing BIP-39 seeds (recovery words of other wallets) to the passkey wallet as further wallets
-(measure M-03 part B of DFXswiss/intern `docs/systems/wallet/abgleich-endanwender-wallet-2026-12-04/massnahmen.md`;
-decision of the product owner of 2026-12-04, rule change approved by the owner on 2026-12-07: "alles vollständig und
-professionell umsetzen"). The rule is CONTRIBUTING.md, section "Imported seeds: device-encrypted ciphertext only":
-seeds and private keys never reach this service; the one exception is an imported seed, stored only as ciphertext made
-on the device, never in plaintext and never with its key, and nothing in this service can decrypt it.
+(measure M-03 part B; decision of the product owner of 2026-12-04, rule change approved by the owner on 2026-12-07:
+"alles vollständig und professionell umsetzen"). The rule is CONTRIBUTING.md, section "Seeds: device-encrypted ciphertext only": seeds and
+private keys never reach this service in plaintext; an imported seed is stored only as ciphertext made on the device,
+never with its key, and nothing in this service can decrypt it.
 
 How the device encrypts (DFXswiss/packages, `@dfx.swiss/wallet`): the words, an optional BIP-39 passphrase, and the
 name of the import are encrypted with AES-256-GCM under a random 256-bit data key (`payload`); the data key is wrapped
@@ -1405,9 +1422,11 @@ device chooses the import id and the slot ids (lower-case UUIDs) before it encry
 passphrase, a name, a PRF output, a data key, or a slot key; after the loss of every passkey of the account nothing can
 open the stored imports, and the user adds the words again (no account recovery, decision E-33).
 
-The storage is generic (`encrypted_secret` with a `purpose`, `encrypted_secret_slot`), so the separate project for
-passkeys without PRF can use it with the reserved slot kind `passphrase`; until that project enables it, the routes
-answer that kind with 400 `SlotKindNotSupported`.
+The storage is generic (`encrypted_secret` with a `purpose`, `encrypted_secret_slot`); the wallet seed of a password
+account uses it as well (section "Password wallet"). While the feature `passwordWallet` is on, an import may also have
+one `passphrase` slot (format in section "Password wallet"), so a user whose passkey has no PRF can import; it belongs
+to no passkey and stays when a passkey is revoked. While the feature is off, the routes answer that kind with 400
+`SlotKindNotSupported`.
 
 Every route requires a wallet session and reads and writes only the database of this service. Binary fields are
 base64url without padding.
@@ -1447,7 +1466,10 @@ Errors:
 - 400 `EncryptedSecretInvalid`: an id that is not a lower-case UUID, another version or algorithm, a size outside the
   limits, a field that is not canonical base64url, no slot, more than 10, two slots with the same id or passkey, a
   `kdf` on a `passkey-prf` slot, or a field inside `payload` or `slots[]` of the wrong type (including `null`).
-- 400 `SlotKindNotSupported`: a `passphrase` slot.
+- 400 `SlotKindNotSupported`: a `passphrase` slot while the feature `passwordWallet` is off.
+- 400 `KdfParametersTooWeak`, 400 `PlaintextSecretRefused` (while `passwordWallet` is on): as in section "Password
+  wallet". A second `passphrase` slot is 400 `EncryptedSecretInvalid` in one store and 409 `SlotExists` on the slot
+  route.
 - 400 `CredentialNotOwned`: a slot's passkey is not an active (not revoked) passkey of this account.
 - 404 `ImportedSeedNotFound`: no import of this account with that id (also another account's id).
 - 404 `SlotNotFound`: no slot with that id in the import.
@@ -1584,6 +1606,122 @@ Tables (other parts of the wallet, the fiat balance and the accounting, read the
 - `wallet_history_entry`: the merged entries (`entry` and `detail` as the routes answer them); `wallet_history_state`:
   the last match per account (`matched_at` null before the first) and `due` once the DFX rows changed after it. Only
   the sync service writes them.
+
+## Password wallet
+
+The passkey wallet derives its seed on the device from the PRF output of the passkey. Some passkeys give no PRF output.
+Such a passkey still registers and signs in (this service checks no PRF; it refuses PRF results in a ceremony response,
+400 `PrfResultsRefused`), and the wallet then needs a mandatory personal password: the device draws the seed, encrypts
+it, and stores the ciphertext here; a passkey with PRF stays usable without a password. The rule is CONTRIBUTING.md,
+section "Seeds: device-encrypted ciphertext only" (this extension approved by the owner on 2026-12-08). Every route of
+this section belongs to the feature `passwordWallet` (section "Features": while it is off, 403 `WalletFeatureDisabled`
+before any other work), needs a wallet session, and reads and writes only the database of this service. Binary fields
+are base64url without padding.
+
+How the device encrypts (the same envelope as an imported seed): the seed under a random 256-bit data key with
+AES-256-GCM (`payload`); the data key wrapped with AES-256-GCM under a key the device derives from the password with
+Argon2id (a `passphrase` slot). The associated data binds the format version, the purpose `wallet-seed`, the wallet
+account, the secret id, and for the slot its id, kind, and key derivation; the key derivation enters it as its JSON
+text without white space, fields in the order `name, version, memoryKiB, iterations, parallelism, salt` (the order in
+which this service answers `kdf`, whatever order the device sent). This service never receives the password,
+the derived key, the data key, or the seed, and contains no code that could open the ciphertext or derive a key from a
+password.
+
+### Seed protection
+
+`POST /v1/wallet/register/finish` takes an optional `seedProtection`: `prf` (the default, and every account made before
+this feature) or `password`. The account keeps it for good, so a device knows which unlock to use, and a `prf` account
+never gets a stored seed. While the feature is off, a request that carries the field answers 403
+`WalletFeatureDisabled` before the registration limits and any database access (only the check of the relying party
+comes first: 503 `PasskeyNotConfigured` on an instance without one), so a device that asks for a password wallet never
+gets a `prf` account; another value answers 400 `SeedProtectionInvalid`. The response is unchanged.
+
+### Routes
+
+- `GET /v1/wallet/seed`: `{ seedProtection: "prf" | "password", walletSeed }`. `walletSeed` is the stored seed in the
+  form of an imported seed (`{ id, createdAt, updatedAt, payload, slots }`), or null for a `prf` account and for a
+  `password` account that has not stored its seed yet (the device then sets it up before it shows an address).
+- `POST /v1/wallet/seed`: `{ id, payload, slots: [PassphraseSlot] }`, exactly one slot. 201 with the stored seed. One
+  seed per account, only for a `password` account; it is never replaced or deleted through a route (deleting the account
+  deletes it).
+- `POST /v1/wallet/seed/password/begin`: the step-up of a password change. 200 with WebAuthn request options for the
+  account's active passkeys (`userVerification: "required"`) and a `challengeId`, bound to the account and the session
+  (counted like revoke challenges, per session and per client and network of the account, under their own purpose).
+- `POST /v1/wallet/seed/password`: `{ slots: [{ secretId, slot: PassphraseSlot }], challengeId, response }`, where
+  `response` is the assertion of an active passkey of the account on that challenge, without PRF results. `slots`
+  holds one new passphrase slot (new id and salt, the same data key wrapped under the new password) for every secret of
+  the account that has a passphrase slot, the wallet seed and every import with one, and for no other secret: 1 to 21
+  entries, distinct secret ids and slot ids. The slots are checked first; then the assertion is checked and used up
+  (400 `ChallengeInvalid`, 400 `PrfResultsRefused`, 404 `PasskeyCredentialNotFound`, 401 `PasskeyCredentialRevoked`);
+  then all passphrase slots are replaced in one transaction, under the account's lock, and no payload is touched. A
+  request that does not name exactly those secrets changes nothing and answers 409 `PassphraseSlotsMismatch`, so no
+  secret stays under the old password (the device reads them with `GET /v1/wallet/seed` and
+  `GET /v1/wallet/imported-seeds`). 200 with `{ slots: [{ secretId, slot }] }`. This service cannot check that a new
+  slot wraps the same data key, and a wrong one leaves its secret unopenable, so a session token alone (12 hours) is not
+  enough: a fresh passkey assertion is, as for a passkey revocation. A lost password cannot be recovered: there is no
+  reset. The slot routes of the imports never put a second passphrase slot next to one (409 `SlotExists`) and never
+  remove the only slot of an import (409 `LastSlot`); an import that also has a passkey slot may have its passphrase
+  slot removed and a new one added there, which needs no step-up because the import stays openable with its passkey.
+
+`PassphraseSlot`: `{ v: 1, id, kind: "passphrase", kdf, nonce, wrappedKey }` with `credentialId` absent or null
+(answered as null), and `kdf` exactly `{ name: "argon2id", version: 19, memoryKiB, iterations, parallelism: 1, salt }`:
+
+| Field        | Floor (400 `KdfParametersTooWeak` below it) | Ceiling (400 `EncryptedSecretInvalid` above it) |
+| ------------ | ------------------------------------------- | ----------------------------------------------- |
+| `memoryKiB`  | 65536 (64 MiB)                              | 1048576 (1 GiB)                                 |
+| `iterations` | 3                                           | 64                                              |
+| `salt`       | 16 bytes                                    | 64 bytes                                        |
+
+The floor takes the memory (64 MiB), the passes (3), and the salt (128 bits) of the second recommended option of RFC
+9106 (section 4), but one lane instead of its four: the device computes Argon2id in one JavaScript thread, where more
+lanes give no speed-up, and a fixed `parallelism` keeps one parameter set. So a device must send `parallelism: 1`, not
+the RFC's 4. `parallelism` other than 1, another name or version, a missing or extra field, or a value that is no
+integer answers 400 `EncryptedSecretInvalid`. The parameters are stored with the slot, so a later pull request can
+raise the floor for new slots while old ones stay readable; a password change re-wraps the data key with the current
+parameters. Sizes as for imported seeds: `nonce` 12 bytes, `ciphertext` 32 to 4096 bytes, `wrappedKey` 48 bytes; ids
+lower-case UUIDs chosen by the device.
+
+Plaintext guard: the writes that take a key slot (`POST seed`, `POST seed/password`, and, while the feature is on,
+`POST imported-seeds` and `POST imported-seeds/:id/slots`) refuse a raw body with 400 `PlaintextSecretRefused` when a
+field at any depth is named like a secret (for example `mnemonic`, `seed`, `privateKey`, `wif`, `xprv`, `password`,
+`passphrase`, `dataKey`, also inside a longer name such as `newPassword`) or a text is shaped like one (a phrase of
+twelve or more words, a WIF or extended private key, a 32-byte key in hex of any case, with or without `0x`). Nothing
+is stored. The WebAuthn assertion (`response`) of a password change is left to the passkey check,
+which refuses PRF results with 400 `PrfResultsRefused` as on the other ceremonies; it is never stored.
+
+Each wallet account may send 30 reads and 10 writes per hour to one instance (a sliding window in its memory); the next
+one answers 429 `WalletSeedRateLimited` with `Retry-After`, before any database access. The writes are `POST seed`,
+`POST seed/password/begin`, and `POST seed/password`, so one password change takes two of them.
+
+Errors: 400 `BadRequest` (a top-level field of the wrong JSON type), 400 `EncryptedSecretInvalid`, 400
+`KdfParametersTooWeak`, 400 `PlaintextSecretRefused`, 403 `WalletFeatureDisabled`, 409 `PassphraseSlotsMismatch` (a
+password change that does not name exactly the secrets with a passphrase slot), 409 `SeedProtectionMismatch` (a seed
+for a `prf` account), 409 `WalletSeedExists`, 409 `EncryptedSecretIdTaken` (the seed id or the slot id exists already,
+in any account), 429 `WalletSeedRateLimited`. The step-up adds: on `password/begin` 404 `PasskeyCredentialNotFound`
+(the account has no active passkey), 429 `ChallengeRateLimited` (its limits, below the limits table of the passkey
+begins), and 503 `ChallengeLockBusy` with `Retry-After: 2` (the challenge lock, as on every begin); on `password` 400
+`ChallengeInvalid`, 400 `PrfResultsRefused`, 404 `PasskeyCredentialNotFound`, and 401 `PasskeyCredentialRevoked`; on
+both 503 `PasskeyNotConfigured` on an instance without a relying party, as on the other passkey routes.
+
+### Threat model and decisions
+
+- The ciphertext is released only to a session of its own account, and a session needs a passkey sign-in with user
+  verification. Another account's seed is never answered.
+- The one change that could cost the user the seed, the password change, needs a fresh passkey assertion of the
+  account in the same session. Storing the seed needs only the session: an attacker who holds the session of a new
+  `password` account before its device stored the seed can store one the user cannot open; no funds are at stake then
+  (the device shows no address before its seed is stored), and the user registers again.
+- A guess at the password needs the ciphertext: an attacker needs the user's passkey (or a live session) or a copy of
+  the database, and then guesses offline at the cost of Argon2id. The per-account limit bounds how often a session can
+  fetch it, not the offline guessing; the Argon2id floor and a strong password do that.
+- Password verification on the server (OPAQUE, RFC 9807) is not used. It would turn offline guessing after a database
+  copy into online guessing, but it needs a server secret of its own and a further dependency in this service; that is
+  a decision of the owner for a later pull request, which can add it next to the stored seed without changing it.
+- Caching on the device (recommendation for the client): after the password, keep the unwrapped data key only as a
+  non-extractable WebCrypto `CryptoKey` in memory, and drop it with the existing auto-lock after 15 minutes. An optional
+  "stay unlocked on this device" keeps a device-bound wrapping of the data key, opened only after a passkey sign-in with
+  user verification, for at most 7 days, off by default. The password itself is never stored, and nothing is stored in
+  plaintext.
 
 ## Database
 

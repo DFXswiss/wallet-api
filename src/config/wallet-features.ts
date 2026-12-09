@@ -11,6 +11,9 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `hardwareWallets`: the request field `bip32Derivation` of `POST /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32
 //   derivation for a hardware wallet (README.md, "Hardware wallets"); while off, `true` answers 403
 //   `WalletFeatureDisabled` before the service's other checks (BitcoinSendService.prepare).
+// - `passwordWallet`: the wallet seed of a passkey without PRF, stored as device-made ciphertext under a personal
+//   password (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password[/begin]`, `seedProtection` of
+//   `POST /v1/wallet/register/finish`, and `passphrase` key slots of imported seeds; README.md, "Password wallet").
 // - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history`, the pre-computed total value
 //   of the account and its history, and the sync job that computes them (README.md, "Portfolio").
 //
@@ -22,6 +25,7 @@ export const WALLET_FEATURES = [
   'chainReceipts',
   'dfxHistory',
   'hardwareWallets',
+  'passwordWallet',
   'portfolioHistory',
 ] as const;
 

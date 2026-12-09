@@ -20,6 +20,7 @@ export const LocEnvironment: EnvironmentConfig = {
     chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
     dfxHistory: false, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
     hardwareWallets: false, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
+    passwordWallet: false, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: false, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
   },
 };
