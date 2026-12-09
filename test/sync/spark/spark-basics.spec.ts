@@ -69,6 +69,7 @@ describe('Spark sync configuration', () => {
       packageLifetimeMs: 300000,
       requestTimeoutMs: 600000,
       maxParallelOpens: 4,
+      maxOpenWallets: 200,
     });
   });
 
@@ -81,6 +82,7 @@ describe('Spark sync configuration', () => {
         SPARK_SIGN_TIMEOUT_SECONDS: '90',
         SPARK_SESSION_LIVE_SECONDS: '30',
         SPARK_MAX_PARALLEL_OPENS: '8',
+        SPARK_MAX_OPEN_WALLETS: '500',
       },
       'dev',
       on,
@@ -91,6 +93,7 @@ describe('Spark sync configuration', () => {
       signTimeoutMs: 90000,
       sessionLiveSeconds: SPARK_SESSION_LIVE_SECONDS,
       maxParallelOpens: 8,
+      maxOpenWallets: 500,
     });
   });
 
@@ -173,13 +176,15 @@ describe('Spark SDK loader', () => {
     expect(importSdk).toHaveBeenCalledTimes(1);
   });
 
-  it('loads the real Node build of the SDK, pinned to 0.27.2, only when asked', async () => {
+  // 0.28.3 is the first version whose remote-signer instances keep their state under their own identity in a shared
+  // storage (see buildSparkSdk); test/sync/spark/spark-sdk-tenant.db-spec.ts checks that behaviour itself.
+  it('loads the real Node build of the SDK, pinned to 0.28.3, only when asked', async () => {
     const sdk = (await importSparkSdk()) as { SdkBuilder: { newWithSigner: unknown }; defaultServerConfig: unknown };
     expect(typeof sdk.SdkBuilder.newWithSigner).toBe('function');
     expect(typeof sdk.defaultServerConfig).toBe('function');
     const installed = JSON.parse(
       readFileSync(join(__dirname, '../../../node_modules/@breeztech/breez-sdk-spark/package.json'), 'utf8'),
     ) as { version: string };
-    expect(installed.version).toBe('0.27.2');
+    expect(installed.version).toBe('0.28.3');
   });
 });

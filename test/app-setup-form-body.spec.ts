@@ -25,14 +25,23 @@ type Report = { post: Answer; get: Answer };
 
 // The client runs in a worker thread: while the server blocks the main thread, the worker keeps its own clock and its
 // own sockets, so it measures how long the server really took and whether a concurrent request got through.
+//
+// Each request uses a keep-alive connection of its own. The server answers the form body without reading it; on a
+// keep-alive connection Node then reads and discards the rest of the body. With "Connection: close" Node closes the
+// socket right after the answer while the client may still be writing the body, the unread data turns the close into a
+// reset, and depending on timing the client gets EPIPE instead of the answer.
 const CLIENT = `
 const { parentPort, workerData } = require('node:worker_threads');
 const http = require('node:http');
 
+const agents = [];
+
 function send(method, path, headers, payload) {
   const started = Date.now();
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  agents.push(agent);
   return new Promise((resolve) => {
-    const req = http.request({ host: '127.0.0.1', port: workerData.port, method, path, headers, agent: false }, (res) => {
+    const req = http.request({ host: '127.0.0.1', port: workerData.port, method, path, headers, agent }, (res) => {
       let body = '';
       res.setEncoding('utf8');
       res.on('data', (chunk) => (body += chunk));
@@ -50,7 +59,10 @@ const post = send('POST', '/v1/wallet/register/begin', {
   'content-length': Buffer.byteLength(payload),
 }, payload);
 const get = new Promise((resolve) => setTimeout(resolve, 300)).then(() => send('GET', '/v1/wallet/health', {}));
-Promise.all([post, get]).then(([post, get]) => parentPort.postMessage({ post, get }));
+Promise.all([post, get]).then(([post, get]) => {
+  agents.forEach((agent) => agent.destroy());
+  parentPort.postMessage({ post, get });
+});
 `;
 
 function runClient(port: number): Promise<Report> {

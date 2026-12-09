@@ -3,6 +3,7 @@ import { Test } from '@nestjs/testing';
 import { AddressFamilyGuard } from '../src/addresses/address-family.guard';
 import { AddressesController } from '../src/addresses/addresses.controller';
 import { AddressesService } from '../src/addresses/addresses.service';
+import { decodeSparkAddress } from '../src/addresses/spark-address';
 import { SessionAccountService } from '../src/auth/session-account.service';
 import { SessionGuard } from '../src/auth/session.guard';
 import { WalletExceptionFilter } from '../src/common/wallet-exception.filter';
@@ -16,9 +17,11 @@ import {
   sparkAddress,
   sparkPayload,
 } from './spark-address.fixtures';
+import { ANY_SPARK_PROOF, acceptingSparkProofs } from './spark-identity-proof.fixtures';
 import { allFamiliesOn } from './wallet-families.fixtures';
+import { errorBody } from './wallet-error.fixtures';
 
-const ADDRESS_INVALID = { statusCode: 400, code: 'AddressInvalid', message: 'AddressInvalid' };
+const ADDRESS_INVALID = errorBody(400, 'AddressInvalid');
 
 // PUT /v1/wallet/addresses with chain `spark` over HTTP while the spark family is on, with the same global
 // ValidationPipe and filter as src/main.ts.
@@ -33,6 +36,8 @@ describe('PUT /v1/wallet/addresses with chain spark', () => {
     ),
   };
 
+  const proofs = acceptingSparkProofs();
+
   beforeAll(async () => {
     const families = allFamiliesOn();
     const moduleRef = await Test.createTestingModule({
@@ -40,7 +45,10 @@ describe('PUT /v1/wallet/addresses with chain spark', () => {
       providers: [
         { provide: WalletFamilies, useValue: families },
         { provide: SessionAccountService, useValue: accounts },
-        { provide: AddressesService, useValue: new AddressesService(repository as any, dataSource as any, families) },
+        {
+          provide: AddressesService,
+          useValue: new AddressesService(repository as any, dataSource as any, families, proofs),
+        },
         SessionGuard,
         AddressFamilyGuard,
       ],
@@ -72,11 +80,28 @@ describe('PUT /v1/wallet/addresses with chain spark', () => {
   it.each([
     ['the identity key G', VALID_SPARK_ADDRESS],
     ['an identity key with odd y', sparkAddress(KEY_MINUS_G)],
-  ])('stores a mainnet Spark address of %s', async (_case, address) => {
-    const response = await put({ chain: 'spark', address });
+  ])('stores a mainnet Spark address of %s with the proof of its identity', async (_case, address) => {
+    const response = await put({ chain: 'spark', address, ...ANY_SPARK_PROOF });
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({ chain: 'spark', address });
+    expect(proofs.verify).toHaveBeenCalledWith(
+      'account',
+      'address',
+      (decodeSparkAddress(address) as { identityPublicKey: string }).identityPublicKey,
+      ANY_SPARK_PROOF,
+    );
     expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['a short challenge', { challenge: 'ab', signature: ANY_SPARK_PROOF.signature }],
+    ['a DER signature', { challenge: ANY_SPARK_PROOF.challenge, signature: `3044${'00'.repeat(68)}` }],
+    ['a non-hex signature', { challenge: ANY_SPARK_PROOF.challenge, signature: 'zz'.repeat(64) }],
+  ])('leaves a proof with %s to the body validation with 400 BadRequest', async (_case, proof) => {
+    const response = await put({ chain: 'spark', address: VALID_SPARK_ADDRESS, ...proof });
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({ statusCode: 400, code: 'BadRequest' });
+    expect(proofs.verify).not.toHaveBeenCalled();
   });
 
   it.each([

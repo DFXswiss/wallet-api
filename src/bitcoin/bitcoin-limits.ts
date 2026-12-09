@@ -1,6 +1,14 @@
 /** Addresses per account or prepare request (receive and change together). */
 export const MAX_WALLET_ADDRESSES = 50;
 
+/**
+ * Gap limit of the receive scan of `POST account` with `receiveAddresses`: the service watches the receive addresses up
+ * to this many unused ones after the last used one (at least this many), as the passkey app's own loop did
+ * (`ADDRESS_GAP`). The app shows only the first unused address and pays its change there, so its used addresses form a
+ * prefix; the gap covers a few addresses used out of order (the same seed in another wallet).
+ */
+export const RECEIVE_ADDRESS_GAP = 5;
+
 /** Shortest and longest Bitcoin address string accepted before decoding. */
 export const MIN_ADDRESS_LENGTH = 14;
 export const MAX_ADDRESS_LENGTH = 90;
@@ -9,9 +17,10 @@ export const MAX_ADDRESS_LENGTH = 90;
 export const PREPARE_TTL_MS = 10 * 60 * 1000;
 
 /**
- * Prepared payments are deleted once they expired this long ago; a repeat submit within that window is answered.
- * The delete runs in every prepare, before every submit lookup, and every {@link PREPARE_SWEEP_INTERVAL_MS} in each
- * running instance (BitcoinPaymentStore).
+ * Unsubmitted prepared payments are deleted once they expired this long ago; until then a submit of one answers 410
+ * `PrepareExpired`, afterwards 404 `PrepareNotFound`. A submitted one is kept, so its outcome is answered at any time.
+ * The delete runs in every prepare and every {@link PREPARE_SWEEP_INTERVAL_MS} in each running instance
+ * (BitcoinSendStore).
  */
 export const PREPARE_RETENTION_MS = 24 * 60 * 60 * 1000;
 
@@ -47,20 +56,78 @@ export const ACCOUNT_LIMITER_MAX_ACCOUNTS = 100_000;
  * counted). Every watched address is a subscription at DFX's Electrum index, so the table cannot be filled quickly from
  * outside; a wallet with 50 addresses per request stays far below it. An address counts from its last request, so a
  * long-lived wallet is never locked out: addresses it stopped asking for leave the count after the window.
+ *
+ * The count is the account's own: every address it asked for and does not own through a registered descriptor counts,
+ * whether or not another account or a descriptor already has the address watched (`btc_address_request`), so, for an
+ * address no descriptor of the account derives, the answers of `account` and `balance-history` do not tell whether
+ * someone else watches it; prepare answers an address another account owns (`btc_address_owner`) like one that is not
+ * synced yet, so its first answer does not tell either; after one sync pass it does, and for an address of the
+ * account's own descriptor all of them tell at once (README, `POST prepare`, "What remains"). The sync service stops
+ * watching an address without
+ * descriptor that nobody asked for within the window ({@link REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS} for an address
+ * with activity), and deletes its expired requests.
  */
 export const MAX_REQUESTED_ADDRESSES_PER_ACCOUNT = 1_000;
 export const REQUESTED_ADDRESSES_WINDOW_DAYS = 30;
 
 /**
+ * Requests of all accounts of a blockchain that wait for their first sync (made within the last
+ * {@link WAITING_REQUESTS_WINDOW_HOURS} hours, the address not synced after the request: the rule by which wallet-api
+ * answers it as not synced to its account). New addresses of an account that has a waiting request of its own are
+ * refused (409 `TooManyAddresses`, nothing written) when they would take the waiting requests of all accounts over
+ * this number. An account with no waiting request is not refused by it, so a flood cannot lock it out: it can add one
+ * more request (up to `MAX_WALLET_ADDRESSES` addresses) at the cap. The check refuses only new addresses: requests
+ * admitted before stay waiting, up to `MAX_REQUESTED_ADDRESSES_PER_ACCOUNT` per account. Accounts can be registered
+ * freely, so the total is not bounded. The order on probation (`BitcoinStore.probationAddresses`) decides the wait: an
+ * account's never-failed first address is due at its request, or at the account's last read on probation if that was
+ * later. Counted from the first probe round that starts after that, it waits, after the derived addresses of
+ * descriptors on probation (read first, not bounded across accounts) and the addresses without a request that were due
+ * before, for at most one read of every other account whose first turn was not due later, however many addresses they
+ * asked for and over any number of rounds; failed addresses come after, in turns per failure count. A round already
+ * underway when the address comes due first finishes the list it took at its start (up to `PROBE_BATCH` reads, possibly
+ * several of one account, and at most one timeout). A
+ * request counts by its own time and the address's last sync only, never by the current state of the address's row (in
+ * error, for example), whether or not someone else watches the address, and never by an owner (`btc_address_owner`),
+ * so the refusal tells neither. An address that
+ * keeps failing counts until its request is older than the window.
+ */
+export const MAX_WAITING_REQUESTS = 1_000;
+export const WAITING_REQUESTS_WINDOW_HOURS = 24;
+
+/**
+ * Days an address without descriptor that had activity (transactions or outputs) stays watched after its last request.
+ * Longer than {@link REQUESTED_ADDRESSES_WINDOW_DAYS}, so a wallet that comes back after a month still finds its
+ * balance at once; still bounded, so requested addresses with history cannot fill the watch set for good. A wallet
+ * that comes back later sees the address as syncing for one pass of the sync service.
+ */
+export const REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS = 180;
+
+/**
  * Bytes (without witness data) of the previous transactions one prepare puts into the PSBT (`nonWitnessUtxo`),
- * counted once per input, since every input carries its own copy; beyond this the heaviest inputs are left out of the
- * selection (`oversizedUtxos`). Anyone can pay a wallet from a large transaction, and a prepare spends up to 200
+ * counted once per input, since every input carries its own copy; outputs whose previous transaction does not fit the
+ * rest of this bound are left out of the selection (`oversizedUtxos`). Anyone can pay a wallet from a large
+ * transaction, and a prepare spends up to 200
  * inputs. The bound keeps the signed
  * PSBT within the `psbt` limit of submit (`MAX_PSBT_BASE64_LENGTH`, 750,000 decoded bytes): with at most
  * {@link PSBT_BYTES_PER_INPUT} per input and {@link PSBT_FIXED_BYTES} besides, a signed PSBT of 200 inputs stays below
  * it (checked by a test).
  */
 export const MAX_PREVIOUS_TRANSACTIONS_BYTES = 600_000;
+
+/**
+ * Unspent outputs one prepare reads, largest value first. The read, the selection, and the previous transactions all
+ * run under the spend lock of the blockchain, which every prepare and submit of that blockchain waits for, so their
+ * work must not grow with the outputs anyone can send to a wallet address. 1,000 is five times the 200 inputs a
+ * prepare can spend: a wallet with more outputs prepares from its 1,000 largest (`"max"` among them too), and
+ * `uneconomicalUtxos` counts only the uneconomical ones among them.
+ */
+export const MAX_SPENDABLE_OUTPUTS_READ = 1_000;
+
+/**
+ * How long a prepare or submit waits for the spend lock (and the other locks of its transaction) before it answers
+ * 503 `SpendLockBusy` with `Retry-After`, instead of queueing up requests behind a slow one.
+ */
+export const SPEND_LOCK_TIMEOUT_MS = 5_000;
 
 /**
  * Upper bound of the bytes a signed PSBT spends on one P2WPKH input apart from its previous transaction: the outpoint
@@ -81,3 +148,15 @@ export const PREPARE_REQUESTS_PER_WINDOW = 10;
 export const PREPARE_WINDOW_MS = 60 * 1000;
 /** Accounts tracked by the prepare limiter of one instance; the least recently used one is dropped beyond. */
 export const PREPARE_LIMITER_MAX_ACCOUNTS = 100_000;
+
+/**
+ * `submit` requests per wallet account and minute, in each running instance. A submit of a payment that is not queued
+ * yet (with the signed transaction, or by its `prepareId` alone) waits for the spend lock of its blockchain, which
+ * every prepare and submit of every account needs, so one account must not be able to ask for it without a bound. A
+ * client sends at most a few submits per payment (the wallet package tries a signed payment six times), so 30 leaves
+ * room for several payments and their repeats.
+ */
+export const SUBMIT_REQUESTS_PER_WINDOW = 30;
+export const SUBMIT_WINDOW_MS = 60 * 1000;
+/** Accounts tracked by the submit limiter of one instance; the least recently used one is dropped beyond. */
+export const SUBMIT_LIMITER_MAX_ACCOUNTS = 100_000;

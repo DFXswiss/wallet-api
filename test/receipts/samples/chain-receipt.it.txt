@@ -1,0 +1,58 @@
+sha256 5ffa1b24b3d8055d6e0370839ec3d3fdf9e168300252b24d083f24db5dd73552
+p1 text 56.69 767.2 bold 18 Ricevuta della transazione
+p1 rule 56.69-538.59 752.8 1
+p1 text 56.69 733.52 regular 9.5 Numero della ricevuta
+p1 text 170.08 733.52 mono 8.5 Bitcoin-c0ffee0000000000-cb2c036f
+p1 text 56.69 719.74 regular 9.5 Emessa il
+p1 text 170.08 719.74 regular 9.5 07.12.2026 10:00:00 UTC
+p1 text 56.69 705.97 regular 9.5 Stato
+p1 text 170.08 705.97 regular 9.5 Confermata
+p1 text 56.69 692.19 regular 9.5 Riferimento del wallet
+p1 text 170.08 692.19 mono 8.5 cb2c036f5d7ac566
+p1 text 56.69 678.42 regular 9.5 Rete
+p1 text 170.08 678.42 regular 9.5 Bitcoin
+p1 text 56.69 664.64 regular 9.5 Asset
+p1 text 170.08 664.64 regular 9.5 Bitcoin:BTC
+p1 text 56.69 650.87 regular 9.5 Tipo di transazione
+p1 text 170.08 650.87 regular 9.5 Pagamento in uscita
+p1 text 56.69 637.09 regular 9.5 Data della transazione
+p1 text 170.08 637.09 regular 9.5 30.11.2026 14:05:09 UTC
+p1 text 56.69 615.72 bold 11 Importi
+p1 text 56.69 599.77 bold 9.5 Descrizione
+p1 text 394.45 599.77 bold 9.5 Importo
+p1 text 481.63 599.77 bold 9.5 Valore (CHF)
+p1 rule 56.69-538.59 594.07 0.5
+p1 text 56.69 580.29 regular 9.5 Inviato a
+p1 text 355.02 580.29 regular 9.5 -0.00120000 BTC
+p1 text 489.49 580.29 regular 9.5 -86.40 CHF
+p1 text 56.69 566.52 mono 7.5 bc1qs76af50mxrhccpz4cmw7ucus2xe40qkr5dyu85
+p1 text 56.69 551.89 regular 9.5 Commissione di rete
+p1 text 355.02 551.89 regular 9.5 -0.00001000 BTC
+p1 text 494.78 551.89 regular 9.5 -0.72 CHF
+p1 rule 56.69-538.59 543.82 0.5
+p1 text 56.69 530.04 bold 9.5 Variazione netta del wallet
+p1 text 354.49 530.04 bold 9.5 -0.00121000 BTC
+p1 text 489.49 530.04 bold 9.5 -87.12 CHF
+p1 text 56.69 508.67 bold 11 Valutazione
+p1 text 56.69 492.72 regular 9.5 Tasso di cambio
+p1 text 170.08 492.72 regular 9.5 1 BTC = 72'000.50 CHF
+p1 text 56.69 478.94 regular 9.5 Corso del
+p1 text 170.08 478.94 regular 9.5 30.11.2026 14:00:00 UTC
+p1 text 56.69 465.17 regular 9.5 Fonte del corso
+p1 text 170.08 465.17 regular 9.5 Storico dei corsi salvato dal servizio del wallet
+p1 text 56.69 443.79 bold 11 Transazione blockchain
+p1 text 56.69 427.84 regular 9.5 ID della transazione
+p1 text 170.08 427.84 mono 8.5 c0ffee0000000000000000000000000000000000000000000000000000000000
+p1 text 56.69 414.07 regular 9.5 Blocco
+p1 text 170.08 414.07 regular 9.5 870'000
+p1 text 56.69 400.29 regular 9.5 Hash del blocco
+p1 text 170.08 400.29 mono 8.5 0000000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+p1 text 56.69 386.52 regular 9.5 Conferme
+p1 text 170.08 386.52 regular 9.5 6
+p1 text 56.69 365.14 bold 11 Note
+p1 text 56.69 349.19 regular 9.5 Importi dal punto di vista di questo wallet: un accredito aumenta, un addebito riduce il suo saldo.
+p1 text 56.69 332.57 regular 9.5 Generata dai dati del servizio del wallet. I valori fiat sono gli importi moltiplicati per il tasso di cambio indicato,
+p1 text 56.69 318.79 regular 9.5 arrotondati a due decimali.
+p1 rule 56.69-538.59 70.19 0.3
+p1 text 56.69 56.69 regular 7.5 Generata il: 07.12.2026 10:00:00 UTC
+p1 text 495.11 56.69 regular 7.5 Pagina 1 di 1

@@ -8,6 +8,7 @@ import { SessionGuard } from '../src/auth/session.guard';
 import { walletError } from '../src/common/wallet-error';
 import { WalletExceptionFilter } from '../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../src/config/wallet-families';
+import { acceptingSparkProofs } from './spark-identity-proof.fixtures';
 import { launchFamilies } from './wallet-families.fixtures';
 
 const VALID_TOKEN = 'valid-session-token';
@@ -41,7 +42,10 @@ describe('PUT /v1/wallet/addresses family refusal', () => {
       providers: [
         { provide: WalletFamilies, useValue: families },
         { provide: SessionAccountService, useValue: accounts },
-        { provide: AddressesService, useValue: new AddressesService(repository as any, dataSource as any, families) },
+        {
+          provide: AddressesService,
+          useValue: new AddressesService(repository as any, dataSource as any, families, acceptingSparkProofs()),
+        },
         SessionGuard,
         AddressFamilyGuard,
       ],

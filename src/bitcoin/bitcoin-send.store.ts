@@ -1,8 +1,13 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { DataSource, EntityManager } from 'typeorm';
+import { DataSource, EntityManager, QueryFailedError } from 'typeorm';
+import { walletError } from '../common/wallet-error';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
-import { PREPARE_RETENTION_MS, PREPARE_SWEEP_INTERVAL_MS } from './bitcoin-limits';
+import { PREPARE_RETENTION_MS, PREPARE_SWEEP_INTERVAL_MS, SPEND_LOCK_TIMEOUT_MS } from './bitcoin-limits';
 import { requestWatchedAddresses } from './chain/chain.store';
+import type { StoredDerivation } from './hardware-wallet';
+
+/** SQLSTATE of a lock wait that ran past `lock_timeout`. */
+const LOCK_NOT_AVAILABLE = '55P03';
 
 /** Advisory lock of the prepared payments of one wallet account (the cap of live prepares). */
 export const BITCOIN_PREPARE_ADVISORY_LOCK = 481201003;
@@ -30,6 +35,8 @@ export type SpendableOutput = {
   value: number;
   address: string;
   blockHeight: number | null;
+  /** Bytes of the stored previous transaction (without witness); 0 when it is not stored. */
+  previousBytes: number;
 };
 
 export type PreparedRow = {
@@ -93,19 +100,46 @@ const OUTGOING_COLUMNS = `"txid", "prepare_id" AS "prepareId", "status", "attemp
   "amount", "fee", "destination", "created_at" AS "createdAt", "broadcast_at" AS "broadcastAt",
   "confirmed_at" AS "confirmedAt", "block_height" AS "blockHeight"`;
 
+// `live` at the moment of the read (`clock_timestamp()`), not at the start of the transaction (`now()`): a submit that
+// waited for its locks must not queue a payment that expired meanwhile (a delete of its import may have run then), and
+// a submit whose transaction began before another one ended the prepare (`endPrepared`) and that gets the lock after
+// it must see the prepare as ended.
 const PREPARED_COLUMNS = `"id", "wallet_account_id" AS "walletAccountId", "blockchain", "txid", "inputs", "outputs",
-  "amount", "fee", "submitted_at" AS "submittedAt", "expires_at" AS "expiresAt", "expires_at" > now() AS "live"`;
+  "amount", "fee", "submitted_at" AS "submittedAt", "expires_at" AS "expiresAt",
+  "expires_at" > clock_timestamp() AS "live"`;
 
 /** Anything that runs SQL: the data source or the manager of one transaction. */
 type Runner = Pick<EntityManager, 'query'>;
 
-/** Deletes every prepared payment (of any account) that expired more than {@link PREPARE_RETENTION_MS} ago. */
+/**
+ * Deletes every unsubmitted prepared payment (of any account) that expired more than {@link PREPARE_RETENTION_MS} ago.
+ * A submitted one stays: its outbox row keeps pointing at it (`prepare_id`), so a submit by its `prepareId` answers its
+ * outcome at any time.
+ */
 async function deleteExpiredPrepares(runner: Runner): Promise<void> {
   await runner.query(
     `DELETE FROM "bitcoin_prepared_payment"
-     WHERE "expires_at" <= now() - make_interval(secs => $1::double precision / 1000)`,
+     WHERE "submitted_at" IS NULL AND "expires_at" <= now() - make_interval(secs => $1::double precision / 1000)`,
     [PREPARE_RETENTION_MS],
   );
+}
+
+/**
+ * The account's oldest `queued` outbox row of the blockchain, the payment that is unresolved: wallet-api holds its
+ * signed transaction and the node has not accepted it yet.
+ */
+async function oldestQueued(
+  runner: Runner,
+  walletAccountId: string,
+  blockchain: string,
+): Promise<OutgoingRow | undefined> {
+  const [row] = await runner.query(
+    `SELECT ${OUTGOING_COLUMNS} FROM "btc_outgoing_transaction"
+     WHERE "wallet_account_id" = $1 AND "blockchain" = $2 AND "status" = 'queued'
+     ORDER BY "created_at", "id" LIMIT 1`,
+    [walletAccountId, blockchain],
+  );
+  return row;
 }
 
 async function countLivePrepares(runner: Runner, walletAccountId: string): Promise<number> {
@@ -117,6 +151,41 @@ async function countLivePrepares(runner: Runner, walletAccountId: string): Promi
   return Number(row.count);
 }
 
+/**
+ * The addresses of `addresses` the wallet account may not spend from, read on `runner`. An address with an owner
+ * (`btc_address_owner`, backed by a validly signed spend it submitted) belongs to that account only, whatever descriptor derives it: a
+ * descriptor proves no control of its keys. An address without owner that a registered descriptor derives belongs to
+ * the account of that descriptor only. An address with neither belongs to no account yet: an account that asked the
+ * sync service to watch it (`btc_address_request`) may prepare from it, and its first submit with a valid signature of
+ * an input of the address makes it the owner ({@link SpendTransaction.claimOwnership}). An address nobody asked for and
+ * nobody owns belongs to none. Ownership is durable: it survives the sync service's expiry of the watch row.
+ */
+async function foreignAddressesOn(
+  runner: Runner,
+  blockchain: string,
+  walletAccountId: string,
+  addresses: readonly string[],
+): Promise<string[]> {
+  const rows: { address: string }[] = await runner.query(
+    `SELECT a."address" FROM unnest($2::text[]) AS a("address")
+     LEFT JOIN "btc_watched_address" w ON w."blockchain" = $1 AND w."address" = a."address"
+     LEFT JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
+     LEFT JOIN "btc_address_owner" o ON o."blockchain" = $1 AND o."address" = a."address"
+     WHERE NOT COALESCE(
+       CASE
+         WHEN o."wallet_account_id" IS NOT NULL THEN o."wallet_account_id" = $3::uuid
+         WHEN w."descriptor_id" IS NOT NULL THEN d."wallet_account_id" = $3::uuid
+         ELSE EXISTS (
+           SELECT 1 FROM "btc_address_request" r
+           WHERE r."blockchain" = $1 AND r."wallet_account_id" = $3::uuid AND r."address" = a."address")
+       END,
+       false)
+     ORDER BY a."address"`,
+    [blockchain, addresses, walletAccountId],
+  );
+  return rows.map((row) => row.address);
+}
+
 /** The work done under the spend lock of a blockchain, in one database transaction. */
 export class SpendTransaction {
   constructor(
@@ -125,10 +194,16 @@ export class SpendTransaction {
   ) {}
 
   /**
-   * Unspent outputs of the addresses: outputs a mempool transaction spends (`spent_by_txid`), and inputs of a live
-   * prepare or of a queued or broadcast outgoing transaction are left out.
+   * Unspent outputs of the addresses, at most `limit`, largest value first: outputs a mempool transaction spends
+   * (`spent_by_txid`), inputs of a live prepare or of a queued or broadcast outgoing transaction, and, unless
+   * `includeUnconfirmed`, unconfirmed outputs are left out. Each carries the size of its stored previous transaction
+   * (0 when none is stored), read from the column's length without reading the transaction.
    */
-  async spendableOutputs(addresses: readonly string[]): Promise<SpendableOutput[]> {
+  async spendableOutputs(
+    addresses: readonly string[],
+    includeUnconfirmed: boolean,
+    limit: number,
+  ): Promise<SpendableOutput[]> {
     const rows = await this.runner.query(
       `WITH "reserved" AS (
          SELECT i->>'txid' AS "txid", (i->>'vout')::int AS "vout"
@@ -139,14 +214,22 @@ export class SpendTransaction {
          FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") i
          WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast')
        )
-       SELECT u."txid", u."vout", u."value", u."address", u."block_height" AS "blockHeight"
+       SELECT u."txid", u."vout", u."value", u."address", u."block_height" AS "blockHeight",
+         COALESCE(octet_length(t."raw_hex") / 2, 0) AS "previousBytes"
        FROM "btc_utxo" u
+       LEFT JOIN "btc_transaction" t ON t."blockchain" = u."blockchain" AND t."txid" = u."txid"
        WHERE u."blockchain" = $1 AND u."address" = ANY($2::text[]) AND u."spent_by_txid" IS NULL
+         AND ($3::boolean OR u."block_height" IS NOT NULL)
          AND NOT EXISTS (SELECT 1 FROM "reserved" r WHERE r."txid" = u."txid" AND r."vout" = u."vout")
-       ORDER BY u."txid", u."vout"`,
-      [this.blockchain, addresses],
+       ORDER BY u."value" DESC, u."txid", u."vout"
+       LIMIT $4`,
+      [this.blockchain, addresses, includeUnconfirmed, limit],
     );
-    return rows.map((row: SpendableOutput & { value: string }) => ({ ...row, value: Number(row.value) }));
+    return rows.map((row: SpendableOutput & { value: string }) => ({
+      ...row,
+      value: Number(row.value),
+      previousBytes: Number(row.previousBytes),
+    }));
   }
 
   /** The stored previous transactions (hex, without witness) by txid; missing ones are absent. */
@@ -158,6 +241,27 @@ export class SpendTransaction {
     return new Map(rows.map((row) => [row.txid, row.rawHex]));
   }
 
+  /**
+   * The addresses of `addresses` that the sync service derived from a registered descriptor of the wallet account, with
+   * that descriptor and the address's `chain` and index: what a hardware wallet needs to find the key (README,
+   * "Hardware wallets"). An address another account owns (`btc_address_owner`) is left out, whatever descriptor
+   * derives it, as for prepare's spending check; so is an address without stored derivation.
+   */
+  async derivations(walletAccountId: string, addresses: readonly string[]): Promise<StoredDerivation[]> {
+    // `chain` (smallint) and `derivation_index` (integer) arrive as numbers.
+    return this.runner.query(
+      `SELECT w."address", d."id" AS "descriptorId", d."descriptor", w."chain", w."derivation_index" AS "index"
+       FROM "btc_watched_address" w
+       JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id" AND d."wallet_account_id" = $2::uuid
+       LEFT JOIN "btc_address_owner" o ON o."blockchain" = w."blockchain" AND o."address" = w."address"
+       WHERE w."blockchain" = $1 AND w."address" = ANY($3::text[])
+         AND w."chain" IS NOT NULL AND w."derivation_index" IS NOT NULL
+         AND (o."wallet_account_id" IS NULL OR o."wallet_account_id" = $2::uuid)
+       ORDER BY w."address"`,
+      [this.blockchain, walletAccountId, [...new Set(addresses)]],
+    );
+  }
+
   /** Unexpired, unsubmitted prepared payments of the account, of every blockchain. */
   countLive(walletAccountId: string): Promise<number> {
     return countLivePrepares(this.runner, walletAccountId);
@@ -167,11 +271,45 @@ export class SpendTransaction {
     return deleteExpiredPrepares(this.runner);
   }
 
+  /** The account's unresolved payment of this blockchain (its oldest `queued` outbox row), read under the lock. */
+  unresolved(walletAccountId: string): Promise<OutgoingRow | undefined> {
+    return oldestQueued(this.runner, walletAccountId, this.blockchain);
+  }
+
+  /**
+   * Makes the wallet account the owner of the addresses that have none (`btc_address_owner`), in address order; an
+   * owner is never replaced. Submit calls it for the input addresses of a payment whose signatures it verified, in the
+   * transaction that queues the payment: the account presented a transaction validly signed by the key of each input
+   * address, and only that claims an address. It does not prove that the account holds the key: a copy of a
+   * transaction the key holder signed outside this service passes as well when prepare builds the same txid (README,
+   * `POST prepare`, "What remains").
+   */
+  async claimOwnership(walletAccountId: string, addresses: readonly string[]): Promise<void> {
+    await this.runner.query(
+      `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id")
+       SELECT $1, address, $2 FROM unnest($3::text[]) AS address ORDER BY address
+       ON CONFLICT ("blockchain", "address") DO NOTHING`,
+      [this.blockchain, walletAccountId, [...new Set(addresses)].sort()],
+    );
+  }
+
   async insertPrepared(payment: NewPrepared): Promise<PreparedRecord> {
+    // The wallet the payment spends from is decided here, once, from the selected inputs and in the spend transaction:
+    // the imported seed whose descriptor of this account derived them, or null for the passkey wallet (also for an
+    // address another account's descriptor derives: that descriptor never makes the payment another account's). Inputs
+    // of two wallets store nothing and answer 400 `AddressesOfSeveralWallets` (also when the sync service linked an
+    // address meanwhile).
     const [row] = await this.runner.query(
-      `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
-         "amount", "fee", "fee_rate", "expires_at")
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(secs => $10::double precision / 1000))
+      `WITH "wallets" AS (
+         SELECT DISTINCT "d"."encrypted_secret_id" AS "id"
+         FROM jsonb_array_elements($5::jsonb) AS "input"
+         LEFT JOIN "btc_watched_address" AS "w" ON "w"."blockchain" = $2 AND "w"."address" = "input"->>'address'
+         LEFT JOIN "btc_wallet_descriptor" AS "d" ON "d"."id" = "w"."descriptor_id" AND "d"."wallet_account_id" = $1)
+       INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+         "amount", "fee", "fee_rate", "expires_at", "encrypted_secret_id")
+       SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(secs => $10::double precision / 1000),
+         (SELECT "id" FROM "wallets" LIMIT 1)
+       WHERE (SELECT count(*) FROM "wallets") <= 1
        RETURNING "id", "expires_at" AS "expiresAt"`,
       [
         payment.walletAccountId,
@@ -186,7 +324,56 @@ export class SpendTransaction {
         payment.ttlMs,
       ],
     );
+    if (!row) {
+      throw walletError(400, 'AddressesOfSeveralWallets');
+    }
     return row;
+  }
+
+  /**
+   * Stores a prepared payment of a DFX Ultra account (`multisig_descriptor_id`): it spends only that account's
+   * addresses, so no other wallet is decided from its inputs.
+   */
+  async insertMultisigPrepared(payment: NewPrepared, multisigDescriptorId: string): Promise<PreparedRecord> {
+    const [row] = await this.runner.query(
+      `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+         "amount", "fee", "fee_rate", "expires_at", "multisig_descriptor_id")
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(secs => $10::double precision / 1000), $11)
+       RETURNING "id", "expires_at" AS "expiresAt"`,
+      [
+        payment.walletAccountId,
+        payment.blockchain,
+        payment.txid,
+        payment.psbt,
+        JSON.stringify(payment.inputs),
+        JSON.stringify(payment.outputs),
+        payment.amount,
+        payment.fee,
+        payment.feeRate,
+        payment.ttlMs,
+        multisigDescriptorId,
+      ],
+    );
+    return row;
+  }
+
+  /**
+   * Ends an unsubmitted prepared payment now (`expires_at` = the time of the statement, `clock_timestamp()`): its
+   * inputs are free again and a submit of it answers 410 `PrepareExpired`, also one whose transaction began earlier
+   * (`live` of {@link lockPrepared} uses the same clock). Call it on a row locked by {@link lockPrepared}. Answers false,
+   * and changes nothing, when the payment is submitted or no longer live.
+   */
+  async endPrepared(id: string): Promise<boolean> {
+    // Counted in a SELECT: the driver answers an UPDATE with its rows and the affected count, not with the rows alone.
+    const [row] = await this.runner.query(
+      `WITH "ended" AS (
+         UPDATE "bitcoin_prepared_payment" SET "expires_at" = clock_timestamp()
+         WHERE "id" = $1 AND "submitted_at" IS NULL AND "expires_at" > clock_timestamp() RETURNING "id"
+       )
+       SELECT count(*)::int AS "count" FROM "ended"`,
+      [id],
+    );
+    return row.count > 0;
   }
 
   /** The account's prepared payment, locked for the submit. */
@@ -200,15 +387,42 @@ export class SpendTransaction {
   }
 
   /**
-   * Queues the signed transaction and marks the prepared payment submitted, and wakes the broadcaster: the
-   * notification is delivered when this transaction commits. Answers false when the txid is queued already.
+   * Releases the account's prepared payment that was never submitted: its `expires_at` becomes the start of this
+   * transaction, so its inputs are no longer reserved ({@link spendableOutputs}), it no longer counts as live
+   * ({@link countLive}) and a submit of it answers 410 `PrepareExpired`. An expired one stays as it is. Answers
+   * `missing` when the account has no such prepared payment on this blockchain, `submitted` when it was submitted (it
+   * stays as it is), and `released` otherwise.
+   */
+  async releasePrepared(id: string, walletAccountId: string): Promise<'released' | 'submitted' | 'missing'> {
+    const locked = await this.lockPrepared(id, walletAccountId);
+    if (!locked) {
+      return 'missing';
+    }
+    if (locked.submittedAt) {
+      return 'submitted';
+    }
+    await this.runner.query(
+      `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() WHERE "id" = $1 AND "expires_at" > now()`,
+      [id],
+    );
+    return 'released';
+  }
+
+  /**
+   * Queues the signed transaction, marks the prepared payment submitted, and wakes the broadcaster: the notification
+   * is delivered when this transaction commits. A row of another prepared payment with the same txid does not stop it.
+   * Answers false, and changes nothing, when the prepared payment has a row already.
    */
   async queue(outgoing: NewOutgoing): Promise<boolean> {
+    // The wallet it spends from is the one decided when it was prepared (`insertPrepared`); it stays when the import
+    // is deleted later.
     const inserted = await this.runner.query(
       `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "prepare_id", "wallet_account_id", "raw_hex",
-         "inputs", "amount", "fee", "destination")
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-       ON CONFLICT ("blockchain", "txid") DO NOTHING RETURNING "id"`,
+         "inputs", "amount", "fee", "destination", "encrypted_secret_id", "multisig_descriptor_id")
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
+         (SELECT "encrypted_secret_id" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
+         (SELECT "multisig_descriptor_id" FROM "bitcoin_prepared_payment" WHERE "id" = $3))
+       ON CONFLICT DO NOTHING RETURNING "id"`,
       [
         outgoing.blockchain,
         outgoing.txid,
@@ -221,12 +435,15 @@ export class SpendTransaction {
         outgoing.destination,
       ],
     );
+    if (inserted.length === 0) {
+      return false;
+    }
     await this.runner.query(
       `UPDATE "bitcoin_prepared_payment" SET "submitted_at" = now() WHERE "id" = $1 AND "submitted_at" IS NULL`,
       [outgoing.prepareId],
     );
     await this.runner.query('SELECT pg_notify($1, $2)', [OUTGOING_CHANNEL, outgoing.blockchain]);
-    return inserted.length > 0;
+    return true;
   }
 }
 
@@ -279,10 +496,13 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Asks the sync service to watch the addresses (a new row, or `last_requested_at` of a known one) and answers the
-   * sync status of each. Answers `undefined` and writes nothing when the new addresses would take the wallet account
-   * over `cap` requested addresses of the blockchain, under the same lock and count as the read routes
-   * (`ChainStore.requestAddresses`). The rows are written in address order, so overlapping requests cannot deadlock.
+   * Asks the sync service to watch the addresses (a new row, or `last_requested_at` of a known one) and records the
+   * wallet account's request of each, then answers the sync status of each as the account sees it: `pending` until
+   * the sync service synced the address after the account first asked for it. Answers `undefined` and writes nothing
+   * when the addresses the account has not asked for yet would take it over `cap` requested addresses of the
+   * blockchain, or beyond the waiting-request cap (`MAX_WAITING_REQUESTS`), under the same lock and counts as the read
+   * routes (`requestWatchedAddresses`, also used by `ChainStore.requestAddresses`). The rows are written
+   * in address order, so overlapping requests cannot deadlock.
    */
   async watch(
     blockchain: string,
@@ -301,25 +521,49 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     return countLivePrepares(this.dataSource, walletAccountId);
   }
 
+  /**
+   * The account's prepared payment of a single-key wallet, for the submit of the Bitcoin routes. A DFX Ultra payment
+   * (`multisig_descriptor_id`) is not found: only the Ultra routes submit it (and `cancel` releases it).
+   */
   async findPrepared(id: string, walletAccountId: string, blockchain: string): Promise<PreparedRow | undefined> {
     const [row] = await this.dataSource.query(
       `SELECT ${PREPARED_COLUMNS} FROM "bitcoin_prepared_payment"
-       WHERE "id" = $1 AND "wallet_account_id" = $2 AND "blockchain" = $3`,
+       WHERE "id" = $1 AND "wallet_account_id" = $2 AND "blockchain" = $3 AND "multisig_descriptor_id" IS NULL`,
       [id, walletAccountId, blockchain],
     );
     return row;
   }
 
+  /** How long the transaction of {@link underSpendLock} waits for a lock; tests shorten it. */
+  lockTimeoutMs = SPEND_LOCK_TIMEOUT_MS;
+
   /**
    * Runs `work` in one database transaction under the spend lock of the blockchain, and first under the lock of the
-   * account when one is named. Prepares and submits of a blockchain see each other's reservations this way.
+   * account when one is named. Prepares and submits of a blockchain see each other's reservations this way. A lock
+   * that is not free within {@link lockTimeoutMs} answers 503 `SpendLockBusy`, and nothing is written.
    */
   async underSpendLock<T>(
     blockchain: string,
     walletAccountId: string | null,
     work: (tx: SpendTransaction) => Promise<T>,
   ): Promise<T> {
+    try {
+      return await this.lockedTransaction(blockchain, walletAccountId, work);
+    } catch (error) {
+      if (error instanceof QueryFailedError && (error.driverError as { code?: string }).code === LOCK_NOT_AVAILABLE) {
+        throw walletError(503, 'SpendLockBusy');
+      }
+      throw error;
+    }
+  }
+
+  private lockedTransaction<T>(
+    blockchain: string,
+    walletAccountId: string | null,
+    work: (tx: SpendTransaction) => Promise<T>,
+  ): Promise<T> {
     return this.dataSource.transaction(async (manager) => {
+      await manager.query(`SELECT set_config('lock_timeout', $1, true)`, [`${this.lockTimeoutMs}ms`]);
       if (walletAccountId !== null) {
         await manager.query('SELECT pg_advisory_xact_lock($1::integer, hashtext($2))', [
           BITCOIN_PREPARE_ADVISORY_LOCK,
@@ -334,23 +578,45 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  async outgoing(blockchain: string, txid: string): Promise<OutgoingRow | undefined> {
+  /** The addresses of `addresses` the wallet account may not spend from ({@link foreignAddressesOn}). */
+  foreignAddresses(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<string[]> {
+    return foreignAddressesOn(this.dataSource, blockchain, walletAccountId, addresses);
+  }
+
+  /** The outgoing transaction of the account's prepared payment. */
+  async outgoingOfPrepare(
+    blockchain: string,
+    prepareId: string,
+    walletAccountId: string,
+  ): Promise<OutgoingRow | undefined> {
     const [row] = await this.dataSource.query(
-      `SELECT ${OUTGOING_COLUMNS} FROM "btc_outgoing_transaction" WHERE "blockchain" = $1 AND "txid" = $2`,
-      [blockchain, txid],
+      `SELECT ${OUTGOING_COLUMNS} FROM "btc_outgoing_transaction"
+       WHERE "blockchain" = $1 AND "prepare_id" = $2 AND "wallet_account_id" = $3`,
+      [blockchain, prepareId, walletAccountId],
     );
     return row;
   }
 
+  /** The account's unresolved payment of the blockchain (its oldest `queued` outbox row), read on `runner` when given. */
+  unresolvedOfAccount(
+    walletAccountId: string,
+    blockchain: string,
+    runner: Runner = this.dataSource,
+  ): Promise<OutgoingRow | undefined> {
+    return oldestQueued(runner, walletAccountId, blockchain);
+  }
+
   /**
-   * The account's outgoing transactions of the blockchain that are not final yet, and those that became final within
-   * `recentMs`, newest first. Read on `runner` when given (the read snapshot of `account`).
+   * The outgoing transactions of one wallet of the account (`importId` null: the passkey wallet, as recorded when each
+   * was queued) that are not final yet, and those that became final within `recentMs`, newest first. Read on `runner`
+   * when given (the read snapshot of `account`).
    */
   async outgoingOfAccount(
     walletAccountId: string,
     blockchain: string,
     recentMs: number,
     limit: number,
+    importId: string | null,
     runner: Runner = this.dataSource,
   ): Promise<OutgoingRow[]> {
     return runner.query(
@@ -358,8 +624,25 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
        WHERE "wallet_account_id" = $1 AND "blockchain" = $2
          AND ("status" IN ('queued', 'broadcast')
               OR "updated_at" > now() - make_interval(secs => $3::double precision / 1000))
+         AND "encrypted_secret_id" IS NOT DISTINCT FROM $5::uuid AND "multisig_descriptor_id" IS NULL
        ORDER BY "created_at" DESC, "txid" LIMIT $4`,
-      [walletAccountId, blockchain, recentMs, limit],
+      [walletAccountId, blockchain, recentMs, limit, importId],
     );
+  }
+
+  /**
+   * Whether `addresses` belong to more than one wallet of the account: an address derived from an imported seed's
+   * descriptor of this account belongs to that import, any other to the passkey wallet (a descriptor of another account
+   * counts for nothing, so the answer tells nothing about it). A payment spends from one wallet only.
+   */
+  async spansWallets(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<boolean> {
+    const [row]: { wallets: number }[] = await this.dataSource.query(
+      `SELECT count(DISTINCT coalesce("d"."encrypted_secret_id"::text, ''))::int AS "wallets"
+       FROM unnest($2::text[]) AS "a"("address")
+       LEFT JOIN "btc_watched_address" AS "w" ON "w"."blockchain" = $1 AND "w"."address" = "a"."address"
+       LEFT JOIN "btc_wallet_descriptor" AS "d" ON "d"."id" = "w"."descriptor_id" AND "d"."wallet_account_id" = $3`,
+      [blockchain, addresses, walletAccountId],
+    );
+    return row.wallets > 1;
   }
 }

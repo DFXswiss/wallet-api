@@ -1,0 +1,499 @@
+import { createHash } from 'node:crypto';
+import type {
+  AssetLeg,
+  ChainTxRef,
+  FiatLeg,
+  HistoryChainTransaction,
+  HistoryDetail,
+  HistoryEntry,
+  HistoryFee,
+  HistoryKind,
+  HistoryRate,
+  HistoryState,
+} from '../../dfx-history/history-entry';
+import type { DfxRow } from './dfx-parser';
+
+/** One chain transaction of the wallet account, summed over the account's addresses on one network. */
+export type ChainTx = {
+  networkId: string;
+  txId: string;
+  /** Satoshis received and sent by the account's addresses in this transaction. */
+  received: bigint;
+  sent: bigint;
+  /** The fee of the whole transaction; the account may have paid only part of its inputs. */
+  fee: bigint | null;
+  /**
+   * A transaction dropped from the mempool is not one of the account's any more: the sync service deletes its address
+   * rows before it marks it `dropped` (HistoryStore reads none), so it leaves the history with the next match.
+   */
+  status: 'mempool' | 'confirmed';
+  blockTime: Date | null;
+  /** When the sync service last stored the transaction: the time of an unconfirmed one. */
+  seenAt: Date;
+};
+
+/** One row of `wallet_history_entry`. */
+export type MatchedEntry = {
+  id: string;
+  kind: HistoryKind;
+  state: HistoryState;
+  time: Date;
+  entry: HistoryEntry;
+  detail: HistoryDetail;
+  dfxUid: string | null;
+};
+
+/** The native coin of a network the wallet syncs; every synced network today is a Bitcoin network. */
+export const NATIVE_SYMBOL = 'BTC';
+const SATS_PER_COIN = 100_000_000n;
+
+/** The state of a DFX business transaction from the DFX state. Unknown states count as processing. */
+export function dfxState(state: string): HistoryState {
+  switch (state) {
+    case 'Completed':
+      return 'completed';
+    case 'Failed':
+    case 'Stopped':
+      return 'failed';
+    case 'Returned':
+      return 'returned';
+    case 'Unassigned':
+      return 'unassigned';
+    case 'Created':
+    case 'WaitingForPayment':
+      return 'pending';
+    default:
+      return 'processing';
+  }
+}
+
+const CHAIN_STATES: Readonly<Record<ChainTx['status'], HistoryState>> = {
+  mempool: 'pending',
+  confirmed: 'completed',
+};
+
+/** Satoshis as a decimal coin amount without trailing zeros. */
+export function coinAmount(sats: bigint): string {
+  const negative = sats < 0n;
+  const value = negative ? -sats : sats;
+  const whole = value / SATS_PER_COIN;
+  const fraction = (value % SATS_PER_COIN).toString().padStart(8, '0').replace(/0+$/, '');
+  return `${negative ? '-' : ''}${whole}${fraction ? `.${fraction}` : ''}`;
+}
+
+/** Positive when the string is a decimal amount above zero. */
+function positive(amount: string | null): amount is string {
+  return amount !== null && Number(amount) > 0;
+}
+
+const assetId = (network: string, symbol: string) => `${network}:${symbol}`;
+const chainKey = (networkId: string, txId: string) => `${networkId}:${txId.toLowerCase()}`;
+
+/** The unit of the input of a DFX transaction: its currency for a buy or a deposit, else its asset id. */
+function inputUnit(row: DfxRow): { currency?: string; assetId?: string } | null {
+  if (row.inputAsset === null) {
+    return null;
+  }
+  if (row.kind === 'buy' || row.kind === 'deposit' || row.inputNetwork === null) {
+    return { currency: row.inputAsset };
+  }
+  return { assetId: assetId(row.inputNetwork, row.inputAsset) };
+}
+
+function outputUnit(row: DfxRow): { currency?: string; assetId?: string } | null {
+  if (row.outputAsset === null) {
+    return null;
+  }
+  if (row.kind === 'sell' || row.outputNetwork === null) {
+    return { currency: row.outputAsset };
+  }
+  return { assetId: assetId(row.outputNetwork, row.outputAsset) };
+}
+
+function unitName(unit: { currency?: string; assetId?: string }): string {
+  return (unit.assetId ?? unit.currency) as string;
+}
+
+function leg(
+  unit: { currency?: string; assetId?: string } | null,
+  amount: string | null,
+  direction: 'in' | 'out',
+  legs: AssetLeg[],
+  fiatLegs: FiatLeg[],
+): void {
+  if (unit === null || !positive(amount)) {
+    return;
+  }
+  if (unit.assetId !== undefined) {
+    legs.push({ assetId: unit.assetId, amount, direction });
+  } else {
+    fiatLegs.push({ currency: unit.currency as string, amount, direction });
+  }
+}
+
+const PAYMENT_METHODS: Readonly<Record<string, HistoryDetail['paymentMethod']>> = {
+  Bank: 'bank',
+  Instant: 'instant',
+  Card: 'card',
+  Crypto: 'crypto',
+};
+
+function paymentMethod(row: DfxRow): HistoryDetail['paymentMethod'] {
+  if (row.kind === 'swap' || row.kind === 'referral') {
+    return 'crypto';
+  }
+  const method = row.kind === 'sell' ? row.outputPaymentMethod : row.inputPaymentMethod;
+  return (method !== null && PAYMENT_METHODS[method]) || null;
+}
+
+/**
+ * The network fee the account paid: the fee of the transaction when the account's own outflow exceeds it (it funded the
+ * transaction and sent something besides) or when only the fee left the account (`self`), else none. A spend of which
+ * the account owns only part of the inputs (a wallet that asked for some of its addresses only, or an address another
+ * account owns) gives no share of the fee, which is unknown, so the amount sent stays positive: the whole outflow.
+ */
+function paidFee(tx: ChainTx): bigint {
+  if (tx.fee === null || tx.fee <= 0n) {
+    return 0n;
+  }
+  const outflow = tx.sent - tx.received;
+  return outflow > tx.fee || (outflow === tx.fee && tx.received > 0n) ? tx.fee : 0n;
+}
+
+function chainView(tx: ChainTx): HistoryChainTransaction {
+  const net = tx.received - tx.sent;
+  const self = isSelf(tx);
+  return {
+    networkId: tx.networkId,
+    txId: tx.txId,
+    direction: self ? 'self' : net >= 0n ? 'in' : 'out',
+    assetId: assetId(tx.networkId, NATIVE_SYMBOL),
+    amount: coinAmount(self ? 0n : net >= 0n ? net : -net - paidFee(tx)),
+    synced: true,
+    confirmed: tx.status === 'confirmed',
+    blockTime: tx.blockTime?.toISOString() ?? null,
+  };
+}
+
+/**
+ * Every satoshi the account sent came back to it, except the fee or exactly all of it: a transfer between its own
+ * addresses. With nothing net leaving the account (another party paid the fee of a spend of partly owned inputs), it is
+ * a `self` without a fee, never a `receive` of nothing.
+ */
+function isSelf(tx: ChainTx): boolean {
+  if (tx.sent === 0n || tx.received === 0n) {
+    return false;
+  }
+  const net = tx.received - tx.sent;
+  return net === 0n || (tx.fee !== null && net === -tx.fee);
+}
+
+function networkFee(tx: ChainTx): HistoryFee[] {
+  const fee = paidFee(tx);
+  return fee > 0n ? [{ kind: 'network', amount: coinAmount(fee), assetId: assetId(tx.networkId, NATIVE_SYMBOL) }] : [];
+}
+
+/** The chain transactions a DFX transaction names: its pay-in, its payout, and its chargeback. */
+function dfxReferences(row: DfxRow): { ref: ChainTxRef; amount: string | null; unit: string | null; out: boolean }[] {
+  const refs: { ref: ChainTxRef; amount: string | null; unit: string | null; out: boolean }[] = [];
+  const add = (
+    network: string | null,
+    txId: string | null,
+    amount: string | null,
+    symbol: string | null,
+    out: boolean,
+  ) => {
+    if (network !== null && txId !== null) {
+      refs.push({
+        ref: { networkId: network, txId },
+        amount,
+        unit: symbol === null ? null : assetId(network, symbol),
+        out,
+      });
+    }
+  };
+  if (row.kind !== 'buy' && row.kind !== 'deposit') {
+    add(row.inputNetwork, row.inputTxId, row.inputAmount, row.inputAsset, true);
+  }
+  if (row.kind !== 'sell') {
+    add(row.outputNetwork, row.outputTxId, row.outputAmount, row.outputAsset, false);
+  }
+  // A crypto chargeback goes back on the network it came from.
+  if (row.kind !== 'buy' && row.kind !== 'deposit') {
+    add(row.inputNetwork, row.chargebackTxId, row.chargebackAmount, row.chargebackAsset, false);
+  }
+  return refs;
+}
+
+/** Satoshis of a positive decimal coin amount with at most 8 fraction digits, else null. */
+function sats(amount: string | null): bigint | null {
+  const match = amount === null ? null : /^(\d+)(?:\.(\d{1,8}))?$/.exec(amount);
+  const value = match ? BigInt(match[1]) * SATS_PER_COIN + BigInt((match[2] ?? '').padEnd(8, '0')) : 0n;
+  return value > 0n ? value : null;
+}
+
+const seen = (tx: ChainTx) => (tx.blockTime ?? tx.seenAt).getTime();
+
+/**
+ * Payouts that reached the wallet before DFX named them. The wallet stores an incoming transaction within seconds, DFX
+ * names it in a later sync of the link; meanwhile it must not count twice. The open business transactions (buys, swaps
+ * and referral rewards being paid out or completed, with a native-coin payout not named yet) are taken oldest first,
+ * the incoming chain transactions that no DFX transaction names earliest first, so the result never depends on the
+ * order of the stored rows:
+ *
+ * 1. A transaction on the payout network, seen at or after the business transaction was created, with exactly its
+ *    amount, is its payout.
+ * 2. A remaining transaction that pays exactly the oldest remaining business transactions on its network created up to
+ *    it (their amounts add up to its amount) is the payout of each of them: one payout of several buys.
+ */
+function unnamedPayouts(chain: ReadonlyMap<string, ChainTx>, rows: readonly DfxRow[]): Map<string, ChainTx> {
+  const named = new Set(rows.flatMap((row) => dfxReferences(row).map(({ ref }) => chainKey(ref.networkId, ref.txId))));
+  const candidates = [...chain]
+    .filter(([key, tx]) => !named.has(key) && tx.received > tx.sent)
+    .sort(([keyA, a], [keyB, b]) => seen(a) - seen(b) || keyA.localeCompare(keyB));
+  const amounts = new Map(rows.map((row) => [row.uid, sats(row.outputAmount)]));
+  const open = rows
+    .filter(
+      (row) =>
+        row.kind !== 'sell' &&
+        row.kind !== 'deposit' &&
+        row.outputTxId === null &&
+        row.outputAsset === NATIVE_SYMBOL &&
+        amounts.get(row.uid) !== null &&
+        ['processing', 'completed'].includes(dfxState(row.state)),
+    )
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.uid.localeCompare(b.uid));
+  const payouts = new Map<string, ChainTx>();
+  const taken = new Set<string>();
+  for (const row of open) {
+    const found = candidates.find(
+      ([key, tx]) =>
+        !taken.has(key) &&
+        tx.networkId === row.outputNetwork &&
+        tx.received - tx.sent === amounts.get(row.uid) &&
+        seen(tx) >= row.createdAt.getTime(),
+    );
+    if (found) {
+      taken.add(found[0]);
+      payouts.set(row.uid, found[1]);
+    }
+  }
+  for (const [key, tx] of candidates) {
+    if (taken.has(key)) {
+      continue;
+    }
+    const batch: DfxRow[] = [];
+    let sum = 0n;
+    for (const row of open) {
+      if (payouts.has(row.uid) || row.outputNetwork !== tx.networkId || row.createdAt.getTime() > seen(tx)) {
+        continue;
+      }
+      batch.push(row);
+      sum += amounts.get(row.uid) as bigint;
+      if (sum >= tx.received - tx.sent) {
+        break;
+      }
+    }
+    if (sum === tx.received - tx.sent) {
+      taken.add(key);
+      batch.forEach((row) => payouts.set(row.uid, tx));
+    }
+  }
+  return payouts;
+}
+
+function dfxEntry(
+  row: DfxRow,
+  chain: ReadonlyMap<string, ChainTx>,
+  used: Set<string>,
+  payout: ChainTx | undefined,
+): MatchedEntry {
+  const state = dfxState(row.state);
+  const legs: AssetLeg[] = [];
+  const fiatLegs: FiatLeg[] = [];
+  const input = inputUnit(row);
+  const output = outputUnit(row);
+  if (row.kind === 'deposit') {
+    leg(input, row.inputAmount, 'in', legs, fiatLegs);
+  } else if (row.kind === 'referral') {
+    leg(output, row.outputAmount, 'in', legs, fiatLegs);
+  } else {
+    // The crypto pay-in of a sell or a swap counts only once DFX names its chain transaction. Before that, the wallet's
+    // payment (if it was sent) is an entry of its own (`send`), so the amount is never shown twice, and a request that
+    // was never paid shows no coins leaving.
+    if (input?.assetId === undefined || row.inputTxId !== null) {
+      leg(input, row.inputAmount, 'out', legs, fiatLegs);
+    }
+    // Nothing arrives from a business transaction that failed or went back; its chargeback is what comes back.
+    if (state !== 'failed' && state !== 'returned') {
+      leg(output, row.outputAmount, 'in', legs, fiatLegs);
+    }
+  }
+  // What went back: to the user's bank account for a buy, to the sender for a deposit (it leaves the DFX account), to
+  // the wallet for a sell or a swap.
+  if (row.chargebackAsset !== null && state === 'returned') {
+    const unit = row.kind === 'buy' || row.kind === 'deposit' ? { currency: row.chargebackAsset } : input;
+    leg(unit, row.chargebackAmount, row.kind === 'deposit' ? 'out' : 'in', legs, fiatLegs);
+  }
+
+  const chainTransactions: HistoryChainTransaction[] = [];
+  const fees: HistoryFee[] = [];
+  const references = dfxReferences(row);
+  if (payout !== undefined) {
+    references.push({ ref: { networkId: payout.networkId, txId: payout.txId }, amount: null, unit: null, out: false });
+  }
+  for (const reference of references) {
+    const key = chainKey(reference.ref.networkId, reference.ref.txId);
+    const tx = chain.get(key);
+    if (chainTransactions.some((known) => chainKey(known.networkId, known.txId) === key)) {
+      continue;
+    }
+    if (tx) {
+      used.add(key);
+      chainTransactions.push(chainView(tx));
+      fees.push(...networkFee(tx));
+    } else {
+      chainTransactions.push({
+        ...reference.ref,
+        direction: reference.out ? 'out' : 'in',
+        assetId: reference.unit ?? assetId(reference.ref.networkId, '?'),
+        amount: reference.amount,
+        synced: false,
+        confirmed: false,
+        blockTime: null,
+      });
+    }
+  }
+
+  const feeUnit = input ?? {};
+  for (const [kind, key] of [
+    ['dfx', 'dfx'],
+    ['payoutNetwork', 'network'],
+    ['bank', 'bank'],
+    ['platform', 'platform'],
+  ] as const) {
+    const fee = row.fees?.[key] ?? null;
+    if (positive(fee)) {
+      fees.push({ kind, amount: fee, ...feeUnit });
+    }
+  }
+
+  const rates: HistoryRate[] = [];
+  if (input !== null && output !== null) {
+    if (positive(row.exchangeRate)) {
+      rates.push({ from: unitName(input), to: unitName(output), rate: row.exchangeRate, kind: 'exchange' });
+    }
+    if (positive(row.rate)) {
+      rates.push({ from: unitName(input), to: unitName(output), rate: row.rate, kind: 'final' });
+    }
+  }
+
+  const confirmedTimes = chainTransactions
+    .map((tx) => tx.blockTime)
+    .filter((time): time is string => time !== null)
+    .sort();
+  const completed =
+    state === 'completed'
+      ? (row.outputDate?.toISOString() ?? confirmedTimes[confirmedTimes.length - 1] ?? null)
+      : state === 'returned'
+        ? (row.chargebackDate?.toISOString() ?? null)
+        : null;
+  const updated = [row.createdAt, row.outputDate, row.chargebackDate]
+    .filter((time): time is Date => time !== null)
+    .reduce((latest, time) => (time > latest ? time : latest));
+  const id = `d-${row.uid}`;
+  return {
+    id,
+    kind: row.kind,
+    state,
+    time: row.createdAt,
+    dfxUid: row.uid,
+    entry: {
+      id,
+      kind: row.kind,
+      state,
+      time: row.createdAt.toISOString(),
+      legs,
+      fiatLegs,
+      chainTxIds: chainTransactions.map(({ networkId, txId }) => ({ networkId, txId })),
+      dfxReference: row.uid,
+    },
+    detail: {
+      fees,
+      rates,
+      paymentMethod: paymentMethod(row),
+      times: { created: row.createdAt.toISOString(), updated: updated.toISOString(), completed },
+      chainTransactions,
+      dfx: { uid: row.uid, state: row.state, reason: row.reason },
+    },
+  };
+}
+
+function chainEntry(tx: ChainTx): MatchedEntry {
+  const view = chainView(tx);
+  const kind: HistoryKind = view.direction === 'self' ? 'self' : view.direction === 'in' ? 'receive' : 'send';
+  const state = CHAIN_STATES[tx.status];
+  const time = tx.blockTime ?? tx.seenAt;
+  const legs: AssetLeg[] =
+    kind === 'self'
+      ? []
+      : [{ assetId: view.assetId, amount: view.amount as string, direction: view.direction as 'in' | 'out' }];
+  const id = `c-${tx.networkId}-${tx.txId}`;
+  return {
+    id,
+    kind,
+    state,
+    time,
+    dfxUid: null,
+    entry: {
+      id,
+      kind,
+      state,
+      time: time.toISOString(),
+      legs,
+      fiatLegs: [],
+      chainTxIds: [{ networkId: tx.networkId, txId: tx.txId }],
+      dfxReference: null,
+    },
+    detail: {
+      fees: networkFee(tx),
+      rates: [],
+      paymentMethod: null,
+      times: {
+        created: time.toISOString(),
+        updated: tx.seenAt.toISOString(),
+        completed: tx.status === 'confirmed' ? (tx.blockTime?.toISOString() ?? null) : null,
+      },
+      chainTransactions: [view],
+      dfx: null,
+    },
+  };
+}
+
+/**
+ * The merged history of one wallet account: one entry per DFX business transaction, carrying every chain transaction
+ * of the wallet it names (its pay-in, its payout, its chargeback), and one entry per chain transaction that no DFX
+ * business transaction names. A chain transaction is never counted twice: once a DFX transaction names it, it has no
+ * entry of its own, and its amount counts in the DFX entry's legs only (several DFX transactions paid out in one chain
+ * transaction each name it). The DFX amounts are the amounts of the business transaction; the wallet's chain amount of
+ * each named transaction is in the detail.
+ */
+export function matchHistory(chainTxs: readonly ChainTx[], dfxRows: readonly DfxRow[]): MatchedEntry[] {
+  const chain = new Map(chainTxs.map((tx) => [chainKey(tx.networkId, tx.txId), tx]));
+  const used = new Set<string>();
+  const payouts = unnamedPayouts(chain, dfxRows);
+  const entries = dfxRows.map((row) => dfxEntry(row, chain, used, payouts.get(row.uid)));
+  for (const [key, tx] of chain) {
+    if (!used.has(key)) {
+      entries.push(chainEntry(tx));
+    }
+  }
+  return entries.sort((a, b) => b.time.getTime() - a.time.getTime() || (a.id < b.id ? 1 : -1));
+}
+
+/** A fingerprint of the entries; the stored rows are replaced only when it changes. */
+export function fingerprint(entries: readonly MatchedEntry[]): string {
+  return createHash('sha256')
+    .update(JSON.stringify(entries.map(({ entry, detail }) => [entry, detail])))
+    .digest('hex');
+}

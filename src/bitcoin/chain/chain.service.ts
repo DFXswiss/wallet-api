@@ -10,8 +10,11 @@ import { decodeWalletAddresses } from '../bitcoin-network';
 import { FeeRates, feeRatesFromEstimates } from '../fee-estimates';
 import { ChainAccountView, buildChainAccountView } from './chain-account';
 import { chainNetwork } from './chain-networks';
-import { ChainStore } from './chain.store';
+import { ChainStore, PASSKEY_WALLET, WalletSelector } from './chain.store';
+import { ReceiveState, nextUnused, receiveState, receiveWindow } from './receive-scan';
+import { parseImportId, parseWalletSelector } from './wallet-selector';
 import {
+  DESCRIPTOR_SCRIPT_TYPES,
   WalletDescriptor,
   descriptorAccountKey,
   normalizedDescriptor,
@@ -21,8 +24,11 @@ import {
 /** Fee estimates older than this are answered with `stale: true` (docs/sync-migration-plan.md, 1.4). */
 export const FEE_STALE_AFTER_MS = 2 * 60 * 1000;
 
-/** Descriptors one wallet account may register per blockchain. */
+/** Descriptors the passkey wallet of one wallet account may register per blockchain. */
 export const MAX_DESCRIPTORS_PER_ACCOUNT = 5;
+
+/** Descriptors one imported seed may register per blockchain: one of each script type (M-03 part B). */
+export const MAX_DESCRIPTORS_PER_IMPORT = DESCRIPTOR_SCRIPT_TYPES.length;
 
 /** Longest descriptor text accepted (a BIP-84 account descriptor has about 150 characters). */
 export const MAX_DESCRIPTOR_LENGTH = 300;
@@ -63,52 +69,100 @@ export class ChainService {
   /**
    * The account of the given addresses, or, without addresses, of the wallet account's registered descriptors. Given
    * addresses the sync service does not watch yet are added for it and answered as `syncing` (409
-   * `TooManyAddresses` beyond the cap of the account). Everything is read in one read-only snapshot, so balances,
+   * `TooManyAddresses` beyond the cap of the account or the waiting-request cap, `MAX_WAITING_REQUESTS`; see
+   * `requestWatchedAddresses`). Everything is read in one read-only snapshot, so balances,
    * outputs, history, and tip are of one moment; `alongside` reads more on the same snapshot (the outbox of step 6).
    */
   async account<T = undefined>(
     walletAccountId: string,
     blockchain: string,
-    request: { addresses?: unknown; historyLimit?: number },
-    alongside?: (db: Queryable) => Promise<T>,
+    request: {
+      addresses?: unknown;
+      receiveAddresses?: unknown;
+      historyLimit?: number;
+      importId?: unknown;
+      scriptType?: unknown;
+    },
+    alongside?: (db: Queryable, wallet: WalletSelector) => Promise<T>,
     now: number = Date.now(),
-  ): Promise<ChainAccountView & { alongside: T | undefined }> {
+  ): Promise<ChainAccountView & { alongside: T | undefined; receive?: ReceiveState }> {
     const network = chainNetwork(this.environment, blockchain);
     const historyLimit = request.historyLimit ?? DEFAULT_HISTORY_LIMIT;
     if (!Number.isInteger(historyLimit) || historyLimit < 1 || historyLimit > MAX_HISTORY_LIMIT) {
       throw walletError(400, 'HistoryLimitInvalid');
     }
-    let given: string[] | null = null;
-    if (request.addresses !== undefined && request.addresses !== null) {
-      given = decodeWalletAddresses(network, request.addresses).map((decoded) => decoded.address);
-      await this.requestAddresses(blockchain, walletAccountId, given);
+    const wallet = parseWalletSelector(request);
+    const hasAddresses = request.addresses !== undefined && request.addresses !== null;
+    const hasReceive = request.receiveAddresses !== undefined && request.receiveAddresses !== null;
+    if (hasAddresses && hasReceive) {
+      throw walletError(400, 'AddressInvalid');
     }
-    return this.store.snapshot(async (chain, db) => {
+    // Given addresses, and the receive scan, are the passkey wallet's: an imported seed answers from its descriptors.
+    if ((hasAddresses || hasReceive) && wallet !== PASSKEY_WALLET) {
+      throw walletError(400, 'WalletSelectorInvalid');
+    }
+    let given: string[] | null = null;
+    let fresh = new Set<string>();
+    let ordered: string[] | null = null;
+    if (hasReceive) {
+      // The gap-limit scan: only the receive addresses up to the gap after the last one the account sees as used are
+      // watched and answered; the others are neither stored nor counted.
+      ordered = decodeWalletAddresses(network, request.receiveAddresses).map((decoded) => decoded.address);
+      const used = await this.store.visibleUsed(blockchain, walletAccountId, ordered);
+      given = ordered.slice(0, receiveWindow(ordered.length, nextUnused(ordered, used)));
+      fresh = await this.requestAddresses(blockchain, walletAccountId, given);
+    } else if (hasAddresses) {
+      given = decodeWalletAddresses(network, request.addresses).map((decoded) => decoded.address);
+      fresh = await this.requestAddresses(blockchain, walletAccountId, given);
+    }
+    const view = await this.store.snapshot(async (chain, db) => {
       let addresses: string[];
       if (given) {
         addresses = given;
-      } else if ((await chain.countDescriptors(blockchain, walletAccountId)) === 0) {
+      } else if ((await chain.countDescriptors(blockchain, walletAccountId, wallet)) === 0) {
         throw walletError(404, 'DescriptorNotRegistered');
       } else {
-        addresses = await chain.descriptorAddresses(blockchain, walletAccountId);
+        addresses = await chain.descriptorAddresses(blockchain, walletAccountId, wallet);
       }
+      // An address not synced since the account first asked for it is answered as not synced, whatever its rows hold.
+      const read = addresses.filter((address) => !fresh.has(address));
       const tip = await chain.tip(blockchain);
-      const rows = await chain.addresses(blockchain, addresses);
-      const utxos = await chain.utxos(blockchain, addresses);
-      const history = await chain.history(blockchain, addresses, historyLimit + 1);
-      const extra = alongside ? await alongside(db) : undefined;
+      const rows = await chain.addresses(blockchain, read);
+      const utxos = await chain.utxos(blockchain, read);
+      const history = await chain.history(blockchain, read, historyLimit + 1);
+      const extra = alongside ? await alongside(db, wallet) : undefined;
       const view = buildChainAccountView({ blockchain, addresses, tip, rows, utxos, history, historyLimit, now });
       return { ...view, alongside: extra };
     });
+    if (!ordered) {
+      return view;
+    }
+    const used = new Set(view.addresses.filter((entry) => entry.used).map((entry) => entry.address));
+    const receive = receiveState(ordered, view.addresses.length, used);
+    // A used address at the end of the window (found since the window was chosen) needs a wider one: ask again.
+    return { ...view, complete: view.complete && receive.windowComplete, receive };
   }
 
-  /** Asks the sync service to watch the addresses; 409 `TooManyAddresses` beyond the cap of the wallet account. */
-  async requestAddresses(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<void> {
-    if (
-      !(await this.store.requestAddresses(blockchain, walletAccountId, addresses, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT))
-    ) {
+  /**
+   * Asks the sync service to watch the addresses and answers the ones not synced since the account first asked for them; 409
+   * `TooManyAddresses` beyond the cap of the wallet account or the waiting-request cap (`MAX_WAITING_REQUESTS`; see
+   * `requestWatchedAddresses`).
+   */
+  async requestAddresses(
+    blockchain: string,
+    walletAccountId: string,
+    addresses: readonly string[],
+  ): Promise<Set<string>> {
+    const fresh = await this.store.requestAddresses(
+      blockchain,
+      walletAccountId,
+      addresses,
+      MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+    );
+    if (!fresh) {
       throw walletError(409, 'TooManyAddresses');
     }
+    return fresh;
   }
 
   /**
@@ -180,14 +234,21 @@ export class ChainService {
    * by the chain code and public key of its account key: registering it again, also with another spelling of its
    * origin or another encoding of the key, answers the stored registration.
    */
-  async registerDescriptor(walletAccountId: string, blockchain: string, raw: unknown): Promise<DescriptorRegistered> {
+  async registerDescriptor(
+    walletAccountId: string,
+    blockchain: string,
+    raw: unknown,
+    rawImportId?: unknown,
+  ): Promise<DescriptorRegistered> {
     const network = chainNetwork(this.environment, blockchain);
+    const importId = parseImportId(rawImportId);
     if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_DESCRIPTOR_LENGTH) {
       throw walletError(400, 'DescriptorInvalid');
     }
     let parsed: WalletDescriptor;
     try {
-      parsed = parseWalletDescriptor(raw, network);
+      // The passkey wallet registers BIP-84 only; an imported seed one descriptor of each script type (M-03 part B).
+      parsed = parseWalletDescriptor(raw, network, importId === null ? ['wpkh'] : DESCRIPTOR_SCRIPT_TYPES);
     } catch {
       throw walletError(400, 'DescriptorInvalid');
     }
@@ -196,13 +257,25 @@ export class ChainService {
       walletAccountId,
       normalizedDescriptor(raw),
       descriptorAccountKey(parsed),
-      MAX_DESCRIPTORS_PER_ACCOUNT,
+      importId === null ? MAX_DESCRIPTORS_PER_ACCOUNT : MAX_DESCRIPTORS_PER_IMPORT,
+      importId,
+      parsed.scriptType,
     );
+    if (row === 'import-not-found') {
+      throw walletError(404, 'ImportedSeedNotFound');
+    }
+    if (row === 'type-registered') {
+      throw walletError(409, 'DescriptorTypeRegistered');
+    }
     if (!row) {
       throw walletError(409, 'TooManyDescriptors');
     }
     if (row.walletAccountId !== walletAccountId) {
       throw walletError(409, 'DescriptorRegisteredElsewhere');
+    }
+    if (row.importId !== importId) {
+      // The same seed is a wallet of this account already: the passkey wallet or another import.
+      throw walletError(409, 'DescriptorRegisteredInAccount');
     }
     return {
       descriptorId: row.id,

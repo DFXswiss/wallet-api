@@ -8,6 +8,13 @@ export const RBF_SEQUENCE = 0xfffffffd;
 /** No replace-by-fee signal, no relative lock time. */
 export const FINAL_SEQUENCE = 0xffffffff;
 
+/**
+ * BIP-174 `PSBT_IN_BIP32_DERIVATION` / `PSBT_OUT_BIP32_DERIVATION` of one key: the compressed public key and where the
+ * device finds it, its master key fingerprint and the full path from the master key (hardened steps with
+ * `0x80000000` added).
+ */
+export type Bip32Derivation = { publicKey: Uint8Array; fingerprint: number; path: number[] };
+
 export type PsbtInput = {
   txid: string;
   vout: number;
@@ -20,13 +27,31 @@ export type PsbtInput = {
    * becomes the input's `nonWitnessUtxo`, so the signer can check the amount against the txid it commits to.
    */
   previousTransaction: Uint8Array;
+  /** The key of `script` for a hardware wallet; absent: no derivation (the passkey wallet). */
+  derivation?: Bip32Derivation;
 };
 
 export type PsbtOutput = {
   /** Integer sats. */
   value: number;
   script: Uint8Array;
+  /** The key of a change output for a hardware wallet, so the device recognises it as its own; absent: none. */
+  derivation?: Bip32Derivation;
 };
+
+/** The PSBT field of one derivation, as btc-signer takes it. */
+function bip32DerivationField(derivation: Bip32Derivation | undefined) {
+  return derivation
+    ? {
+        bip32Derivation: [
+          [derivation.publicKey, { fingerprint: derivation.fingerprint, path: derivation.path }] as [
+            Uint8Array,
+            { fingerprint: number; path: number[] },
+          ],
+        ],
+      }
+    : {};
+}
 
 export type UnsignedPayment = {
   /** BIP-174 PSBT (version 0), base64, for the device: every input with `witnessUtxo` and `nonWitnessUtxo`. */
@@ -47,10 +72,11 @@ function psbtOf(inputs: PsbtInput[], outputs: PsbtOutput[], sequence: number, wi
       sequence,
       witnessUtxo: { script: input.script, amount: BigInt(input.value) },
       ...(withPrevious ? { nonWitnessUtxo: input.previousTransaction } : {}),
+      ...bip32DerivationField(input.derivation),
     });
   }
   for (const output of outputs) {
-    tx.addOutput({ script: output.script, amount: BigInt(output.value) });
+    tx.addOutput({ script: output.script, amount: BigInt(output.value), ...bip32DerivationField(output.derivation) });
   }
   return Buffer.from(tx.toPSBT()).toString('base64');
 }
@@ -58,8 +84,8 @@ function psbtOf(inputs: PsbtInput[], outputs: PsbtOutput[], sequence: number, wi
 /**
  * Builds the unsigned PSBT. Every input carries its `witnessUtxo` (script and amount), which is what a BIP-143 signer
  * needs, and its `nonWitnessUtxo` (the previous transaction), so the signer can verify that amount against the txid
- * instead of trusting it. No BIP-32 derivation is included: the device knows its paths and finds the key by the
- * input's address. The caller checks that each previous transaction matches its input (txid, output value, script):
+ * instead of trusting it. BIP-32 derivation is included only where the caller gives one (a hardware wallet, README
+ * "Hardware wallets"): the passkey wallet knows its paths and finds the key by the input's address. The caller checks that each previous transaction matches its input (txid, output value, script):
  * btc-signer compares them only when it signs.
  */
 export function buildUnsignedPayment(inputs: PsbtInput[], outputs: PsbtOutput[], sequence: number): UnsignedPayment {

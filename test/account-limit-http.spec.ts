@@ -14,12 +14,13 @@ import { WalletFamilies } from '../src/config/wallet-families';
 import { walletCode } from './bitcoin-fixtures';
 import { RECEIVE } from './bitcoin-service.fixtures';
 import { allFamiliesOn } from './wallet-families.fixtures';
+import { errorBody } from './wallet-error.fixtures';
 
 // POST /v1/wallet/bitcoin/:blockchain/account: the per-account budget applies after the guards and the ValidationPipe
 // and before the service, so a refused request reads and writes nothing in the database.
 describe('POST /v1/wallet/bitcoin/:blockchain/account per-account limit', () => {
   let app: INestApplication;
-  const chain = { account: jest.fn(async () => ({ alongside: [] })) };
+  const chain = { account: jest.fn(async () => ({ alongside: { outgoing: [], unresolvedPayment: null } })) };
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
@@ -64,7 +65,7 @@ describe('POST /v1/wallet/bitcoin/:blockchain/account per-account limit', () => 
     }
     await expect(account('account-a')).resolves.toEqual({
       status: 429,
-      body: { statusCode: 429, code: 'AccountRateLimited', message: 'AccountRateLimited' },
+      body: errorBody(429, 'AccountRateLimited'),
     });
     expect(chain.account).toHaveBeenCalledTimes(ACCOUNT_REQUESTS_PER_WINDOW);
     await expect(account('account-b')).resolves.toMatchObject({ status: 200 });

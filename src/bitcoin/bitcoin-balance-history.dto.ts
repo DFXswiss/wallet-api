@@ -28,6 +28,24 @@ export class BitcoinBalanceHistoryRequestDto {
   @ApiProperty({ enum: PRICE_HISTORY_PERIODS })
   @IsString()
   period: string;
+
+  @ApiPropertyOptional({
+    format: 'uuid',
+    description:
+      'An imported seed of the account (M-03 part B): the history of its descriptors only. Without it the history is of ' +
+      'the passkey wallet. Not together with `addresses` (400 `WalletSelectorInvalid`).',
+  })
+  @IsAbsentOr()
+  @IsString()
+  importId?: string;
+
+  @ApiPropertyOptional({
+    enum: ['wpkh', 'tr', 'sh-wpkh', 'pkh'],
+    description: 'With `importId`: only the descriptor of this script type.',
+  })
+  @IsAbsentOr()
+  @IsString()
+  scriptType?: string;
 }
 
 export class BitcoinBalancePointDto {
@@ -72,7 +90,8 @@ export class BitcoinBalanceHistoryResponseDto {
   complete: boolean;
 
   @ApiProperty({
-    description: 'When the sync service last wrote the price series of `currency` and `period` (ISO).',
+    description:
+      'Write time of the newest point of the price series of `currency` and `period` (ISO); a point filled from the source counts at its own time.',
   })
   pricesSyncedAt: string;
 

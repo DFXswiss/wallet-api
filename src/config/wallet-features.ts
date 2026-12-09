@@ -1,0 +1,92 @@
+import { WalletErrors } from '../common/wallet-error';
+import type { WalletEnvironment } from './environment';
+import { ENVIRONMENT_CONFIGS } from './environments';
+
+// The features of wallet-api that are deployed switched off until they are released, one boolean switch each:
+// - `assetList`: `GET /v1/wallet/assets`, the central registry of networks and assets (README.md, "Assets").
+// - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
+//   transaction of the wallet (README.md, "GET transactions/:txid/receipt").
+// - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
+//   (`/v1/wallet/dfx-link`, `/v1/wallet/history`; README.md, "DFX history"), and its sync jobs.
+// - `hardwareWallets`: the request field `bip32Derivation` of `POST /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32
+//   derivation for a hardware wallet (README.md, "Hardware wallets"); while off, `true` answers 403
+//   `WalletFeatureDisabled` before the service's other checks (BitcoinSendService.prepare).
+// - `passwordWallet`: the wallet seed of a passkey without PRF, stored as device-made ciphertext under a personal
+//   password (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password[/begin]`, `seedProtection` of
+//   `POST /v1/wallet/register/finish`, and `passphrase` key slots of imported seeds; README.md, "Password wallet").
+// - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history`, the pre-computed total value
+//   of the account and its history, and the sync job that computes them (README.md, "Portfolio").
+// - `ultra`: the DFX Ultra 2-of-3 multisig account, the routes `/v1/wallet/ultra/:blockchain/*` (README.md, "DFX
+//   Ultra").
+//
+// Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
+// stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
+// (WalletFeatureGuard).
+export const WALLET_FEATURES = [
+  'assetList',
+  'chainReceipts',
+  'dfxHistory',
+  'hardwareWallets',
+  'passwordWallet',
+  'portfolioHistory',
+  'ultra',
+] as const;
+
+export type WalletFeature = (typeof WALLET_FEATURES)[number];
+
+export type WalletFeatureSwitches = Readonly<Record<WalletFeature, boolean>>;
+
+export function isWalletFeature(value: unknown): value is WalletFeature {
+  return typeof value === 'string' && (WALLET_FEATURES as readonly string[]).includes(value);
+}
+
+// Checks one switch record: exactly the known features, each true or false. Anything else stops boot, so a missing or
+// mistyped value never falls back to a default.
+export function parseWalletFeatureSwitches(value: unknown, source: string): WalletFeatureSwitches {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${source}: walletFeatures must be an object`);
+  }
+  const record = value as Record<string, unknown>;
+  const unknownKeys = Object.keys(record).filter((key) => !isWalletFeature(key));
+  if (unknownKeys.length > 0) {
+    throw new Error(`${source}: unknown wallet features ${unknownKeys.join(', ')}`);
+  }
+  const switches = {} as Record<WalletFeature, boolean>;
+  for (const feature of WALLET_FEATURES) {
+    const flag = Object.hasOwn(record, feature) ? record[feature] : undefined;
+    if (flag !== true && flag !== false) {
+      throw new Error(`${source}: walletFeatures.${feature} must be true or false`);
+    }
+    switches[feature] = flag;
+  }
+  return Object.freeze(switches);
+}
+
+// The switches of one environment, checked.
+export function readWalletFeatures(environment: WalletEnvironment): WalletFeatureSwitches {
+  const config = Object.hasOwn(ENVIRONMENT_CONFIGS, environment) ? ENVIRONMENT_CONFIGS[environment] : undefined;
+  if (!config) {
+    throw new Error(`No environment configuration for ${environment}`);
+  }
+  return parseWalletFeatureSwitches(config.walletFeatures, `src/config/environments/${environment}.ts`);
+}
+
+// The feature switches of the running process, read once when the application starts (WalletConfigModule).
+export class WalletFeatures {
+  private readonly switches: WalletFeatureSwitches;
+
+  constructor(switches: WalletFeatureSwitches) {
+    this.switches = parseWalletFeatureSwitches(switches, 'WalletFeatures');
+  }
+
+  isEnabled(feature: WalletFeature): boolean {
+    return this.switches[feature] === true;
+  }
+
+  // Refuses a request of a feature that is off with 403 `WalletFeatureDisabled`.
+  assertEnabled(feature: WalletFeature): void {
+    if (!this.isEnabled(feature)) {
+      throw WalletErrors.walletFeatureDisabled();
+    }
+  }
+}

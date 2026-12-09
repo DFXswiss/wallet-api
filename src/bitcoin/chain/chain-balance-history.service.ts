@@ -16,7 +16,8 @@ import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
 import { decodeWalletAddresses } from '../bitcoin-network';
 import { syncState } from './chain-account';
 import { chainNetwork } from './chain-networks';
-import { ChainStore } from './chain.store';
+import { parseWalletSelector } from './wallet-selector';
+import { ChainStore, PASSKEY_WALLET } from './chain.store';
 
 /** The only network whose coins have a market value; every other one is valued with its price and flagged. */
 const MAINNET_BLOCKCHAIN = 'Bitcoin';
@@ -33,7 +34,10 @@ export type ChainBalanceHistory = {
    * false while a confirmed transaction has no block time yet.
    */
   complete: boolean;
-  /** When the sync service last wrote the price series (ISO), as `freshness.syncedAt` of `prices/btc/history`. */
+  /**
+   * Write time of the newest point of the price series (ISO; a point filled from the source counts at its own time), as
+   * `freshness.syncedAt` of `prices/btc/history`.
+   */
   pricesSyncedAt: string;
   /** True once the price series is older than its limit for the period; the points are still valued with it. */
   pricesStale: boolean;
@@ -62,20 +66,24 @@ export class ChainBalanceHistoryService {
   async balanceHistory(
     walletAccountId: string,
     blockchain: string,
-    request: { addresses?: unknown; currency: unknown; period: unknown },
+    request: { addresses?: unknown; currency: unknown; period: unknown; importId?: unknown; scriptType?: unknown },
     now: number = Date.now(),
   ): Promise<ChainBalanceHistory> {
     const network = chainNetwork(this.config.get<string>('ENVIRONMENT'), blockchain);
-    const given =
-      request.addresses === undefined || request.addresses === null
-        ? null
-        : decodeWalletAddresses(network, request.addresses).map((decoded) => decoded.address);
+    const wallet = parseWalletSelector(request);
+    const withAddresses = request.addresses !== undefined && request.addresses !== null;
+    if (withAddresses && wallet !== PASSKEY_WALLET) {
+      throw walletError(400, 'WalletSelectorInvalid');
+    }
+    const given = withAddresses
+      ? decodeWalletAddresses(network, request.addresses).map((decoded) => decoded.address)
+      : null;
     const currency = parseCurrency(request.currency);
     const period = parsePeriod(request.period);
-    if (
-      given &&
-      !(await this.store.requestAddresses(blockchain, walletAccountId, given, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT))
-    ) {
+    const fresh = given
+      ? await this.store.requestAddresses(blockchain, walletAccountId, given, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT)
+      : new Set<string>();
+    if (!fresh) {
       throw walletError(409, 'TooManyAddresses');
     }
 
@@ -85,18 +93,20 @@ export class ChainBalanceHistoryService {
       let addresses: string[];
       if (given) {
         addresses = given;
-      } else if ((await chain.countDescriptors(blockchain, walletAccountId)) === 0) {
+      } else if ((await chain.countDescriptors(blockchain, walletAccountId, wallet)) === 0) {
         throw walletError(404, 'DescriptorNotRegistered');
       } else {
-        addresses = await chain.descriptorAddresses(blockchain, walletAccountId);
+        addresses = await chain.descriptorAddresses(blockchain, walletAccountId, wallet);
       }
       const series = await new PriceStore(db).series(currency, period);
       if (!series) {
         throw walletError(503, 'PricesNotSynced');
       }
+      // As in `account`: an address not synced since the account first asked for it is answered as not synced.
+      const read = addresses.filter((address) => !fresh.has(address));
       const tip = await chain.tip(blockchain);
-      const rows = await chain.addresses(blockchain, addresses);
-      const nets = await chain.confirmedNets(blockchain, addresses);
+      const rows = await chain.addresses(blockchain, read);
+      const nets = await chain.confirmedNets(blockchain, read);
 
       const timed = nets.filter((row) => row.time !== null).map((row) => ({ time: row.time as number, net: row.net }));
       const confirmed = rows.reduce((sum, row) => sum + row.confirmedBalance, 0);

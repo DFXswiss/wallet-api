@@ -1,6 +1,18 @@
+import { sparkIdentityProofMessage } from '../../../src/spark/spark-identity-proof';
+import { SPARK_IDENTITY_PROOF_TITLE } from '../../../src/spark/spark-session';
 import {
   BREEZ_SIGNER_METHODS,
+  IDENTITY_KEY_REFUSAL,
+  IDENTITY_PROOF_REFUSAL,
   LOGIN_METHOD,
+  NOT_BYTES_REFUSAL,
+  NOT_PATH_REFUSAL,
+  NOT_PLAIN_REFUSAL,
+  plainSignerArgs,
+  digestPathRefusal,
+  isChildKeyPath,
+  signerBytes,
+  isIdentityProofMessage,
   SESSION_JOB,
   SPARK_SIGNER_METHODS,
   SignBridge,
@@ -11,6 +23,7 @@ import {
   SignTimeoutError,
   proxySigners,
 } from '../../../src/sync/spark/sign-bridge';
+import { decodeSparkValue } from '../../../src/sync/spark/spark-codec';
 import { RecordingDb } from '../support/fakes';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000a1';
@@ -166,9 +179,10 @@ describe('proxy signers', () => {
     return { bridge, signers, current };
   }
 
-  it('answers the identity from the session without asking the device, and says it is remote', async () => {
+  it('answers the identity from the session without asking the device, says it is remote and keeps the adaptor form of SDK 0.27', async () => {
     const { bridge, signers } = setup();
     expect((signers.spark.isRemote as () => boolean)()).toBe(true);
+    expect((signers.spark.supportsAdaptorV2 as () => boolean)()).toBe(false);
     await expect((signers.spark.getIdentityPublicKey as () => Promise<unknown>)()).resolves.toEqual({
       bytes: [...Buffer.from(IDENTITY, 'hex')],
     });
@@ -177,23 +191,61 @@ describe('proxy signers', () => {
 
   it('forwards every other Spark and Breez method to the device, labelled with the current job', async () => {
     const { bridge, signers, current } = setup();
+    // The methods that sign bytes with the identity key get bytes; the others take any arguments.
+    const argsOf = (method: string): unknown[] => {
+      if (method === 'signMessage') {
+        return [new Uint8Array([1, 2])];
+      }
+      if (['prepareStaticDepositClaim', 'startStaticDepositRefund', 'startWatchtowerExitRecovery'].includes(method)) {
+        return [{ index: 0, userStatement: [1, 2] }];
+      }
+      return ['a', 1];
+    };
     for (const method of SPARK_SIGNER_METHODS.filter(
       (name) => name !== 'getPublicKeyForLeaf' && name !== LOGIN_METHOD,
     )) {
-      await (signers.spark[method] as (...args: unknown[]) => Promise<unknown>)('a', 1);
-      expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, current.job, 'spark', method, ['a', 1]);
+      await (signers.spark[method] as (...args: unknown[]) => Promise<unknown>)(...argsOf(method));
+      expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, current.job, 'spark', method, argsOf(method));
     }
     current.job = { job: 'claim', jobRef: null };
+    // The digest signers need a child path (see below); the others take any arguments.
+    const breezArgs = ['m', "1220588449'/0'/0'/0/0"];
     for (const method of BREEZ_SIGNER_METHODS) {
-      await (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)('m');
-      expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'claim', jobRef: null }, 'breez', method, ['m']);
+      await (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)(...breezArgs);
+      expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'claim', jobRef: null }, 'breez', method, breezArgs);
     }
   });
 
   it('labels the operator login as the session, whatever job runs', async () => {
     const { bridge, signers } = setup();
-    await (signers.spark[LOGIN_METHOD] as (...args: unknown[]) => Promise<unknown>)('challenge');
-    expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, SESSION_JOB, 'spark', LOGIN_METHOD, ['challenge']);
+    const challenge = new Uint8Array([7, 7]);
+    await (signers.spark[LOGIN_METHOD] as (...args: unknown[]) => Promise<unknown>)(challenge);
+    expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, SESSION_JOB, 'spark', LOGIN_METHOD, [challenge]);
+  });
+
+  // Fail closed: the five methods that sign caller-chosen bytes with the identity key forward only bytes the proxy can
+  // check. An array-like object, for example, would pass a check for the title and be signed by the SDK signer.
+  it('refuses the bytes of an identity-key signature in any form it cannot check', async () => {
+    const { bridge, signers } = setup();
+    const proof = [...Buffer.from(`${SPARK_IDENTITY_PROOF_TITLE}\npurpose: session`)];
+    const arrayLike = { length: proof.length, ...Object.fromEntries(proof.map((byte, index) => [index, byte])) };
+    const unreadable = [arrayLike, 'text', [1, 256], [1.5], [-1], undefined, { 0: 1 }];
+    const direct = ['signMessage', LOGIN_METHOD];
+    const statements = ['prepareStaticDepositClaim', 'startStaticDepositRefund', 'startWatchtowerExitRecovery'];
+    for (const value of unreadable) {
+      for (const method of direct) {
+        const refusal = await refusalOf((signers.spark[method] as (arg: unknown) => Promise<unknown>)(value));
+        expect((refusal as SignRefusedError).code).toBe(NOT_BYTES_REFUSAL);
+      }
+      for (const method of statements) {
+        const request = { index: 0, userStatement: value };
+        const refusal = await refusalOf((signers.spark[method] as (arg: unknown) => Promise<unknown>)(request));
+        expect((refusal as SignRefusedError).code).toBe(NOT_BYTES_REFUSAL);
+      }
+    }
+    expect(bridge.call).not.toHaveBeenCalled();
+    expect(signerBytes(Buffer.from([1, 2]))).toEqual(Buffer.from([1, 2]));
+    expect(signerBytes(arrayLike)).toBeUndefined();
   });
 
   it('asks the device for a leaf key once and keeps it', async () => {
@@ -210,5 +262,531 @@ describe('proxy signers', () => {
       'getPublicKeyForLeaf',
       [{ id: 'leaf-2' }],
     );
+  });
+
+  // Domain separation: a sign request must never ask the device for wallet-api's identity proof, which would bind the
+  // device's identity to another account (docs/spark-spike.md, sections 6.2 and 9).
+  it("refuses a signMessage that carries the identity proof's title, without a sign request", async () => {
+    const { bridge, signers } = setup();
+    const signMessage = signers.spark.signMessage as (message: unknown) => Promise<unknown>;
+    const proof = sparkIdentityProofMessage({
+      purpose: 'session',
+      accountId: '00000000-0000-4000-8000-0000000000ff',
+      identityPublicKey: IDENTITY,
+      challenge: 'ab'.repeat(32),
+    });
+    for (const message of [
+      new TextEncoder().encode(proof),
+      [...Buffer.from(proof)],
+      new TextEncoder().encode(`prefix\n${SPARK_IDENTITY_PROOF_TITLE}`),
+    ]) {
+      const refusal = await signMessage(message).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(refusal).toBeInstanceOf(SignRefusedError);
+      expect((refusal as SignRefusedError).code).toBe(IDENTITY_PROOF_REFUSAL);
+    }
+    expect(bridge.call).not.toHaveBeenCalled();
+
+    // Any other message still goes to the device as before.
+    const other = new TextEncoder().encode('lightning address transfer');
+    await expect(signMessage(other)).resolves.toEqual({ bytes: [9] });
+    expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'receive', jobRef: 'r7' }, 'spark', 'signMessage', [
+      other,
+    ]);
+    expect(isIdentityProofMessage('DFX wallet: prove Spark identity')).toBe(false);
+  });
+
+  /** The refusal of `call`, or undefined when it resolved. */
+  const refusalOf = (call: Promise<unknown>) =>
+    call.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+  // An own `__proto__` key would become the prototype of the copy: the check would read an inherited userStatement
+  // that the sign request does not carry.
+  it('refuses a request with an own __proto__ key, without a sign request', async () => {
+    const { bridge, signers } = setup();
+    for (const method of ['prepareStaticDepositClaim', 'startStaticDepositRefund', 'startWatchtowerExitRecovery']) {
+      const request: unknown = JSON.parse('{"__proto__":{"userStatement":[1,2,3]},"index":0}');
+      const refusal = await refusalOf((signers.spark[method] as (value: unknown) => Promise<unknown>)(request));
+      expect(refusal).toBeInstanceOf(SignRefusedError);
+      expect((refusal as SignRefusedError).code).toBe(NOT_PLAIN_REFUSAL);
+    }
+    expect(bridge.call).not.toHaveBeenCalled();
+  });
+
+  // An array may own only its index elements and length: any other own property is refused, not left behind.
+  it('refuses an array that owns anything but its elements and length, and forwards plain arrays and bytes', async () => {
+    const { bridge, signers } = setup();
+    const bytes = () => [1, 2, 3];
+    const symbol = Symbol('extra');
+    const arrays: [string, () => unknown][] = [
+      ['an own __proto__', () => Object.defineProperty(bytes(), '__proto__', { value: [4], enumerable: true })],
+      ['a getter', () => Object.defineProperty(bytes(), 'extra', { get: () => [4], enumerable: true })],
+      ['an own map', () => Object.assign(bytes(), { map: () => [4] })],
+      ['an own toJSON', () => Object.assign(bytes(), { toJSON: () => [4] })],
+      ['a symbol key', () => Object.assign(bytes(), { [symbol]: 1 })],
+      ['a non-enumerable property', () => Object.defineProperty(bytes(), 'hidden', { value: 1 })],
+      [
+        'an index beyond its length',
+        () => Object.defineProperty(bytes(), '4294967295', { value: 1, enumerable: true }),
+      ],
+    ];
+    const statements = ['prepareStaticDepositClaim', 'startStaticDepositRefund', 'startWatchtowerExitRecovery'];
+    for (const [label, array] of arrays) {
+      for (const method of ['signMessage', LOGIN_METHOD]) {
+        const refusal = await refusalOf((signers.spark[method] as (value: unknown) => Promise<unknown>)(array()));
+        expect([label, method, (refusal as SignRefusedError).code]).toEqual([label, method, NOT_PLAIN_REFUSAL]);
+      }
+      for (const method of statements) {
+        const call = (signers.spark[method] as (value: unknown) => Promise<unknown>)({
+          index: 0,
+          userStatement: array(),
+        });
+        expect([label, method, ((await refusalOf(call)) as SignRefusedError).code]).toEqual([
+          label,
+          method,
+          NOT_PLAIN_REFUSAL,
+        ]);
+      }
+      // Also as a Breez signer argument and nested deeper.
+      const nested = await refusalOf(
+        (signers.breez.signEcdsa as (...args: unknown[]) => Promise<unknown>)({ bytes: array() }, "0'/1"),
+      );
+      expect([label, (nested as SignRefusedError).code]).toEqual([label, NOT_PLAIN_REFUSAL]);
+    }
+    expect(bridge.call).not.toHaveBeenCalled();
+
+    // The shapes the SDK sends still go to the device: plain number arrays, Uint8Array and Buffer, nested in requests,
+    // also a sparse array (a hole is copied as undefined).
+    const sparse: number[] = [1];
+    sparse[2] = 3;
+    const forwarded: [string, unknown[]][] = [
+      ['signMessage', [new Uint8Array([1, 2])]],
+      ['signMessage', [[1, 2]]],
+      [LOGIN_METHOD, [Buffer.from([7])]],
+      ['prepareStaticDepositClaim', [{ index: 0, userStatement: [1, 2] }]],
+      ['signFrost', [[{ message: new Uint8Array([1]), keyPackage: { ids: [1, 2] } }]]],
+      ['prepareTransfer', [{ leaves: [{ id: 'leaf-1' }], extra: sparse }]],
+    ];
+    for (const [method, args] of forwarded) {
+      await expect((signers.spark[method] as (...values: unknown[]) => Promise<unknown>)(...args)).resolves.toEqual({
+        bytes: [9],
+      });
+    }
+    expect(bridge.call).toHaveBeenCalledTimes(forwarded.length);
+    expect((bridge.call.mock.calls[5] as unknown[])[4]).toEqual([
+      { leaves: [{ id: 'leaf-1' }], extra: [1, undefined, 3] },
+    ]);
+    await expect(
+      (signers.breez.signEcdsa as (...args: unknown[]) => Promise<unknown>)({ bytes: [1, 2] }, "1220588449'/0'/0'/0/0"),
+    ).resolves.toEqual({ bytes: [9] });
+  });
+
+  // The proxy checked the caller's objects once, and the bridge encoded the same objects again for the sign request
+  // (`value.map`, `Object.entries`, `JSON.stringify`). An object that answers the second read differently passed the
+  // check as harmless bytes and put the proof text into the request, which the device's signer then signed.
+  it('checks and forwards one plain copy of the arguments, so no sign request carries the proof title', async () => {
+    const stored: string[] = [];
+    const store = {
+      // As the real store: the request is written with JSON.stringify.
+      insert: jest.fn(async (...insertArgs: unknown[]) => {
+        stored.push(JSON.stringify(insertArgs[4]));
+        return 'id-1';
+      }),
+      read: jest.fn(async () => ({ status: 'answered', answer: { bytes: [9] }, refusal_code: null })),
+    };
+    const bridge = new SignBridge(store as unknown as SignRequestStore, {
+      signTimeoutMs: 1000,
+      loginSignTimeoutMs: 1000,
+    });
+    const signers = proxySigners(bridge, ACCOUNT, IDENTITY, () => ({ job: 'receive', jobRef: 'r7' }));
+    const proof = [
+      ...Buffer.from(
+        sparkIdentityProofMessage({
+          purpose: 'session',
+          accountId: '00000000-0000-4000-8000-0000000000ff',
+          identityPublicKey: IDENTITY,
+          challenge: '12'.repeat(32),
+        }),
+      ),
+    ];
+    const benign = proof.map(() => 0x61);
+    class FlippingArray extends Array<number> {
+      override map<U>(fn: (value: number, index: number, array: number[]) => U): U[] {
+        return proof.map(fn);
+      }
+    }
+    const flipOnSecondRead = () => {
+      let reads = 0;
+      return () => (reads++ === 0 ? benign : proof);
+    };
+    // The bytes: [shape, refused (not-plain) or neutralised (forwarded with the bytes at its indices)].
+    const bytesShapes: [string, () => unknown, boolean][] = [
+      [
+        'an array with its own map',
+        () => Object.assign([...benign], { map: (fn: (byte: number) => unknown) => proof.map(fn) }),
+        true,
+      ],
+      // The subclass owns only its indices and length; its map stays on the prototype and is not copied.
+      ['an Array subclass overriding map', () => FlippingArray.from(benign), false],
+      ['an array with toJSON', () => Object.assign([...benign], { toJSON: () => proof }), true],
+      [
+        'a Proxy array',
+        () =>
+          new Proxy([...benign], {
+            get: (target, key, receiver) =>
+              key === 'map' ? (fn: (byte: number) => unknown) => proof.map(fn) : Reflect.get(target, key, receiver),
+          }),
+        true,
+      ],
+      [
+        'an array with a getter',
+        () => {
+          const flip = flipOnSecondRead();
+          return Object.defineProperty([...benign], 0, { get: () => flip()[0], enumerable: true });
+        },
+        true,
+      ],
+    ];
+    // The request of the three userStatement methods.
+    const requestShapes: [string, () => unknown][] = [
+      [
+        'a userStatement getter',
+        () => {
+          const flip = flipOnSecondRead();
+          return {
+            index: 0,
+            get userStatement() {
+              return flip();
+            },
+          };
+        },
+      ],
+      [
+        'a request with toJSON',
+        () => ({ index: 0, userStatement: benign, toJSON: () => ({ index: 0, userStatement: proof }) }),
+      ],
+      [
+        'a Proxy request',
+        () => {
+          const flip = flipOnSecondRead();
+          return new Proxy(
+            { index: 0, userStatement: benign },
+            { get: (target, key, receiver) => (key === 'userStatement' ? flip() : Reflect.get(target, key, receiver)) },
+          );
+        },
+      ],
+    ];
+    const direct = ['signMessage', LOGIN_METHOD];
+    const statements = ['prepareStaticDepositClaim', 'startStaticDepositRefund', 'startWatchtowerExitRecovery'];
+    const outcomes: string[] = [];
+    const attempt = async (label: string, method: string, arg: unknown, refused: boolean) => {
+      const before = stored.length;
+      const refusal = await refusalOf((signers.spark[method] as (value: unknown) => Promise<unknown>)(arg));
+      if (refused) {
+        expect((refusal as SignRefusedError).code).toBe(NOT_PLAIN_REFUSAL);
+        expect(stored).toHaveLength(before);
+      } else {
+        expect(refusal).toBeUndefined();
+        // Neutralised: the request carries the bytes at the indices, which the proxy checked.
+        const [args] = Object.values(decodeSparkValue(JSON.parse(stored[stored.length - 1])) as object) as unknown[][];
+        const bytes =
+          method === 'signMessage' || method === LOGIN_METHOD
+            ? args[0]
+            : (args[0] as { userStatement: unknown }).userStatement;
+        expect([...(bytes as Iterable<number>)]).toEqual(benign);
+      }
+      outcomes.push(`${method}: ${label}`);
+    };
+    for (const [label, shape, refused] of bytesShapes) {
+      for (const method of direct) {
+        await attempt(label, method, shape(), refused);
+      }
+      for (const method of statements) {
+        await attempt(label, method, { index: 0, userStatement: shape() }, refused);
+      }
+    }
+    for (const [label, shape] of requestShapes) {
+      for (const method of statements) {
+        await attempt(label, method, shape(), true);
+      }
+    }
+    expect(outcomes).toHaveLength(bytesShapes.length * 5 + requestShapes.length * 3);
+    // No sign request carries the proof title, in any form.
+    const carriesTitle = (value: unknown): boolean => {
+      if (value instanceof Uint8Array) {
+        return Buffer.from(value).toString('utf8').includes(SPARK_IDENTITY_PROOF_TITLE);
+      }
+      if (Array.isArray(value)) {
+        const isBytes = value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255);
+        return (
+          (isBytes &&
+            Buffer.from(value as number[])
+              .toString('utf8')
+              .includes(SPARK_IDENTITY_PROOF_TITLE)) ||
+          value.some(carriesTitle)
+        );
+      }
+      if (typeof value === 'string') {
+        return value.includes(SPARK_IDENTITY_PROOF_TITLE);
+      }
+      return value !== null && typeof value === 'object' && Object.values(value).some(carriesTitle);
+    };
+    expect(stored.length).toBeGreaterThan(0);
+    expect(stored.filter((request) => carriesTitle(decodeSparkValue(JSON.parse(request))))).toEqual([]);
+  });
+
+  it('copies signer arguments as plain data, read once, and refuses what is no plain data', () => {
+    const notPlain = (value: unknown) => {
+      try {
+        plainSignerArgs([value]);
+      } catch (error) {
+        return (error as SignRefusedError).code;
+      }
+      return undefined;
+    };
+    const cycle: Record<string, unknown> = {};
+    cycle.self = cycle;
+    const setterOnly = Object.defineProperty({}, 'x', { set: () => undefined, enumerable: true });
+    for (const value of [
+      () => undefined,
+      Symbol('s'),
+      new Proxy({}, {}),
+      cycle,
+      setterOnly,
+      new Date(0),
+      new Map(),
+      new String('m'),
+      // An own `__proto__` key, as JSON.parse makes one: at the top, at depth, with bytes as its value.
+      JSON.parse('{"__proto__":{"a":1}}'),
+      { request: { nested: JSON.parse('{"index":0,"__proto__":{"userStatement":[1]}}') } },
+      Object.defineProperty({}, '__proto__', { value: new Uint8Array([1]), enumerable: true }),
+      [JSON.parse('{"__proto__":null}')],
+    ]) {
+      expect(notPlain(value)).toBe(NOT_PLAIN_REFUSAL);
+    }
+    // Plain data is copied: bytes as a fresh Uint8Array, holes as undefined, non-enumerable properties left out.
+    const buffer = Buffer.from([1, 2]);
+    const nullPrototype = Object.assign(Object.create(null) as Record<string, unknown>, { a: 1 });
+    const hidden = Object.defineProperty({ b: 2 }, 'c', { value: 3, enumerable: false });
+    const holey: number[] = [1];
+    holey[2] = 3;
+    const [bytes, holes, plain, rest] = plainSignerArgs([
+      buffer,
+      holey,
+      nullPrototype,
+      { hidden, n: 7n, s: 'x', t: true, z: null },
+    ]);
+    expect(bytes).toEqual(new Uint8Array([1, 2]));
+    expect(bytes).not.toBe(buffer);
+    expect(Buffer.isBuffer(bytes)).toBe(false);
+    expect(holes).toEqual([1, undefined, 3]);
+    expect(Object.prototype.hasOwnProperty.call(holes, 1)).toBe(true);
+    expect(plain).toEqual({ a: 1 });
+    expect(Object.getPrototypeOf(plain)).toBe(Object.prototype);
+    expect(rest).toEqual({ hidden: { b: 2 }, n: 7n, s: 'x', t: true, z: null });
+  });
+
+  // signAuthenticationChallenge and prepareStaticDepositClaim sign their bytes with the identity key, ECDSA over
+  // SHA-256, like signMessage (SDK 0.28.3, SparkSignerAdapter): either would yield a valid proof.
+  it("refuses a signAuthenticationChallenge or prepareStaticDepositClaim that carries the identity proof's title", async () => {
+    const { bridge, signers } = setup();
+    const proof = new TextEncoder().encode(
+      sparkIdentityProofMessage({
+        purpose: 'address',
+        accountId: '00000000-0000-4000-8000-0000000000ff',
+        identityPublicKey: IDENTITY,
+        challenge: 'cd'.repeat(32),
+      }),
+    );
+    const login = signers.spark[LOGIN_METHOD] as (challenge: unknown) => Promise<unknown>;
+    const claim = signers.spark.prepareStaticDepositClaim as (request: unknown) => Promise<unknown>;
+    for (const refused of [
+      login(proof),
+      login([...proof]),
+      claim({ index: 0, userStatement: proof }),
+      claim({ index: 0, userStatement: [...proof] }),
+    ]) {
+      const refusal = await refusalOf(refused);
+      expect(refusal).toBeInstanceOf(SignRefusedError);
+      expect((refusal as SignRefusedError).code).toBe(IDENTITY_PROOF_REFUSAL);
+    }
+    expect(bridge.call).not.toHaveBeenCalled();
+
+    // An operator challenge and a statement without the title still go to the device.
+    const challenge = new Uint8Array([1, 2, 3]);
+    await expect(login(challenge)).resolves.toEqual({ bytes: [9] });
+    expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, SESSION_JOB, 'spark', LOGIN_METHOD, [challenge]);
+    const statement = { index: 1, userStatement: new TextEncoder().encode('claim deposit') };
+    await expect(claim(statement)).resolves.toEqual({ bytes: [9] });
+    expect(bridge.call).toHaveBeenLastCalledWith(
+      ACCOUNT,
+      { job: 'receive', jobRef: 'r7' },
+      'spark',
+      'prepareStaticDepositClaim',
+      [statement],
+    );
+  });
+
+  // startStaticDepositRefund and startWatchtowerExitRecovery sign their userStatement with the identity key, ECDSA over
+  // SHA-256, in start_commit_first (SDK 0.28.3, SparkSignerAdapter): either would yield a valid proof.
+  it.each(['startStaticDepositRefund', 'startWatchtowerExitRecovery'])(
+    "refuses a %s whose user statement carries the identity proof's title",
+    async (method) => {
+      const { bridge, signers } = setup();
+      const proof = new TextEncoder().encode(
+        sparkIdentityProofMessage({
+          purpose: 'session',
+          accountId: '00000000-0000-4000-8000-0000000000ff',
+          identityPublicKey: IDENTITY,
+          challenge: 'ef'.repeat(32),
+        }),
+      );
+      const start = signers.spark[method] as (request: unknown) => Promise<unknown>;
+      for (const userStatement of [proof, [...proof]]) {
+        const refusal = await refusalOf(start({ index: 0, leafId: { id: 'leaf-1' }, userStatement }));
+        expect(refusal).toBeInstanceOf(SignRefusedError);
+        expect((refusal as SignRefusedError).code).toBe(IDENTITY_PROOF_REFUSAL);
+      }
+      expect(bridge.call).not.toHaveBeenCalled();
+      // A statement without the title still goes to the device.
+      const request = { index: 2, leafId: { id: 'leaf-2' }, userStatement: new TextEncoder().encode('refund') };
+      await expect(start(request)).resolves.toEqual({ bytes: [9] });
+      expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'receive', jobRef: 'r7' }, 'spark', method, [
+        request,
+      ]);
+    },
+  );
+
+  // The root of the Breez signer is the Spark identity key (SDK 0.28.3, identity_master_key): signEcdsa on the root
+  // with the SHA-256 of a proof message would yield a valid proof. `bitcoin` 0.32 reads '', 'm' and 'm/' as the root
+  // (and writes the root as ''), and a signer may read a path that is no string (an empty array or bytes) as the root
+  // too.
+  const DIGEST_METHODS = ['signEcdsa', 'signEcdsaRecoverable', 'signHashSchnorr'];
+  const digest = { bytes: [...Buffer.alloc(32, 7)] };
+
+  it('refuses a Breez signer request that signs a digest on the root as the identity key', async () => {
+    const { bridge, signers } = setup();
+    for (const method of DIGEST_METHODS) {
+      for (const path of ['', 'm', 'm/']) {
+        const refusal = await refusalOf(
+          (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)(digest, path),
+        );
+        expect(refusal).toBeInstanceOf(SignRefusedError);
+        expect((refusal as SignRefusedError).code).toBe(IDENTITY_KEY_REFUSAL);
+      }
+    }
+    expect(bridge.call).not.toHaveBeenCalled();
+  });
+
+  it('refuses a digest signer on every path that is no strict child path string (fail closed)', async () => {
+    const { bridge, signers } = setup();
+    const notPaths: unknown[] = [
+      // Plain values that are no string, which a signer may read as the root (a `String` object is no plain data and
+      // refused before, as `not-plain`).
+      [],
+      { length: 0 },
+      new Uint8Array(0),
+      Buffer.alloc(0),
+      [0x80000000],
+      undefined,
+      null,
+      0,
+      // Root spellings and odd strings.
+      'M',
+      ' m ',
+      'm//',
+      "m/0'/",
+      String.fromCharCode(0xfeff) + "m/0'",
+      "m/0' ",
+      " m/0'",
+      "m/0'\n",
+      'm/ 0',
+      "M/0'",
+      "/0'",
+      "0'/",
+      "0'//1",
+      "m0'",
+      "mm/0'",
+      ' 0',
+      '01',
+      '+1',
+      '2147483648',
+      "2147483648'",
+      "1220588449'/0'/0'/0/0 ",
+      'm/+1',
+      'm/01',
+      'm/-1',
+      'm/0x1',
+      "m/0''",
+      'm/0H',
+      'm/2147483648',
+      "m/2147483648'",
+      'm/99999999999',
+      'm\\0',
+    ];
+    for (const method of DIGEST_METHODS) {
+      for (const path of notPaths) {
+        const refusal = await refusalOf(
+          (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)(digest, path),
+        );
+        expect(refusal).toBeInstanceOf(SignRefusedError);
+        expect((refusal as SignRefusedError).code).toBe(NOT_PATH_REFUSAL);
+      }
+    }
+    expect(bridge.call).not.toHaveBeenCalled();
+    expect(digestPathRefusal(undefined)).toBe(NOT_PATH_REFUSAL);
+    expect(isChildKeyPath('m')).toBe(false);
+  });
+
+  it("forwards the SDK's child paths, and the methods that sign no digest, to the device", async () => {
+    const { bridge, signers } = setup();
+    // SDK 0.28.3 hands its signer `derivation_path_to_string(path)` = `path.to_string()`, and `bitcoin` 0.32.8 writes a
+    // DerivationPath without `m/` (checked by printing these paths with bitcoin 0.32.8): real-time sync signing and
+    // encryption (rtsync.rs), the Nostr salt (passkey/derivation.rs), the Boltz secrets (storage_adapter.rs) and an
+    // LNURL-auth path (lnurl/auth.rs: 138' and four child numbers from an HMAC; here 0x12345678, 0x80000001, 7 and
+    // 0x7fffffff). The same paths with `m/`, which DerivationPath parses as well, the `h` marker and the largest index in
+    // both forms are forwarded too.
+    const sdkPaths = [
+      "1220588449'/0'/0'/0/0",
+      "1220588449'/1'/0'/0/0",
+      "1220588449'/1'/1'/0/0",
+      "1782705014'/0'/0'/0/0",
+      "1782705014'/1'/0'/0/0",
+      "1782705014'/1'/1'/0/0",
+      "44'/1237'/55'/0/0",
+      "1112493140'/0'/0'/0/0",
+      "138'/305419896/1'/7/2147483647",
+    ];
+    const children = [
+      ...sdkPaths,
+      ...sdkPaths.map((path) => `m/${path}`),
+      '0',
+      "0'/1",
+      '0h/1h',
+      'm/0h/1h',
+      '2147483647',
+      "2147483647'",
+      'm/2147483647',
+      "m/2147483647'",
+    ];
+    for (const method of DIGEST_METHODS) {
+      for (const child of children) {
+        expect(digestPathRefusal(child)).toBeUndefined();
+        await (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)(digest, child);
+        expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'receive', jobRef: 'r7' }, 'breez', method, [
+          digest,
+          child,
+        ]);
+      }
+    }
+    for (const method of ['derivePublicKey', 'hmacSha256']) {
+      await (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)('m');
+      expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'receive', jobRef: 'r7' }, 'breez', method, ['m']);
+    }
   });
 });

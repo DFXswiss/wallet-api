@@ -1,0 +1,111 @@
+# Payment life cycle
+
+wallet-api owns the life cycle of a passkey wallet payment: it stores every prepared, signed and submitted payment
+with its status, and that status is the single source of truth for whether a payment of a wallet is unresolved. The
+client shows what this service returns and keeps no payment state of its own.
+
+## States
+
+```text
+prepare ──> prepared ──submit──> queued ──node takes it──> broadcast ──block──> confirmed
+               │                   │  │                       │  ^                 │
+               │ 10 min, cancel,   │  │ 24 h without          │  └──── reorg ──────┘
+               │ PaymentNotSubmitted v the node              v rebroadcast refused
+               v                   │ failed                rejected
+            expired                │
+               │ 24 h              v
+               v               rejected
+           deleted (404)
+```
+
+- `prepared`: `POST prepare` stored the payment (`bitcoin_prepared_payment`) and reserved its inputs for 10 minutes.
+- `expired`: it was not submitted within 10 minutes, or a submit by its prepare id alone answered 409
+  `PaymentNotSubmitted` and ended it (see "Lost answers"), or it was cancelled (`POST prepare/:prepareId/cancel`), or
+  its imported seed was deleted. Its inputs are free again. A submit answers 410
+  `PrepareExpired` for 24 hours, then the row is deleted and a submit answers 404 `PrepareNotFound`. Nothing was sent.
+- `queued`: `POST submit` stored the signed transaction in the outbox (`btc_outgoing_transaction`); the broadcaster of
+  the sync service has not had it accepted by the node yet. This is the **unresolved** payment.
+- `broadcast`: the node accepted it. `confirmed`: it is in a block (back to `broadcast` after a reorg).
+- `rejected`: the node refused it (for example because its inputs were spent elsewhere). `failed`: the node did not
+  accept it within 24 hours. Both free its inputs; nothing was sent. Should the chain sync still see the transaction,
+  the status follows the chain (`broadcast`, `confirmed`).
+
+`prepared` and `expired` come from the prepare row; every later status is the outbox row's `status`, moved only by
+the sync service from what the node and the chain show. A submitted prepare is never deleted, so its outbox row keeps
+its `prepare_id` and its outcome can be read by the prepare id at any time (for a DFX Ultra payment through the Ultra
+routes, see "Lost answers").
+
+## Unresolved payments
+
+Only wallet-api broadcasts, so a payment wallet-api never received cannot be on chain, and every status but `queued`
+is known to the service. While an account has a `queued` payment on a blockchain:
+
+- `POST prepare` answers 409 `PaymentUnresolved` with the queued payment's `prepareId` (and `Retry-After: 5`); the bank
+  sale of the app prepares through the same route.
+- `POST submit` of another prepared payment answers the same. A repeat submit of the queued payment itself answers its
+  status.
+- `POST account` names it in `unresolvedPayment`, and so does `POST /v1/wallet/ultra/:blockchain/account`.
+
+The queued payment may belong to any wallet of the account: the passkey wallet, an imported seed or a DFX Ultra account,
+whose `prepare` and `submit` (`/v1/wallet/ultra/:blockchain/`) refuse the same way. The refusal is
+account-wide on purpose: it is decided before the selected inputs say which wallet a payment spends from, and it can
+only refuse too much, never too little. So `unresolvedPayment` is the same in the view of every wallet of the account,
+while `outgoing` lists the payments of the wallet the view answers.
+
+Both checks run under the spend lock of the blockchain, which every submit holds while it queues, so two requests can
+never both pass. Once the node accepted the payment, a further payment is a legitimate second payment and is not
+refused.
+
+Revoking a passkey and signing in with another passkey are not refused while a payment is queued: the outbox row holds
+the signed transaction and belongs to the wallet account, not to a session or a passkey, and the broadcaster needs no
+key to send it. Revoking a passkey ends the account's sessions (401 `SessionInvalid`), and the payment still goes
+out unchanged: the sync service moves it to `broadcast` and on. Today `register/finish` creates one wallet account per
+passkey, so signing in with another passkey reaches another account, whose payments neither see nor wait for this
+one. Should an account hold several passkeys, a login with another of them is a new session of the same account and
+reads the payment in `unresolvedPayment`.
+
+## Lost answers
+
+A client that still holds the signed transaction submits it again: the same signed transaction is never sent twice,
+because the outbox holds one row per prepared payment. A client that lost it (a reload, a new login) submits the
+prepare id alone (`{ "prepareId": … }` without `transactionHex` and `psbt`): the answer is the stored outcome
+(200 `broadcast`/`confirmed`, 202 `queued`, 422 `BroadcastRejected`, 502 `BroadcastFailed`), or 409
+`PaymentNotSubmitted` when wallet-api never received the signed transaction, 410 `PrepareExpired`, or 404
+`PrepareNotFound`.
+
+This holds for the passkey wallet and the imported seeds. `POST /v1/wallet/bitcoin/:blockchain/submit` does not find a
+DFX Ultra payment: its prepare id answers 404 `PrepareNotFound` there whether it was sent or not, so a 404 of that
+route says nothing about an Ultra payment. The status of an Ultra payment is in `outgoing` (a final one for 7 days)
+and `unresolvedPayment` of `POST /v1/wallet/ultra/:blockchain/account`; a client that still holds the complete PSBT submits it again to the Ultra
+`submit`, which answers the queued row's status.
+
+409 `PaymentNotSubmitted` stays true: a signed submit of the same payment may still be on its way, so the answer is
+given under the spend lock and ends the prepared payment (`expires_at` = now). A signed submit that arrives later
+answers 410 `PrepareExpired` and sends nothing, and the payment's inputs are free for the next payment. Had the signed
+submit been queued first, the answer is its status instead.
+
+A submit of a payment that is not queued yet waits for the spend lock of its blockchain, which the prepares and submits
+of every account share. So that one account cannot ask for that lock without a bound (for example by submitting the id
+of an expired prepared payment again and again), `POST submit` has a budget of 30 requests per account and minute in
+each running instance; beyond it the answer is 429 `SubmitRateLimited` before any database read, and nothing is
+queued. A client sends a few submits per payment, so a person does not reach it.
+
+## Refusals
+
+The codes these routes raise themselves are in a catalog (`src/common/wallet-error-catalog.ts`). A catalogued code
+answers `{ statusCode, code, message, userMessage, retryable }` on every route that raises it: `message` stays the
+code (released clients compare it), `userMessage` is a sentence meant for the user, and `retryable` says whether the
+same request can succeed when it is sent again (with `Retry-After` where the wait is known). The client shows
+`userMessage`, offers a retry only when `retryable` is true, and never shows a code. Codes of every route that the
+catalog does not hold (`BadRequest`, `PayloadTooLarge`, `SessionRequired`, `SessionInvalid`, `WalletFamilyDisabled`,
+`WalletFeatureDisabled`) answer without `userMessage` and `retryable`; `POST prepare` answers `WalletFeatureDisabled`
+for `bip32Derivation: true` while the feature `hardwareWallets` is off. `POST prepare/:prepareId/cancel` answers its codes the same way:
+`PrepareNotFound`, and `PrepareAlreadySubmitted` for a payment that was submitted and is never released.
+
+## Receive addresses
+
+`POST account` with `receiveAddresses` (the device's BIP-84 receive addresses from index 0) runs the gap-limit scan
+the device ran: the service watches only the addresses up to 5 unused ones after the last used one the account sees,
+answers their account, and names `receiveIndex`, `receiveAddress` and `receiveAddressReused`. Addresses beyond that
+window are not stored, not watched and not counted, so the sync service watches as many addresses as before; the
+service never receives an account key and cannot derive further addresses.
