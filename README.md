@@ -45,9 +45,11 @@ service contacts the LNURL servers (until step 7b of the plan they are switched 
 Wallet API is the public, non-custodial wallet HTTP API. It stores passkey credentials, one-time WebAuthn challenges,
 wallet addresses, diagnostics, prepared Bitcoin payments (unsigned PSBT, inputs with their wallet addresses,
 outputs, amount, fee, txid), imported seeds encrypted on the device (ciphertexts and wrapped keys only, section
-"Imported seeds"), and the wallet seed of a passkey without PRF, encrypted on the device under the user's password
-(section "Password wallet"), in a Postgres database owned by this service. With imported seeds one wallet account holds
-the descriptors and addresses of several seeds, kept apart per import. A wallet session issued by this API is a session
+"Imported seeds"), the wallet seed of a passkey without PRF, encrypted on the device under the user's password
+(section "Password wallet"), and the wallets of section "Wallets" (private keys encrypted on the device with their
+public keys and addresses, and watch-only wallets of addresses or extended public keys), in a Postgres database owned by
+this service. With imported seeds and these wallets one wallet account holds the descriptors and addresses of several
+wallets, kept apart per wallet. A wallet session issued by this API is a session
 for Wallet API only; it is not a customer session or a token for any other service.
 
 The seed and the passkey private key never reach this process in plaintext. Registration stores the COSE public key,
@@ -682,11 +684,13 @@ the window syncs or a used address at its end needs a wider window on the next r
 Duplicate addresses (also the same
 bech32 address in upper and lower case) are merged. Given addresses the sync service does not watch yet are added
 for it. An address the wallet account asks for the first time (or again after its request expired: 30 days after
-its last request, 180 for an address with transactions) is answered as `syncing` with no balance, whether or not
+its last request, 180 for an address with transactions; the request of a fixed address that a wallet of section
+"Wallets" holds never expires while the wallet holds it) is answered as `syncing` with no balance, whether or not
 the service already watches it for someone else, until the sync service has synced it after that first request (one
 pass, normally within seconds); a client shows `syncing` and asks again. A wallet account may have at most 1000 such
 addresses per blockchain requested within the last 30 days (counted from each address's last request by this account,
-whoever else watches it; the addresses of its own registered descriptors are not counted); new ones beyond answer 409
+whoever else watches it; the kept requests of the fixed addresses its wallets of section "Wallets" hold count for as
+long as a wallet holds them; the addresses of its own registered descriptors are not counted); new ones beyond answer 409
 `TooManyAddresses` and are not added. The same answer comes when the new addresses would take the requests of all
 accounts of the blockchain waiting for their first sync (made within 24 hours, `syncing` to their account) over 1000,
 and one of them is this wallet account's; a wallet account with no address `syncing` is not refused for it, and
@@ -698,7 +702,7 @@ comes first: since its request, or since its last address was read if that was l
 address on probation that never failed waits, from the first round of the sync service that starts after it is due,
 after the addresses of registered descriptors and older addresses without a request, for at most one address of each
 account that waited before it, also when many accounts asked for many addresses earlier. A round already underway
-first finishes the up to 20 addresses it took at its start, possibly several of one account. An address the wallet no longer asks for leaves the count after 30 days; the sync
+first finishes the up to 20 addresses it took at its start, possibly several of one account. An address the wallet no longer asks for leaves the count after 30 days, unless a wallet of section "Wallets" holds it; the sync
 service stops watching an address without descriptor that no account asked for within 30 days if it never had any
 transaction, and within 180 days if it had (so a wallet that comes back within half a year finds its balance at once;
 one that comes back later sees its addresses as `syncing` for one pass). An address without
@@ -726,8 +730,9 @@ read-only snapshot of the database, so balances, outputs, history, and tip are o
   the newest `historyLimit` transactions of the addresses are read. `historyComplete` is `false` when older
   transactions exist.
 - `outgoing[]`: the submitted transactions of this blockchain (from the database) of the wallet the view answers
-  (with `importId` those of that imported seed, otherwise those of the passkey wallet; the wallet is recorded when the
-  transaction is queued and stays when the import is deleted once its payments are final),
+  (with `importId` those of that imported seed or private-key wallet, none for a watch-only wallet, otherwise those of
+  the passkey wallet; the wallet is recorded when the transaction is queued and stays when the import or the
+  private-key wallet is deleted once its payments are final),
   those not final yet and those that became final in the last 7 days, newest first, at most 50: `{ txid, prepareId, status, amount,
 fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, reason }`. `status` is `queued` (the
   sync service has not sent it yet), `broadcast` (the node took it), `confirmed` (in a block; back to `broadcast` if a
@@ -736,7 +741,8 @@ fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, re
   `broadcast` transaction as pending until `history` has it: its inputs are reserved, and prepare does not spend them.
 - `unresolvedPayment`: the account's oldest `queued` transaction of this blockchain, in the shape of `outgoing[]`, or
   null. While there is one, `prepare` (and `submit` of another prepared payment) answers 409 `PaymentUnresolved`. It may
-  belong to any wallet of the account (the passkey wallet, an imported seed or a DFX Ultra account): the refusal is
+  belong to any wallet of the account (the passkey wallet, an imported seed, a private-key wallet or a DFX Ultra
+  account): the refusal is
   account-wide, so the
   view of every wallet names it, while `outgoing` lists the payments of the wallet the view answers.
 
@@ -751,10 +757,11 @@ Errors:
 - 400 `WalletSelectorInvalid`: `scriptType` without `importId` or not one of the four types, or `importId` together
   with `addresses` or `receiveAddresses`.
 - 404 `DescriptorNotRegistered`: no `addresses`, no `receiveAddresses` and no registered descriptor of the wallet (also
-  for an `importId` that is not the account's).
+  for an `importId` that is not the account's), or, for a wallet of section "Wallets", no fixed address of it on the
+  blockchain or of the `scriptType`.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 409 `TooManyAddresses`: the addresses new to the wallet account would take it over 1000 addresses of the
-  blockchain it requested within the last 30 days, or would take the requests of all accounts waiting for their first
+  blockchain it requested within the last 30 days (the kept requests of fixed wallet addresses included), or would take the requests of all accounts waiting for their first
   sync over 1000 and one of them is the wallet account's (ask again once its addresses stopped `syncing`, or 24 hours after their request at the latest).
 - 429 `AccountRateLimited`: the account sent 60 requests in the last minute to this instance. Every request that
   passes the session check and the JSON type check uses this budget (a sliding window kept in the memory of each
@@ -1149,8 +1156,8 @@ While the account has a `queued` payment of this blockchain other than this one,
 Unsubmitted prepared payments are deleted once they expired more than 24 hours ago. The delete runs in every prepare
 and once an hour in each running instance, so such a payment is gone at the latest about 25 hours after it expired even
 without further requests; after that, its `prepareId` answers 404 `PrepareNotFound`. A submitted prepared payment is
-kept, so its outcome is answered by its `prepareId` at any time. This holds for the passkey wallet and the imported
-seeds: a DFX Ultra prepared payment is not found here (404 `PrepareNotFound`, also when it was sent); its status is in
+kept, so its outcome is answered by its `prepareId` at any time. This holds for the passkey wallet, the imported
+seeds, and the private-key wallets of section "Wallets": a DFX Ultra prepared payment is not found here (404 `PrepareNotFound`, also when it was sent); its status is in
 `outgoing` and `unresolvedPayment` of `POST /v1/wallet/ultra/:blockchain/account`, or in the answer of a repeated
 Ultra `submit` with its PSBT (section "DFX Ultra").
 
@@ -1342,7 +1349,9 @@ belong to the feature `portfolioHistory` (section "Features"): while it is off t
 
 What is covered today: BTC on every Bitcoin blockchain on which the account registered a descriptor or asked for an
 address (`account`, `balance-history`, `prepare`): the addresses of its descriptors (without the addresses another
-account owns, as in `account`) and the addresses it asked for that have not expired, each address once. A transaction
+account owns, as in `account`) and the addresses it asked for whose request has not lapsed (`requestLapsed`: expired,
+and no wallet of section "Wallets" of the account holds the address; a fixed wallet address counts for as long as a
+wallet holds it), each address once. A transaction
 between two of these addresses counts once, with its fee. The descriptors of the account's DFX Ultra accounts (section
 "DFX Ultra") count like every other descriptor, although the Bitcoin routes leave them out. Each asset of each source is one holding (`assetId`, the key
 of the asset registry, and `source`, `chain` today); a further asset or source adds holdings, never a second count of
@@ -1631,9 +1640,10 @@ checks run in this order: session (401), the plaintext-secret check (400 `Plaint
 descriptor, descriptors: [{ descriptorId, blockchain, descriptor, scriptType, scannedAt }], addresses: [{ blockchain,
 address, scriptType, descriptor, chain, index, syncing }], secret }`.
   - `spendableScriptTypes` is `["wpkh"]` where `POST prepare` can spend the wallet's coins (the device signs P2WPKH
-    inputs only), else empty. `readOnlyReason` is null when every coin can be spent, `WatchOnly` for `xpub` and
-    `address`, and `ScriptTypeNotSpendable` when the wallet holds coins of other script types, which are shown and not
-    spent (the device moves them with another wallet until spending of those types is built).
+    inputs only), else empty. `readOnlyReason` is null when every address and descriptor of the wallet is P2WPKH,
+    `WatchOnly` for `xpub` and `address`, and `ScriptTypeNotSpendable` when the wallet has addresses or descriptors of
+    other script types, whatever their coins: those coins are shown and not spent (the device moves them with another
+    wallet until spending of those types is built).
   - `syncState`: `none` (no descriptor and no address yet), `syncing` (a descriptor not scanned, or an address of a
     descriptor or a fixed address not synced; a fixed address counts as synced only once the sync service synced it
     after the account first asked for it, as in `POST account`), `error` (an address of a descriptor, or a visible
@@ -1784,12 +1794,15 @@ Every wallet has this history, with or without a registered descriptor. The chai
 account's addresses, the same address set the portfolio values (`accountAddressesSql`,
 `src/bitcoin/chain/account-addresses.ts`): the addresses of its registered descriptors (the passkey wallet, its
 imported seeds and its DFX Ultra accounts) that no other account owns, and the addresses it asked for (`account`, `balance-history`, `prepare`)
-whose request has not expired, among them the fixed addresses of a wallet without a descriptor; today on the Bitcoin
+whose request has not lapsed (`requestLapsed`: expired, and no wallet of section "Wallets" of the account holds the
+address), among them the fixed addresses of the wallets of section "Wallets", which never lapse while a wallet holds
+them; today on the Bitcoin
 networks. A requested address counts once the sync service synced it after the account first asked for it, the rule by
 which `account` answers it `pending` until then, so the history does not tell either whether another account watched it
 before. The matching is the same for both kinds of wallet. An account with a current request of an address is matched
-like one with a descriptor: once its address is synced, and an address whose request expired leaves its history with the
-next match (at the latest after 10 minutes), also when the account has no other source left.
+like one with a descriptor: once its address is synced, and an address whose request lapsed (expired, and no wallet of
+the account holds it) leaves its history with the next match (at the latest after 10 minutes), also when the account
+has no other source left.
 
 States: `pending` (DFX `Created`, `WaitingForPayment`; a transaction in the mempool), `processing` (every other open
 DFX state, for example `KycRequired` or `PayoutInProgress`; the DFX state itself is in the detail), `completed`,

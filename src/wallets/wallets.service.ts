@@ -55,7 +55,10 @@ export type WalletView = {
   watchOnly: boolean;
   /** The script types `POST prepare` spends for this wallet: `wpkh` (P2WPKH) where the wallet has it. */
   spendableScriptTypes: string[];
-  /** Null when every coin of the wallet can be spent. */
+  /**
+   * Null when every address and descriptor of the wallet is of a spendable script type (`wpkh`); `WatchOnly` for a
+   * watch-only wallet; `ScriptTypeNotSpendable` when it has addresses or descriptors of other types, whatever their coins.
+   */
   readOnlyReason: ReadOnlyReason | null;
   syncState: WalletSyncState;
   /** The account descriptor of an `xpub` wallet (its addresses are derived by this service); null otherwise. */
