@@ -14,6 +14,7 @@ import {
   parseWalletFamilySwitches,
   readWalletFamilies,
 } from '../src/config/wallet-families';
+import { WALLET_FEATURES } from '../src/config/wallet-features';
 import { WalletLookups } from '../src/config/wallet-lookups';
 import { EnsService } from '../src/ens/ens.service';
 import { LnurlService } from '../src/lnurl/lnurl.service';
@@ -281,13 +282,13 @@ describe('GET /v1/wallet/config', () => {
     await app?.close();
   });
 
-  it('returns the families and the features without a session', async () => {
+  it('returns the families and every feature (all off in loc) without a session', async () => {
     const response = await fetch(`${baseUrl}/v1/wallet/config`);
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')).toContain('application/json');
     await expect(response.json()).resolves.toEqual({
       families: { bitcoin: true, spark: false, evm: false },
-      features: { assetList: false, chainReceipts: false, fiatBalances: false },
+      features: Object.fromEntries(WALLET_FEATURES.map((feature) => [feature, false])),
     });
   });
 
