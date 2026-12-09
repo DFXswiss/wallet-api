@@ -1104,15 +1104,16 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         await owner.query(`ALTER TABLE "encrypted_secret" ADD CONSTRAINT "${name}" CHECK ("purpose" IN (${list}))`);
       };
       try {
-        // Without the wallet seed, the rollback restores the first check; a second one finds nothing to remove.
+        // After the wallet seed (`1798810000000-PasswordWallet`), the rollback removes only private-key; a second one
+        // finds nothing to remove.
         await migration.down(runner);
         let now = await check();
-        expect([now.name, purposes(now.definition)]).toEqual(['encrypted_secret_purpose_check', ['imported-seed']]);
+        expect([now.name, purposes(now.definition)]).toEqual([
+          'CHK_encrypted_secret_purpose',
+          ['imported-seed', 'wallet-seed'],
+        ]);
         await migration.down(runner);
         expect(await check()).toEqual(now);
-        // The wallet seed ran in between, as its migration leaves the check: private-key joins its purposes and leaves
-        // them again.
-        await replace('CHK_encrypted_secret_purpose', `'imported-seed', 'wallet-seed'`);
         await migration.up(runner);
         now = await check();
         expect([now.name, purposes(now.definition)]).toEqual([
@@ -1120,11 +1121,18 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
           ['imported-seed', 'private-key', 'wallet-seed'],
         ]);
         await migration.down(runner);
+        // Without the wallet seed (its migration rolled back), private-key joins the first check and its rollback
+        // restores the first name.
+        await replace('encrypted_secret_purpose_check', `'imported-seed'`);
+        await migration.up(runner);
         now = await check();
         expect([now.name, purposes(now.definition)]).toEqual([
           'CHK_encrypted_secret_purpose',
-          ['imported-seed', 'wallet-seed'],
+          ['imported-seed', 'private-key'],
         ]);
+        await migration.down(runner);
+        now = await check();
+        expect([now.name, purposes(now.definition)]).toEqual(['encrypted_secret_purpose_check', ['imported-seed']]);
         // A check that allows private-key already stays as it is.
         await replace('CHK_encrypted_secret_purpose', `'imported-seed', 'private-key', 'wallet-seed'`);
         const before = await check();
@@ -1136,11 +1144,11 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         await expect(migration.up(runner)).rejects.toThrow('expected one check of encrypted_secret.purpose, found 0');
         expect(await owner.query(`SELECT to_regclass('account_wallet') AS t`)).toEqual([{ t: null }]);
       } finally {
-        await replace('encrypted_secret_purpose_check', `'imported-seed'`);
+        await replace('CHK_encrypted_secret_purpose', `'imported-seed', 'wallet-seed'`);
         await migration.up(runner);
         await runner.release();
       }
-      expect(purposes((await check()).definition)).toEqual(['imported-seed', 'private-key']);
+      expect(purposes((await check()).definition)).toEqual(['imported-seed', 'private-key', 'wallet-seed']);
     });
 
     it('refuses a rollback that would lose a private key, and rolls back and up again otherwise', async () => {
@@ -1153,7 +1161,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(9) });
         await migration.down(runner);
         expect(await owner.query(`SELECT to_regclass('account_wallet') AS t`)).toEqual([{ t: null }]);
-        // The check of the purposes may carry the name the parallel wallet-seed migration gives it.
+        // The check of the purposes carries the name the wallet-seed migration gave it.
         await migration.up(runner);
         expect(await owner.query(`SELECT to_regclass('account_wallet') AS t`)).toEqual([{ t: 'account_wallet' }]);
       } finally {

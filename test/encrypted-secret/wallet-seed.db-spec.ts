@@ -8,6 +8,7 @@ import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secre
 import { ImportedSeedService } from '../../src/encrypted-secret/imported-seed.service';
 import { MAX_PASSWORD_CHANGE_SLOTS, WalletSeedService } from '../../src/encrypted-secret/wallet-seed.service';
 import { PasswordWallet1798810000000 } from '../../src/migrations/1798810000000-PasswordWallet';
+import { WalletManagement1798820000000 } from '../../src/migrations/1798820000000-WalletManagement';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { b64, failure, kdf, passphraseSlot, payload, slot, uuid } from './fixtures';
 
@@ -450,7 +451,7 @@ describe('the password wallet in the database', () => {
       expect(await seeds.get(PRF)).toEqual({ seedProtection: 'prf', walletSeed: null });
     });
 
-    it('keeps the purpose of the parallel WalletManagement migration, whichever of the two runs first', async () => {
+    it('keeps the purpose of the WalletManagement migration, whichever of the two runs first', async () => {
       const migration = new PasswordWallet1798810000000();
       const runner = owner.createQueryRunner();
       const purposeChecks = () =>
@@ -467,28 +468,12 @@ describe('the password wallet in the database', () => {
               : `CHECK ((purpose = ANY (ARRAY[${purposes.map((purpose) => `'${purpose}'::text`).join(', ')}])))`,
         },
       ];
-      /**
-       * What `WalletManagement` (1798810000000, developed in parallel) does to the check: it reads the one purpose check
-       * there is, under either name, and adds (`up`) or removes (`down`) only `private-key`; the check keeps its first
-       * name only while `imported-seed` alone is left.
-       */
-      const walletManagement = async (step: 'up' | 'down') => {
-        const [{ name, definition }] = await purposeChecks();
-        const current = [...(definition as string).matchAll(/'([^']*)'/g)].map((match) => match[1]);
-        const others = current.filter((purpose) => purpose !== 'private-key');
-        const next = step === 'up' ? [...others, 'private-key'] : others;
-        const nextName =
-          next.length === 1 && next[0] === 'imported-seed'
-            ? 'encrypted_secret_purpose_check'
-            : 'CHK_encrypted_secret_purpose';
-        await owner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT "${name}"`);
-        await owner.query(
-          `ALTER TABLE "encrypted_secret" ADD CONSTRAINT "${nextName}"
-            CHECK ("purpose" IN (${next.map((purpose) => `'${purpose}'`).join(', ')}))`,
-        );
-      };
+      // The real `WalletManagement` (1798820000000), which runs after this one: it reads the one purpose check there is,
+      // under either name, and adds (`up`) or removes (`down`) only `private-key`.
+      const walletManagement = (step: 'up' | 'down') => new WalletManagement1798820000000()[step](runner);
       try {
         await owner.query(`TRUNCATE "wallet_account" CASCADE`);
+        await walletManagement('down');
         await migration.down(runner);
         expect(await purposeChecks()).toEqual(check('encrypted_secret_purpose_check', ['imported-seed']));
 
@@ -523,10 +508,13 @@ describe('the password wallet in the database', () => {
         expect(await purposeChecks()).toEqual(check('CHK_encrypted_secret_purpose', ['imported-seed', 'private-key']));
         await walletManagement('down');
         await migration.up(runner);
+        await walletManagement('up');
       } finally {
         await runner.release();
       }
-      expect(await purposeChecks()).toEqual(check('CHK_encrypted_secret_purpose', ['imported-seed', 'wallet-seed']));
+      expect(await purposeChecks()).toEqual(
+        check('CHK_encrypted_secret_purpose', ['imported-seed', 'wallet-seed', 'private-key']),
+      );
     });
 
     it('refuses to migrate up, and changes nothing, while the purpose check is missing under both names', async () => {
@@ -538,6 +526,8 @@ describe('the password wallet in the database', () => {
         );
       try {
         await owner.query(`TRUNCATE "wallet_account" CASCADE`);
+        // Both rolled back, newest first: the check is back to its first name with `imported-seed` alone.
+        await new WalletManagement1798820000000().down(runner);
         await migration.down(runner);
         await owner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT "encrypted_secret_purpose_check"`);
         await expect(migration.up(runner)).rejects.toThrow(/purpose check of encrypted_secret is missing/);
@@ -552,6 +542,7 @@ describe('the password wallet in the database', () => {
           `ALTER TABLE "encrypted_secret" ADD CONSTRAINT "encrypted_secret_purpose_check" CHECK ("purpose" IN ('imported-seed'))`,
         );
         await migration.up(runner);
+        await new WalletManagement1798820000000().up(runner);
       } finally {
         await runner.release();
       }
