@@ -671,6 +671,17 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/fiat',
       session: true,
     },
+    // The same route with the `fiatBalances` feature switched off (stg and prd): refused before the session.
+    {
+      route: 'GET /v1/wallet/fiat',
+      label: 'fiat balances while the fiatBalances feature is off',
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'GET',
+      path: '/v1/wallet/fiat',
+      session: true,
+      featureOff: 'fiatBalances',
+    },
     {
       route: 'POST /v1/wallet/dfx-link/delete',
       label: 'unlink the DFX account',

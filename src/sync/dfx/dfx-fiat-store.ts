@@ -149,20 +149,30 @@ export class DfxFiatStore {
   }
 
   /**
-   * Records a failed sync of an account: the attempt and its short code; the last synced rows stay. Records nothing
-   * when the link is no longer `active` with the credential that was read, also when its row is deleted while this is
-   * written.
+   * Records a failed sync of an account: the attempt and its short code; the last synced rows stay. Like `save`, it
+   * first locks the link while it is still `active` with the credential that was read, so an end of the link either
+   * waits and then deletes this row, or has ended it already and nothing is recorded. Records nothing when the link is
+   * no longer `active` with that credential, also when its row is deleted while this is written.
    */
   async recordFailure(account: DueFiatAccount, code: string, at: Date): Promise<void> {
     try {
-      await this.db.query(
-        `INSERT INTO "fiat_sync_state" ("wallet_account_id", "synced_at", "attempted_at", "error")
-         SELECT $1, NULL, $2, $3 WHERE EXISTS (SELECT 1 FROM "dfx_link"
-           WHERE "wallet_account_id" = $1 AND "state" = 'active' AND "credential" = $4)
-         ON CONFLICT ("wallet_account_id") DO UPDATE SET "attempted_at" = EXCLUDED."attempted_at",
-           "error" = EXCLUDED."error"`,
-        [account.walletAccountId, at, code, account.credential],
-      );
+      await this.db.transaction(async (tx) => {
+        const link = await tx.query(
+          `SELECT 1 FROM "dfx_link" WHERE "wallet_account_id" = $1 AND "state" = 'active' AND "credential" = $2
+           FOR UPDATE`,
+          [account.walletAccountId, account.credential],
+        );
+        if (link.length === 0) {
+          return;
+        }
+        await tx.query(
+          `INSERT INTO "fiat_sync_state" ("wallet_account_id", "synced_at", "attempted_at", "error")
+           VALUES ($1, NULL, $2, $3)
+           ON CONFLICT ("wallet_account_id") DO UPDATE SET "attempted_at" = EXCLUDED."attempted_at",
+             "error" = EXCLUDED."error"`,
+          [account.walletAccountId, at, code],
+        );
+      });
     } catch (error) {
       if (!isLinkGone(error)) {
         throw error;

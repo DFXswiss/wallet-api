@@ -361,33 +361,37 @@ describe('fiat balances in the database', () => {
     ]);
   });
 
-  it('records no failure for a link deleted while it is written', async () => {
-    // A concurrent transaction deletes the link of B (with its wallet account) and holds the row until it commits: the
-    // failure sees the link, its foreign key waits for the row, then refuses it once the delete commits; nothing is
-    // recorded and nothing fails.
+  // A concurrent transaction changes the link of B and holds its row until it commits: the failure waits for the lock on
+  // the link, then finds it no longer active with the credential it read; nothing is recorded and nothing fails.
+  it.each([
+    ['deleted (with its wallet account)', `DELETE FROM "dfx_link" WHERE "wallet_account_id" = $1`],
+    ['ended (revoked)', `UPDATE "dfx_link" SET "state" = 'revoked' WHERE "wallet_account_id" = $1`],
+  ])('records no failure for a link %s while it is written', async (_name, change) => {
     const b = await dueAccount(new DfxFiatStore(db), B);
-    const deleter = source.createQueryRunner();
-    await deleter.startTransaction();
+    const other = source.createQueryRunner();
+    await other.startTransaction();
     try {
-      await deleter.query(`DELETE FROM "dfx_link" WHERE "wallet_account_id" = $1`, [B]);
+      await other.query(change, [B]);
       const failure = new DfxFiatStore(db).recordFailure(b, 'http-500', t('2026-12-07T10:05:00Z'));
-      for (let attempt = 0; attempt < 100; attempt++) {
+      let waited = false;
+      for (let attempt = 0; attempt < 100 && !waited; attempt++) {
         const [{ n }] = await source.query(
           `SELECT count(*)::int AS "n" FROM pg_stat_activity
-           WHERE "wait_event_type" = 'Lock' AND "query" LIKE '%INSERT INTO "fiat_sync_state"%'`,
+           WHERE "wait_event_type" = 'Lock' AND "query" LIKE '%FROM "dfx_link"%FOR UPDATE%'`,
         );
-        if (n > 0) {
-          break;
+        waited = n > 0;
+        if (!waited) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
         }
-        await new Promise((resolve) => setTimeout(resolve, 20));
       }
-      await deleter.commitTransaction();
+      expect(waited).toBe(true);
+      await other.commitTransaction();
       await expect(failure).resolves.toBeUndefined();
     } finally {
-      if (deleter.isTransactionActive) {
-        await deleter.rollbackTransaction();
+      if (other.isTransactionActive) {
+        await other.rollbackTransaction();
       }
-      await deleter.release();
+      await other.release();
     }
     expect(
       await source.query(`SELECT count(*)::int AS "n" FROM "fiat_sync_state" WHERE "wallet_account_id" = $1`, [B]),

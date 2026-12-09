@@ -342,8 +342,7 @@ The feature configuration of this repository is in `src/config/environments/`: `
 `loc.ts` (local development and the test suite), one per value of `ENVIRONMENT`, of the type `EnvironmentConfig`
 (`environment-config.ts`) and listed in `index.ts`. Today it has three sections: `walletFamilies` (`bitcoin`, `spark`,
 `evm`, each `true` or `false`), `walletFeatures` (one switch per feature that is deployed before it is released, the
-list `WALLET_FEATURES` of `src/config/wallet-features.ts`, today `assetList`, `chainReceipts`, and `fiatBalances`, each
-`true` or `false`; README.md, "Features"), and `walletLookups` (`lnurl`, `ens`, each only `false` until step 7b of
+list `WALLET_FEATURES` of `src/config/wallet-features.ts`, each `true` or `false`; README.md, "Features"), and `walletLookups` (`lnurl`, `ens`, each only `false` until step 7b of
 [docs/sync-migration-plan.md](docs/sync-migration-plan.md)). Feature switches live only in these files; no environment
 variable sets one (README.md, "Wallet families"; the Bitcoin sync is the exception named in point 5 below). Secrets
 and connection settings stay in environment variables. A new switch is a key of `EnvironmentConfig` or of one of its
