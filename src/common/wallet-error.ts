@@ -51,6 +51,8 @@ export const WalletErrors = {
   challengeRateLimited: () => walletError(429, 'ChallengeRateLimited'),
   diagnosticRateLimited: () => walletError(429, 'DiagnosticRateLimited'),
   walletFamilyDisabled: () => walletError(403, 'WalletFamilyDisabled'),
+  // Like `WalletFamilyDisabled`, a code of every route of a switched-off feature, so it is not in the catalog.
+  walletFeatureDisabled: () => walletError(403, 'WalletFeatureDisabled'),
   sparkAddressMissing: () => walletError(409, 'SparkAddressMissing'),
   sparkIdentityMismatch: () => walletError(409, 'SparkIdentityMismatch'),
   sparkIdentityProofRequired: () => walletError(400, 'SparkIdentityProofRequired'),

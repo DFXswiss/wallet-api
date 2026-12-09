@@ -2,6 +2,7 @@ import { HDKey } from '@scure/bip32';
 import { BITCOIN_NETWORKS } from '../../src/bitcoin/bitcoin-network';
 import {
   DESCRIPTOR_SCRIPT_TYPES,
+  HARDENED_OFFSET,
   descriptorAccountKey,
   descriptorChecksum,
   descriptorScriptType,
@@ -45,10 +46,26 @@ describe('wallet descriptor', () => {
         index: 0,
         address: account.address(0, 0),
         script: account.script(0, 0),
+        publicKey: account.key(0, 0).publicKey,
       });
       expect(deriveAddress(descriptor, 1, 7).address).toBe(account.address(1, 7));
     }
     expect(account.address(0, 0).startsWith('bcrt1q')).toBe(true);
+  });
+
+  it('answers the key origin: the master fingerprint and the hardened account path', () => {
+    const parsed = parseWalletDescriptor(account.descriptor, regtest);
+    expect(parsed.origin).toEqual({
+      fingerprint: account.fingerprint,
+      path: [84 + HARDENED_OFFSET, 1 + HARDENED_OFFSET, HARDENED_OFFSET],
+    });
+    expect(parseWalletDescriptor(`wpkh([DEADBEEF/84H/1H/7H]${key}/<0;1>/*)`, regtest).origin).toEqual({
+      fingerprint: 0xdeadbeef,
+      path: [84 + HARDENED_OFFSET, 1 + HARDENED_OFFSET, 7 + HARDENED_OFFSET],
+    });
+    expect(
+      parseWalletDescriptor(`sh(wpkh([00000001/49h/1h/2h]${key}/<0;1>/*))`, regtest, DESCRIPTOR_SCRIPT_TYPES).origin,
+    ).toEqual({ fingerprint: 1, path: [49 + HARDENED_OFFSET, 1 + HARDENED_OFFSET, 2 + HARDENED_OFFSET] });
   });
 
   const key = account.body.match(/\](tpub[^/]+)\//)?.[1] as string;

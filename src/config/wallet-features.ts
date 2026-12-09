@@ -1,4 +1,4 @@
-import { walletError } from '../common/wallet-error';
+import { WalletErrors } from '../common/wallet-error';
 import type { WalletEnvironment } from './environment';
 import { ENVIRONMENT_CONFIGS } from './environments';
 
@@ -8,13 +8,22 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   transaction of the wallet (README.md, "GET transactions/:txid/receipt").
 // - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
 //   (`/v1/wallet/dfx-link`, `/v1/wallet/history`; README.md, "DFX history"), and its sync jobs.
+// - `hardwareWallets`: the request field `bip32Derivation` of `POST /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32
+//   derivation for a hardware wallet (README.md, "Hardware wallets"); while off, `true` answers 403
+//   `WalletFeatureDisabled` before the service's other checks (BitcoinSendService.prepare).
 // - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history`, the pre-computed total value
 //   of the account and its history, and the sync job that computes them (README.md, "Portfolio").
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
 // (WalletFeatureGuard).
-export const WALLET_FEATURES = ['assetList', 'chainReceipts', 'dfxHistory', 'portfolioHistory'] as const;
+export const WALLET_FEATURES = [
+  'assetList',
+  'chainReceipts',
+  'dfxHistory',
+  'hardwareWallets',
+  'portfolioHistory',
+] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];
 
@@ -70,7 +79,7 @@ export class WalletFeatures {
   // Refuses a request of a feature that is off with 403 `WalletFeatureDisabled`.
   assertEnabled(feature: WalletFeature): void {
     if (!this.isEnabled(feature)) {
-      throw walletError(403, 'WalletFeatureDisabled');
+      throw WalletErrors.walletFeatureDisabled();
     }
   }
 }
