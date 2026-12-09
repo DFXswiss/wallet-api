@@ -247,6 +247,21 @@ describe('history matching job', () => {
     expect(log.messages('info')).toEqual(['history match backlog']);
   });
 
+  it('waits its interval after a run with a backlog in which no account was matched', async () => {
+    const log = new MemoryLogger();
+    const matches = {
+      dueAccounts: jest.fn(async (limit: number) => ['a', 'b', 'c'].slice(0, limit)),
+      rematch: jest.fn(async (account: string): Promise<boolean> => {
+        throw Object.assign(new Error('read-only'), { code: account === 'a' ? '25006' : '40001' });
+      }),
+    };
+    const trigger = jest.fn();
+    await expect(matchJob(matches, log, trigger, 2).run()).rejects.toThrow('History match failed for 1 account(s)');
+    expect(matches.rematch).toHaveBeenCalledTimes(2);
+    expect(trigger).not.toHaveBeenCalled();
+    expect(log.messages('info')).toEqual([]);
+  });
+
   it('leaves an account whose link changed during its match for the next run', async () => {
     const log = new MemoryLogger();
     const matches = {

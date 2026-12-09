@@ -156,7 +156,8 @@ function paidFee(tx: ChainTx): bigint {
   if (tx.fee === null || tx.fee <= 0n) {
     return 0n;
   }
-  return tx.sent - tx.received > tx.fee || isSelf(tx) ? tx.fee : 0n;
+  const outflow = tx.sent - tx.received;
+  return outflow > tx.fee || (outflow === tx.fee && tx.received > 0n) ? tx.fee : 0n;
 }
 
 function chainView(tx: ChainTx): HistoryChainTransaction {
@@ -174,9 +175,17 @@ function chainView(tx: ChainTx): HistoryChainTransaction {
   };
 }
 
-/** Every satoshi the account sent came back to it except the fee: a transfer between its own addresses. */
+/**
+ * Every satoshi the account sent came back to it, except the fee or exactly all of it: a transfer between its own
+ * addresses. With nothing net leaving the account (another party paid the fee of a spend of partly owned inputs), it is
+ * a `self` without a fee, never a `receive` of nothing.
+ */
 function isSelf(tx: ChainTx): boolean {
-  return tx.sent > 0n && tx.received > 0n && tx.fee !== null && tx.received - tx.sent === -tx.fee;
+  if (tx.sent === 0n || tx.received === 0n) {
+    return false;
+  }
+  const net = tx.received - tx.sent;
+  return net === 0n || (tx.fee !== null && net === -tx.fee);
 }
 
 function networkFee(tx: ChainTx): HistoryFee[] {

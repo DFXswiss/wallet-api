@@ -135,8 +135,8 @@ export function linkJob(
  * The matching job: recomputes the merged history of every due account (src/sync/dfx/history-matcher.ts). An account
  * whose link changed during its match (a serialization failure) stays due and is matched again in the next run. Any
  * other failure of one account is logged and does not stop the others; the run fails after the loop, so `/health`
- * shows it. A run matches at most `batch` accounts; with more due, the job runs again right after the run, so a
- * backlog never waits for the interval (as the portfolio job does).
+ * shows it. A run matches at most `batch` accounts; with more due, the job runs again right after a run that matched
+ * at least one account, so a backlog never waits for the interval, while a run in which every account failed waits it.
  */
 export function matchJob(
   matches: Matches,
@@ -149,6 +149,7 @@ export function matchJob(
     intervalMs: MATCH_INTERVAL_MS,
     run: async () => {
       let failed = 0;
+      let matched = 0;
       const due = await matches.dueAccounts(batch + 1);
       for (const account of due.slice(0, batch)) {
         try {
@@ -156,6 +157,7 @@ export function matchJob(
             const entries = matchHistory(chain, dfx);
             return { entries, fingerprint: fingerprint(entries) };
           });
+          matched += 1;
         } catch (error) {
           const code = (error as { code?: unknown })?.code;
           if (code !== SERIALIZATION_FAILURE) {
@@ -164,7 +166,9 @@ export function matchJob(
           }
         }
       }
-      if (due.length > batch) {
+      // Only a run that matched something goes on at once: one whose accounts all failed waits its interval, so a
+      // persistent failure never loops without a pause.
+      if (due.length > batch && matched > 0) {
         log.info('history match backlog', { batch });
         trigger(MATCH_JOB);
       }

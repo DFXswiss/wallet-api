@@ -676,7 +676,8 @@ again.
   stays due.
 - **Backlog.** A run matches at most 50 accounts (`MATCH_BATCH`). Accounts due for a change come before the periodic
   rematches, so a backlog of those never delays a change; with more accounts due than a run matches, the job runs
-  again right after the run instead of waiting for its interval, as the portfolio job does.
+  again right after a run that matched at least one account instead of waiting for its interval. A run in which every
+  account failed waits its interval like any failed run, so a persistent failure never loops without a pause.
 - **What the DFX API receives.** The credential of one account and nothing else of the account; the requests follow no
   redirect and have a time limit (30 s) and a size limit (16 MiB).
 

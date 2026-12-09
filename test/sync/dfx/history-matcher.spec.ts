@@ -268,6 +268,25 @@ describe('history matcher', () => {
     expect(entries[0].detail.chainTransactions[0]).toMatchObject({ direction: 'out', amount: '0.00001' });
   });
 
+  it('shows a spend that returned exactly what the account put in as self without a fee, never as a receive of nothing', () => {
+    const entries = matchHistory(
+      [
+        // another party paid the fee, known or not
+        chainTx({ txId: TXID(53), sent: 5_000n, received: 5_000n, fee: 300n, blockTime: T('12:00') }),
+        chainTx({ txId: TXID(54), sent: 5_000n, received: 5_000n, blockTime: T('11:00') }),
+      ],
+      [],
+    );
+    expect(entries.map((entry) => [entry.kind, entry.entry.legs, entry.detail.fees])).toEqual([
+      ['self', [], []],
+      ['self', [], []],
+    ]);
+    expect(entries.map((entry) => entry.detail.chainTransactions[0])).toEqual([
+      expect.objectContaining({ direction: 'self', amount: '0' }),
+      expect.objectContaining({ direction: 'self', amount: '0' }),
+    ]);
+  });
+
   it('gives unnamed payouts of the same amount to the buys in time order, whatever the order of the stored rows', () => {
     const buy = (uid: string, createdAt: Date) =>
       dfxRow({

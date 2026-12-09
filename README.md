@@ -1519,7 +1519,7 @@ entry of its own: `receive`, `send` (the amount without the network fee), or `se
 The network fee counts as the wallet's only when the wallet's own outflow exceeds it (it funded the transaction) or when
 only the fee left the wallet; for a spend of which the wallet owns only some inputs (an address another account owns,
 or a wallet that asked for some of its addresses only) its share of the fee is unknown, so the `send` shows the wallet's
-whole outflow and no fee. A transaction dropped from the mempool is no longer the wallet's: the sync service deletes its
+whole outflow and no fee, and one that gave the wallet back exactly what it put in is a `self` without a fee. A transaction dropped from the mempool is no longer the wallet's: the sync service deletes its
 address rows, so it leaves the history with the next match (at the latest after 10 minutes).
 
 Every wallet has this history, with or without a registered descriptor. The chain transactions are those of the
