@@ -6,6 +6,8 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `assetList`: `GET /v1/wallet/assets`, the central registry of networks and assets (README.md, "Assets").
 // - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
 //   transaction of the wallet (README.md, "GET transactions/:txid/receipt").
+// - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
+//   (`/v1/wallet/dfx-link`, `/v1/wallet/history`; README.md, "DFX history"), and its sync jobs.
 // - `hardwareWallets`: the request field `bip32Derivation` of `POST /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32
 //   derivation for a hardware wallet (README.md, "Hardware wallets"); while off, `true` answers 403
 //   `WalletFeatureDisabled` before the service's other checks (BitcoinSendService.prepare).
@@ -21,6 +23,7 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 export const WALLET_FEATURES = [
   'assetList',
   'chainReceipts',
+  'dfxHistory',
   'hardwareWallets',
   'passwordWallet',
   'portfolioHistory',

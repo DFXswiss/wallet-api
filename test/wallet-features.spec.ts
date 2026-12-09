@@ -27,6 +27,7 @@ const EXPECTED = {
   prd: {
     assetList: false,
     chainReceipts: false,
+    dfxHistory: false,
     hardwareWallets: false,
     passwordWallet: false,
     portfolioHistory: false,
@@ -34,6 +35,7 @@ const EXPECTED = {
   stg: {
     assetList: false,
     chainReceipts: false,
+    dfxHistory: false,
     hardwareWallets: false,
     passwordWallet: false,
     portfolioHistory: false,
@@ -41,6 +43,7 @@ const EXPECTED = {
   dev: {
     assetList: true,
     chainReceipts: true,
+    dfxHistory: true,
     hardwareWallets: true,
     passwordWallet: true,
     portfolioHistory: true,
@@ -48,6 +51,7 @@ const EXPECTED = {
   loc: {
     assetList: false,
     chainReceipts: false,
+    dfxHistory: false,
     hardwareWallets: false,
     passwordWallet: false,
     portfolioHistory: false,
@@ -60,16 +64,18 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the asset list, chain receipts, hardware wallets, password wallet and portfolio history', () => {
+  it('knows exactly the asset list, chain receipts, DFX history, hardware wallets, password wallet and portfolio history', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
       'chainReceipts',
+      'dfxHistory',
       'hardwareWallets',
       'passwordWallet',
       'portfolioHistory',
     ]);
     expect(isWalletFeature('assetList')).toBe(true);
     expect(isWalletFeature('chainReceipts')).toBe(true);
+    expect(isWalletFeature('dfxHistory')).toBe(true);
     expect(isWalletFeature('hardwareWallets')).toBe(true);
     expect(isWalletFeature('passwordWallet')).toBe(true);
     expect(isWalletFeature('portfolioHistory')).toBe(true);

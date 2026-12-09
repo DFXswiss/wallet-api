@@ -1,6 +1,12 @@
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
 import { bitcoinNetwork } from '../../bitcoin/bitcoin-network';
-import { refusedForHistory, requestExpired } from '../../bitcoin/chain/address-request';
+import {
+  AccountAddressParams,
+  currentRequestedAddressesSql,
+  ownDescriptorAddressesSql,
+  requestVisibleSql,
+} from '../../bitcoin/chain/account-addresses';
+import { refusedForHistory } from '../../bitcoin/chain/address-request';
 import { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS } from '../../bitcoin/chain/chain-account';
 import { CHAIN_SOURCE } from '../../portfolio/portfolio-model';
 import { PRICE_ASSET } from '../../prices/price-periods';
@@ -43,17 +49,11 @@ export async function readTips(db: Queryable, now: number): Promise<Map<string, 
 type TipRow = { blockchain: string; height: number; hash: string; node_height: number | null; synced_at: Date };
 
 /**
- * SQL: the request `r` (an alias of `btc_address_request`) has not expired (`requestExpired`); the arguments name the
- * parameters of the two windows.
- */
-const currentRequest = (windowDays: string, activeWindowDays: string) =>
-  `NOT ${requestExpired('r', windowDays, activeWindowDays)}`;
-
-/**
  * The on-chain holdings of an account (source `chain`): per Bitcoin blockchain on which it registered a descriptor or
  * asked for an address, one holding of BTC over the addresses of its descriptors (without those another account owns,
- * as `account` and `balance-history` do) and the addresses it asked for that are not expired, each address once. A
- * transaction between two of these addresses counts once, with its fee.
+ * as `account` and `balance-history` do) and the addresses it asked for that are not expired, each address once
+ * (`accountAddressesSql`, the address set the DFX history matches as well). A transaction between two of these
+ * addresses counts once, with its fee.
  *
  * Only the blockchains the sync service of the environment syncs (`syncedBlockchains`, from
  * `SYNC_BITCOIN_BLOCKCHAINS`) are read: the balance of a wallet on another blockchain is never known there, so it is not part of the portfolio, as a
@@ -76,8 +76,8 @@ export async function bitcoinHoldings(
     `SELECT DISTINCT b."blockchain" FROM (
        SELECT d."blockchain" FROM "btc_wallet_descriptor" d WHERE d."wallet_account_id" = $1
        UNION
-       SELECT r."blockchain" FROM "btc_address_request" r
-       WHERE r."wallet_account_id" = $1 AND ${currentRequest('$2', '$3')}
+       SELECT req."blockchain"
+       FROM (${currentRequestedAddressesSql({ account: '$1', windowDays: '$2', activeWindowDays: '$3' })}) req
      ) b ORDER BY b."blockchain"`,
     [walletAccountId, ...windows],
   );
@@ -110,6 +110,12 @@ async function bitcoinHolding(
      WHERE "blockchain" = $1 AND "wallet_account_id" = $2`,
     [blockchain, walletAccountId],
   );
+  const addressParams: AccountAddressParams = {
+    account: '$2',
+    blockchain: '$1',
+    windowDays: '$3',
+    activeWindowDays: '$4',
+  };
   const addresses = await db.query<{
     address: string;
     status: string | null;
@@ -118,21 +124,12 @@ async function bitcoinHolding(
     unconfirmed_balance: string | null;
     visible: boolean;
   }>(
-    `WITH "own" AS (
-       SELECT w."address" FROM "btc_watched_address" w
-       JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
-       WHERE d."blockchain" = $1 AND d."wallet_account_id" = $2
-         AND NOT EXISTS (SELECT 1 FROM "btc_address_owner" o
-                         WHERE o."blockchain" = w."blockchain" AND o."address" = w."address"
-                           AND o."wallet_account_id" <> $2)
-     ), "requested" AS (
-       SELECT r."address", r."first_requested_at" FROM "btc_address_request" r
-       WHERE r."blockchain" = $1 AND r."wallet_account_id" = $2 AND ${currentRequest('$3', '$4')}
-     )
+    `WITH "own" AS (${ownDescriptorAddressesSql(addressParams)}),
+     "requested" AS (${currentRequestedAddressesSql(addressParams)})
      SELECT a."address", w."status", ${refusedForHistory('w')} AS "refused", w."confirmed_balance",
        w."unconfirmed_balance",
        (EXISTS (SELECT 1 FROM "own" o WHERE o."address" = a."address")
-        OR COALESCE(w."synced_at" >= q."first_requested_at", false)) AS "visible"
+        OR ${requestVisibleSql('w', 'q')}) AS "visible"
      FROM (SELECT "address" FROM "own" UNION SELECT "address" FROM "requested") a
      LEFT JOIN "btc_watched_address" w ON w."blockchain" = $1 AND w."address" = a."address"
      LEFT JOIN "requested" q ON q."address" = a."address"

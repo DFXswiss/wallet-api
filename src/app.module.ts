@@ -8,6 +8,7 @@ import { BitcoinModule } from './bitcoin/bitcoin.module';
 import { BitcoinReceiptModule } from './bitcoin/receipt/bitcoin-receipt.module';
 import { WalletConfigModule } from './config/config.module';
 import { validateEnvironment } from './config/environment';
+import { DfxHistoryModule } from './dfx-history/dfx-history.module';
 import { DiagnosticsModule } from './diagnostics/diagnostics.module';
 import { EncryptedSecretModule } from './encrypted-secret/encrypted-secret.module';
 import { EnsModule } from './ens/ens.module';
@@ -67,6 +68,7 @@ import { WalletModule } from './wallet/wallet.module';
     SparkModule,
     EncryptedSecretModule,
     AssetsModule,
+    DfxHistoryModule,
     BitcoinReceiptModule,
     PortfolioModule,
   ],
