@@ -411,13 +411,17 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    descriptors stored while it was on. Recommendation: in the follow-up of the Bitcoin sync above, the sync leaves out
    `wsh(` descriptors and the cancel route leaves out Ultra prepared payments while `ultra` is off, with tests of both
    positions. Deviation: `walletManagement` switches off its
-   routes (`/v1/wallet/wallets`), so while it is off no wallet is created or deleted and no key slot changes, but the
-   wallets an account created while it was on stay in force: `POST account`, `POST balance-history`, and the receipts
-   still answer for their ids (for an `xpub` wallet they still top up its derived addresses to the gap limit),
-   `prepare` still spends the coins of a private-key wallet as that wallet, and the sync service keeps their addresses
-   watched (README.md, "Wallets"). Recommendation: keep it so; switching a feature off must not
-   hide or strand coins that a user holds in such a wallet, and a feature that was on only on Staging leaves no such
-   wallet on Production.
+   routes (`/v1/wallet/wallets`), so while it is off no wallet is created or deleted and no key slot changes through
+   them, but the wallets an account created while it was on stay in force: `POST account`, `POST balance-history`, and
+   the receipts still answer for their ids (for an `xpub` wallet they still top up its derived addresses to the gap
+   limit), `prepare` still spends the coins of a private-key wallet as that wallet, the sync service keeps their
+   addresses watched, and a password change or a passkey revocation still changes their slots (README.md, "Wallets").
+   No route serves the wallet list while it is off, so a device without its own copy cannot read a private-key
+   wallet's ciphertext and slots then, and a password change that must name such a wallet's passphrase slot answers 409
+   `PassphraseSlotsMismatch` until the feature is on again. Recommendation: keep it so; switching a feature off must not
+   hide or strand coins that a user holds in such a wallet on the server, and a feature that was on only on Staging
+   leaves no such wallet on Production; switch `walletManagement` off on an environment only together with
+   `passwordWallet`, or after its private-key wallets are gone.
 6. Runtime overrides may only switch further off, never on. Met for the switches of the files: there is no runtime
    override; they are read once at boot and do not change while the process runs. The Bitcoin sync of point 5 is the
    exception: a deployment variable starts it whatever the `bitcoin` switch says.

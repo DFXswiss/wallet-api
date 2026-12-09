@@ -323,9 +323,10 @@ export class EncryptedSecretStore {
         walletAccountId,
       ]);
       // Nothing is written for an id that is no secret of this purpose: the release of prepared payments below goes by
-      // the id alone, and a private-key wallet's id must not lose its payments to a delete of an imported seed.
+      // the id alone, and a private-key wallet's id must not lose its payments to a delete of an imported seed. The row
+      // stays locked until the commit, so the delete at the end finds it; a parallel delete waits and finds none.
       const found: unknown[] = await manager.query(
-        `SELECT 1 FROM "encrypted_secret" WHERE "id" = $1 AND "wallet_account_id" = $2 AND "purpose" = $3`,
+        `SELECT 1 FROM "encrypted_secret" WHERE "id" = $1 AND "wallet_account_id" = $2 AND "purpose" = $3 FOR UPDATE`,
         [id, walletAccountId, purpose],
       );
       if (found.length === 0) {
@@ -394,12 +395,12 @@ export class EncryptedSecretStore {
          ON CONFLICT ("blockchain", "wallet_account_id", "address") DO NOTHING`,
         [id, walletAccountId],
       );
-      // TypeORM answers a DELETE on Postgres as [rows, count].
-      const [, count]: [unknown[], number] = await manager.query(
+      // The row is locked since the check above, so this deletes it.
+      await manager.query(
         `DELETE FROM "encrypted_secret" WHERE "id" = $1 AND "wallet_account_id" = $2 AND "purpose" = $3`,
         [id, walletAccountId, purpose],
       );
-      return count > 0 ? true : 'not-found';
+      return true;
     });
   }
 
@@ -515,7 +516,8 @@ export class EncryptedSecretStore {
 
   /**
    * A password change (the same data keys, wrapped under the new password): replaces the `passphrase` slot of every
-   * secret of the account that has one (the wallet seed and the imports) in one transaction; no payload is touched.
+   * secret of the account that has one (the wallet seed, the imports, and the private-key wallets) in one transaction;
+   * no payload is touched.
    * `entries` must name exactly those secrets, else `passphrase-mismatch` and nothing changes, so no secret is left
    * under the old password. Under the account's advisory lock and a row lock of each of its secrets, so no secret
    * gets or loses a passphrase slot meanwhile. `id-taken` when a new slot id exists anywhere.

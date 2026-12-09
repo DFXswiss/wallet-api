@@ -127,7 +127,8 @@ export class WalletSeedService {
 
   /**
    * `{ slots: [{ secretId, slot }], challengeId, response }`: one new passphrase slot for every secret of the account
-   * that has one (the wallet seed and the imports). The slots are checked first, so a malformed one never uses up the
+   * that has one (the wallet seed, the imports, and the private-key wallets). The slots are checked first, so a
+   * malformed one never uses up the
    * assertion; then the step-up assertion is checked and used; then all slots are replaced in one transaction, or none
    * when the request does not name exactly those secrets (409 `PassphraseSlotsMismatch`).
    */

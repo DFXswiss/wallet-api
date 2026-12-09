@@ -46,9 +46,10 @@ export type WalletAddressRow = FixedAddress & {
   /** True once the sync service synced it after the account first asked for it (README, `POST account`). */
   visible: boolean;
   /**
-   * True when the sync service refused the address before it ever synced it (`error` and never synced, for example a
-   * history that is too long): it will not become visible, and its wallet answers `error` instead of `syncing` for
-   * good. It tells nothing about another account: nobody could read the address.
+   * True when the sync service could not read the address (`error`) and never synced it, and its watch row was first
+   * requested no earlier than the account's own first request of it: the failure came after the account asked, so its
+   * wallet answers `error` instead of `syncing` (for example for a history that is too long) and tells nothing about
+   * another account. A watch row another account or a descriptor asked for earlier stays `syncing`, as in `account`.
    */
   refused: boolean;
 };
@@ -147,7 +148,8 @@ export class WalletsStore {
          (COALESCE(w."synced_at" >= r."first_requested_at", false)
            OR EXISTS (SELECT 1 FROM "btc_wallet_descriptor" d
                       WHERE d."id" = w."descriptor_id" AND d."wallet_account_id" = f."wallet_account_id")) AS "visible",
-         COALESCE(w."status" = 'error' AND w."synced_at" IS NULL, false) AS "refused"
+         COALESCE(w."status" = 'error' AND w."synced_at" IS NULL AND w."first_requested_at" >= r."first_requested_at",
+           false) AS "refused"
        FROM "account_wallet_address" f
        JOIN "account_wallet" a ON a."id" = f."wallet_id"
        LEFT JOIN "btc_watched_address" w ON w."blockchain" = f."blockchain" AND w."address" = f."address"

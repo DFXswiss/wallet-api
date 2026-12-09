@@ -210,7 +210,8 @@ on refuses it while off as named below, with the same answer or, for a `passphra
 - `ultra`: the five `/v1/wallet/ultra/:blockchain/*` routes (section "DFX Ultra").
 - `walletManagement`: every route of `/v1/wallet/wallets` (section "Wallets"): the wallet list of the account,
   watch-only wallets from addresses or extended public keys, private-key wallets, their key slots, and their removal.
-  Wallets created while it was on stay in force while it is off (section "Wallets"), so no coin is hidden or stranded.
+  Wallets created while it was on stay in force on the server while it is off (section "Wallets", also for what a
+  device without a copy of the list cannot do then).
 
 ## Assets
 
@@ -1604,11 +1605,17 @@ ciphertexts, as the imported seeds decided; a client keeps the name of a watch-o
 
 The routes belong to the feature `walletManagement` (section "Features": `true` in `dev`, `false` in `stg`, `prd`,
 and `loc`). While it is off, every route below answers 403 `WalletFeatureDisabled` before the session check and
-any other work, so no wallet is created or deleted and no key slot changes. The wallets an account created while it was
-on stay what they are: `POST account`, `POST balance-history`, and the receipts still answer for their ids (for an
-`xpub` wallet `POST account` and `POST balance-history` still top up its derived addresses), `prepare` still spends
-the coins of a private-key wallet as that wallet, and the sync service keeps their addresses watched, because switching
-the feature off must not hide or strand coins (CONTRIBUTING.md, "Feature configuration", point 5). While it is on, the
+any other work, so no wallet is created or deleted and no key slot changes through these routes. The wallets an
+account created while it was on stay what they are: `POST account`, `POST balance-history`, and the receipts still
+answer for their ids (for an `xpub` wallet `POST account` and `POST balance-history` still top up its derived
+addresses), `prepare` still spends the coins of a private-key wallet as that wallet, and the sync service keeps their
+addresses watched, so no coin is hidden or stranded on the server (CONTRIBUTING.md, "Feature configuration", point 5).
+The slots of these wallets still change outside these routes: a password change (section "Password wallet") replaces
+the passphrase slot of a private-key wallet it names, a passkey revocation deletes the slots of that passkey, and the
+slot routes of section "Imported seeds" change those of a `seed`. What no route serves while it is off is the list
+itself: a device that has no copy of a private-key wallet's id, ciphertext, and slots cannot read them then, so it cannot
+spend from that wallet or name its passphrase slot in a password change (409 `PassphraseSlotsMismatch`) until the
+feature is on again. While it is on, the
 checks run in this order: session (401), the plaintext-secret check (400 `PlaintextSecretRefused`), JSON types (400
 `BadRequest`), the budget of the account (60 writes and 600 lists per hour and instance; 429 `WalletsRateLimited` with
 `Retry-After`), then the service, which reads and writes only the database of this service. Creating a wallet answers

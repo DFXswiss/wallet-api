@@ -223,6 +223,20 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(await state()).toMatchObject({ syncState: 'error', addresses: [{ syncing: true }] });
     });
 
+    it('stays syncing for an address another account had refused before, so it tells nothing of that account', async () => {
+      await chain.requestAddresses(REGTEST, OTHER, [wpkhOf(32)]);
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "status" = 'error', "first_requested_at" = now() - interval '1 hour'
+         WHERE "address" = $1`,
+        [wpkhOf(32)],
+      );
+      await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(32)] });
+      expect((await service.list(ACCOUNT)).items[1]).toMatchObject({
+        syncState: 'syncing',
+        addresses: [{ syncing: true }],
+      });
+    });
+
     it('keeps the request of a wallet address: visible after a long pause, never fresh again', async () => {
       const wallet = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(30)] });
       await syncPass();

@@ -27,7 +27,10 @@ export class WalletSeedRequestDto extends ImportedSeedRequestDto {
 }
 
 export class PasswordChangeSlotDto {
-  @ApiProperty({ format: 'uuid', description: 'The wallet seed or an import of the account with a passphrase slot.' })
+  @ApiProperty({
+    format: 'uuid',
+    description: 'The wallet seed, an import, or a private-key wallet of the account with a passphrase slot.',
+  })
   secretId: string;
 
   @ApiProperty({ type: ImportedSeedSlotRequestDto, description: 'Its new passphrase slot.' })
