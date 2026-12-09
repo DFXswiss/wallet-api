@@ -133,29 +133,10 @@ function environmentOf(job: Job): string | undefined {
   return typeof name === 'string' && knownEnvironments.includes(name) ? name : undefined;
 }
 
-// The one job that reads a secret outside an environment: the call of the shared full-stack E2E (CONTRIBUTING.md). An
-// environment there would create a GitHub deployment on every pull request event, and the check must not. It hands
-// over exactly the read-only deploy key of the private API repository and nothing else: no other secret, no identity
-// token, no environment at all.
-const fullStackCaller = { file: 'full-stack-e2e.yml', job: 'e2e', secret: 'E2E_API_CHECKOUT_KEY' };
-
-function isFullStackCaller(file: string, job: Job): boolean {
-  if (file !== fullStackCaller.file || job.id !== fullStackCaller.job) return false;
-  if (job.body.environment !== undefined) return false;
-  const secrets = job.body.secrets;
-  if (!isMapping(secrets) || Object.keys(secrets).join() !== fullStackCaller.secret) return false;
-  const value = secrets[fullStackCaller.secret];
-  if (typeof value !== 'string') return false;
-  const named = expressionsOf(value).flatMap((expression) => [...expression.matchAll(/\bsecrets\b\s*\.\s*(\w+)/gi)]);
-  if (named.length === 0 || named.some((match) => match[1] !== fullStackCaller.secret)) return false;
-  if (expressionsOf(value).some((expression) => /\bsecrets\b(?!\s*\.\s*\w)/i.test(expression))) return false;
-  const expected = [`${job.id}.secrets.${fullStackCaller.secret}`, `${job.id}.secrets`];
-  return JSON.stringify(secretUse(job)) === JSON.stringify(expected);
-}
-
+// Every job that reads a secret runs in an environment; there is no exemption.
 function unprotectedJobs(file: string, text: string): string[] {
   return jobsOf(text)
-    .filter((job) => usesSecrets(job) && !environmentOf(job) && !isFullStackCaller(file, job))
+    .filter((job) => usesSecrets(job) && !environmentOf(job))
     .map((job) => `${file}:${job.id}`);
 }
 
@@ -439,42 +420,6 @@ describe('release workflows', () => {
     expect(() => parseWorkflow('- a\n')).toThrow('a workflow must be a mapping');
   });
 
-  it('exempts only the full-stack E2E call with exactly its deploy key', () => {
-    const caller = (job: string, secrets: string, extra = '') =>
-      [
-        'name: Full-stack E2E',
-        'on: pull_request',
-        'jobs:',
-        `  ${job}:`,
-        '    uses: DFXswiss/app/.github/workflows/full-stack-e2e.yml@develop',
-        extra,
-        '    secrets:',
-        secrets,
-      ]
-        .filter((line) => line !== '')
-        .join('\n');
-    const key = '      E2E_API_CHECKOUT_KEY: ${{ secrets.E2E_API_CHECKOUT_KEY }}';
-    expect(unprotectedJobs('full-stack-e2e.yml', caller('e2e', key))).toEqual([]);
-    expect(unprotectedJobs('other.yml', caller('e2e', key))).toEqual(['other.yml:e2e']);
-    expect(unprotectedJobs('full-stack-e2e.yml', caller('other', key))).toEqual(['full-stack-e2e.yml:other']);
-    expect(
-      unprotectedJobs(
-        'full-stack-e2e.yml',
-        caller('e2e', `${key}\n      DOCKER_PASSWORD: \${{ secrets.DOCKER_PASSWORD }}`),
-      ),
-    ).toEqual(['full-stack-e2e.yml:e2e']);
-    expect(
-      unprotectedJobs('full-stack-e2e.yml', caller('e2e', '      E2E_API_CHECKOUT_KEY: ${{ secrets.OTHER }}')),
-    ).toEqual(['full-stack-e2e.yml:e2e']);
-    expect(unprotectedJobs('full-stack-e2e.yml', caller('e2e', '      inherit'))).toEqual(['full-stack-e2e.yml:e2e']);
-    expect(
-      unprotectedJobs('full-stack-e2e.yml', caller('e2e', key, '    permissions:\n      id-token: write')),
-    ).toEqual(['full-stack-e2e.yml:e2e']);
-    expect(unprotectedJobs('full-stack-e2e.yml', caller('e2e', key, '    environment: ${{ inputs.target }}'))).toEqual([
-      'full-stack-e2e.yml:e2e',
-    ]);
-  });
-
   it('runs every job that reads a secret or requests an identity token in an environment', () => {
     const unprotected = workflowFiles().flatMap((file) => unprotectedJobs(file, readWorkflow(file)));
     expect(unprotected).toEqual([]);
@@ -505,5 +450,38 @@ describe('release workflows', () => {
     expect(first.name).toBe('Check publish branch');
     expect(first.env).toEqual({ REF: '${{ github.ref }}' });
     expect(first.run).toContain(`if [ "\${REF}" != "refs/heads/${branch}" ]; then`);
+  });
+
+  // The release path develop -> staging -> main (CONTRIBUTING.md, "Branch flow and deployments").
+  it('opens the release pull requests develop -> staging and staging -> main', () => {
+    const workflow = parseWorkflow(readWorkflow('auto-release-pr.yaml'));
+    expect((workflow.on as Mapping).push).toEqual({ branches: ['develop', 'staging'] });
+    const [job] = jobsOf(readWorkflow('auto-release-pr.yaml'));
+    const create = (job.body.steps as Mapping[]).find((step) => step.name === 'Create draft release PRs when needed');
+    expect((create?.env as Mapping).PAIRS).toBe('develop:staging staging:main');
+  });
+
+  it('gates pull requests into staging and main by their source branch and author', () => {
+    for (const file of ['release-source-branch.yml', 'release-pr-author.yml']) {
+      const on = parseWorkflow(readWorkflow(file)).on as Mapping;
+      expect({ file, branches: (on.pull_request as Mapping).branches }).toEqual({
+        file,
+        branches: ['staging', 'main'],
+      });
+    }
+    const status = readWorkflow('release-pr-status.yml');
+    expect((parseWorkflow(status).on as Mapping).workflow_run).toEqual({
+      workflows: ['Release PR author', 'Release source branch', 'a38 pr event'],
+      types: ['completed'],
+    });
+    expect(status).toContain('for pair in staging:develop main:staging; do');
+    expect(status).toContain('"Release source branch"');
+    expect(status).toContain('"Release PR from the bot"');
+    expect(status).toContain('compare/main...${sha}');
+    expect(status).toContain('compare/develop...${sha}');
+    expect(status).not.toMatch(/actions\/checkout/);
+    for (const removed of ['staging-from-main.yml', 'main-from-develop.yml', 'main-pr-status.yml']) {
+      expect(workflowFiles()).not.toContain(removed);
+    }
   });
 });
