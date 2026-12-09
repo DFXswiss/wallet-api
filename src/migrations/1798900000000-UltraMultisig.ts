@@ -16,8 +16,8 @@ import { API_ROLE, requireRoleSql } from '../database/database-roles';
  *
  * The sync service needs no new grant: it reads the descriptors as before.
  */
-export class UltraMultisig1798760000000 implements MigrationInterface {
-  name = 'UltraMultisig1798760000000';
+export class UltraMultisig1798900000000 implements MigrationInterface {
+  name = 'UltraMultisig1798900000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));

@@ -1,6 +1,6 @@
 import { DataSource } from 'typeorm';
 import { API_ROLE } from '../../src/database/database-roles';
-import { UltraMultisig1798760000000 } from '../../src/migrations/1798760000000-UltraMultisig';
+import { UltraMultisig1798900000000 } from '../../src/migrations/1798900000000-UltraMultisig';
 import { ultraAccountKey, ultraDescriptor } from '../ultra.fixtures';
 import { freshSchema } from './support/database';
 
@@ -10,7 +10,7 @@ const columns = (source: DataSource) =>
      ORDER BY "table_name"`,
   );
 
-describe('migration UltraMultisig1798760000000', () => {
+describe('migration UltraMultisig1798900000000', () => {
   let source: DataSource;
 
   beforeAll(async () => {
@@ -49,11 +49,11 @@ describe('migration UltraMultisig1798760000000', () => {
   it('goes down without the Ultra descriptors and up again', async () => {
     const runner = source.createQueryRunner();
     try {
-      await new UltraMultisig1798760000000().down(runner);
+      await new UltraMultisig1798900000000().down(runner);
       expect(await source.query(`SELECT * FROM "btc_wallet_descriptor"`)).toEqual([]);
       expect(await columns(source)).toEqual([]);
       await expect(insertUltra()).rejects.toThrow('CHK_btc_wallet_descriptor_account_key');
-      await new UltraMultisig1798760000000().up(runner);
+      await new UltraMultisig1798900000000().up(runner);
       await insertUltra();
     } finally {
       await runner.release();

@@ -6,13 +6,15 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `assetList`: `GET /v1/wallet/assets`, the central registry of networks and assets (README.md, "Assets").
 // - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
 //   transaction of the wallet (README.md, "GET transactions/:txid/receipt").
+// - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history`, the pre-computed total value
+//   of the account and its history, and the sync job that computes them (README.md, "Portfolio").
 // - `ultra`: the DFX Ultra 2-of-3 multisig account, the routes `/v1/wallet/ultra/:blockchain/*` (README.md, "DFX
 //   Ultra").
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
 // (WalletFeatureGuard).
-export const WALLET_FEATURES = ['assetList', 'chainReceipts', 'ultra'] as const;
+export const WALLET_FEATURES = ['assetList', 'chainReceipts', 'portfolioHistory', 'ultra'] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];
 

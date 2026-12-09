@@ -26,7 +26,7 @@ request of its own, on the order of a person (CONTRIBUTING.md, "Development and 
   `OP_2 <k1> <k2> <k3> OP_3 OP_CHECKMULTISIG`, with the three child keys `KEY/chain/index` sorted (BIP-67), chain 0
   receive and chain 1 change.
 
-- **Storage.** The descriptor is a row of `btc_wallet_descriptor` (migration `UltraMultisig1798760000000`). Its
+- **Storage.** The descriptor is a row of `btc_wallet_descriptor` (migration `UltraMultisig1798900000000`). Its
   `account_key` is `wsh:` followed by the three account keys (chain code and public key), sorted. The same key set
   registered again is the same registration, whatever the key order or the spelling of the origins. The selectors of
   the single-key wallets (the passkey wallet and the imported seeds) leave `wsh(` descriptors out. The prepared payments
@@ -35,6 +35,9 @@ request of its own, on the order of a person (CONTRIBUTING.md, "Development and 
 - **Sync.** The sync service parses every stored descriptor with `parseRegisteredDescriptor`
   (`src/bitcoin/chain/registered-descriptor.ts`). It derives, watches, and gap-scans the Ultra addresses like the
   single-key descriptors (`SYNC_BITCOIN_GAP_LIMIT`). No new job and no new grant were needed.
+- **Portfolio.** The portfolio job (README.md, "Portfolio") reads every descriptor of the wallet account, so the Ultra
+  addresses count in the BTC holding of their blockchain like the addresses of the single-key wallets, each address
+  once.
 - **Prepare.** The PSBT is built from the synced confirmed outputs only (no request field spends unconfirmed ones),
   largest first. The coin selection uses the P2WSH 2-of-3 input
   size (105 vB per input, `P2WSH_MULTISIG_SPEND`). Change goes to the first unused change address (chain 1). Every input

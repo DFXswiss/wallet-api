@@ -1,7 +1,9 @@
 // The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
-// sending through the database, and of the central asset registry with the feature switches, with 100 % coverage of
-// these modules: `npm run test:sync`. The `*.db-spec.ts` tests need a Postgres database that they wipe, named by
-// SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the `*.spec.ts` tests as well, without the database.
+// sending through the database, of the central asset registry, of the pre-computed portfolio (sync job, routes,
+// migration `1798800000000-PortfolioHistory`), and of the feature switches and their guard
+// (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. The `*.db-spec.ts` tests
+// need a Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the
+// `*.spec.ts` tests as well, without the database.
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
@@ -27,6 +29,9 @@ module.exports = {
     '<rootDir>/test/receipts/**/*.spec.ts',
     '<rootDir>/test/receipts/**/*.db-spec.ts',
     '<rootDir>/test/wallet-features.spec.ts',
+    // The pre-computed portfolio (sync job and routes).
+    '<rootDir>/test/portfolio/**/*.spec.ts',
+    '<rootDir>/test/portfolio/**/*.db-spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
@@ -52,7 +57,7 @@ module.exports = {
     'src/encrypted-secret/**/*.ts',
     'src/migrations/1798750000000-PreparedPaymentUnsubmittedIndex.ts',
     // The DFX Ultra account (endpoint side; its descriptors are in `src/bitcoin/chain/`).
-    'src/migrations/1798760000000-UltraMultisig.ts',
+    'src/migrations/1798900000000-UltraMultisig.ts',
     'src/bitcoin/ultra/**/*.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
@@ -72,6 +77,9 @@ module.exports = {
     'src/bitcoin/receipt/**/*.ts',
     'src/config/wallet-features.ts',
     'src/config/wallet-feature.guard.ts',
+    // The pre-computed portfolio (endpoint side; the sync job is under src/sync/).
+    'src/portfolio/**/*.ts',
+    'src/migrations/1798800000000-PortfolioHistory.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

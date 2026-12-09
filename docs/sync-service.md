@@ -32,10 +32,10 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads                                                     | Writes                                                                                                                        |
-| ------------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | everything except the sync service's own `btc_probe_turn` | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows                                      |
-| `wallet_sync` | the tables it syncs                                       | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`) and its own `btc_probe_turn`; nothing of the others |
+| Role          | Reads                                                     | Writes                                                                                                                                                                    |
+| ------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | everything except the sync service's own `btc_probe_turn` | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows                                                                                  |
+| `wallet_sync` | the tables it syncs                                       | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`), the pre-computed portfolio (`portfolio_*`) and its own `btc_probe_turn`; nothing of the others |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_registry_state`, README.md "Assets") is written
 by migrations only: `wallet_api` may only read it, and `wallet_sync` has no right on it.
@@ -137,17 +137,33 @@ Without both URLs, in every environment including
 `PricesNotSynced`. One URL without the other stops the start. Requests carry only the asset, the currency, and the period, never
 customer data; they follow no redirect and have a time and size limit.
 
-| Job                   | Interval | Writes                                                                  |
-| --------------------- | -------- | ----------------------------------------------------------------------- |
-| `price-quotes`        | 30 s     | `price_quote`: the price per currency, the source time, `synced_at`     |
-| `price-history-1d`    | 2 min    | `price_point` of resolution `1d` for chf, eur, usd, replaced atomically |
-| `price-history-1w`    | 5 min    | the same for `1w`                                                       |
-| `price-history-1m/1y` | 20 min   | the same for `1m` and `1y`                                              |
-| `price-history-all`   | 20 min   | the same for `all`                                                      |
+| Job                 | Interval | Writes                                                                                    |
+| ------------------- | -------- | ----------------------------------------------------------------------------------------- |
+| `price-quotes`      | 30 s     | `price_quote` per currency, and the newest point of every series of `price_point`         |
+| `price-history-<p>` | 10 min   | per period `1d`, `1w`, `1m`, `1y`, `all`: drops points older than the period, fills holes |
 
-Each table is read at least twice within its freshness limit (60 s for the price, 5 min, 15 min, and 1 h for the
-series). A malformed answer stores nothing; a failing currency does not keep the others stale. wallet-api answers the
-stored rows with their age (`syncedAt`, `ageSeconds`, `stale`, or `Last-Modified`), see README.md.
+A past price does not change, so a series is kept, not fetched again. Its history job starts it from the source; until
+then the price routes answer 503 `PricesNotSynced` for it. From then on the current price extends every series: one
+point per step (5 minutes for `1d`, an hour for `1w` and `1m`, a day for `1y` and `all`, the resolutions CoinGecko
+`market_chart` answers for these periods). Within the step of the newest point the current price takes that point's
+place; in a later step it adds one, and the past step stays as it is. A price older than the newest point does not enter
+the series, and neither does one for a series whose newest point is more than three steps back (after a stop): that
+series stays stale, and is answered as stale, until its history job has filled the gap.
+
+The source's series (`market_chart`, `days` 1, 7, 30, 365, or `max`) is asked only for a series with a hole
+(`src/sync/prices/price-series.ts`): it is empty, it starts more than three steps after the start of its period, two
+points are more than two steps apart (so every time stays within a step of a point, as receipts need), or its newest
+point is more than three steps old. Only steps without a point are filled, never the current step; a stored point
+stays. An empty series and a stale end are asked for on every run; another hole the source cannot fill either is asked
+for again only after a restart of the sync service or once the holes change. Each history job also drops the points
+before the start of its period, except the newest of them when it is at most three steps older (a start lost in a stop
+is a hole), before the check and after a fill; the newest point of a series always stays, and `all` keeps everything.
+
+The quotes and the series points of one run are written in one database transaction. A series counts as fresh by the
+write of its newest point (a point filled from the source counts at its own time), so the 30 s of the current price keep
+every series within its limit (60 s for the price, 5 min, 15 min, and 1 h for the series). A malformed answer stores
+nothing; a failing currency does not keep the others' holes open. wallet-api answers the stored rows with their age
+(`syncedAt`, `ageSeconds`, `stale`, or `Last-Modified`), see README.md.
 
 ## Bitcoin
 
@@ -377,6 +393,124 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an
   address write.
 
+## Portfolio
+
+The portfolio job (`src/sync/portfolio/`) computes, per wallet account, the total value of its wallets and the history
+of it for the chart, so that `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history` answer stored rows only
+(README.md, "Portfolio"). It runs only while the feature `portfolioHistory` of the environment is on
+(`src/config/environments/<env>.ts`; on in `dev`, off in `stg`, `prd`, and `loc`); while it is off the module has no
+job, the tables stay as they are, and the routes answer 403. It reads only the database: the Bitcoin rows the chain
+sync keeps and the prices of the price jobs. `SYNC_PORTFOLIO_INTERVAL_SECONDS` (optional, 5 to 30, default 30) is
+the pause between two runs of the job `portfolio`; at most 30, because the routes answer an account `stale` after 2
+minutes without a look of the job, which allows four missed runs.
+
+Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes them, wallet-api reads them):
+
+- `portfolio_account`, one row per wallet account: the total value per currency, the md5 of the wallets it was
+  computed from (`wallets_key`), the key of all its inputs (`inputs_key`), `computed_at` (the time of the current
+  points), `checked_at` (the job's last look at the account), and `synced_at` (up to when the computed values are known
+  current: the time of the computation, or the last confirmation of a chain tip that was behind then; the routes answer
+  it as `syncedAt` while a holding is `stale`).
+- `portfolio_holding`, per account, `asset_id`, and `source`: `state`, the current `balance` (smallest unit,
+  `numeric`; null exactly while `syncing`), `test_value`, the value per currency, and the `decimals` and `price_asset`
+  that value it.
+- `portfolio_point`, per holding, `resolution` (the period), and `time`: the balance and its value per currency at
+  each time of the grid of the period; none while the holding syncs.
+- `portfolio_total_point`, per account, `resolution`, and `time`: the total value per currency at the same times; null
+  where a holding's value is not known.
+
+`asset_id` is the text key of the asset registry (`<network id>:<symbol>`, for example `Bitcoin:BTC`), without a
+foreign key; `source` is a short name (`chain` today). A further asset or a later source such as `fiat` adds rows, no
+columns, and each holding is one asset of one source, so nothing is counted twice. Each value is a column per currency
+(`value_chf`, `value_eur`, `value_usd`). A value that is not known is null, never 0.
+
+**Sources.** `chain` (`bitcoin-portfolio-source.ts`): per Bitcoin blockchain on which the account registered a
+descriptor or asked for an address, one holding of BTC (`<blockchain>:BTC`) over the addresses of its descriptors
+(the `wsh(` descriptors of its DFX Ultra accounts included; without the addresses another account owns,
+`btc_address_owner`) and the addresses it asked for that have not expired
+(`requestExpired`), each address once. Its current balance is the confirmed plus unconfirmed balance of the addresses;
+its history is the net change per confirmed transaction of these addresses together (a transaction between two of
+them counts once, with its fee) at its block time. Test networks are valued with the BTC price and flagged
+(`test_value`), as in `balance-history`. Only the blockchains of `SYNC_BITCOIN_BLOCKCHAINS` (section "Bitcoin") are
+read: a wallet on another blockchain is never synced by this sync service, so it has no holding.
+
+**A run.**
+
+1. Reads the prices (`price_quote`, `price_point`) and the chain tips once. A tip is current while it was confirmed
+   within the last minute and the index is at most 2 blocks behind its node (`syncState` of the routes).
+2. Reads, in one query, the key of every account with a wallet: the md5 of its wallets (descriptors, and requests with
+   the time of their first request) and the md5 of every row its portfolio depends on (how far each descriptor is
+   scanned, the status, sync time, and balances of each address, whether another account owns one, whether a request
+   expired). A new transaction, a reorg, or a late block time makes the chain sync read the address again, which changes
+   its sync time and so the key.
+3. Deletes the portfolio of every account without a wallet.
+4. An account whose stored `inputs_key` equals the hash of its key with the series prices, the tips, and the current
+   15-minute step is current: only its `checked_at` moves. The series prices are the first price of each series and the
+   prices it gives at the times of the grid before now (`seriesVersions`), not the time a series or a current price was
+   written. The series are kept: the current price only replaces or adds the newest point of each series, which
+   normally lies after the grid times and so makes no account due (while the source time lags behind a step boundary,
+   each new price written before that boundary makes the accounts due once more); `price-history-<p>`, which drops old
+   points and fills holes every 10 minutes, makes the accounts due when it changes the first price of a series (as the
+   start of a fixed period moves on, mostly at every run of `1d`) or a price at a grid time. Every other account is
+   computed again, those never computed first, then those checked longest ago, at most 100 per run; with more due, the
+   job runs again right after.
+5. Computes each due account in a database transaction of its own (repeatable read, so it sees one snapshot of the
+   chain rows): its holdings, the points of every period, the totals; then writes the account and holdings rows and,
+   of the points, only those that are new, changed, or gone. So a late transaction or a reorg rewrites the points from
+   its block time on, a new series price only the points at its times, and the passing time only the points that enter
+   or leave a period. A holding computed before whose wallets sync again is kept instead (below).
+6. When a current price differs from the one of the last revaluation (or after a start), revalues in one transaction
+   and in SQL, for all accounts at once, what depends on the current price alone: each holding's value, the totals, and
+   the current points (those at `computed_at`) of the holdings and totals. It writes only the rows whose values change;
+   no series is computed and no other point is written. The arithmetic is that of the computation (double precision,
+   half a cent rounded up), so the next computation of the account gives the same values.
+
+**The grid.** Every period has fixed times aligned to Unix time 0: every 15 minutes for `1d` (96 points), 2 hours for
+`1w` (84), 8 hours for `1m` (90), 4 days for `1y` (91 or 92), each followed by the current point at the time of the
+computation; `all` starts at the step before the account's oldest transaction, with a step of 1 day doubled until at
+most 119 steps fit. All holdings of an account share these times, so a total point is the sum of the holdings' points
+at the same time. A step point has the confirmed balance at its time (a dip below 0 from block times out of order is
+0); the current point has the confirmed plus unconfirmed balance. A step point is valued with the last price at or
+before its time of the series of its currency and period (the first price when it is older); the current balance and
+the current point with the current price, so the current point of the total is the total.
+
+**States and the initial synchronization.** A holding is `syncing` while one of its wallets has not finished its
+initial synchronization: a descriptor not scanned to its gap limit (`scanned_at` null), an address not `synced`, or a
+requested address not synced since the account first asked for it. Its balance and values are null, it has no points,
+and the account's total and total points are null: missing data is never stored as a confirmed 0. A holding is `stale`
+while its blockchain's tip is not current or a confirmed transaction has no block time yet; it is computed all the same.
+The routes add two cases from the database: an account whose wallets differ from `wallets_key` (a wallet the job has
+not computed yet, or one removed) is `syncing` with every holding answered `syncing` and its balance and values null,
+and one whose `checked_at` is older than 2 minutes is `stale`. The initial
+synchronization never blocks a route: registering a wallet writes request rows only, as before, and the routes answer
+`syncing` until the job has computed it.
+
+**Synchronized again is not the initial synchronization.** An address of a holding the job computed before can leave
+`synced` again: a reorg sets it back to `pending` (or keeps it in `error`), the probe pauses it after errors, and a
+descriptor whose gap grew is scanned again (`scanned_at` null). When the account still has the wallets it was computed
+with (`wallets_key`) and a holding stored as `synced` or `stale` has such a wallet, the job keeps the stored portfolio
+of the account as it is (balance, values, points, totals; nothing is deleted, nothing becomes 0 or null), marks every
+`synced` holding of the account `stale` (none is computed again meanwhile, also one on another blockchain; a holding
+still in its initial synchronization stays `syncing`), and moves only `inputs_key` and `checked_at`; a new current price still revalues its current values.
+Once the wallets are synced again, their key changes and the account is computed again. A new wallet (other
+`wallets_key`) is an initial synchronization: `syncing` as above. A requested address refused for its long history
+(`error`, `history too long`) is not synced again while its request lives, so it is no such re-sync: the account is
+computed with that holding `syncing` (its balance null, its points dropped), and its other holdings stay current.
+
+**Reorgs and late transactions.** The chain sync rolls back above the fork point and reads the affected addresses
+again (section "Bitcoin"). While they are not synced again, the computed holdings of the account keep their stored
+points, `stale` (above). Once they are synced, their key changes, the account is computed again in the next run, and only the points
+from the first changed block time on are written; the points before the fork stay the same rows. A transaction
+learned of late is the same: it is counted from its block time, the earlier points stay.
+
+Scale: a run reads the keys of all accounts with one query over the descriptors, requests, and watched addresses, and
+computes only the due accounts. A rewritten price that changes nothing makes no account due. A new current price
+revalues the current values of all accounts in four set-based statements, without computing a series. The first price
+of a series that moves as a fixed period moves on (at almost every run of `price-history-1d`, every 10 minutes), a
+series price that moves at a grid time, and the next 15-minute step make every account due, so each account is computed
+about every 5 to 10 minutes; its writes stay small because only changed points are written. An instance with many
+accounts works through them in batches of 100 per run, the job running again at once while accounts are due.
+
 ## Spark
 
 The Spark part (`src/sync/spark/`, [spark-spike.md](spark-spike.md), step S2) runs only while the spark family of the
@@ -533,10 +667,12 @@ every merge (CONTRIBUTING.md).
   (`src/bitcoin/bitcoin-send.*`, tests in `test/send/`, as the role `wallet_api`), the database read routes
   (`src/bitcoin/chain/`, tests in `test/chain/`), the price routes (`src/prices/`), the central asset registry with
   the feature switches (`src/assets/`, `src/config/wallet-features.ts`, `src/config/wallet-feature.guard.ts`, the
-  migration `1798741200000-AssetRegistry`, tests in `test/assets/` and `test/wallet-features.spec.ts`), and the
-  receipts of chain transactions (`src/receipts/`, `src/bitcoin/receipt/`, tests in `test/receipts/`). It needs a
-  Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and drop and recreate the roles
-  `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a superuser:
+  migration `1798741200000-AssetRegistry`, tests in `test/assets/` and `test/wallet-features.spec.ts`), the receipts
+  of chain transactions (`src/receipts/`, `src/bitcoin/receipt/`, tests in `test/receipts/`), and the pre-computed
+  portfolio (its sync job in `src/sync/portfolio/`, its routes in `src/portfolio/`, the migration
+  `1798800000000-PortfolioHistory`, tests in `test/portfolio/`). It needs a Postgres server of its own: the tests wipe
+  the database of `SYNC_TEST_DATABASE_URL` and drop and recreate the roles `wallet_api` and `wallet_sync` (roles
+  belong to the server). Its user must be a superuser:
 
 ```sh
 docker run -d --name wallet-sync-test -e POSTGRES_USER=wallet -e POSTGRES_PASSWORD=wallet \
