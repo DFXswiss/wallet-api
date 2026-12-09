@@ -1,6 +1,7 @@
 import { HDKey } from '@scure/bip32';
 import { createHash } from 'node:crypto';
 import {
+  MAX_SECRET_SCAN_DEPTH,
   assertNoPlaintextSecret,
   base58check,
   isSecretFieldName,
@@ -113,6 +114,9 @@ describe('the plaintext guard of the password wallet', () => {
       // Upper and mixed case without 0x as well.
       key.toString('hex').toUpperCase(),
       `${key.toString('hex').slice(0, 32)}${key.toString('hex').slice(32).toUpperCase()}`,
+      // A 64-byte BIP-39 seed in hex, also with 0x.
+      Buffer.alloc(64, 0x5a).toString('hex'),
+      `0x${Buffer.alloc(64, 0x5a).toString('hex')}`,
       // The uncompressed mainnet example of the Bitcoin wiki.
       '5HueCGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvhTVqvbTLvyTJ',
       wif(0x80, true),
@@ -140,6 +144,9 @@ describe('the plaintext guard of the password wallet', () => {
       encode58check(Buffer.concat([Buffer.from([0x01, 0x02, 0x03, 0x04]), Buffer.alloc(74, 0x80)])),
       encode58check(Buffer.alloc(60, 0x80)),
       key.toString('hex').slice(2),
+      // An uncompressed public key in hex (65 bytes) and 63 bytes in hex.
+      `04${'ab'.repeat(64)}`,
+      'cd'.repeat(63),
       b64(48, 3),
       // A base64url wrapped key of 48 bytes with letters outside the hex digits.
       'Q'.repeat(64),
@@ -160,12 +167,19 @@ describe('the plaintext guard of the password wallet', () => {
     expect(base58check('short')).toBeUndefined();
   });
 
-  it('walks a deep body without exhausting the stack', () => {
+  it('refuses a body nested deeper than it walks, without exhausting the stack, and takes a wide one', () => {
     let deep: unknown = 'end';
     for (let n = 0; n < 100_000; n++) {
       deep = n % 2 === 0 ? [deep] : { next: deep };
     }
-    expect(refused(deep)).toBe('ok');
+    expect(refused(deep)).toBe('PlaintextSecretRefused');
+    // Exactly as deep as it walks: still read.
+    let shallow: unknown = 'end';
+    for (let n = 0; n < MAX_SECRET_SCAN_DEPTH; n++) {
+      shallow = { next: shallow };
+    }
+    expect(refused(shallow)).toBe('ok');
+    expect(refused({ next: shallow })).toBe('PlaintextSecretRefused');
     expect(refused({ items: Array(200_000).fill(0) })).toBe('ok');
   });
 });

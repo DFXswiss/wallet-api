@@ -38,8 +38,8 @@ export class BitcoinReceiptController {
     name: 'importId',
     required: false,
     description:
-      'The id of an imported seed (M-03 part B): the receipt of that wallet. Without it the receipt is of the ' +
-      'passkey wallet, as `account` answers it.',
+      'The id of an imported seed (M-03 part B) or of another wallet of `GET /v1/wallet/wallets` but the passkey ' +
+      'wallet: the receipt of that wallet. Without it the receipt is of the passkey wallet, as `account` answers it.',
   })
   @ApiProduces('application/pdf')
   @ApiOkResponse({ description: 'The PDF receipt, as a download.', schema: { type: 'string', format: 'binary' } })

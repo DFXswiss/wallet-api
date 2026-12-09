@@ -4,32 +4,43 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 
 // The features of wallet-api that are deployed switched off until they are released, one boolean switch each:
 // - `assetList`: `GET /v1/wallet/assets`, the central registry of networks and assets (README.md, "Assets").
+// - `businessReceipts`: `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`, the PDF
+//   receipt of an entry of the merged history and its CoinTracking export (README.md, "Business receipts"); they also
+//   need `dfxHistory`.
 // - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
 //   transaction of the wallet (README.md, "GET transactions/:txid/receipt").
 // - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
 //   (`/v1/wallet/dfx-link`, `/v1/wallet/history`; README.md, "DFX history"), and its sync jobs.
+// - `fiatBalances`: `GET /v1/wallet/fiat`, the EUR and CHF balances of the linked DFX account, and the sync job that
+//   reads them from the DFX API (`dfx.fiat-balances`; README.md, "Fiat balances").
 // - `hardwareWallets`: the request field `bip32Derivation` of `POST /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32
 //   derivation for a hardware wallet (README.md, "Hardware wallets"); while off, `true` answers 403
 //   `WalletFeatureDisabled` before the service's other checks (BitcoinSendService.prepare).
 // - `passwordWallet`: the wallet seed of a passkey without PRF, stored as device-made ciphertext under a personal
 //   password (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password[/begin]`, `seedProtection` of
-//   `POST /v1/wallet/register/finish`, and `passphrase` key slots of imported seeds; README.md, "Password wallet").
+//   `POST /v1/wallet/register/finish`, and `passphrase` key slots of imported seeds and private-key wallets; README.md,
+//   "Password wallet" and "Wallets").
 // - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history`, the pre-computed total value
 //   of the account and its history, and the sync job that computes them (README.md, "Portfolio").
 // - `ultra`: the DFX Ultra 2-of-3 multisig account, the routes `/v1/wallet/ultra/:blockchain/*` (README.md, "DFX
 //   Ultra").
+// - `walletManagement`: the `/v1/wallet/wallets` routes, the wallet list of the account, watch-only wallets from
+//   addresses or extended public keys, and private-key wallets (README.md, "Wallets").
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
-// (WalletFeatureGuard).
+// (WalletFeatureGuard). `GET /v1/wallet/config` answers every switch under `features`.
 export const WALLET_FEATURES = [
   'assetList',
+  'businessReceipts',
   'chainReceipts',
   'dfxHistory',
+  'fiatBalances',
   'hardwareWallets',
   'passwordWallet',
   'portfolioHistory',
   'ultra',
+  'walletManagement',
 ] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];
@@ -88,5 +99,14 @@ export class WalletFeatures {
     if (!this.isEnabled(feature)) {
       throw WalletErrors.walletFeatureDisabled();
     }
+  }
+
+  // `features` of GET /v1/wallet/config: every feature with its switch, never a missing key.
+  toResponse(): Record<WalletFeature, boolean> {
+    const features = {} as Record<WalletFeature, boolean>;
+    for (const feature of WALLET_FEATURES) {
+      features[feature] = this.switches[feature];
+    }
+    return features;
   }
 }

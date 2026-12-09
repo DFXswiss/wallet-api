@@ -26,39 +26,51 @@ const BASE_ENV = {
 const EXPECTED = {
   prd: {
     assetList: false,
+    businessReceipts: false,
     chainReceipts: false,
     dfxHistory: false,
+    fiatBalances: false,
     hardwareWallets: false,
     passwordWallet: false,
     portfolioHistory: false,
     ultra: false,
+    walletManagement: false,
   },
   stg: {
     assetList: false,
+    businessReceipts: false,
     chainReceipts: false,
     dfxHistory: false,
+    fiatBalances: false,
     hardwareWallets: false,
     passwordWallet: false,
     portfolioHistory: false,
     ultra: false,
+    walletManagement: false,
   },
   dev: {
     assetList: true,
+    businessReceipts: true,
     chainReceipts: true,
     dfxHistory: true,
+    fiatBalances: true,
     hardwareWallets: true,
     passwordWallet: true,
     portfolioHistory: true,
     ultra: true,
+    walletManagement: true,
   },
   loc: {
     assetList: false,
+    businessReceipts: false,
     chainReceipts: false,
     dfxHistory: false,
+    fiatBalances: false,
     hardwareWallets: false,
     passwordWallet: false,
     portfolioHistory: false,
     ultra: false,
+    walletManagement: false,
   },
 } as const;
 
@@ -68,23 +80,29 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the seven wallet features, in alphabetical order', () => {
+  it('knows exactly the ten wallet features, in alphabetical order', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
+      'businessReceipts',
       'chainReceipts',
       'dfxHistory',
+      'fiatBalances',
       'hardwareWallets',
       'passwordWallet',
       'portfolioHistory',
       'ultra',
+      'walletManagement',
     ]);
     expect(isWalletFeature('assetList')).toBe(true);
+    expect(isWalletFeature('businessReceipts')).toBe(true);
     expect(isWalletFeature('chainReceipts')).toBe(true);
     expect(isWalletFeature('dfxHistory')).toBe(true);
+    expect(isWalletFeature('fiatBalances')).toBe(true);
     expect(isWalletFeature('hardwareWallets')).toBe(true);
     expect(isWalletFeature('passwordWallet')).toBe(true);
     expect(isWalletFeature('portfolioHistory')).toBe(true);
     expect(isWalletFeature('ultra')).toBe(true);
+    expect(isWalletFeature('walletManagement')).toBe(true);
     expect(isWalletFeature('__proto__')).toBe(false);
     expect(isWalletFeature(1)).toBe(false);
   });
@@ -183,6 +201,17 @@ describe('wallet feature configuration', () => {
         message: 'WalletFeatureDisabled',
       });
     }
+  });
+
+  it.each(WALLET_FEATURES)('lists every switch for GET /v1/wallet/config, %s on alone and off alone', (feature) => {
+    expect(new WalletFeatures({ ...allFeatures(false), [feature]: true }).toResponse()).toEqual({
+      ...allFeatures(false),
+      [feature]: true,
+    });
+    expect(new WalletFeatures({ ...allFeatures(true), [feature]: false }).toResponse()).toEqual({
+      ...allFeatures(true),
+      [feature]: false,
+    });
   });
 });
 

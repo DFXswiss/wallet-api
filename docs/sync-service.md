@@ -32,21 +32,25 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads                                                     | Writes                                                                                                                                                                                                                                                                                         |
-| ------------- | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | everything except the sync service's own `btc_probe_turn` | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                            |
-| `wallet_sync` | the tables it syncs                                       | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`) and its own `btc_probe_turn`; nothing of the others |
+| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                   |
+| ------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | everything except the sync service's own `btc_probe_turn`                               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                      |
+| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`) and its own `btc_probe_turn`; nothing of the others |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_registry_state`, README.md "Assets") is written
 by migrations only: `wallet_api` may only read it, and `wallet_sync` has no right on it.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
-`wallet_history_entry`, and `wallet_history_state` (`test/sync/dfx/dfx-history.db-spec.ts` checks the grants).
+`wallet_history_entry`, and `wallet_history_state` (`test/sync/dfx/dfx-history.db-spec.ts` checks the grants). The
+fiat balances (`fiat_sync_state`, `fiat_balance`, `fiat_balance_movement`) are written only by the sync service and
+read by wallet-api (`test/sync/dfx/dfx-fiat.db-spec.ts`).
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
-expired requests (`btc_address_request`); wallet-api inserts requests and renews their times only (an expired request
-starts again with a new `first_requested_at`). wallet-api records the owner of an address once, the account whose
+expired requests (`btc_address_request`), except those of a wallet's fixed addresses (`account_wallet_address`, which it
+may read); wallet-api inserts requests and renews their times only, and detaches the watch row of a fixed wallet address
+from the descriptors of an imported seed it deletes (an expired request
+starts again with a new `first_requested_at`, except the kept request of a fixed address of the account's own wallet). wallet-api records the owner of an address once, the account whose
 submit of a signed spend of it passed the signature check first (`btc_address_owner`); the sync service only reads it,
 and nobody changes or deletes it. The one-time migration `ProvenAddressOwner1798480000000` deleted the owner rows of
 the earlier rule (the first account that asked) unless a transaction of their account that spends from the address has
@@ -58,8 +62,10 @@ txid of a transaction the key holder sent elsewhere, is kept as well (the same l
 `POST prepare`, "What remains"). The owner decides over a
 descriptor of another account that derives the address: prepare, `account`, and `balance-history` treat such an
 address as no address of that descriptor, also while its row stays linked (an owner whose signed submit came after the
-gap extension linked the address; wallet-api may update only `last_requested_at` of `btc_watched_address`, so it
-cannot unlink a row). The last turn of each account on probation (`btc_probe_turn`, below) is the sync service's alone;
+gap extension linked the address; wallet-api may update `last_requested_at`, `descriptor_id`, `chain`, and
+`derivation_index` of `btc_watched_address`. The database allows any value in the last three columns: only the code of
+wallet-api limits them to null, which it sets only for the fixed wallet addresses of an imported seed it deletes, so it
+does not unlink such a row and never links one). The last turn of each account on probation (`btc_probe_turn`, below) is the sync service's alone;
 wallet-api has no access to it.
 
 **Deploy condition of `ProvenAddressOwner1798480000000`.** The migration runs once, when the first container of the new
@@ -363,7 +369,15 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   (wallet-api counts each account's own requests there): a request expires by its own last request, after 30 days, or
   180 for an address with activity, also when the address stays watched for someone else; wallet-api starts an
   expired request again as a first request. A wallet that comes back after the window sees such an address as syncing
-  for one pass. The addresses are deleted in a transaction of their own, locked in address order, and the requests of
+  for one pass. A fixed address of an address, private-key, or `xpub` wallet (`account_wallet_address`, README
+  "Wallets") is never deleted while a wallet holds it, and neither is the request of the wallet's own account; the sync service only
+  reads that table. When an imported seed is deleted, wallet-api first sets `descriptor_id`, `chain`, and
+  `derivation_index` of the watch rows of such addresses that its descriptors derived to null, so the cascade of the
+  descriptor does not take them: they stay watched, with their rows of `btc_address_transaction` and `btc_utxo` and
+  their sync time, as requested addresses; a fixed address of the deleting account's own wallet, which had no request
+  while the account's own descriptor derived it, gets one as of its last sync, so it stays visible. It holds the advisory lock of each of those descriptors' watch rows
+  (`DESCRIPTOR_LINK_ADVISORY_LOCK`) meanwhile; the sync service takes it shared while it adds or links derived
+  addresses, so a link in progress is waited for and a later one fails on the deleted descriptor. The addresses are deleted in a transaction of their own, locked in address order, and the requests of
   each account under its advisory lock, so the expiry never deadlocks with a request of wallet-api. The expiry never
   touches `btc_address_owner`: the account whose signed spend of an address was submitted first stays its owner, also
   when another account asks for the address after its watch row was deleted. A request waits for its first sync while it
@@ -438,8 +452,9 @@ columns, and each holding is one asset of one source, so nothing is counted twic
 **Sources.** `chain` (`bitcoin-portfolio-source.ts`): per Bitcoin blockchain on which the account registered a
 descriptor or asked for an address, one holding of BTC (`<blockchain>:BTC`) over the addresses of its descriptors
 (the `wsh(` descriptors of its DFX Ultra accounts included; without the addresses another account owns,
-`btc_address_owner`) and the addresses it asked for that have not expired
-(`requestExpired`), each address once. Its current balance is the confirmed plus unconfirmed balance of the addresses;
+`btc_address_owner`) and the addresses it asked for whose request has not lapsed (`requestLapsed`: not expired, or a
+fixed address a wallet of the account holds, `account_wallet_address`), each address once. Its current balance is the
+confirmed plus unconfirmed balance of the addresses;
 its history is the net change per confirmed transaction of these addresses together (a transaction between two of
 them counts once, with its fee) at its block time. Test networks are valued with the BTC price and flagged
 (`test_value`), as in `balance-history`. Only the blockchains of `SYNC_BITCOIN_BLOCKCHAINS` (section "Bitcoin") are
@@ -625,12 +640,74 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
 | `SPARK_PACKAGE_LIFETIME_SECONDS`   | no               | how long a prepared send package may be signed and published, 300                                                                                                  |
 | `SPARK_REQUEST_TIMEOUT_SECONDS`    | no               | a receive or send request not taken up by an open wallet fails after this (`no-session`), also while its session is live and its wallet waits for an instance, 600 |
 
+## Fiat balances
+
+The fiat balance part (`src/sync/dfx/`) runs only while the features `fiatBalances` and `dfxHistory` of the
+environment are both on (`src/config/environments/<env>.ts`: `dev` only): the links it reads are created, unlinked,
+and ended only by the DFX history, so without it a link could be neither unlinked nor ended while its balances are
+still read. While either is off it has no jobs, reads none of its variables, and logs nothing. It reads the DFX API
+with the credentials of the DFX links of the DFX history (below), so it needs the same two variables,
+`SYNC_DFX_API_URL` and `SYNC_DFX_CREDENTIAL_KEY`, with the same rules; while it is on without them it has no jobs and
+warns once, and the route then answers `notSynced` for every linked account.
+
+- **Source.** The DFX API, with the read-only credential of the account's DFX link (`dfx_link` of the DFX history: the
+  credential the app granted once with the DFX login, sealed by wallet-api to the sync service's key; only the sync
+  service opens it). The job reads only `active` links, sends the credential in the header `DFX-HISTORY-TOKEN` as
+  `dfx.links` does, and reads `GET /v1/fiat-balance`
+  (`{ balances: [{ currency, available, reserved, pending }], updated }`) and
+  `GET /v1/fiat-balance/history?currency&from&limit` (an array of
+  `{ id, type, currency, amount, availableDelta, reservedDelta, orderId?, transactionUid?, created }`, `type` one of
+  `DepositCredited`, `BuyReserved`, `BuyReservationReleased`, `BuySettled`, `SaleProceedsCredited`, `PayoutReserved`,
+  `PayoutSent`, `PayoutReturned`; oldest first, starting at `from`, which is inclusive: the paging below relies on that
+  order). GET only, no redirect, 15 s and 1 MiB per answer. Amounts are decimals with at most two places; another
+  answer stores nothing. Requests carry the credential of one account and nothing of another; errors are stored as
+  short codes, never with the credential or an answer.
+- **`dfx.fiat-balances`** (`SYNC_DFX_FIAT_INTERVAL_SECONDS`, 60 s, at most 150 s, half the five minutes after which
+  the route answers `stale`): per run at most `SYNC_DFX_FIAT_BATCH` (50)
+  `active` links that were not tried within the interval, never tried first. Per account the balances, then per
+  currency the movements created at or after one hour before the newest stored one (`HISTORY_OVERLAP_MS`, so a movement
+  the DFX API shows only after a newer one is still read; one read again is stored once; pages of 100, the next page
+  from the newest time of the page before, at most 20 pages per currency and run), stored in one transaction with
+  `fiat_sync_state.synced_at`.
+  Like `dfx.links`, the store first locks the link while it is still `active` with the sealed credential that was read
+  (`FOR UPDATE`), so nothing is stored for a link that was unlinked, refused, or linked again meanwhile. A failure for
+  one account (`unauthorized`, `http-<status>`, `no-json`, `too-large`, `malformed`, `unreachable`, `history-stuck`, or
+  `credential-unreadable` for a credential that does not open with the configured key, which is then not sent) is
+  recorded on it (`fiat_sync_state.error`, last synced rows kept) and does not stop the others; the run fails only when
+  the database fails or every account it tried failed for another reason than `unauthorized` or
+  `credential-unreadable`. A refused or unreadable credential is ended by `dfx.links`, not here. With more accounts due
+  than the batch, the job runs again at once.
+- **End of a link.** When `dfx.links` ends a link (`revoked` after an unlink, `refused`), it deletes the account's
+  `fiat_*` rows with the credential in the same transaction, so a later link, possibly of another DFX account, starts
+  empty. Deleting the wallet account deletes them as well (`ON DELETE CASCADE` over `dfx_link`).
+- **`dfx.fiat-rates`** (`fiatRateJob`, prepared, not scheduled yet): the value of one EUR and one CHF in `chf`,
+  `eur`, and `usd`, derived from the stored BTC prices (BTC in the currency divided by BTC in EUR or CHF), written as
+  `price_quote` and `price_point` rows of the assets `eur` and `chf`. No further source is asked. A derived quote
+  carries the older `source_time` and `synced_at` of its two BTC quotes, and every point of a derived series the oldest
+  `synced_at` of its two BTC series, so a rate never looks fresher than the BTC prices it comes from; a series is
+  written again when its points or that time change. They are there for the pre-computed portfolio, which does not
+  value fiat holdings yet. The portfolio job keys on every stored price series, so these rows would make it compute
+  every account again without any holding using them; the job is therefore scheduled together with the portfolio's
+  fiat holdings, in a later pull request.
+- **Portfolio source.** `fiatHoldings` (`src/sync/dfx/fiat-portfolio-source.ts`) gives the holdings `fiat:EUR` and
+  `fiat:CHF` (source `fiat`, cents) with their ledger: value `available + reserved`, `pending` never counted, each
+  movement with what it moved of `available + reserved`, and an opening entry for what the stored movements do not
+  explain. It is the input for the pre-computed portfolio; the portfolio job does not call it yet.
+
+| Variable                         | Required     | Meaning                                                                       |
+| -------------------------------- | ------------ | ----------------------------------------------------------------------------- |
+| `SYNC_DFX_API_URL`               | with the key | as for the DFX history (below)                                                |
+| `SYNC_DFX_CREDENTIAL_KEY`        | with the URL | as for the DFX history (below): the key that opens the sealed link credential |
+| `SYNC_DFX_FIAT_INTERVAL_SECONDS` | no           | interval of `dfx.fiat-balances`, 60 (10 to 150)                               |
+| `SYNC_DFX_FIAT_BATCH`            | no           | linked accounts one run of `dfx.fiat-balances` syncs, 50 (1 to 1000)          |
+
 ## DFX history
 
 The DFX history part (`src/sync/dfx/`, README.md "DFX history") runs only while the feature `dfxHistory` of the
 environment is on (`src/config/environments/<env>.ts`: on in `dev`, off in `stg`, `prd`, and `loc`). Then the job
 `history.match` always runs, and the job `dfx.links` when both variables below are set; without them the service warns
-and links stay unsynced, one without the other stops the start.
+and links stay unsynced, one without the other stops the start. The fiat balance job (section "Fiat balances" above)
+uses the same two variables with the same rules and runs while `fiatBalances` and `dfxHistory` are both on.
 
 | Variable                  | Required     | Meaning                                                                                                                |
 | ------------------------- | ------------ | ---------------------------------------------------------------------------------------------------------------------- |
@@ -656,7 +733,8 @@ again.
   failed every link it tried.
 - **Refusal.** 401 or 403 of the DFX API, or a credential that does not open with the configured key (another key id,
   another account, changed bytes), ends the link as `refused` (`credential-refused`, `credential-unreadable`): the
-  credential and the account's DFX rows are deleted.
+  credential and the account's DFX rows are deleted, its `fiat_*` rows included. Only `dfx.links` ends a link;
+  `dfx.fiat-balances` records a refused or unreadable credential in `fiat_sync_state` and leaves the link to it.
 - **Revocation.** The DFX API answering 200, 204, 401, 403, or 404 counts as revoked. A revocation that keeps failing is
   retried with the same backoff and given up after a day (`revoke-failed`); the credential and the rows are deleted all
   the same, and the user can revoke the credential at the DFX API. A credential that does not open with the configured
@@ -666,7 +744,8 @@ again.
   the database's error code only; the other accounts of the run are matched, and the run fails after them, so
   `/health` shows it.
 - **Relinks.** Every write of the job names the sealed credential it read (`FOR UPDATE` of the link), so a relink of the
-  user meanwhile is never overwritten, ended, or filled with the rows of the old credential.
+  user meanwhile is never overwritten, ended, or filled with the rows of the old credential. The fiat balance store does
+  the same for its sync and its failure record.
 - **Every wallet.** The chain transactions of an account are those of its addresses as the portfolio values them
   (`accountAddressesSql`, `src/bitcoin/chain/account-addresses.ts`): the addresses of its own descriptors that no other
   account owns, and the addresses it asked for whose request has not expired, each once it was synced after the
@@ -689,7 +768,8 @@ again.
   again right after a run that matched at least one account instead of waiting for its interval. A run in which every
   account failed waits its interval like any failed run, so a persistent failure never loops without a pause.
 - **What the DFX API receives.** The credential of one account and nothing else of the account; the requests follow no
-  redirect and have a time limit (30 s) and a size limit (16 MiB).
+  redirect and have a time limit (30 s) and a size limit (16 MiB). The fiat balance requests send the same credential
+  and, for the history, the currency, the start time, and the page size (15 s, 1 MiB; section "Fiat balances").
 
 ## Health and metrics
 
@@ -747,11 +827,12 @@ every merge (CONTRIBUTING.md).
   migration `1798741200000-AssetRegistry`, tests in `test/assets/` and `test/wallet-features.spec.ts`), the receipts
   of chain transactions (`src/receipts/`, `src/bitcoin/receipt/`, tests in `test/receipts/`), the pre-computed
   portfolio (its sync job in `src/sync/portfolio/`, its routes in `src/portfolio/`, the migration
-  `1798800000000-PortfolioHistory`, tests in `test/portfolio/`), and the DFX history routes (`src/dfx-history/`, the
+  `1798800000000-PortfolioHistory`, tests in `test/portfolio/`), the DFX history routes (`src/dfx-history/`, the
   migration `1798950000000-DfxHistory`, tests in `test/dfx-history/`; its sync side is under `src/sync/dfx/`, tests in
-  `test/sync/dfx/`). It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
-  drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
-  superuser:
+  `test/sync/dfx/`), and the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
+  `test/fiat/` and `test/sync/dfx/`). It needs a Postgres server of its own: the tests wipe the database of
+  `SYNC_TEST_DATABASE_URL` and drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server).
+  Its user must be a superuser:
 
 ```sh
 docker run -d --name wallet-sync-test -e POSTGRES_USER=wallet -e POSTGRES_PASSWORD=wallet \

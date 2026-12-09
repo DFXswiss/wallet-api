@@ -1,14 +1,14 @@
 # Contributing
 
 Changes to Wallet API come through a draft pull request against `develop`. Pull requests must not target `main` or
-`staging` directly; how a change reaches `staging` and `main`, by the rule and today, is in the section
-"Development and release workflow".
+`staging` directly; how a change reaches `staging` and `main` is in the section "Development and release workflow".
 
 ## Architecture rule
 
 Every endpoint reads and writes only the database of this service; only the separate sync service reaches providers
-and other programs; the passkey wallet talks to this service only, except the DFX login for buy and sell and for
-granting the read-only DFX history credential, which the rule names (wallet data never comes through it). The rule is
+and other programs; the passkey wallet talks to this service only, except the DFX login for buy, sell, the banking
+orders of the fiat balance, and granting the read-only DFX history credential, which the rule names (wallet data,
+balances and history included, never comes through it). The rule is
 [docs/architecture-rule.md](docs/architecture-rule.md). It is binding and comes before every other section here. A pull
 request that adds an outbound call (HTTP, RPC, websocket, forwarding) to an endpoint, imports a network client outside
 `src/sync/`, or lets endpoint code call the sync service is rejected.
@@ -35,13 +35,14 @@ this service and the sync service, not from the device (there is no exception fo
 Spark address and return destination checks and prices from its database. LNURL and Lightning-address lookups go
 through this service, which answers from its database; only the sync service contacts the LNURL servers (until step
 7b of docs/sync-migration-plan.md they are switched off). A pull
-request that moves the seed or the private key into this service in plaintext is incomplete; a seed reaches it only as
-device-made ciphertext, section "Seeds: device-encrypted ciphertext only".
+request that moves the seed or the private key into this service in plaintext is incomplete; a seed or an imported
+private key reaches it only as device-made ciphertext, section "Seeds: device-encrypted ciphertext only".
 
 ## Seeds: device-encrypted ciphertext only
 
-Seeds and private keys never reach this service in plaintext. A seed reaches it only as ciphertext made on the device,
-never with the key to it, and nothing in the service can decrypt it. Two kinds of seed are stored this way:
+Seeds and private keys never reach this service in plaintext. A seed or an imported private key reaches it only as
+ciphertext made on the device, never with the key to it, and nothing in the service can decrypt it. Three kinds of
+secret are stored this way:
 
 - An imported seed (M-03 part B): the rule for the imported seeds of measure M-03 part B, approved by the owner on
   2026-12-07 ("alles vollständig und professionell umsetzen", including this rule change). Routes and format:
@@ -52,6 +53,10 @@ never with the key to it, and nothing in the service can decrypt it. Two kinds o
   PRF with a mandatory personal password; this extension of the rule came with the pull request that adds the feature
   and was approved by the owner on 2026-12-08, with the order to merge the wallet requirements completed in full.
   Routes and format: README.md, section "Password wallet".
+- An imported private key (a `private-key` wallet, feature `walletManagement`): the owner's product requirements for
+  the wallet (section 3: private keys and seeds are encrypted on the device, only encrypted secrets are stored
+  centrally) put it under the same rule and format as an imported seed; only its public key arrives in plaintext.
+  Routes and format: README.md, section "Wallets".
 
 A pull request is incomplete when it lets a seed, a BIP-39 passphrase, a private key, a PRF output, a personal
 password, a key derived from one, a data key, or a key that wraps one reach this service in plaintext (in a request, a
@@ -67,21 +72,22 @@ the X25519 shared secret of a fresh key pair, never from a password, and the box
 whole forbidden list to both files: the seal may contain exactly that one HKDF call and nothing else of it, the box only
 the AES-GCM deciphering of the credential (no HKDF, no WebCrypto key derivation, no password key derivation).
 
-The repository starts with `main` only. The `ensure-branches.yml` workflow creates `develop` when that ref is absent.
-The `staging-from-main.yml` workflow owns `staging`, and nothing else does: it creates `staging` when absent,
-fast-forwards it to every new `main` head, and then starts the `stg` build, including when `staging` already points at
-the head. Today pull requests never target `staging`; the rule of the DFX workflow differs (section "Development and
-release workflow"). The pull request that introduces that workflow targets `develop` and
-becomes active when the bot release pull request reaches `main`. Later pull requests target `develop`.
+The repository starts with `main` only. On a push to `main`, the `ensure-branches.yml` workflow creates `develop` and
+`staging` from the new `main` head when a ref is absent; it never moves an existing branch. `staging` is fed only from
+`develop`, through the release pull request (section "Branch flow and deployments").
 
-The pull request from `develop` into `main` is opened only by the Auto Release PR workflow, as `github-actions[bot]`. A
-person does not open it. On the next push to `develop`, the workflow closes a release pull request that a person opened
-and opens its own. The status "Release PR from the bot" fails any other author, and the status "Main only from develop"
-fails any other head than this repository's `develop`.
+The release pull requests `develop` -> `staging` and `staging` -> `main` are opened only by the Auto Release PR workflow,
+as `github-actions[bot]`. A person does not open them. On the next push to `develop` or `staging`, the workflow closes a
+pull request of either pair that anyone else opened and opens its own. The status "Release PR from the bot" fails any
+other author, and the status "Release source branch" fails a pull request into `staging` whose head is not this
+repository's `develop` and one into `main` whose head is not this repository's `staging`.
 
 A38 is the review and local CI standard. The job inventory is `.github/a38.json`. The branch scope is
-`.github/pr-guard.json`. The guard enforces A38 on pull requests into `develop`. `main` is excluded: its only
-pull request is the release pull request from `develop`, which carries changes that already passed A38 on `develop`.
+`.github/pr-guard.json`. The guard enforces A38 on pull requests into `develop`. `staging` and `main` are excluded: their
+only pull requests are the release pull requests, which carry changes that already passed A38 on `develop`, so the
+bot-opened release pull requests get no A38 review comments. The guard reads `.github/pr-guard.json` from the default
+branch, so the exclusion of `staging` needs the default branch `develop` (switch-over steps in the section on the two
+gates below).
 
 The standard is pinned at
 <https://github.com/DFXswiss/agent/blob/3528240c62d72e8f50f8ec5ddda0c4d213f0f04a/docs/a38.md>.
@@ -105,32 +111,34 @@ slow job faster instead of raising its `timeout-minutes`.
   database, of the price routes, of the encrypted secrets (imported seeds and the wallet seed of the password wallet,
   with the passkey step-up of a password change and the migration `1798810000000-PasswordWallet`), of the asset
   registry with the feature switches (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the
-  pre-computed portfolio (its sync job, its routes, and the migration `1798800000000-PortfolioHistory`), and of the
-  DFX history (its sync jobs, its routes, and the migration `1798950000000-DfxHistory`), among them the grants of the
-  two database roles, and 100 % coverage of their modules.
+  pre-computed portfolio (its sync job, its routes, and the migration `1798800000000-PortfolioHistory`), of the DFX
+  history (its sync jobs, its routes, and the migration `1798950000000-DfxHistory`) with its business receipts and
+  CoinTracking export, of the wallets of an account (routes, the shared plaintext detector, and the migration
+  `1799010000000-WalletManagement`), and of the fiat balances (their sync jobs, the route, and the migration
+  `1799100000000-FiatBalance`), among them the grants of the two database roles, and 100 % coverage of their modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
 
-The A38 job inventory (`.github/a38.json`) covers only the first four, which need no database; the last three are
+The A38 job inventory (`.github/a38.json`) covers only the first four, which need no database; the other three are
 required all the same and run only in GitHub Actions.
 
 The time limits keep every run of a pull request or a push, waiting included, under ten minutes:
 
 - `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. A new commit of a pull request cancels the run of
   the older one; every push has a concurrency group of its own, so it neither waits nor is cancelled.
-- `a38-pr-event.yml`, `release-pr-author.yml`, `main-from-develop.yml`: 1 minute each. They only signal a pull request
-  event; their completion starts the guard or `main-pr-status.yml`.
-- `main-pr-status.yml`: 3 minutes. Its runs share one concurrency group, so a run waits at most 3 minutes for the one
+- `a38-pr-event.yml`, `release-pr-author.yml`, `release-source-branch.yml`: 1 minute each. They only signal a pull
+  request event; their completion starts the guard or `release-pr-status.yml`.
+- `release-pr-status.yml`: 3 minutes. Its runs share one concurrency group, so a run waits at most 3 minutes for the one
   before it and ends within 6 minutes; signal and status end within 7 minutes after GitHub starts the signal run. Its
   sweep every 10 minutes is no pull request or push run and has the same 3-minute limit.
-- `a38-guard.yml`: 4 minutes for a pull request event, a comment or a finished CI run; the runs of one pull request
+- `a38-guard.yml`: 4 minutes for a pull request event or a comment (a finished CI run starts no guard run, the owner's
+  lean-CI rule of 2026-12-09; the sweep at minutes 17 and 47 picks it up); the runs of one pull request
   share one concurrency group, so a run that waits for the run of the same pull request before it still ends within 8
   minutes. The sweep of all open pull requests (schedule, or manual dispatch with `all_open`) may take 45 minutes; it
   is no pull request or push run.
 - `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml`: build 5 minutes, then promote 2 minutes. Promote
   queues behind the promote of the same tag, so build, wait and promote end within 9 minutes.
-- `staging-from-main.yml` and `auto-release-pr.yaml` queue behind their own previous run: 4 minutes each, so wait and
-  run end within 8 minutes. The other workflows have one job of 5 minutes and no queue.
+- `auto-release-pr.yaml` queues behind its own previous run: 4 minutes, so wait and run end within 8 minutes. The other workflows have one job of 5 minutes and no queue.
 
 The workflows use GitHub-hosted runners only, never self-hosted ones: `test/workflow-runners.spec.ts` (part of
 `npm test`) fails on a `runs-on` that is not one of its GitHub-hosted labels, because a job whose label no runner serves
@@ -148,74 +156,85 @@ runs from the default branch and never checks out or runs pull request code does
 works this way: `a38-pr-event.yml` runs on every pull request event without permissions, and `a38-guard.yml` follows
 its completion through `workflow_run` and finds the pull request by the run's head branch and head SHA.
 
-The two gates of pull requests into `main` are the commit statuses "Release PR from the bot" (the author is
-`github-actions[bot]`) and "Main only from develop" (the head is `develop` of this repository). `main-pr-status.yml`
-posts them with `statuses: write`. It runs from the default branch only, so a pull request cannot change it: on a
-`schedule` every 10 minutes, on `workflow_dispatch`, and, for speed, on `workflow_run` when a signal completes:
-`release-pr-author.yml` ("Release PR author", job "Release PR author signal"), `main-from-develop.yml` ("Main source
-branch", job "Main source branch signal") or `a38-pr-event.yml`. The signals run on `pull_request` without permissions
-and run nothing of the pull request. Every run reads all open pull requests into `main` through the API (never
+The two gates of pull requests into `staging` and `main` are the commit statuses "Release PR from the bot" (the author
+is `github-actions[bot]`) and "Release source branch" (the head is `develop` of this repository for a pull request into
+`staging`, `staging` of this repository for one into `main`, and that `staging` head carries no non-merge commit that is
+on neither `main` nor `develop`, such as a commit made on `staging` or a squash or rebase merge of the release; the
+sweep reads this through the compare API). `release-pr-status.yml` posts them with
+`statuses: write`. It runs from the default branch only, so a pull request cannot change it: on a `schedule` every 10
+minutes, on `workflow_dispatch`, and, for speed, on `workflow_run` when a signal completes: `release-pr-author.yml`
+("Release PR author", job "Release PR author signal"), `release-source-branch.yml` ("Release source branch", job
+"Release source branch signal") or `a38-pr-event.yml`. The signals run on `pull_request` without permissions and run
+nothing of the pull request. Every run reads all open pull requests into `staging` and `main` through the API (never
 `workflow_run.pull_requests` or artifacts) and posts both statuses on each head, `failure` for every pull request whose
-author is not the bot or whose head is not `develop` of this repository, also when its signal run is missing. A pull
-request that deletes or renames its signal workflows therefore still gets a failing status within one sweep. A fork pull
-request's signal run may wait for the approval of its workflows; the sweep does not wait for it.
+author is not the bot, whose head is not the expected branch of this repository, or, into `main`, whose `staging` head
+carries a non-merge commit on neither `main` nor `develop`, also when its signal run is missing.
+A pull request that deletes or renames its signal workflows therefore still gets a failing status within one sweep. A
+fork pull request's signal run may wait for the approval of its workflows; the sweep does not wait for it.
 
-Statuses belong to a commit, not to a pull request. Every open pull request into `main` at the same head SHA is judged,
-and one failure fails the status of that SHA. So a pull request from a fork whose head is the SHA of `develop` shows the
-bot pull request's green statuses only until the next run of `main-pr-status.yml` (at most one sweep, about 10 minutes);
-then both pull requests show the failure until the fork pull request is closed.
+Statuses belong to a commit, not to a pull request. Every open pull request into `staging` or `main` at the same head
+SHA is judged, and one failure fails the status of that SHA. So a pull request from a fork whose head is the SHA of
+`develop` shows the bot pull request's green statuses only until the next run of `release-pr-status.yml` (at most one
+sweep, about 10 minutes); then both pull requests show the failure until the fork pull request is closed.
 
 What GitHub does when a check run and a commit status share a required name: "If a check and a commit status have the
 same name, both must pass when that name is required"
 (<https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks>).
-A pull request that adds its own job named "Release PR from the bot" or "Main only from develop" therefore does not pass
+A pull request that adds its own job named "Release PR from the bot" or "Release source branch" therefore does not pass
 the branch rule while the status of that name fails. What remains:
 
 - Before the first status of a new head arrives (one signal run, or at most one sweep of about 10 minutes when the
   signals are removed), only such a faked check run carries the name, and nothing documented makes GitHub wait for the
   status: in that window the branch rule does not block the merge.
 - A pull request from a branch of this repository can give its own `pull_request` job `statuses: write` and post a
-  passing status under either name, which stands until the next run of `main-pr-status.yml`. A fork pull request
+  passing status under either name, which stands until the next run of `release-pr-status.yml`. A fork pull request
   cannot; its token is read-only.
 
-Both are open as long as the branch rule accepts the names from GitHub Actions, because the jobs of a pull request and
-`main-pr-status.yml` share that source. The fix is to require both names from a dedicated source the pull request
-cannot use: a GitHub App whose key is stored only in an environment that only `main` may deploy to, with the required
-checks of the branch rule of `main` pinned to that app, and `main-pr-status.yml` posting the statuses with that app's
-token. Until then the branch rule of `main` must require exactly the two names, "Release PR from the bot" and "Main only
-from develop", and accept them as commit statuses set by GitHub Actions; the signal jobs have other names, and with no status
-and no check run of a required name the merge stays blocked.
+Both are open as long as the branch rules accept the names from GitHub Actions, because the jobs of a pull request and
+`release-pr-status.yml` share that source. The fix is to require both names from a dedicated source the pull request
+cannot use: a GitHub App whose key is stored only in an environment that only the release branches may deploy to, with
+the required checks of the branch rules of `staging` and `main` pinned to that app, and `release-pr-status.yml` posting
+the statuses with that app's token. Until then the branch rules of `staging` and `main` must require exactly the two
+names, "Release PR from the bot" and "Release source branch", and accept them as commit statuses set by GitHub Actions;
+the signal jobs have other names, and with no status and no check run of a required name the merge stays blocked.
 
-One-time step at the release of this setup: the default branch is `main`, and GitHub runs a `workflow_run` workflow,
-`issue_comment` and `schedule` only from the default branch. So `main-pr-status.yml` and the guard's trigger on
-"a38 pr event" take effect only once the change is released to `main`. Until then the guard of `main` does not run at
-all: it asks for the runner `[self-hosted, dfxci-bot]`, which no longer serves this repository, so its runs for
-comments, the schedule, manual dispatch and finished runs of Wallet API CI wait in the queue, and its old
-`pull_request_target` trigger fails at start. The old checks "Release PR from the bot" and "Main only from develop" on
-`main` fail at start as well. This holds for every later change of `a38-guard.yml` too: a change on `develop` does
-nothing until the next release reaches `main`. The release pull request that carries the change can
-therefore get the two statuses from no workflow. For that one release pull request an admin checks its author
-(`github-actions[bot]`) and head (`DFXswiss/wallet-api@develop`) and either sets the two commit statuses "Release PR from
-the bot" and "Main only from develop" on its head once, or merges it with a bypass of the branch rule. At that moment the
-admin switches the branch rule of `main` to require these two names as commit statuses. From then on
-`main-pr-status.yml` provides them for every pull request into `main`.
+The default branch decides which definition runs: GitHub runs a `workflow_run` workflow, `issue_comment` and `schedule`
+only from the default branch, and the A38 guard reads `.github/pr-guard.json` from there. The default branch must
+therefore be `develop`. While it is still `main`, the old files of `main` run: the first release pull request
+`develop` -> `staging` is held by A38 (the old `pr-guard.json` of `main` does not exclude `staging`) and gets no
+"Release source branch" status, and the first `staging` -> `main` gets the failing old status "Main only from develop"
+from the old `main-pr-status.yml` of `main`.
+
+Required admin steps of the switch-over, after this change is merged into `develop` and before the first release pull
+request is merged:
+
+1. Set the default branch to `develop`. This starts `release-pr-status.yml` and makes the guard read the new
+   `pr-guard.json`.
+2. Branch rule of `main`: require "Release PR from the bot" and "Release source branch" instead of "Main only from
+   develop" (and no longer "Full-stack E2E").
+3. Branch rule of `staging`: require "Release PR from the bot", "Release source branch" and the checks of
+   `wallet-api-ci.yml`.
+4. Close the old release pull request `develop` -> `main`; it fails "Release source branch" and is replaced by
+   `develop` -> `staging`.
 
 Reviews follow [REVIEW.md](REVIEW.md).
 
 Commits must be signed.
 
 Keep changes scoped to this service. Wallet API owns its database and its session tokens; it does not implement customer
-identity verification, purchasing, or selling for another service. Its one link to an account of another service is the
-read-only DFX history link (README.md, section "DFX history"): the user grants it, the sync service reads the business
-transactions of the DFX account with it, and nothing in this service can buy, sell, change, or refund through it. This
-rule follows the owner's order of 8 December 2026 for the wallet product requirements ("make sure everything is
-completed in full").
+identity verification, purchasing, selling, or banking orders for another service. Its one link to an account of another
+service is the read-only DFX history link (README.md, section "DFX history"; table `dfx_link`): the user grants it, the
+sync service reads the business transactions and the fiat balances of the DFX account with it (README.md, "Fiat
+balances"), and nothing in this service can buy, sell, change, refund, or place an order through it. The banking
+orders and their deposit instructions (and buy and sell, as before) go from the wallet to the DFX API through the DFX
+login, the exception of the architecture rule. This rule
+follows the owner's order of 8 December 2026 for the wallet product requirements ("make sure everything is completed in
+full").
 
 ## Development and release workflow
 
 The binding development and release workflow of the DFX team rule set applies to this repository. Its binding core
-(the steps on Staging apply once this repository follows the rule of the section "Branch flow and deployments: rule
-and today's deviation" below):
+(the branches and the release pull requests are in the section "Branch flow and deployments" below):
 
 - Development, deployment, and switching a feature on are separate steps.
 - A new feature is defined explicitly in the versioned configuration files named below: on for Develop, off for Staging
@@ -253,11 +272,10 @@ head of that pull request:
 - the branch rule of the base is satisfied, a required approval included: while a rule requires one, the agent merges
   only after a person has given it.
 
-Under the rule of the next section an AI agent also merges the release pull request from `develop` into `staging`
-itself (today no agent merges into `staging`, see the next section). That pull request carries only changes that
-already passed the conditions above on `develop`. With the follow-up work of the next section the A38 guard leaves it
-out, so no review comments are written for it and the guard does not take it out of draft. Its conditions on its final
-head are:
+An AI agent also merges the release pull request from `develop` into `staging` itself. That pull request carries only
+changes that already passed the conditions above on `develop`. The A38 guard leaves it out (`.github/pr-guard.json`
+excludes `staging`), so no review comments are written for it and the guard does not take it out of draft. Its
+conditions on its final head are:
 
 - it was opened by the release automation, and its head is `develop` of this repository;
 - every required check is green on that head;
@@ -268,11 +286,17 @@ head are:
 Once they are met, the agent marks the pull request ready for review and merges it.
 
 For both, it merges with one explicit merge of exactly that head, never with auto-merge, and then checks that the pull request is
-merged and its merge commit is on the base. If a condition cannot be met, it does not merge and reports what is
+merged and its merge commit is on the base. A release pull request is merged with a merge commit, never squashed or
+rebased. If a condition cannot be met, it does not merge and reports what is
 missing. An AI agent never merges into `main`, the production branch: only the owner merges the release pull request
 into `main`.
 
-### Branch flow and deployments: rule and today's deviation
+### Branch flow and deployments
+
+Every pull request targets `develop`. The release path is `develop` -> `staging` -> `main`: a push to `develop` deploys DEV, a push to `staging` deploys STG and a push to `main` deploys PRD. `.github/workflows/auto-release-pr.yaml` runs after every push to `develop` or `staging` (and by hand) and opens the release pull requests `develop` -> `staging` and `staging` -> `main` whenever the head has commits the base lacks and no such pull request is open; nobody opens a release pull request by hand. The check `Release source branch` fails a pull request into `staging` whose head is not this repository's `develop` and one into `main` whose head is not this repository's `staging`. Release pull requests are merged with a merge commit. An AI agent may merge into `develop` and, under the conditions of this file, the release pull request `develop` -> `staging`; only a person merges `staging` -> `main`.
+
+`Release source branch` also fails a pull request into `main` whose `staging` head carries a non-merge commit that is on
+neither `main` nor `develop` (a commit made on `staging`, or a squash or rebase merge of the release).
 
 The rule of this repository, as of every DFX repository:
 
@@ -289,47 +313,31 @@ The rule of this repository, as of every DFX repository:
 - Host names of the environments have the form `<env>-<service>.<zone>` (for example `stg-app.dfx.swiss`), never
   `<env>.<service>.<zone>`.
 
-This repository differs today. Which branch deploys which environment (`.github/workflows/`):
+Which branch deploys which environment (`.github/workflows/`):
 
-| Environment | Branch    | Workflow                                                 | Image tag | Environment file |
-| ----------- | --------- | -------------------------------------------------------- | --------- | ---------------- |
-| Develop     | `develop` | `wallet-api-dev.yml`, on every push to `develop`         | `beta`    | `dev.ts`         |
-| Staging     | `staging` | `wallet-api-stg.yml`, started by `staging-from-main.yml` | `stg`     | `stg.ts`         |
-| Production  | `main`    | `wallet-api-prd.yml`, on every push to `main`            | `latest`  | `prd.ts`         |
+| Environment | Branch    | Workflow                                         | Image tag | Environment file |
+| ----------- | --------- | ------------------------------------------------ | --------- | ---------------- |
+| Develop     | `develop` | `wallet-api-dev.yml`, on every push to `develop` | `beta`    | `dev.ts`         |
+| Staging     | `staging` | `wallet-api-stg.yml`, on every push to `staging` | `stg`     | `stg.ts`         |
+| Production  | `main`    | `wallet-api-prd.yml`, on every push to `main`    | `latest`  | `prd.ts`         |
 
 The workflows publish the image tags; which server runs a tag, and with which `ENVIRONMENT`, is set outside this
 repository, so the last column names the file meant for that environment. `test/release-workflows.spec.ts` (part of
 `npm test`) pins the column "Branch" of this table: it fails when a release workflow runs on a push to another branch
-or loses its check of the publishing branch. The image tag and the start of the `stg` build by `staging-from-main.yml`
-are not tested. The table follows the rule; the flow between the branches does not:
+or loses its check of the publishing branch. It also pins the pairs of `auto-release-pr.yaml` and the branches the
+release gates judge. The image tag is not tested.
 
-- Staging does not come before Production. Changes go from `develop` to `main` through the release pull request that
-  `auto-release-pr.yaml` opens, and the statuses of `main-pr-status.yml` accept only `develop` as its head. Only after
-  that merge does `staging-from-main.yml` fast-forward `staging` to the new `main` head and build `stg`. There is no
-  merge from `develop` into `staging`, so Staging runs what Production already runs, and the tests on Staging cannot
-  run before Production.
-- Deployments are not automatic today. The three release workflows are switched off in the Actions settings of this
-  repository, so an image is published by hand ([docs/release-image.md](docs/release-image.md)), and which server runs
-  a tag is set outside this repository.
+Where this repository still differs from the rule:
 
-The paragraphs on `staging`, `main`, and the release pull request above, README.md ("Branch model", "Image"), and
-[docs/release-image.md](docs/release-image.md) describe this flow of today and stay in force until it is changed. Until
-then no pull request targets `staging` and no agent merges into it. An agent that has tested its change on Develop
-reports to a person what it tested and that the tests on Staging are missing in today's flow; it does not report the
-change as ready for Production.
+- Deployments are not fully automatic today. `wallet-api-prd.yml` is switched off in the Actions settings of this
+  repository, so the production image is published by hand ([docs/release-image.md](docs/release-image.md)), and
+  which server runs a tag is set outside this repository.
+- Until an admin has made the switch-over steps of the section on the two gates above (default branch `develop`, the
+  new required statuses of `main` and `staging`), the release flow does not work: no release pull request is merged
+  before them.
 
-Follow-up work, not part of this file:
-
-- The workflows of the branch flow, in pull request #75 (merged after this section, which it then updates):
-  `staging-from-main.yml` removed; `auto-release-pr.yaml` opens `develop` -> `staging` on a push to `develop` and
-  `staging` -> `main` on a push to `staging`; the status workflows of the release pull requests accept only `develop`
-  as the head of a pull request into `staging` and only `staging` as the head of a pull request into `main`;
-  `ensure-branches.yml` also creates `staging`; the A38 guard scope (`.github/pr-guard.json`) leaves out the release
-  pull request into `staging`, which carries changes that already passed A38 on `develop`. `wallet-api-stg.yml` keeps
-  publishing `stg` from `staging` only, as the table above says.
-- Settings outside the files of this repository: the release workflows switched on again, the branch rules of
-  `staging` and `main` for the new statuses, no required reviewers and no wait timer on the environments, and the
-  rollout of each tag to its host without a manual step.
+Further settings outside the files of this repository: merge commits allowed for the release pull requests; `wallet-api-prd.yml` switched on again; no required reviewers and no wait timer on the environments; and
+the rollout of each tag to its host without a manual step.
 
 ### Feature configuration
 
@@ -372,19 +380,29 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
 5. A switched-off feature is off everywhere: its routes refuse before validation, database access, and outbound
    requests (`PUT /v1/wallet/addresses` after its session check, README.md "Wallet families"), its sync jobs do not
    run, and nothing calls its client; tests cover both positions. Met for `spark` (the Spark sync runs only while it is
-   on, `src/sync/spark/spark-config.ts`) and for `evm` (there is no EVM sync); the family switch is tested in both
-   positions for routes of all three families (`test/wallet-families.spec.ts`, `test/bitcoin-family-guard.spec.ts`,
-   `test/addresses-family-guard.spec.ts`, `test/spark/spark-http.spec.ts`). Deviation: the Bitcoin sync jobs start from
-   `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and do not read the `bitcoin` switch, so they
-   would keep running with `bitcoin` off; so would the timer of wallet-api that removes expired prepared Bitcoin
-   payments from its database (`src/bitcoin/bitcoin-send.store.ts`). Recommendation: a follow-up that starts both only
-   while `bitcoin` is on, with tests of both positions. The lookups have only the off position until their sync exists,
-   so only that position is tested. Met for the wallet features: while a feature is off, its routes answer 403
-   `WalletFeatureDisabled` before the session check, validation, and database access (`WalletFeatureGuard`, which
+   on, `src/sync/spark/spark-config.ts`), for `evm` (there is no EVM sync), and for `fiatBalances`
+   (`GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` before the session check; the fiat balance job
+   (`dfx.fiat-balances`) exists only while it and `dfxHistory` are on, `src/sync/dfx/dfx-fiat-config.ts`, and logs
+   nothing while it is off; `test/fiat/fiat-http.spec.ts`, `test/sync/dfx/dfx-fiat-module.spec.ts`); the family switch
+   is tested in both positions for routes of all three families (`test/wallet-families.spec.ts`,
+   `test/bitcoin-family-guard.spec.ts`, `test/addresses-family-guard.spec.ts`, `test/spark/spark-http.spec.ts`).
+   Deviation: the Bitcoin sync jobs start from `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and
+   do not read the `bitcoin` switch, so they would keep running with `bitcoin` off; so would the timer of wallet-api
+   that removes expired prepared Bitcoin payments from its database (`src/bitcoin/bitcoin-send.store.ts`).
+   Recommendation: a follow-up that starts both only while `bitcoin` is on, with tests of both positions. The lookups
+   have only the off position until their sync exists, so only that position is tested. Met for the wallet features:
+   while a feature is off, its routes answer 403 `WalletFeatureDisabled` before the session check, validation, and
+   database access (`WalletFeatureGuard`, which
    fails closed for a guarded route without a feature), a sync job of a feature is registered only while its switch is
    on, and `test/wallet-features.spec.ts` and the tests of each feature cover both positions
    (`test/dfx-history/dfx-history-http.spec.ts`, `test/sync/dfx/dfx-config.spec.ts`, `test/sync/dfx/dfx-module.spec.ts`
-   for `dfxHistory`, `test/ultra-feature-guard.spec.ts` for `ultra`). Deviation: a feature that
+   for `dfxHistory`, `test/ultra-feature-guard.spec.ts` for `ultra`, `test/business-receipts/business-receipt-http.spec.ts`
+   for `businessReceipts`). Deviation: `GET /v1/wallet/history/:id/receipt` (on while `businessReceipts` and
+   `dfxHistory` are on) answers a chain entry with the chain receipt, and refuses it while `chainReceipts` is off (403
+   `WalletFeatureDisabled`) or the `bitcoin` family is off (403 `WalletFamilyDisabled`) only after the session check,
+   the receipt budget, the check of the query, and the read of the entry, because only the entry says whether it is a
+   chain entry (README.md, "Business receipts"). Recommendation: keep it so; the route itself is refused before the
+   session check while its own switches are off. Deviation: a feature that
    is a request field of a route that stays on (`hardwareWallets`, `bip32Derivation` of `POST prepare`) refuses that
    field with the same answer only after what the route does before its service runs: the family check
    (`BitcoinFamilyGuard`), the session check (which reads the session from the database), the JSON type check, and the
@@ -392,9 +410,11 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    access of the route's own logic (README.md, "Features"), because the route itself must keep working without the
    field. Recommendation: keep it so; a request
    field cannot be refused before the route that carries it. Deviation: `passwordWallet` is also a request value of
-   the imported-seed writes, which stay on: while it is off, a `passphrase` slot answers 400 `SlotKindNotSupported`
-   (not 403) after the session check, the JSON type check, and the write budget (429 `ImportedSeedRateLimited`), so it
-   counts against the budget. On `POST imported-seeds/:id/slots` the JSON type check no longer asks such a slot for a
+   the imported-seed writes, which stay on, and of the key slots of the wallet routes (`walletManagement`): while it is
+   off, a `passphrase` slot answers 400 `SlotKindNotSupported`
+   (not 403) after the session check, the JSON type check, and the write budget of the route (429
+   `ImportedSeedRateLimited` on the imported-seed writes, 429 `WalletsRateLimited` on the wallet routes, where the
+   plaintext check comes before the JSON type check), so it counts against the budget. On `POST imported-seeds/:id/slots` the JSON type check no longer asks such a slot for a
    `credentialId`, where before the feature one without it answered 400 `BadRequest` before the budget; on
    `POST imported-seeds` the answer is unchanged (README.md, "Features"). Recommendation: keep it so; the slot kind is
    checked by the service that checks every other field of a slot. Deviation: `ultra` has no sync job of its own; the
@@ -403,7 +423,18 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    prepared payment while `ultra` is off. While it is off no descriptor can be registered, so this concerns only
    descriptors stored while it was on. Recommendation: in the follow-up of the Bitcoin sync above, the sync leaves out
    `wsh(` descriptors and the cancel route leaves out Ultra prepared payments while `ultra` is off, with tests of both
-   positions.
+   positions. Deviation: `walletManagement` switches off its
+   routes (`/v1/wallet/wallets`), so while it is off no wallet is created or deleted and no key slot changes through
+   them, but the wallets an account created while it was on stay in force: `POST account`, `POST balance-history`, and
+   the receipts still answer for their ids (for an `xpub` wallet they still top up its derived addresses to the gap
+   limit), `prepare` still spends the coins of a private-key wallet as that wallet, the sync service keeps their
+   addresses watched, and a password change or a passkey revocation still changes their slots (README.md, "Wallets").
+   No route serves the wallet list while it is off, so a device without its own copy cannot read a private-key
+   wallet's ciphertext and slots then, and a password change that must name such a wallet's passphrase slot answers 409
+   `PassphraseSlotsMismatch` until the feature is on again. Recommendation: keep it so; switching a feature off must not
+   hide or strand coins that a user holds in such a wallet on the server, and a feature that was on only on Staging
+   leaves no such wallet on Production; switch `walletManagement` off on an environment only together with
+   `passwordWallet`, or after its private-key wallets are gone.
 6. Runtime overrides may only switch further off, never on. Met for the switches of the files: there is no runtime
    override; they are read once at boot and do not change while the process runs. The Bitcoin sync of point 5 is the
    exception: a deployment variable starts it whatever the `bitcoin` switch says.

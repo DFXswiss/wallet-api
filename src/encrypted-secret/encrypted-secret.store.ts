@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { BITCOIN_PREPARE_ADVISORY_LOCK } from '../bitcoin/bitcoin-send.store';
+import { LOCK_ACCOUNT_REQUESTS, LOCK_DESCRIPTOR_LINKS } from '../bitcoin/chain/address-request';
 import { SeedProtection } from '../entities/wallet-account.entity';
 import {
   ENCRYPTED_SECRET_ALG,
@@ -119,6 +120,13 @@ function secretView(row: SecretRow, slots: SlotRow[]): StoredSecret {
   };
 }
 
+/** Ends the transaction of `create` with a refusal of its `within` step. */
+class RolledBack extends Error {
+  constructor(readonly refusal: string) {
+    super(refusal);
+  }
+}
+
 function isUniqueViolation(error: unknown): boolean {
   return (error as { code?: unknown })?.code === UNIQUE_VIOLATION;
 }
@@ -168,16 +176,19 @@ export class EncryptedSecretStore {
    * requests of one account can neither pass `max` together nor store one id twice. The ids are the device's; an id
    * that exists anywhere (another account's included) is refused, never overwritten. Every `passkey-prf` slot must name
    * an active passkey of this account; the passkeys are locked against a parallel revocation until the commit. A
-   * `wallet-seed` is stored only for an account whose seed protection is `password`.
+   * `wallet-seed` is stored only for an account whose seed protection is `password`. `within` writes more in the same
+   * transaction after the secret is stored (the rows of a private-key wallet); a refusal it answers rolls everything
+   * back and is answered instead.
    */
-  async create(
+  async create<R extends string = never>(
     walletAccountId: string,
     purpose: EncryptedSecretPurpose,
     id: string,
     payload: ParsedPayload,
     slots: ParsedSlot[],
     max: number,
-  ): Promise<StoredSecret | SecretRefusal> {
+    within?: (manager: EntityManager) => Promise<R | undefined>,
+  ): Promise<StoredSecret | SecretRefusal | R> {
     try {
       return await this.dataSource.transaction(async (manager) => {
         // An advisory lock of the account, not a row lock: a passkey revocation locks its credential and then updates
@@ -225,9 +236,16 @@ export class EncryptedSecretStore {
         for (const slot of slots) {
           await this.insertSlot(manager, id, slot, credentials);
         }
+        const refusal = within ? await within(manager) : undefined;
+        if (refusal !== undefined) {
+          throw new RolledBack(refusal);
+        }
         return this.read(manager, walletAccountId, purpose, id);
       });
     } catch (error) {
+      if (error instanceof RolledBack) {
+        return error.refusal as R;
+      }
       // A parallel request of another account stored the same id between the check and the insert.
       if (isUniqueViolation(error)) {
         return 'id-taken';
@@ -290,7 +308,8 @@ export class EncryptedSecretStore {
 
   /**
    * Deletes a secret of the account with its slots and, by the cascade, the descriptors of an imported seed with their
-   * watched addresses. Refused (`payment-pending`) while a payment of the secret is live: an outgoing transaction that
+   * watched addresses, except the fixed addresses of wallets, which stay watched without descriptor. Refused
+   * (`payment-pending`) while a payment of the secret is live: an outgoing transaction that
    * is `queued` or `broadcast`, whose status follows the chain through the watched addresses the delete would take with
    * it. A prepared payment that was never submitted is no payment yet: the delete releases it (its `expires_at` becomes
    * the start of this transaction, as `POST prepare/:prepareId/cancel` does), so its inputs are free and a later submit
@@ -303,6 +322,16 @@ export class EncryptedSecretStore {
         BITCOIN_PREPARE_ADVISORY_LOCK,
         walletAccountId,
       ]);
+      // Nothing is written for an id that is no secret of this purpose: the release of prepared payments below goes by
+      // the id alone, and a private-key wallet's id must not lose its payments to a delete of an imported seed. The row
+      // stays locked until the commit, so the delete at the end finds it; a parallel delete waits and finds none.
+      const found: unknown[] = await manager.query(
+        `SELECT 1 FROM "encrypted_secret" WHERE "id" = $1 AND "wallet_account_id" = $2 AND "purpose" = $3 FOR UPDATE`,
+        [id, walletAccountId, purpose],
+      );
+      if (found.length === 0) {
+        return 'not-found';
+      }
       const pending: unknown[] = await manager.query(
         `SELECT 1 FROM "encrypted_secret" s
          WHERE s."id" = $1 AND s."wallet_account_id" = $2 AND s."purpose" = $3
@@ -318,12 +347,60 @@ export class EncryptedSecretStore {
          WHERE "encrypted_secret_id" = $1 AND "wallet_account_id" = $2 AND "submitted_at" IS NULL AND "expires_at" > now()`,
         [id, walletAccountId],
       );
-      // TypeORM answers a DELETE on Postgres as [rows, count].
-      const [, count]: [unknown[], number] = await manager.query(
+      // A fixed address of a wallet (`account_wallet_address`, of any account, README "Wallets") that a descriptor of
+      // this seed derived stays watched with its history: its watch row is detached from the descriptor first instead
+      // of going with it, so the wallet that holds the address sees no change. The lock of each descriptor's watch rows
+      // waits for the sync service's links in progress and keeps new ones out until the commit (they then fail on the
+      // deleted descriptor). The account's request locks of the descriptors' blockchains come next, before any row lock,
+      // in the order `requestWatchedAddresses` takes them. Then every watch row of the descriptors is locked, in address
+      // order as the expiry of the sync service locks them: a wallet write that requested one of them
+      // (`requestWatchedAddresses` locks the row before it inserts the fixed address) has committed by then, so the
+      // detach, a statement of its own that reads after the locks, sees its fixed address; a wallet write that comes
+      // later waits for this commit and watches its address again if the cascade took it.
+      const descriptors: { id: string; blockchain: string }[] = await manager.query(
+        `SELECT "id", "blockchain" FROM "btc_wallet_descriptor"
+         WHERE "encrypted_secret_id" = $1 AND "wallet_account_id" = $2 ORDER BY "id"`,
+        [id, walletAccountId],
+      );
+      for (const descriptor of descriptors) {
+        await manager.query(LOCK_DESCRIPTOR_LINKS, [descriptor.id]);
+      }
+      for (const blockchain of [...new Set(descriptors.map((descriptor) => descriptor.blockchain))].sort()) {
+        await manager.query(LOCK_ACCOUNT_REQUESTS, [blockchain, walletAccountId]);
+      }
+      await manager.query(
+        `SELECT 1 FROM "btc_watched_address" k JOIN "btc_wallet_descriptor" d ON d."id" = k."descriptor_id"
+         WHERE d."encrypted_secret_id" = $1 AND d."wallet_account_id" = $2
+         ORDER BY k."blockchain", k."address" FOR UPDATE OF k`,
+        [id, walletAccountId],
+      );
+      // A fixed address of a wallet of this account had no request while the account's own descriptor derived it
+      // (`requestWatchedAddresses` asks for none): it gets one now, as of the address's last sync, so it stays visible
+      // and is kept like every fixed address. Another account's fixed address has its request already.
+      await manager.query(
+        `WITH "detached" AS (
+           UPDATE "btc_watched_address" w SET "descriptor_id" = NULL, "chain" = NULL, "derivation_index" = NULL
+           FROM "btc_wallet_descriptor" d
+           WHERE d."id" = w."descriptor_id" AND d."encrypted_secret_id" = $1 AND d."wallet_account_id" = $2
+             AND EXISTS (SELECT 1 FROM "account_wallet_address" f
+                         WHERE f."blockchain" = w."blockchain" AND f."address" = w."address")
+           RETURNING w."blockchain", w."address", w."synced_at")
+         INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+           "last_requested_at")
+         SELECT x."blockchain", $2::uuid, x."address", COALESCE(x."synced_at", now()), now() FROM "detached" x
+         WHERE EXISTS (SELECT 1 FROM "account_wallet_address" f
+                       WHERE f."blockchain" = x."blockchain" AND f."address" = x."address"
+                         AND f."wallet_account_id" = $2::uuid)
+         ORDER BY x."blockchain", x."address"
+         ON CONFLICT ("blockchain", "wallet_account_id", "address") DO NOTHING`,
+        [id, walletAccountId],
+      );
+      // The row is locked since the check above, so this deletes it.
+      await manager.query(
         `DELETE FROM "encrypted_secret" WHERE "id" = $1 AND "wallet_account_id" = $2 AND "purpose" = $3`,
         [id, walletAccountId, purpose],
       );
-      return count > 0 ? true : 'not-found';
+      return true;
     });
   }
 
@@ -439,7 +516,8 @@ export class EncryptedSecretStore {
 
   /**
    * A password change (the same data keys, wrapped under the new password): replaces the `passphrase` slot of every
-   * secret of the account that has one (the wallet seed and the imports) in one transaction; no payload is touched.
+   * secret of the account that has one (the wallet seed, the imports, and the private-key wallets) in one transaction;
+   * no payload is touched.
    * `entries` must name exactly those secrets, else `passphrase-mismatch` and nothing changes, so no secret is left
    * under the old password. Under the account's advisory lock and a row lock of each of its secrets, so no secret
    * gets or loses a passphrase slot meanwhile. `id-taken` when a new slot id exists anywhere.

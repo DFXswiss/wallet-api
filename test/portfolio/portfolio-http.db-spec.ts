@@ -283,6 +283,50 @@ describe('portfolio routes over HTTP', () => {
     expect(history.points.every((point: { value: number | null }) => point.value === null)).toBe(true);
   });
 
+  it('keeps an address a wallet holds in the total after its request is older than the windows', async () => {
+    await prices();
+    const old = `now() - interval '400 days'`;
+    await source.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "status", "synced_at", "confirmed_balance")
+       VALUES ($1, 'held', 'synced', now(), 100000000)`,
+      [CHAIN],
+    );
+    await source.query(
+      `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height",
+         "block_time")
+       VALUES ($1, 'held', 'tx-held', 100000000, 0, 100, now() - interval '2 days')`,
+      [CHAIN],
+    );
+    await source.query(
+      `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+         "last_requested_at")
+       VALUES ($1, $2, 'held', ${old}, ${old})`,
+      [CHAIN, A],
+    );
+    const [held] = await source.query(
+      `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain") VALUES ($1, 'address', $2) RETURNING "id"`,
+      [A, CHAIN],
+    );
+    await source.query(
+      `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address", "script_type")
+       VALUES ($1, $2, $3, 'held', 'wpkh')`,
+      [held.id, A, CHAIN],
+    );
+    const total = async () => {
+      const [stored] = await source.query(
+        `SELECT "total_chf" FROM "portfolio_account" WHERE "wallet_account_id" = $1`,
+        [A],
+      );
+      return Number(stored.total_chf);
+    };
+    await job(Date.now());
+    expect(await total()).toBeGreaterThan(0);
+    // Once no wallet holds it, the old request has lapsed and the address leaves the total.
+    await source.query(`DELETE FROM "account_wallet" WHERE "id" = $1`, [held.id]);
+    await job(Date.now());
+    expect(await total()).toBe(0);
+  });
+
   it('answers stale while the sync service is behind, with the last values', async () => {
     await prices();
     await wallet(A, 'a1', 100_000_000);

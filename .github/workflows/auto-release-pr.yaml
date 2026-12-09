@@ -1,8 +1,15 @@
 name: Auto Release PR
 
+# Keeps the two release pull requests of the branch flow open:
+#   develop -> staging
+#   staging -> main
+# Every push to develop or staging and every manual dispatch checks both pairs, so a waiting run that a newer one
+# replaced in the concurrency group loses nothing. Release pull requests come only from this workflow, as
+# github-actions[bot]; a pull request of a pair opened by anyone else is closed. An AI agent may merge
+# develop -> staging under the conditions in CONTRIBUTING.md; only a person merges staging -> main.
 on:
   push:
-    branches: [develop]
+    branches: [develop, staging]
   workflow_dispatch:
 
 permissions:
@@ -25,48 +32,72 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch main
-        run: git fetch origin main
-
-      - name: Create draft release PR when needed
+      - name: Create draft release PRs when needed
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Each pair is <head>:<base>.
+          PAIRS: 'develop:staging staging:main'
         run: |
           set -euo pipefail
           bot='github-actions[bot]'
-          close_note='Closed: the pull request from develop into main is opened only by the Auto Release PR workflow, as github-actions[bot].'
-          open_prs=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=main&head=${GITHUB_REPOSITORY_OWNER}:develop&per_page=100" --jq '.[] | "\(.number) \(.user.login)"')
-          bot_pr=""
-          while read -r number author; do
-            [ -n "${number}" ] || continue
-            if [ "${author}" = "${bot}" ]; then
-              bot_pr="${number}"
+          for pair in $PAIRS; do
+            head="${pair%%:*}"
+            base="${pair##*:}"
+            # A missing branch leaves nothing to release for this pair.
+            for b in "$head" "$base"; do
+              if ! git ls-remote --exit-code --heads origin "$b" >/dev/null; then
+                echo "::notice::Branch '$b' does not exist; no release PR $head -> $base."
+                continue 2
+              fi
+            done
+
+            close_note="Closed: the pull request from ${head} into ${base} is opened only by the Auto Release PR workflow, as ${bot}."
+            open_prs=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=${base}&head=${GITHUB_REPOSITORY_OWNER}:${head}&per_page=100" --jq '.[] | "\(.number) \(.user.login)"')
+            bot_pr=""
+            while read -r number author; do
+              [ -n "${number}" ] || continue
+              if [ "${author}" = "${bot}" ]; then
+                bot_pr="${number}"
+                continue
+              fi
+              echo "Closing #${number}, opened by ${author}."
+              gh pr close "${number}" --repo "${GITHUB_REPOSITORY}" --comment "${close_note}"
+            done <<< "${open_prs}"
+            if [ -n "${bot_pr}" ]; then
+              echo "::notice::Release pull request #${bot_pr} ${head} -> ${base} from ${bot} is already open; skipping."
               continue
             fi
-            echo "Closing #${number}, opened by ${author}."
-            gh pr close "${number}" --repo "${GITHUB_REPOSITORY}" --comment "${close_note}"
-          done <<< "${open_prs}"
-          if [ -n "${bot_pr}" ]; then
-            echo "Release pull request #${bot_pr} from ${bot} is already open; skipping."
-            exit 0
-          fi
-          ahead=$(git rev-list --count origin/main..origin/develop)
-          if [ "$ahead" = "0" ]; then
-            echo "origin/main..origin/develop is empty; skipping."
-            exit 0
-          fi
-          body=$(printf '%s\n' \
-            'EN:' \
-            'Merging this pull request publishes the production image tag.' \
-            'That publish is a human decision.' \
-            'This draft only proposes merging develop into main.' \
-            '' \
-            '<details>' \
-            '<summary>Details</summary>' \
-            '' \
-            'The tag latest is published when this merge reaches main.' \
-            'Review the commits before merging.' \
-            'This workflow does not merge the pull request.' \
-            '' \
-            '</details>')
-          gh pr create --draft --base main --head develop --title "Release: develop -> main" --body "$body"
+
+            git fetch --quiet origin "+refs/heads/${head}:refs/remotes/origin/${head}" "+refs/heads/${base}:refs/remotes/origin/${base}"
+            ahead=$(git rev-list --count "origin/${base}..origin/${head}")
+            echo "::notice::Commits of ${head} ahead of ${base}: ${ahead}"
+            if [ "${ahead}" = "0" ]; then
+              continue
+            fi
+
+            if [ "${base}" = "main" ]; then
+              summary='Merging this pull request publishes the production image tag.'
+              decision='That publish is a human decision.'
+              tag_line='The tag latest is published when this merge reaches main (PRD).'
+            else
+              summary='Merging this pull request publishes the staging image tag.'
+              decision='An AI agent may merge it under the conditions of CONTRIBUTING.md.'
+              tag_line='The tag stg is published when this merge reaches staging (STG).'
+            fi
+            body=$(printf '%s\n' \
+              'EN:' \
+              "${summary}" \
+              "${decision}" \
+              "This draft only proposes merging ${head} into ${base}." \
+              '' \
+              '<details>' \
+              '<summary>Details</summary>' \
+              '' \
+              "${tag_line}" \
+              'Review the commits before merging, and merge with a merge commit.' \
+              'This workflow does not merge the pull request.' \
+              '' \
+              '</details>')
+            gh pr create --repo "${GITHUB_REPOSITORY}" --draft --base "${base}" --head "${head}" \
+              --title "Release: ${head} -> ${base}" --body "${body}"
+          done

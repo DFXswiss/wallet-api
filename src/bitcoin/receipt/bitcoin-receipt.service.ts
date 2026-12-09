@@ -23,7 +23,8 @@ export type ChainReceiptQuery = { txid: unknown; currency: unknown; language: un
 
 /**
  * `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`: the PDF receipt of a transaction of one wallet of
- * the wallet account (the passkey wallet, or with `importId` one imported seed, as `account` answers it), rendered in
+ * the wallet account (the passkey wallet, or with `importId` one imported seed or wallet of README "Wallets", as
+ * `account` answers it), rendered in
  * this process from the rows of the database of wallet-api (the transaction, the wallet's part in it, the tip, and the
  * stored prices, read on one snapshot). Nothing else is reached, and nothing is written.
  */

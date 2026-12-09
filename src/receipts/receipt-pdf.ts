@@ -4,6 +4,8 @@ import type {
   ReceiptField,
   ReceiptLanguage,
   ReceiptLine,
+  ReceiptRate,
+  ReceiptSourcedRate,
   ReceiptValuation,
   ReceiptValue,
 } from './receipt-document';
@@ -186,6 +188,19 @@ function signed(line: ReceiptLine, text: string): string {
   return `${SIGNS[line.direction]}${text}`;
 }
 
+/** The rates of a valued receipt, the main one first; none for a receipt without a valuation. */
+function ratesOf(valuation: ReceiptValuation): ReceiptSourcedRate[] {
+  if (valuation.state !== 'valued') {
+    return [];
+  }
+  return [{ rate: valuation.rate, source: valuation.source }, ...(valuation.furtherRates ?? [])];
+}
+
+/** The rate that values a line: the first rate of the line's asset, or none (the line has no fiat value). */
+function rateOf(valuation: ReceiptValuation, line: ReceiptLine): ReceiptRate | undefined {
+  return ratesOf(valuation).find((each) => each.rate.asset.id === line.amount.asset.id)?.rate;
+}
+
 function amountRow(
   canvas: Canvas,
   line: ReceiptLine,
@@ -199,8 +214,9 @@ function amountRow(
   canvas.ensure(SIZE.body * LEADING + detailLines.length * SIZE.small * LEADING);
   canvas.text(t(language, line.label), MARGIN, font, SIZE.body);
   canvas.textRight(signed(line, formatAmount(line.amount, language)), AMOUNT_LEFT, AMOUNT_RIGHT, font, SIZE.body);
-  if (valuation.state === 'valued') {
-    const cents = fiatCents(line.amount, valuation.rate.price);
+  const rate = rateOf(valuation, line);
+  if (rate) {
+    const cents = fiatCents(line.amount, rate.price);
     canvas.textRight(signed(line, formatCents(cents, valuation.currency, language)), FIAT_LEFT, RIGHT, font, SIZE.body);
   }
   canvas.y -= SIZE.body * LEADING;
@@ -248,10 +264,15 @@ function valuation(canvas: Canvas, document: ReceiptDocument, language: ReceiptL
     );
     return;
   }
-  const rate = `1 ${value.rate.asset.symbol} = ${formatPrice(value.rate.price, value.currency, language)}`;
-  field(canvas, { label: 'valuation.rate', value: { kind: 'text', text: rate } }, language);
-  field(canvas, { label: 'valuation.priceTime', value: { kind: 'time', time: value.rate.time } }, language);
-  field(canvas, { label: 'valuation.source', value: { kind: 'label', key: value.source } }, language);
+  ratesOf(value).forEach(({ rate, source }, index) => {
+    if (index > 0) {
+      canvas.y -= SIZE.body * 0.5;
+    }
+    const text = `1 ${rate.asset.symbol} = ${formatPrice(rate.price, value.currency, language)}`;
+    field(canvas, { label: 'valuation.rate', value: { kind: 'text', text } }, language);
+    field(canvas, { label: 'valuation.priceTime', value: { kind: 'time', time: rate.time } }, language);
+    field(canvas, { label: 'valuation.source', value: { kind: 'label', key: source } }, language);
+  });
 }
 
 function footers(canvas: Canvas, document: ReceiptDocument, language: ReceiptLanguage): void {
