@@ -8,11 +8,13 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   transaction of the wallet (README.md, "GET transactions/:txid/receipt").
 // - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
 //   (`/v1/wallet/dfx-link`, `/v1/wallet/history`; README.md, "DFX history"), and its sync jobs.
+// - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history`, the pre-computed total value
+//   of the account and its history, and the sync job that computes them (README.md, "Portfolio").
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
 // (WalletFeatureGuard).
-export const WALLET_FEATURES = ['assetList', 'chainReceipts', 'dfxHistory'] as const;
+export const WALLET_FEATURES = ['assetList', 'chainReceipts', 'dfxHistory', 'portfolioHistory'] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];
 

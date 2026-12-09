@@ -18,5 +18,6 @@ export const StgEnvironment: EnvironmentConfig = {
     assetList: false, // GET /v1/wallet/assets: the central registry of networks and assets
     chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
     dfxHistory: false, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
+    portfolioHistory: false, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
   },
 };

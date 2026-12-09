@@ -7,6 +7,7 @@ import { JobRunner, SyncJob } from './job-runner';
 import { JobStateStore } from './job-state.store';
 import { JsonLogger, SyncLogger } from './logger';
 import { SyncMetrics } from './metrics';
+import { portfolioModule } from './portfolio/portfolio.module';
 import { pricesModule } from './prices/prices.module';
 import { sparkModule } from './spark/spark-module';
 
@@ -56,7 +57,7 @@ export type SyncDependencies = {
 export const defaultDependencies = (): SyncDependencies => ({
   connect: (url, log) => SyncDatabase.connect(url, log),
   log: new JsonLogger(),
-  modules: [coreModule, pricesModule, bitcoinModule(), sparkModule(), dfxModule()],
+  modules: [coreModule, pricesModule, bitcoinModule(), sparkModule(), portfolioModule, dfxModule()],
 });
 
 export type RunningSync = {
