@@ -1,7 +1,8 @@
 import { HttpException, Inject, Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomInt } from 'node:crypto';
-import { walletError } from '../common/wallet-error';
+import { walletError, WalletErrors } from '../common/wallet-error';
+import { WalletFeatures } from '../config/wallet-features';
 import { Queryable } from '../database/read-snapshot';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
 import {
@@ -35,7 +36,8 @@ import {
 import { FEE_RATE_CHOICES, FeeRates, MAX_FEE_RATE_SAT_PER_VB, feeRatesFromEstimates } from './fee-estimates';
 import { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS } from './chain/chain-account';
 import { chainNetwork } from './chain/chain-networks';
-import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from './psbt-builder';
+import { paymentDerivations } from './hardware-wallet';
+import { Bip32Derivation, FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from './psbt-builder';
 import {
   MAX_PREVIOUS_TRANSACTION_BYTES,
   ParsedTransaction,
@@ -85,8 +87,8 @@ export const DEFAULT_SUBMIT_TIMING: SubmitTiming = { waitMs: 5_000, pollMs: 100 
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** A selected input with the script of its wallet address. */
-type SpentInput = { txid: string; vout: number; value: number; script: Uint8Array };
+/** A selected input with the script of its wallet address (and, for a hardware wallet, the derivation of its key). */
+type SpentInput = { txid: string; vout: number; value: number; script: Uint8Array; derivation?: Bip32Derivation };
 
 /** Previous transactions read for one prepare, by txid. */
 type PreviousTransactions = Map<string, ParsedTransaction>;
@@ -289,6 +291,8 @@ export class BitcoinSendService {
     private readonly config: ConfigService,
     private readonly store: BitcoinSendStore,
     @Optional() @Inject(SUBMIT_TIMING) timing?: SubmitTiming,
+    // Required by the application (WalletConfigModule provides it); a service built without it has every feature off.
+    private readonly features?: WalletFeatures,
   ) {
     this.timing = timing ?? DEFAULT_SUBMIT_TIMING;
   }
@@ -302,6 +306,12 @@ export class BitcoinSendService {
     blockchain: string,
     dto: BitcoinPrepareRequestDto,
   ): Promise<BitcoinPrepareResponseDto> {
+    // The derivation for a hardware wallet is part of the feature `hardwareWallets`: while it is off, asking for it is
+    // refused before any other check, and a prepare without it is the same as before the feature.
+    const withDerivation = dto.bip32Derivation === true;
+    if (withDerivation && this.features?.isEnabled('hardwareWallets') !== true) {
+      throw WalletErrors.walletFeatureDisabled();
+    }
     const network = chainNetwork(this.environment, blockchain);
     const wallet = decodeWalletAddresses(network, dto.addresses);
     const change = decodeWalletAddress(network, dto.changeAddress);
@@ -351,11 +361,21 @@ export class BitcoinSendService {
         destinationScriptLength: destination.script.length,
         destinationDust: DUST_THRESHOLD[destination.type],
       });
+      const derivations = withDerivation
+        ? await this.paymentDerivations(
+            tx,
+            network,
+            walletAccountId,
+            selection.inputs.map((input) => input.address),
+            selection.change > 0 ? change.address : undefined,
+          )
+        : undefined;
       const spent: SpentInput[] = selection.inputs.map(({ txid, vout, value, address }) => ({
         txid,
         vout,
         value,
         script: scripts.get(address) as Uint8Array,
+        derivation: derivations?.get(address),
       }));
       const previous = await this.readPreviousTransactions(tx, spent);
 
@@ -382,7 +402,12 @@ export class BitcoinSendService {
           ...input,
           previousTransaction: (previous.get(input.txid) as ParsedTransaction).withoutWitness,
         })),
-        outputs.map((output) => ({ value: output.value, script: output.script })),
+        outputs.map((output) => ({
+          value: output.value,
+          script: output.script,
+          // Only the change output is the wallet's own; the destination never carries a derivation.
+          derivation: output.kind === 'change' ? derivations?.get(output.address) : undefined,
+        })),
         sequence,
       );
 
@@ -741,6 +766,27 @@ export class BitcoinSendService {
     if (await this.store.spansWallets(blockchain, walletAccountId, addresses)) {
       throw walletError(400, 'AddressesOfSeveralWallets');
     }
+  }
+
+  /**
+   * The BIP-32 derivation of every input address and of the change address (when the payment has change) for a
+   * hardware wallet, from the registered descriptor of the account that derives them (`hardware-wallet.ts`). 422
+   * `DerivationUnknown` when one of them has none or they come from more than one descriptor: a device could not sign
+   * such a payment, or would show its own change as a payment to someone else. Nothing is stored then.
+   */
+  private async paymentDerivations(
+    tx: SpendTransaction,
+    network: BitcoinNetwork,
+    walletAccountId: string,
+    inputAddresses: readonly string[],
+    changeAddress: string | undefined,
+  ): Promise<Map<string, Bip32Derivation>> {
+    const addresses = changeAddress === undefined ? [...inputAddresses] : [...inputAddresses, changeAddress];
+    const derivations = paymentDerivations(network, await tx.derivations(walletAccountId, addresses), addresses);
+    if (!derivations) {
+      throw walletError(422, 'DerivationUnknown');
+    }
+    return derivations;
   }
 
   /**

@@ -362,12 +362,19 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    `WalletFeatureDisabled` before the session check, validation, and database access (`WalletFeatureGuard`, which
    fails closed for a guarded route without a feature), a sync job of a feature is registered only while its switch is
    on, and `test/wallet-features.spec.ts` and the tests of each feature cover both positions
-   (`test/ultra-feature-guard.spec.ts` for `ultra`). Deviation: `ultra` has no sync job of its own; the Bitcoin sync
-   derives, scans and watches every stored `wsh(` descriptor whatever `ultra` says, and
-   `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel` releases an Ultra prepared payment while `ultra` is
-   off. While it is off no descriptor can be registered, so this concerns only descriptors stored while it was on.
-   Recommendation: in the follow-up of the Bitcoin sync above, the sync leaves out `wsh(` descriptors and the cancel
-   route leaves out Ultra prepared payments while `ultra` is off, with tests of both positions.
+   (`test/ultra-feature-guard.spec.ts` for `ultra`). Deviation: a feature that
+   is a request field of a route that stays on (`hardwareWallets`, `bip32Derivation` of `POST prepare`) refuses that
+   field with the same answer only after what the route does before its service runs: the family check
+   (`BitcoinFamilyGuard`), the session check (which reads the session from the database), the JSON type check, and the
+   prepare budget (429 `PrepareRateLimited`); it comes before every check of the service and before any database
+   access of the route's own logic (README.md, "Features"), because the route itself must keep working without the
+   field. Recommendation: keep it so; a request
+   field cannot be refused before the route that carries it. Deviation: `ultra` has no sync job of its own; the Bitcoin
+   sync derives, scans and watches every stored `wsh(` descriptor whatever `ultra` says, the portfolio job counts their
+   addresses, and `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel` releases an Ultra prepared payment
+   while `ultra` is off. While it is off no descriptor can be registered, so this concerns only descriptors stored while
+   it was on. Recommendation: in the follow-up of the Bitcoin sync above, the sync leaves out `wsh(` descriptors and the
+   cancel route leaves out Ultra prepared payments while `ultra` is off, with tests of both positions.
 6. Runtime overrides may only switch further off, never on. Met for the switches of the files: there is no runtime
    override; they are read once at boot and do not change while the process runs. The Bitcoin sync of point 5 is the
    exception: a deployment variable starts it whatever the `bitcoin` switch says.

@@ -1,4 +1,4 @@
-import { walletError } from '../common/wallet-error';
+import { WalletErrors } from '../common/wallet-error';
 import type { WalletEnvironment } from './environment';
 import { ENVIRONMENT_CONFIGS } from './environments';
 
@@ -6,6 +6,9 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `assetList`: `GET /v1/wallet/assets`, the central registry of networks and assets (README.md, "Assets").
 // - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
 //   transaction of the wallet (README.md, "GET transactions/:txid/receipt").
+// - `hardwareWallets`: the request field `bip32Derivation` of `POST /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32
+//   derivation for a hardware wallet (README.md, "Hardware wallets"); while off, `true` answers 403
+//   `WalletFeatureDisabled` before the service's other checks (BitcoinSendService.prepare).
 // - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history`, the pre-computed total value
 //   of the account and its history, and the sync job that computes them (README.md, "Portfolio").
 // - `ultra`: the DFX Ultra 2-of-3 multisig account, the routes `/v1/wallet/ultra/:blockchain/*` (README.md, "DFX
@@ -14,7 +17,7 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
 // (WalletFeatureGuard).
-export const WALLET_FEATURES = ['assetList', 'chainReceipts', 'portfolioHistory', 'ultra'] as const;
+export const WALLET_FEATURES = ['assetList', 'chainReceipts', 'hardwareWallets', 'portfolioHistory', 'ultra'] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];
 
@@ -70,7 +73,7 @@ export class WalletFeatures {
   // Refuses a request of a feature that is off with 403 `WalletFeatureDisabled`.
   assertEnabled(feature: WalletFeature): void {
     if (!this.isEnabled(feature)) {
-      throw walletError(403, 'WalletFeatureDisabled');
+      throw WalletErrors.walletFeatureDisabled();
     }
   }
 }

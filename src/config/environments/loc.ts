@@ -18,6 +18,7 @@ export const LocEnvironment: EnvironmentConfig = {
   walletFeatures: {
     assetList: false, // GET /v1/wallet/assets: the central registry of networks and assets
     chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
+    hardwareWallets: false, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
     portfolioHistory: false, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
     ultra: false, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
   },
