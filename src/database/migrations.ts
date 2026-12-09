@@ -26,6 +26,7 @@ import { DfxHistory1798950000000 } from '../migrations/1798950000000-DfxHistory'
 import { UltraMultisig1799000000000 } from '../migrations/1799000000000-UltraMultisig';
 import { WalletManagement1799010000000 } from '../migrations/1799010000000-WalletManagement';
 import { FiatBalance1799100000000 } from '../migrations/1799100000000-FiatBalance';
+import { PriceTick1799110000000 } from '../migrations/1799110000000-PriceTick';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -57,4 +58,5 @@ export const WALLET_MIGRATIONS = [
   UltraMultisig1799000000000,
   WalletManagement1799010000000,
   FiatBalance1799100000000,
+  PriceTick1799110000000,
 ];

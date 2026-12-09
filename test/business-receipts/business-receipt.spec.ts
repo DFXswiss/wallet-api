@@ -18,7 +18,7 @@ import { renderReceiptPdf } from '../../src/receipts/receipt-pdf';
 import type { StoredPrice } from '../../src/receipts/receipt-price.store';
 import { ACCOUNT, BUY, DEPOSIT, ISSUED_AT, PENDING, REFERRAL, RETURNED, SELL, SWAP } from './business-receipt.fixtures';
 
-const STORED: StoredPrice = { price: 71_500.25, time: new Date('2026-11-30T11:02:00Z'), resolution: '1w' };
+const STORED: StoredPrice = { price: 71_500.25, time: new Date('2026-11-30T11:02:00Z'), source: '1w' };
 
 const build = (
   entry: HistoryEntryDetail,

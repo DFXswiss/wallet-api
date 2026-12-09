@@ -100,8 +100,9 @@ Optional variables:
 
 wallet-api does not read `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, `WALLET_PRICE_PROXY_ORIGIN`, or
 `WALLET_PRICE_HISTORY_URL`: since step 4 of the sync migration the sync service reads them and fills `price_quote` and
-`price_point` ([docs/sync-service.md](docs/sync-service.md)); the price routes answer from these tables. On `prd` the
-sync service asks CoinGecko through the price proxy (DFXswiss/pricing-proxy), which alone holds the CoinGecko key.
+`price_point`, and since its later addition also `price_tick` ([docs/sync-service.md](docs/sync-service.md)); the price
+routes answer from `price_quote` and `price_point`, receipts read `price_tick` first. On `prd` the sync service asks
+CoinGecko through the price proxy (DFXswiss/pricing-proxy), which alone holds the CoinGecko key.
 
 The HTTP server listens on `PORT` (default `3000`). Every public route has the path prefix `/v1/wallet`.
 
@@ -418,9 +419,10 @@ Errors:
 }
 ```
 
-`sourceTime` is the time the price source gave, `syncedAt` the time the sync service wrote the prices (the oldest of
-them), `ageSeconds` the seconds since then. `stale` is `true` once the prices are older than 60 seconds; they are still
-answered. 503 `PricesNotSynced` while no price is stored.
+`sourceTime` is the oldest of the source times the currencies hold, each the newest time the price source gave for that
+currency (at most the time of its sync); `syncedAt` the last successful sync of the prices (the oldest of them), also
+one that brought no newer price; `ageSeconds` the seconds since then. `stale` is `true` once the prices are older than
+60 seconds; they are still answered. 503 `PricesNotSynced` while no price is stored.
 
 Passkey relying party settings are strict:
 
@@ -882,11 +884,12 @@ or body reaches the receipt, and the route needs no key, seed, or password of th
 answers 400 before anything is read; any 64-hex value is only ever looked up as a transaction id of the account, never
 read as a key.
 
-Response 200: `application/pdf`, `Content-Disposition: attachment; filename="transaction-receipt-<blockchain>-<first
-16 digits of the txid>-<language>.pdf"`, `Cache-Control: no-store`. The PDF is rendered in this process from the rows
-of the database only, read in one read-only snapshot: the transaction (`btc_transaction`), the wallet's part in it
-(`btc_address_transaction` of the wallet's addresses), the tip (`btc_chain_tip`), and the price series
-(`price_point`). It uses the PDF standard fonts only; nothing is loaded or fetched. It states:
+Response 200: `application/pdf`, `Content-Disposition: attachment; filename="transaction-receipt-<blockchain>-<first 16
+digits of the txid>-<language>.pdf"`, `Cache-Control: no-store`. The PDF is rendered in this process from the rows of
+the database only, read in one read-only snapshot: the transaction (`btc_transaction`), the wallet's part in it
+(`btc_address_transaction` of the wallet's addresses), the tip (`btc_chain_tip`), the stored current prices
+(`price_tick`), and the price series (`price_point`). It uses the PDF standard fonts only; nothing is loaded or fetched.
+It states:
 
 - the receipt number (`<blockchain>-<first 16 digits of the txid>-<first 8 digits of the wallet reference>`), the
   time of issue, and the status: `Confirmed`, or `Pending (not confirmed yet)` for a transaction in the mempool;
@@ -902,13 +905,14 @@ of the database only, read in one read-only snapshot: the transaction (`btc_tran
   each wallet address sent and received, without recipients and fee, with a note saying so; for a transfer between own
   addresses the amount moved and the fee; then the net change of the wallet. Each line with its fiat value in
   `currency`;
-- the valuation: the exchange rate and the time of the price it uses: the stored price nearest to the block time from
-  the finest series of `price_point` that has one within the tolerance of that series (10 minutes, two steps, for `1d`,
-  an hour for `1w` and `1m`, a day for `1y` and `all`). Without such a price the receipt states no fiat value and says
-  why; it never estimates one. A pending transaction, a confirmed one whose block time is not known yet, and a
-  transaction on `BitcoinTestnet4` or `BitcoinRegtest` (no market value) get no fiat value either, each with its reason.
-  The rate is the stored price rounded half up to six significant digits but at least to cents (the price of BTC to
-  cents), and fiat values are the amounts times exactly that rate, rounded half up to cents;
+- the valuation: the exchange rate and the time of the price it uses: the stored current price (`price_tick`) nearest to
+  the block time when it is at most 2 minutes away, otherwise the stored price nearest to the block time from the finest
+  series of `price_point` that has one within the tolerance of that series (10 minutes, two steps, for `1d`, an hour for
+  `1w` and `1m`, a day for `1y` and `all`). Without such a price the receipt states no fiat value and says why; it never
+  estimates one. A pending transaction, a confirmed one whose block time is not known yet, and a transaction on
+  `BitcoinTestnet4` or `BitcoinRegtest` (no market value) get no fiat value either, each with its reason. The rate is
+  the stored price rounded half up to six significant digits but at least to cents (the price of BTC to cents), and fiat
+  values are the amounts times exactly that rate, rounded half up to cents;
 - the chain transaction: its id, block, block hash, and confirmations.
 
 The transaction must be one of the chosen wallet's addresses on that blockchain: an address of one of the wallet's
@@ -943,8 +947,9 @@ Errors:
 - 404 `TransactionNotFound`: no transaction of the chosen wallet with this id on this blockchain.
 - 409 `TransactionDropped`: the transaction left the mempool without a block; there is nothing to give a receipt for.
 - 429 `ReceiptRateLimited`: the account asked for 10 receipts in the last minute to this instance.
-- 503 `PricesNotSynced`: on `Bitcoin`, for a confirmed transaction with a known block time, no price of `currency` is
-  in the database yet (a pending transaction needs none).
+- 503 `PricesNotSynced`: on `Bitcoin`, for a confirmed transaction with a known block time, no price series of
+  `currency` (`price_point`) is in the database yet; stored current prices (`price_tick`) alone do not count (a pending
+  transaction needs none).
 
 The document model and the renderer (`src/receipts/`) do not depend on the kind of transaction: a receipt of another
 kind (a buy, a sell, a swap, a fiat deposit, a bank payout) builds a `ReceiptDocument` from its own rows and renders it
@@ -1990,9 +1995,10 @@ Tables (other parts of the wallet, the fiat balance and the accounting, read the
 Documents of the merged history, behind the feature `businessReceipts` and the feature `dfxHistory` (section
 "Features"): while either is off, both routes answer 403 `WalletFeatureDisabled` before the session check. Both need a
 wallet session and are rendered in this process from the rows of this service's database only (`wallet_history_entry`,
-`price_point`, and for a chain entry the rows of its chain receipt), each read in one read-only snapshot; nothing else is
-reached and nothing is written. They share the receipt budget of the chain receipt: 10 requests per wallet account and
-minute across the three receipt routes, then 429 `ReceiptRateLimited`. Answers carry `Cache-Control: no-store`.
+`price_tick`, `price_point`, and for a chain entry the rows of its chain receipt), each read in one read-only snapshot;
+nothing else is reached and nothing is written. They share the receipt budget of the chain receipt: 10 requests per
+wallet account and minute across the three receipt routes, then 429 `ReceiptRateLimited`. Answers carry `Cache-Control:
+no-store`.
 
 - `GET /v1/wallet/history/:id/receipt?currency=chf|eur|usd&language=de|en|fr|it`: the PDF receipt of the entry `:id`
   of `GET /v1/wallet/history`, `Content-Disposition: attachment; filename="receipt-<id>-<language>.pdf"`. Checks in

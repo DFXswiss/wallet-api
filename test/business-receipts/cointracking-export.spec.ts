@@ -24,7 +24,7 @@ import {
   SWAP,
 } from './business-receipt.fixtures';
 
-const EUR_PRICE: StoredPrice = { price: 70_000, time: new Date('2026-11-30T11:00:00Z'), resolution: '1w' };
+const EUR_PRICE: StoredPrice = { price: 70_000, time: new Date('2026-11-30T11:00:00Z'), source: '1w' };
 
 const rowOf = (entry: HistoryEntryDetail, eurPrice: StoredPrice | null = EUR_PRICE) =>
   cointrackingRow({ entry, eurPrice }) as CoinTrackingRow;

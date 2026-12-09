@@ -27,8 +27,8 @@ export type ChainReceiptRows = {
   /** The tip of the chain index, null while the sync service has stored none. */
   tipHeight: number | null;
   /**
-   * Only when a valuation was asked for and the transaction is confirmed with a known block time: whether any price of
-   * the currency is stored, and the price at the block time.
+   * Only when a valuation was asked for and the transaction is confirmed with a known block time: whether a price
+   * series of the currency is stored (stored current prices alone do not count), and the price at the block time.
    */
   prices: { stored: boolean; price: StoredPrice | null } | null;
 };
