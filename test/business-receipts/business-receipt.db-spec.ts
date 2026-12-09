@@ -287,8 +287,15 @@ describe('the business receipts from the database', () => {
         [currency, time, value],
       );
     await price('1d', '2026-11-30T11:00:30Z', 70_100, 'eur');
-    await tick('2026-11-30T10:57:00Z', 69_900);
+    await tick('2026-11-30T10:57:59Z', 69_900);
     await tick('2026-11-30T11:00:10Z', 99_999, 'chf');
+    // Exactly at the tolerance of 2 minutes still counts.
+    await tick('2026-11-30T10:58:00Z', 70_200);
+    expect((await store.completed(ACCOUNT))[0].eurPrice).toEqual({
+      price: 70_200,
+      time: new Date('2026-11-30T10:58:00Z'),
+      source: 'tick',
+    });
     await tick('2026-11-30T11:01:30Z', 70_300);
     expect((await store.completed(ACCOUNT))[0].eurPrice).toEqual({
       price: 70_300,

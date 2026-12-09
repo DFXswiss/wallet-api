@@ -257,7 +257,11 @@ describe('the receipt of a chain transaction from the database', () => {
     await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf', null)).resolves.toMatchObject({
       prices: { stored: true, price: { price: 1, source: '1d' } },
     });
+    // Exactly at the tolerance still counts.
     await tick(at(PRICE_TOLERANCE_SECONDS.tick), 3);
+    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf', null)).resolves.toMatchObject({
+      prices: { stored: true, price: { price: 3, time: at(PRICE_TOLERANCE_SECONDS.tick), source: 'tick' } },
+    });
     await tick(at(30), 4);
     await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf', null)).resolves.toMatchObject({
       prices: { stored: true, price: { price: 4, time: at(30), source: 'tick' } },
