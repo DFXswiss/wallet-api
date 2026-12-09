@@ -1401,7 +1401,7 @@ The passkey wallet derives its seed on the device from the PRF output of the pas
 Such a passkey still registers and signs in (this service checks no PRF; it refuses PRF results in a ceremony response,
 400 `PrfResultsRefused`), and the wallet then needs a mandatory personal password: the device draws the seed, encrypts
 it, and stores the ciphertext here; a passkey with PRF stays usable without a password. The rule is CONTRIBUTING.md,
-section "Seeds: device-encrypted ciphertext only". Every route of this section belongs to the feature `passwordWallet`
+section "Seeds: device-encrypted ciphertext only" (this extension approved by the owner on 2026-12-08). Every route of this section belongs to the feature `passwordWallet`
 (section "Features": while it is off, 403 `WalletFeatureDisabled` before any other work), needs a wallet session, and
 reads and writes only the database of this service. Binary fields are base64url without padding.
 

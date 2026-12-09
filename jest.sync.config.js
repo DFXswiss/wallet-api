@@ -57,6 +57,7 @@ module.exports = {
     'src/encrypted-secret/**/*.ts',
     // The password wallet (feature passwordWallet) on top of them.
     'src/migrations/1798810000000-PasswordWallet.ts',
+    // Step 6: the index of the unsubmitted prepared payments.
     'src/migrations/1798750000000-PreparedPaymentUnsubmittedIndex.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',

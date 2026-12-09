@@ -50,8 +50,9 @@ never with the key to it, and nothing in the service can decrypt it. Two kinds o
 - The wallet's own seed of an account whose passkey has no PRF (feature `passwordWallet`): the device wraps its data key
   under a key it derives from the user's personal password with Argon2id, and the service stores the ciphertext, the
   wrapped key, and the public Argon2id parameters. The owner's requirements for the DFX Wallet ask for passkeys without
-  PRF with a mandatory personal password; this extension of the rule is part of the pull request that adds the feature
-  and needs the owner's approval at its merge. Routes and format: README.md, section "Password wallet".
+  PRF with a mandatory personal password; this extension of the rule came with the pull request that adds the feature
+  and was approved by the owner on 2026-12-08, with the order to merge the wallet requirements completed in full.
+  Routes and format: README.md, section "Password wallet".
 
 A pull request is incomplete when it lets a seed, a BIP-39 passphrase, a private key, a PRF output, a personal
 password, a key derived from one, a data key, or a key that wraps one reach this service in plaintext (in a request, a
