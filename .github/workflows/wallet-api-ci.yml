@@ -1,6 +1,7 @@
 # Checks of every pull request and of every push to the long-lived branches.
 # Runs on GitHub-hosted runners only. Pull requests from forks get no secret: no job here reads one, and the
 # token is read-only. Keep every run under ten minutes; make a slow job faster instead of raising timeout-minutes.
+# The full-stack E2E is its own workflow (full-stack-e2e.yml).
 
 name: Wallet API CI
 
