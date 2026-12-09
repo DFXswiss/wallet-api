@@ -53,8 +53,9 @@ const currentRequest = (windowDays: string, activeWindowDays: string) =>
 /**
  * The on-chain holdings of an account (source `chain`): per Bitcoin blockchain on which it registered a descriptor or
  * asked for an address, one holding of BTC over the addresses of its descriptors (without those another account owns,
- * as `account` and `balance-history` do) and the addresses it asked for that are not expired, each address once. A
- * transaction between two of these addresses counts once, with its fee.
+ * as `account` and `balance-history` do) and the addresses it asked for whose request has not lapsed (`requestLapsed`:
+ * a fixed address a wallet of the account holds never lapses), each address once. A transaction between two of these
+ * addresses counts once, with its fee.
  *
  * Only the blockchains the sync service of the environment syncs (`syncedBlockchains`, from
  * `SYNC_BITCOIN_BLOCKCHAINS`) are read: the balance of a wallet on another blockchain is never known there, so it is not part of the portfolio, as a

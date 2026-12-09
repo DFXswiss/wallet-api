@@ -841,8 +841,8 @@ of the database only, read in one read-only snapshot: the transaction (`btc_tran
 
 - the receipt number (`<blockchain>-<first 16 digits of the txid>-<first 8 digits of the wallet reference>`), the
   time of issue, and the status: `Confirmed`, or `Pending (not confirmed yet)` for a transaction in the mempool;
-- the wallet reference (the first 16 hex digits of the SHA-256 of the wallet account id, for an imported seed of
-  `<wallet account id>:<importId>`, never an id), the network, the asset as the asset registry names it
+- the wallet reference (the first 16 hex digits of the SHA-256 of the wallet account id, for an imported seed or a
+  wallet of section "Wallets" of `<wallet account id>:<importId>`, never an id), the network, the asset as the asset registry names it
   (`Bitcoin:BTC`), the type (incoming, outgoing, or a transfer between own addresses of this wallet, as `direction` of
   `account` with the same `importId`), and the block time: `Not in a block yet` while pending, and
   `Block time not known yet` for a confirmed transaction whose block time is not stored yet;
@@ -863,12 +863,14 @@ of the database only, read in one read-only snapshot: the transaction (`btc_tran
 - the chain transaction: its id, block, block hash, and confirmations.
 
 The transaction must be one of the chosen wallet's addresses on that blockchain: an address of one of the wallet's
-registered descriptors (of the passkey wallet, or with `importId` of that imported seed), or, for the passkey wallet
-only, an address the account asked for (`account`, `balance-history`, `prepare`) whose request has not expired and
-that the sync service synced after the account's first request of it; in either case not an address another account
-owns (`btc_address_owner`). Any other transaction, also one of another wallet of the account or of another account,
-answers 404 `TransactionNotFound`, the same as a transaction the database does not hold and as an `importId` of no
-import of the account.
+registered descriptors (of the passkey wallet, or with `importId` of that imported seed); with `importId` of a wallet
+of section "Wallets", one of its fixed addresses that the sync service synced after the account's first request of it
+(a private-key wallet's address that an own descriptor of the account derives belongs to that descriptor's wallet);
+or, for the passkey wallet only, an address the account asked for (`account`, `balance-history`, `prepare`) that no
+wallet of section "Wallets" holds, whose request has not expired, and that the sync service synced after the account's
+first request of it; in every case not an address another account owns (`btc_address_owner`). Any other transaction,
+also one of another wallet of the account or of another account, answers 404 `TransactionNotFound`, the same as a
+transaction the database does not hold and as an `importId` of no wallet of the account.
 
 Each wallet account may ask for 10 receipts per minute (a sliding window in the memory of each running instance); the
 next request answers 429 `ReceiptRateLimited` before anything is checked or read. Every request that passes the

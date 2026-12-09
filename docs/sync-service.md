@@ -435,8 +435,9 @@ columns, and each holding is one asset of one source, so nothing is counted twic
 
 **Sources.** `chain` (`bitcoin-portfolio-source.ts`): per Bitcoin blockchain on which the account registered a
 descriptor or asked for an address, one holding of BTC (`<blockchain>:BTC`) over the addresses of its descriptors
-(without those another account owns, `btc_address_owner`) and the addresses it asked for that have not expired
-(`requestExpired`), each address once. Its current balance is the confirmed plus unconfirmed balance of the addresses;
+(without those another account owns, `btc_address_owner`) and the addresses it asked for whose request has not lapsed
+(`requestLapsed`: not expired, or a fixed address a wallet of the account holds, `account_wallet_address`), each address
+once. Its current balance is the confirmed plus unconfirmed balance of the addresses;
 its history is the net change per confirmed transaction of these addresses together (a transaction between two of
 them counts once, with its fee) at its block time. Test networks are valued with the BTC price and flagged
 (`test_value`), as in `balance-history`. Only the blockchains of `SYNC_BITCOIN_BLOCKCHAINS` (section "Bitcoin") are
