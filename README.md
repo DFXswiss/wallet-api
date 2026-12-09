@@ -1441,9 +1441,11 @@ account's addresses, the same address set the portfolio values (`accountAddresse
 `src/bitcoin/chain/account-addresses.ts`): the addresses of its registered descriptors (the passkey wallet and its
 imported seeds) that no other account owns, and the addresses it asked for (`account`, `balance-history`, `prepare`)
 whose request has not expired, among them the fixed addresses of a wallet without a descriptor; today on the Bitcoin
-networks. The matching is the same for both kinds of wallet. An account with a current request of an address is matched
-like one with a descriptor; a first request of an address makes it due at once, and an address whose request expired
-leaves its history with the next match (at the latest after 10 minutes).
+networks. A requested address counts once the sync service synced it after the account first asked for it, the rule by
+which `account` answers it `pending` until then, so the history does not tell either whether another account watched it
+before. The matching is the same for both kinds of wallet. An account with a current request of an address is matched
+like one with a descriptor: once its address is synced, and an address whose request expired leaves its history with the
+next match (at the latest after 10 minutes), also when the account has no other source left.
 
 States: `pending` (DFX `Created`, `WaitingForPayment`; a transaction in the mempool), `processing` (every other open
 DFX state, for example `KycRequired` or `PayoutInProgress`; the DFX state itself is in the detail), `completed`,

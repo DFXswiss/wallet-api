@@ -70,18 +70,22 @@ const REQUEST_WINDOWS = [REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRE
 
 /**
  * The accounts with a history: a registered descriptor, a current request of an address (a wallet without a descriptor,
- * the expiry rule of `currentRequestedAddressesSql`), or a DFX link; `$4` and `$5` are the windows of a request.
+ * the expiry rule of `currentRequestedAddressesSql`), or a DFX link; `$4` and `$5` are the windows of a request. An
+ * account with stored entries stays one until a match leaves it without entries, so the entries of an account that lost
+ * every source (its last request expired, without a descriptor or a link) are rebuilt as well and do not stay.
  */
 const ACCOUNTS = `SELECT DISTINCT "wallet_account_id" AS "id" FROM "btc_wallet_descriptor" WHERE "wallet_account_id" IS NOT NULL
   UNION SELECT r."wallet_account_id" FROM "btc_address_request" r WHERE NOT ${requestExpired('r', '$4', '$5')}
-  UNION SELECT "wallet_account_id" FROM "dfx_link"`;
+  UNION SELECT "wallet_account_id" FROM "dfx_link"
+  UNION SELECT "wallet_account_id" FROM "wallet_history_entry"`;
 
 /**
  * The sync service's side of the merged history: what the matching job reads (the account's chain transactions and its
  * DFX rows) and writes (`wallet_history_entry`, `wallet_history_state`). The chain transactions of an account are those
  * of its addresses ({@link accountAddressesSql}, the address set the portfolio values): the addresses of its registered
  * descriptors that no other account owns (`btc_address_owner`, the rule of the Bitcoin routes) and the addresses it
- * asked for that have not expired, so a wallet without a descriptor has a history as well. They are summed per
+ * asked for that have not expired, once the sync service synced them after its first request (the rule of `account`),
+ * so a wallet without a descriptor has a history as well. They are summed per
  * transaction, so a transfer between two of its addresses is one transaction.
  */
 export class HistoryStore {
@@ -90,8 +94,9 @@ export class HistoryStore {
   /**
    * Accounts with a history ({@link ACCOUNTS}) whose history is due: never matched, its DFX rows changed (the DFX store
    * marks the state `due`), the last match older than {@link REMATCH_AFTER_MINUTES}, or a chain transaction of its
-   * addresses, a first request of an address, or its link (a link or unlink of wallet-api, an end by the link job)
-   * written after the last match. A write that started shortly before the last match and committed after its snapshot
+   * addresses or its link (a link or unlink of wallet-api, an end by the link job) written after the last match. The
+   * sync of an address writes its chain transactions again, so an address that becomes visible to the account
+   * ({@link accountAddressesSql}) with its first sync after the request makes the account due as well. A write that started shortly before the last match and committed after its snapshot
    * has an older time stamp: it makes the account due once more after {@link COMMIT_MARGIN_SECONDS}. The longest
    * unmatched first.
    */
@@ -114,9 +119,6 @@ export class HistoryStore {
             JOIN "btc_address_transaction" x ON x."blockchain" = w."blockchain" AND x."address" = w."address"
             JOIN "btc_transaction" t ON t."blockchain" = x."blockchain" AND t."txid" = x."txid"
             WHERE ${written('t."synced_at"')})
-          OR EXISTS (
-            SELECT 1 FROM "btc_address_request" q
-            WHERE q."wallet_account_id" = a."id" AND ${written('q."first_requested_at"')})
           OR EXISTS (
             SELECT 1 FROM "dfx_link" l WHERE l."wallet_account_id" = a."id" AND ${written('l."updated_at"')})
        ORDER BY s."matched_at" NULLS FIRST, a."id"

@@ -4,6 +4,7 @@ import {
   AccountAddressParams,
   currentRequestedAddressesSql,
   ownDescriptorAddressesSql,
+  requestVisibleSql,
 } from '../../bitcoin/chain/account-addresses';
 import { refusedForHistory } from '../../bitcoin/chain/address-request';
 import { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS } from '../../bitcoin/chain/chain-account';
@@ -128,7 +129,7 @@ async function bitcoinHolding(
      SELECT a."address", w."status", ${refusedForHistory('w')} AS "refused", w."confirmed_balance",
        w."unconfirmed_balance",
        (EXISTS (SELECT 1 FROM "own" o WHERE o."address" = a."address")
-        OR COALESCE(w."synced_at" >= q."first_requested_at", false)) AS "visible"
+        OR ${requestVisibleSql('w', 'q')}) AS "visible"
      FROM (SELECT "address" FROM "own" UNION SELECT "address" FROM "requested") a
      LEFT JOIN "btc_watched_address" w ON w."blockchain" = $1 AND w."address" = a."address"
      LEFT JOIN "requested" q ON q."address" = a."address"

@@ -21,6 +21,8 @@ const OTHER_ADDRESS = 'bcrt1qaccounta0000000000000000000000000001';
 const C = '00000000-0000-4000-8000-00000000000c';
 const FIXED_ADDRESS = 'bcrt1qaccountc0000000000000000000000000000';
 const EXPIRED_ADDRESS = 'bcrt1qaccountc0000000000000000000000000001';
+/** Account D: a wallet without a descriptor and without a DFX link. */
+const D = '00000000-0000-4000-8000-00000000000d';
 
 /** A connection string that logs in as the test user and acts as `role` (the role of wallet-api or the sync). */
 function roleUrl(role: string): string {
@@ -594,9 +596,10 @@ describe('DFX history on the database', () => {
        VALUES ('Bitcoin', $1, $2, now() - interval '400 days', now() - interval '400 days')`,
       [C, EXPIRED_ADDRESS],
     );
-    // the sync service watches both addresses without a descriptor
+    // the sync service watches both addresses without a descriptor, synced for someone else a day before C asked
     await source.query(
-      `INSERT INTO "btc_watched_address" ("blockchain", "address", "status") VALUES ('Bitcoin', $1, 'synced'), ('Bitcoin', $2, 'synced')`,
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "status", "synced_at")
+       VALUES ('Bitcoin', $1, 'synced', now() - interval '1 day'), ('Bitcoin', $2, 'synced', now() - interval '1 day')`,
       [FIXED_ADDRESS, EXPIRED_ADDRESS],
     );
     const chainTx = async (txid: string, address: string, received: number, sent: number, time: string) => {
@@ -619,6 +622,27 @@ describe('DFX history on the database', () => {
     await chainTx(TXID(8), FIXED_ADDRESS, 30_000, 0, '2026-12-08T11:00:00.000Z');
     await chainTx(TXID(9), FIXED_ADDRESS, 40_000, 0, '2026-12-09T11:00:00.000Z');
     await chainTx(TXID(10), EXPIRED_ADDRESS, 50_000, 0, '2026-12-09T12:00:00.000Z');
+
+    // the current request makes C an account with a history, but the address is not visible to C before the sync
+    // service synced it after C's request (as `account` answers it `pending`): nothing tells that it was watched before
+    expect(await history.dueAccounts(10)).toContain(C);
+    await matchJob(history, new MemoryLogger()).run();
+    expect(await service.page(C, undefined, undefined)).toMatchObject({ entries: [] });
+    expect(await history.dueAccounts(10)).not.toContain(C);
+    // the sync of the address for C writes it and its transactions again: due at once, and visible
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await source.query(`UPDATE "btc_watched_address" SET "synced_at" = now() WHERE "address" = $1`, [FIXED_ADDRESS]);
+    await source.query(`UPDATE "btc_transaction" SET "synced_at" = now() WHERE "txid" = ANY($1::text[])`, [
+      [TXID(6), TXID(7), TXID(8), TXID(9)],
+    ]);
+    expect(await history.dueAccounts(10)).toContain(C);
+    await matchJob(history, new MemoryLogger()).run();
+    expect((await service.page(C, undefined, undefined)).entries.map((entry) => entry.kind)).toEqual([
+      'receive',
+      'receive',
+      'send',
+      'receive',
+    ]);
 
     await service.saveLink(C, CREDENTIAL);
     const [row] = await source.query(
@@ -702,13 +726,17 @@ describe('DFX history on the database', () => {
       false,
     );
 
-    // a first request after the last match makes the account due at once; an expired request leaves the history
+    // an expired request asked for again is a first request: its address counts once it is synced after it
     await new Promise((resolve) => setTimeout(resolve, 20));
     await source.query(
       `UPDATE "btc_address_request" SET "first_requested_at" = now(), "last_requested_at" = now()
        WHERE "wallet_account_id" = $1 AND "address" = $2`,
       [C, EXPIRED_ADDRESS],
     );
+    expect(await history.dueAccounts(10)).not.toContain(C);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await source.query(`UPDATE "btc_watched_address" SET "synced_at" = now() WHERE "address" = $1`, [EXPIRED_ADDRESS]);
+    await source.query(`UPDATE "btc_transaction" SET "synced_at" = now() WHERE "txid" = $1`, [TXID(10)]);
     expect(await history.dueAccounts(10)).toContain(C);
     await matchJob(history, new MemoryLogger()).run();
     expect((await service.page(C, undefined, undefined)).entries.map((entry) => entry.id)).toContain(
@@ -727,6 +755,43 @@ describe('DFX history on the database', () => {
       'd-C2',
       'd-C1',
     ]);
+  });
+
+  it('rebuilds the history of a wallet without a descriptor and a link once its last request expired', async () => {
+    const history = new HistoryStore(sync);
+    await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [D]);
+    await source.query(
+      `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address") VALUES ('Bitcoin', $1, $2)`,
+      [D, FIXED_ADDRESS],
+    );
+    // the sync service syncs the address after D's request
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await source.query(`UPDATE "btc_watched_address" SET "synced_at" = now() WHERE "address" = $1`, [FIXED_ADDRESS]);
+    await matchJob(history, new MemoryLogger()).run();
+    // the chain transactions of the fixed address C asked for as well: D asked for it too
+    const ids = (await service.page(D, undefined, undefined)).entries.map((entry) => entry.id);
+    expect(ids).toContain(`c-Bitcoin-${TXID(9)}`);
+    expect(ids.every((id) => id.startsWith('c-'))).toBe(true);
+    expect(await history.dueAccounts(10)).not.toContain(D);
+
+    // the request expires; the account has no descriptor and no link, but its stored entries are rebuilt
+    await source.query(
+      `UPDATE "btc_address_request" SET "last_requested_at" = now() - interval '400 days' WHERE "wallet_account_id" = $1`,
+      [D],
+    );
+    await source.query(
+      `UPDATE "wallet_history_state" SET "matched_at" = now() - interval '11 minutes' WHERE "wallet_account_id" = $1`,
+      [D],
+    );
+    expect(await history.dueAccounts(10)).toContain(D);
+    await matchJob(history, new MemoryLogger()).run();
+    expect((await service.page(D, undefined, undefined)).entries).toEqual([]);
+    // without entries and without a source it is no account with a history any more
+    await source.query(
+      `UPDATE "wallet_history_state" SET "matched_at" = now() - interval '11 minutes' WHERE "wallet_account_id" = $1`,
+      [D],
+    );
+    expect(await history.dueAccounts(10)).not.toContain(D);
   });
 
   it('answers decimals of Postgres without trailing zeros', () => {

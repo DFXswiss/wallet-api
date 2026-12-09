@@ -2,6 +2,7 @@ import {
   accountAddressesSql,
   currentRequestedAddressesSql,
   ownDescriptorAddressesSql,
+  requestVisibleSql,
 } from '../../src/bitcoin/chain/account-addresses';
 
 const params = { account: '$2', windowDays: '$3', activeWindowDays: '$4' };
@@ -24,10 +25,15 @@ describe('the address set of an account', () => {
     expect(currentRequestedAddressesSql({ ...params, blockchain: '$1' })).toContain('r."blockchain" = $1');
   });
 
-  it('unites both, each address once', () => {
+  it('counts a requested address once it was synced after the first request', () => {
+    expect(requestVisibleSql('w', 'q')).toBe('COALESCE(w."synced_at" >= q."first_requested_at", false)');
+  });
+
+  it('unites both, each address once, the requested ones once they are visible', () => {
     const sql = accountAddressesSql(params);
     expect(sql).toContain(ownDescriptorAddressesSql(params));
     expect(sql).toContain(currentRequestedAddressesSql(params));
+    expect(sql).toContain(requestVisibleSql('acc_synced', 'req'));
     expect(sql).toMatch(/\bUNION\n/);
   });
 });

@@ -213,8 +213,8 @@ const seen = (tx: ChainTx) => (tx.blockTime ?? tx.seenAt).getTime();
  * Payouts that reached the wallet before DFX named them. The wallet stores an incoming transaction within seconds, DFX
  * names it in a later sync of the link; meanwhile it must not count twice. The open business transactions (buys, swaps
  * and referral rewards being paid out or completed, with a native-coin payout not named yet) are taken oldest first,
- * the incoming chain transactions that no DFX transaction names earliest first, so the result never depends on the
- * order of the stored rows:
+ * the incoming chain transactions that no DFX transaction names earliest first (a transaction dropped from the mempool
+ * is never a payout), so the result never depends on the order of the stored rows:
  *
  * 1. A transaction on the payout network, seen at or after the business transaction was created, with exactly its
  *    amount, is its payout.
@@ -224,7 +224,7 @@ const seen = (tx: ChainTx) => (tx.blockTime ?? tx.seenAt).getTime();
 function unnamedPayouts(chain: ReadonlyMap<string, ChainTx>, rows: readonly DfxRow[]): Map<string, ChainTx> {
   const named = new Set(rows.flatMap((row) => dfxReferences(row).map(({ ref }) => chainKey(ref.networkId, ref.txId))));
   const candidates = [...chain]
-    .filter(([key, tx]) => !named.has(key) && tx.received > tx.sent)
+    .filter(([key, tx]) => !named.has(key) && tx.status !== 'dropped' && tx.received > tx.sent)
     .sort(([keyA, a], [keyB, b]) => seen(a) - seen(b) || keyA.localeCompare(keyB));
   const amounts = new Map(rows.map((row) => [row.uid, sats(row.outputAmount)]));
   const open = rows

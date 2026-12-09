@@ -659,12 +659,15 @@ again.
   user meanwhile is never overwritten, ended, or filled with the rows of the old credential.
 - **Every wallet.** The chain transactions of an account are those of its addresses as the portfolio values them
   (`accountAddressesSql`, `src/bitcoin/chain/account-addresses.ts`): the addresses of its own descriptors that no other
-  account owns, and the addresses it asked for whose request has not expired. So a wallet without a descriptor (its
-  requested and watched addresses, a fixed address) has the same history and the same matching as one with a
-  descriptor.
-- **Due accounts.** An account with descriptors, a current request of an address, or a link is matched when it never
+  account owns, and the addresses it asked for whose request has not expired, each once it was synced after the
+  account's first request of it (`requestVisibleSql`, the rule of `account` and of the portfolio). So a wallet without
+  a descriptor (its requested and watched addresses, a fixed address) has the same history and the same matching as
+  one with a descriptor.
+- **Due accounts.** An account with descriptors, a current request of an address, a link, or stored entries (so the
+  entries of an account that lost every other source are rebuilt) is matched when it never
   was, when its DFX rows changed (the link job marks its `wallet_history_state` as `due`), when a chain transaction of
-  its addresses was stored, it first asked for an address, or its link was written after the last match, and at least
+  its addresses was stored (the sync of an address writes them again, also when it becomes visible) or its link was
+  written after the last match, and at least
   every 10 minutes (a reorg or an expired request, for example). A match records the start of
   its transaction. A write's time stamp is the start of its own transaction, so a write that started shortly before a
   match and committed after the match's snapshot is older than the match: such a chain transaction or link makes the

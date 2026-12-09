@@ -46,12 +46,25 @@ export const currentRequestedAddressesSql = ({
      AND NOT ${requestExpired('r', windowDays, activeWindowDays)}`;
 
 /**
- * SQL: every address of the account whose chain data the wallet values (`blockchain`, `address`, each once): the
+ * SQL: the requested address row `request` (a row of {@link currentRequestedAddressesSql}) is visible to the account:
+ * the sync service synced the address (`watched`, an alias of `btc_watched_address`) after the account first asked for
+ * it. Until then `account` and `balance-history` answer it `pending` and the portfolio does not know its holding, so
+ * nothing tells whether another account had it watched before.
+ */
+export const requestVisibleSql = (watched: string, request: string): string =>
+  `COALESCE(${watched}."synced_at" >= ${request}."first_requested_at", false)`;
+
+/**
+ * SQL: every address of the account whose chain data the wallet shows (`blockchain`, `address`, each once): the
  * addresses of its own descriptors ({@link ownDescriptorAddressesSql}) and the addresses it asked for that have not
- * expired ({@link currentRequestedAddressesSql}). The portfolio values these addresses, and the DFX history matches
+ * expired ({@link currentRequestedAddressesSql}), each once it is visible ({@link requestVisibleSql}). The portfolio
+ * values exactly these addresses (it knows a holding only once every one is visible), and the DFX history matches
  * their chain transactions: one definition for a wallet with a descriptor and one without.
  */
 export const accountAddressesSql = (params: AccountAddressParams): string =>
   `SELECT own."blockchain", own."address" FROM (${ownDescriptorAddressesSql(params)}) own
    UNION
-   SELECT req."blockchain", req."address" FROM (${currentRequestedAddressesSql(params)}) req`;
+   SELECT req."blockchain", req."address" FROM (${currentRequestedAddressesSql(params)}) req
+   JOIN "btc_watched_address" acc_synced
+     ON acc_synced."blockchain" = req."blockchain" AND acc_synced."address" = req."address"
+   WHERE ${requestVisibleSql('acc_synced', 'req')}`;

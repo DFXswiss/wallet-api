@@ -244,6 +244,32 @@ describe('history matcher', () => {
     ]);
   });
 
+  it('never takes a dropped transaction as a payout DFX has not named yet', () => {
+    const entries = matchHistory(
+      [
+        // dropped from the mempool: never a payout; the confirmed one of the same amount is
+        chainTx({ txId: TXID(50), received: 10_000_000n, status: 'dropped', blockTime: null, seenAt: T('11:00') }),
+        chainTx({ txId: TXID(51), received: 10_000_000n, blockTime: T('12:00') }),
+      ],
+      [
+        dfxRow({
+          uid: 'B9',
+          kind: 'buy',
+          state: 'PayoutInProgress',
+          inputAmount: '1000',
+          inputAsset: 'CHF',
+          outputAmount: '0.1',
+          outputAsset: 'BTC',
+          outputNetwork: 'Bitcoin',
+        }),
+      ],
+    );
+    const byId = new Map(entries.map((entry) => [entry.id, entry]));
+    expect(byId.get('d-B9')!.entry.chainTxIds).toEqual([{ networkId: 'Bitcoin', txId: TXID(51) }]);
+    expect(byId.get(`c-Bitcoin-${TXID(50)}`)).toMatchObject({ kind: 'receive', state: 'failed' });
+    expect(byId.has(`c-Bitcoin-${TXID(51)}`)).toBe(false);
+  });
+
   it('gives unnamed payouts of the same amount to the buys in time order, whatever the order of the stored rows', () => {
     const buy = (uid: string, createdAt: Date) =>
       dfxRow({
