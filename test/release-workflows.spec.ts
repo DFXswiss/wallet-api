@@ -461,6 +461,23 @@ describe('release workflows', () => {
     expect((create?.env as Mapping).PAIRS).toBe('develop:staging staging:main');
   });
 
+  // A same-repo pull request develop -> main shares the head SHA of the release pull request develop -> staging and
+  // fails its status "Release source branch"; the workflow closes it, whoever opened it.
+  it('closes every same-repo pull request between release branches that is no release pair', () => {
+    const [job] = jobsOf(readWorkflow('auto-release-pr.yaml'));
+    const create = (job.body.steps as Mapping[]).find((step) => step.name === 'Create draft release PRs when needed');
+    const run = create?.run as string;
+    expect(run).toContain('for head in develop staging; do');
+    expect(run).toContain('for base in staging main; do');
+    expect(run).toContain('case " ${PAIRS} " in *" ${head}:${base} "*) continue ;; esac');
+    expect(run).toContain('select(.head.repo.full_name == "\'"${GITHUB_REPOSITORY}"\'")');
+    expect(run).toContain('gh pr close "${number}" --repo "${GITHUB_REPOSITORY}" --comment "${stray_note}"');
+    // Closed regardless of the author, and before any release pull request is looked up or opened.
+    const stray = run.slice(0, run.indexOf('for pair in $PAIRS; do'));
+    expect(stray).toContain('stray_prs=');
+    expect(stray).not.toContain('author');
+  });
+
   it('gates pull requests into staging and main by their source branch and author', () => {
     for (const file of ['release-source-branch.yml', 'release-pr-author.yml']) {
       const on = parseWorkflow(readWorkflow(file)).on as Mapping;
