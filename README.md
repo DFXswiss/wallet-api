@@ -842,8 +842,8 @@ of the database only, read in one read-only snapshot: the transaction (`btc_tran
 - the receipt number (`<blockchain>-<first 16 digits of the txid>-<first 8 digits of the wallet reference>`), the
   time of issue, and the status: `Confirmed`, or `Pending (not confirmed yet)` for a transaction in the mempool;
 - the wallet reference (the first 16 hex digits of the SHA-256 of the wallet account id, for an imported seed or a
-  wallet of section "Wallets" of `<wallet account id>:<importId>`, never an id), the network, the asset as the asset registry names it
-  (`Bitcoin:BTC`), the type (incoming, outgoing, or a transfer between own addresses of this wallet, as `direction` of
+  wallet of section "Wallets" of `<wallet account id>:<importId>`, never an id), the network, the asset as the asset
+  registry names it (`Bitcoin:BTC`), the type (incoming, outgoing, or a transfer between own addresses of this wallet, as `direction` of
   `account` with the same `importId`), and the block time: `Not in a block yet` while pending, and
   `Block time not known yet` for a confirmed transaction whose block time is not stored yet;
 - the amounts from the wallet's point of view, in BTC with all 8 decimals: for an incoming payment what each wallet

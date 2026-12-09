@@ -81,9 +81,9 @@ export class BitcoinReceiptStore {
 
   /**
    * The rows of transaction `txid` for one wallet of the wallet account (`importId` null: the passkey wallet, else
-   * that imported seed or wallet of `account_wallet`), or null when it is no transaction of that wallet's addresses (also when it is one of another
-   * wallet or account only): the caller cannot tell which. `currency` asks for the stored price at the block time as
-   * well.
+   * that imported seed or wallet of `account_wallet`), or null when it is no transaction of that wallet's addresses
+   * (also when it is one of another wallet or account only): the caller cannot tell which. `currency` asks for the
+   * stored price at the block time as well.
    */
   read(
     blockchain: string,
