@@ -24,5 +24,6 @@ export const DevEnvironment: EnvironmentConfig = {
     passwordWallet: true, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
     ultra: true, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
+    walletManagement: true, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets
   },
 };

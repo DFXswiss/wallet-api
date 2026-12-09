@@ -47,6 +47,12 @@ class WalletFeaturesDto {
 
   @ApiProperty({ description: 'DFX Ultra 2-of-3 multisig account (/v1/wallet/ultra/:blockchain/*)', example: false })
   ultra: boolean;
+
+  @ApiProperty({
+    description: 'Wallet list, watch-only and private-key wallets of the account (/v1/wallet/wallets)',
+    example: false,
+  })
+  walletManagement: boolean;
 }
 
 export type WalletConfigAnswer = WalletConfigResponse & { features: Record<WalletFeature, boolean> };

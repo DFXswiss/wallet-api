@@ -27,6 +27,7 @@ const txid = (index: number) => index.toString(16).padStart(64, '0');
 const T1 = txid(0xe1);
 const IMPORT = '00000000-0000-4000-8000-00000000a0c1';
 const OTHER_IMPORT = '00000000-0000-4000-8000-00000000a0c2';
+const PRIVATE_KEY_WALLET = '00000000-0000-4000-8000-00000000a0c3';
 
 describe('the receipt of a chain transaction from the database', () => {
   let source: DataSource;
@@ -44,7 +45,8 @@ describe('the receipt of a chain transaction from the database', () => {
   beforeEach(async () => {
     await source.query(
       'TRUNCATE "btc_address_transaction", "btc_transaction", "btc_watched_address", "btc_wallet_descriptor", ' +
-        '"btc_chain_tip", "price_point", "btc_address_request", "btc_address_owner", "encrypted_secret" CASCADE',
+        '"btc_chain_tip", "price_point", "btc_address_request", "btc_address_owner", "encrypted_secret", ' +
+        '"account_wallet" CASCADE',
     );
     environment = 'loc';
     store = new BitcoinReceiptStore(source);
@@ -497,6 +499,94 @@ describe('the receipt of a chain transaction from the database', () => {
           code: 'TransactionNotFound',
         });
       }
+    });
+
+    /**
+     * A wallet of section "Wallets" of `account` that holds the fixed address `address`: an address wallet, or a
+     * private-key wallet with its encrypted secret. Its id.
+     */
+    const fixedWallet = async (account: string, address: string, kind: 'address' | 'private-key' = 'address') => {
+      const id = kind === 'address' ? null : PRIVATE_KEY_WALLET;
+      if (id) {
+        await source.query(
+          `INSERT INTO "encrypted_secret" ("id", "wallet_account_id", "purpose", "format_version", "alg", "nonce",
+             "ciphertext")
+           VALUES ($1, $2, 'private-key', 1, 'A256GCM', $3, $4)`,
+          [id, account, Buffer.alloc(12, 1), Buffer.alloc(32, 2)],
+        );
+      }
+      const [row] = await source.query(
+        `INSERT INTO "account_wallet" ("id", "wallet_account_id", "kind", "blockchain", "encrypted_secret_id")
+         VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, 'Bitcoin', $1::uuid) RETURNING "id"`,
+        [id, account, kind],
+      );
+      await source.query(
+        `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address", "script_type")
+         VALUES ($1, $2, 'Bitcoin', $3, 'wpkh')`,
+        [row.id, account, address],
+      );
+      return row.id as string;
+    };
+
+    it('answers the fixed address of a wallet for its id, and for the passkey wallet as in account', async () => {
+      const wallet = await fixedWallet(ACCOUNT, OWN_RECEIVE);
+      await watched(OWN_RECEIVE);
+      await request(ACCOUNT, OWN_RECEIVE);
+      await transaction(T1, INCOMING_RAW);
+      await moved(OWN_RECEIVE, T1, 150_000, 0);
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, wallet)).resolves.toMatchObject({
+        addresses: [{ address: OWN_RECEIVE, received: 150_000 }],
+      });
+      // A watch-only wallet's address spends for the passkey wallet and is one of its given addresses in `account`:
+      // the passkey wallet's receipt answers it in full as well.
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, null)).resolves.toMatchObject({
+        addresses: [{ address: OWN_RECEIVE, received: 150_000 }],
+      });
+      // Another account's wallet id is no wallet of this account.
+      await expect(store.read('Bitcoin', OTHER, T1, null, wallet)).resolves.toBeNull();
+    });
+
+    it("answers a private-key wallet's address for that wallet only, never for the passkey wallet", async () => {
+      const wallet = await fixedWallet(ACCOUNT, OWN_RECEIVE, 'private-key');
+      await watched(OWN_RECEIVE);
+      await request(ACCOUNT, OWN_RECEIVE);
+      await transaction(T1, INCOMING_RAW);
+      await moved(OWN_RECEIVE, T1, 150_000, 0);
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, wallet)).resolves.not.toBeNull();
+      // it spends for the private-key wallet (`spendWallet`), so it is not the passkey wallet's
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, null)).resolves.toBeNull();
+    });
+
+    it('keeps answering a fixed address whose request is older than the windows, once synced after it', async () => {
+      const wallet = await fixedWallet(ACCOUNT, OWN_RECEIVE);
+      await watched(OWN_RECEIVE);
+      const long = `now() - interval '${REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS + 30} days'`;
+      await request(ACCOUNT, OWN_RECEIVE, long, long);
+      await transaction(T1, INCOMING_RAW);
+      await moved(OWN_RECEIVE, T1, 150_000, 0);
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, wallet)).resolves.not.toBeNull();
+      // Not synced since the account first asked for it: not yet the wallet's.
+      await source.query(`UPDATE "btc_address_request" SET "first_requested_at" = now() + interval '1 hour'`);
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, wallet)).resolves.toBeNull();
+    });
+
+    it('answers the fixed address of a watch-only wallet that an own descriptor derives, without a request', async () => {
+      const wallet = await fixedWallet(ACCOUNT, OWN_RECEIVE);
+      await watched(OWN_RECEIVE, await descriptor(ACCOUNT));
+      await transaction(T1, INCOMING_RAW);
+      await moved(OWN_RECEIVE, T1, 150_000, 0);
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, wallet)).resolves.not.toBeNull();
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, null)).resolves.not.toBeNull();
+    });
+
+    it("leaves a private-key wallet's address that an own descriptor derives to that descriptor's wallet", async () => {
+      const wallet = await fixedWallet(ACCOUNT, OWN_RECEIVE, 'private-key');
+      await watched(OWN_RECEIVE, await descriptor(ACCOUNT));
+      await request(ACCOUNT, OWN_RECEIVE);
+      await transaction(T1, INCOMING_RAW);
+      await moved(OWN_RECEIVE, T1, 150_000, 0);
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, wallet)).resolves.toBeNull();
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, null)).resolves.not.toBeNull();
     });
 
     it('an address the account asked for belongs to the passkey wallet, never to an imported seed', async () => {

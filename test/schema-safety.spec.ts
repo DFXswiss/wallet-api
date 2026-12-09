@@ -24,6 +24,7 @@ const migrations = [
   'src/migrations/1798810000000-PasswordWallet.ts',
   'src/migrations/1798950000000-DfxHistory.ts',
   'src/migrations/1799000000000-UltraMultisig.ts',
+  'src/migrations/1799010000000-WalletManagement.ts',
   'src/migrations/1799100000000-FiatBalance.ts',
 ];
 const files = [
@@ -97,6 +98,8 @@ describe('wallet schema safety', () => {
       'portfolio_holding',
       'portfolio_point',
       'portfolio_total_point',
+      'account_wallet',
+      'account_wallet_address',
       'dfx_link',
       'fiat_sync_state',
       'fiat_balance',

@@ -78,6 +78,11 @@ const DESCRIPTOR_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 1), { private: 0x04
   "m/84'/1'/0'",
 ).publicExtendedKey;
 
+/** Another regtest account key (tpub) for the xpub wallet case, from another fixed seed. */
+const WATCH_ONLY_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 2), { private: 0x04358394, public: 0x043587cf }).derive(
+  "m/84'/1'/0'",
+).publicExtendedKey;
+
 const UPSTREAMS = {
   ESPLORA_BASE_URLS: JSON.stringify({ Bitcoin: 'https://esplora.example', BitcoinTestnet4: 'https://esplora.example' }),
   ESPLORA_REGTEST_URL: 'http://regtest-esplora.example:3000',
@@ -769,6 +774,94 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/seed/password',
       session: 'stepUp',
       json: () => context.passwordChangeBody(),
+    },
+
+    // Wallets (feature walletManagement, switched on for this test): the database of this service only.
+    {
+      route: 'GET /v1/wallet/wallets',
+      label: 'wallet list',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/wallets',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/wallets/addresses',
+      label: 'add an address wallet',
+      status: 201,
+      method: 'POST',
+      path: '/v1/wallet/wallets/addresses',
+      session: true,
+      json: { blockchain: 'BitcoinRegtest', addresses: ['bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080'] },
+    },
+    {
+      route: 'POST /v1/wallet/wallets/xpub',
+      label: 'add an xpub wallet',
+      status: 201,
+      method: 'POST',
+      path: '/v1/wallet/wallets/xpub',
+      session: true,
+      json: { blockchain: 'BitcoinRegtest', extendedKey: WATCH_ONLY_KEY, scriptType: 'wpkh' },
+    },
+    {
+      route: 'POST /v1/wallet/wallets/private-key',
+      label: 'add a private-key wallet',
+      status: 400,
+      code: 'CredentialNotOwned',
+      method: 'POST',
+      path: '/v1/wallet/wallets/private-key',
+      session: true,
+      json: {
+        id: '00000000-0000-4000-8000-00000000c001',
+        payload: { v: 1, alg: 'A256GCM', nonce: 'AAAAAAAAAAAAAAAA', ciphertext: 'Q'.repeat(64) },
+        slots: [
+          {
+            v: 1,
+            id: '00000000-0000-4000-8000-00000000d001',
+            kind: 'passkey-prf',
+            credentialId: 'bm90LW1pbmU',
+            nonce: 'AAAAAAAAAAAAAAAA',
+            wrappedKey: 'Q'.repeat(64),
+          },
+        ],
+        blockchain: 'BitcoinRegtest',
+        publicKey: '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798',
+      },
+    },
+    {
+      route: 'POST /v1/wallet/wallets/:id/slots',
+      label: 'add a key slot to a wallet',
+      status: 404,
+      code: 'WalletNotFound',
+      method: 'POST',
+      path: '/v1/wallet/wallets/00000000-0000-4000-8000-00000000c001/slots',
+      session: true,
+      json: {
+        v: 1,
+        id: '00000000-0000-4000-8000-00000000d002',
+        kind: 'passkey-prf',
+        credentialId: 'bm90LW1pbmU',
+        nonce: 'AAAAAAAAAAAAAAAA',
+        wrappedKey: 'Q'.repeat(64),
+      },
+    },
+    {
+      route: 'POST /v1/wallet/wallets/:id/slots/:slotId/delete',
+      label: 'delete a key slot of a wallet',
+      status: 404,
+      code: 'WalletNotFound',
+      method: 'POST',
+      path: '/v1/wallet/wallets/00000000-0000-4000-8000-00000000c001/slots/00000000-0000-4000-8000-00000000d001/delete',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/wallets/:id/delete',
+      label: 'delete a wallet',
+      status: 404,
+      code: 'WalletNotFound',
+      method: 'POST',
+      path: '/v1/wallet/wallets/00000000-0000-4000-8000-00000000c001/delete',
+      session: true,
     },
 
     // ENS (evm family).
