@@ -203,12 +203,12 @@ export class BitcoinChainSync {
   private readonly suspects = new Map<string, Error>();
   /**
    * Whether any request to the server timed out during the current run, on any connection (`onTimeout`: a read, a
-   * subscription, also of a reconnect that resubscribes in batches while the run goes on, an unsubscribe, a ping, the
-   * handshake of a connect, the control request, the tip, the fees, a broadcast), or a subscription timed out before it
+   * subscription, also of a reconnect that resubscribes while the run goes on, an unsubscribe, a ping, the handshake of
+   * a connect, the control request, the tip, the fees, a broadcast), or a subscription timed out before it
    * (`subscribeFailures`). electrs finishes the lookup that timed out, so from then on the run sends no further request
    * to the server: no expiry, no control request (`serverWorks`), no decision, no subscription, no read (`guarded`), no
-   * probe, no gap round. A batch subscription or an unsubscribe of the expiry stops before its next batch of 100
-   * (`stop` of the connection); a batch already sent cannot be withdrawn.
+   * probe, no gap round. A batch subscription or an unsubscribe of the expiry goes out one at a time and stops before
+   * its next one (`stop` of the connection); the one already sent cannot be withdrawn.
    */
   private runTimedOut = false;
   /**
@@ -569,7 +569,8 @@ export class BitcoinChainSync {
    * sends no further request to the server, which may still be busy with that lookup: no expiry,
    * no control request (`serverWorks` refuses it, so a refusal of the same batch is not booked), no decision, no
    * subscription, no read (`guarded`), no probe, no further gap round (a used descriptor address triggers the next run,
-   * so it extends its gap); a batch subscription or an unsubscribe of the expiry stops before its next batch of 100. The
+   * so it extends its gap); a batch subscription or an unsubscribe of the expiry, sent one at a time, stops before its
+   * next one. The
    * status hashes the run took go back to the next run (`endAfterTimeout`), and a suspect whose decision was cut short
    * stays a suspect. While a connection resubscribes after a reconnect, no read whose timeout would be booked at once
    * (on probation, in a decision) is sent: the pass ends, nothing is booked, and the address waits for a later run. Only
@@ -944,7 +945,7 @@ export class BitcoinChainSync {
     }
     try {
       // A refused subscription is handled below; a lost connection throws, and the next run tries again. After a timeout
-      // of this run, on any connection, no further batch of 100 is sent: the rest stays not subscribed, and the next run
+      // of this run, on any connection, no further subscription is sent: the rest stays not subscribed, and the next run
       // (`endAfterTimeout`) subscribes it.
       (await this.addressElectrum.subscribe(unsubscribed, () => this.runTimedOut)).forEach((status, hash) =>
         statuses.set(hash, status),

@@ -48,8 +48,14 @@ export const DEFAULT_ELECTRUM_OPTIONS: ElectrumConnectionOptions = {
   maxBackoffMs: 60_000,
 };
 
-/** How many subscriptions are sent at once after a reconnect. */
-export const RESUBSCRIBE_BATCH = 100;
+/**
+ * How many subscriptions (and unsubscriptions) of a connection are open at the server at once: one, the next is sent
+ * when the previous one is answered. electrs 0.12 takes every line a connection has sent so far as one batch and answers
+ * all of them before it returns to its main loop, where it indexes new blocks, syncs its mempool, handles a stop signal,
+ * and serves its other connections. A subscription reads the whole history of its address, seconds for a long one, so a
+ * batch of many would block electrs for all of them together.
+ */
+export const SUBSCRIPTIONS_AT_ONCE = 1;
 
 /** A stop check that never stops: a reconnect resubscribes every wanted scripthash. */
 const NEVER = (): boolean => false;
@@ -103,9 +109,9 @@ export class ElectrumConnection {
   }
 
   /**
-   * Whether a connect is still subscribing every wanted scripthash again (in batches of 100). electrs serves all its
-   * connections in one queue, so a request of another connection sent now may wait behind these subscriptions while its
-   * timer already runs.
+   * Whether a connect is still subscribing every wanted scripthash again (one at a time, `SUBSCRIPTIONS_AT_ONCE`).
+   * electrs serves all its connections in one queue, so a request of another connection sent now may wait behind the
+   * subscription open at the server while its timer already runs.
    */
   get resubscribing(): boolean {
     return this.resubscribingNow;
@@ -150,9 +156,9 @@ export class ElectrumConnection {
    * Subscribes the scripthashes (wanted for every later reconnect) and answers the status hashes of those the server
    * confirmed. While there is no connection it only keeps them; the next connect subscribes them. A scripthash the
    * server refused or did not answer in time goes to `onSubscribeFailed` and is not wanted any more. Throws when the
-   * connection was lost meanwhile: the scripthashes it took stay wanted and are subscribed on the next connect. Sends no
-   * further batch once `stop` answers true (checked before each batch): the scripthashes not sent stay wanted but are
-   * not subscribed, and the next connect or a later call subscribes them.
+   * connection was lost meanwhile: the scripthashes it took stay wanted and are subscribed on the next connect. Sends one
+   * subscription at a time (`SUBSCRIPTIONS_AT_ONCE`) and no further one once `stop` answers true (checked before each):
+   * the scripthashes not sent stay wanted but are not subscribed, and the next connect or a later call subscribes them.
    */
   async subscribe(scripthashes: readonly string[], stop: () => boolean = NEVER): Promise<Map<string, string | null>> {
     scripthashes.forEach((scripthash) => this.wanted.add(scripthash));
@@ -179,9 +185,9 @@ export class ElectrumConnection {
   /**
    * Stops watching the scripthashes (`unwatch`), and asks the server to stop sending their notifications
    * (`blockchain.scripthash.unsubscribe`, protocol 1.4.2). Its answer is not needed: a server without the method keeps
-   * notifying until the next reconnect, and the sync ignores scripthashes it does not watch. Sends no further batch
-   * once `stop` answers true (checked before each batch): the scripthashes not sent are unwatched all the same, like a
-   * server without the method.
+   * notifying until the next reconnect, and the sync ignores scripthashes it does not watch. Sends one unsubscription at
+   * a time (`SUBSCRIPTIONS_AT_ONCE`) and no further one once `stop` answers true (checked before each): the scripthashes
+   * not sent are unwatched all the same, like a server without the method.
    */
   async unsubscribe(scripthashes: readonly string[], stop: () => boolean = NEVER): Promise<void> {
     scripthashes.forEach((scripthash) => this.unwatch(scripthash));
@@ -189,8 +195,8 @@ export class ElectrumConnection {
     if (!client) {
       return;
     }
-    for (let start = 0; start < scripthashes.length && !stop(); start += RESUBSCRIBE_BATCH) {
-      const batch = scripthashes.slice(start, start + RESUBSCRIBE_BATCH);
+    for (let start = 0; start < scripthashes.length && !stop(); start += SUBSCRIPTIONS_AT_ONCE) {
+      const batch = scripthashes.slice(start, start + SUBSCRIPTIONS_AT_ONCE);
       await Promise.allSettled(
         batch.map((scripthash) => client.request('blockchain.scripthash.unsubscribe', [scripthash])),
       );
@@ -198,7 +204,8 @@ export class ElectrumConnection {
   }
 
   /**
-   * Subscribes in batches until `stop` answers true; only the confirmed scripthashes count as subscribed. A failure of
+   * Subscribes one at a time (`SUBSCRIPTIONS_AT_ONCE`) until `stop` answers true; only the confirmed scripthashes count
+   * as subscribed. A failure of
    * the connection is counted as `lost`; any other failure belongs to its scripthash, which is no longer watched.
    */
   private async subscribeOn(
@@ -208,8 +215,8 @@ export class ElectrumConnection {
   ): Promise<{ statuses: Map<string, string | null>; lost: number }> {
     const statuses = new Map<string, string | null>();
     let lost = 0;
-    for (let start = 0; start < scripthashes.length && !stop(); start += RESUBSCRIBE_BATCH) {
-      const batch = scripthashes.slice(start, start + RESUBSCRIBE_BATCH);
+    for (let start = 0; start < scripthashes.length && !stop(); start += SUBSCRIPTIONS_AT_ONCE) {
+      const batch = scripthashes.slice(start, start + SUBSCRIPTIONS_AT_ONCE);
       const answers = await Promise.allSettled(
         batch.map((scripthash) => client.request<string | null>('blockchain.scripthash.subscribe', [scripthash])),
       );

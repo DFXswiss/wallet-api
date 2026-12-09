@@ -2,11 +2,13 @@ import { socketConnector } from '../../../src/sync/bitcoin/electrum-client';
 import {
   DEFAULT_ELECTRUM_OPTIONS,
   ElectrumConnection,
-  RESUBSCRIBE_BATCH,
+  SUBSCRIPTIONS_AT_ONCE,
 } from '../../../src/sync/bitcoin/electrum-connection';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { ElectrumMock, MOCK_GENESIS_HASH } from '../support/electrum-mock';
 import { MemoryLogger } from '../support/fakes';
+
+type MockHandler = ElectrumMock['handlers'][string];
 
 const FAST = { requestTimeoutMs: 300, pingIntervalMs: 30, minBackoffMs: 10, maxBackoffMs: 40 };
 
@@ -160,17 +162,54 @@ describe('ElectrumConnection (Electrum mock)', () => {
     expect(headers).toEqual([100]);
   });
 
-  it('sends no further batch once the stop check answers true, and keeps the rest consistent', async () => {
+  it('keeps at most one subscription or unsubscription open at the server, also when resubscribing', async () => {
+    let open = 0;
+    let most = 0;
+    // Counts the requests the server holds open at once; each takes it 5 ms.
+    const slow =
+      (answer: MockHandler): MockHandler =>
+      (params, socket) => {
+        open++;
+        most = Math.max(most, open);
+        return new Promise((resolve) =>
+          setTimeout(() => {
+            open--;
+            resolve(answer(params, socket));
+          }, 5),
+        );
+      };
+    mock.handlers['blockchain.scripthash.subscribe'] = slow(mock.handlers['blockchain.scripthash.subscribe']);
+    mock.handlers['blockchain.scripthash.unsubscribe'] = slow(() => true);
+    // Like electrs, which answers every connection from one queue.
+    mock.serial = true;
     connection.start();
     await until(() => connection.connected);
-    const many = Array.from({ length: RESUBSCRIBE_BATCH + 5 }, (_, index) => `hash${index}`);
+    const many = Array.from({ length: 6 }, (_, index) => `hash${index}`);
+    await expect(connection.subscribe(many)).resolves.toHaveProperty('size', many.length);
+    // A new connection resubscribes all of them (a stop, so the shared disconnect counter stays as it is).
+    await connection.stop();
+    connection.start();
+    await until(() => mock.connections === 2 && connection.connected && connection.subscribed === many.length);
+    await connection.unsubscribe(many);
+    expect(SUBSCRIPTIONS_AT_ONCE).toBe(1);
+    expect(most).toBe(1);
+    expect(mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe')).toHaveLength(
+      2 * many.length,
+    );
+    expect(mock.calls.filter((call) => call.method === 'blockchain.scripthash.unsubscribe')).toHaveLength(many.length);
+  });
+
+  it('sends no further subscription once the stop check answers true, and keeps the rest consistent', async () => {
+    connection.start();
+    await until(() => connection.connected);
+    const many = Array.from({ length: SUBSCRIPTIONS_AT_ONCE + 5 }, (_, index) => `hash${index}`);
     const sent = (method: string) => mock.calls.filter((call) => call.method === method).length;
     let batches = 0;
     const answer = await connection.subscribe(many, () => batches++ > 0);
-    expect(answer.size).toBe(RESUBSCRIBE_BATCH);
-    expect(sent('blockchain.scripthash.subscribe')).toBe(RESUBSCRIBE_BATCH);
-    expect(connection.subscribed).toBe(RESUBSCRIBE_BATCH);
-    expect(connection.isSubscribed(many[RESUBSCRIBE_BATCH])).toBe(false);
+    expect(answer.size).toBe(SUBSCRIPTIONS_AT_ONCE);
+    expect(sent('blockchain.scripthash.subscribe')).toBe(SUBSCRIPTIONS_AT_ONCE);
+    expect(connection.subscribed).toBe(SUBSCRIPTIONS_AT_ONCE);
+    expect(connection.isSubscribed(many[SUBSCRIPTIONS_AT_ONCE])).toBe(false);
     // The rest is still wanted: the next connect subscribes it.
     await connection.stop();
     connection.start();
@@ -179,7 +218,7 @@ describe('ElectrumConnection (Electrum mock)', () => {
     mock.handlers['blockchain.scripthash.unsubscribe'] = () => true;
     batches = 0;
     await connection.unsubscribe(many, () => batches++ > 0);
-    expect(sent('blockchain.scripthash.unsubscribe')).toBe(RESUBSCRIBE_BATCH);
+    expect(sent('blockchain.scripthash.unsubscribe')).toBe(SUBSCRIPTIONS_AT_ONCE);
     // The rest is no longer watched all the same, also after a reconnect.
     expect(connection.subscribed).toBe(0);
     await connection.stop();
@@ -202,7 +241,7 @@ describe('ElectrumConnection (Electrum mock)', () => {
   it('reconnects after the server drops the connection, subscribes again, and reports the new status hashes', async () => {
     connection.start();
     await until(() => connection.connected);
-    const many = Array.from({ length: RESUBSCRIBE_BATCH + 5 }, (_, index) => `hash${index}`);
+    const many = Array.from({ length: 105 }, (_, index) => `hash${index}`);
     await connection.subscribe(many);
     mock.dropAll();
     // While the connection is down, a payment arrives.

@@ -26,7 +26,7 @@ import {
 } from '../../../src/sync/bitcoin/bitcoin-store';
 import { HistoryItem, electrumStatus, scripthash } from '../../../src/sync/bitcoin/chain-data';
 import { ElectrumTimeoutError } from '../../../src/sync/bitcoin/electrum-client';
-import { ElectrumConnection, RESUBSCRIBE_BATCH } from '../../../src/sync/bitcoin/electrum-connection';
+import { ElectrumConnection, SUBSCRIPTIONS_AT_ONCE } from '../../../src/sync/bitcoin/electrum-connection';
 import { SyncDatabase } from '../../../src/sync/database';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import {
@@ -2266,12 +2266,10 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
 
       it('stops the run when a reconnect that is still resubscribing times out during it', async () => {
         await connectAll();
-        // 101 wanted scripthashes: a reconnect resubscribes them in two batches, and the slow one is in the second.
-        const wanted = Array.from({ length: RESUBSCRIBE_BATCH + 1 }, (_, index) =>
-          index.toString(16).padStart(64, '0'),
-        );
+        // 101 wanted scripthashes: a reconnect resubscribes them one at a time, and the slow one is the last.
+        const wanted = Array.from({ length: 101 }, (_, index) => index.toString(16).padStart(64, '0'));
         await addressConnection.subscribe(wanted);
-        const slowHash = wanted[RESUBSCRIBE_BATCH];
+        const slowHash = wanted[100];
         const [first, second] = [account.address(0, 0), account.address(0, 1)];
         await insertAddresses(first, second);
         mock.serial = true;
@@ -2423,7 +2421,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       it('reads no address on probation while a reconnect resubscribes, and books nothing on it', async () => {
         await connectAll();
         // 100 scripthashes the address connection watches; each subscription takes the server 10 ms.
-        const wanted = Array.from({ length: RESUBSCRIBE_BATCH }, (_, index) => hashOf(1, index));
+        const wanted = Array.from({ length: 100 }, (_, index) => hashOf(1, index));
         await addressConnection.subscribe(wanted);
         const subscribe = mock.handlers['blockchain.scripthash.subscribe'];
         mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) =>
@@ -2453,7 +2451,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
 
       it('takes no turn for a read held while a reconnect resubscribes, and the turn once the address is read', async () => {
         await connectAll();
-        const wanted = Array.from({ length: RESUBSCRIBE_BATCH }, (_, index) => hashOf(1, index));
+        const wanted = Array.from({ length: 100 }, (_, index) => hashOf(1, index));
         await addressConnection.subscribe(wanted);
         const subscribe = mock.handlers['blockchain.scripthash.subscribe'];
         mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) =>
@@ -2934,11 +2932,11 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       });
     });
 
-    it('sends no further batch of subscriptions after the timeout, and subscribes the rest in the next run', async () => {
+    it('sends no further subscription after the timeout, and subscribes the rest in the next run', async () => {
       await connect();
-      const addresses = Array.from({ length: RESUBSCRIBE_BATCH + 20 }, (_, index) => account.address(0, index));
+      const addresses = Array.from({ length: SUBSCRIPTIONS_AT_ONCE + 20 }, (_, index) => account.address(0, index));
       await insertAddresses(...addresses);
-      // Confirmed addresses that are not subscribed yet: the run subscribes them in batches of 100.
+      // Confirmed addresses that are not subscribed yet: the run subscribes them one at a time.
       await source.query(
         `UPDATE "btc_watched_address" w SET "scripthash" = data."hash", "status" = 'synced', "synced_at" = now()
          FROM unnest($1::text[], $2::text[]) AS data("address", "hash") WHERE w."address" = data."address"`,
@@ -2956,8 +2954,8 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         ).length;
 
       await expect(sync.syncAddresses()).resolves.toBeUndefined();
-      expect(subscriptions()).toBe(RESUBSCRIBE_BATCH);
-      expect(connection.subscribed).toBe(RESUBSCRIBE_BATCH);
+      expect(subscriptions()).toBe(SUBSCRIPTIONS_AT_ONCE);
+      expect(connection.subscribed).toBe(SUBSCRIPTIONS_AT_ONCE);
       expect(connection.connected).toBe(true);
       await expect(sync.syncAddresses()).resolves.toBeUndefined();
       expect(subscriptions()).toBe(addresses.length);
