@@ -1,7 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { BITCOIN_PREPARE_ADVISORY_LOCK } from '../bitcoin/bitcoin-send.store';
-import { CHAIN_DESCRIPTOR_ADVISORY_LOCK, requestWatchedAddresses } from '../bitcoin/chain/chain.store';
+import {
+  CHAIN_DESCRIPTOR_ADVISORY_LOCK,
+  MULTISIG_DESCRIPTOR_PREFIX,
+  requestWatchedAddresses,
+} from '../bitcoin/chain/chain.store';
 import { lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
 import type { FixedAddress } from './wallet-keys';
 
@@ -100,7 +104,11 @@ export class WalletsStore {
     return row.createdAt;
   }
 
-  /** Every registered descriptor of the account, oldest first, with the counts of its unsynced addresses. */
+  /**
+   * Every registered descriptor of the account's passkey wallet and imported seeds, oldest first, with the counts of its
+   * unsynced addresses. A DFX Ultra descriptor (`wsh(`, `src/bitcoin/ultra/`) is a wallet of its own, not of this list:
+   * it has no encrypted secret either, but it is not the passkey wallet's.
+   */
   async descriptors(walletAccountId: string): Promise<WalletDescriptorRow[]> {
     const rows = await this.dataSource.query(
       `SELECT d."id", d."encrypted_secret_id" AS "wallet", d."blockchain", d."descriptor", d."scanned_at" AS "scannedAt",
@@ -108,7 +116,7 @@ export class WalletsStore {
          count(w."address") FILTER (WHERE w."status" = 'error') AS "errors"
        FROM "btc_wallet_descriptor" d
        LEFT JOIN "btc_watched_address" w ON w."descriptor_id" = d."id"
-       WHERE d."wallet_account_id" = $1
+       WHERE d."wallet_account_id" = $1 AND d."descriptor" NOT LIKE '${MULTISIG_DESCRIPTOR_PREFIX}'
        GROUP BY d."id" ORDER BY d."created_at", d."id"`,
       [walletAccountId],
     );

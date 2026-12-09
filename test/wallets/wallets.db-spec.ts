@@ -12,7 +12,7 @@ import { LOCK_DESCRIPTOR_LINKS_SHARED } from '../../src/bitcoin/chain/address-re
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
 import { parsePayload, parseSlots } from '../../src/encrypted-secret/encrypted-secret.format';
-import { WalletManagement1798960000000 } from '../../src/migrations/1798960000000-WalletManagement';
+import { WalletManagement1799010000000 } from '../../src/migrations/1799010000000-WalletManagement';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
 import { parseExtendedKey, publicKeyAddresses } from '../../src/wallets/wallet-keys';
@@ -26,6 +26,7 @@ import { WalletsStore } from '../../src/wallets/wallets.store';
 import { b64, failure, payload, slot, uuid } from '../encrypted-secret/fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
+import { ultraAccountKey, ultraAddress, ultraDescriptor } from '../ultra.fixtures';
 import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
 import { COMPRESSED_G, UNCOMPRESSED_G, accountKey, fingerprint, master } from './fixtures';
 
@@ -767,6 +768,31 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect((await state()).syncState).toBe('error');
     });
 
+    it('leaves a DFX Ultra descriptor out of the passkey wallet, whose list and sync state it never changes', async () => {
+      // stored as `POST /v1/wallet/ultra/:blockchain/descriptor` stores it: no encrypted secret, like the passkey wallet
+      const [ultra] = await owner.query(
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+         VALUES ($1, $2, $3, $4) RETURNING "id"`,
+        [REGTEST, ACCOUNT, ultraDescriptor(), ultraAccountKey(ultraDescriptor())],
+      );
+      await owner.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
+           "derivation_index", "status") VALUES ($1, $2, $3, $4, 0, 0, 'error')`,
+        [REGTEST, ultraAddress(0, 0).address, ACCOUNT, ultra.id],
+      );
+      expect((await service.list(ACCOUNT)).items).toEqual([{ ...passkeyOnly, createdAt: expect.any(String) }]);
+      const registered = await chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84(11)}/<0;1>/*)`);
+      await owner.query(`UPDATE "btc_wallet_descriptor" SET "scanned_at" = now()`);
+      await owner.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
+           "derivation_index", "status") VALUES ($1, $2, $3, $4, 0, 0, 'synced')`,
+        [REGTEST, wpkhOf(41), ACCOUNT, registered.descriptorId],
+      );
+      const [passkey] = (await service.list(ACCOUNT)).items;
+      expect(passkey).toMatchObject({ syncState: 'synced', descriptors: [{ descriptorId: registered.descriptorId }] });
+      expect(passkey.descriptors).toHaveLength(1);
+    });
+
     it('orders wallets of the same creation time by id', async () => {
       for (const id of [uuid('a', 2), uuid('a', 1)]) {
         await owner.query(
@@ -1100,7 +1126,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     });
 
     it('adds and removes only private-key in the check of the purposes, before and after the wallet seed', async () => {
-      const migration = new WalletManagement1798960000000();
+      const migration = new WalletManagement1799010000000();
       const runner = owner.createQueryRunner();
       const check = async (): Promise<{ name: string; definition: string }> => {
         const rows = await owner.query(
@@ -1166,7 +1192,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
 
     it('refuses a rollback that would lose a private key, and rolls back and up again otherwise', async () => {
       await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(12, COMPRESSED_G));
-      const migration = new WalletManagement1798960000000();
+      const migration = new WalletManagement1799010000000();
       const runner = owner.createQueryRunner();
       try {
         await expect(migration.down(runner)).rejects.toThrow('the rollback is refused');

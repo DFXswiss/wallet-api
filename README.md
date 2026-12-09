@@ -1627,7 +1627,8 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
     address, that the sync service could not read, or an `xpub` wallet whose missing addresses the account's cap of
     requested addresses stops), or `synced`.
   - `descriptor` is the account descriptor of an `xpub` wallet, else null. `descriptors` are the registered descriptors
-    of the passkey wallet and of a `seed`, whose addresses `POST account` reads.
+    of the passkey wallet and of a `seed`, whose addresses `POST account` reads; a DFX Ultra descriptor (section "DFX
+    Ultra") is none of them and is not listed.
   - `addresses` are the fixed addresses of `private-key`, `address`, and `xpub` wallets; `chain` (0 receive, 1 change)
     and `index` are set for an `xpub` wallet, null otherwise.
   - `secret` is `{ payload, slots }` of a `seed` or `private-key` wallet (the format of "Imported seeds"), else null.
