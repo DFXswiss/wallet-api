@@ -178,14 +178,16 @@ off in `stg` and `prd` until it is released; `loc` follows Production (CONTRIBUT
 on refuses it while off as named below, with the same answer or, for a `passphrase` slot, with 400
 `SlotKindNotSupported`.
 
-| Environment (`ENVIRONMENT`) | `assetList` | `chainReceipts` | `dfxHistory` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` | `ultra` |
-| --------------------------- | ----------- | --------------- | ------------ | ----------------- | ---------------- | ------------------ | ------- |
-| `prd`                       | `false`     | `false`         | `false`      | `false`           | `false`          | `false`            | `false` |
-| `stg`                       | `false`     | `false`         | `false`      | `false`           | `false`          | `false`            | `false` |
-| `dev`                       | `true`      | `true`          | `true`       | `true`            | `true`           | `true`             | `true`  |
-| `loc`                       | `false`     | `false`         | `false`      | `false`           | `false`          | `false`            | `false` |
+| Environment (`ENVIRONMENT`) | `assetList` | `businessReceipts` | `chainReceipts` | `dfxHistory` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` | `ultra` |
+| --------------------------- | ----------- | ------------------ | --------------- | ------------ | ----------------- | ---------------- | ------------------ | ------- |
+| `prd`                       | `false`     | `false`            | `false`         | `false`      | `false`           | `false`          | `false`            | `false` |
+| `stg`                       | `false`     | `false`            | `false`         | `false`      | `false`           | `false`          | `false`            | `false` |
+| `dev`                       | `true`      | `true`             | `true`          | `true`       | `true`            | `true`           | `true`             | `true`  |
+| `loc`                       | `false`     | `false`            | `false`         | `false`      | `false`           | `false`          | `false`            | `false` |
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
+- `businessReceipts`: `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`, the PDF
+  receipt of a history entry and the CoinTracking export (section "Business receipts"). Both also need `dfxHistory`.
 - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
   transaction (section "`GET transactions/:txid/receipt`"). The route belongs to the family `bitcoin`, which it checks
   first: while the family is off it answers 403 `WalletFamilyDisabled`.
@@ -1676,6 +1678,45 @@ Tables (other parts of the wallet, the fiat balance and the accounting, read the
 - `wallet_history_entry`: the merged entries (`entry` and `detail` as the routes answer them); `wallet_history_state`:
   the last match per account (`matched_at` null before the first) and `due` once the DFX rows changed after it. Only
   the sync service writes them.
+
+### Business receipts
+
+Documents of the merged history, behind the feature `businessReceipts` and the feature `dfxHistory` (section
+"Features"): while either is off, both routes answer 403 `WalletFeatureDisabled` before the session check. Both need a
+wallet session and are rendered in this process from the rows of this service's database only (`wallet_history_entry`,
+`price_point`, and for a chain entry the rows of its chain receipt), each read in one read-only snapshot; nothing else is
+reached and nothing is written. They share the receipt budget of the chain receipt: 10 requests per wallet account and
+minute across the three receipt routes, then 429 `ReceiptRateLimited`. Answers carry `Cache-Control: no-store`.
+
+- `GET /v1/wallet/history/:id/receipt?currency=chf|eur|usd&language=de|en|fr|it`: the PDF receipt of the entry `:id`
+  of `GET /v1/wallet/history`, `Content-Disposition: attachment; filename="receipt-<id>-<language>.pdf"`. Checks in
+  this order: `currency` (400 `CurrencyInvalid`), `language` (400 `LanguageInvalid`), then the entry: one the account
+  does not have, also another account's or a malformed id, answers 404 `HistoryEntryNotFound`. A chain entry (`send`,
+  `receive`, `self`) answers the chain receipt of its transaction, of the wallet of the account that holds it (the
+  passkey wallet first, else the imported seed), with the answers of that route (section "`GET
+  transactions/:txid/receipt`") and under its switches: 403 `WalletFamilyDisabled` while the bitcoin family is off, 403
+  `WalletFeatureDisabled` while `chainReceipts` is off. A business transaction of DFX (`buy`, `sell`, `swap`,
+  `deposit`, `referral`) gets the receipt of that transaction: its status, type, times, and payment method; its amounts
+  as DFX reported them from the wallet's point of view (what was paid to DFX, what came from it, a chargeback), the fees
+  DFX charged as included in the amount paid, and the wallet's own network fee as a debit on top; the DFX reference,
+  state, and reason; and each chain transaction with its network, id, direction, the wallet's amount, and block time
+  (`Reported by DFX` for one the wallet does not sync). Only a `completed` or `returned` transaction gets fiat values,
+  each asset at its own rate: the rate of the DFX transaction between the asset and `currency` where it has one (taken
+  the way that matches the transaction's own amounts), else BTC at the stored price at the time it was completed (as for
+  the chain receipt), and an amount in `currency` at its face value. An amount without such a rate is listed without a
+  value, with a note; without any rate the receipt states no fiat value and says why. It never estimates one.
+- `GET /v1/wallet/history/export/cointracking?scope=all|withoutDfxExport`: the completed entries as a CoinTracking CSV
+  (`text/csv; charset=utf-8`, `attachment; filename="cointracking-dfx-wallet-<scope>-<UTC date>.csv"`), newest first,
+  with the exchange `DFX Wallet` and the columns `type`, `buyAmount`, `buyAsset`, `sellAmount`, `sellAsset`, `fee`,
+  `feeAsset`, `exchange`, `tradeGroup`, `comment` (`DFX <uid>` or empty), `date` (the completion time, ISO 8601),
+  `txid`, `buyValueInEur`, `sellValueInEur`. A buy, sell, or swap is a `Trade` (the amount paid less the fees of DFX is
+  sold, the fees of DFX plus the wallet's own network fee in that unit are the fee), a referral reward `Reward / Bonus`,
+  an incoming payment or bank deposit `Deposit`, a sent payment `Withdrawal` with its network fee, and a transfer
+  between own addresses `Other Fee`. EUR values: an amount in EUR at its face value, BTC at the stored EUR price at the
+  entry's time, else empty. `withoutDfxExport` leaves out the buys, sells, swaps, and referral rewards that the
+  CoinTracking export of the DFX account already holds, so the two exports together count nothing twice. The file holds
+  amounts, symbols, times, transaction ids, and the DFX reference only; a field a spreadsheet would read as a formula is
+  prefixed with an apostrophe. 400 `ScopeInvalid` for any other `scope`.
 
 ## Password wallet
 
