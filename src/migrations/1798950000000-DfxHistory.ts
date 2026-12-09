@@ -25,8 +25,8 @@ import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles'
  * Grants: wallet-api writes the link (link, relink, unlink) and reads everything else; the sync service writes the
  * synced and matched rows and the sync columns of the link.
  */
-export class DfxHistory1798900000000 implements MigrationInterface {
-  name = 'DfxHistory1798900000000';
+export class DfxHistory1798950000000 implements MigrationInterface {
+  name = 'DfxHistory1798950000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));

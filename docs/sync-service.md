@@ -738,7 +738,7 @@ every merge (CONTRIBUTING.md).
   of chain transactions (`src/receipts/`, `src/bitcoin/receipt/`, tests in `test/receipts/`), the pre-computed
   portfolio (its sync job in `src/sync/portfolio/`, its routes in `src/portfolio/`, the migration
   `1798800000000-PortfolioHistory`, tests in `test/portfolio/`), and the DFX history routes (`src/dfx-history/`, the
-  migration `1798900000000-DfxHistory`, tests in `test/dfx-history/`; its sync side is under `src/sync/dfx/`, tests in
+  migration `1798950000000-DfxHistory`, tests in `test/dfx-history/`; its sync side is under `src/sync/dfx/`, tests in
   `test/sync/dfx/`). It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
   superuser:
