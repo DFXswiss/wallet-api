@@ -193,9 +193,9 @@ on refuses it while off as named below, with the same answer or, for a `passphra
   `WalletFeatureDisabled`), and the `passphrase` key slots and plaintext guard of the imported-seed writes that take a
   key slot. While it is off, a `passphrase` slot of `POST /v1/wallet/imported-seeds` or
   `POST /v1/wallet/imported-seeds/:id/slots` answers 400 `SlotKindNotSupported` after the session check, the JSON type
-  check (which no longer asks such a slot for a `credentialId`), and the write budget (429 `ImportedSeedRateLimited`),
-  so it counts against the budget; before the feature, such a slot without `credentialId` answered 400 `BadRequest`
-  before the budget.
+  check, and the write budget (429 `ImportedSeedRateLimited`), so it counts against the budget. On the slot route the
+  JSON type check no longer asks such a slot for a `credentialId`; before the feature, one without it answered 400
+  `BadRequest` there, before the budget.
 - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history` (section "Portfolio"), and
   the portfolio job of the sync service, which does not run while the switch is off.
 

@@ -379,10 +379,11 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    field. Recommendation: keep it so; a request
    field cannot be refused before the route that carries it. Deviation: `passwordWallet` is also a request value of
    the imported-seed writes, which stay on: while it is off, a `passphrase` slot answers 400 `SlotKindNotSupported`
-   (not 403) after the session check, the JSON type check (which no longer asks such a slot for a `credentialId`), and
-   the write budget (429 `ImportedSeedRateLimited`), so it counts against the budget, where before the feature such a
-   slot without `credentialId` answered 400 `BadRequest` before the budget (README.md, "Features"). Recommendation:
-   keep it so; the slot kind is checked by the service that checks every other field of a slot.
+   (not 403) after the session check, the JSON type check, and the write budget (429 `ImportedSeedRateLimited`), so it
+   counts against the budget. On `POST imported-seeds/:id/slots` the JSON type check no longer asks such a slot for a
+   `credentialId`, where before the feature one without it answered 400 `BadRequest` before the budget; on
+   `POST imported-seeds` the answer is unchanged (README.md, "Features"). Recommendation: keep it so; the slot kind is
+   checked by the service that checks every other field of a slot.
 6. Runtime overrides may only switch further off, never on. Met for the switches of the files: there is no runtime
    override; they are read once at boot and do not change while the process runs. The Bitcoin sync of point 5 is the
    exception: a deployment variable starts it whatever the `bitcoin` switch says.
