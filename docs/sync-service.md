@@ -181,7 +181,14 @@ addresses. The connections do not isolate the server's work: electrs 0.12 serves
 after the other, so a slow lookup of an address delays the requests of every other connection and can make them time
 out. Each address read therefore costs the server one lookup before the history bound decides (see "Requested
 addresses are bounded"); a timed-out request on probation puts its address into quarantine at once, and one of a
-confirmed address waits for a decision once the server is idle again (see "Quarantine"). Full
+confirmed address waits for a decision once the server is idle again (see "Quarantine"). The subscriptions of one
+batch subscription and of a resubscription after a reconnect, and the unsubscriptions of an expiry, go out one at a
+time (`SUBSCRIPTIONS_AT_ONCE` in `src/sync/bitcoin/electrum-connection.ts`): electrs 0.12 takes every request that has
+reached it so far, from all connections, as one batch and answers all of them before it returns to its main loop,
+where it indexes new blocks, syncs its mempool, and handles a stop signal. A subscription reads the whole history of
+its address, so many sent at once would block electrs for all of them together. While the address connection
+resubscribes, a run sends no batch subscription and no expiry, so no second series runs beside it; a single
+subscription or unsubscription of one address (confirming, a decision, a history over the bound) still may. Full
 isolation needs a separate Electrum server for the addresses on probation; that is infrastructure outside this
 repository and not in place. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
 to Bitcoin Core, no `rpcauth` user, and no port of the node. electrs answers everything; fees, verbose transactions,
@@ -276,15 +283,15 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   (also one whose subscription timed out behind an earlier timeout and was not booked). Every connection reports each
   request that timed out to the sync before its caller learns of it, also one whose answer nobody awaits. After any
   timeout during a run, on any of the three connections (a read, a subscription of the batch, a confirming
-  subscription, a decision on a suspect, a subscription of a reconnect, which resubscribes in batches of 100 while a
-  run may already go on, an unsubscribe of expired addresses or of an address over the history bound, a ping, the
+  subscription, a decision on a suspect, a subscription of a reconnect, which resubscribes one at a time while a run
+  may already go on, an unsubscribe of expired addresses or of an address over the history bound, a ping, the
   handshake of a connect, the control request, the tip, the fees, a broadcast), after a subscription that timed out
   before the run, and while a suspect is still undecided (see "Quarantine"), the run sends no further request to the
   server: no expiry of requested addresses, no control request (so a refusal of the same batch is not booked in that
   run; each of its four requests is sent only while no timeout is known, so a timeout reported during one of them stops
   the rest), no decision, no subscription, no unsubscribe, no read, no probe and no further gap round. The batch subscription
-  of the confirmed addresses and the unsubscribe of expired addresses go out in batches of 100 and stop before the next
-  batch; a batch already sent cannot be withdrawn. The addresses of a stopped subscription stay unsubscribed until the
+  of the confirmed addresses and the unsubscribe of expired addresses go out one at a time and stop before the next
+  one; the one already sent cannot be withdrawn. The addresses of a stopped subscription stay unsubscribed until the
   next run subscribes them; those of a stopped unsubscribe are no longer watched all the same. The resubscription of a
   reconnect belongs to its connection, not to the run, and is not stopped. electrs finishes the
   lookup that timed out, and any request behind it would time out as well. Only the first timeout of a run can be
@@ -298,8 +305,8 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   request at once. Where a timeout is booked depends on the address:
   - On probation, a timed-out read or confirming subscription is the address's failure at once when it is the first
     timeout of the run. The address is not confirmed, the read is its own, and nothing of the same run waits ahead of
-    it. While a connection resubscribes after a reconnect (in batches of 100, whose timers start only at their turn on
-    their own connection, so none of them times out), no read on probation and no read of a decision is sent, also not
+    it. While a connection resubscribes after a reconnect (one at a time, each timer starting only at its turn on its
+    own connection, so none of them times out behind another), no read on probation and no read of a decision is sent, also not
     the later requests of a read already begun: the pass ends, nothing is booked, and the address waits for a later
     run. The confirming subscription goes on `addresses`, the only connection with subscriptions, so its timer starts
     only after that connection's own resubscriptions. What is not this run's can still be ahead of a read and then
