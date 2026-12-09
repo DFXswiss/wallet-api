@@ -528,7 +528,7 @@ describe('the receipt of a chain transaction from the database', () => {
       return row.id as string;
     };
 
-    it('answers the fixed address of a wallet for its id, never for the passkey wallet', async () => {
+    it('answers the fixed address of a wallet for its id, and for the passkey wallet as in account', async () => {
       const wallet = await fixedWallet(ACCOUNT, OWN_RECEIVE);
       await watched(OWN_RECEIVE);
       await request(ACCOUNT, OWN_RECEIVE);
@@ -537,9 +537,24 @@ describe('the receipt of a chain transaction from the database', () => {
       await expect(store.read('Bitcoin', ACCOUNT, T1, null, wallet)).resolves.toMatchObject({
         addresses: [{ address: OWN_RECEIVE, received: 150_000 }],
       });
-      await expect(store.read('Bitcoin', ACCOUNT, T1, null, null)).resolves.toBeNull();
+      // A watch-only wallet's address spends for the passkey wallet and is one of its given addresses in `account`:
+      // the passkey wallet's receipt answers it in full as well.
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, null)).resolves.toMatchObject({
+        addresses: [{ address: OWN_RECEIVE, received: 150_000 }],
+      });
       // Another account's wallet id is no wallet of this account.
       await expect(store.read('Bitcoin', OTHER, T1, null, wallet)).resolves.toBeNull();
+    });
+
+    it("answers a private-key wallet's address for that wallet only, never for the passkey wallet", async () => {
+      const wallet = await fixedWallet(ACCOUNT, OWN_RECEIVE, 'private-key');
+      await watched(OWN_RECEIVE);
+      await request(ACCOUNT, OWN_RECEIVE);
+      await transaction(T1, INCOMING_RAW);
+      await moved(OWN_RECEIVE, T1, 150_000, 0);
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, wallet)).resolves.not.toBeNull();
+      // it spends for the private-key wallet (`spendWallet`), so it is not the passkey wallet's
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, null)).resolves.toBeNull();
     });
 
     it('keeps answering a fixed address whose request is older than the windows, once synced after it', async () => {

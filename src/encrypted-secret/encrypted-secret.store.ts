@@ -322,6 +322,15 @@ export class EncryptedSecretStore {
         BITCOIN_PREPARE_ADVISORY_LOCK,
         walletAccountId,
       ]);
+      // Nothing is written for an id that is no secret of this purpose: the release of prepared payments below goes by
+      // the id alone, and a private-key wallet's id must not lose its payments to a delete of an imported seed.
+      const found: unknown[] = await manager.query(
+        `SELECT 1 FROM "encrypted_secret" WHERE "id" = $1 AND "wallet_account_id" = $2 AND "purpose" = $3`,
+        [id, walletAccountId, purpose],
+      );
+      if (found.length === 0) {
+        return 'not-found';
+      }
       const pending: unknown[] = await manager.query(
         `SELECT 1 FROM "encrypted_secret" s
          WHERE s."id" = $1 AND s."wallet_account_id" = $2 AND s."purpose" = $3

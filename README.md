@@ -838,8 +838,9 @@ with the wallet session. `currency` is required; `language` is optional, English
 and chooses the wallet as for `account`: without it the passkey wallet, with it that imported seed (section "Imported
 seeds") or that wallet of section "Wallets", read from its descriptors or its fixed addresses (a fixed address once the
 sync service synced it after the account first asked for it, or at once when an own descriptor of the account derives
-it; an address the account asked for that a wallet of section "Wallets" holds is not one of the passkey wallet's given
-addresses here); coins of different wallets are never answered together, so a payment between two wallets
+it; an address the account asked for that a `private-key` wallet of section "Wallets" holds spends for that wallet and
+is not one of the passkey wallet's given addresses here, while an address of a watch-only wallet is, as in `account`);
+coins of different wallets are never answered together, so a payment between two wallets
 of the account is outgoing for the one and incoming for the other. Nothing else of the request is read: no other query parameter, header,
 or body reaches the receipt, and the route needs no key, seed, or password of the wallet and accepts none. `:txid` must be 64 hex digits: a WIF key, an extended key, or a mnemonic in its place
 answers 400 before anything is read; any 64-hex value is only ever looked up as a transaction id of the account, never
@@ -1603,8 +1604,9 @@ ciphertexts, as the imported seeds decided; a client keeps the name of a watch-o
 
 The routes belong to the feature `walletManagement` (section "Features": `true` in `dev`, `false` in `stg`, `prd`,
 and `loc`). While it is off, every route below answers 403 `WalletFeatureDisabled` before the session check and
-any other work, so no wallet is created, changed, or deleted. The wallets an account created while it was on stay what
-they are: `POST account`, `POST balance-history`, and the receipts still answer for their ids, `prepare` still spends
+any other work, so no wallet is created or deleted and no key slot changes. The wallets an account created while it was
+on stay what they are: `POST account`, `POST balance-history`, and the receipts still answer for their ids (for an
+`xpub` wallet `POST account` and `POST balance-history` still top up its derived addresses), `prepare` still spends
 the coins of a private-key wallet as that wallet, and the sync service keeps their addresses watched, because switching
 the feature off must not hide or strand coins (CONTRIBUTING.md, "Feature configuration", point 5). While it is on, the
 checks run in this order: session (401), the plaintext-secret check (400 `PlaintextSecretRefused`), JSON types (400
@@ -1649,9 +1651,10 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
   follow `POST /v1/wallet/imported-seeds` (the associated data binds the purpose `private-key`); `publicKey` is the
   public key of the private key in hex, 33 bytes compressed or 65 bytes uncompressed. 201 with the `Wallet`.
 - `POST /v1/wallet/wallets/:id/slots` and `POST /v1/wallet/wallets/:id/slots/:slotId/delete`: the key slots of a
-  `private-key` or `seed` wallet, as for the imported seeds, but `passkey-prf` slots only, also while `passwordWallet`
-  is on (a `passphrase` slot answers 400 `SlotKindNotSupported`): a private-key wallet takes no passphrase slot, and the
-  passphrase slot of an imported seed is added through `POST /v1/wallet/imported-seeds/:id/slots`.
+  `private-key` or `seed` wallet, as for the imported seeds: `passkey-prf` slots, and `passphrase` slots only while
+  `passwordWallet` is on (else 400 `SlotKindNotSupported`), so a user whose passkey has no PRF keeps a private key under
+  the personal password as well. A password change (section "Password wallet") names every secret of the account with
+  a `passphrase` slot, the private-key wallets included.
 - `POST /v1/wallet/wallets/:id/delete`: 204. Deletes a wallet of the account with its rows: an `address` or `xpub`
   wallet with its addresses (the account's requests of them stay and expire as usual), a `private-key` wallet or a
   `seed` with its ciphertext, slots, addresses, and descriptors (refused while one of its payments is live, as for the
@@ -1676,7 +1679,10 @@ wallet). An address is in at most one `private-key`, `address`, or `xpub` wallet
 wallet is refused an address the passkey wallet or an imported seed of the account derives by its own descriptor. An
 earlier signed spend of the account from the address does not refuse it (it proves only that the account holds the
 key; a `private-key` wallet that spent, was deleted, and is imported again keeps its addresses), and such an address
-then spends for the `private-key` wallet. When an own descriptor of the account derives an address of a
+then spends for the `private-key` wallet. The list never tells anything about another account, so a `private-key`
+wallet whose address another account owns (`btc_address_owner`) or derives by its descriptor is still listed with
+`spendableScriptTypes` `["wpkh"]`, while `prepare` refuses its coins with 409 `AccountSyncPending`, as it refuses every
+address an account may not spend from (section "`POST prepare`"). When an own descriptor of the account derives an address of a
 `private-key` wallet later (the passkey wallet or a seed registered after the private key), the address belongs to
 that descriptor's wallet, where it also spends: the `private-key` wallet no longer lists it, and its account view and
 balance history leave it out.
@@ -1868,13 +1874,13 @@ gets a `prf` account; another value answers 400 `SeedProtectionInvalid`. The res
 - `POST /v1/wallet/seed/password`: `{ slots: [{ secretId, slot: PassphraseSlot }], challengeId, response }`, where
   `response` is the assertion of an active passkey of the account on that challenge, without PRF results. `slots`
   holds one new passphrase slot (new id and salt, the same data key wrapped under the new password) for every secret of
-  the account that has a passphrase slot, the wallet seed and every import with one, and for no other secret: 1 to 21
-  entries, distinct secret ids and slot ids. The slots are checked first; then the assertion is checked and used up
+  the account that has a passphrase slot, the wallet seed and every import and private-key wallet (section "Wallets")
+  with one, and for no other secret: 1 to 41 entries, distinct secret ids and slot ids. The slots are checked first; then the assertion is checked and used up
   (400 `ChallengeInvalid`, 400 `PrfResultsRefused`, 404 `PasskeyCredentialNotFound`, 401 `PasskeyCredentialRevoked`);
   then all passphrase slots are replaced in one transaction, under the account's lock, and no payload is touched. A
   request that does not name exactly those secrets changes nothing and answers 409 `PassphraseSlotsMismatch`, so no
-  secret stays under the old password (the device reads them with `GET /v1/wallet/seed` and
-  `GET /v1/wallet/imported-seeds`). 200 with `{ slots: [{ secretId, slot }] }`. This service cannot check that a new
+  secret stays under the old password (the device reads them with `GET /v1/wallet/seed`,
+  `GET /v1/wallet/imported-seeds`, and `GET /v1/wallet/wallets`). 200 with `{ slots: [{ secretId, slot }] }`. This service cannot check that a new
   slot wraps the same data key, and a wrong one leaves its secret unopenable, so a session token alone (12 hours) is not
   enough: a fresh passkey assertion is, as for a passkey revocation. A lost password cannot be recovered: there is no
   reset. The slot routes of the imports never put a second passphrase slot next to one (409 `SlotExists`) and never

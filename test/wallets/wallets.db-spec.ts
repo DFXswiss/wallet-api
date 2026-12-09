@@ -11,7 +11,12 @@ import { XPUB_GAP_LIMIT, lockWallets, topUpXpubWallet } from '../../src/bitcoin/
 import { LOCK_DESCRIPTOR_LINKS_SHARED } from '../../src/bitcoin/chain/address-request';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
-import { parsePayload, parseSlots } from '../../src/encrypted-secret/encrypted-secret.format';
+import {
+  ALL_SLOT_KINDS,
+  parsePayload,
+  parseSlot,
+  parseSlots,
+} from '../../src/encrypted-secret/encrypted-secret.format';
 import { WalletManagement1799010000000 } from '../../src/migrations/1799010000000-WalletManagement';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
@@ -23,11 +28,12 @@ import {
   WalletsService,
 } from '../../src/wallets/wallets.service';
 import { WalletsStore } from '../../src/wallets/wallets.store';
-import { b64, failure, payload, slot, uuid } from '../encrypted-secret/fixtures';
+import { b64, failure, passphraseSlot, payload, slot, uuid } from '../encrypted-secret/fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
 import { ultraAccountKey, ultraAddress, ultraDescriptor } from '../ultra.fixtures';
 import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
+import { allFeaturesOn, featuresWith } from '../wallet-features.fixtures';
 import { COMPRESSED_G, UNCOMPRESSED_G, accountKey, fingerprint, master } from './fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000c1';
@@ -72,7 +78,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     syncDb = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
     store = new WalletsStore(api);
     secrets = new EncryptedSecretStore(api);
-    service = new WalletsService(config, allFamiliesOn(), store, secrets);
+    service = new WalletsService(config, allFamiliesOn(), store, secrets, featuresWith({ passwordWallet: false }));
     chain = new ChainService(config, new ChainStore(api), allFamiliesOn());
   });
 
@@ -204,6 +210,19 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect((await service.list(ACCOUNT)).items[1].syncState).toBe('error');
     });
 
+    it('answers error, not syncing for good, for an address the sync service refused before it ever synced it', async () => {
+      await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(31)] });
+      const state = async () => (await service.list(ACCOUNT)).items[1];
+      expect(await state()).toMatchObject({ syncState: 'syncing', addresses: [{ syncing: true }] });
+      // as `markHistoryTooLong` refuses it: `error`, and no sync time
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = 'history too long' WHERE "address" = $1`,
+        [wpkhOf(31)],
+      );
+      // never visible, so never a balance, but the wallet tells why
+      expect(await state()).toMatchObject({ syncState: 'error', addresses: [{ syncing: true }] });
+    });
+
     it('keeps the request of a wallet address: visible after a long pause, never fresh again', async () => {
       const wallet = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(30)] });
       await syncPass();
@@ -254,7 +273,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     });
 
     it('refuses while the bitcoin family is off and for an unknown blockchain', async () => {
-      const off = new WalletsService(config, allFamiliesOff(), store, secrets);
+      const off = new WalletsService(config, allFamiliesOff(), store, secrets, featuresWith({ passwordWallet: false }));
       expect(await failure(off.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(1)] }))).toBe(
         '403 WalletFamilyDisabled',
       );
@@ -543,6 +562,38 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       const view = await chain.account(ACCOUNT, REGTEST, { importId: wallet.id, scriptType: 'wpkh' });
       expect(view.addresses.map((row) => row.address)).toEqual([
         expected.find((e) => e.scriptType === 'wpkh')?.address,
+      ]);
+    });
+
+    it('takes a passphrase slot only while passwordWallet is on, and a password change must name the wallet', async () => {
+      const withPhrase = (n: number) =>
+        privateKeyBody(n, COMPRESSED_G, { slots: [passphraseSlot({ id: uuid('e', n) })] });
+      // passwordWallet off: refused on the creation and on a new slot, and nothing is stored
+      expect(await failure(service.createPrivateKeyWallet(ACCOUNT, withPhrase(60)))).toBe('400 SlotKindNotSupported');
+      expect(await owner.query(`SELECT 1 FROM "encrypted_secret"`)).toEqual([]);
+      const prf = await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(61, COMPRESSED_G));
+      expect(await failure(service.addSlot(ACCOUNT, prf.id, passphraseSlot({ id: uuid('e', 62) })))).toBe(
+        '400 SlotKindNotSupported',
+      );
+
+      // passwordWallet on: a user whose passkey has no PRF keeps the key under the personal password
+      const password = new WalletsService(config, allFamiliesOn(), store, secrets, allFeaturesOn());
+      expect((await password.addSlot(ACCOUNT, prf.id, passphraseSlot({ id: uuid('e', 62) }))).kind).toBe('passphrase');
+      await password.remove(ACCOUNT, prf.id);
+      const key = await password.createPrivateKeyWallet(ACCOUNT, withPhrase(63));
+      expect(key.secret?.slots).toEqual([expect.objectContaining({ id: uuid('e', 63), kind: 'passphrase' })]);
+      // the password change must name it, or nothing changes
+      const change = (ids: string[]) =>
+        secrets.replacePassphraseSlots(
+          ACCOUNT,
+          ids.map((secretId, n) => ({
+            secretId,
+            slot: parseSlot(passphraseSlot({ id: uuid('f', 70 + n) }), ALL_SLOT_KINDS),
+          })),
+        );
+      expect(await change([])).toBe('passphrase-mismatch');
+      expect(await change([key.id])).toEqual([
+        { secretId: key.id, slot: expect.objectContaining({ id: uuid('f', 70) }) },
       ]);
     });
 
@@ -1074,6 +1125,29 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(await failure(send.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(mixed)))).toBe(
         '400 AddressesOfSeveralWallets',
       );
+    });
+
+    it('keeps the prepared payment of a private-key wallet when its id is deleted as an imported seed', async () => {
+      const send = new BitcoinSendStore(api);
+      const key = await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(13, COMPRESSED_G));
+      const keyAddress = publicKeyAddresses(NETWORK, COMPRESSED_G)[0].address;
+      const record = await send.underSpendLock(REGTEST, ACCOUNT, (tx) =>
+        tx.insertPrepared(prepared(keyAddress, 'a4'.repeat(32))),
+      );
+      const live = async () =>
+        (
+          await owner.query(`SELECT "expires_at" > now() AS "live" FROM "bitcoin_prepared_payment" WHERE "id" = $1`, [
+            record.id,
+          ])
+        )[0].live;
+      expect(await live()).toBe(true);
+      // the wrong purpose: no secret, so nothing is written
+      expect(await secrets.remove(ACCOUNT, 'imported-seed', key.id)).toBe('not-found');
+      expect(await live()).toBe(true);
+      expect((await service.list(ACCOUNT)).items.map((item) => item.id)).toContain(key.id);
+      // the delete of the wallet itself releases it
+      expect(await secrets.remove(ACCOUNT, 'private-key', key.id)).toBe(true);
+      expect(await live()).toBe(false);
     });
   });
 

@@ -45,6 +45,12 @@ export type WalletAddressRow = FixedAddress & {
   status: 'pending' | 'synced' | 'error' | null;
   /** True once the sync service synced it after the account first asked for it (README, `POST account`). */
   visible: boolean;
+  /**
+   * True when the sync service refused the address before it ever synced it (`error` and never synced, for example a
+   * history that is too long): it will not become visible, and its wallet answers `error` instead of `syncing` for
+   * good. It tells nothing about another account: nobody could read the address.
+   */
+  refused: boolean;
 };
 
 /** Why a write stored nothing. */
@@ -140,7 +146,8 @@ export class WalletsStore {
          f."chain", f."derivation_index" AS "index", w."status",
          (COALESCE(w."synced_at" >= r."first_requested_at", false)
            OR EXISTS (SELECT 1 FROM "btc_wallet_descriptor" d
-                      WHERE d."id" = w."descriptor_id" AND d."wallet_account_id" = f."wallet_account_id")) AS "visible"
+                      WHERE d."id" = w."descriptor_id" AND d."wallet_account_id" = f."wallet_account_id")) AS "visible",
+         COALESCE(w."status" = 'error' AND w."synced_at" IS NULL, false) AS "refused"
        FROM "account_wallet_address" f
        JOIN "account_wallet" a ON a."id" = f."wallet_id"
        LEFT JOIN "btc_watched_address" w ON w."blockchain" = f."blockchain" AND w."address" = f."address"

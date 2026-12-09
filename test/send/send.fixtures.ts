@@ -162,6 +162,7 @@ export class MemorySendStore {
   async spansWallets(_blockchain: string, _walletAccountId: string, addresses: readonly string[]) {
     return new Set(addresses.map((address) => this.imports.get(address) ?? '')).size > 1;
   }
+
   /** The outgoing row of a prepared payment, as the test sees it (not a copy). */
   rowOf(prepareId: string): MemoryOutgoing | undefined {
     return [...this.outbox.values()].find((row) => row.prepareId === prepareId);

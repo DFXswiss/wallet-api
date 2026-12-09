@@ -38,8 +38,10 @@ export class WalletSeedPasswordRequestDto {
   @ApiProperty({
     type: [PasswordChangeSlotDto],
     minItems: 1,
-    maxItems: 21,
-    description: 'One new passphrase slot for every secret of the account that has one, and no other.',
+    maxItems: 41,
+    description:
+      'One new passphrase slot for every secret of the account that has one (the wallet seed, the imported seeds, and ' +
+      'the private-key wallets), and no other.',
   })
   @IsArray()
   slots: PasswordChangeSlotDto[];

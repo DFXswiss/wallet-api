@@ -2,11 +2,14 @@ import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { walletError } from '../common/wallet-error';
 import { WalletFamilies } from '../config/wallet-families';
+import { WalletFeatures } from '../config/wallet-features';
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT, MAX_WALLET_ADDRESSES } from '../bitcoin/bitcoin-limits';
 import { BitcoinNetwork, decodeDestination } from '../bitcoin/bitcoin-network';
 import { chainNetwork } from '../bitcoin/chain/chain-networks';
 import { descriptorAccountKey, descriptorScriptType } from '../bitcoin/chain/wallet-descriptor';
 import {
+  ACCEPTED_SLOT_KINDS,
+  ALL_SLOT_KINDS,
   MAX_SLOTS_PER_SECRET,
   parsePayload,
   parseSecretId,
@@ -139,7 +142,10 @@ function syncStateOf(descriptors: WalletDescriptorRow[], addresses: WalletAddres
   if (descriptors.length === 0 && addresses.length === 0) {
     return 'none';
   }
-  if (descriptors.some((row) => row.errors > 0) || addresses.some((row) => row.visible && row.status === 'error')) {
+  if (
+    descriptors.some((row) => row.errors > 0) ||
+    addresses.some((row) => (row.visible || row.refused) && row.status === 'error')
+  ) {
     return 'error';
   }
   if (
@@ -165,7 +171,17 @@ export class WalletsService {
     private readonly families: WalletFamilies,
     private readonly store: WalletsStore,
     private readonly secrets: EncryptedSecretStore,
+    private readonly features: WalletFeatures,
   ) {}
+
+  /**
+   * The slot kinds of a private-key wallet or an imported seed on these routes, as on the imported-seed routes:
+   * `passphrase` only while the feature `passwordWallet` is on, so a user whose passkey has no PRF can import a private
+   * key under the personal password as well.
+   */
+  private kinds(): ReadonlySet<string> {
+    return this.features.isEnabled('passwordWallet') ? ALL_SLOT_KINDS : ACCEPTED_SLOT_KINDS;
+  }
 
   /** The Bitcoin network of a request: 403 `WalletFamilyDisabled` while the family is off, 404 for an unknown id. */
   private network(blockchain: string): BitcoinNetwork {
@@ -330,7 +346,7 @@ export class WalletsService {
     const network = this.network(body.blockchain);
     const id = parseSecretId(body.id);
     const payload = parsePayload(body.payload);
-    const slots = parseSlots(body.slots);
+    const slots = parseSlots(body.slots, this.kinds());
     const addresses = publicKeyAddresses(network, body.publicKey.toLowerCase());
     const stored = await this.secrets.create(
       walletAccountId,
@@ -360,7 +376,7 @@ export class WalletsService {
   /** Adds a key slot to an imported seed or a private-key wallet of the account (as for the imported seeds). */
   async addSlot(walletAccountId: string, rawId: string, body: unknown): Promise<StoredSlot> {
     const id = pathId(rawId);
-    const slot = parseSlot(body);
+    const slot = parseSlot(body, this.kinds());
     const purpose = await this.purposeOf(walletAccountId, id);
     const stored = await this.secrets.addSlot(walletAccountId, purpose, id, slot, MAX_SLOTS_PER_SECRET);
     return typeof stored === 'string' ? refused(stored) : stored;

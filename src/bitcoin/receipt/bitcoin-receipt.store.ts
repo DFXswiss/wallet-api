@@ -44,8 +44,10 @@ const nullableNumber = (value: unknown): number | null => (value === null ? null
  * fixed addresses (`account_wallet_address`; of a private-key wallet only while no own descriptor of the account
  * derives it, as `ChainStore.fixedAddresses` reads them), synced after the account's first request of it (the request
  * of a fixed address never expires) or derived by an own descriptor of the account; for the passkey wallet only
- * (`account` takes given addresses only for it), an address the account asked to watch that no wallet of
- * `account_wallet` of the account holds, whose request has not expired (`$4` and `$5` are the windows of
+ * (`account` takes given addresses only for it), an address the account asked to watch that no private-key wallet of
+ * the account holds (that one spends for the private-key wallet, `spendWallet`; an address of a watch-only wallet
+ * spends for the passkey wallet and is answered as in `account`), whose request has not expired (`$4` and `$5` are the
+ * windows of
  * `requestExpired`) and that the sync service synced after the account's first request of it. Either way not an
  * address another account owns (`btc_address_owner`). An address someone else asked for, or that only another wallet's
  * descriptor derives, is not the wallet's. A DFX Ultra descriptor (`wsh(`) is no descriptor of these wallets: its
@@ -66,16 +68,17 @@ const fixedOfWallet = (w: string) => `EXISTS (SELECT 1 FROM "account_wallet_addr
 // is visible at once, as in `account`.
 const derivedByOwnDescriptor = (w: string) => `EXISTS (SELECT 1 FROM "btc_wallet_descriptor" receipt_derived
   WHERE receipt_derived."id" = ${w}."descriptor_id" AND receipt_derived."wallet_account_id" = $2)`;
-const heldByAnyWallet = (w: string) => `EXISTS (SELECT 1 FROM "account_wallet_address" receipt_held
+const heldByPrivateKeyWallet = (w: string) => `EXISTS (SELECT 1 FROM "account_wallet_address" receipt_held
+  JOIN "account_wallet" receipt_held_wallet ON receipt_held_wallet."id" = receipt_held."wallet_id"
   WHERE receipt_held."wallet_account_id" = $2 AND receipt_held."blockchain" = ${w}."blockchain"
-    AND receipt_held."address" = ${w}."address")`;
+    AND receipt_held."address" = ${w}."address" AND receipt_held_wallet."kind" = 'private-key')`;
 const walletAddress = (w: string) => `(${notOwnedByOther(w)} AND (
   EXISTS (SELECT 1 FROM "btc_wallet_descriptor" receipt_descriptor
           WHERE receipt_descriptor."id" = ${w}."descriptor_id" AND receipt_descriptor."wallet_account_id" = $2
             AND receipt_descriptor."encrypted_secret_id" IS NOT DISTINCT FROM $6::uuid
             AND receipt_descriptor."descriptor" NOT LIKE '${MULTISIG_DESCRIPTOR_PREFIX}')
   OR ($6::uuid IS NOT NULL AND ${fixedOfWallet(w)} AND (${syncedSinceRequest(w)} OR ${derivedByOwnDescriptor(w)}))
-  OR ($6::uuid IS NULL AND NOT ${heldByAnyWallet(w)}
+  OR ($6::uuid IS NULL AND NOT ${heldByPrivateKeyWallet(w)}
       AND ${syncedSinceRequest(w, `AND NOT ${requestExpired('receipt_request', '$4', '$5')}`)})))`;
 
 /**

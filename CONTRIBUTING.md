@@ -398,7 +398,8 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    access of the route's own logic (README.md, "Features"), because the route itself must keep working without the
    field. Recommendation: keep it so; a request
    field cannot be refused before the route that carries it. Deviation: `passwordWallet` is also a request value of
-   the imported-seed writes, which stay on: while it is off, a `passphrase` slot answers 400 `SlotKindNotSupported`
+   the imported-seed writes, which stay on, and of the key slots of the wallet routes (`walletManagement`): while it is
+   off, a `passphrase` slot answers 400 `SlotKindNotSupported`
    (not 403) after the session check, the JSON type check, and the write budget (429 `ImportedSeedRateLimited`), so it
    counts against the budget. On `POST imported-seeds/:id/slots` the JSON type check no longer asks such a slot for a
    `credentialId`, where before the feature one without it answered 400 `BadRequest` before the budget; on
@@ -410,10 +411,11 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    descriptors stored while it was on. Recommendation: in the follow-up of the Bitcoin sync above, the sync leaves out
    `wsh(` descriptors and the cancel route leaves out Ultra prepared payments while `ultra` is off, with tests of both
    positions. Deviation: `walletManagement` switches off its
-   routes (`/v1/wallet/wallets`), so while it is off no wallet is created, changed, or deleted, but the wallets an
-   account created while it was on stay in force: `POST account`, `POST balance-history`, and the receipts still
-   answer for their ids, `prepare` still spends the coins of a private-key wallet as that wallet, and the sync service
-   keeps their addresses watched (README.md, "Wallets"). Recommendation: keep it so; switching a feature off must not
+   routes (`/v1/wallet/wallets`), so while it is off no wallet is created or deleted and no key slot changes, but the
+   wallets an account created while it was on stay in force: `POST account`, `POST balance-history`, and the receipts
+   still answer for their ids (for an `xpub` wallet they still top up its derived addresses to the gap limit),
+   `prepare` still spends the coins of a private-key wallet as that wallet, and the sync service keeps their addresses
+   watched (README.md, "Wallets"). Recommendation: keep it so; switching a feature off must not
    hide or strand coins that a user holds in such a wallet, and a feature that was on only on Staging leaves no such
    wallet on Production.
 6. Runtime overrides may only switch further off, never on. Met for the switches of the files: there is no runtime
