@@ -70,7 +70,7 @@ no claim, link, or account-merge endpoints.
 
 ## Requirements
 
-- Node.js `>=24.0.0 <25`
+- Node.js `>=24.24.0 <25`
 - Postgres 16
 
 ## Configuration
