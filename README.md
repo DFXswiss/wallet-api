@@ -1435,6 +1435,11 @@ together (the business transactions oldest first, the transactions earliest firs
 amount and network fee of each named transaction are in the detail. A named transaction on a network the wallet does
 not sync is listed with `synced: false` and the amount DFX reported. Every other chain transaction of the wallet is an
 entry of its own: `receive`, `send` (the amount without the network fee), or `self` (only the fee left the wallet).
+The network fee counts as the wallet's only when the wallet's own outflow exceeds it (it funded the transaction) or when
+only the fee left the wallet; for a spend of which the wallet owns only some inputs (an address another account owns,
+or a wallet that asked for some of its addresses only) its share of the fee is unknown, so the `send` shows the wallet's
+whole outflow and no fee. A transaction dropped from the mempool is no longer the wallet's: the sync service deletes its
+address rows, so it leaves the history with the next match (at the latest after 10 minutes).
 
 Every wallet has this history, with or without a registered descriptor. The chain transactions are those of the
 account's addresses, the same address set the portfolio values (`accountAddressesSql`,
@@ -1449,7 +1454,7 @@ next match (at the latest after 10 minutes), also when the account has no other 
 
 States: `pending` (DFX `Created`, `WaitingForPayment`; a transaction in the mempool), `processing` (every other open
 DFX state, for example `KycRequired` or `PayoutInProgress`; the DFX state itself is in the detail), `completed`,
-`failed` (DFX `Failed`, `Stopped`; a dropped transaction), `returned`, `unassigned`. A failed or returned business
+`failed` (DFX `Failed`, `Stopped`), `returned`, `unassigned`. A failed or returned business
 transaction shows what was paid and what came back, never what it would have delivered.
 
 Every route requires a wallet session. Amounts are positive decimal strings, `direction` is `in` (the wallet or the

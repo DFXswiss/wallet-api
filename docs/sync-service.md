@@ -664,16 +664,19 @@ again.
   a descriptor (its requested and watched addresses, a fixed address) has the same history and the same matching as
   one with a descriptor.
 - **Due accounts.** An account with descriptors, a current request of an address, a link, or stored entries (so the
-  entries of an account that lost every other source are rebuilt) is matched when it never
-  was, when its DFX rows changed (the link job marks its `wallet_history_state` as `due`), when a chain transaction of
-  its addresses was stored (the sync of an address writes them again, also when it becomes visible) or its link was
-  written after the last match, and at least
-  every 10 minutes (a reorg or an expired request, for example). A match records the start of
-  its transaction. A write's time stamp is the start of its own transaction, so a write that started shortly before a
-  match and committed after the match's snapshot is older than the match: such a chain transaction or link makes the
-  account due once more a minute after it was written (`COMMIT_MARGIN_SECONDS`). A change of the DFX rows during a
-  match fails the match's write of the state row with a serialization failure, also for an account that had no link
-  at the snapshot, and the account stays due.
+  entries of an account that lost every other source are rebuilt) is matched when it never was, when its DFX rows
+  changed (the link job marks its `wallet_history_state` as `due`), when a chain transaction of its addresses was
+  stored (the sync of an address writes them again, also when it becomes visible) or its link was written after the
+  last match, and at least every 10 minutes (a reorg, an expired request, or a transaction dropped from the mempool,
+  whose address rows the sync deletes, for example). A match records the start of its transaction. A write's time
+  stamp is the start of its own transaction, so a write that started shortly before a match and committed after the
+  match's snapshot is older than the match: such a chain transaction or link makes the account due once more a minute
+  after it was written (`COMMIT_MARGIN_SECONDS`). A change of the DFX rows during a match fails the match's write of
+  the state row with a serialization failure, also for an account that had no link at the snapshot, and the account
+  stays due.
+- **Backlog.** A run matches at most 50 accounts (`MATCH_BATCH`). Accounts due for a change come before the periodic
+  rematches, so a backlog of those never delays a change; with more accounts due than a run matches, the job runs
+  again right after the run instead of waiting for its interval, as the portfolio job does.
 - **What the DFX API receives.** The credential of one account and nothing else of the account; the requests follow no
   redirect and have a time limit (30 s) and a size limit (16 MiB).
 

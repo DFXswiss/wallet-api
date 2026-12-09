@@ -20,8 +20,13 @@ export type ChainTx = {
   /** Satoshis received and sent by the account's addresses in this transaction. */
   received: bigint;
   sent: bigint;
+  /** The fee of the whole transaction; the account may have paid only part of its inputs. */
   fee: bigint | null;
-  status: 'mempool' | 'confirmed' | 'dropped';
+  /**
+   * A transaction dropped from the mempool is not one of the account's any more: the sync service deletes its address
+   * rows before it marks it `dropped` (HistoryStore reads none), so it leaves the history with the next match.
+   */
+  status: 'mempool' | 'confirmed';
   blockTime: Date | null;
   /** When the sync service last stored the transaction: the time of an unconfirmed one. */
   seenAt: Date;
@@ -65,7 +70,6 @@ export function dfxState(state: string): HistoryState {
 const CHAIN_STATES: Readonly<Record<ChainTx['status'], HistoryState>> = {
   mempool: 'pending',
   confirmed: 'completed',
-  dropped: 'failed',
 };
 
 /** Satoshis as a decimal coin amount without trailing zeros. */
@@ -142,6 +146,19 @@ function paymentMethod(row: DfxRow): HistoryDetail['paymentMethod'] {
   return (method !== null && PAYMENT_METHODS[method]) || null;
 }
 
+/**
+ * The network fee the account paid: the fee of the transaction when the account's own outflow exceeds it (it funded the
+ * transaction and sent something besides) or when only the fee left the account (`self`), else none. A spend of which
+ * the account owns only part of the inputs (a wallet that asked for some of its addresses only, or an address another
+ * account owns) gives no share of the fee, which is unknown, so the amount sent stays positive: the whole outflow.
+ */
+function paidFee(tx: ChainTx): bigint {
+  if (tx.fee === null || tx.fee <= 0n) {
+    return 0n;
+  }
+  return tx.sent - tx.received > tx.fee || isSelf(tx) ? tx.fee : 0n;
+}
+
 function chainView(tx: ChainTx): HistoryChainTransaction {
   const net = tx.received - tx.sent;
   const self = isSelf(tx);
@@ -150,7 +167,7 @@ function chainView(tx: ChainTx): HistoryChainTransaction {
     txId: tx.txId,
     direction: self ? 'self' : net >= 0n ? 'in' : 'out',
     assetId: assetId(tx.networkId, NATIVE_SYMBOL),
-    amount: coinAmount(self ? 0n : net >= 0n ? net : -net - (tx.fee ?? 0n)),
+    amount: coinAmount(self ? 0n : net >= 0n ? net : -net - paidFee(tx)),
     synced: true,
     confirmed: tx.status === 'confirmed',
     blockTime: tx.blockTime?.toISOString() ?? null,
@@ -163,9 +180,8 @@ function isSelf(tx: ChainTx): boolean {
 }
 
 function networkFee(tx: ChainTx): HistoryFee[] {
-  return tx.sent > 0n && tx.fee !== null && tx.fee > 0n
-    ? [{ kind: 'network', amount: coinAmount(tx.fee), assetId: assetId(tx.networkId, NATIVE_SYMBOL) }]
-    : [];
+  const fee = paidFee(tx);
+  return fee > 0n ? [{ kind: 'network', amount: coinAmount(fee), assetId: assetId(tx.networkId, NATIVE_SYMBOL) }] : [];
 }
 
 /** The chain transactions a DFX transaction names: its pay-in, its payout, and its chargeback. */
@@ -213,8 +229,8 @@ const seen = (tx: ChainTx) => (tx.blockTime ?? tx.seenAt).getTime();
  * Payouts that reached the wallet before DFX named them. The wallet stores an incoming transaction within seconds, DFX
  * names it in a later sync of the link; meanwhile it must not count twice. The open business transactions (buys, swaps
  * and referral rewards being paid out or completed, with a native-coin payout not named yet) are taken oldest first,
- * the incoming chain transactions that no DFX transaction names earliest first (a transaction dropped from the mempool
- * is never a payout), so the result never depends on the order of the stored rows:
+ * the incoming chain transactions that no DFX transaction names earliest first, so the result never depends on the
+ * order of the stored rows:
  *
  * 1. A transaction on the payout network, seen at or after the business transaction was created, with exactly its
  *    amount, is its payout.
@@ -224,7 +240,7 @@ const seen = (tx: ChainTx) => (tx.blockTime ?? tx.seenAt).getTime();
 function unnamedPayouts(chain: ReadonlyMap<string, ChainTx>, rows: readonly DfxRow[]): Map<string, ChainTx> {
   const named = new Set(rows.flatMap((row) => dfxReferences(row).map(({ ref }) => chainKey(ref.networkId, ref.txId))));
   const candidates = [...chain]
-    .filter(([key, tx]) => !named.has(key) && tx.status !== 'dropped' && tx.received > tx.sent)
+    .filter(([key, tx]) => !named.has(key) && tx.received > tx.sent)
     .sort(([keyA, a], [keyB, b]) => seen(a) - seen(b) || keyA.localeCompare(keyB));
   const amounts = new Map(rows.map((row) => [row.uid, sats(row.outputAmount)]));
   const open = rows

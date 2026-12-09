@@ -234,7 +234,7 @@ describe('DFX history on the database', () => {
     const history = new HistoryStore(sync);
     // B has neither a descriptor nor a link: nothing to match
     expect(await history.dueAccounts(10)).toEqual([A]);
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect(await history.dueAccounts(10)).toEqual([]);
 
     const page = await service.page(A, undefined, undefined);
@@ -284,7 +284,7 @@ describe('DFX history on the database', () => {
       },
     });
     await linkJob(new DfxStore(sync), client, box, trigger, new MemoryLogger()).run();
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect((await service.entry(A, 'd-P1')).state).toBe('completed');
   });
 
@@ -293,7 +293,7 @@ describe('DFX history on the database', () => {
     expect(await history.dueAccounts(10)).toEqual([]);
     await source.query(`UPDATE "btc_transaction" SET "synced_at" = now() WHERE "txid" = $1`, [TXID(3)]);
     expect(await history.dueAccounts(10)).toEqual([A]);
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     // a match whose fingerprint did not change keeps the rows
     expect(await history.dueAccounts(10)).toEqual([]);
     await source.query(
@@ -304,11 +304,11 @@ describe('DFX history on the database', () => {
     expect(await history.rematch(A, () => ({ entries: [], fingerprint: 'same' }))).toBe(true);
     expect(await history.rematch(A, () => ({ entries: [], fingerprint: 'same' }))).toBe(false);
     expect((await service.page(A, undefined, undefined)).entries).toEqual([]);
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect(await history.dueAccounts(10)).toEqual([]);
     // restore the computed history
     await source.query(`DELETE FROM "wallet_history_state"`);
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect((await service.page(A, undefined, undefined)).entries).toHaveLength(5);
   });
 
@@ -360,7 +360,7 @@ describe('DFX history on the database', () => {
     expect(link).toEqual({ credential: null, key_id: null });
     expect(await source.query(`SELECT * FROM "dfx_transaction" WHERE "wallet_account_id" = $1`, [A])).toEqual([]);
 
-    await matchJob(new HistoryStore(sync), new MemoryLogger()).run();
+    await matchJob(new HistoryStore(sync), new MemoryLogger(), jest.fn()).run();
     const page = await service.page(A, undefined, undefined);
     expect(page.entries.map((entry) => entry.kind).sort()).toEqual(['receive', 'receive', 'send']);
 
@@ -427,7 +427,7 @@ describe('DFX history on the database', () => {
     await expect(match).rejects.toMatchObject({ code: '40001' });
     expect(await history.dueAccounts(10)).toEqual([A]);
     // the job leaves it for the next run, which matches it
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect(await history.dueAccounts(10)).toEqual([]);
   });
 
@@ -451,7 +451,7 @@ describe('DFX history on the database', () => {
       [ADDRESS, TXID(5)],
     );
     await new Promise((resolve) => setTimeout(resolve, 20));
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     await runner.commitTransaction();
     await runner.release();
     const id = `c-Bitcoin-${TXID(5)}`;
@@ -467,7 +467,7 @@ describe('DFX history on the database', () => {
       [A],
     );
     expect(await history.dueAccounts(10)).toEqual([A]);
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect((await service.page(A, undefined, undefined)).entries.map((entry) => entry.id)).toContain(id);
     expect(await history.dueAccounts(10)).toEqual([]);
   });
@@ -490,13 +490,13 @@ describe('DFX history on the database', () => {
       [A],
     );
     expect(await history.dueAccounts(10)).toEqual([A]);
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect(await history.dueAccounts(10)).toEqual([]);
     // an unlink or relink after the last match makes the account due at once
     await new Promise((resolve) => setTimeout(resolve, 20));
     await source.query(`UPDATE "dfx_link" SET "updated_at" = now() WHERE "wallet_account_id" = $1`, [A]);
     expect(await history.dueAccounts(10)).toEqual([A]);
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect(await history.dueAccounts(10)).toEqual([]);
   });
 
@@ -549,7 +549,7 @@ describe('DFX history on the database', () => {
       [B],
     );
     expect(await history.dueAccounts(10)).toContain(B);
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect(await history.dueAccounts(10)).not.toContain(B);
     expect((await service.page(B, undefined, undefined)).entries.map((entry) => entry.id)).toContain('d-B1');
   });
@@ -575,7 +575,7 @@ describe('DFX history on the database', () => {
     ).toEqual([{ matched_at: null, due: true }]);
     expect((await service.page(B, undefined, undefined)).matchedAt).toBeNull();
     expect(await history.dueAccounts(10)).toContain(B);
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect((await service.page(B, undefined, undefined)).matchedAt).not.toBeNull();
     expect(await history.dueAccounts(10)).not.toContain(B);
   });
@@ -626,7 +626,7 @@ describe('DFX history on the database', () => {
     // the current request makes C an account with a history, but the address is not visible to C before the sync
     // service synced it after C's request (as `account` answers it `pending`): nothing tells that it was watched before
     expect(await history.dueAccounts(10)).toContain(C);
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect(await service.page(C, undefined, undefined)).toMatchObject({ entries: [] });
     expect(await history.dueAccounts(10)).not.toContain(C);
     // the sync of the address for C writes it and its transactions again: due at once, and visible
@@ -636,7 +636,7 @@ describe('DFX history on the database', () => {
       [TXID(6), TXID(7), TXID(8), TXID(9)],
     ]);
     expect(await history.dueAccounts(10)).toContain(C);
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect((await service.page(C, undefined, undefined)).entries.map((entry) => entry.kind)).toEqual([
       'receive',
       'receive',
@@ -702,7 +702,7 @@ describe('DFX history on the database', () => {
     expect(await dfx.saveHistory(link, rows, new Date(Date.now() + 60_000))).toBe(true);
 
     expect(await history.dueAccounts(10)).toContain(C);
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect(await history.dueAccounts(10)).not.toContain(C);
     const page = await service.page(C, undefined, undefined);
     expect(page.entries.map((entry) => [entry.id, entry.kind, entry.state])).toEqual([
@@ -738,7 +738,7 @@ describe('DFX history on the database', () => {
     await source.query(`UPDATE "btc_watched_address" SET "synced_at" = now() WHERE "address" = $1`, [EXPIRED_ADDRESS]);
     await source.query(`UPDATE "btc_transaction" SET "synced_at" = now() WHERE "txid" = $1`, [TXID(10)]);
     expect(await history.dueAccounts(10)).toContain(C);
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect((await service.page(C, undefined, undefined)).entries.map((entry) => entry.id)).toContain(
       `c-Bitcoin-${TXID(10)}`,
     );
@@ -749,7 +749,7 @@ describe('DFX history on the database', () => {
     await source.query(`UPDATE "wallet_history_state" SET "due" = true WHERE "wallet_account_id" = $1`, [C]);
     // without a current request and a descriptor the account has a history only through its link
     expect(await history.dueAccounts(10)).toContain(C);
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect((await service.page(C, undefined, undefined)).entries.map((entry) => entry.id)).toEqual([
       'd-C3',
       'd-C2',
@@ -767,7 +767,7 @@ describe('DFX history on the database', () => {
     // the sync service syncs the address after D's request
     await new Promise((resolve) => setTimeout(resolve, 20));
     await source.query(`UPDATE "btc_watched_address" SET "synced_at" = now() WHERE "address" = $1`, [FIXED_ADDRESS]);
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     // the chain transactions of the fixed address C asked for as well: D asked for it too
     const ids = (await service.page(D, undefined, undefined)).entries.map((entry) => entry.id);
     expect(ids).toContain(`c-Bitcoin-${TXID(9)}`);
@@ -784,7 +784,7 @@ describe('DFX history on the database', () => {
       [D],
     );
     expect(await history.dueAccounts(10)).toContain(D);
-    await matchJob(history, new MemoryLogger()).run();
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect((await service.page(D, undefined, undefined)).entries).toEqual([]);
     // without entries and without a source it is no account with a history any more
     await source.query(
@@ -792,6 +792,30 @@ describe('DFX history on the database', () => {
       [D],
     );
     expect(await history.dueAccounts(10)).not.toContain(D);
+  });
+
+  it('puts accounts due for a change before periodic rematches, and lets a dropped transaction leave the history', async () => {
+    const history = new HistoryStore(sync);
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
+    expect(await history.dueAccounts(10)).toEqual([]);
+    const dropped = `c-Bitcoin-${TXID(3)}`;
+    expect((await service.page(A, undefined, undefined)).entries.map((entry) => entry.id)).toContain(dropped);
+    // the receive in the mempool is dropped: the sync service deletes its address rows, then marks it dropped
+    await source.query(`DELETE FROM "btc_address_transaction" WHERE "txid" = $1`, [TXID(3)]);
+    await source.query(`UPDATE "btc_transaction" SET "status" = 'dropped', "synced_at" = now() WHERE "txid" = $1`, [
+      TXID(3),
+    ]);
+    // B waits for its periodic rematch longer than A, whose DFX rows just changed: A comes first
+    await source.query(
+      `UPDATE "wallet_history_state" SET "matched_at" = now() - interval '20 minutes' WHERE "wallet_account_id" = $1`,
+      [B],
+    );
+    await source.query(`UPDATE "wallet_history_state" SET "due" = true WHERE "wallet_account_id" = $1`, [A]);
+    expect(await history.dueAccounts(1)).toEqual([A]);
+    expect(await history.dueAccounts(10)).toEqual([A, B]);
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
+    expect(await history.dueAccounts(10)).toEqual([]);
+    expect((await service.page(A, undefined, undefined)).entries.map((entry) => entry.id)).not.toContain(dropped);
   });
 
   it('answers decimals of Postgres without trailing zeros', () => {

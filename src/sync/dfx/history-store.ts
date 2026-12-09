@@ -97,8 +97,9 @@ export class HistoryStore {
    * addresses or its link (a link or unlink of wallet-api, an end by the link job) written after the last match. The
    * sync of an address writes its chain transactions again, so an address that becomes visible to the account
    * ({@link accountAddressesSql}) with its first sync after the request makes the account due as well. A write that started shortly before the last match and committed after its snapshot
-   * has an older time stamp: it makes the account due once more after {@link COMMIT_MARGIN_SECONDS}. The longest
-   * unmatched first.
+   * has an older time stamp: it makes the account due once more after {@link COMMIT_MARGIN_SECONDS}. Accounts due for a
+   * change (never matched, `due`, a written chain transaction or link) come before the periodic rematches, so a backlog
+   * of those never delays a change; within each group the longest unmatched first.
    */
   async dueAccounts(limit: number): Promise<string[]> {
     const margin = 'make_interval(secs => $3::int)';
@@ -107,21 +108,26 @@ export class HistoryStore {
         OR (${column} > s."matched_at" - ${margin} AND ${column} <= now() - ${margin}))`;
     const addresses = accountAddressesSql({ account: 'a."id"', windowDays: '$4', activeWindowDays: '$5' });
     const rows = await this.db.query<{ id: string }>(
-      `WITH "accounts" AS (${ACCOUNTS})
-       SELECT a."id" FROM "accounts" a
-       LEFT JOIN "wallet_history_state" s ON s."wallet_account_id" = a."id"
-       WHERE s."wallet_account_id" IS NULL
-          OR s."due"
-          OR s."matched_at" IS NULL
-          OR s."matched_at" < now() - make_interval(mins => $2::int)
-          OR EXISTS (
-            SELECT 1 FROM (${addresses}) w
-            JOIN "btc_address_transaction" x ON x."blockchain" = w."blockchain" AND x."address" = w."address"
-            JOIN "btc_transaction" t ON t."blockchain" = x."blockchain" AND t."txid" = x."txid"
-            WHERE ${written('t."synced_at"')})
-          OR EXISTS (
-            SELECT 1 FROM "dfx_link" l WHERE l."wallet_account_id" = a."id" AND ${written('l."updated_at"')})
-       ORDER BY s."matched_at" NULLS FIRST, a."id"
+      `WITH "accounts" AS (${ACCOUNTS}),
+       "candidates" AS (
+         SELECT a."id", s."matched_at",
+           (s."wallet_account_id" IS NULL
+            OR s."due"
+            OR s."matched_at" IS NULL
+            OR EXISTS (
+              SELECT 1 FROM (${addresses}) w
+              JOIN "btc_address_transaction" x ON x."blockchain" = w."blockchain" AND x."address" = w."address"
+              JOIN "btc_transaction" t ON t."blockchain" = x."blockchain" AND t."txid" = x."txid"
+              WHERE ${written('t."synced_at"')})
+            OR EXISTS (
+              SELECT 1 FROM "dfx_link" l WHERE l."wallet_account_id" = a."id" AND ${written('l."updated_at"')})
+           ) AS "changed"
+         FROM "accounts" a
+         LEFT JOIN "wallet_history_state" s ON s."wallet_account_id" = a."id"
+       )
+       SELECT c."id" FROM "candidates" c
+       WHERE c."changed" OR c."matched_at" < now() - make_interval(mins => $2::int)
+       ORDER BY c."changed" DESC, c."matched_at" NULLS FIRST, c."id"
        LIMIT $1`,
       [limit, REMATCH_AFTER_MINUTES, COMMIT_MARGIN_SECONDS, ...REQUEST_WINDOWS],
     );
@@ -161,6 +167,7 @@ export class HistoryStore {
        FROM (${accountAddressesSql({ account: '$1', windowDays: '$2', activeWindowDays: '$3' })}) w
        JOIN "btc_address_transaction" x ON x."blockchain" = w."blockchain" AND x."address" = w."address"
        JOIN "btc_transaction" t ON t."blockchain" = x."blockchain" AND t."txid" = x."txid"
+       WHERE t."status" <> 'dropped'
        GROUP BY x."blockchain", x."txid", t."fee", t."status", t."block_time", t."synced_at"`,
       [walletAccountId, ...REQUEST_WINDOWS],
     );

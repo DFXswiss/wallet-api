@@ -2,6 +2,7 @@ import { DfxHttpError } from '../../../src/sync/dfx/dfx-client';
 import {
   IDLE_SYNC_MS,
   LINK_JOB,
+  MATCH_BATCH,
   MATCH_JOB,
   OPEN_SYNC_MS,
   OPEN_WINDOW_MS,
@@ -219,12 +220,31 @@ describe('history matching job', () => {
         },
       ),
     };
-    const job = matchJob(matches, new MemoryLogger());
+    const trigger = jest.fn();
+    const job = matchJob(matches, new MemoryLogger(), trigger);
     expect(job.name).toBe(MATCH_JOB);
     await job.run();
+    // one more than a batch is asked for, to see a backlog
+    expect(matches.dueAccounts).toHaveBeenCalledWith(MATCH_BATCH + 1);
     expect(matches.rematch.mock.calls.map(([account]) => account)).toEqual(['a', 'b']);
     expect(results[0].entries.map((entry) => entry.kind)).toEqual(['receive']);
     expect(results[0].fingerprint).toMatch(/^[0-9a-f]{64}$/);
+    // no backlog: the job waits for its interval
+    expect(trigger).not.toHaveBeenCalled();
+  });
+
+  it('matches at most a batch per run and runs again right after a run that left accounts due', async () => {
+    const log = new MemoryLogger();
+    const matches = {
+      dueAccounts: jest.fn(async (limit: number) => ['a', 'b', 'c'].slice(0, limit)),
+      rematch: jest.fn(async (_account: string) => true),
+    };
+    const trigger = jest.fn();
+    await matchJob(matches, log, trigger, 2).run();
+    expect(matches.dueAccounts).toHaveBeenCalledWith(3);
+    expect(matches.rematch.mock.calls.map(([account]) => account)).toEqual(['a', 'b']);
+    expect(trigger).toHaveBeenCalledWith(MATCH_JOB);
+    expect(log.messages('info')).toEqual(['history match backlog']);
   });
 
   it('leaves an account whose link changed during its match for the next run', async () => {
@@ -238,7 +258,7 @@ describe('history matching job', () => {
         return true;
       }),
     };
-    await expect(matchJob(matches, log).run()).resolves.toBeUndefined();
+    await expect(matchJob(matches, log, jest.fn()).run()).resolves.toBeUndefined();
     expect(matches.rematch).toHaveBeenCalledTimes(2);
     expect(log.messages('warn')).toEqual([]);
   });
@@ -252,7 +272,7 @@ describe('history matching job', () => {
     matches.rematch
       .mockRejectedValueOnce(Object.assign(new Error('secret text'), { code: '23505' }))
       .mockRejectedValueOnce('thrown text');
-    await expect(matchJob(matches, log).run()).rejects.toThrow('History match failed for 2 account(s)');
+    await expect(matchJob(matches, log, jest.fn()).run()).rejects.toThrow('History match failed for 2 account(s)');
     expect(matches.rematch.mock.calls.map(([account]) => account)).toEqual(['a', 'b', 'c']);
     expect(log.messages('warn')).toEqual(['History match of an account failed', 'History match of an account failed']);
     expect(log.entries.map((entry) => entry.fields)).toEqual([{ code: '23505' }, { code: 'unknown' }]);

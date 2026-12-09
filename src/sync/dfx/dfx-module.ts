@@ -135,15 +135,22 @@ export function linkJob(
  * The matching job: recomputes the merged history of every due account (src/sync/dfx/history-matcher.ts). An account
  * whose link changed during its match (a serialization failure) stays due and is matched again in the next run. Any
  * other failure of one account is logged and does not stop the others; the run fails after the loop, so `/health`
- * shows it.
+ * shows it. A run matches at most `batch` accounts; with more due, the job runs again right after the run, so a
+ * backlog never waits for the interval (as the portfolio job does).
  */
-export function matchJob(matches: Matches, log: SyncLogger): SyncJob {
+export function matchJob(
+  matches: Matches,
+  log: SyncLogger,
+  trigger: (job: string) => void,
+  batch: number = MATCH_BATCH,
+): SyncJob {
   return {
     name: MATCH_JOB,
     intervalMs: MATCH_INTERVAL_MS,
     run: async () => {
       let failed = 0;
-      for (const account of await matches.dueAccounts(MATCH_BATCH)) {
+      const due = await matches.dueAccounts(batch + 1);
+      for (const account of due.slice(0, batch)) {
         try {
           await matches.rematch(account, (chain, dfx) => {
             const entries = matchHistory(chain, dfx);
@@ -156,6 +163,10 @@ export function matchJob(matches: Matches, log: SyncLogger): SyncJob {
             log.warn('History match of an account failed', { code: typeof code === 'string' ? code : 'unknown' });
           }
         }
+      }
+      if (due.length > batch) {
+        log.info('history match backlog', { batch });
+        trigger(MATCH_JOB);
       }
       if (failed > 0) {
         throw new Error(`History match failed for ${failed} account(s)`);
@@ -175,7 +186,7 @@ export const dfxModule =
     if (!dfx.enabled) {
       return { jobs: [] };
     }
-    const jobs = [matchJob(new HistoryStore(db), log)];
+    const jobs = [matchJob(new HistoryStore(db), log, trigger)];
     if (dfx.link === null) {
       log.warn('DFX link sync not configured: SYNC_DFX_API_URL and SYNC_DFX_CREDENTIAL_KEY are unset');
     } else {

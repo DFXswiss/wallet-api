@@ -244,30 +244,28 @@ describe('history matcher', () => {
     ]);
   });
 
-  it('never takes a dropped transaction as a payout DFX has not named yet', () => {
+  it('keeps the amount of a spend positive when the account paid only part of its inputs, without a share of the fee', () => {
     const entries = matchHistory(
       [
-        // dropped from the mempool: never a payout; the confirmed one of the same amount is
-        chainTx({ txId: TXID(50), received: 10_000_000n, status: 'dropped', blockTime: null, seenAt: T('11:00') }),
-        chainTx({ txId: TXID(51), received: 10_000_000n, blockTime: T('12:00') }),
+        // the account's input is smaller than the fee of the whole transaction
+        chainTx({ txId: TXID(50), sent: 1_000n, fee: 2_000n, blockTime: T('12:00') }),
+        // the account's input pays exactly the fee: still something it sent, of a fee share it cannot know
+        chainTx({ txId: TXID(51), sent: 2_000n, fee: 2_000n, blockTime: T('11:00') }),
+        // the account funded the transaction: its amount is the outflow without the fee
+        chainTx({ txId: TXID(52), sent: 10_000n, fee: 2_000n, blockTime: T('10:00') }),
       ],
-      [
-        dfxRow({
-          uid: 'B9',
-          kind: 'buy',
-          state: 'PayoutInProgress',
-          inputAmount: '1000',
-          inputAsset: 'CHF',
-          outputAmount: '0.1',
-          outputAsset: 'BTC',
-          outputNetwork: 'Bitcoin',
-        }),
-      ],
+      [],
     );
-    const byId = new Map(entries.map((entry) => [entry.id, entry]));
-    expect(byId.get('d-B9')!.entry.chainTxIds).toEqual([{ networkId: 'Bitcoin', txId: TXID(51) }]);
-    expect(byId.get(`c-Bitcoin-${TXID(50)}`)).toMatchObject({ kind: 'receive', state: 'failed' });
-    expect(byId.has(`c-Bitcoin-${TXID(51)}`)).toBe(false);
+    expect(entries.map((entry) => [entry.kind, entry.entry.legs, entry.detail.fees])).toEqual([
+      ['send', [{ assetId: 'Bitcoin:BTC', amount: '0.00001', direction: 'out' }], []],
+      ['send', [{ assetId: 'Bitcoin:BTC', amount: '0.00002', direction: 'out' }], []],
+      [
+        'send',
+        [{ assetId: 'Bitcoin:BTC', amount: '0.00008', direction: 'out' }],
+        [{ kind: 'network', amount: '0.00002', assetId: 'Bitcoin:BTC' }],
+      ],
+    ]);
+    expect(entries[0].detail.chainTransactions[0]).toMatchObject({ direction: 'out', amount: '0.00001' });
   });
 
   it('gives unnamed payouts of the same amount to the buys in time order, whatever the order of the stored rows', () => {
@@ -384,7 +382,7 @@ describe('history matcher', () => {
         chainTx({ txId: TXID(5), sent: 100_000n, received: 40_000n, fee: 1_000n, blockTime: T('13:00') }),
         chainTx({ txId: TXID(6), sent: 100_000n, received: 99_000n, fee: 1_000n, blockTime: T('12:00') }),
         chainTx({ txId: TXID(7), received: 7n, status: 'mempool', blockTime: null, seenAt: T('15:00') }),
-        chainTx({ txId: TXID(8), sent: 5_000n, status: 'dropped', blockTime: null, seenAt: T('11:00') }),
+        chainTx({ txId: TXID(8), sent: 5_000n, status: 'mempool', blockTime: null, seenAt: T('11:00') }),
       ],
       [],
     );
@@ -414,9 +412,9 @@ describe('history matcher', () => {
       [
         `c-Bitcoin-${TXID(8)}`,
         'send',
-        'failed',
+        'pending',
         '2026-12-01T11:00:00.000Z',
-        // the fee of a transaction the sync never saw in a block is unknown: the whole amount counts as sent
+        // the fee of a transaction the sync has not stored yet is unknown: the whole amount counts as sent
         [{ assetId: 'Bitcoin:BTC', amount: '0.00005', direction: 'out' }],
       ],
     ]);
