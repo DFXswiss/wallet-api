@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { BITCOIN_PREPARE_ADVISORY_LOCK } from '../bitcoin/bitcoin-send.store';
+import { refusedForHistory } from '../bitcoin/chain/address-request';
 import {
   CHAIN_DESCRIPTOR_ADVISORY_LOCK,
   MULTISIG_DESCRIPTOR_PREFIX,
@@ -46,10 +47,10 @@ export type WalletAddressRow = FixedAddress & {
   /** True once the sync service synced it after the account first asked for it (README, `POST account`). */
   visible: boolean;
   /**
-   * True when the sync service could not read the address (`error`) and never synced it, and its watch row was first
-   * requested no earlier than the account's own first request of it: the failure came after the account asked, so its
-   * wallet answers `error` instead of `syncing` (for example for a history that is too long) and tells nothing about
-   * another account. A watch row another account or a descriptor asked for earlier stays `syncing`, as in `account`.
+   * True when the sync service refused the address for its long history (`refusedForHistory`, as the portfolio reads
+   * it): it reads the address no more, also when it synced it before, so its wallet answers `error` instead of
+   * `syncing` for good. The refusal is a property of the address that every account asking for it gets, so it tells
+   * nothing about another account; a failure of another kind stays `syncing` until the address is visible.
    */
   refused: boolean;
 };
@@ -148,8 +149,7 @@ export class WalletsStore {
          (COALESCE(w."synced_at" >= r."first_requested_at", false)
            OR EXISTS (SELECT 1 FROM "btc_wallet_descriptor" d
                       WHERE d."id" = w."descriptor_id" AND d."wallet_account_id" = f."wallet_account_id")) AS "visible",
-         COALESCE(w."status" = 'error' AND w."synced_at" IS NULL AND w."first_requested_at" >= r."first_requested_at",
-           false) AS "refused"
+         COALESCE(${refusedForHistory('w')}, false) AS "refused"
        FROM "account_wallet_address" f
        JOIN "account_wallet" a ON a."id" = f."wallet_id"
        LEFT JOIN "btc_watched_address" w ON w."blockchain" = f."blockchain" AND w."address" = f."address"

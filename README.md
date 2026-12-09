@@ -882,10 +882,12 @@ of section "Wallets", one of its fixed addresses that the sync service synced af
 or that an own descriptor of the account derives (a private-key wallet's address that an own descriptor derives
 belongs to that descriptor's wallet);
 or, for the passkey wallet only, an address the account asked for (`account`, `balance-history`, `prepare`) that no
-wallet of section "Wallets" holds, whose request has not expired, and that the sync service synced after the account's
-first request of it; in every case not an address another account owns (`btc_address_owner`). Any other transaction,
-also one of another wallet of the account or of another account, answers 404 `TransactionNotFound`, the same as a
-transaction the database does not hold and as an `importId` of no wallet of the account.
+`private-key` wallet of section "Wallets" holds (an address of a watch-only wallet is the passkey wallet's as well, as
+in `account`), whose request has not expired, and that the sync service synced after the account's first request of
+it; in every case not an address another account owns (`btc_address_owner`). Any other transaction, also one of
+another wallet of the account that none of these rules gives to the chosen wallet, or of another account, answers 404
+`TransactionNotFound`, the same as a transaction the database does not hold and as an `importId` of no wallet of the
+account.
 
 Each wallet account may ask for 10 receipts per minute (a sliding window in the memory of each running instance); the
 next request answers 429 `ReceiptRateLimited` before anything is checked or read. Every request that passes the
@@ -1632,9 +1634,10 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
     spent (the device moves them with another wallet until spending of those types is built).
   - `syncState`: `none` (no descriptor and no address yet), `syncing` (a descriptor not scanned, or an address of a
     descriptor or a fixed address not synced; a fixed address counts as synced only once the sync service synced it
-    after the account first asked for it, as in `POST account`), `error` (an address of a descriptor, or a fixed
-    address, that the sync service could not read, or an `xpub` wallet whose missing addresses the account's cap of
-    requested addresses stops), or `synced`.
+    after the account first asked for it, as in `POST account`), `error` (an address of a descriptor, or a visible
+    fixed address, that the sync service could not read; a fixed address it refused for its long history, which it
+    reads no more, visible or not; or an `xpub` wallet whose missing addresses the account's cap of requested addresses
+    stops), or `synced`.
   - `descriptor` is the account descriptor of an `xpub` wallet, else null. `descriptors` are the registered descriptors
     of the passkey wallet and of a `seed`, whose addresses `POST account` reads; a DFX Ultra descriptor (section "DFX
     Ultra") is none of them and is not listed.

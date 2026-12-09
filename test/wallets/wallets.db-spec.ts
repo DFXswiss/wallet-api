@@ -223,18 +223,24 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(await state()).toMatchObject({ syncState: 'error', addresses: [{ syncing: true }] });
     });
 
-    it('stays syncing for an address another account had refused before, so it tells nothing of that account', async () => {
+    it('answers error for a long history refused after an earlier sync, and syncing for any other failure', async () => {
+      // another account had the address synced a day ago; then the sync service failed on it once (not a refusal)
       await chain.requestAddresses(REGTEST, OTHER, [wpkhOf(32)]);
       await owner.query(
-        `UPDATE "btc_watched_address" SET "status" = 'error', "first_requested_at" = now() - interval '1 hour'
+        `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = 'timeout',
+           "synced_at" = now() - interval '1 day', "first_requested_at" = now() - interval '2 days'
          WHERE "address" = $1`,
         [wpkhOf(32)],
       );
       await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(32)] });
-      expect((await service.list(ACCOUNT)).items[1]).toMatchObject({
-        syncState: 'syncing',
-        addresses: [{ syncing: true }],
-      });
+      const state = async () => (await service.list(ACCOUNT)).items[1];
+      // not synced since this account asked, and no refusal: syncing, never a confirmed zero
+      expect(await state()).toMatchObject({ syncState: 'syncing', addresses: [{ syncing: true }] });
+      // refused for its long history, which keeps the older sync time: it is never read again, so the wallet says so
+      await owner.query(`UPDATE "btc_watched_address" SET "last_error" = 'history too long' WHERE "address" = $1`, [
+        wpkhOf(32),
+      ]);
+      expect(await state()).toMatchObject({ syncState: 'error', addresses: [{ syncing: true }] });
     });
 
     it('keeps the request of a wallet address: visible after a long pause, never fresh again', async () => {
