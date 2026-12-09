@@ -8,8 +8,8 @@ import { walletError } from '../common/wallet-error';
  * writes (so a field the validation pipe would drop is refused as well), and `PlaintextSecretGuard` on the body and the
  * path parameters of the wallet routes. It cannot prove that a ciphertext is no plaintext; it refuses every plaintext
  * form a client could send by mistake: field names, recovery phrases, WIF and extended private keys (also inside a
- * longer text, an origin, or a descriptor), and 32-byte hex keys. Pure computation: nothing here reaches anything but
- * memory.
+ * longer text, an origin, or a descriptor), 32-byte keys and 64-byte seeds in hex. Pure computation: nothing here
+ * reaches anything but memory.
  */
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
@@ -170,7 +170,8 @@ function containsMnemonic(texts: readonly (string | null)[]): boolean {
 
 /**
  * Whether a text is or looks like a secret: a mnemonic (12 or more words in a row, also with punctuation, numbering,
- * other separators, or a label), 32 bytes in hex (a raw private key), or a text that contains a WIF private key or a
+ * other separators, or a label), 32 or 64 bytes in hex (a raw private key or seed), or a text that contains a WIF
+ * private key or a
  * private extended key (`xprv`, `tprv`, ...), alone or inside an origin (`[fingerprint/84'/0'/0']xprv...`), a
  * descriptor (`wpkh(xprv.../<0;1>/*)`), or any other text.
  */

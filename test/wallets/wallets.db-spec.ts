@@ -438,6 +438,19 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(listed?.addresses[0]).toMatchObject({ address: derived(0, 0), chain: 0, index: 0 });
     });
 
+    it('counts a used index another wallet of the account holds, so the gap runs from it', async () => {
+      // Receive address 19 of the key is an address wallet of the account, with a transaction the account sees.
+      await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [derived(0, 19)] });
+      await used(derived(0, 19), 'f9'.repeat(32));
+      const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      const receive = wallet.addresses.filter((row) => row.chain === 0);
+      // Indexes 0 to 39 but 19, which stays with the address wallet: 20 unused ones after it.
+      expect(receive).toHaveLength(39);
+      expect(receive.some((row) => row.address === derived(0, 39))).toBe(true);
+      expect(receive.some((row) => row.address === derived(0, 19))).toBe(false);
+      expect(wallet.addresses.filter((row) => row.chain === 1)).toHaveLength(XPUB_GAP_LIMIT);
+    });
+
     it('lets every account watch a key, tells nothing of others, and leaves the key free for its holder', async () => {
       await service.createXpubWallet(OTHER, { blockchain: REGTEST, extendedKey: tpub84() });
       const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });

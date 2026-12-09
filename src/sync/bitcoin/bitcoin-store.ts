@@ -44,7 +44,7 @@ const CONFIRMED = CONFIRMED_ROW();
 
 /**
  * SQL: the request row `request` (an alias of `btc_address_request`) is of a fixed address of a wallet of its own
- * account (`account_wallet_address`: an address or private-key wallet, README "Wallets"). Such a request never
+ * account (`account_wallet_address`: an address, private-key, or `xpub` wallet, README "Wallets"). Such a request never
  * expires while the wallet holds the address, like the watch of the address itself.
  */
 const OWN_WALLET_ADDRESS = (request: string): string => `EXISTS (

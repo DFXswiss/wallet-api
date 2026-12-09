@@ -28,10 +28,35 @@ export async function lockWallets(runner: Queryable, walletAccountId: string): P
 }
 
 /**
+ * The addresses of `entries` with a transaction that the account sees: synced after the account first asked for them,
+ * or derived by an own descriptor of the account, as `POST account` answers them.
+ */
+async function visiblyUsed(
+  runner: Queryable,
+  blockchain: string,
+  walletAccountId: string,
+  entries: readonly { address: string }[],
+): Promise<Set<string>> {
+  const rows: { address: string }[] = await runner.query(
+    `SELECT w."address" FROM "btc_watched_address" w
+     WHERE w."blockchain" = $1 AND w."address" = ANY($3::text[])
+       AND EXISTS (SELECT 1 FROM "btc_address_transaction" a
+                   WHERE a."blockchain" = w."blockchain" AND a."address" = w."address")
+       AND (EXISTS (SELECT 1 FROM "btc_address_request" r
+                    WHERE r."blockchain" = w."blockchain" AND r."address" = w."address" AND r."wallet_account_id" = $2
+                      AND w."synced_at" >= r."first_requested_at")
+            OR EXISTS (SELECT 1 FROM "btc_wallet_descriptor" d
+                       WHERE d."id" = w."descriptor_id" AND d."wallet_account_id" = $2))`,
+    [blockchain, walletAccountId, entries.map((entry) => entry.address)],
+  );
+  return new Set(rows.map((row) => row.address));
+}
+
+/**
  * Adds the missing addresses of an `xpub` wallet of the account, inside the caller's transaction and under the
  * account's wallet lock: on each chain (receive 0, change 1) up to {@link XPUB_GAP_LIMIT} unused ones after the last one
- * with a transaction visible to the account (from index 0 on). New addresses are requested for the account
- * (`requestWatchedAddresses`); answers `too-many-addresses` and adds nothing when that would pass `cap` or the
+ * with a transaction visible to the account (from index 0 on), also when another wallet of the account holds that one.
+ * New addresses are requested for the account (`requestWatchedAddresses`); answers `too-many-addresses` and adds nothing when that would pass `cap` or the
  * waiting-request cap, else the number added. An address another wallet of the account holds is left to that wallet
  * and added by the next top-up after that wallet is deleted (every missing index up to the target is derived).
  * A wallet that is not an `xpub` wallet of the account adds nothing.
@@ -76,12 +101,28 @@ export async function topUpXpubWallet(
     // Every index up to the target the wallet lacks, also below its highest one: an index left to another wallet of
     // the account comes to this wallet once that wallet is gone, so no coins of the key are missed.
     const have = new Set((row?.have ?? []).map(Number));
-    const target = (row?.used === null || row?.used === undefined ? -1 : Number(row.used)) + XPUB_GAP_LIMIT;
-    for (let index = 0; index <= target; index++) {
-      if (!have.has(index)) {
-        derived.push({ address: deriveAddress(descriptor, chain, index).address, chain, index });
+    let used = row?.used === null || row?.used === undefined ? -1 : Number(row.used);
+    let missing: { address: string; chain: AddressChain; index: number }[];
+    for (;;) {
+      missing = [];
+      for (let index = 0; index <= used + XPUB_GAP_LIMIT; index++) {
+        if (!have.has(index)) {
+          missing.push({ address: deriveAddress(descriptor, chain, index).address, chain, index });
+        }
       }
+      // An index another wallet of the account holds counts as used as well once the account sees its transaction,
+      // so the gap runs from the last used index of the key, whichever wallet holds it.
+      const usedElsewhere = await visiblyUsed(runner, wallet.blockchain, walletAccountId, missing);
+      const highest = Math.max(
+        used,
+        ...missing.filter((entry) => usedElsewhere.has(entry.address)).map((e) => e.index),
+      );
+      if (highest === used) {
+        break;
+      }
+      used = highest;
     }
+    derived.push(...missing);
   }
   const free: { address: string }[] = await runner.query(
     `SELECT a."address" FROM unnest($3::text[]) AS a("address")
