@@ -34,8 +34,7 @@ const SAME_ACCOUNT = '00000000-0000-4000-8000-00000000e0c1';
 const IMPORT_ID = '00000000-0000-4000-8000-00000000a0d1';
 const error = (statusCode: number, code: string) => ({ statusCode, code, message: code });
 
-const featuresOff = (off: WalletFeature[]) =>
-  featuresWith(Object.fromEntries(off.map((feature) => [feature, false])));
+const featuresOff = (off: WalletFeature[]) => featuresWith(Object.fromEntries(off.map((feature) => [feature, false])));
 
 type Mocks = {
   store: { read: jest.Mock; completed: jest.Mock };
