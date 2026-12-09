@@ -93,6 +93,9 @@ const SECRET_ANSWERS: Readonly<Record<SecretRefusal, [number, string]>> = Object
   'payment-pending': [409, 'WalletPaymentPending'],
   // Also another account's id, so the answer tells nothing about other accounts.
   'not-found': [404, 'WalletNotFound'],
+  // Refusals of the password wallet's writes (a `wallet-seed`, a password change), which the wallet routes never make.
+  'protection-mismatch': [409, 'SeedProtectionMismatch'],
+  'passphrase-mismatch': [409, 'PassphraseSlotsMismatch'],
 });
 
 const WALLET_ANSWERS: Readonly<Record<WalletRefusal, [number, string]>> = Object.freeze({
