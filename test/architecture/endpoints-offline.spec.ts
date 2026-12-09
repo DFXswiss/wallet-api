@@ -665,6 +665,28 @@ function cases(context: Context): Case[] {
       session: true,
       json: { credential: `dfxh_${'A'.repeat(43)}` },
     },
+    // Fiat balances of the linked DFX account (feature fiatBalances, switched on for this test): from the database only.
+    // Here, after the link above made the stored link active again, so the case reads the whole answer with the synced
+    // balances (storeFiatRows), and before the unlink below.
+    {
+      route: 'GET /v1/wallet/fiat',
+      label: 'fiat balances',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/fiat',
+      session: true,
+    },
+    // The same route with the `fiatBalances` feature switched off (stg and prd): refused before the session.
+    {
+      route: 'GET /v1/wallet/fiat',
+      label: 'fiat balances while the fiatBalances feature is off',
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'GET',
+      path: '/v1/wallet/fiat',
+      session: true,
+      featureOff: 'fiatBalances',
+    },
     {
       route: 'POST /v1/wallet/dfx-link/delete',
       label: 'unlink the DFX account',
@@ -1044,6 +1066,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     await storeUltraAccount(dataSource);
     submitBody = await storeSignedPayment(dataSource);
     await storeSparkRows(dataSource);
+    await storeFiatRows(dataSource);
     await storeReceiptTransaction(dataSource);
     await registerPasskey(signer);
     revokerToken = await registerPasskey(revoked);
@@ -1222,6 +1245,23 @@ async function storeSparkRows(dataSource: DataSource): Promise<void> {
       [id, ACCOUNT_ID, VALID_SPARK_ADDRESS],
     );
   }
+}
+
+/**
+ * Synced EUR and CHF balances of the test account's DFX link. The link is stored `refused` (no credential), so the case
+ * `PUT /v1/wallet/dfx-link` links it again and the fiat case after it reads its whole answer.
+ */
+async function storeFiatRows(dataSource: DataSource): Promise<void> {
+  await dataSource.query(`INSERT INTO dfx_link (wallet_account_id, state) VALUES ($1, 'refused')`, [ACCOUNT_ID]);
+  await dataSource.query(
+    `INSERT INTO fiat_sync_state (wallet_account_id, synced_at, attempted_at) VALUES ($1, now(), now())`,
+    [ACCOUNT_ID],
+  );
+  await dataSource.query(
+    `INSERT INTO fiat_balance (wallet_account_id, currency, available, reserved, pending, source_updated_at, synced_at)
+     VALUES ($1, 'EUR', 100, 20, 5, now(), now()), ($1, 'CHF', 0, 0, 0, now(), now())`,
+    [ACCOUNT_ID],
+  );
 }
 
 /**

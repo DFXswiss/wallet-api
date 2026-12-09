@@ -1,0 +1,86 @@
+import {
+  FIAT_CURRENCIES,
+  FIAT_DECIMALS,
+  FIAT_SOURCE,
+  FIAT_STALE_AFTER_MS,
+  fiatAssetId,
+  fiatPriceAsset,
+} from '../../fiat/fiat-model';
+import type { Queryable } from '../database';
+
+/**
+ * One holding as a source gives it to the pre-computed portfolio, which does not take fiat holdings in yet (nothing
+ * calls this module until it does): balances in the smallest unit (cents here), the ledger of confirmed changes, and
+ * `complete` false while the source is behind.
+ */
+export type FiatHoldingInput = {
+  assetId: string;
+  source: string;
+  decimals: number;
+  testValue: boolean;
+  priceAsset: string | null;
+  data: { balance: bigint; ledger: { time: number; amount: bigint }[]; complete: boolean } | null;
+};
+
+/**
+ * The fiat holdings of an account (source `fiat`, assets `fiat:EUR` and `fiat:CHF`), none while it has no `active` DFX
+ * link. A holding's value is `available + reserved`: a reservation (a buy or payout from the balance that is not
+ * settled yet) moves money between the two and keeps the value, and `pending` (sale proceeds not credited yet) is never
+ * counted. Its ledger is the movements, each with what it moved of `available + reserved`, so the history counts a
+ * transfer between fiat and crypto once on each side: a buy from the balance leaves the fiat balance when it settles
+ * (`BuySettled`) and arrives as an on-chain transaction of the chain source; a sale leaves the chain and arrives as
+ * `SaleProceedsCredited`.
+ *
+ * When the stored movements do not add up to the current balance (the DFX API keeps no older history), the difference
+ * is an opening entry at the time of the oldest movement, or of the balance's source time without movements, so the
+ * history never invents a jump at the current point. The holding is not known (`data` null) before the first sync, and
+ * not complete while the last sync is older than {@link FIAT_STALE_AFTER_MS}.
+ */
+export async function fiatHoldings(db: Queryable, walletAccountId: string, now: number): Promise<FiatHoldingInput[]> {
+  const [link] = await db.query<{ state: string; synced_at: Date | null }>(
+    `SELECT l."state", s."synced_at" FROM "dfx_link" l
+     LEFT JOIN "fiat_sync_state" s ON s."wallet_account_id" = l."wallet_account_id"
+     WHERE l."wallet_account_id" = $1`,
+    [walletAccountId],
+  );
+  if (!link || link.state !== 'active') {
+    return [];
+  }
+  const balances = await db.query<{ currency: string; value: string; source_updated_at: Date }>(
+    `SELECT "currency", trunc(("available" + "reserved") * 100)::text AS "value", "source_updated_at"
+     FROM "fiat_balance" WHERE "wallet_account_id" = $1`,
+    [walletAccountId],
+  );
+  const movements = await db.query<{ currency: string; time: string; amount: string }>(
+    `SELECT "currency", extract(epoch FROM "created")::bigint::text AS "time",
+       trunc(("available_delta" + "reserved_delta") * 100)::text AS "amount"
+     FROM "fiat_balance_movement" WHERE "wallet_account_id" = $1 AND "available_delta" + "reserved_delta" <> 0
+     ORDER BY "created", "id"`,
+    [walletAccountId],
+  );
+  const complete = link.synced_at !== null && now - new Date(link.synced_at).getTime() <= FIAT_STALE_AFTER_MS;
+  return FIAT_CURRENCIES.map((currency): FiatHoldingInput => {
+    const holding = {
+      assetId: fiatAssetId(currency),
+      source: FIAT_SOURCE,
+      decimals: FIAT_DECIMALS,
+      testValue: false,
+      priceAsset: fiatPriceAsset(currency),
+    };
+    const balanceRow = balances.find((row) => row.currency === currency);
+    if (link.synced_at === null || !balanceRow) {
+      return { ...holding, data: null };
+    }
+    const balance = BigInt(balanceRow.value);
+    const ledger = movements
+      .filter((row) => row.currency === currency)
+      .map((row) => ({ time: Number(row.time), amount: BigInt(row.amount) }));
+    const opening = balance - ledger.reduce((sum, entry) => sum + entry.amount, 0n);
+    if (opening !== 0n) {
+      const time =
+        ledger.length > 0 ? ledger[0].time : Math.floor(new Date(balanceRow.source_updated_at).getTime() / 1000);
+      ledger.unshift({ time, amount: opening });
+    }
+    return { ...holding, data: { balance, ledger, complete } };
+  });
+}

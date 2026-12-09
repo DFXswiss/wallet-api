@@ -13,11 +13,13 @@ export const DevEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
-  // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
+  // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off. A new feature is on
+  // for Develop (CONTRIBUTING.md, "Feature configuration", point 7).
   walletFeatures: {
     assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
     chainReceipts: true, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
     dfxHistory: true, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
+    fiatBalances: true, // EUR and CHF balances of the linked DFX account
     hardwareWallets: true, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
     passwordWallet: true, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
