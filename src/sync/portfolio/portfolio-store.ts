@@ -1,5 +1,5 @@
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
-import { requestExpired } from '../../bitcoin/chain/address-request';
+import { requestLapsed } from '../../bitcoin/chain/address-request';
 import {
   PORTFOLIO_CURRENCIES,
   PORTFOLIO_PERIODS,
@@ -30,8 +30,8 @@ export type StoredPrices = PortfolioPrices & { quoteRows: QuoteRow[] };
  * of every row the portfolio of the account is computed from, besides the prices and tips, which the job reads for all
  * accounts at once: its descriptors and how far they are scanned, the synced state and balances of their addresses
  * (and whether another account owns one), and its requests with the synced state and balances of their addresses and
- * whether they expired. A transaction of an address changes the address's sync time, so it changes the key as well.
- * `$1` and `$2` are the windows of `requestExpired`.
+ * whether they lapsed (`requestLapsed`). A transaction of an address changes the address's sync time, so it changes the
+ * key as well. `$1` and `$2` are the windows of `requestExpired`.
  */
 const accountKeysSql = (filter: string) => `
   WITH "parts" AS (
@@ -49,7 +49,7 @@ const accountKeysSql = (filter: string) => `
     UNION ALL
     SELECT r."wallet_account_id", false, concat_ws(',', 'q', r."blockchain", r."address", w."status",
       extract(epoch FROM w."synced_at"), w."confirmed_balance", w."unconfirmed_balance",
-      ${requestExpired('r', '$1', '$2')})
+      ${requestLapsed('r', '$1', '$2')})
     FROM "btc_address_request" r
     LEFT JOIN "btc_watched_address" w ON w."blockchain" = r."blockchain" AND w."address" = r."address"
     WHERE r."wallet_account_id" ${filter}

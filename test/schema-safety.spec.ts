@@ -23,6 +23,7 @@ const migrations = [
   'src/migrations/1798800000000-PortfolioHistory.ts',
   'src/migrations/1798810000000-PasswordWallet.ts',
   'src/migrations/1799000000000-UltraMultisig.ts',
+  'src/migrations/1799010000000-WalletManagement.ts',
 ];
 const files = [
   ...migrations,
@@ -95,6 +96,8 @@ describe('wallet schema safety', () => {
       'portfolio_holding',
       'portfolio_point',
       'portfolio_total_point',
+      'account_wallet',
+      'account_wallet_address',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }

@@ -1,6 +1,6 @@
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
 import { accountAddressesSql } from '../../bitcoin/chain/account-addresses';
-import { requestExpired } from '../../bitcoin/chain/address-request';
+import { requestLapsed } from '../../bitcoin/chain/address-request';
 import type { Queryable } from '../database';
 import type { TransactionalDb } from '../prices/price-writer';
 import type { DfxRow } from './dfx-parser';
@@ -70,12 +70,12 @@ const REQUEST_WINDOWS = [REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRE
 
 /**
  * The accounts with a history: a registered descriptor, a current request of an address (a wallet without a descriptor,
- * the expiry rule of `currentRequestedAddressesSql`), or a DFX link; `$4` and `$5` are the windows of a request. An
+ * the lapse rule of `currentRequestedAddressesSql`), or a DFX link; `$4` and `$5` are the windows of a request. An
  * account with stored entries stays one until a match leaves it without entries, so the entries of an account that lost
  * every source (its last request expired, without a descriptor or a link) are rebuilt as well and do not stay.
  */
 const ACCOUNTS = `SELECT DISTINCT "wallet_account_id" AS "id" FROM "btc_wallet_descriptor" WHERE "wallet_account_id" IS NOT NULL
-  UNION SELECT r."wallet_account_id" FROM "btc_address_request" r WHERE NOT ${requestExpired('r', '$4', '$5')}
+  UNION SELECT r."wallet_account_id" FROM "btc_address_request" r WHERE NOT ${requestLapsed('r', '$4', '$5')}
   UNION SELECT "wallet_account_id" FROM "dfx_link"
   UNION SELECT "wallet_account_id" FROM "wallet_history_entry"`;
 
@@ -84,7 +84,8 @@ const ACCOUNTS = `SELECT DISTINCT "wallet_account_id" AS "id" FROM "btc_wallet_d
  * DFX rows) and writes (`wallet_history_entry`, `wallet_history_state`). The chain transactions of an account are those
  * of its addresses ({@link accountAddressesSql}, the address set the portfolio values): the addresses of its registered
  * descriptors that no other account owns (`btc_address_owner`, the rule of the Bitcoin routes) and the addresses it
- * asked for that have not expired, once the sync service synced them after its first request (the rule of `account`),
+ * asked for whose request has not lapsed (`requestLapsed`: the fixed address a wallet of the account holds never lapses),
+ * once the sync service synced them after its first request (the rule of `account`),
  * so a wallet without a descriptor has a history as well. They are summed per
  * transaction, so a transfer between two of its addresses is one transaction.
  */

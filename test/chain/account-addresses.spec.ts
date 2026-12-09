@@ -16,11 +16,13 @@ describe('the address set of an account', () => {
     expect(ownDescriptorAddressesSql({ ...params, blockchain: '$1' })).toContain('acc_descriptor."blockchain" = $1');
   });
 
-  it('reads the current requests with both windows, on one blockchain or on all', () => {
+  it('reads the requests that have not lapsed, with both windows, on one blockchain or on all', () => {
     const all = currentRequestedAddressesSql(params);
     expect(all).toContain('r."wallet_account_id" = $2');
-    expect(all).toContain('NOT r."last_requested_at" < now()');
+    expect(all).toContain('NOT (r."last_requested_at" < now()');
     expect(all).toContain('THEN $4::int ELSE $3::int END');
+    // The request of a fixed address a wallet of the account holds never lapses.
+    expect(all).toContain('held_fixed."wallet_account_id" = r."wallet_account_id"');
     expect(all).not.toContain('r."blockchain" = $1');
     expect(currentRequestedAddressesSql({ ...params, blockchain: '$1' })).toContain('r."blockchain" = $1');
   });

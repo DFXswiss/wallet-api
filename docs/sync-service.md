@@ -32,10 +32,10 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads                                                     | Writes                                                                                                                                                                                                                                                                                         |
-| ------------- | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | everything except the sync service's own `btc_probe_turn` | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                            |
-| `wallet_sync` | the tables it syncs                                       | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`) and its own `btc_probe_turn`; nothing of the others |
+| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                         |
+| ------------- | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | everything except the sync service's own `btc_probe_turn`                               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                            |
+| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`) and its own `btc_probe_turn`; nothing of the others |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_registry_state`, README.md "Assets") is written
 by migrations only: `wallet_api` may only read it, and `wallet_sync` has no right on it.
@@ -45,8 +45,10 @@ its sync columns and the credential's deletion, and only the sync service writes
 `wallet_history_entry`, and `wallet_history_state` (`test/sync/dfx/dfx-history.db-spec.ts` checks the grants).
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
-expired requests (`btc_address_request`); wallet-api inserts requests and renews their times only (an expired request
-starts again with a new `first_requested_at`). wallet-api records the owner of an address once, the account whose
+expired requests (`btc_address_request`), except those of a wallet's fixed addresses (`account_wallet_address`, which it
+may read); wallet-api inserts requests and renews their times only, and detaches the watch row of a fixed wallet address
+from the descriptors of an imported seed it deletes (an expired request
+starts again with a new `first_requested_at`, except the kept request of a fixed address of the account's own wallet). wallet-api records the owner of an address once, the account whose
 submit of a signed spend of it passed the signature check first (`btc_address_owner`); the sync service only reads it,
 and nobody changes or deletes it. The one-time migration `ProvenAddressOwner1798480000000` deleted the owner rows of
 the earlier rule (the first account that asked) unless a transaction of their account that spends from the address has
@@ -58,8 +60,10 @@ txid of a transaction the key holder sent elsewhere, is kept as well (the same l
 `POST prepare`, "What remains"). The owner decides over a
 descriptor of another account that derives the address: prepare, `account`, and `balance-history` treat such an
 address as no address of that descriptor, also while its row stays linked (an owner whose signed submit came after the
-gap extension linked the address; wallet-api may update only `last_requested_at` of `btc_watched_address`, so it
-cannot unlink a row). The last turn of each account on probation (`btc_probe_turn`, below) is the sync service's alone;
+gap extension linked the address; wallet-api may update `last_requested_at`, `descriptor_id`, `chain`, and
+`derivation_index` of `btc_watched_address`. The database allows any value in the last three columns: only the code of
+wallet-api limits them to null, which it sets only for the fixed wallet addresses of an imported seed it deletes, so it
+does not unlink such a row and never links one). The last turn of each account on probation (`btc_probe_turn`, below) is the sync service's alone;
 wallet-api has no access to it.
 
 **Deploy condition of `ProvenAddressOwner1798480000000`.** The migration runs once, when the first container of the new
@@ -181,7 +185,14 @@ addresses. The connections do not isolate the server's work: electrs 0.12 serves
 after the other, so a slow lookup of an address delays the requests of every other connection and can make them time
 out. Each address read therefore costs the server one lookup before the history bound decides (see "Requested
 addresses are bounded"); a timed-out request on probation puts its address into quarantine at once, and one of a
-confirmed address waits for a decision once the server is idle again (see "Quarantine"). Full
+confirmed address waits for a decision once the server is idle again (see "Quarantine"). The subscriptions of one
+batch subscription and of a resubscription after a reconnect, and the unsubscriptions of an expiry, go out one at a
+time (`SUBSCRIPTIONS_AT_ONCE` in `src/sync/bitcoin/electrum-connection.ts`): electrs 0.12 takes every request that has
+reached it so far, from all connections, as one batch and answers all of them before it returns to its main loop,
+where it indexes new blocks, syncs its mempool, and handles a stop signal. A subscription reads the whole history of
+its address, so many sent at once would block electrs for all of them together. While the address connection
+resubscribes, a run sends no batch subscription and no expiry, so no second series runs beside it; a single
+subscription or unsubscription of one address (confirming, a decision, a history over the bound) still may. Full
 isolation needs a separate Electrum server for the addresses on probation; that is infrastructure outside this
 repository and not in place. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
 to Bitcoin Core, no `rpcauth` user, and no port of the node. electrs answers everything; fees, verbose transactions,
@@ -276,15 +287,15 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   (also one whose subscription timed out behind an earlier timeout and was not booked). Every connection reports each
   request that timed out to the sync before its caller learns of it, also one whose answer nobody awaits. After any
   timeout during a run, on any of the three connections (a read, a subscription of the batch, a confirming
-  subscription, a decision on a suspect, a subscription of a reconnect, which resubscribes in batches of 100 while a
-  run may already go on, an unsubscribe of expired addresses or of an address over the history bound, a ping, the
+  subscription, a decision on a suspect, a subscription of a reconnect, which resubscribes one at a time while a run
+  may already go on, an unsubscribe of expired addresses or of an address over the history bound, a ping, the
   handshake of a connect, the control request, the tip, the fees, a broadcast), after a subscription that timed out
   before the run, and while a suspect is still undecided (see "Quarantine"), the run sends no further request to the
   server: no expiry of requested addresses, no control request (so a refusal of the same batch is not booked in that
   run; each of its four requests is sent only while no timeout is known, so a timeout reported during one of them stops
   the rest), no decision, no subscription, no unsubscribe, no read, no probe and no further gap round. The batch subscription
-  of the confirmed addresses and the unsubscribe of expired addresses go out in batches of 100 and stop before the next
-  batch; a batch already sent cannot be withdrawn. The addresses of a stopped subscription stay unsubscribed until the
+  of the confirmed addresses and the unsubscribe of expired addresses go out one at a time and stop before the next
+  one; the one already sent cannot be withdrawn. The addresses of a stopped subscription stay unsubscribed until the
   next run subscribes them; those of a stopped unsubscribe are no longer watched all the same. The resubscription of a
   reconnect belongs to its connection, not to the run, and is not stopped. electrs finishes the
   lookup that timed out, and any request behind it would time out as well. Only the first timeout of a run can be
@@ -298,8 +309,8 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   request at once. Where a timeout is booked depends on the address:
   - On probation, a timed-out read or confirming subscription is the address's failure at once when it is the first
     timeout of the run. The address is not confirmed, the read is its own, and nothing of the same run waits ahead of
-    it. While a connection resubscribes after a reconnect (in batches of 100, whose timers start only at their turn on
-    their own connection, so none of them times out), no read on probation and no read of a decision is sent, also not
+    it. While a connection resubscribes after a reconnect (one at a time, each timer starting only at its turn on its
+    own connection, so none of them times out behind another), no read on probation and no read of a decision is sent, also not
     the later requests of a read already begun: the pass ends, nothing is booked, and the address waits for a later
     run. The confirming subscription goes on `addresses`, the only connection with subscriptions, so its timer starts
     only after that connection's own resubscriptions. What is not this run's can still be ahead of a read and then
@@ -356,7 +367,15 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   (wallet-api counts each account's own requests there): a request expires by its own last request, after 30 days, or
   180 for an address with activity, also when the address stays watched for someone else; wallet-api starts an
   expired request again as a first request. A wallet that comes back after the window sees such an address as syncing
-  for one pass. The addresses are deleted in a transaction of their own, locked in address order, and the requests of
+  for one pass. A fixed address of an address, private-key, or `xpub` wallet (`account_wallet_address`, README
+  "Wallets") is never deleted while a wallet holds it, and neither is the request of the wallet's own account; the sync service only
+  reads that table. When an imported seed is deleted, wallet-api first sets `descriptor_id`, `chain`, and
+  `derivation_index` of the watch rows of such addresses that its descriptors derived to null, so the cascade of the
+  descriptor does not take them: they stay watched, with their rows of `btc_address_transaction` and `btc_utxo` and
+  their sync time, as requested addresses; a fixed address of the deleting account's own wallet, which had no request
+  while the account's own descriptor derived it, gets one as of its last sync, so it stays visible. It holds the advisory lock of each of those descriptors' watch rows
+  (`DESCRIPTOR_LINK_ADVISORY_LOCK`) meanwhile; the sync service takes it shared while it adds or links derived
+  addresses, so a link in progress is waited for and a later one fails on the deleted descriptor. The addresses are deleted in a transaction of their own, locked in address order, and the requests of
   each account under its advisory lock, so the expiry never deadlocks with a request of wallet-api. The expiry never
   touches `btc_address_owner`: the account whose signed spend of an address was submitted first stays its owner, also
   when another account asks for the address after its watch row was deleted. A request waits for its first sync while it
@@ -431,8 +450,9 @@ columns, and each holding is one asset of one source, so nothing is counted twic
 **Sources.** `chain` (`bitcoin-portfolio-source.ts`): per Bitcoin blockchain on which the account registered a
 descriptor or asked for an address, one holding of BTC (`<blockchain>:BTC`) over the addresses of its descriptors
 (the `wsh(` descriptors of its DFX Ultra accounts included; without the addresses another account owns,
-`btc_address_owner`) and the addresses it asked for that have not expired
-(`requestExpired`), each address once. Its current balance is the confirmed plus unconfirmed balance of the addresses;
+`btc_address_owner`) and the addresses it asked for whose request has not lapsed (`requestLapsed`: not expired, or a
+fixed address a wallet of the account holds, `account_wallet_address`), each address once. Its current balance is the
+confirmed plus unconfirmed balance of the addresses;
 its history is the net change per confirmed transaction of these addresses together (a transaction between two of
 them counts once, with its fee) at its block time. Test networks are valued with the BTC price and flagged
 (`test_value`), as in `balance-history`. Only the blockchains of `SYNC_BITCOIN_BLOCKCHAINS` (section "Bitcoin") are

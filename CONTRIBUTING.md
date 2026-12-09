@@ -35,13 +35,14 @@ this service and the sync service, not from the device (there is no exception fo
 Spark address and return destination checks and prices from its database. LNURL and Lightning-address lookups go
 through this service, which answers from its database; only the sync service contacts the LNURL servers (until step
 7b of docs/sync-migration-plan.md they are switched off). A pull
-request that moves the seed or the private key into this service in plaintext is incomplete; a seed reaches it only as
-device-made ciphertext, section "Seeds: device-encrypted ciphertext only".
+request that moves the seed or the private key into this service in plaintext is incomplete; a seed or an imported
+private key reaches it only as device-made ciphertext, section "Seeds: device-encrypted ciphertext only".
 
 ## Seeds: device-encrypted ciphertext only
 
-Seeds and private keys never reach this service in plaintext. A seed reaches it only as ciphertext made on the device,
-never with the key to it, and nothing in the service can decrypt it. Two kinds of seed are stored this way:
+Seeds and private keys never reach this service in plaintext. A seed or an imported private key reaches it only as
+ciphertext made on the device, never with the key to it, and nothing in the service can decrypt it. Three kinds of
+secret are stored this way:
 
 - An imported seed (M-03 part B): the rule for the imported seeds of measure M-03 part B, approved by the owner on
   2026-12-07 ("alles vollständig und professionell umsetzen", including this rule change). Routes and format:
@@ -52,6 +53,10 @@ never with the key to it, and nothing in the service can decrypt it. Two kinds o
   PRF with a mandatory personal password; this extension of the rule came with the pull request that adds the feature
   and was approved by the owner on 2026-12-08, with the order to merge the wallet requirements completed in full.
   Routes and format: README.md, section "Password wallet".
+- An imported private key (a `private-key` wallet, feature `walletManagement`): the owner's product requirements for
+  the wallet (section 3: private keys and seeds are encrypted on the device, only encrypted secrets are stored
+  centrally) put it under the same rule and format as an imported seed; only its public key arrives in plaintext.
+  Routes and format: README.md, section "Wallets".
 
 A pull request is incomplete when it lets a seed, a BIP-39 passphrase, a private key, a PRF output, a personal
 password, a key derived from one, a data key, or a key that wraps one reach this service in plaintext (in a request, a
@@ -105,9 +110,11 @@ slow job faster instead of raising its `timeout-minutes`.
   database, of the price routes, of the encrypted secrets (imported seeds and the wallet seed of the password wallet,
   with the passkey step-up of a password change and the migration `1798810000000-PasswordWallet`), of the asset
   registry with the feature switches (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the
-  pre-computed portfolio (its sync job, its routes, and the migration `1798800000000-PortfolioHistory`), and of the
-  DFX history (its sync jobs, its routes, and the migration `1798950000000-DfxHistory`) with its business receipts and
-  CoinTracking export, among them the grants of the two database roles, and 100 % coverage of their modules.
+  pre-computed portfolio (its sync job, its routes, and the migration `1798800000000-PortfolioHistory`), of the DFX
+  history (its sync jobs, its routes, and the migration `1798950000000-DfxHistory`) with its business receipts and
+  CoinTracking export, and of the wallets of an account (routes, the shared plaintext detector, and the migration
+  `1799010000000-WalletManagement`), among them the grants of the two database roles, and 100 % coverage of their
+  modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
 
@@ -398,9 +405,11 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    access of the route's own logic (README.md, "Features"), because the route itself must keep working without the
    field. Recommendation: keep it so; a request
    field cannot be refused before the route that carries it. Deviation: `passwordWallet` is also a request value of
-   the imported-seed writes, which stay on: while it is off, a `passphrase` slot answers 400 `SlotKindNotSupported`
-   (not 403) after the session check, the JSON type check, and the write budget (429 `ImportedSeedRateLimited`), so it
-   counts against the budget. On `POST imported-seeds/:id/slots` the JSON type check no longer asks such a slot for a
+   the imported-seed writes, which stay on, and of the key slots of the wallet routes (`walletManagement`): while it is
+   off, a `passphrase` slot answers 400 `SlotKindNotSupported`
+   (not 403) after the session check, the JSON type check, and the write budget of the route (429
+   `ImportedSeedRateLimited` on the imported-seed writes, 429 `WalletsRateLimited` on the wallet routes, where the
+   plaintext check comes before the JSON type check), so it counts against the budget. On `POST imported-seeds/:id/slots` the JSON type check no longer asks such a slot for a
    `credentialId`, where before the feature one without it answered 400 `BadRequest` before the budget; on
    `POST imported-seeds` the answer is unchanged (README.md, "Features"). Recommendation: keep it so; the slot kind is
    checked by the service that checks every other field of a slot. Deviation: `ultra` has no sync job of its own; the
@@ -409,7 +418,18 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    prepared payment while `ultra` is off. While it is off no descriptor can be registered, so this concerns only
    descriptors stored while it was on. Recommendation: in the follow-up of the Bitcoin sync above, the sync leaves out
    `wsh(` descriptors and the cancel route leaves out Ultra prepared payments while `ultra` is off, with tests of both
-   positions.
+   positions. Deviation: `walletManagement` switches off its
+   routes (`/v1/wallet/wallets`), so while it is off no wallet is created or deleted and no key slot changes through
+   them, but the wallets an account created while it was on stay in force: `POST account`, `POST balance-history`, and
+   the receipts still answer for their ids (for an `xpub` wallet they still top up its derived addresses to the gap
+   limit), `prepare` still spends the coins of a private-key wallet as that wallet, the sync service keeps their
+   addresses watched, and a password change or a passkey revocation still changes their slots (README.md, "Wallets").
+   No route serves the wallet list while it is off, so a device without its own copy cannot read a private-key
+   wallet's ciphertext and slots then, and a password change that must name such a wallet's passphrase slot answers 409
+   `PassphraseSlotsMismatch` until the feature is on again. Recommendation: keep it so; switching a feature off must not
+   hide or strand coins that a user holds in such a wallet on the server, and a feature that was on only on Staging
+   leaves no such wallet on Production; switch `walletManagement` off on an environment only together with
+   `passwordWallet`, or after its private-key wallets are gone.
 6. Runtime overrides may only switch further off, never on. Met for the switches of the files: there is no runtime
    override; they are read once at boot and do not change while the process runs. The Bitcoin sync of point 5 is the
    exception: a deployment variable starts it whatever the `bitcoin` switch says.

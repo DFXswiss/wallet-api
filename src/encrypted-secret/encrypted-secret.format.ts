@@ -22,8 +22,11 @@ export const MAX_SLOTS_PER_SECRET = 10;
 /** A WebAuthn credential id of at most 1024 bytes, base64url without padding. */
 export const MAX_CREDENTIAL_ID_LENGTH = 1366;
 
-/** `imported-seed`: further wallets the user added; `wallet-seed`: the account's own seed of a password account. */
-export type EncryptedSecretPurpose = 'imported-seed' | 'wallet-seed';
+/**
+ * `imported-seed`: further wallets the user added (README, "Imported seeds"); `wallet-seed`: the account's own seed of a
+ * password account (README, "Password wallet"); `private-key`: a private key (README, "Wallets").
+ */
+export type EncryptedSecretPurpose = 'imported-seed' | 'wallet-seed' | 'private-key';
 
 export type SlotKind = 'passkey-prf' | 'passphrase';
 

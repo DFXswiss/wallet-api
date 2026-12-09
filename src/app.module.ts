@@ -28,6 +28,7 @@ import { PricesModule } from './prices/prices.module';
 import { ProxyModule } from './proxy/proxy.module';
 import { SparkModule } from './spark/spark.module';
 import { WalletModule } from './wallet/wallet.module';
+import { WalletsModule } from './wallets/wallets.module';
 
 @Module({
   imports: [
@@ -73,6 +74,7 @@ import { WalletModule } from './wallet/wallet.module';
     BitcoinReceiptModule,
     BusinessReceiptModule,
     PortfolioModule,
+    WalletsModule,
   ],
 })
 export class AppModule {}

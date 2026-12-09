@@ -1,7 +1,8 @@
 // The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
 // sending through the database, of the central asset registry, of the pre-computed portfolio (sync job, routes,
 // migration `1798800000000-PortfolioHistory`), of the DFX history (migration `1798950000000-DfxHistory`) and its
-// business receipts and CoinTracking export, and of the feature switches and their guard
+// business receipts and CoinTracking export, of the wallets of an account (routes, migration
+// `1799010000000-WalletManagement`), and of the feature switches and their guard
 // (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. The `*.db-spec.ts` tests
 // need a Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the
 // `*.spec.ts` tests as well, without the database.
@@ -38,6 +39,9 @@ module.exports = {
     // The business receipts of the merged history and its CoinTracking export.
     '<rootDir>/test/business-receipts/**/*.spec.ts',
     '<rootDir>/test/business-receipts/**/*.db-spec.ts',
+    // The wallets of an account (README, "Wallets").
+    '<rootDir>/test/wallets/**/*.spec.ts',
+    '<rootDir>/test/wallets/**/*.db-spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
@@ -96,6 +100,9 @@ module.exports = {
     'src/migrations/1798800000000-PortfolioHistory.ts',
     // The business receipts of the merged history (from the database).
     'src/business-receipts/**/*.ts',
+    // The wallets of an account (endpoint side).
+    'src/wallets/**/*.ts',
+    'src/migrations/1799010000000-WalletManagement.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],
