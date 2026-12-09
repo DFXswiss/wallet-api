@@ -155,14 +155,17 @@ its completion through `workflow_run` and finds the pull request by the run's he
 
 The two gates of pull requests into `staging` and `main` are the commit statuses "Release PR from the bot" (the author
 is `github-actions[bot]`) and "Release source branch" (the head is `develop` of this repository for a pull request into
-`staging`, `staging` of this repository for one into `main`). `release-pr-status.yml` posts them with
+`staging`, `staging` of this repository for one into `main`, and that `staging` head carries no non-merge commit that is
+on neither `main` nor `develop`, such as a commit made on `staging` or a squash or rebase merge of the release; the
+sweep reads this through the compare API). `release-pr-status.yml` posts them with
 `statuses: write`. It runs from the default branch only, so a pull request cannot change it: on a `schedule` every 10
 minutes, on `workflow_dispatch`, and, for speed, on `workflow_run` when a signal completes: `release-pr-author.yml`
 ("Release PR author", job "Release PR author signal"), `release-source-branch.yml` ("Release source branch", job
 "Release source branch signal") or `a38-pr-event.yml`. The signals run on `pull_request` without permissions and run
 nothing of the pull request. Every run reads all open pull requests into `staging` and `main` through the API (never
 `workflow_run.pull_requests` or artifacts) and posts both statuses on each head, `failure` for every pull request whose
-author is not the bot or whose head is not the expected branch of this repository, also when its signal run is missing.
+author is not the bot, whose head is not the expected branch of this repository, or, into `main`, whose `staging` head
+carries a non-merge commit on neither `main` nor `develop`, also when its signal run is missing.
 A pull request that deletes or renames its signal workflows therefore still gets a failing status within one sweep. A
 fork pull request's signal run may wait for the approval of its workflows; the sweep does not wait for it.
 
@@ -285,6 +288,9 @@ into `main`.
 ### Branch flow and deployments
 
 Every pull request targets `develop`. The release path is `develop` -> `staging` -> `main`: a push to `develop` deploys DEV, a push to `staging` deploys STG and a push to `main` deploys PRD. `.github/workflows/auto-release-pr.yaml` runs after every push to `develop` or `staging` (and by hand) and opens the release pull requests `develop` -> `staging` and `staging` -> `main` whenever the head has commits the base lacks and no such pull request is open; nobody opens a release pull request by hand. The check `Release source branch` fails a pull request into `staging` whose head is not this repository's `develop` and one into `main` whose head is not this repository's `staging`. Release pull requests are merged with a merge commit. An AI agent may merge into `develop` and, under the conditions of this file, the release pull request `develop` -> `staging`; only a person merges `staging` -> `main`.
+
+`Release source branch` also fails a pull request into `main` whose `staging` head carries a non-merge commit that is on
+neither `main` nor `develop` (a commit made on `staging`, or a squash or rebase merge of the release).
 
 The rule of this repository, as of every DFX repository:
 
