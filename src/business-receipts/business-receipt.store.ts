@@ -33,8 +33,8 @@ export type BusinessReceiptRows = {
 /**
  * The reads of the business receipts and the CoinTracking export: the merged history the sync service stored
  * (`wallet_history_entry`), the stored BTC prices (`price_tick` first, then `price_point`), and for a chain transaction
- * the descriptor or the
- * wallet of `account_wallet` that holds it. Only reads, on one read-only snapshot each; nothing else is reached.
+ * the descriptor or the wallet of `account_wallet` that holds it. Only reads, on one read-only snapshot each; nothing
+ * else is reached.
  */
 @Injectable()
 export class BusinessReceiptStore {

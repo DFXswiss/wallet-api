@@ -81,11 +81,13 @@ export class ReceiptPriceStore {
          FROM (
            SELECT 'tick' AS "source", "time", "price" FROM "price_tick"
            WHERE "asset" = $1 AND "currency" = $2
-             AND "time" BETWEEN $3::timestamptz - make_interval(secs => $5) AND $3::timestamptz + make_interval(secs => $5)
+             AND "time" BETWEEN $3::timestamptz - make_interval(secs => $5)
+               AND $3::timestamptz + make_interval(secs => $5)
            UNION ALL
            SELECT "resolution" AS "source", "time", "price" FROM "price_point"
            WHERE "asset" = $1 AND "currency" = $2
-             AND "time" BETWEEN $3::timestamptz - make_interval(secs => $4) AND $3::timestamptz + make_interval(secs => $4)
+             AND "time" BETWEEN $3::timestamptz - make_interval(secs => $4)
+               AND $3::timestamptz + make_interval(secs => $4)
          ) AS "stored"
          ORDER BY "source", abs(extract(epoch FROM ("time" - $3::timestamptz))), "time"`,
         [PRICE_ASSET, currency, time, MAX_TOLERANCE_SECONDS, PRICE_TOLERANCE_SECONDS.tick],

@@ -884,11 +884,12 @@ or body reaches the receipt, and the route needs no key, seed, or password of th
 answers 400 before anything is read; any 64-hex value is only ever looked up as a transaction id of the account, never
 read as a key.
 
-Response 200: `application/pdf`, `Content-Disposition: attachment; filename="transaction-receipt-<blockchain>-<first
-16 digits of the txid>-<language>.pdf"`, `Cache-Control: no-store`. The PDF is rendered in this process from the rows
-of the database only, read in one read-only snapshot: the transaction (`btc_transaction`), the wallet's part in it
+Response 200: `application/pdf`, `Content-Disposition: attachment; filename="transaction-receipt-<blockchain>-<first 16
+digits of the txid>-<language>.pdf"`, `Cache-Control: no-store`. The PDF is rendered in this process from the rows of
+the database only, read in one read-only snapshot: the transaction (`btc_transaction`), the wallet's part in it
 (`btc_address_transaction` of the wallet's addresses), the tip (`btc_chain_tip`), the stored current prices
-(`price_tick`), and the price series (`price_point`). It uses the PDF standard fonts only; nothing is loaded or fetched. It states:
+(`price_tick`), and the price series (`price_point`). It uses the PDF standard fonts only; nothing is loaded or fetched.
+It states:
 
 - the receipt number (`<blockchain>-<first 16 digits of the txid>-<first 8 digits of the wallet reference>`), the
   time of issue, and the status: `Confirmed`, or `Pending (not confirmed yet)` for a transaction in the mempool;
@@ -910,8 +911,8 @@ of the database only, read in one read-only snapshot: the transaction (`btc_tran
   `1w` and `1m`, a day for `1y` and `all`). Without such a price the receipt states no fiat value and says why; it never
   estimates one. A pending transaction, a confirmed one whose block time is not known yet, and a transaction on
   `BitcoinTestnet4` or `BitcoinRegtest` (no market value) get no fiat value either, each with its reason. The rate is
-  the stored price rounded half up to six significant digits but at least to cents (the price of BTC to cents), and fiat values are the amounts times exactly that rate, rounded half up to
-  cents;
+  the stored price rounded half up to six significant digits but at least to cents (the price of BTC to cents), and fiat
+  values are the amounts times exactly that rate, rounded half up to cents;
 - the chain transaction: its id, block, block hash, and confirmations.
 
 The transaction must be one of the chosen wallet's addresses on that blockchain: an address of one of the wallet's
@@ -1994,9 +1995,10 @@ Tables (other parts of the wallet, the fiat balance and the accounting, read the
 Documents of the merged history, behind the feature `businessReceipts` and the feature `dfxHistory` (section
 "Features"): while either is off, both routes answer 403 `WalletFeatureDisabled` before the session check. Both need a
 wallet session and are rendered in this process from the rows of this service's database only (`wallet_history_entry`,
-`price_tick`, `price_point`, and for a chain entry the rows of its chain receipt), each read in one read-only snapshot; nothing else is
-reached and nothing is written. They share the receipt budget of the chain receipt: 10 requests per wallet account and
-minute across the three receipt routes, then 429 `ReceiptRateLimited`. Answers carry `Cache-Control: no-store`.
+`price_tick`, `price_point`, and for a chain entry the rows of its chain receipt), each read in one read-only snapshot;
+nothing else is reached and nothing is written. They share the receipt budget of the chain receipt: 10 requests per
+wallet account and minute across the three receipt routes, then 429 `ReceiptRateLimited`. Answers carry `Cache-Control:
+no-store`.
 
 - `GET /v1/wallet/history/:id/receipt?currency=chf|eur|usd&language=de|en|fr|it`: the PDF receipt of the entry `:id`
   of `GET /v1/wallet/history`, `Content-Disposition: attachment; filename="receipt-<id>-<language>.pdf"`. Checks in
