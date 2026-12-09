@@ -12,9 +12,10 @@ export class PricePointDto {
   price: number;
 }
 
-// Public, no session. The answer is the same for every caller. `Last-Modified` is the time the sync service wrote the
-// series (a header every browser may read across origins), and the CDN may cache a fresh series for what is left of its
-// freshness limit; a stale one is answered with `no-cache`. Errors are sent with `Cache-Control: no-store`.
+// Public, no session. The answer is the same for every caller. `Last-Modified` is the write time of the newest point of
+// the series, a point filled from the source counting at its own time (a header every browser may read across origins),
+// and the CDN may cache a fresh series for what is left of its freshness limit; a stale one is answered with
+// `no-cache`. Errors are sent with `Cache-Control: no-store`.
 @ApiTags('prices')
 @Controller('wallet/prices')
 export class PriceHistoryController {
@@ -25,7 +26,7 @@ export class PriceHistoryController {
   @ApiQuery({ name: 'period', enum: PRICE_HISTORY_PERIODS })
   @ApiOkResponse({
     type: [PricePointDto],
-    description: `At most ${MAX_HISTORY_POINTS} points, oldest first. Last-Modified: when the series was synced.`,
+    description: `At most ${MAX_HISTORY_POINTS} points, oldest first. Last-Modified: write time of the newest point (a point filled from the source counts at its own time).`,
   })
   async btcHistory(
     @Query('currency') currency: unknown,

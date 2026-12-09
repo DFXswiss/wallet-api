@@ -1,4 +1,4 @@
-import { walletError } from '../common/wallet-error';
+import { WalletErrors } from '../common/wallet-error';
 import type { WalletEnvironment } from './environment';
 import { ENVIRONMENT_CONFIGS } from './environments';
 
@@ -6,13 +6,31 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `assetList`: `GET /v1/wallet/assets`, the central registry of networks and assets (README.md, "Assets").
 // - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
 //   transaction of the wallet (README.md, "GET transactions/:txid/receipt").
+// - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
+//   (`/v1/wallet/dfx-link`, `/v1/wallet/history`; README.md, "DFX history"), and its sync jobs.
 // - `fiatBalances`: `GET /v1/wallet/fiat`, the EUR and CHF balances of the linked DFX account, and the sync jobs that
 //   read them from the DFX API and derive their exchange rates (README.md, "Fiat balances").
+// - `hardwareWallets`: the request field `bip32Derivation` of `POST /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32
+//   derivation for a hardware wallet (README.md, "Hardware wallets"); while off, `true` answers 403
+//   `WalletFeatureDisabled` before the service's other checks (BitcoinSendService.prepare).
+// - `passwordWallet`: the wallet seed of a passkey without PRF, stored as device-made ciphertext under a personal
+//   password (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password[/begin]`, `seedProtection` of
+//   `POST /v1/wallet/register/finish`, and `passphrase` key slots of imported seeds; README.md, "Password wallet").
+// - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history`, the pre-computed total value
+//   of the account and its history, and the sync job that computes them (README.md, "Portfolio").
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
 // (WalletFeatureGuard). `GET /v1/wallet/config` answers every switch under `features`.
-export const WALLET_FEATURES = ['assetList', 'chainReceipts', 'fiatBalances'] as const;
+export const WALLET_FEATURES = [
+  'assetList',
+  'chainReceipts',
+  'dfxHistory',
+  'fiatBalances',
+  'hardwareWallets',
+  'passwordWallet',
+  'portfolioHistory',
+] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];
 
@@ -68,7 +86,7 @@ export class WalletFeatures {
   // Refuses a request of a feature that is off with 403 `WalletFeatureDisabled`.
   assertEnabled(feature: WalletFeature): void {
     if (!this.isEnabled(feature)) {
-      throw walletError(403, 'WalletFeatureDisabled');
+      throw WalletErrors.walletFeatureDisabled();
     }
   }
 

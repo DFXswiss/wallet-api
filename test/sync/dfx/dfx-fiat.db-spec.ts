@@ -1,20 +1,78 @@
 import { Pool } from 'pg';
 import { DataSource } from 'typeorm';
+import { parseX25519PublicKey, sealCredential } from '../../../src/dfx-history/credential-seal';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { FiatStore } from '../../../src/fiat/fiat.store';
+import { CredentialBox } from '../../../src/sync/dfx/credential-box';
 import { DfxApiError } from '../../../src/sync/dfx/dfx-fiat-client';
 import { FiatBalanceJobConfig, fiatBalanceJob, fiatRateJob } from '../../../src/sync/dfx/dfx-fiat-jobs';
 import type { FiatBalancesAnswer, FiatHistoryPage, FiatMovement } from '../../../src/sync/dfx/dfx-fiat-parsers';
-import { DfxFiatStore } from '../../../src/sync/dfx/dfx-fiat-store';
+import { DfxFiatStore, DueFiatAccount } from '../../../src/sync/dfx/dfx-fiat-store';
+import { DfxStore } from '../../../src/sync/dfx/dfx-store';
 import { fiatHoldings } from '../../../src/sync/dfx/fiat-portfolio-source';
 import { SyncDatabase } from '../../../src/sync/database';
 import type { TransactionalDb } from '../../../src/sync/prices/price-writer';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
+import { testKeys } from './fixtures';
 
 const A = '00000000-0000-4000-8000-0000000000d1';
 const B = '00000000-0000-4000-8000-0000000000d2';
 const C = '00000000-0000-4000-8000-0000000000d3';
+
+/** The DFX link credentials of A and B, as the DFX API issues them (the link of C is revoked). */
+const CRED_A = `dfxh_${'a'.repeat(43)}`;
+const CRED_B = `dfxh_${'b'.repeat(43)}`;
+
+const keys = testKeys();
+/** The sync service's key of the sealed link credentials. */
+const box = CredentialBox.fromEncoded(keys.privateKey, 'KEY');
+const recipient = parseX25519PublicKey(keys.publicKey, 'KEY');
+
+/** Stores an active DFX link as wallet-api does: the credential sealed to the sync service's key. */
+async function link(source: DataSource, account: string, credential: string, keyId = box.keyId): Promise<void> {
+  await source.query(
+    `INSERT INTO "dfx_link" ("wallet_account_id", "state", "credential", "key_id") VALUES ($1, 'active', $2, $3)
+     ON CONFLICT ("wallet_account_id") DO UPDATE SET "state" = 'active', "credential" = EXCLUDED."credential",
+       "key_id" = EXCLUDED."key_id"`,
+    [account, sealCredential(credential, account, recipient), keyId],
+  );
+}
+
+/** The due fiat account of a wallet account, as the job reads it. */
+async function dueAccount(store: DfxFiatStore, account: string): Promise<DueFiatAccount> {
+  const due = (await store.dueAccounts(0, 10)).find((item) => item.walletAccountId === account);
+  if (!due) {
+    throw new Error(`no due account ${account}`);
+  }
+  return due;
+}
+
+/** The DFX link of an account as the DFX link job reads it (src/sync/dfx/dfx-store.ts). */
+async function dueLink(source: DataSource, account: string) {
+  const [row] = await source.query(
+    `SELECT "credential", "key_id", "failures", "updated_at" FROM "dfx_link" WHERE "wallet_account_id" = $1`,
+    [account],
+  );
+  return {
+    walletAccountId: account,
+    credential: row.credential as Buffer,
+    keyId: row.key_id as string,
+    failures: Number(row.failures),
+    updatedAt: new Date(row.updated_at),
+  };
+}
+
+/** The rows of `fiat_sync_state`, `fiat_balance`, and `fiat_balance_movement` of an account. */
+async function fiatRows(source: DataSource, account: string): Promise<number[]> {
+  const counts: number[] = [];
+  for (const table of ['fiat_sync_state', 'fiat_balance', 'fiat_balance_movement']) {
+    const sql = `SELECT count(*)::int AS "n" FROM "${table}" WHERE "wallet_account_id" = $1`;
+    const [{ n }] = await source.query(sql, [account]);
+    counts.push(n);
+  }
+  return counts;
+}
 
 async function asRole(source: DataSource, role: string, sql: string): Promise<string> {
   const runner = source.createQueryRunner();
@@ -98,87 +156,32 @@ describe('fiat balances in the database', () => {
     await source.query(`DELETE FROM "price_quote"`);
     await source.query(`DELETE FROM "price_point"`);
     await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2), ($3)`, [A, B, C]);
-    await source.query(
-      `INSERT INTO "dfx_link" ("wallet_account_id", "credential", "state") VALUES ($1, 'cred-a', 'linked'),
-       ($2, 'cred-b', 'failing'), ($3, 'cred-c', 'revoked')`,
-      [A, B, C],
-    );
+    await link(source, A, CRED_A);
+    await link(source, B, CRED_B);
+    await source.query(`INSERT INTO "dfx_link" ("wallet_account_id", "state") VALUES ($1, 'revoked')`, [C]);
   });
 
-  it('lets wallet-api write the credential but never read it, and the sync service read but never write it', async () => {
-    const denied = 'permission denied';
-    // wallet-api: link, renew, unlink, and read the columns that are no secret.
-    const fresh = '00000000-0000-4000-8000-0000000000ef';
-    await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [fresh]);
-    expect(
-      await asRole(
-        source,
-        API_ROLE,
-        `INSERT INTO "dfx_link" ("wallet_account_id", "credential") VALUES ('${fresh}', 'x')`,
-      ),
-    ).toBe('ok');
-    expect(
-      await asRole(
-        source,
-        API_ROLE,
-        `INSERT INTO "dfx_link" ("wallet_account_id", "credential") VALUES ('${A}', 'renewed')
-         ON CONFLICT ("wallet_account_id") DO UPDATE SET "credential" = EXCLUDED."credential", "state" = 'linked'`,
-      ),
-      // An upsert reads the credential through EXCLUDED, so it is refused: a renewal is a plain UPDATE.
-    ).toContain(denied);
-    expect(
-      await asRole(source, API_ROLE, `UPDATE "dfx_link" SET "credential" = 'y' WHERE "wallet_account_id" = '${A}'`),
-    ).toBe('ok');
-    expect(await asRole(source, API_ROLE, `DELETE FROM "dfx_link" WHERE "wallet_account_id" = '${A}'`)).toBe('ok');
-    expect(await asRole(source, API_ROLE, `SELECT "wallet_account_id", "state", "linked_at" FROM "dfx_link"`)).toBe(
-      'ok',
-    );
-    // ... but never the credential: not selected, not with *, not returned, not in a condition.
-    for (const sql of [
-      `SELECT "credential" FROM "dfx_link"`,
-      `SELECT * FROM "dfx_link"`,
-      `SELECT count(*) FROM "dfx_link" WHERE "credential" = 'cred-a'`,
-      `UPDATE "dfx_link" SET "state" = 'linked' WHERE "wallet_account_id" = '${A}' RETURNING "credential"`,
-      `DELETE FROM "dfx_link" WHERE "wallet_account_id" = '${A}' RETURNING *`,
-    ]) {
-      expect(await asRole(source, API_ROLE, sql)).toContain(denied);
-    }
-    // The sync service reads it, and writes nothing of the link.
-    expect(await asRole(source, SYNC_ROLE, `SELECT "credential" FROM "dfx_link"`)).toBe('ok');
-    expect(await asRole(source, SYNC_ROLE, `UPDATE "dfx_link" SET "credential" = 'z'`)).toContain(denied);
-    expect(await asRole(source, SYNC_ROLE, `DELETE FROM "dfx_link"`)).toContain(denied);
-    expect(
-      await asRole(
-        source,
-        SYNC_ROLE,
-        `INSERT INTO "dfx_link" ("wallet_account_id", "credential") VALUES ('${fresh}', 'x')`,
-      ),
-    ).toContain(denied);
-
+  it('reads the route under the API role and locks the link under the sync role', async () => {
     // The route's reads need nothing more than the API role has.
     const runner = source.createQueryRunner();
     await runner.startTransaction();
     try {
       await runner.query(`SET LOCAL ROLE "${API_ROLE}"`);
       const store = new FiatStore(runner);
-      expect(await store.account(B)).toEqual({ link: { state: 'failing', syncedAt: null }, balances: [] });
+      expect(await store.account(B)).toEqual({ link: { state: 'active', syncedAt: null }, balances: [] });
       expect(await store.movements(B)).toEqual([]);
       expect(await store.syncState(B)).toEqual({ lastSyncAt: null, lastAttemptAt: null, lastError: null });
     } finally {
       await runner.rollbackTransaction();
       await runner.release();
     }
+    // The fiat sync locks the link as the DFX link job does; the sync role's column grants of `dfx_link` allow it.
+    expect(
+      await asRole(source, SYNC_ROLE, `SELECT 1 FROM "dfx_link" WHERE "wallet_account_id" = '${A}' FOR UPDATE`),
+    ).toBe('ok');
   });
 
-  it('lets wallet-api keep the link and read the fiat rows, and only the sync service write them', async () => {
-    const link = `INSERT INTO "dfx_link" ("wallet_account_id", "credential") VALUES ('${A}', 'x')`;
-    expect(await asRole(source, API_ROLE, `DELETE FROM "dfx_link"`)).toBe('ok');
-    expect(await asRole(source, API_ROLE, link.replace(A, '00000000-0000-4000-8000-0000000000ff'))).toContain(
-      'foreign key',
-    );
-    expect(await asRole(source, API_ROLE, `UPDATE "dfx_link" SET "state" = 'revoked'`)).toBe('ok');
-    expect(await asRole(source, SYNC_ROLE, `SELECT "credential" FROM "dfx_link"`)).toBe('ok');
-    expect(await asRole(source, SYNC_ROLE, `UPDATE "dfx_link" SET "state" = 'failing'`)).toContain('permission denied');
+  it('lets wallet-api read the fiat rows, and only the sync service write them', async () => {
     const state = `INSERT INTO "fiat_sync_state" ("wallet_account_id", "attempted_at") VALUES ('${A}', now())`;
     const balance = `INSERT INTO "fiat_balance" VALUES ('${A}', 'EUR', 1, 0, 0, now(), now())`;
     const movement = `INSERT INTO "fiat_balance_movement" VALUES ('${A}', 'm', 'DepositCredited', 'EUR', 1, 1, 0, NULL,
@@ -201,7 +204,7 @@ describe('fiat balances in the database', () => {
 
   it('syncs every linked account with its own credential, reads the history page by page, and stores it once', async () => {
     const api = fakeApi({
-      'cred-a': {
+      [CRED_A]: {
         balances: balances([10_000n, 2_000n, 500n], [5_000n, 0n, 0n]),
         movements: [
           mv('d1', 'DepositCredited', '2026-12-01T10:00:00Z', 15_000n, 0n),
@@ -210,18 +213,18 @@ describe('fiat balances in the database', () => {
           mv('c1', 'DepositCredited', '2026-12-04T10:00:00Z', 5_000n, 0n, { currency: 'CHF', transactionUid: 'T1' }),
         ],
       },
-      'cred-b': { balances: balances([0n, 0n, 0n]), movements: [] },
+      [CRED_B]: { balances: balances([0n, 0n, 0n]), movements: [] },
     });
     const log = new MemoryLogger();
-    const job = fiatBalanceJob(db, api, CONFIG, jest.fn(), log, () => t('2026-12-07T10:05:00Z'));
+    const job = fiatBalanceJob(db, api, box, CONFIG, jest.fn(), log, () => t('2026-12-07T10:05:00Z'));
     await job.run();
     // The revoked link is not read.
-    expect(api.balances.mock.calls.map(([credential]) => credential).sort()).toEqual(['cred-a', 'cred-b']);
+    expect(api.balances.mock.calls.map(([credential]) => credential).sort()).toEqual([CRED_A, CRED_B]);
     // EUR: full pages of two from the start, each next one from the newest time of the page before, until a short
     // page; CHF one short page.
     expect(
       api.history.mock.calls
-        .filter(([credential]) => credential === 'cred-a')
+        .filter(([credential]) => credential === CRED_A)
         .map(([, currency, from]) => [currency, from.toISOString()]),
     ).toEqual([
       ['EUR', '1970-01-01T00:00:00.000Z'],
@@ -248,7 +251,7 @@ describe('fiat balances in the database', () => {
     // The endpoint reads the account and its movements.
     const store = new FiatStore(source);
     const account = await store.account(A);
-    expect(account.link).toEqual({ state: 'linked', syncedAt: t('2026-12-07T10:05:00Z') });
+    expect(account.link).toEqual({ state: 'active', syncedAt: t('2026-12-07T10:05:00Z') });
     expect(account.balances.find((row) => row.currency === 'EUR')).toMatchObject({
       available: '100.00',
       reserved: '20.00',
@@ -267,7 +270,7 @@ describe('fiat balances in the database', () => {
     await job.run();
     expect(
       api.history.mock.calls
-        .filter(([credential]) => credential === 'cred-a')
+        .filter(([credential]) => credential === CRED_A)
         .map(([, currency, from]) => [currency, from.toISOString()]),
     ).toEqual([
       ['EUR', '2026-12-03T10:00:00.000Z'],
@@ -277,7 +280,7 @@ describe('fiat balances in the database', () => {
     expect(log.entries).toEqual([]);
   });
 
-  it('syncs an account as the sync role, and stores nothing for a link deleted while it is stored', async () => {
+  it('syncs an account as the sync role, and stores nothing for a link that ended or was linked again', async () => {
     // The database role of the sync service in production, not the owner of the tables.
     const roleDb = SyncDatabase.connect(
       testDatabaseUrl(),
@@ -287,15 +290,15 @@ describe('fiat balances in the database', () => {
     try {
       expect(await roleDb.query(`SELECT current_user AS "role"`)).toEqual([{ role: SYNC_ROLE }]);
       const api = fakeApi({
-        'cred-a': {
+        [CRED_A]: {
           balances: balances([10_000n, 0n, 0n], [700n, 0n, 0n]),
           movements: [mv('d1', 'DepositCredited', '2026-12-01T10:00:00Z', 10_000n, 0n)],
         },
-        'cred-b': { balances: balances([0n, 0n, 0n]), movements: [] },
+        [CRED_B]: { balances: balances([0n, 0n, 0n]), movements: [] },
       });
       const now = t('2026-12-07T10:05:00Z');
       const log = new MemoryLogger();
-      await fiatBalanceJob(roleDb, api, CONFIG, jest.fn(), log, () => now).run();
+      await fiatBalanceJob(roleDb, api, box, CONFIG, jest.fn(), log, () => now).run();
       expect(log.entries).toEqual([]);
       expect(
         await source.query(`SELECT "wallet_account_id", "synced_at", "error" FROM "fiat_sync_state" ORDER BY 1`),
@@ -316,60 +319,58 @@ describe('fiat balances in the database', () => {
 
       // A failure is recorded under the sync role as well.
       const store = new DfxFiatStore(roleDb);
-      await store.recordFailure(B, 'http-500', now);
+      await store.recordFailure(await dueAccount(store, B), 'http-500', now);
       expect(await source.query(`SELECT "error" FROM "fiat_sync_state" WHERE "wallet_account_id" = $1`, [B])).toEqual([
         { error: 'http-500' },
       ]);
 
-      // The link is deleted after the check and before the rows are written: the foreign keys refuse them, and the
-      // sync answers false instead of failing.
-      const racing: TransactionalDb = {
-        query: (sql, params) => roleDb.query(sql, params),
-        transaction: (work) =>
-          roleDb.transaction(async (tx) => {
-            let checked = false;
-            return work({
-              query: async (sql, params) => {
-                const rows = await tx.query(sql, params);
-                if (!checked) {
-                  checked = true;
-                  await source.query(`DELETE FROM "dfx_link" WHERE "wallet_account_id" = $1`, [A]);
-                }
-                return rows as never;
-              },
-            });
-          }),
-      };
-      expect(
-        await new DfxFiatStore(racing).save(
-          A,
-          balances([1n, 0n, 0n]),
-          [mv('d2', 'DepositCredited', '2026-12-02T10:00:00Z', 1n, 0n)],
-          now,
-        ),
-      ).toBe(false);
-      for (const table of ['fiat_sync_state', 'fiat_balance', 'fiat_balance_movement']) {
-        expect(
-          await source.query(`SELECT count(*)::int AS "n" FROM "${table}" WHERE "wallet_account_id" = $1`, [A]),
-        ).toEqual([{ n: 0 }]);
-      }
-      await store.recordFailure(A, 'http-500', now);
-      expect(
-        await source.query(`SELECT count(*)::int AS "n" FROM "fiat_sync_state" WHERE "wallet_account_id" = $1`, [A]),
-      ).toEqual([{ n: 0 }]);
+      // The DFX link job ends the link of A (after an unlink or a refused credential) under the sync role: it deletes
+      // the fiat rows with the credential.
+      const a = await dueAccount(store, A);
+      expect(await new DfxStore(roleDb).end(await dueLink(source, A), 'active', 'revoked', null)).toBe(true);
+      expect(await fiatRows(source, A)).toEqual([0, 0, 0]);
+      expect(await new FiatStore(source).account(A)).toEqual({
+        link: { state: 'revoked', syncedAt: null },
+        balances: [],
+      });
+      // A sync that read the ended credential stores nothing and records nothing, also once the account linked again
+      // with another credential (possibly of another DFX account).
+      const movement = [mv('d2', 'DepositCredited', '2026-12-02T10:00:00Z', 1n, 0n)];
+      expect(await store.save(a, balances([1n, 0n, 0n]), movement, now)).toBe(false);
+      await link(source, A, CRED_B);
+      expect(await store.save(a, balances([1n, 0n, 0n]), movement, now)).toBe(false);
+      await store.recordFailure(a, 'http-500', now);
+      expect(await fiatRows(source, A)).toEqual([0, 0, 0]);
     } finally {
       await roleDb.close();
     }
   });
 
+  it('sends no credential that does not open with the key, and records it as unreadable', async () => {
+    // B's credential carries the id of another key; A's carries this key's id but was sealed for another account.
+    await link(source, B, CRED_B, 'ffffffffffffffff');
+    const sealed = sealCredential(CRED_A, B, recipient);
+    await source.query(`UPDATE "dfx_link" SET "credential" = $2 WHERE "wallet_account_id" = $1`, [A, sealed]);
+    const api = fakeApi({});
+    // Not an outage of the DFX API: the run does not fail.
+    await fiatBalanceJob(db, api, box, CONFIG, jest.fn(), new MemoryLogger(), () => t('2026-12-07T10:05:00Z')).run();
+    expect(api.balances).not.toHaveBeenCalled();
+    expect(await source.query(`SELECT "wallet_account_id", "error" FROM "fiat_sync_state" ORDER BY 1`)).toEqual([
+      { wallet_account_id: A, error: 'credential-unreadable' },
+      { wallet_account_id: B, error: 'credential-unreadable' },
+    ]);
+  });
+
   it('records no failure for a link deleted while it is written', async () => {
-    // A concurrent transaction deletes the link of B and holds the row until it commits: the failure sees the link,
-    // its foreign key waits for the row, then refuses it once the delete commits; nothing is recorded and nothing fails.
+    // A concurrent transaction deletes the link of B (with its wallet account) and holds the row until it commits: the
+    // failure sees the link, its foreign key waits for the row, then refuses it once the delete commits; nothing is
+    // recorded and nothing fails.
+    const b = await dueAccount(new DfxFiatStore(db), B);
     const deleter = source.createQueryRunner();
     await deleter.startTransaction();
     try {
       await deleter.query(`DELETE FROM "dfx_link" WHERE "wallet_account_id" = $1`, [B]);
-      const failure = new DfxFiatStore(db).recordFailure(B, 'http-500', t('2026-12-07T10:05:00Z'));
+      const failure = new DfxFiatStore(db).recordFailure(b, 'http-500', t('2026-12-07T10:05:00Z'));
       for (let attempt = 0; attempt < 100; attempt++) {
         const [{ n }] = await source.query(
           `SELECT count(*)::int AS "n" FROM pg_stat_activity
@@ -396,6 +397,7 @@ describe('fiat balances in the database', () => {
   it('passes on every other database error of a sync or a failure', async () => {
     const boom = Object.assign(new Error('connection lost'), { code: '08006' });
     const otherKey = Object.assign(new Error('other key'), { code: '23503', constraint: 'FK_other' });
+    const account: DueFiatAccount = { walletAccountId: A, credential: Buffer.from('sealed'), keyId: box.keyId };
     for (const error of [boom, otherKey]) {
       const failing: TransactionalDb = {
         query: async () => {
@@ -406,8 +408,8 @@ describe('fiat balances in the database', () => {
         },
       };
       const store = new DfxFiatStore(failing);
-      await expect(store.save(A, balances([1n, 0n, 0n]), [], t('2026-12-07T10:05:00Z'))).rejects.toBe(error);
-      await expect(store.recordFailure(A, 'http-500', t('2026-12-07T10:05:00Z'))).rejects.toBe(error);
+      await expect(store.save(account, balances([1n, 0n, 0n]), [], t('2026-12-07T10:05:00Z'))).rejects.toBe(error);
+      await expect(store.recordFailure(account, 'http-500', t('2026-12-07T10:05:00Z'))).rejects.toBe(error);
     }
   });
 
@@ -415,7 +417,7 @@ describe('fiat balances in the database', () => {
     // 150.00 deposited; 50.00 reserved for a buy (value unchanged); 30.00 of it settled (leaves the fiat balance, the
     // crypto arrives on chain); 20.00 released. Pending sale proceeds of 5.00 are not counted.
     const api = fakeApi({
-      'cred-a': {
+      [CRED_A]: {
         balances: balances([12_000n, 0n, 500n]),
         movements: [
           mv('d1', 'DepositCredited', '2026-12-01T10:00:00Z', 15_000n, 0n),
@@ -426,7 +428,7 @@ describe('fiat balances in the database', () => {
       },
     });
     const now = t('2026-12-07T10:05:00Z');
-    await fiatBalanceJob(db, api, CONFIG, jest.fn(), new MemoryLogger(), () => now).run();
+    await fiatBalanceJob(db, api, box, CONFIG, jest.fn(), new MemoryLogger(), () => now).run();
     const holdings = await fiatHoldings(db, A, now.getTime() + 1000);
     expect(holdings).toEqual([
       {
@@ -459,13 +461,13 @@ describe('fiat balances in the database', () => {
 
   it('opens the ledger with what the stored movements do not explain', async () => {
     const api = fakeApi({
-      'cred-a': {
+      [CRED_A]: {
         balances: balances([10_000n, 0n, 0n], [700n, 0n, 0n]),
         movements: [mv('d2', 'DepositCredited', '2026-12-05T10:00:00Z', 4_000n, 0n)],
       },
     });
     const now = t('2026-12-07T10:05:00Z');
-    await fiatBalanceJob(db, api, CONFIG, jest.fn(), new MemoryLogger(), () => now).run();
+    await fiatBalanceJob(db, api, box, CONFIG, jest.fn(), new MemoryLogger(), () => now).run();
     const [eur, chf] = await fiatHoldings(db, A, now.getTime());
     expect(eur.data?.ledger).toEqual([
       { time: Date.parse('2026-12-05T10:00:00Z') / 1000, amount: 6_000n },
@@ -479,13 +481,13 @@ describe('fiat balances in the database', () => {
     // 18 integer digits and two decimals, the bound of the stored amounts (MAX_FIAT_CENTS), beyond a 64-bit integer.
     const max = 10n ** 20n - 1n;
     const api = fakeApi({
-      'cred-a': {
+      [CRED_A]: {
         balances: balances([max, 0n, 0n]),
         movements: [mv('big', 'DepositCredited', '2026-12-05T10:00:00Z', max, 0n)],
       },
     });
     const now = t('2026-12-07T10:05:00Z');
-    await fiatBalanceJob(db, api, CONFIG, jest.fn(), new MemoryLogger(), () => now).run();
+    await fiatBalanceJob(db, api, box, CONFIG, jest.fn(), new MemoryLogger(), () => now).run();
     const [eur] = await fiatHoldings(db, A, now.getTime());
     expect(eur.data).toEqual({
       balance: max,
@@ -495,7 +497,7 @@ describe('fiat balances in the database', () => {
   });
 
   it('has no holding without a link or with a revoked one, and unknown holdings before the first sync', async () => {
-    expect(await new FiatStore(source).account(A)).toEqual({ link: { state: 'linked', syncedAt: null }, balances: [] });
+    expect(await new FiatStore(source).account(A)).toEqual({ link: { state: 'active', syncedAt: null }, balances: [] });
     expect(await fiatHoldings(db, C, Date.now())).toEqual([]);
     expect(await fiatHoldings(db, '00000000-0000-4000-8000-0000000000ee', Date.now())).toEqual([]);
     expect((await fiatHoldings(db, A, Date.now())).map((holding) => [holding.assetId, holding.data])).toEqual([
@@ -507,9 +509,9 @@ describe('fiat balances in the database', () => {
   it('records a failure per account, keeps its last sync, and fails the run only when the source is down', async () => {
     const store = new DfxFiatStore(db);
     const now = t('2026-12-07T10:05:00Z');
-    const okApi = fakeApi({ 'cred-a': { balances: balances([100n, 0n, 0n]), movements: [] } });
-    // cred-b is refused (unauthorized): recorded, but the run does not fail for it.
-    await fiatBalanceJob(db, okApi, CONFIG, jest.fn(), new MemoryLogger(), () => now).run();
+    const okApi = fakeApi({ [CRED_A]: { balances: balances([100n, 0n, 0n]), movements: [] } });
+    // B's credential is refused (unauthorized): recorded, but the run does not fail for it.
+    await fiatBalanceJob(db, okApi, box, CONFIG, jest.fn(), new MemoryLogger(), () => now).run();
     expect(
       await source.query(`SELECT "wallet_account_id", "synced_at", "error" FROM "fiat_sync_state" ORDER BY 1`),
     ).toEqual([
@@ -528,7 +530,7 @@ describe('fiat balances in the database', () => {
       history: jest.fn(),
     };
     await expect(
-      fiatBalanceJob(db, down, CONFIG, jest.fn(), new MemoryLogger(), () => t('2026-12-07T10:06:00Z')).run(),
+      fiatBalanceJob(db, down, box, CONFIG, jest.fn(), new MemoryLogger(), () => t('2026-12-07T10:06:00Z')).run(),
     ).rejects.toThrow('fiat balances not synced (http-503)');
     expect(
       await source.query(`SELECT "synced_at", "error" FROM "fiat_sync_state" WHERE "wallet_account_id" = $1`, [A]),
@@ -541,16 +543,18 @@ describe('fiat balances in the database', () => {
       }),
       history: jest.fn(),
     };
-    await expect(fiatBalanceJob(db, broken, CONFIG, jest.fn(), new MemoryLogger()).run()).rejects.toThrow('boom');
+    await expect(fiatBalanceJob(db, broken, box, CONFIG, jest.fn(), new MemoryLogger()).run()).rejects.toThrow('boom');
 
     // A failure of an account whose link is gone records nothing.
-    await store.recordFailure('00000000-0000-4000-8000-0000000000ee', 'http-500', now);
+    const gone = { walletAccountId: '00000000-0000-4000-8000-0000000000ee', credential: Buffer.from('x'), keyId: 'x' };
+    await store.recordFailure(gone, 'http-500', now);
     expect(await source.query(`SELECT count(*)::int AS "n" FROM "fiat_sync_state"`)).toEqual([{ n: 2 }]);
   });
 
   it('waits for the interval, stops on a history that cannot move on, and stores nothing for a link removed meanwhile', async () => {
     const store = new DfxFiatStore(db);
-    await store.recordFailure(A, 'http-500', t('2026-12-01T00:00:00Z'));
+    const a = await dueAccount(store, A);
+    await store.recordFailure(a, 'http-500', t('2026-12-01T00:00:00Z'));
     const month = 31 * 24 * 3600 * 1000;
     expect((await store.dueAccounts(month * 1000, 10)).map((account) => account.walletAccountId)).toEqual([B]);
     expect((await store.dueAccounts(0, 10)).map((account) => account.walletAccountId)).toEqual([B, A]);
@@ -558,19 +562,19 @@ describe('fiat balances in the database', () => {
 
     const same = '2026-12-01T10:00:00Z';
     const stuck = fakeApi({
-      'cred-a': {
+      [CRED_A]: {
         balances: balances([0n, 0n, 0n]),
         movements: [mv('a', 'DepositCredited', same, 1n, 0n), mv('b', 'DepositCredited', same, 1n, 0n)],
       },
-      'cred-b': { balances: balances([0n, 0n, 0n]), movements: [] },
+      [CRED_B]: { balances: balances([0n, 0n, 0n]), movements: [] },
     });
     // The first page holds two entries of one time; the next page starts there and holds the same two again.
     stuck.history.mockImplementation(async (credential, currency) =>
-      credential === 'cred-a' && currency === 'EUR'
+      credential === CRED_A && currency === 'EUR'
         ? { movements: [], entries: 2, newest: t(same) }
         : { movements: [], entries: 0, newest: null },
     );
-    await fiatBalanceJob(db, stuck, CONFIG, jest.fn(), new MemoryLogger()).run();
+    await fiatBalanceJob(db, stuck, box, CONFIG, jest.fn(), new MemoryLogger()).run();
     expect(await source.query(`SELECT "wallet_account_id", "error" FROM "fiat_sync_state" ORDER BY 1`)).toEqual([
       { wallet_account_id: A, error: 'history-stuck' },
       { wallet_account_id: B, error: null },
@@ -578,7 +582,7 @@ describe('fiat balances in the database', () => {
 
     // A full page without a time cannot move on either; with every account failing so, the run fails.
     stuck.history.mockImplementation(async () => ({ movements: [], entries: 2, newest: null }));
-    await expect(fiatBalanceJob(db, stuck, CONFIG, jest.fn(), new MemoryLogger()).run()).rejects.toThrow(
+    await expect(fiatBalanceJob(db, stuck, box, CONFIG, jest.fn(), new MemoryLogger()).run()).rejects.toThrow(
       'fiat balances not synced (history-stuck)',
     );
 
@@ -591,30 +595,32 @@ describe('fiat balances in the database', () => {
         : { movements: [], entries: 0, newest: null };
     });
     stuck.history.mockClear();
-    await fiatBalanceJob(db, stuck, { ...CONFIG, maxHistoryPages: 2 }, jest.fn(), new MemoryLogger()).run();
+    await fiatBalanceJob(db, stuck, box, { ...CONFIG, maxHistoryPages: 2 }, jest.fn(), new MemoryLogger()).run();
     expect(
-      stuck.history.mock.calls.filter(([credential, currency]) => credential === 'cred-a' && currency === 'EUR'),
+      stuck.history.mock.calls.filter(([credential, currency]) => credential === CRED_A && currency === 'EUR'),
     ).toHaveLength(2);
     expect(await source.query(`SELECT "error" FROM "fiat_sync_state" WHERE "wallet_account_id" = $1`, [A])).toEqual([
       { error: null },
     ]);
 
-    await source.query(`DELETE FROM "dfx_link" WHERE "wallet_account_id" = $1`, [A]);
-    expect(await store.save(A, balances([1n, 0n, 0n]), [], new Date())).toBe(false);
+    // The user unlinked meanwhile (wallet-api sets `revoking`): nothing is stored with the credential read before.
+    await source.query(`UPDATE "dfx_link" SET "state" = 'revoking' WHERE "wallet_account_id" = $1`, [A]);
+    expect(await store.save(a, balances([1n, 0n, 0n]), [], new Date())).toBe(false);
     expect(
-      await source.query(`SELECT count(*)::int AS "n" FROM "fiat_balance" WHERE "wallet_account_id" = $1`, [A]),
-    ).toEqual([{ n: 0 }]);
+      await source.query(`SELECT "available"::text FROM "fiat_balance" WHERE "wallet_account_id" = $1 ORDER BY 1`, [A]),
+    ).toEqual([{ available: '0.00' }, { available: '0.00' }]);
   });
 
-  it('deletes the synced rows with the link', async () => {
+  it('deletes the synced rows with the link row (with its wallet account)', async () => {
     const api = fakeApi({
-      'cred-a': {
+      [CRED_A]: {
         balances: balances([100n, 0n, 0n]),
         movements: [mv('d', 'DepositCredited', '2026-12-01T00:00:00Z', 100n, 0n)],
       },
-      'cred-b': { balances: balances([0n, 0n, 0n]), movements: [] },
+      [CRED_B]: { balances: balances([0n, 0n, 0n]), movements: [] },
     });
-    await fiatBalanceJob(db, api, CONFIG, jest.fn(), new MemoryLogger()).run();
+    await fiatBalanceJob(db, api, box, CONFIG, jest.fn(), new MemoryLogger()).run();
+    expect(await fiatRows(source, A)).toEqual([1, 2, 1]);
     await source.query(`DELETE FROM "dfx_link" WHERE "wallet_account_id" = $1`, [A]);
     for (const table of ['fiat_sync_state', 'fiat_balance', 'fiat_balance_movement']) {
       expect(
@@ -753,14 +759,14 @@ describe('fiat balances in the database', () => {
     ]);
   });
 
-  it('migrates down and up again', async () => {
-    while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'DfxLink%'`)).length > 0) {
+  it('migrates down and up again, leaving the DFX link of the DFX history in place', async () => {
+    while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'FiatBalance%'`)).length > 0) {
       await source.undoLastMigration();
     }
     expect(
-      await source.query(`SELECT to_regclass('dfx_link') AS l, to_regclass('fiat_balance') AS b, to_regclass('fiat_sync_state') AS s,
-        to_regclass('fiat_balance_movement') AS m`),
-    ).toEqual([{ l: null, b: null, s: null, m: null }]);
+      await source.query(`SELECT to_regclass('dfx_link')::text AS l, to_regclass('fiat_balance') AS b,
+        to_regclass('fiat_sync_state') AS s, to_regclass('fiat_balance_movement') AS m`),
+    ).toEqual([{ l: 'dfx_link', b: null, s: null, m: null }]);
     await source.runMigrations();
     expect(await asRole(source, API_ROLE, 'SELECT * FROM "fiat_balance"')).toBe('ok');
   });

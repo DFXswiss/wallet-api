@@ -19,8 +19,10 @@ const migrations = [
   'src/migrations/1798730000000-EncryptedSecret.ts',
   'src/migrations/1798740000000-WalletSession.ts',
   'src/migrations/1798741200000-AssetRegistry.ts',
-  'src/migrations/1798755000000-DfxLink.ts',
-  'src/migrations/1798760000000-FiatBalance.ts',
+  'src/migrations/1798800000000-PortfolioHistory.ts',
+  'src/migrations/1798810000000-PasswordWallet.ts',
+  'src/migrations/1798950000000-DfxHistory.ts',
+  'src/migrations/1799100000000-FiatBalance.ts',
 ];
 const files = [
   ...migrations,
@@ -89,6 +91,10 @@ describe('wallet schema safety', () => {
       'wallet_network',
       'wallet_asset',
       'wallet_registry_state',
+      'portfolio_account',
+      'portfolio_holding',
+      'portfolio_point',
+      'portfolio_total_point',
       'dfx_link',
       'fiat_sync_state',
       'fiat_balance',

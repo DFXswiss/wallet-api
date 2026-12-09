@@ -24,8 +24,26 @@ class WalletFeaturesDto {
   })
   chainReceipts: boolean;
 
+  @ApiProperty({
+    description: 'DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history)',
+    example: false,
+  })
+  dfxHistory: boolean;
+
   @ApiProperty({ description: 'EUR and CHF balances of the linked DFX account (GET /v1/wallet/fiat)', example: false })
   fiatBalances: boolean;
+
+  @ApiProperty({ description: 'BIP-32 derivation for a hardware wallet (bip32Derivation of prepare)', example: false })
+  hardwareWallets: boolean;
+
+  @ApiProperty({ description: 'Wallet seed of a passkey without PRF under a personal password', example: false })
+  passwordWallet: boolean;
+
+  @ApiProperty({
+    description: 'Pre-computed portfolio value and its history (GET /v1/wallet/portfolio[/history])',
+    example: false,
+  })
+  portfolioHistory: boolean;
 }
 
 export type WalletConfigAnswer = WalletConfigResponse & { features: Record<WalletFeature, boolean> };

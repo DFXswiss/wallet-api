@@ -15,9 +15,13 @@ export type StoredFiatMovement = {
 export type FiatEntryType = 'FiatDeposit' | 'FiatBuy' | 'FiatSell' | 'FiatPayout';
 
 /**
- * One entry for the merged DFX history made of fiat balance movements: the fields of the history's `Entry`, plus
- * `type`, which names the fiat entry, and `movementIds`, the movements it is made of. The merged history and its routes
- * are not in this repository yet; nothing calls this module until they come.
+ * One entry for the merged DFX history made of fiat balance movements: the list fields of the history's entry
+ * (`HistoryEntry` of src/dfx-history/history-entry.ts), plus `type`, which names the fiat entry, and `movementIds`, the
+ * movements it is made of. It does not fit `wallet_history_entry` as it is: its id `fiat:<key>` (the table takes
+ * `<letter>-<id>` of `[A-Za-z0-9_-]`), the kind `payout`, the fields `type` and `movementIds`, no detail, and a
+ * `dfxReference` that may be an order id (README.md, "Fiat balances"). The merged history
+ * (src/sync/dfx/history-matcher.ts) does not take these entries in yet; the change that connects them maps these, and
+ * nothing calls this module until then.
  */
 export type FiatHistoryEntry = {
   id: string;

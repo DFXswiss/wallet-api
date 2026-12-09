@@ -1,5 +1,6 @@
 import type { FiatCurrency } from '../../fiat/fiat-model';
 import { SYNC_USER_AGENT, discard } from '../prices/http-json';
+import { DFX_CREDENTIAL_HEADER } from './dfx-client';
 import { FiatBalancesAnswer, FiatHistoryPage, parseFiatBalances, parseFiatHistory } from './dfx-fiat-parsers';
 
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
@@ -10,7 +11,8 @@ export const DFX_MAX_ANSWER_BYTES = 1024 * 1024;
 /**
  * A failure of a DFX API request with a short code for `fiat_sync_state.error`: `unauthorized` (401 or 403: the
  * credential was refused), `http-<status>`, `no-json`, `too-large`, `malformed`, or `unreachable` (no answer, a
- * timeout, or a redirect). The message never holds the credential or an answer body.
+ * timeout, or a redirect); the job adds `history-stuck` and `credential-unreadable`. The message never holds the
+ * credential or an answer body.
  */
 export class DfxApiError extends Error {
   constructor(readonly code: string) {
@@ -19,8 +21,9 @@ export class DfxApiError extends Error {
 }
 
 /**
- * The client of the DFX API endpoints of the fiat balances, read with the account's read-only credential. Only the sync
- * service holds it (docs/architecture-rule.md): GET requests, no redirect, a time and a size limit.
+ * The client of the DFX API endpoints of the fiat balances, read with the read-only credential of the account's DFX
+ * link, sent in the header `DFX-HISTORY-TOKEN` as the DFX link job sends it (src/sync/dfx/dfx-client.ts). Only the
+ * sync service opens that credential (docs/architecture-rule.md): GET requests, no redirect, a time and a size limit.
  */
 export class DfxFiatClient {
   constructor(
@@ -53,7 +56,7 @@ export class DfxFiatClient {
     try {
       response = await this.fetchImpl(url.toString(), {
         method: 'GET',
-        headers: { accept: 'application/json', authorization: `Bearer ${credential}`, 'user-agent': SYNC_USER_AGENT },
+        headers: { accept: 'application/json', 'user-agent': SYNC_USER_AGENT, [DFX_CREDENTIAL_HEADER]: credential },
         redirect: 'error',
         signal: AbortSignal.timeout(this.timeoutMs),
       });

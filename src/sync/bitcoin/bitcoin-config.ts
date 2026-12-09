@@ -76,12 +76,10 @@ export function parseElectrumUrl(raw: string | undefined, name: string): Electru
 }
 
 /**
- * Reads the Bitcoin part of the sync configuration. `SYNC_BITCOIN_BLOCKCHAINS` lists the blockchains to sync
- * (comma-separated, empty: none); each needs only its Electrum endpoint (romanz/electrs). The sync service has no RPC
- * access to Bitcoin Core: electrs passes fees, verbose transactions, and broadcasts on to its node. Nothing has a
- * default host.
+ * The blockchains the sync service of the environment syncs: `SYNC_BITCOIN_BLOCKCHAINS` (comma-separated, empty:
+ * none), each named once and allowed in the environment (on `prd` only `Bitcoin`).
  */
-export function readBitcoinSyncConfig(env: Env, environment: WalletEnvironment): BitcoinSyncConfig {
+export function syncedBitcoinBlockchains(env: Env, environment: WalletEnvironment): string[] {
   const names = (env.SYNC_BITCOIN_BLOCKCHAINS ?? '')
     .split(',')
     .map((name) => name.trim())
@@ -89,10 +87,22 @@ export function readBitcoinSyncConfig(env: Env, environment: WalletEnvironment):
   if (new Set(names).size !== names.length) {
     throw new Error('SYNC_BITCOIN_BLOCKCHAINS names a blockchain twice');
   }
-  const chains = names.map((blockchain) => {
+  for (const blockchain of names) {
     if (!ALLOWED[environment].includes(blockchain)) {
       throw new Error(`SYNC_BITCOIN_BLOCKCHAINS: ${blockchain} is not synced when ENVIRONMENT is ${environment}`);
     }
+  }
+  return names;
+}
+
+/**
+ * Reads the Bitcoin part of the sync configuration. `SYNC_BITCOIN_BLOCKCHAINS` lists the blockchains to sync
+ * (`syncedBitcoinBlockchains`); each needs only its Electrum endpoint (romanz/electrs). The sync service has no RPC
+ * access to Bitcoin Core: electrs passes fees, verbose transactions, and broadcasts on to its node. Nothing has a
+ * default host.
+ */
+export function readBitcoinSyncConfig(env: Env, environment: WalletEnvironment): BitcoinSyncConfig {
+  const chains = syncedBitcoinBlockchains(env, environment).map((blockchain) => {
     const electrumName = chainVariable(blockchain, 'ELECTRUM_URL');
     return {
       network: BITCOIN_NETWORKS[blockchain],

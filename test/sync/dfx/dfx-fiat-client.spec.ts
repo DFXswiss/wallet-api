@@ -1,4 +1,6 @@
+import { DFX_CREDENTIAL_HEADER } from '../../../src/sync/dfx/dfx-client';
 import { DFX_MAX_ANSWER_BYTES, DfxApiError, DfxFiatClient } from '../../../src/sync/dfx/dfx-fiat-client';
+import { SYNC_USER_AGENT } from '../../../src/sync/prices/http-json';
 
 const BASE = new URL('https://api.example/prefix/');
 const CREDENTIAL = 'read-credential';
@@ -35,7 +37,12 @@ describe('DFX API fiat client', () => {
     const [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe('https://api.example/prefix/v1/fiat-balance');
     expect(init).toMatchObject({ method: 'GET', redirect: 'error' });
-    expect((init.headers as Record<string, string>).authorization).toBe(`Bearer ${CREDENTIAL}`);
+    // The header of the DFX link credential, as the DFX link job sends it; nothing else of the account.
+    expect(init.headers).toEqual({
+      accept: 'application/json',
+      'user-agent': SYNC_USER_AGENT,
+      [DFX_CREDENTIAL_HEADER]: CREDENTIAL,
+    });
     expect(init.signal).toBeInstanceOf(AbortSignal);
   });
 

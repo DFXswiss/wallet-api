@@ -4,6 +4,7 @@ import { PRICE_ASSET, PRICE_CURRENCIES, PRICE_PERIODS } from '../../prices/price
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { TransactionalDb } from '../prices/price-writer';
+import type { CredentialBox } from './credential-box';
 import { DfxApiError, DfxFiatClient } from './dfx-fiat-client';
 import type { FiatMovement } from './dfx-fiat-parsers';
 import { DfxFiatStore, DueFiatAccount } from './dfx-fiat-store';
@@ -33,6 +34,7 @@ async function readMovements(
   store: DfxFiatStore,
   client: Client,
   account: DueFiatAccount,
+  credential: string,
   config: FiatBalanceJobConfig,
 ): Promise<FiatMovement[]> {
   // Pages overlap at the time they start at: a movement read twice is stored once, as last read.
@@ -40,7 +42,7 @@ async function readMovements(
   for (const currency of FIAT_CURRENCIES) {
     let from = (await store.newestMovement(account.walletAccountId, currency)) ?? HISTORY_START;
     for (let page = 0; page < config.maxHistoryPages; page += 1) {
-      const answer = await client.history(account.credential, currency, from, config.historyPageSize);
+      const answer = await client.history(credential, currency, from, config.historyPageSize);
       for (const movement of answer.movements) {
         movements.set(movement.id, movement);
       }
@@ -57,15 +59,19 @@ async function readMovements(
 }
 
 /**
- * `dfx.fiat-balances`: per run at most `batch` linked accounts that were not tried within the interval, each with its
- * own credential: the balances, then the new movements, stored together. A failure of the DFX API for one account is
- * recorded on it (`fiat_sync_state.error`) and does not stop the others; the run fails only when the database fails or
- * every account it tried failed for another reason than a refused credential (the DFX API is down), so `/health`
- * shows an outage of the source but not one wallet whose link is no longer valid.
+ * `dfx.fiat-balances`: per run at most `batch` active DFX links that were not tried within the interval, each with the
+ * credential of its link (sealed by wallet-api, opened with the sync service's key `box`, the same credential the DFX
+ * link job reads the history with): the balances, then the new movements, stored together. A credential that does not
+ * open with this key is recorded as `credential-unreadable` and not sent; the DFX link job ends such a link. A
+ * failure of the DFX API for one account is recorded on it (`fiat_sync_state.error`) and does not stop the others; the
+ * run fails only when the database fails or every account it tried failed for another reason than a refused or
+ * unreadable credential (the DFX API is down), so `/health` shows an outage of the source but not one wallet whose
+ * link is no longer valid. Refused credentials are ended by the DFX link job, not here.
  */
 export function fiatBalanceJob(
   db: TransactionalDb,
   client: Client,
+  box: Pick<CredentialBox, 'keyId' | 'open'>,
   config: FiatBalanceJobConfig,
   trigger: () => void,
   log: SyncLogger,
@@ -82,15 +88,20 @@ export function fiatBalanceJob(
       for (const account of due.slice(0, config.batch)) {
         tried += 1;
         try {
-          const balances = await client.balances(account.credential);
-          const movements = await readMovements(store, client, account, config);
-          await store.save(account.walletAccountId, balances, movements, now());
+          const credential =
+            account.keyId === box.keyId ? box.open(account.credential, account.walletAccountId) : undefined;
+          if (credential === undefined) {
+            throw new DfxApiError('credential-unreadable');
+          }
+          const balances = await client.balances(credential);
+          const movements = await readMovements(store, client, account, credential, config);
+          await store.save(account, balances, movements, now());
         } catch (error) {
           if (!(error instanceof DfxApiError)) {
             throw error;
           }
-          await store.recordFailure(account.walletAccountId, error.code, now());
-          if (error.code !== 'unauthorized') {
+          await store.recordFailure(account, error.code, now());
+          if (error.code !== 'unauthorized' && error.code !== 'credential-unreadable') {
             failures.push(error.code);
           }
         }
@@ -112,7 +123,7 @@ type PointRow = { currency: string; resolution: string; time: string; price: num
 /**
  * `dfx.fiat-rates`: the value of one EUR and one CHF in `chf`, `eur`, and `usd`, derived from the stored BTC prices
  * (BTC in the currency divided by BTC in EUR or CHF), as `price_quote` and `price_point` rows of the assets `eur` and
- * `chf`, so a reader of the price tables (the pre-computed portfolio, once it is in this repository) can value a fiat
+ * `chf`, so a reader of the price tables (the pre-computed portfolio, once it takes fiat holdings in) can value a fiat
  * holding like any other asset; no further source is asked. A rate whose BTC prices are missing is not written (the
  * holding's value in that currency stays unknown). A derived quote carries the older `source_time` and `synced_at` of
  * its two BTC quotes, and every point of a derived series the oldest `synced_at` of its two BTC series, so a rate never

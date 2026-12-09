@@ -50,6 +50,9 @@ export function testAccount(seed = randomBytes(32)) {
   return {
     descriptor: `${body}#${descriptorChecksum(body)}`,
     body,
+    /** The master key: what a hardware wallet holds; tests sign with it as the device would. */
+    master,
+    fingerprint: master.fingerprint,
     key,
     address: (chain: number, index: number) => payment(chain, index).address as string,
     script: (chain: number, index: number) => Buffer.from(payment(chain, index).script),

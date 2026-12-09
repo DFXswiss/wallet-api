@@ -77,10 +77,12 @@ describe('GET /v1/wallet/fiat', () => {
 });
 
 describe('the fiat answer', () => {
-  it('is notLinked without a link or with a revoked one, notSynced before the first sync', () => {
+  it('is notLinked without an active link, notSynced before the first sync', () => {
     expect(answer({ link: null, balances: [] }, NOW)).toEqual({ syncedAt: null, state: 'notLinked', balances: [] });
-    expect(answer({ link: { state: 'revoked', syncedAt: new Date(NOW) }, balances: [] }, NOW).state).toBe('notLinked');
-    expect(answer({ link: { state: 'linked', syncedAt: null }, balances: [] }, NOW)).toEqual({
+    for (const state of ['revoking', 'refused', 'revoked']) {
+      expect(answer({ link: { state, syncedAt: new Date(NOW) }, balances: [] }, NOW).state).toBe('notLinked');
+    }
+    expect(answer({ link: { state: 'active', syncedAt: null }, balances: [] }, NOW)).toEqual({
       syncedAt: null,
       state: 'notSynced',
       balances: [],
@@ -89,7 +91,7 @@ describe('the fiat answer', () => {
 
   it('answers EUR then CHF with total = available + reserved, pending apart, and the age of each', () => {
     const rows = {
-      link: { state: 'failing', syncedAt: new Date(NOW - 60_000) },
+      link: { state: 'active', syncedAt: new Date(NOW - 60_000) },
       balances: [
         { currency: 'CHF', available: '0.00', reserved: '0.00', pending: '12.40', syncedAt: new Date(NOW - 600_000) },
         { currency: 'EUR', available: '120.50', reserved: '30.00', pending: '0.00', syncedAt: new Date(NOW - 60_000) },
@@ -123,7 +125,7 @@ describe('the fiat answer', () => {
 
   it('is stale once the last sync is older than five minutes, and leaves out a currency without a row', () => {
     const rows = {
-      link: { state: 'linked', syncedAt: new Date(NOW - 300_001) },
+      link: { state: 'active', syncedAt: new Date(NOW - 300_001) },
       balances: [{ currency: 'EUR', available: '1', reserved: '2', pending: '0', syncedAt: new Date(NOW - 300_001) }],
     };
     const result = answer(rows, NOW);
@@ -134,7 +136,7 @@ describe('the fiat answer', () => {
   });
 
   it('reads the store through the service with the current time by default', async () => {
-    const store = { account: jest.fn(async () => ({ link: { state: 'linked', syncedAt: null }, balances: [] })) };
+    const store = { account: jest.fn(async () => ({ link: { state: 'active', syncedAt: null }, balances: [] })) };
     await expect(new FiatService(store as unknown as FiatStore).balances(ACCOUNT)).resolves.toMatchObject({
       state: 'notSynced',
     });

@@ -9,8 +9,8 @@ import {
 import type { Queryable } from '../database';
 
 /**
- * One holding as a source gives it to the pre-computed portfolio, which is not in this repository yet (nothing calls
- * this module until it comes): balances in the smallest unit (cents here), the ledger of confirmed changes, and
+ * One holding as a source gives it to the pre-computed portfolio, which does not take fiat holdings in yet (nothing
+ * calls this module until it does): balances in the smallest unit (cents here), the ledger of confirmed changes, and
  * `complete` false while the source is behind.
  */
 export type FiatHoldingInput = {
@@ -23,8 +23,8 @@ export type FiatHoldingInput = {
 };
 
 /**
- * The fiat holdings of an account (source `fiat`, assets `fiat:EUR` and `fiat:CHF`), none while it has no linked DFX
- * account. A holding's value is `available + reserved`: a reservation (a buy or payout from the balance that is not
+ * The fiat holdings of an account (source `fiat`, assets `fiat:EUR` and `fiat:CHF`), none while it has no `active` DFX
+ * link. A holding's value is `available + reserved`: a reservation (a buy or payout from the balance that is not
  * settled yet) moves money between the two and keeps the value, and `pending` (sale proceeds not credited yet) is never
  * counted. Its ledger is the movements, each with what it moved of `available + reserved`, so the history counts a
  * transfer between fiat and crypto once on each side: a buy from the balance leaves the fiat balance when it settles
@@ -43,7 +43,7 @@ export async function fiatHoldings(db: Queryable, walletAccountId: string, now: 
      WHERE l."wallet_account_id" = $1`,
     [walletAccountId],
   );
-  if (!link || link.state === 'revoked') {
+  if (!link || link.state !== 'active') {
     return [];
   }
   const balances = await db.query<{ currency: string; value: string; source_updated_at: Date }>(

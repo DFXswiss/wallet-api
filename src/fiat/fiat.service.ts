@@ -23,9 +23,10 @@ const centsOf = (value: string): bigint => toCents(value) as bigint;
 
 /**
  * `GET /v1/wallet/fiat` from the database only (docs/architecture-rule.md): the EUR and CHF balances that the sync
- * service read from the DFX API with the account's credential, with their age. Without a linked DFX account (or with a
- * revoked link) the state is `notLinked`, before the first sync `notSynced`, both without balances; afterwards `ok`, or
- * `stale` once the last sync is older than five minutes, with the last synced amounts.
+ * service read from the DFX API with the credential of the account's DFX link, with their age. Without an `active` DFX
+ * link (none, or one that is `revoking`, `refused`, or `revoked`) the state is `notLinked`, before the first sync
+ * `notSynced`, both without balances; afterwards `ok`, or `stale` once the last sync is older than five minutes, with
+ * the last synced amounts.
  */
 @Injectable()
 export class FiatService {
@@ -37,7 +38,7 @@ export class FiatService {
 }
 
 export function answer(rows: FiatAccountRows, now: number): FiatAnswer {
-  if (rows.link === null || rows.link.state === 'revoked') {
+  if (rows.link === null || rows.link.state !== 'active') {
     return { syncedAt: null, state: 'notLinked', balances: [] };
   }
   const syncedAt = rows.link.syncedAt;

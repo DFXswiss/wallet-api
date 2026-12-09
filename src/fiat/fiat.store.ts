@@ -47,10 +47,10 @@ export class FiatStore {
   }
 
   /**
-   * The sync state of the linked account, from `fiat_sync_state` only (the link itself carries no sync time):
-   * `lastSyncAt` is the last successful sync, `lastAttemptAt` the last try, `lastError` the short code of the last
-   * failure (null after a success). All null before the sync service first looked at the account. For the link routes,
-   * which this repository does not have yet.
+   * The sync state of the fiat balances of the linked account, from `fiat_sync_state` only (`last_sync_at` of
+   * `dfx_link` is the DFX history's): `lastSyncAt` is the last successful sync, `lastAttemptAt` the last try,
+   * `lastError` the short code of the last failure (null after a success). All null before the sync service first
+   * looked at the account. No route answers it yet.
    */
   async syncState(
     walletAccountId: string,

@@ -30,9 +30,11 @@ other kinds (a buy, a sell, a swap, a fiat deposit, a bank payout) reuse the doc
   value from the amount and exactly the printed rate, in whole numbers, rounded half up to cents: each value is the
   amount times the stated rate. A builder never passes a fiat value and never an estimated rate: without a stored price
   for the time of the transaction it gives `missing` with its reason, and the receipt says so.
-- The price comes from the finest stored series that has one near the time of the transaction. The finer series cover
-  only the recent past (the sync service replaces each series with its latest window), so a receipt of the same transaction issued later can state another rate (and its time)
-  once the finer points have rolled off.
+- The price comes from the finest stored series that has one near the time of the transaction. A receipt of the same
+  transaction issued later can state another rate (and its time): while the step of the transaction is still current
+  (the current price takes the newest point's place until its step is over), after the sync service has filled a hole
+  near it, or once the finer points have rolled off (the finer series cover only the recent past; the sync service
+  drops the points of each series that are older than its period).
 - The chain receipt lists the recipients of an outgoing transaction and its network fee only when the wallet funded
   every input (what the wallet's addresses sent equals the outputs plus the fee). Otherwise (a transaction several
   wallets funded together) it lists what each wallet address sent and received, leaves out the recipients and the fee,

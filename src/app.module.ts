@@ -8,6 +8,7 @@ import { BitcoinModule } from './bitcoin/bitcoin.module';
 import { BitcoinReceiptModule } from './bitcoin/receipt/bitcoin-receipt.module';
 import { WalletConfigModule } from './config/config.module';
 import { validateEnvironment } from './config/environment';
+import { DfxHistoryModule } from './dfx-history/dfx-history.module';
 import { DiagnosticsModule } from './diagnostics/diagnostics.module';
 import { EncryptedSecretModule } from './encrypted-secret/encrypted-secret.module';
 import { EnsModule } from './ens/ens.module';
@@ -22,6 +23,7 @@ import { HealthModule } from './health/health.module';
 import { LnurlModule } from './lnurl/lnurl.module';
 import { OutboundModule } from './outbound/outbound.module';
 import { PasskeyModule } from './passkey/passkey.module';
+import { PortfolioModule } from './portfolio/portfolio.module';
 import { PricesModule } from './prices/prices.module';
 import { ProxyModule } from './proxy/proxy.module';
 import { SparkModule } from './spark/spark.module';
@@ -68,7 +70,9 @@ import { WalletModule } from './wallet/wallet.module';
     EncryptedSecretModule,
     AssetsModule,
     FiatModule,
+    DfxHistoryModule,
     BitcoinReceiptModule,
+    PortfolioModule,
   ],
 })
 export class AppModule {}

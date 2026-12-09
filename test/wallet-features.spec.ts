@@ -24,10 +24,42 @@ const BASE_ENV = {
 // The switches each environment file must carry: on in dev, off in stg and prd until released, and off in loc, which
 // follows Production (CONTRIBUTING.md, "Feature configuration", point 7).
 const EXPECTED = {
-  prd: { assetList: false, chainReceipts: false, fiatBalances: false },
-  stg: { assetList: false, chainReceipts: false, fiatBalances: false },
-  dev: { assetList: true, chainReceipts: true, fiatBalances: true },
-  loc: { assetList: false, chainReceipts: false, fiatBalances: false },
+  prd: {
+    assetList: false,
+    chainReceipts: false,
+    dfxHistory: false,
+    fiatBalances: false,
+    hardwareWallets: false,
+    passwordWallet: false,
+    portfolioHistory: false,
+  },
+  stg: {
+    assetList: false,
+    chainReceipts: false,
+    dfxHistory: false,
+    fiatBalances: false,
+    hardwareWallets: false,
+    passwordWallet: false,
+    portfolioHistory: false,
+  },
+  dev: {
+    assetList: true,
+    chainReceipts: true,
+    dfxHistory: true,
+    fiatBalances: true,
+    hardwareWallets: true,
+    passwordWallet: true,
+    portfolioHistory: true,
+  },
+  loc: {
+    assetList: false,
+    chainReceipts: false,
+    dfxHistory: false,
+    fiatBalances: false,
+    hardwareWallets: false,
+    passwordWallet: false,
+    portfolioHistory: false,
+  },
 } as const;
 
 // Every feature set to the same value.
@@ -36,11 +68,23 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the asset list, the chain receipts and the fiat balances', () => {
-    expect([...WALLET_FEATURES]).toEqual(['assetList', 'chainReceipts', 'fiatBalances']);
+  it('knows exactly the asset list, chain receipts, DFX history, fiat balances, hardware wallets, password wallet and portfolio history', () => {
+    expect([...WALLET_FEATURES]).toEqual([
+      'assetList',
+      'chainReceipts',
+      'dfxHistory',
+      'fiatBalances',
+      'hardwareWallets',
+      'passwordWallet',
+      'portfolioHistory',
+    ]);
     expect(isWalletFeature('assetList')).toBe(true);
     expect(isWalletFeature('chainReceipts')).toBe(true);
+    expect(isWalletFeature('dfxHistory')).toBe(true);
     expect(isWalletFeature('fiatBalances')).toBe(true);
+    expect(isWalletFeature('hardwareWallets')).toBe(true);
+    expect(isWalletFeature('passwordWallet')).toBe(true);
+    expect(isWalletFeature('portfolioHistory')).toBe(true);
     expect(isWalletFeature('__proto__')).toBe(false);
     expect(isWalletFeature(1)).toBe(false);
   });
@@ -59,8 +103,12 @@ describe('wallet feature configuration', () => {
   it.each([
     ['a missing feature', {}, 'walletFeatures.assetList must be true or false'],
     ['a string', { ...allFeatures(true), assetList: 'true' }, 'walletFeatures.assetList must be true or false'],
-    ['a number', { ...allFeatures(true), assetList: 1 }, 'walletFeatures.assetList must be true or false'],
-    ['null as value', { ...allFeatures(true), assetList: null }, 'walletFeatures.assetList must be true or false'],
+    ['a number', { ...allFeatures(true), hardwareWallets: 1 }, 'walletFeatures.hardwareWallets must be true or false'],
+    [
+      'null as value',
+      { ...allFeatures(true), hardwareWallets: null },
+      'walletFeatures.hardwareWallets must be true or false',
+    ],
     ['an unknown feature', { ...allFeatures(true), teleport: true }, 'unknown wallet features teleport'],
     ['an inherited key only', Object.create(allFeatures(true)), 'walletFeatures.assetList must be true or false'],
     ['an array', [true], 'walletFeatures must be an object'],
@@ -93,12 +141,12 @@ describe('wallet feature configuration', () => {
     const config = PrdEnvironment as unknown as { walletFeatures: unknown };
     const original = config.walletFeatures;
     try {
-      config.walletFeatures = { ...allFeatures(false), assetList: 'yes' };
+      config.walletFeatures = { ...allFeatures(false), hardwareWallets: 'yes' };
       expect(() => readWalletRuntimeConfig({ ...BASE_ENV, ENVIRONMENT: 'prd' })).toThrow(
-        'src/config/environments/prd.ts: walletFeatures.assetList must be true or false',
+        'src/config/environments/prd.ts: walletFeatures.hardwareWallets must be true or false',
       );
       expect(() => validateEnvironment({ ...BASE_ENV, ENVIRONMENT: 'prd' })).toThrow(
-        'walletFeatures.assetList must be true or false',
+        'walletFeatures.hardwareWallets must be true or false',
       );
       config.walletFeatures = undefined;
       expect(() => readWalletRuntimeConfig({ ...BASE_ENV, ENVIRONMENT: 'prd' })).toThrow(

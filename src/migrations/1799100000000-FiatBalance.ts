@@ -11,7 +11,8 @@ const TYPE_CHECK = `CHECK ("type" IN ('DepositCredited', 'BuyReserved', 'BuyRese
 
 /**
  * The EUR and CHF balances of the linked DFX account (README.md, "Fiat balances"; docs/sync-service.md, "Fiat
- * balances"), which the sync service reads from the DFX API with the account's credential (`dfx_link`):
+ * balances"), which the sync service reads from the DFX API with the account's sealed credential of `dfx_link`
+ * (migration DfxHistory1798950000000; no column or table of the link is added here):
  *
  * - `fiat_sync_state`: per linked account when its balances were last synced (`synced_at`, null before the first
  *   success), when the sync service last tried (`attempted_at`), and the short code of the last failure (`error`);
@@ -21,10 +22,12 @@ const TYPE_CHECK = `CHECK ("type" IN ('DepositCredited', 'BuyReserved', 'BuyRese
  * - `fiat_balance_movement`: the movements of the balances, each once (`id` of the DFX API), with what it moved of
  *   `available` and `reserved`.
  *
- * Amounts are `numeric(20, 2)`. Unlinking (deleting the `dfx_link` row) deletes the rows of the account.
+ * Amounts are `numeric(20, 2)`. The rows of an account are deleted when its link ends (`revoked` or `refused`: the sync
+ * service deletes them with the credential, src/sync/dfx/dfx-store.ts) and with the link row itself (`ON DELETE
+ * CASCADE`, when the wallet account is deleted).
  */
-export class FiatBalance1798760000000 implements MigrationInterface {
-  name = 'FiatBalance1798760000000';
+export class FiatBalance1799100000000 implements MigrationInterface {
+  name = 'FiatBalance1799100000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));
