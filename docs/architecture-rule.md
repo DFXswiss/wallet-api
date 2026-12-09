@@ -95,8 +95,8 @@ extensions of 2026-12-08:
   the fiat balances and their history included, history, prices, fees, the blocklist, addresses, transactions) never
   reaches the wallet through the DFX API, only from wallet-api, which the sync service fills (the fiat balances with the
   read-only credential of the account's DFX link, `dfx_link`, below). An order placed this way shows in the wallet only
-  once the sync service has read its movements into wallet-api's database. Code of `@dfx.swiss/wallet` that reads wallet data through a DFX
-  API client (`WalletDataApi`, `ChainApi`, `DfxApiClient`) stays a violation.
+  once the sync service has read its movements into wallet-api's database. Code of `@dfx.swiss/wallet` that reads
+  wallet data through a DFX API client (`WalletDataApi`, `ChainApi`, `DfxApiClient`) stays a violation.
 - **DFX history credential (app, owner's order of 2026-12-08).** With the same DFX login the app may create a
   read-only, revocable history credential of the user's DFX account at the DFX API and hand it to wallet-api
   (`PUT /v1/wallet/dfx-link`). That is all it does with it: the business transactions of the DFX account (buys, sells,

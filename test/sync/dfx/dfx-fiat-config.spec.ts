@@ -62,5 +62,17 @@ describe('fiat balance sync configuration', () => {
         on,
       ),
     ).toThrow('SYNC_DFX_FIAT_BATCH must be an integer between 1 and 1000');
+    // The interval stays well below the age at which the route calls a balance stale (five minutes).
+    expect(() =>
+      readDfxFiatSyncConfig(
+        {
+          SYNC_DFX_API_URL: 'https://api.example',
+          SYNC_DFX_CREDENTIAL_KEY: KEY,
+          SYNC_DFX_FIAT_INTERVAL_SECONDS: '151',
+        },
+        'dev',
+        on,
+      ),
+    ).toThrow('SYNC_DFX_FIAT_INTERVAL_SECONDS must be an integer between 10 and 150');
   });
 });

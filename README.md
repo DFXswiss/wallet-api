@@ -208,8 +208,8 @@ with 400 `SlotKindNotSupported`.
   first: while the family is off it answers 403 `WalletFamilyDisabled`.
 - `dfxHistory`: the DFX account link and the merged history (`/v1/wallet/dfx-link`, `/v1/wallet/history`) and their
   sync jobs (section "DFX history").
-- `fiatBalances`: `GET /v1/wallet/fiat` and the fiat balance job `dfx.fiat-balances` (section "Fiat balances"; it runs only while
-  `dfxHistory` is on as well). Switching it on in `stg` or `prd` needs the regulatory and contractual check of customer
+- `fiatBalances`: `GET /v1/wallet/fiat` and the fiat balance job `dfx.fiat-balances` (section "Fiat balances"; it runs
+  only while `dfxHistory` is on as well). Switching it on in `stg` or `prd` needs the regulatory and contractual check of customer
   fiat balances first.
 - `hardwareWallets`: `bip32Derivation: true` of `POST /v1/wallet/bitcoin/:blockchain/prepare` (section "Hardware
   wallets"). While it is off, `bip32Derivation: true` answers 403 `WalletFeatureDisabled` after the family check, the
@@ -1593,10 +1593,10 @@ The EUR and CHF balances of the DFX account a wallet linked, behind the feature 
 `loc` follows Production (section "Features"); the tests of the feature switch it on themselves. Switching it on in
 `stg` or `prd` needs the regulatory and contractual check of customer fiat balances first.
 
-While it is off, `GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` before the session check (as every switched-off
-feature), and the sync service has no fiat balance job (`dfx.fiat-balances`) and logs nothing about it. That job also
-needs the feature `dfxHistory`, which creates, unlinks, and ends the links it reads; while it is off it does not run
-either.
+While it is off, `GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` before the session check (as every
+switched-off feature), and the sync service has no fiat balance job (`dfx.fiat-balances`) and logs nothing about it.
+That job also needs the feature `dfxHistory`, which creates, unlinks, and ends the links it reads; while it is off it
+does not run either.
 
 Balances and their history come only from this service's database. The account is linked once, with the DFX link of
 section "DFX history": with the DFX login the app creates the read-only credential and hands it to this service

@@ -633,14 +633,17 @@ warns once, and the route then answers `notSynced` for every linked account.
 - **Source.** The DFX API, with the read-only credential of the account's DFX link (`dfx_link` of the DFX history: the
   credential the app granted once with the DFX login, sealed by wallet-api to the sync service's key; only the sync
   service opens it). The job reads only `active` links, sends the credential in the header `DFX-HISTORY-TOKEN` as
-  `dfx.links` does, and reads `GET /v1/fiat-balance` (`{ balances: [{ currency, available, reserved, pending }], updated }`) and
-  `GET /v1/fiat-balance/history?currency&from&limit` (an array of `{ id, type, currency, amount, availableDelta,
-reservedDelta, orderId?, transactionUid?, created }`, `type` one of `DepositCredited`, `BuyReserved`,
-  `BuyReservationReleased`, `BuySettled`, `SaleProceedsCredited`, `PayoutReserved`, `PayoutSent`, `PayoutReturned`;
-  oldest first, starting at `from`, which is inclusive: the paging below relies on that order). GET only, no redirect, 15 s and 1 MiB per answer. Amounts are decimals with at most two places; another answer stores
-  nothing. Requests carry the credential of one account and nothing of another; errors are stored as short codes,
-  never with the credential or an answer.
-- **`dfx.fiat-balances`** (`SYNC_DFX_FIAT_INTERVAL_SECONDS`, 60 s): per run at most `SYNC_DFX_FIAT_BATCH` (50)
+  `dfx.links` does, and reads `GET /v1/fiat-balance`
+  (`{ balances: [{ currency, available, reserved, pending }], updated }`) and
+  `GET /v1/fiat-balance/history?currency&from&limit` (an array of
+  `{ id, type, currency, amount, availableDelta, reservedDelta, orderId?, transactionUid?, created }`, `type` one of
+  `DepositCredited`, `BuyReserved`, `BuyReservationReleased`, `BuySettled`, `SaleProceedsCredited`, `PayoutReserved`,
+  `PayoutSent`, `PayoutReturned`; oldest first, starting at `from`, which is inclusive: the paging below relies on that
+  order). GET only, no redirect, 15 s and 1 MiB per answer. Amounts are decimals with at most two places; another
+  answer stores nothing. Requests carry the credential of one account and nothing of another; errors are stored as
+  short codes, never with the credential or an answer.
+- **`dfx.fiat-balances`** (`SYNC_DFX_FIAT_INTERVAL_SECONDS`, 60 s, at most 150 s, half the five minutes after which
+  the route answers `stale`): per run at most `SYNC_DFX_FIAT_BATCH` (50)
   `active` links that were not tried within the interval, never tried first. Per account the balances, then per
   currency the movements created at or after one hour before the newest stored one (`HISTORY_OVERLAP_MS`, so a movement
   the DFX API shows only after a newer one is still read; one read again is stored once; pages of 100, the next page
@@ -671,12 +674,12 @@ reservedDelta, orderId?, transactionUid?, created }`, `type` one of `DepositCred
   movement with what it moved of `available + reserved`, and an opening entry for what the stored movements do not
   explain. It is the input for the pre-computed portfolio; the portfolio job does not call it yet.
 
-| Variable                         | Required | Meaning                                                                       |
-| -------------------------------- | -------- | ----------------------------------------------------------------------------- |
-| `SYNC_DFX_API_URL`               | yes      | as for the DFX history (below)                                                |
-| `SYNC_DFX_CREDENTIAL_KEY`        | yes      | as for the DFX history (below): the key that opens the sealed link credential |
-| `SYNC_DFX_FIAT_INTERVAL_SECONDS` | no       | interval of `dfx.fiat-balances`, 60 (10 to 3600)                              |
-| `SYNC_DFX_FIAT_BATCH`            | no       | linked accounts one run of `dfx.fiat-balances` syncs, 50                      |
+| Variable                         | Required     | Meaning                                                                       |
+| -------------------------------- | ------------ | ----------------------------------------------------------------------------- |
+| `SYNC_DFX_API_URL`               | with the key | as for the DFX history (below)                                                |
+| `SYNC_DFX_CREDENTIAL_KEY`        | with the URL | as for the DFX history (below): the key that opens the sealed link credential |
+| `SYNC_DFX_FIAT_INTERVAL_SECONDS` | no           | interval of `dfx.fiat-balances`, 60 (10 to 150)                               |
+| `SYNC_DFX_FIAT_BATCH`            | no           | linked accounts one run of `dfx.fiat-balances` syncs, 50 (1 to 1000)          |
 
 ## DFX history
 

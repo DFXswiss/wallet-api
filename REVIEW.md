@@ -36,9 +36,9 @@ Check every pull request for each of these points; each one that is not met is a
    `POST /v1/fiat-balance/buy` for a buy from the balance, `PUT /v1/fiat-balance/sell` for a sale into the balance, and
    `POST /v1/fiat-balance/payout` for a payout) may use the DFX API directly, and with that login the app may create the
    read-only DFX history credential and hand it to wallet-api (README.md, "DFX history" and "Fiat balances"; the sync
-   service reads the business transactions and the fiat balances with it). Wallet data never comes through it: balances and
-   history, the business transactions, the fiat balances, their history, and the state of an order included, come only
-   from wallet-api. DFX API use in the wallet outside that login, those flows, and those four routes (a new swap flow, or
+   service reads the business transactions and the fiat balances with it). Wallet data never comes through it:
+   balances and history, the business transactions, the fiat balances, their history, and the state of an order
+   included, come only from wallet-api. DFX API use in the wallet outside that login, those flows, and those four routes (a new swap flow, or
    reading a balance, a history, or an order from the DFX API, for example) is not covered. There is no
    exception for Spark: it stays off by configuration until its traffic runs through wallet-api and the sync service; a
    change that switches it on before that is a defect.

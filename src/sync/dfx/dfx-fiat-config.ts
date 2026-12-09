@@ -1,4 +1,5 @@
 import type { WalletEnvironment } from '../../config/environment';
+import { FIAT_STALE_AFTER_MS } from '../../fiat/fiat-model';
 import { readWalletFeatures } from '../../config/wallet-features';
 import { Env, integerVariable } from '../config';
 import type { CredentialBox } from './credential-box';
@@ -36,6 +37,12 @@ export type DfxFiatSyncConfig =
 export const DFX_HISTORY_PAGE_SIZE = 100;
 export const DFX_MAX_HISTORY_PAGES = 20;
 
+/**
+ * The longest interval of `dfx.fiat-balances`: half the age at which the route calls a balance stale
+ * (`FIAT_STALE_AFTER_MS`, five minutes), so a run that fails once does not make every balance stale.
+ */
+export const MAX_INTERVAL_SECONDS = FIAT_STALE_AFTER_MS / 1000 / 2;
+
 export function readDfxFiatSyncConfig(
   env: Env,
   environment: WalletEnvironment,
@@ -56,7 +63,7 @@ export function readDfxFiatSyncConfig(
     configured: true,
     apiUrl: dfx.link.apiUrl,
     box: dfx.link.box,
-    balanceIntervalMs: integerVariable(env, 'SYNC_DFX_FIAT_INTERVAL_SECONDS', 60, 10, 3600) * 1000,
+    balanceIntervalMs: integerVariable(env, 'SYNC_DFX_FIAT_INTERVAL_SECONDS', 60, 10, MAX_INTERVAL_SECONDS) * 1000,
     batch: integerVariable(env, 'SYNC_DFX_FIAT_BATCH', 50, 1, 1000),
     historyPageSize: DFX_HISTORY_PAGE_SIZE,
     maxHistoryPages: DFX_MAX_HISTORY_PAGES,

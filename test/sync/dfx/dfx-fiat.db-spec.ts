@@ -570,7 +570,7 @@ describe('fiat balances in the database', () => {
     expect(await source.query(`SELECT count(*)::int AS "n" FROM "fiat_sync_state"`)).toEqual([{ n: 2 }]);
   });
 
-  it('waits for the interval, stops on a history that cannot move on, and stores nothing for a link removed meanwhile', async () => {
+  it('waits for the interval, stops on a history that cannot move on, and stores nothing for a link unlinked meanwhile', async () => {
     const store = new DfxFiatStore(db);
     const a = await dueAccount(store, A);
     await store.recordFailure(a, 'http-500', t('2026-12-01T00:00:00Z'));
@@ -605,22 +605,43 @@ describe('fiat balances in the database', () => {
       'fiat balances not synced (history-stuck)',
     );
 
-    // After maxHistoryPages full pages the rest waits for the next run.
+    // After maxHistoryPages full pages the rest waits for the next run, which goes on from the newest stored movement,
+    // less the overlap.
     let page = 0;
-    stuck.history.mockImplementation(async (_credential, currency) => {
+    stuck.history.mockImplementation(async (credential, currency) => {
+      if (credential !== CRED_A || currency !== 'EUR') {
+        return { movements: [], entries: 0, newest: null };
+      }
       page += 1;
-      return currency === 'EUR'
-        ? { movements: [], entries: 2, newest: new Date(Date.UTC(2026, 0, page)) }
-        : { movements: [], entries: 0, newest: null };
+      const created = `2026-11-0${page}T00:00:00Z`;
+      return {
+        movements: [
+          mv(`p${page}a`, 'DepositCredited', created, 1n, 0n),
+          mv(`p${page}b`, 'DepositCredited', created, 1n, 0n),
+        ],
+        entries: 2,
+        newest: t(created),
+      };
     });
+    const paged = fiatBalanceJob(db, stuck, box, { ...CONFIG, maxHistoryPages: 2 }, jest.fn(), new MemoryLogger());
+    const eurFrom = () =>
+      stuck.history.mock.calls
+        .filter(([credential, currency]) => credential === CRED_A && currency === 'EUR')
+        .map(([, , from]) => from.toISOString());
     stuck.history.mockClear();
-    await fiatBalanceJob(db, stuck, box, { ...CONFIG, maxHistoryPages: 2 }, jest.fn(), new MemoryLogger()).run();
-    expect(
-      stuck.history.mock.calls.filter(([credential, currency]) => credential === CRED_A && currency === 'EUR'),
-    ).toHaveLength(2);
+    await paged.run();
+    expect(eurFrom()).toEqual(['1970-01-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z']);
     expect(await source.query(`SELECT "error" FROM "fiat_sync_state" WHERE "wallet_account_id" = $1`, [A])).toEqual([
       { error: null },
     ]);
+    expect(
+      (
+        await source.query(`SELECT "id" FROM "fiat_balance_movement" WHERE "wallet_account_id" = $1 ORDER BY "id"`, [A])
+      ).map((row: { id: string }) => row.id),
+    ).toEqual(['p1a', 'p1b', 'p2a', 'p2b']);
+    stuck.history.mockClear();
+    await paged.run();
+    expect(eurFrom()[0]).toBe('2026-11-01T23:00:00.000Z');
 
     // The user unlinked meanwhile (wallet-api sets `revoking`): nothing is stored with the credential read before.
     await source.query(`UPDATE "dfx_link" SET "state" = 'revoking' WHERE "wallet_account_id" = $1`, [A]);

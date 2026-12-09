@@ -18,31 +18,44 @@ export type FiatAccountRows = {
 export class FiatStore {
   constructor(@Inject(DataSource) private readonly dataSource: Queryable) {}
 
+  /**
+   * The link, its last sync, and the balances of one account in one statement, so they come from one snapshot: a link
+   * that ends meanwhile (its rows deleted by the sync service) is never answered with the state of before and the
+   * balances of after.
+   */
   async account(walletAccountId: string): Promise<FiatAccountRows> {
-    const [link]: { state: string; synced_at: Date | null }[] = await this.dataSource.query(
-      `SELECT l."state", s."synced_at" FROM "dfx_link" l
+    const rows: {
+      state: string;
+      link_synced_at: Date | null;
+      currency: string | null;
+      available: string;
+      reserved: string;
+      pending: string;
+      balance_synced_at: Date;
+    }[] = await this.dataSource.query(
+      `SELECT l."state", s."synced_at" AS "link_synced_at", b."currency", b."available"::text AS "available",
+         b."reserved"::text AS "reserved", b."pending"::text AS "pending", b."synced_at" AS "balance_synced_at"
+       FROM "dfx_link" l
        LEFT JOIN "fiat_sync_state" s ON s."wallet_account_id" = l."wallet_account_id"
+       LEFT JOIN "fiat_balance" b ON b."wallet_account_id" = l."wallet_account_id"
        WHERE l."wallet_account_id" = $1`,
       [walletAccountId],
     );
-    if (!link) {
+    if (rows.length === 0) {
       return { link: null, balances: [] };
     }
-    const balances: { currency: string; available: string; reserved: string; pending: string; synced_at: Date }[] =
-      await this.dataSource.query(
-        `SELECT "currency", "available"::text, "reserved"::text, "pending"::text, "synced_at"
-         FROM "fiat_balance" WHERE "wallet_account_id" = $1`,
-        [walletAccountId],
-      );
+    const link = rows[0];
     return {
-      link: { state: link.state, syncedAt: link.synced_at === null ? null : new Date(link.synced_at) },
-      balances: balances.map((row) => ({
-        currency: row.currency,
-        available: row.available,
-        reserved: row.reserved,
-        pending: row.pending,
-        syncedAt: new Date(row.synced_at),
-      })),
+      link: { state: link.state, syncedAt: link.link_synced_at === null ? null : new Date(link.link_synced_at) },
+      balances: rows
+        .filter((row) => row.currency !== null)
+        .map((row) => ({
+          currency: row.currency as string,
+          available: row.available,
+          reserved: row.reserved,
+          pending: row.pending,
+          syncedAt: new Date(row.balance_synced_at),
+        })),
     };
   }
 
