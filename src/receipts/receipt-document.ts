@@ -2,13 +2,13 @@ import type { PriceCurrency } from '../prices/price-periods';
 import type { ReceiptTextKey } from './receipt-texts';
 
 /**
- * The document model of a receipt, independent of the kind of transaction (a chain transaction today; a buy, sell,
- * swap, fiat deposit, or bank payout later). A builder of one kind fills it from rows of the database of wallet-api;
+ * The document model of a receipt, independent of the kind of transaction (a chain transaction of the wallet, or a
+ * business transaction of DFX: a buy, sell, swap, fiat deposit, or referral reward). A builder of one kind fills it from rows of the database of wallet-api;
  * `renderReceiptPdf` (receipt-pdf.ts) turns it into a PDF in one of the receipt languages. The model holds no
  * translated text: labels are keys of the text catalog (receipt-texts.ts, one entry per language), and verbatim values
  * (ids, addresses, hashes) are `text` values that are printed as they are. Numbers are formatted by the renderer for
- * the language, and fiat values are computed by the renderer from the amounts and the one rate of the valuation, so
- * every receipt states its fiat values the same way.
+ * the language, and fiat values are computed by the renderer from the amounts and the rate of their asset in the
+ * valuation, so every receipt states its fiat values the same way.
  *
  * Nothing of a request goes into a document except the enumerated currency and language: the builders take ids,
  * amounts, and times from the database only.
@@ -70,11 +70,30 @@ export type ReceiptLine = {
  */
 export type ReceiptRate = { asset: ReceiptAsset; currency: ReceiptCurrency; price: number; time: Date };
 
-/** Why a receipt states no fiat value; each reason is a text of the catalog (`valuation.missing.<reason>`). */
-export type ReceiptValuationMissing = 'noPriceAtTime' | 'notConfirmed' | 'noTransactionTime' | 'testNetwork';
+/** A rate of the valuation with the text of its source, for example `valuation.source.storedHistory`. */
+export type ReceiptSourcedRate = { rate: ReceiptRate; source: ReceiptTextKey };
 
+/** Why a receipt states no fiat value; each reason is a text of the catalog (`valuation.missing.<reason>`). */
+export type ReceiptValuationMissing =
+  | 'noPriceAtTime'
+  | 'notConfirmed'
+  | 'noTransactionTime'
+  | 'testNetwork'
+  | 'notCompleted';
+
+/**
+ * `rate` values the lines of its asset. A receipt with amounts of several assets (a buy pays fiat and receives BTC)
+ * names one rate per further asset in `furtherRates`, each for a different asset; a line whose asset has no rate is
+ * printed without a fiat value. A receipt of one asset has no further rates.
+ */
 export type ReceiptValuation =
-  | { state: 'valued'; currency: ReceiptCurrency; rate: ReceiptRate; source: ReceiptTextKey }
+  | {
+      state: 'valued';
+      currency: ReceiptCurrency;
+      rate: ReceiptRate;
+      source: ReceiptTextKey;
+      furtherRates?: ReceiptSourcedRate[];
+    }
   | { state: 'missing'; currency: ReceiptCurrency; reason: ReceiptValuationMissing };
 
 export type ReceiptDocument = {
