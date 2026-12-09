@@ -1434,9 +1434,16 @@ exactly its amount, that no DFX transaction names, or one that pays exactly the 
 together (the business transactions oldest first, the transactions earliest first). The amounts of a DFX entry are the amounts of the business transaction; the wallet's own
 amount and network fee of each named transaction are in the detail. A named transaction on a network the wallet does
 not sync is listed with `synced: false` and the amount DFX reported. Every other chain transaction of the wallet is an
-entry of its own: `receive`, `send` (the amount without the network fee), or `self` (only the fee left the wallet). The
-chain transactions are those of the addresses of the account's registered descriptors (the passkey wallet and its
-imported seeds) that no other account owns, today on the Bitcoin networks.
+entry of its own: `receive`, `send` (the amount without the network fee), or `self` (only the fee left the wallet).
+
+Every wallet has this history, with or without a registered descriptor. The chain transactions are those of the
+account's addresses, the same address set the portfolio values (`accountAddressesSql`,
+`src/bitcoin/chain/account-addresses.ts`): the addresses of its registered descriptors (the passkey wallet and its
+imported seeds) that no other account owns, and the addresses it asked for (`account`, `balance-history`, `prepare`)
+whose request has not expired, among them the fixed addresses of a wallet without a descriptor; today on the Bitcoin
+networks. The matching is the same for both kinds of wallet. An account with a current request of an address is matched
+like one with a descriptor; a first request of an address makes it due at once, and an address whose request expired
+leaves its history with the next match (at the latest after 10 minutes).
 
 States: `pending` (DFX `Created`, `WaitingForPayment`; a transaction in the mempool), `processing` (every other open
 DFX state, for example `KycRequired` or `PayoutInProgress`; the DFX state itself is in the detail), `completed`,

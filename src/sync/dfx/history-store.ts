@@ -1,3 +1,6 @@
+import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
+import { accountAddressesSql } from '../../bitcoin/chain/account-addresses';
+import { requestExpired } from '../../bitcoin/chain/address-request';
 import type { Queryable } from '../database';
 import type { TransactionalDb } from '../prices/price-writer';
 import type { DfxRow } from './dfx-parser';
@@ -62,30 +65,42 @@ export function plainDecimal(value: string | null): string | null {
   return value.includes('.') ? value.replace(/0+$/, '').replace(/\.$/, '') : value;
 }
 
+/** The two windows of a request, the parameters after the ones of a query: `REQUESTED_*_WINDOW_DAYS`. */
+const REQUEST_WINDOWS = [REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS];
+
+/**
+ * The accounts with a history: a registered descriptor, a current request of an address (a wallet without a descriptor,
+ * the expiry rule of `currentRequestedAddressesSql`), or a DFX link; `$4` and `$5` are the windows of a request.
+ */
 const ACCOUNTS = `SELECT DISTINCT "wallet_account_id" AS "id" FROM "btc_wallet_descriptor" WHERE "wallet_account_id" IS NOT NULL
+  UNION SELECT r."wallet_account_id" FROM "btc_address_request" r WHERE NOT ${requestExpired('r', '$4', '$5')}
   UNION SELECT "wallet_account_id" FROM "dfx_link"`;
 
 /**
  * The sync service's side of the merged history: what the matching job reads (the account's chain transactions and its
  * DFX rows) and writes (`wallet_history_entry`, `wallet_history_state`). The chain transactions of an account are those
- * of the addresses of its registered descriptors that no other account owns (`btc_address_owner`, the rule of the
- * Bitcoin routes), summed per transaction, so a transfer between two of its addresses is one transaction.
+ * of its addresses ({@link accountAddressesSql}, the address set the portfolio values): the addresses of its registered
+ * descriptors that no other account owns (`btc_address_owner`, the rule of the Bitcoin routes) and the addresses it
+ * asked for that have not expired, so a wallet without a descriptor has a history as well. They are summed per
+ * transaction, so a transfer between two of its addresses is one transaction.
  */
 export class HistoryStore {
   constructor(private readonly db: TransactionalDb) {}
 
   /**
-   * Accounts with descriptors or a DFX link whose history is due: never matched, its DFX rows changed (the DFX store
+   * Accounts with a history ({@link ACCOUNTS}) whose history is due: never matched, its DFX rows changed (the DFX store
    * marks the state `due`), the last match older than {@link REMATCH_AFTER_MINUTES}, or a chain transaction of its
-   * addresses or its link (a link or unlink of wallet-api, an end by the link job) written after the last match. A write
-   * that started shortly before the last match and committed after its snapshot has an older time stamp: it makes the
-   * account due once more after {@link COMMIT_MARGIN_SECONDS}. The longest unmatched first.
+   * addresses, a first request of an address, or its link (a link or unlink of wallet-api, an end by the link job)
+   * written after the last match. A write that started shortly before the last match and committed after its snapshot
+   * has an older time stamp: it makes the account due once more after {@link COMMIT_MARGIN_SECONDS}. The longest
+   * unmatched first.
    */
   async dueAccounts(limit: number): Promise<string[]> {
     const margin = 'make_interval(secs => $3::int)';
     const written = (column: string) =>
       `(${column} > s."matched_at"
         OR (${column} > s."matched_at" - ${margin} AND ${column} <= now() - ${margin}))`;
+    const addresses = accountAddressesSql({ account: 'a."id"', windowDays: '$4', activeWindowDays: '$5' });
     const rows = await this.db.query<{ id: string }>(
       `WITH "accounts" AS (${ACCOUNTS})
        SELECT a."id" FROM "accounts" a
@@ -95,16 +110,18 @@ export class HistoryStore {
           OR s."matched_at" IS NULL
           OR s."matched_at" < now() - make_interval(mins => $2::int)
           OR EXISTS (
-            SELECT 1 FROM "btc_wallet_descriptor" d
-            JOIN "btc_watched_address" w ON w."descriptor_id" = d."id"
+            SELECT 1 FROM (${addresses}) w
             JOIN "btc_address_transaction" x ON x."blockchain" = w."blockchain" AND x."address" = w."address"
             JOIN "btc_transaction" t ON t."blockchain" = x."blockchain" AND t."txid" = x."txid"
-            WHERE d."wallet_account_id" = a."id" AND ${written('t."synced_at"')})
+            WHERE ${written('t."synced_at"')})
+          OR EXISTS (
+            SELECT 1 FROM "btc_address_request" q
+            WHERE q."wallet_account_id" = a."id" AND ${written('q."first_requested_at"')})
           OR EXISTS (
             SELECT 1 FROM "dfx_link" l WHERE l."wallet_account_id" = a."id" AND ${written('l."updated_at"')})
        ORDER BY s."matched_at" NULLS FIRST, a."id"
        LIMIT $1`,
-      [limit, REMATCH_AFTER_MINUTES, COMMIT_MARGIN_SECONDS],
+      [limit, REMATCH_AFTER_MINUTES, COMMIT_MARGIN_SECONDS, ...REQUEST_WINDOWS],
     );
     return rows.map((row) => row.id);
   }
@@ -139,15 +156,11 @@ export class HistoryStore {
     const rows = await tx.query<ChainRow>(
       `SELECT x."blockchain", x."txid", sum(x."received")::text AS "received", sum(x."sent")::text AS "sent",
          t."fee"::text AS "fee", t."status", t."block_time", t."synced_at"
-       FROM "btc_wallet_descriptor" d
-       JOIN "btc_watched_address" w ON w."descriptor_id" = d."id"
+       FROM (${accountAddressesSql({ account: '$1', windowDays: '$2', activeWindowDays: '$3' })}) w
        JOIN "btc_address_transaction" x ON x."blockchain" = w."blockchain" AND x."address" = w."address"
        JOIN "btc_transaction" t ON t."blockchain" = x."blockchain" AND t."txid" = x."txid"
-       WHERE d."wallet_account_id" = $1
-         AND NOT EXISTS (SELECT 1 FROM "btc_address_owner" o
-           WHERE o."blockchain" = w."blockchain" AND o."address" = w."address" AND o."wallet_account_id" <> $1)
        GROUP BY x."blockchain", x."txid", t."fee", t."status", t."block_time", t."synced_at"`,
-      [walletAccountId],
+      [walletAccountId, ...REQUEST_WINDOWS],
     );
     return rows.map((row) => ({
       networkId: row.blockchain,

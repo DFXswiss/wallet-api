@@ -17,6 +17,10 @@ const A = '00000000-0000-4000-8000-00000000000a';
 const B = '00000000-0000-4000-8000-00000000000b';
 const ADDRESS = 'bcrt1qaccounta0000000000000000000000000000';
 const OTHER_ADDRESS = 'bcrt1qaccounta0000000000000000000000000001';
+/** Account C: a wallet without a descriptor, with a fixed address it asks for. */
+const C = '00000000-0000-4000-8000-00000000000c';
+const FIXED_ADDRESS = 'bcrt1qaccountc0000000000000000000000000000';
+const EXPIRED_ADDRESS = 'bcrt1qaccountc0000000000000000000000000001';
 
 /** A connection string that logs in as the test user and acts as `role` (the role of wallet-api or the sync). */
 function roleUrl(role: string): string {
@@ -572,6 +576,157 @@ describe('DFX history on the database', () => {
     await matchJob(history, new MemoryLogger()).run();
     expect((await service.page(B, undefined, undefined)).matchedAt).not.toBeNull();
     expect(await history.dueAccounts(10)).not.toContain(B);
+  });
+
+  it('builds the history of a wallet without a descriptor from the addresses it asked for, matched as for a descriptor wallet', async () => {
+    const history = new HistoryStore(sync);
+    const dfx = new DfxStore(sync);
+    await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [C]);
+    expect(await history.dueAccounts(10)).not.toContain(C);
+    // a wallet with a fixed address asks for it (no descriptor); a request of another address expired long ago
+    await source.query(
+      `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address") VALUES ('Bitcoin', $1, $2)`,
+      [C, FIXED_ADDRESS],
+    );
+    await source.query(
+      `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+         "last_requested_at")
+       VALUES ('Bitcoin', $1, $2, now() - interval '400 days', now() - interval '400 days')`,
+      [C, EXPIRED_ADDRESS],
+    );
+    // the sync service watches both addresses without a descriptor
+    await source.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "status") VALUES ('Bitcoin', $1, 'synced'), ('Bitcoin', $2, 'synced')`,
+      [FIXED_ADDRESS, EXPIRED_ADDRESS],
+    );
+    const chainTx = async (txid: string, address: string, received: number, sent: number, time: string) => {
+      await source.query(
+        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "block_time", "fee", "vsize",
+           "status", "synced_at")
+         VALUES ('Bitcoin', $1, '00', 100, $2, 500, 100, 'confirmed', now() - interval '1 hour')`,
+        [txid, time],
+      );
+      await source.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent")
+         VALUES ('Bitcoin', $1, $2, $3, $4)`,
+        [address, txid, received, sent],
+      );
+    };
+    // the payout DFX names, the pay-in of a sell, a payout DFX has not named yet, a receive of its own, and a receive
+    // of the expired address
+    await chainTx(TXID(6), FIXED_ADDRESS, 200_000, 0, '2026-12-06T11:00:00.000Z');
+    await chainTx(TXID(7), FIXED_ADDRESS, 0, 100_500, '2026-12-07T11:00:00.000Z');
+    await chainTx(TXID(8), FIXED_ADDRESS, 30_000, 0, '2026-12-08T11:00:00.000Z');
+    await chainTx(TXID(9), FIXED_ADDRESS, 40_000, 0, '2026-12-09T11:00:00.000Z');
+    await chainTx(TXID(10), EXPIRED_ADDRESS, 50_000, 0, '2026-12-09T12:00:00.000Z');
+
+    await service.saveLink(C, CREDENTIAL);
+    const [row] = await source.query(
+      `SELECT "credential", "key_id", "updated_at" FROM "dfx_link" WHERE "wallet_account_id" = $1`,
+      [C],
+    );
+    const link = {
+      walletAccountId: C,
+      credential: row.credential,
+      keyId: row.key_id,
+      failures: 0,
+      updatedAt: row.updated_at,
+    };
+    const rows = parseDfxHistory({
+      transactions: [
+        {
+          uid: 'C1',
+          type: 'Buy',
+          state: 'Completed',
+          inputAmount: 200,
+          inputAsset: 'CHF',
+          inputPaymentMethod: 'Bank',
+          outputAmount: 0.002,
+          outputAsset: 'BTC',
+          outputBlockchain: 'Bitcoin',
+          outputTxId: TXID(6),
+          date: '2026-12-06T10:00:00.000Z',
+        },
+        {
+          uid: 'C2',
+          type: 'Sell',
+          state: 'Completed',
+          inputAmount: 0.001,
+          inputAsset: 'BTC',
+          inputBlockchain: 'Bitcoin',
+          inputTxId: TXID(7),
+          outputAmount: 90,
+          outputAsset: 'EUR',
+          outputPaymentMethod: 'Bank',
+          date: '2026-12-07T10:00:00.000Z',
+        },
+        {
+          uid: 'C3',
+          type: 'Buy',
+          state: 'PayoutInProgress',
+          inputAmount: 30,
+          inputAsset: 'CHF',
+          inputPaymentMethod: 'Bank',
+          outputAmount: 0.0003,
+          outputAsset: 'BTC',
+          outputBlockchain: 'Bitcoin',
+          date: '2026-12-08T10:00:00.000Z',
+        },
+      ],
+      unassigned: [],
+    }).rows;
+    expect(await dfx.saveHistory(link, rows, new Date(Date.now() + 60_000))).toBe(true);
+
+    expect(await history.dueAccounts(10)).toContain(C);
+    await matchJob(history, new MemoryLogger()).run();
+    expect(await history.dueAccounts(10)).not.toContain(C);
+    const page = await service.page(C, undefined, undefined);
+    expect(page.entries.map((entry) => [entry.id, entry.kind, entry.state])).toEqual([
+      [`c-Bitcoin-${TXID(9)}`, 'receive', 'completed'],
+      ['d-C3', 'buy', 'processing'],
+      ['d-C2', 'sell', 'completed'],
+      ['d-C1', 'buy', 'completed'],
+    ]);
+    // each chain transaction once: the named payout and pay-in, and the payout DFX has not named yet, are in their
+    // entries; the expired address is no longer the wallet's
+    expect((await service.entry(C, 'd-C1')).chainTransactions).toEqual([
+      expect.objectContaining({ txId: TXID(6), direction: 'in', amount: '0.002', synced: true, confirmed: true }),
+    ]);
+    const sell = await service.entry(C, 'd-C2');
+    expect(sell.legs).toEqual([{ assetId: 'Bitcoin:BTC', amount: '0.001', direction: 'out' }]);
+    expect(sell.fees).toEqual([{ kind: 'network', amount: '0.000005', assetId: 'Bitcoin:BTC' }]);
+    expect((await service.entry(C, 'd-C3')).chainTxIds).toEqual([{ networkId: 'Bitcoin', txId: TXID(8) }]);
+    expect(page.entries.some((entry) => entry.chainTxIds.some((ref) => ref.txId === TXID(10)))).toBe(false);
+    // A's history is unchanged: the fixed address is not A's
+    expect((await service.page(A, undefined, undefined)).entries.some((entry) => entry.id.endsWith(TXID(9)))).toBe(
+      false,
+    );
+
+    // a first request after the last match makes the account due at once; an expired request leaves the history
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await source.query(
+      `UPDATE "btc_address_request" SET "first_requested_at" = now(), "last_requested_at" = now()
+       WHERE "wallet_account_id" = $1 AND "address" = $2`,
+      [C, EXPIRED_ADDRESS],
+    );
+    expect(await history.dueAccounts(10)).toContain(C);
+    await matchJob(history, new MemoryLogger()).run();
+    expect((await service.page(C, undefined, undefined)).entries.map((entry) => entry.id)).toContain(
+      `c-Bitcoin-${TXID(10)}`,
+    );
+    await source.query(
+      `UPDATE "btc_address_request" SET "last_requested_at" = now() - interval '400 days' WHERE "wallet_account_id" = $1`,
+      [C],
+    );
+    await source.query(`UPDATE "wallet_history_state" SET "due" = true WHERE "wallet_account_id" = $1`, [C]);
+    // without a current request and a descriptor the account has a history only through its link
+    expect(await history.dueAccounts(10)).toContain(C);
+    await matchJob(history, new MemoryLogger()).run();
+    expect((await service.page(C, undefined, undefined)).entries.map((entry) => entry.id)).toEqual([
+      'd-C3',
+      'd-C2',
+      'd-C1',
+    ]);
   });
 
   it('answers decimals of Postgres without trailing zeros', () => {
