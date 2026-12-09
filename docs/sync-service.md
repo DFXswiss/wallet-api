@@ -683,8 +683,8 @@ reservedDelta, orderId?, transactionUid?, created }`, `type` one of `DepositCred
 The DFX history part (`src/sync/dfx/`, README.md "DFX history") runs only while the feature `dfxHistory` of the
 environment is on (`src/config/environments/<env>.ts`: on in `dev`, off in `stg`, `prd`, and `loc`). Then the job
 `history.match` always runs, and the job `dfx.links` when both variables below are set; without them the service warns
-and links stay unsynced, one without the other stops the start. The fiat balance jobs (section "Fiat balances" above)
-use the same two variables with the same rules and run while `fiatBalances` and `dfxHistory` are both on.
+and links stay unsynced, one without the other stops the start. The fiat balance job (section "Fiat balances" above)
+uses the same two variables with the same rules and runs while `fiatBalances` and `dfxHistory` are both on.
 
 | Variable                  | Required     | Meaning                                                                                                                |
 | ------------------------- | ------------ | ---------------------------------------------------------------------------------------------------------------------- |
