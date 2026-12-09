@@ -112,7 +112,7 @@ slow job faster instead of raising its `timeout-minutes`.
   registry with the feature switches (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the
   pre-computed portfolio (its sync job, its routes, and the migration `1798800000000-PortfolioHistory`), of the DFX
   history (its sync jobs, its routes, and the migration `1798950000000-DfxHistory`), and of the wallets of an account
-  (routes, the shared plaintext detector, and the migration `1798960000000-WalletManagement`), among them the grants of
+  (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), among them the grants of
   the two database roles, and 100 % coverage of their modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.

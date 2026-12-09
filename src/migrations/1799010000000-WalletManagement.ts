@@ -54,8 +54,8 @@ async function replacePurposeCheck(queryRunner: QueryRunner, name: string, purpo
   await queryRunner.query(`ALTER TABLE "encrypted_secret" ADD CONSTRAINT "${next}" CHECK ("purpose" IN (${list}))`);
 }
 
-export class WalletManagement1798960000000 implements MigrationInterface {
-  name = 'WalletManagement1798960000000';
+export class WalletManagement1799010000000 implements MigrationInterface {
+  name = 'WalletManagement1799010000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));

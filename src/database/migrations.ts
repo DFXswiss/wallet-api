@@ -23,8 +23,8 @@ import { PreparedPaymentUnsubmittedIndex1798750000000 } from '../migrations/1798
 import { PortfolioHistory1798800000000 } from '../migrations/1798800000000-PortfolioHistory';
 import { PasswordWallet1798810000000 } from '../migrations/1798810000000-PasswordWallet';
 import { DfxHistory1798950000000 } from '../migrations/1798950000000-DfxHistory';
-import { WalletManagement1798960000000 } from '../migrations/1798960000000-WalletManagement';
 import { UltraMultisig1799000000000 } from '../migrations/1799000000000-UltraMultisig';
+import { WalletManagement1799010000000 } from '../migrations/1799010000000-WalletManagement';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -53,6 +53,6 @@ export const WALLET_MIGRATIONS = [
   PortfolioHistory1798800000000,
   PasswordWallet1798810000000,
   DfxHistory1798950000000,
-  WalletManagement1798960000000,
   UltraMultisig1799000000000,
+  WalletManagement1799010000000,
 ];
