@@ -400,8 +400,9 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    field cannot be refused before the route that carries it. Deviation: `passwordWallet` is also a request value of
    the imported-seed writes, which stay on, and of the key slots of the wallet routes (`walletManagement`): while it is
    off, a `passphrase` slot answers 400 `SlotKindNotSupported`
-   (not 403) after the session check, the JSON type check, and the write budget (429 `ImportedSeedRateLimited`), so it
-   counts against the budget. On `POST imported-seeds/:id/slots` the JSON type check no longer asks such a slot for a
+   (not 403) after the session check, the JSON type check, and the write budget of the route (429
+   `ImportedSeedRateLimited` on the imported-seed writes, 429 `WalletsRateLimited` on the wallet routes, where the
+   plaintext check comes before the JSON type check), so it counts against the budget. On `POST imported-seeds/:id/slots` the JSON type check no longer asks such a slot for a
    `credentialId`, where before the feature one without it answered 400 `BadRequest` before the budget; on
    `POST imported-seeds` the answer is unchanged (README.md, "Features"). Recommendation: keep it so; the slot kind is
    checked by the service that checks every other field of a slot. Deviation: `ultra` has no sync job of its own; the

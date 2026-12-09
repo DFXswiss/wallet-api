@@ -199,12 +199,14 @@ on refuses it while off as named below, with the same answer or, for a `passphra
 - `passwordWallet`: the wallet seed of a passkey without PRF under a personal password (section "Password wallet"):
   `GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password/begin` and `POST /v1/wallet/seed/password`, the
   field `seedProtection` of `POST /v1/wallet/register/finish` (while off, a request that carries it answers 403
-  `WalletFeatureDisabled`), and the `passphrase` key slots and plaintext guard of the imported-seed writes that take a
-  key slot. While it is off, a `passphrase` slot of `POST /v1/wallet/imported-seeds` or
-  `POST /v1/wallet/imported-seeds/:id/slots` answers 400 `SlotKindNotSupported` after the session check, the JSON type
-  check, and the write budget (429 `ImportedSeedRateLimited`), so it counts against the budget. On the slot route the
-  JSON type check no longer asks such a slot for a `credentialId`; before the feature, one without it answered 400
-  `BadRequest` there, before the budget.
+  `WalletFeatureDisabled`), the `passphrase` key slots and plaintext guard of the imported-seed writes that take a key
+  slot, and the `passphrase` key slots of the private-key wallets and imported seeds on `POST /v1/wallet/wallets/private-key`
+  and `POST /v1/wallet/wallets/:id/slots` (section "Wallets"). While it is off, a `passphrase` slot of
+  `POST /v1/wallet/imported-seeds` or `POST /v1/wallet/imported-seeds/:id/slots` answers 400 `SlotKindNotSupported`
+  after the session check, the JSON type check, and the write budget (429 `ImportedSeedRateLimited`), so it counts
+  against the budget; on the two wallet routes it answers the same after their checks of section "Wallets" and their
+  budget (429 `WalletsRateLimited`). On the imported-seed slot route the JSON type check no longer asks such a slot for
+  a `credentialId`; before the feature, one without it answered 400 `BadRequest` there, before the budget.
 - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history` (section "Portfolio"), and
   the portfolio job of the sync service, which does not run while the switch is off.
 - `ultra`: the five `/v1/wallet/ultra/:blockchain/*` routes (section "DFX Ultra").
