@@ -16,6 +16,7 @@ export const DevEnvironment: EnvironmentConfig = {
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
   walletFeatures: {
     assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
+    businessReceipts: true, // PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/...)
     chainReceipts: true, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
     dfxHistory: true, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
     hardwareWallets: true, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
