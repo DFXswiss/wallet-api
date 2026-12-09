@@ -113,6 +113,14 @@ secret only through the `with:`, `env:` or `secrets:` the test scans), and a dif
 `yaml` package read a file (the test resolves merge keys and refuses duplicate keys, so it reads at least as much as
 GitHub runs). `secrets['GITHUB_TOKEN']` counts as a stored secret (stricter than needed).
 
+One job reads a secret outside an environment: `e2e` of `full-stack-e2e.yml` (the Full-stack E2E check, see
+CONTRIBUTING.md). It hands exactly the repository secret `E2E_API_CHECKOUT_KEY`, a read-only deploy key of the private
+API repository, to the shared full-stack workflow, and nothing else. It runs without an environment because the check
+must not create a GitHub deployment on every pull request event. The test exempts exactly that shape: that file, that
+job, a `secrets:` map with only that key whose value names only that secret, no other secret use, no identity token and
+no `environment:`; any other form of it fails. The key grants read access to the API source only; it is no release
+credential, and it is not one of the secrets steps 1 to 3 below move into the environments.
+
 The `environment:` lines alone protect nothing. When a job names an environment that does not exist, GitHub creates it
 on the first run, without a branch policy and without secrets, and the job runs; repository and organization secrets
 stay readable by every job, with or without an environment. The protection holds only once all of the required
