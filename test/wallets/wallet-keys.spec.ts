@@ -4,12 +4,11 @@ import { BITCOIN_NETWORKS } from '../../src/bitcoin/bitcoin-network';
 import { deriveAddress, descriptorChecksum } from '../../src/bitcoin/chain/wallet-descriptor';
 import {
   MAX_KEY_DECODES,
-  decodeBase58Check,
-  findSecret,
-  looksLikeSecret,
-  parseExtendedKey,
-  publicKeyAddresses,
-} from '../../src/wallets/wallet-keys';
+  base58check as decodeBase58Check,
+  findPlaintextSecret as findSecret,
+  looksLikePlaintextSecret as looksLikeSecret,
+} from '../../src/encrypted-secret/plaintext-secret';
+import { parseExtendedKey, publicKeyAddresses } from '../../src/wallets/wallet-keys';
 import {
   COMPRESSED_G,
   MNEMONIC,

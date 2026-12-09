@@ -13,7 +13,11 @@ export type PriceQuoteRow = {
 export type PriceSeriesRows = {
   /** Oldest first, Unix seconds. */
   points: { time: number; price: number }[];
-  /** When the sync service wrote the series (the oldest row, if they differ). */
+  /**
+   * Write time of the newest point of the series: its `synced_at`, set by the current price when it writes the point,
+   * and for a point filled from the source its own time. A fill of an older hole does not make a series fresh whose
+   * newest point is old, and a filled end is never fresher than its price.
+   */
   syncedAt: Date;
 };
 
@@ -49,10 +53,9 @@ export class PriceStore {
     if (rows.length === 0) {
       return null;
     }
-    const syncedAt = rows.reduce((oldest, row) => Math.min(oldest, new Date(row.synced_at).getTime()), Infinity);
     return {
       points: rows.map((row) => ({ time: Number(row.time), price: Number(row.price) })),
-      syncedAt: new Date(syncedAt),
+      syncedAt: new Date(rows[rows.length - 1].synced_at),
     };
   }
 }

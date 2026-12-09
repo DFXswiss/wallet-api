@@ -16,6 +16,11 @@ export const LocEnvironment: EnvironmentConfig = {
   },
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
   walletFeatures: {
-    walletManagement: true, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets
+    assetList: false, // GET /v1/wallet/assets: the central registry of networks and assets
+    chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
+    hardwareWallets: false, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
+    passwordWallet: false, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
+    portfolioHistory: false, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
+    walletManagement: false, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets
   },
 };

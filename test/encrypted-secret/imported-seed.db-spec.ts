@@ -5,9 +5,10 @@ import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balanc
 import { ChainService } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { featuresWith } from '../wallet-features.fixtures';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { EncryptedSecret1798730000000 } from '../../src/migrations/1798730000000-EncryptedSecret';
-import { WalletManagement1798810000000 } from '../../src/migrations/1798810000000-WalletManagement';
+import { WalletManagement1798820000000 } from '../../src/migrations/1798820000000-WalletManagement';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
 import { parsePayload, parseSlot } from '../../src/encrypted-secret/encrypted-secret.format';
 import { ImportedSeedService, MAX_IMPORTED_SEEDS_PER_ACCOUNT } from '../../src/encrypted-secret/imported-seed.service';
@@ -49,7 +50,8 @@ describe('imported seeds in the database (M-03 part B)', () => {
     await owner.query(`GRANT "${API_ROLE}" TO "${LOGIN}"`);
     await owner.query(`GRANT CONNECT ON DATABASE "${new URL(testDatabaseUrl()).pathname.slice(1)}" TO "${LOGIN}"`);
     api = await apiSource();
-    service = new ImportedSeedService(new EncryptedSecretStore(api));
+    // The feature passwordWallet off: the behaviour before it (test/encrypted-secret/wallet-seed.db-spec.ts has it on).
+    service = new ImportedSeedService(new EncryptedSecretStore(api), featuresWith({ passwordWallet: false }));
   });
 
   afterAll(async () => {
@@ -728,12 +730,12 @@ describe('imported seeds in the database (M-03 part B)', () => {
     const runner = owner.createQueryRunner();
     try {
       // The later migration that builds on these tables goes first, and comes back last.
-      await new WalletManagement1798810000000().down(runner);
+      await new WalletManagement1798820000000().down(runner);
       await new EncryptedSecret1798730000000().down(runner);
       expect(await owner.query(`SELECT "id" FROM "btc_wallet_descriptor"`)).toEqual([{ id: passkey.descriptorId }]);
       expect(await owner.query(`SELECT to_regclass('encrypted_secret') AS t`)).toEqual([{ t: null }]);
       await new EncryptedSecret1798730000000().up(runner);
-      await new WalletManagement1798810000000().up(runner);
+      await new WalletManagement1798820000000().up(runner);
     } finally {
       await runner.release();
     }

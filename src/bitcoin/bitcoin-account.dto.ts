@@ -22,6 +22,21 @@ export class BitcoinAccountRequestDto {
   @IsString({ each: true })
   addresses?: string[];
 
+  @ApiPropertyOptional({
+    description:
+      'The BIP-84 receive addresses the device may use, in derivation order from index 0 (P2WPKH on the route ' +
+      'network); not together with `addresses`. The service runs the gap-limit scan: it watches and answers only the ' +
+      'addresses up to 5 unused ones after the last used one, and answers `receiveIndex`, `receiveAddress`, and ' +
+      '`receiveAddressReused`.',
+    type: [String],
+    minItems: 1,
+    maxItems: MAX_WALLET_ADDRESSES,
+  })
+  @IsAbsentOr()
+  @IsArray()
+  @IsString({ each: true })
+  receiveAddresses?: string[];
+
   @ApiPropertyOptional({ minimum: 1, maximum: MAX_HISTORY_LIMIT, default: DEFAULT_HISTORY_LIMIT, type: 'integer' })
   @IsAbsentOr()
   @IsNumber()
@@ -170,4 +185,29 @@ export class BitcoinAccountResponseDto {
       'in the last 7 days, newest first (at most 50).',
   })
   outgoing: BitcoinOutgoingDto[];
+
+  @ApiProperty({
+    type: BitcoinOutgoingDto,
+    nullable: true,
+    description:
+      'The account’s unresolved payment of this blockchain: its oldest `queued` transaction (wallet-api holds the ' +
+      'signed payment, the node has not accepted it yet), or null. While there is one, `prepare` answers 409 ' +
+      '`PaymentUnresolved`; the sync service resolves it.',
+  })
+  unresolvedPayment: BitcoinOutgoingDto | null;
+
+  @ApiPropertyOptional({
+    description:
+      'With `receiveAddresses` only: the index of the address to show and to receive the change, the first after ' +
+      'the last used one (at most the last address sent).',
+  })
+  receiveIndex?: number;
+
+  @ApiPropertyOptional({ description: 'With `receiveAddresses` only: the address at `receiveIndex`.' })
+  receiveAddress?: string;
+
+  @ApiPropertyOptional({
+    description: 'With `receiveAddresses` only: true when every address sent is used, so `receiveAddress` is reused.',
+  })
+  receiveAddressReused?: boolean;
 }

@@ -12,7 +12,7 @@ import { LOCK_DESCRIPTOR_LINKS_SHARED } from '../../src/bitcoin/chain/address-re
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
 import { parsePayload, parseSlots } from '../../src/encrypted-secret/encrypted-secret.format';
-import { WalletManagement1798810000000 } from '../../src/migrations/1798810000000-WalletManagement';
+import { WalletManagement1798820000000 } from '../../src/migrations/1798820000000-WalletManagement';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
 import { parseExtendedKey, publicKeyAddresses } from '../../src/wallets/wallet-keys';
@@ -1087,7 +1087,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     });
 
     it('adds and removes only private-key in the check of the purposes, before and after the wallet seed', async () => {
-      const migration = new WalletManagement1798810000000();
+      const migration = new WalletManagement1798820000000();
       const runner = owner.createQueryRunner();
       const check = async (): Promise<{ name: string; definition: string }> => {
         const rows = await owner.query(
@@ -1145,7 +1145,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
 
     it('refuses a rollback that would lose a private key, and rolls back and up again otherwise', async () => {
       await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(12, COMPRESSED_G));
-      const migration = new WalletManagement1798810000000();
+      const migration = new WalletManagement1798820000000();
       const runner = owner.createQueryRunner();
       try {
         await expect(migration.down(runner)).rejects.toThrow('the rollback is refused');

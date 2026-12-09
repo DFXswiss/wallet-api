@@ -68,6 +68,17 @@ export class BitcoinPrepareRequestDto {
   @IsAbsentOr()
   @IsBoolean()
   allowOwnDestination?: boolean;
+
+  @ApiPropertyOptional({
+    default: false,
+    description:
+      'For a hardware wallet: add the BIP-32 derivation (master fingerprint and full path) of every input and of the ' +
+      'change output to the PSBT, from the registered descriptor that derives the addresses. Feature `hardwareWallets`; ' +
+      'while it is off, `true` answers 403 `WalletFeatureDisabled`.',
+  })
+  @IsAbsentOr()
+  @IsBoolean()
+  bip32Derivation?: boolean;
 }
 
 export class BitcoinPreparedInputDto {
@@ -105,7 +116,11 @@ export class BitcoinPrepareResponseDto {
   @ApiProperty()
   blockchain: string;
 
-  @ApiProperty({ description: 'Unsigned BIP-174 PSBT, base64. Each input carries witnessUtxo; no BIP-32 paths.' })
+  @ApiProperty({
+    description:
+      'Unsigned BIP-174 PSBT, base64. Each input carries witnessUtxo and nonWitnessUtxo; BIP-32 derivation of the ' +
+      'inputs and the change output only with `bip32Derivation: true`.',
+  })
   psbt: string;
 
   @ApiProperty({ description: 'Txid the signed transaction will have.' })

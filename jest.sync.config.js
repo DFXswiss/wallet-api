@@ -1,8 +1,10 @@
-// The tests of the sync service, of the routes that read its tables, of sending through the database, of the wallets
-// of an account (routes, migration `1798810000000-WalletManagement`), and of the feature switches and their guard
-// (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. The `*.db-spec.ts`
-// tests need a Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test`
-// runs the `*.spec.ts` tests as well, without the database.
+// The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
+// sending through the database, of the central asset registry, of the pre-computed portfolio (sync job, routes,
+// migration `1798800000000-PortfolioHistory`), of the wallets of an account (routes, migration
+// `1798820000000-WalletManagement`), and of the feature switches and their guard (`test/wallet-features.spec.ts`), with
+// 100 % coverage of these modules: `npm run test:sync`. The `*.db-spec.ts` tests need a Postgres database that they
+// wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the `*.spec.ts` tests as well, without
+// the database.
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
@@ -22,8 +24,16 @@ module.exports = {
     // M-03 part B: the encrypted secrets and the imported seeds on top of them.
     '<rootDir>/test/encrypted-secret/**/*.spec.ts',
     '<rootDir>/test/encrypted-secret/**/*.db-spec.ts',
-    // The feature switches and the wallets of an account (README, "Wallets").
+    // The central asset registry and the feature switches.
+    '<rootDir>/test/assets/**/*.db-spec.ts',
+    // The PDF receipts of chain transactions.
+    '<rootDir>/test/receipts/**/*.spec.ts',
+    '<rootDir>/test/receipts/**/*.db-spec.ts',
     '<rootDir>/test/wallet-features.spec.ts',
+    // The pre-computed portfolio (sync job and routes).
+    '<rootDir>/test/portfolio/**/*.spec.ts',
+    '<rootDir>/test/portfolio/**/*.db-spec.ts',
+    // The wallets of an account (README, "Wallets").
     '<rootDir>/test/wallets/**/*.spec.ts',
     '<rootDir>/test/wallets/**/*.db-spec.ts',
   ],
@@ -49,21 +59,36 @@ module.exports = {
     // M-03 part B: the encrypted secrets (endpoint side).
     'src/migrations/1798730000000-EncryptedSecret.ts',
     'src/encrypted-secret/**/*.ts',
+    // The password wallet (feature passwordWallet) on top of them.
+    'src/migrations/1798810000000-PasswordWallet.ts',
+    // Step 6: the index of the unsubmitted prepared payments.
+    'src/migrations/1798750000000-PreparedPaymentUnsubmittedIndex.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
     'src/bitcoin/bitcoin-send.store.ts',
+    // The derivation of a hardware wallet's keys in a prepared payment.
+    'src/bitcoin/hardware-wallet.ts',
     // Step 4: the price routes (endpoint side).
     'src/prices/**/*.ts',
     // Step 7: the lookups that wait for their sync.
     'src/config/wallet-lookups.ts',
     'src/lnurl/lnurl.service.ts',
     'src/ens/ens.service.ts',
-    // The feature switches and the wallets of an account (endpoint side).
+    // The central asset registry and the feature switches.
+    'src/assets/**/*.ts',
+    'src/migrations/1798741200000-AssetRegistry.ts',
+    // The PDF receipts of chain transactions (from the database).
+    'src/receipts/**/*.ts',
+    'src/bitcoin/receipt/**/*.ts',
     'src/config/wallet-features.ts',
     'src/config/wallet-feature.guard.ts',
+    // The pre-computed portfolio (endpoint side; the sync job is under src/sync/).
+    'src/portfolio/**/*.ts',
+    'src/migrations/1798800000000-PortfolioHistory.ts',
+    // The wallets of an account (endpoint side).
     'src/wallets/**/*.ts',
-    'src/migrations/1798810000000-WalletManagement.ts',
+    'src/migrations/1798820000000-WalletManagement.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

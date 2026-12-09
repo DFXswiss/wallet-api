@@ -15,6 +15,11 @@ export const DevEnvironment: EnvironmentConfig = {
   },
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
   walletFeatures: {
+    assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
+    chainReceipts: true, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
+    hardwareWallets: true, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
+    passwordWallet: true, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
+    portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
     walletManagement: true, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets
   },
 };

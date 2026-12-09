@@ -91,7 +91,8 @@ export class BitcoinBalanceHistoryResponseDto {
   complete: boolean;
 
   @ApiProperty({
-    description: 'When the sync service last wrote the price series of `currency` and `period` (ISO).',
+    description:
+      'Write time of the newest point of the price series of `currency` and `period` (ISO); a point filled from the source counts at its own time.',
   })
   pricesSyncedAt: string;
 

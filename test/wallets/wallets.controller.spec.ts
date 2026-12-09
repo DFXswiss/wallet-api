@@ -15,6 +15,7 @@ import {
 } from '../../src/wallets/wallets-limiter';
 import { WalletsModule } from '../../src/wallets/wallets.module';
 import { WalletsService } from '../../src/wallets/wallets.service';
+import { featuresWith } from '../wallet-features.fixtures';
 import { MNEMONIC, WIF_MAIN, accountKey } from './fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000f1';
@@ -135,7 +136,7 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
         SessionGuard,
         PlaintextSecretGuard,
         WalletsLimiter,
-        { provide: WalletFeatures, useValue: new WalletFeatures({ walletManagement }) },
+        { provide: WalletFeatures, useValue: featuresWith({ walletManagement }) },
         { provide: SessionAccountService, useValue: accounts },
         { provide: WalletsService, useValue: service },
       ],

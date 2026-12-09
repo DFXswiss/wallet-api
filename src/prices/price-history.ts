@@ -1,5 +1,5 @@
 import { walletError } from '../common/wallet-error';
-import { PRICE_CURRENCIES, PRICE_PERIODS, PriceCurrency, PricePeriod } from './price-periods';
+import { PRICE_CURRENCIES, PRICE_PERIODS, PRICE_PERIOD_SECONDS, PriceCurrency, PricePeriod } from './price-periods';
 
 /** Fiat currencies of the chart, lower case as in the query string. */
 export const PRICE_HISTORY_CURRENCIES = PRICE_CURRENCIES;
@@ -13,13 +13,7 @@ export type PriceHistoryPeriod = PricePeriod;
 export const MAX_HISTORY_POINTS = 120;
 
 /** Length of a period in seconds; `all` has no fixed length. */
-export const PERIOD_SECONDS: Readonly<Record<PriceHistoryPeriod, number | null>> = Object.freeze({
-  '1d': 24 * 60 * 60,
-  '1w': 7 * 24 * 60 * 60,
-  '1m': 30 * 24 * 60 * 60,
-  '1y': 365 * 24 * 60 * 60,
-  all: null,
-});
+export const PERIOD_SECONDS = PRICE_PERIOD_SECONDS;
 
 export type PricePoint = {
   /** Unix seconds. */

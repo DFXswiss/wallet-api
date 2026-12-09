@@ -18,6 +18,8 @@ import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { signSparkMessage } from '../spark-identity-proof.fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
+import { WalletFeatures } from '../../src/config/wallet-features';
+import { allFeaturesOn } from '../wallet-features.fixtures';
 import { KNOWN_ENDPOINT_VIOLATIONS } from './known-violations';
 import { NetworkGuard } from './network-guard';
 import { TestAuthenticator } from './test-authenticator';
@@ -57,6 +59,9 @@ const SPARK_RECEIVE = '00000000-0000-4000-8000-0000000005b1';
 const SPARK_SEND = '00000000-0000-4000-8000-0000000005c1';
 const SPARK_REFUSED_SEND = '00000000-0000-4000-8000-0000000005c2';
 
+/** The transaction the receipt case renders: the stored previous transaction of storeSyncedChain, paying RECEIVE. */
+const RECEIPT_TXID = spendableUtxo(100_000, 'f').txid;
+
 /** A regtest account key (tpub) for the descriptor case, from a fixed seed. */
 const DESCRIPTOR_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 1), { private: 0x04358394, public: 0x043587cf }).derive(
   "m/84'/1'/0'",
@@ -89,10 +94,11 @@ type Case = {
   method: 'GET' | 'POST' | 'PUT' | 'DELETE';
   path: string;
   /**
-   * Session of the test account (`true`), of the account whose passkey the revoke cases revoke, or a session of the
-   * test account of its own that the sign-out case ends.
+   * Session of the test account (`true`), of the account whose passkey the revoke cases revoke, a session of the
+   * test account of its own that the sign-out case ends, or of the account whose passkey signs the step-up of a
+   * password change.
    */
-  session?: boolean | 'revoker' | 'signOut';
+  session?: boolean | 'revoker' | 'signOut' | 'stepUp';
   /** The body, or a function that builds it right before the request (a passkey ceremony needs a fresh challenge). */
   json?: unknown | (() => Promise<unknown>);
   text?: string;
@@ -107,6 +113,7 @@ type Context = {
   registerBody: () => Promise<unknown>;
   authenticateBody: () => Promise<unknown>;
   revokeBody: () => Promise<unknown>;
+  passwordChangeBody: () => Promise<unknown>;
   sparkSessionBody: () => Promise<unknown>;
 };
 
@@ -263,6 +270,26 @@ function cases(context: Context): Case[] {
       path: `${bitcoin}/descriptor`,
       session: true,
       json: { descriptor: `wpkh([00000000/84h/1h/0h]${DESCRIPTOR_KEY}/<0;1>/*)` },
+    },
+    {
+      route: `POST ${bitcoinRoute}/prepare`,
+      label: 'prepare a payment for a hardware wallet',
+      // The feature switch reaches the Nest-wired service: with hardwareWallets on, the derivation logic ran and found
+      // none for the passkey addresses (a lost WalletFeatures injection would answer 403 WalletFeatureDisabled).
+      // Refused before anything is stored, so the next case still finds the coins.
+      status: 422,
+      code: 'DerivationUnknown',
+      method: 'POST',
+      path: `${bitcoin}/prepare`,
+      session: true,
+      json: {
+        addresses: [RECEIVE, CHANGE],
+        changeAddress: CHANGE,
+        destination: DESTINATION,
+        amount: '40000',
+        feeRateSatPerVb: 2,
+        bip32Derivation: true,
+      },
     },
     {
       route: `POST ${bitcoinRoute}/prepare`,
@@ -485,7 +512,7 @@ function cases(context: Context): Case[] {
       session: true,
       json: {
         id: '00000000-0000-4000-8000-00000000a001',
-        payload: { v: 1, alg: 'A256GCM', nonce: 'AAAAAAAAAAAAAAAA', ciphertext: 'A'.repeat(64) },
+        payload: { v: 1, alg: 'A256GCM', nonce: 'AAAAAAAAAAAAAAAA', ciphertext: 'Q'.repeat(64) },
         slots: [
           {
             v: 1,
@@ -493,7 +520,7 @@ function cases(context: Context): Case[] {
             kind: 'passkey-prf',
             credentialId: 'bm90LW1pbmU',
             nonce: 'AAAAAAAAAAAAAAAA',
-            wrappedKey: 'A'.repeat(64),
+            wrappedKey: 'Q'.repeat(64),
           },
         ],
       },
@@ -512,7 +539,7 @@ function cases(context: Context): Case[] {
         kind: 'passkey-prf',
         credentialId: 'bm90LW1pbmU',
         nonce: 'AAAAAAAAAAAAAAAA',
-        wrappedKey: 'A'.repeat(64),
+        wrappedKey: 'Q'.repeat(64),
       },
     },
     {
@@ -534,7 +561,70 @@ function cases(context: Context): Case[] {
       session: true,
     },
 
-    // Wallets (feature walletManagement, on in loc): the database of this service only.
+    // The wallet seed of a password account (feature passwordWallet, switched on for this test): the database of this
+    // service only. The test account is inserted without seedProtection, so it is a prf account.
+    {
+      route: 'GET /v1/wallet/seed',
+      label: 'wallet seed',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/seed',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/seed',
+      label: 'store the wallet seed',
+      status: 409,
+      code: 'SeedProtectionMismatch',
+      method: 'POST',
+      path: '/v1/wallet/seed',
+      session: true,
+      json: {
+        id: '00000000-0000-4000-8000-00000000d001',
+        payload: { v: 1, alg: 'A256GCM', nonce: 'AAAAAAAAAAAAAAAA', ciphertext: 'Q'.repeat(64) },
+        slots: [
+          {
+            v: 1,
+            id: '00000000-0000-4000-8000-00000000e001',
+            kind: 'passphrase',
+            kdf: {
+              name: 'argon2id',
+              version: 19,
+              memoryKiB: 65536,
+              iterations: 3,
+              parallelism: 1,
+              salt: 'A'.repeat(22),
+            },
+            nonce: 'AAAAAAAAAAAAAAAA',
+            wrappedKey: 'Q'.repeat(64),
+          },
+        ],
+      },
+    },
+    {
+      // The account of a software passkey: the begin stores a step-up challenge for it.
+      route: 'POST /v1/wallet/seed/password/begin',
+      label: 'step-up of a password change',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/seed/password/begin',
+      session: 'stepUp',
+      json: {},
+    },
+    {
+      // A valid step-up assertion of that passkey: the change uses it up and reaches the replacement of the slots,
+      // which the account (no secret with a passphrase slot) refuses.
+      route: 'POST /v1/wallet/seed/password',
+      label: 'change the wallet password',
+      status: 409,
+      code: 'PassphraseSlotsMismatch',
+      method: 'POST',
+      path: '/v1/wallet/seed/password',
+      session: 'stepUp',
+      json: () => context.passwordChangeBody(),
+    },
+
+    // Wallets (feature walletManagement, switched on for this test): the database of this service only.
     {
       route: 'GET /v1/wallet/wallets',
       label: 'wallet list',
@@ -639,6 +729,38 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: `/v1/wallet/ens/name?address=0x${'ab'.repeat(20)}`,
     },
+
+    // The central registry of networks and assets (feature assetList, switched on for this test).
+    { route: 'GET /v1/wallet/assets', label: 'asset list', status: 200, method: 'GET', path: '/v1/wallet/assets' },
+
+    // PDF receipt of a chain transaction (wallet feature `chainReceipts`, switched on for this test): a confirmed transaction of
+    // RECEIVE (storeReceiptTransaction), rendered in the process.
+    {
+      route: `GET ${bitcoinRoute}/transactions/:txid/receipt`,
+      label: 'PDF receipt of a chain transaction',
+      status: 200,
+      method: 'GET',
+      path: `${bitcoin}/transactions/${RECEIPT_TXID}/receipt?currency=chf&language=de`,
+      session: true,
+    },
+
+    // The pre-computed portfolio (feature portfolioHistory, switched on for this test), answered from the stored series.
+    {
+      route: 'GET /v1/wallet/portfolio',
+      label: 'portfolio',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/portfolio?currency=chf',
+      session: true,
+    },
+    {
+      route: 'GET /v1/wallet/portfolio/history',
+      label: 'portfolio history',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/portfolio/history?currency=chf&period=1w',
+      session: true,
+    },
   ];
 }
 
@@ -653,10 +775,13 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
   let token: string;
   let revokerToken: string;
   let signOutToken: string;
+  let stepUpToken: string;
   let submitBody: unknown;
-  // Two software passkeys: one signs the authenticate case, the other belongs to the account the revoke cases revoke.
+  // Three software passkeys: one signs the authenticate case, one belongs to the account the revoke cases revoke, and
+  // one signs the step-up of the password change (the revoke cases revoke the second one).
   const signer = new TestAuthenticator('localhost', 'http://localhost:3000');
   const revoked = new TestAuthenticator('localhost', 'http://localhost:3000');
+  const stepper = new TestAuthenticator('localhost', 'http://localhost:3000');
   const context = (): Context => ({
     submitBody: () => submitBody,
     registerBody: async () => {
@@ -673,6 +798,34 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     revokeBody: async () => {
       const begin = await post('/v1/wallet/revoke/begin', {}, revokerToken);
       return { challengeId: begin.challengeId, response: revoked.authenticate(begin.challenge) };
+    },
+    // A fresh step-up of the passkey of the account, and one new passphrase slot for a secret the account does not have.
+    passwordChangeBody: async () => {
+      const begin = await post('/v1/wallet/seed/password/begin', {}, stepUpToken);
+      return {
+        challengeId: begin.challengeId,
+        response: stepper.authenticate(begin.challenge),
+        slots: [
+          {
+            secretId: '00000000-0000-4000-8000-00000000d001',
+            slot: {
+              v: 1,
+              id: '00000000-0000-4000-8000-00000000e002',
+              kind: 'passphrase',
+              kdf: {
+                name: 'argon2id',
+                version: 19,
+                memoryKiB: 65536,
+                iterations: 3,
+                parallelism: 1,
+                salt: 'A'.repeat(22),
+              },
+              nonce: 'AAAAAAAAAAAAAAAA',
+              wrappedKey: 'Q'.repeat(64),
+            },
+          },
+        ],
+      };
     },
     // The stored Spark address is the key of the secret 1 (VALID_SPARK_ADDRESS); the device proves it holds it.
     sparkSessionBody: async () => {
@@ -716,6 +869,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(WalletFamilies)
       .useValue(allFamiliesOn())
+      .overrideProvider(WalletFeatures)
+      .useValue(allFeaturesOn())
       .compile();
     app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
     configureWalletApp(app, 'loc', process.env.PASSKEY_ORIGIN);
@@ -736,8 +891,10 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     await storeSyncedChain(dataSource);
     submitBody = await storeSignedPayment(dataSource);
     await storeSparkRows(dataSource);
+    await storeReceiptTransaction(dataSource);
     await registerPasskey(signer);
     revokerToken = await registerPasskey(revoked);
+    stepUpToken = await registerPasskey(stepper);
     guard.take();
   }, 60_000);
 
@@ -797,7 +954,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     const headers: Record<string, string> = {};
     let body: string | undefined;
     if (entry.session) {
-      const sessions = { revoker: revokerToken, signOut: signOutToken };
+      const sessions = { revoker: revokerToken, signOut: signOutToken, stepUp: stepUpToken };
       headers.authorization = `Bearer ${entry.session === true ? token : sessions[entry.session]}`;
     }
     if (json !== undefined) {
@@ -995,6 +1152,15 @@ async function storeSignedPayment(dataSource: DataSource): Promise<unknown> {
     ],
   );
   return { prepareId: row.id, transactionHex: signedHex({ psbt: unsigned.psbt, inputs }) };
+}
+
+/** The wallet's row of RECEIPT_TXID: RECEIVE (requested by the test account and synced since) received in it. */
+async function storeReceiptTransaction(dataSource: DataSource): Promise<void> {
+  await dataSource.query(
+    `INSERT INTO btc_address_transaction (blockchain, address, txid, received, sent, block_height)
+     VALUES ('BitcoinRegtest', $1, $2, 100000, 0, 100)`,
+    [RECEIVE, RECEIPT_TXID],
+  );
 }
 
 describe('the route list of the endpoint test', () => {

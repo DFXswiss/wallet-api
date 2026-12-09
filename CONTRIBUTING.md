@@ -35,25 +35,35 @@ this service and the sync service, not from the device (there is no exception fo
 Spark address and return destination checks and prices from its database. LNURL and Lightning-address lookups go
 through this service, which answers from its database; only the sync service contacts the LNURL servers (until step
 7b of docs/sync-migration-plan.md they are switched off). A pull
-request that moves the seed or the private key into this service is incomplete; the one exception is an imported seed
-or an imported private key as device-made ciphertext, section "Imported seeds: device-encrypted ciphertext only".
+request that moves the seed or the private key into this service in plaintext is incomplete; a seed or an imported
+private key reaches it only as device-made ciphertext, section "Seeds: device-encrypted ciphertext only".
 
-## Imported seeds: device-encrypted ciphertext only
+## Seeds: device-encrypted ciphertext only
 
-Seeds and private keys never reach this service. The one exception is an imported seed (M-03 part B): the service
-stores it only as ciphertext made on the device, never in plaintext and never with the key to it, and nothing in the
-service can decrypt it. This is the rule for the imported seeds
-of measure M-03 part B (DFXswiss/intern `docs/systems/wallet/abgleich-endanwender-wallet-2026-12-04/massnahmen.md`),
-approved by the owner on 2026-12-07 ("alles vollständig und professionell umsetzen", including this rule change). The
-routes and the format are README.md, section "Imported seeds". An imported private key (a `private-key` wallet of
-README.md, section "Wallets", from the owner's product requirements for the wallet, section 3: private keys and seeds
-are encrypted on the device, only encrypted secrets are stored centrally) falls under the same rule and format; only
-its public key arrives in plaintext.
+Seeds and private keys never reach this service in plaintext. A seed or an imported private key reaches it only as
+ciphertext made on the device, never with the key to it, and nothing in the service can decrypt it. Three kinds of
+secret are stored this way:
 
-A pull request is incomplete when it lets a seed, a BIP-39 passphrase, a private key, a PRF output, a data key, or a key
-that wraps one reach this service in plaintext (in a request, a response, a log, the database, or a backup); when it
-adds code that could decrypt a stored ciphertext or wrapped key (`test/encrypted-secret/imported-seed.controller.spec.ts`
-checks `src/` for it); or when it logs a stored ciphertext or wrapped key.
+- An imported seed (M-03 part B): the rule for the imported seeds of measure M-03 part B, approved by the owner on
+  2026-12-07 ("alles vollständig und professionell umsetzen", including this rule change). Routes and format:
+  README.md, section "Imported seeds".
+- The wallet's own seed of an account whose passkey has no PRF (feature `passwordWallet`): the device wraps its data key
+  under a key it derives from the user's personal password with Argon2id, and the service stores the ciphertext, the
+  wrapped key, and the public Argon2id parameters. The owner's requirements for the DFX Wallet ask for passkeys without
+  PRF with a mandatory personal password; this extension of the rule came with the pull request that adds the feature
+  and was approved by the owner on 2026-12-08, with the order to merge the wallet requirements completed in full.
+  Routes and format: README.md, section "Password wallet".
+- An imported private key (a `private-key` wallet, feature `walletManagement`): the owner's product requirements for
+  the wallet (section 3: private keys and seeds are encrypted on the device, only encrypted secrets are stored
+  centrally) put it under the same rule and format as an imported seed; only its public key arrives in plaintext.
+  Routes and format: README.md, section "Wallets".
+
+A pull request is incomplete when it lets a seed, a BIP-39 passphrase, a private key, a PRF output, a personal
+password, a key derived from one, a data key, or a key that wraps one reach this service in plaintext (in a request, a
+response, a log, the database, or a backup); when it adds code that could decrypt a stored ciphertext or wrapped key, or
+derive a key from a password (`test/encrypted-secret/imported-seed.controller.spec.ts` checks `src/` for both); when it
+weakens the minimum Argon2id parameters of README.md, section "Password wallet"; or when it logs a stored ciphertext or
+wrapped key.
 
 The repository starts with `main` only. The `ensure-branches.yml` workflow creates `develop` when that ref is absent.
 The `staging-from-main.yml` workflow owns `staging`, and nothing else does: it creates `staging` when absent,
@@ -90,9 +100,12 @@ slow job faster instead of raising its `timeout-minutes`.
   [docs/architecture-rule.md](docs/architecture-rule.md)).
 - `npm run test:sync` passes (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
-  database, of the price routes, of the encrypted secrets (imported seeds), of the wallets of an account, and of the
-  feature switches and their guard, among them the grants of the two database roles, and 100 % coverage of their
-  modules.
+  database, of the price routes, of the encrypted secrets (imported seeds and the wallet seed of the password wallet,
+  with the passkey step-up of a password change and the migration `1798810000000-PasswordWallet`), of the asset
+  registry with the feature switches (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the
+  pre-computed portfolio (its sync job, its routes, and the migration `1798800000000-PortfolioHistory`), and of the
+  wallets of an account (routes, the shared plaintext detector, and the migration `1798820000000-WalletManagement`),
+  among them the grants of the two database roles, and 100 % coverage of their modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
 
@@ -108,15 +121,20 @@ The time limits keep every run of a pull request or a push, waiting included, un
 - `main-pr-status.yml`: 3 minutes. Its runs share one concurrency group, so a run waits at most 3 minutes for the one
   before it and ends within 6 minutes; signal and status end within 7 minutes after GitHub starts the signal run. Its
   sweep every 10 minutes is no pull request or push run and has the same 3-minute limit.
-- `a38-guard.yml`: 4 minutes for a pull request event, a comment or a finished CI run, so an event that waits for the
-  run of the same head still ends within 8 minutes. The scheduled sweep of all open pull requests may take 45 minutes;
-  it is no pull request or push run.
+- `a38-guard.yml`: 4 minutes for a pull request event, a comment or a finished CI run; the runs of one pull request
+  share one concurrency group, so a run that waits for the run of the same pull request before it still ends within 8
+  minutes. The sweep of all open pull requests (schedule, or manual dispatch with `all_open`) may take 45 minutes; it
+  is no pull request or push run.
 - `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml`: build 5 minutes, then promote 2 minutes. Promote
   queues behind the promote of the same tag, so build, wait and promote end within 9 minutes.
 - `staging-from-main.yml` and `auto-release-pr.yaml` queue behind their own previous run: 4 minutes each, so wait and
   run end within 8 minutes. The other workflows have one job of 5 minutes and no queue.
 
-The workflows use GitHub-hosted runners only, never self-hosted ones. Pull requests from forks get no secret: the checks
+The workflows use GitHub-hosted runners only, never self-hosted ones: `test/workflow-runners.spec.ts` (part of
+`npm test`) fails on a `runs-on` that is not one of its GitHub-hosted labels, because a job whose label no runner serves
+waits in the queue without an error. The same test pins the parts of `a38-guard.yml` that must stay those of the
+template in DFXswiss/agent (triggers, concurrency, job condition, time limit, action inputs, and a pin equal to the one
+of the standard below). Pull requests from forks get no secret: the checks
 of a pull request read none, its token is read-only, and nothing is built for deployment or published from a pull
 request; images are published only on a push to `develop`, `staging` or `main` or by `workflow_dispatch`. Every action
 from outside this repository is pinned to a full commit SHA.
@@ -168,10 +186,12 @@ and no check run of a required name the merge stays blocked.
 
 One-time step at the release of this setup: the default branch is `main`, and GitHub runs a `workflow_run` workflow,
 `issue_comment` and `schedule` only from the default branch. So `main-pr-status.yml` and the guard's trigger on
-"a38 pr event" take effect only once the change is released to `main`. Until then the guard reacts to comments, the
-schedule, manual dispatch and finished runs of Wallet API CI, but not to "a38 pr event" (its old `pull_request_target`
-trigger on `main` fails at start), and the old checks "Release PR from the
-bot" and "Main only from develop" on `main` fail at start as well. The release pull request that carries the change can
+"a38 pr event" take effect only once the change is released to `main`. Until then the guard of `main` does not run at
+all: it asks for the runner `[self-hosted, dfxci-bot]`, which no longer serves this repository, so its runs for
+comments, the schedule, manual dispatch and finished runs of Wallet API CI wait in the queue, and its old
+`pull_request_target` trigger fails at start. The old checks "Release PR from the bot" and "Main only from develop" on
+`main` fail at start as well. This holds for every later change of `a38-guard.yml` too: a change on `develop` does
+nothing until the next release reaches `main`. The release pull request that carries the change can
 therefore get the two statuses from no workflow. For that one release pull request an admin checks its author
 (`github-actions[bot]`) and head (`DFXswiss/wallet-api@develop`) and either sets the two commit statuses "Release PR from
 the bot" and "Main only from develop" on its head once, or merges it with a bypass of the branch rule. At that moment the
@@ -310,9 +330,10 @@ Follow-up work, not part of this file:
 The feature configuration of this repository is in `src/config/environments/`: `dev.ts`, `stg.ts`, `prd.ts`, and
 `loc.ts` (local development and the test suite), one per value of `ENVIRONMENT`, of the type `EnvironmentConfig`
 (`environment-config.ts`) and listed in `index.ts`. Today it has three sections: `walletFamilies` (`bitcoin`, `spark`,
-`evm`, each `true` or `false`), `walletLookups` (`lnurl`, `ens`, each only `false` until step 7b of
-[docs/sync-migration-plan.md](docs/sync-migration-plan.md)), and `walletFeatures` (one switch per feature that is
-deployed switched off until it is released, each `true` or `false`; README.md, "Features"). Feature switches live only in these files; no environment
+`evm`, each `true` or `false`), `walletFeatures` (one switch per feature that is deployed before it is released, the
+list `WALLET_FEATURES` of `src/config/wallet-features.ts`, each `true` or `false`; README.md, "Features"), and
+`walletLookups` (`lnurl`, `ens`, each only `false` until step 7b of
+[docs/sync-migration-plan.md](docs/sync-migration-plan.md)). Feature switches live only in these files; no environment
 variable sets one (README.md, "Wallet families"; the Bitcoin sync is the exception named in point 5 below). Secrets
 and connection settings stay in environment variables. A new switch is a key of `EnvironmentConfig` or of one of its
 sections, and all four files set it.
@@ -330,18 +351,18 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    boolean switches; secrets and connection settings stay in environment variables. Met.
 2. The key set is a type over one list of features, so a missing or extra key fails the build; a test checks that every
    file has exactly the keys and only booleans, and that an unknown environment name is refused. Met:
-   `Record<WalletFamily, boolean>` over `WALLET_FAMILIES`, `Record<WalletLookup, false>` over `WALLET_LOOKUPS`, and
-   `Record<WalletFeature, boolean>` over `WALLET_FEATURES`; `test/environment-configs.spec.ts`,
-   `test/wallet-families.spec.ts`, `test/wallet-lookups.spec.ts`, and `test/wallet-features.spec.ts`.
+   `Record<WalletFamily, boolean>` over `WALLET_FAMILIES`, `Record<WalletFeature, boolean>` over `WALLET_FEATURES`, and
+   `Record<WalletLookup, false>` over `WALLET_LOOKUPS`; `test/environment-configs.spec.ts`,
+   `test/wallet-families.spec.ts`, `test/wallet-features.spec.ts`, and `test/wallet-lookups.spec.ts`.
 3. The environment is selected once at boot by `ENVIRONMENT`; a missing or unknown value stops boot and never falls
    back to a default. Met (`src/config/environment.ts`).
 4. Code reads a switch only through one accessor, never the file directly. Partly met: the files are read only by one
    module per section, `src/config/wallet-families.ts` (`readWalletFamilies`, `WalletFamilies`),
-   `src/config/wallet-lookups.ts` (`readWalletLookups`, `WalletLookups`), and `src/config/wallet-features.ts`
-   (`readWalletFeatures`, `WalletFeatures`), and `test/environment-configs.spec.ts` fails when any other module of
-   `src/` imports an environment file, by a relative path or by a `src/` path. Deviation: three accessor modules
-   instead of one. Recommendation: one accessor over the whole `EnvironmentConfig` that all three modules use, in a
-   pull request of its own.
+   `src/config/wallet-features.ts` (`readWalletFeatures`, `WalletFeatures`), and `src/config/wallet-lookups.ts`
+   (`readWalletLookups`, `WalletLookups`), and `test/environment-configs.spec.ts` fails when any other module of `src/`
+   imports an environment file, by a relative path or by a `src/` path. Deviation: three accessor modules instead of
+   one. Recommendation: one accessor over the whole `EnvironmentConfig` that the three modules use, in a pull request
+   of its own.
 5. A switched-off feature is off everywhere: its routes refuse before validation, database access, and outbound
    requests (`PUT /v1/wallet/addresses` after its session check, README.md "Wallet families"), its sync jobs do not
    run, and nothing calls its client; tests cover both positions. Met for `spark` (the Spark sync runs only while it is
@@ -352,9 +373,23 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    would keep running with `bitcoin` off; so would the timer of wallet-api that removes expired prepared Bitcoin
    payments from its database (`src/bitcoin/bitcoin-send.store.ts`). Recommendation: a follow-up that starts both only
    while `bitcoin` is on, with tests of both positions. The lookups have only the off position until their sync exists,
-   so only that position is tested. Met for `walletFeatures`: while a feature is off, its routes answer 403
-   `WalletFeatureDisabled` before the session check and any other work (`src/config/wallet-feature.guard.ts`), tested
-   in both positions in `test/wallet-features.spec.ts`.
+   so only that position is tested. Met for the wallet features: while a feature is off, its routes answer 403
+   `WalletFeatureDisabled` before the session check, validation, and database access (`WalletFeatureGuard`, which
+   fails closed for a guarded route without a feature), a sync job of a feature is registered only while its switch is
+   on, and `test/wallet-features.spec.ts` and the tests of each feature cover both positions. Deviation: a feature that
+   is a request field of a route that stays on (`hardwareWallets`, `bip32Derivation` of `POST prepare`) refuses that
+   field with the same answer only after what the route does before its service runs: the family check
+   (`BitcoinFamilyGuard`), the session check (which reads the session from the database), the JSON type check, and the
+   prepare budget (429 `PrepareRateLimited`); it comes before every check of the service and before any database
+   access of the route's own logic (README.md, "Features"), because the route itself must keep working without the
+   field. Recommendation: keep it so; a request
+   field cannot be refused before the route that carries it. Deviation: `passwordWallet` is also a request value of
+   the imported-seed writes, which stay on: while it is off, a `passphrase` slot answers 400 `SlotKindNotSupported`
+   (not 403) after the session check, the JSON type check, and the write budget (429 `ImportedSeedRateLimited`), so it
+   counts against the budget. On `POST imported-seeds/:id/slots` the JSON type check no longer asks such a slot for a
+   `credentialId`, where before the feature one without it answered 400 `BadRequest` before the budget; on
+   `POST imported-seeds` the answer is unchanged (README.md, "Features"). Recommendation: keep it so; the slot kind is
+   checked by the service that checks every other field of a slot.
 6. Runtime overrides may only switch further off, never on. Met for the switches of the files: there is no runtime
    override; they are read once at boot and do not change while the process runs. The Bitcoin sync of point 5 is the
    exception: a deployment variable starts it whatever the `bitcoin` switch says.
@@ -365,10 +400,10 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    which comes first; the lookups cannot be on before their sync exists. Recommendation: record them as explicit
    exceptions for Develop, or switch them on in `dev` by an isolated configuration pull request on a person's order
    once the architecture rule allows it. `loc.ts` matches Production ("a local run shows what the app shows in
-   production"), so a new feature that is on only in `dev` is off in a local run and in the test suite. Deviation: the
-   switches of `walletFeatures` are on in `loc` as in `dev`, by the owner's decision for these features (`true` in
-   `dev` and `loc`, `false` in `stg` and `prd`), so the test suite runs their routes. Recommendation: a person decides
-   whether `loc` follows Develop or Production for the other sections as well.
+   production"), so a new feature that is on only in `dev` is off in a local run and in the test suite.
+   Recommendation: a person decides whether `loc` follows Develop or Production. The wallet features follow this point
+   as it stands: each is on in `dev` and off in `stg`, `prd`, and `loc`, and a test that needs a feature switches it
+   on itself (`test/wallet-features.fixtures.ts`).
 
 A missing configuration does not pass:
 
