@@ -1527,8 +1527,8 @@ addresses, and extended public keys; several wallets per account). The kinds:
 
 The rule of the imported seeds applies to private keys as well (CONTRIBUTING.md, section "Seeds: device-encrypted
 ciphertext only"): this service never receives a private key, a seed, or the personal password in
-plaintext, and nothing in it can open a ciphertext. Every route below refuses a request that carries one before
-anything else happens (see "Errors"). Watch-only wallets store no label: names exist only inside the device's
+plaintext, and nothing in it can open a ciphertext. Every route below refuses a request that carries one after the
+feature and session checks, before validation and the route (see "Errors"). Watch-only wallets store no label: names exist only inside the device's
 ciphertexts, as the imported seeds decided; a client keeps the name of a watch-only wallet on the device.
 
 The routes belong to the feature `walletManagement` (section "Features": `true` in `dev`, `false` in `stg`, `prd`,
@@ -1621,8 +1621,9 @@ Errors:
   separates them, also numbered, with a label, or spread over the entries of a list or of an object with index keys; a
   word is in lower case, capitalised, or in capitals, or of a script without case), or is 32 bytes (a private key) or
   64 bytes (a BIP-39 seed) in hex, or a field is named like a secret (`password`, `mnemonic`, `privateKey`, `seed`, ...,
-  also inside a longer name such as `newPassword`), or the body is nested deeper than 8 levels. Nothing of the request
-  is stored. The password wallet uses the same detector (section "Password wallet").
+  also inside a longer name such as `newPassword`), or the body is nested deeper than 8 levels or needs more than 256
+  base58 decodes. Nothing of the request is stored. The password wallet uses the same detector (section "Password
+  wallet").
 - 400 `BadRequest`: a field of the wrong JSON type (including `null`).
 - 400 `AddressInvalid`, 400 `ExtendedKeyInvalid`, 400 `PublicKeyInvalid`.
 - 400 `EncryptedSecretInvalid`, 400 `SlotKindNotSupported`, 400 `CredentialNotOwned`: as for the imported seeds.
@@ -1832,7 +1833,8 @@ Plaintext guard: the writes that take a key slot (`POST seed`, `POST seed/passwo
 same detector as the routes of section "Wallets" (`src/encrypted-secret/plaintext-secret.ts`; what it refuses is listed
 there under "Errors"): a field named like a secret (also inside a longer name such as `newPassword`), a text that is or
 contains a recovery phrase, a WIF or extended private key, a 32-byte key or a 64-byte seed in hex of any case, with or
-without `0x`, and a body nested deeper than 8 levels. Nothing is stored. The WebAuthn assertion (`response`) of a
+without `0x`, a body nested deeper than 8 levels, and a body that needs more than 256 base58 decodes. Nothing is
+stored. The WebAuthn assertion (`response`) of a
 password change is left to the passkey check, which refuses PRF results with 400 `PrfResultsRefused` as on the other
 ceremonies; it is never stored.
 
