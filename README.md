@@ -1213,8 +1213,9 @@ it is not part of the portfolio and the answer has no asset for it.
   power of two days so that at most 119 steps fit. The last point is the time of the last computation, with the current
   balance (unconfirmed included) at the current price, so its value is `total` of `GET portfolio`; the step points
   before it have the confirmed balance at their time.
-- `pricesSyncedAt` and `pricesStale` are of the price series of `currency` and `period`, with the limits of "BTC price
-  history".
+- `pricesSyncedAt` is the write time of the newest point of the price series of `currency` and `period` (a point filled
+  from the source counts at its own time), and `pricesStale` is `true` once it is older than the limit of that period in
+  "BTC price history".
 - An account without any wallet answers no points.
 
 ### States and the initial synchronization
