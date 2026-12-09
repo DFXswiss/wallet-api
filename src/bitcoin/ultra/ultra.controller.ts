@@ -1,0 +1,146 @@
+import { Body, Controller, HttpCode, HttpException, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
+import {
+  ApiAcceptedResponse,
+  ApiBearerAuth,
+  ApiCreatedResponse,
+  ApiOkResponse,
+  ApiParam,
+  ApiTags,
+} from '@nestjs/swagger';
+import { Response } from 'express';
+import { AuthenticatedRequest, SessionGuard } from '../../auth/session.guard';
+import { RequireWalletFeature, WalletFeatureGuard } from '../../config/wallet-feature.guard';
+import { AccountLimiter } from '../account-limiter';
+import { BitcoinFamilyGuard } from '../bitcoin-family.guard';
+import { BITCOIN_NETWORKS } from '../bitcoin-network';
+import { RETRY_LATER_CODES, SYNC_RETRY_AFTER_SECONDS, SubmitResult } from '../bitcoin-send.service';
+import { BitcoinSubmitResponseDto } from '../bitcoin-submit.dto';
+import { PrepareLimiter } from '../prepare-limiter';
+import {
+  UltraAccountRequestDto,
+  UltraAccountResponseDto,
+  UltraCombineRequestDto,
+  UltraCombineResponseDto,
+  UltraDescriptorRequestDto,
+  UltraDescriptorResponseDto,
+  UltraPrepareRequestDto,
+  UltraPrepareResponseDto,
+  UltraSubmitRequestDto,
+} from './ultra.dto';
+import { UltraService } from './ultra.service';
+import { UltraSignatureLimiter } from './ultra-signature-limiter';
+
+const BlockchainParam = () =>
+  ApiParam({
+    name: 'blockchain',
+    enum: Object.keys(BITCOIN_NETWORKS),
+    description: 'A Bitcoin blockchain id; `BitcoinRegtest` not on prd. Others answer 404 `EsploraNotConfigured`.',
+  });
+
+/** Adds `Retry-After` to the answers that wait for the sync service or the spend lock, then rethrows. */
+function retryLater(response: Response, error: unknown): never {
+  if (error instanceof HttpException) {
+    const body = error.getResponse() as { code?: string };
+    if (typeof body === 'object' && RETRY_LATER_CODES.has(body.code as string)) {
+      response.setHeader('Retry-After', String(SYNC_RETRY_AFTER_SECONDS));
+    }
+  }
+  throw error;
+}
+
+// The DFX Ultra account (README, "DFX Ultra"): a watch-only 2-of-3 multisig. Guard order: BitcoinFamilyGuard (403
+// WalletFamilyDisabled while the bitcoin family is off), WalletFeatureGuard (403 WalletFeatureDisabled while the
+// `ultra` feature is off), SessionGuard, the ValidationPipe, then the service. Every route answers from the database of
+// wallet-api only.
+@ApiTags('ultra')
+@ApiBearerAuth()
+@RequireWalletFeature('ultra')
+@UseGuards(BitcoinFamilyGuard, WalletFeatureGuard, SessionGuard)
+@Controller('wallet/ultra/:blockchain')
+export class UltraController {
+  constructor(
+    private readonly ultra: UltraService,
+    private readonly accounts: AccountLimiter,
+    private readonly prepares: PrepareLimiter,
+    private readonly signatures: UltraSignatureLimiter,
+  ) {}
+
+  /** Registers the public descriptor of a 2-of-3 account; the sync service derives and watches its addresses. */
+  @Post('descriptor')
+  @HttpCode(201)
+  @BlockchainParam()
+  @ApiCreatedResponse({ type: UltraDescriptorResponseDto })
+  descriptor(
+    @Req() request: AuthenticatedRequest,
+    @Param('blockchain') blockchain: string,
+    @Body() dto: UltraDescriptorRequestDto,
+  ): Promise<UltraDescriptorResponseDto> {
+    return this.ultra.registerDescriptor(request.walletAccountId as string, blockchain, dto.descriptor);
+  }
+
+  @Post('account')
+  @HttpCode(200)
+  @BlockchainParam()
+  @ApiOkResponse({ type: UltraAccountResponseDto })
+  account(
+    @Req() request: AuthenticatedRequest,
+    @Param('blockchain') blockchain: string,
+    @Body() dto: UltraAccountRequestDto,
+  ): Promise<UltraAccountResponseDto> {
+    this.accounts.take(request.walletAccountId as string);
+    return this.ultra.account(request.walletAccountId as string, blockchain, dto);
+  }
+
+  @Post('prepare')
+  @HttpCode(201)
+  @BlockchainParam()
+  @ApiCreatedResponse({ type: UltraPrepareResponseDto })
+  async prepare(
+    @Req() request: AuthenticatedRequest,
+    @Param('blockchain') blockchain: string,
+    @Body() dto: UltraPrepareRequestDto,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<UltraPrepareResponseDto> {
+    this.prepares.take(request.walletAccountId as string);
+    try {
+      return await this.ultra.prepare(request.walletAccountId as string, blockchain, dto);
+    } catch (error) {
+      retryLater(response, error);
+    }
+  }
+
+  @Post('combine')
+  @HttpCode(200)
+  @BlockchainParam()
+  @ApiOkResponse({ type: UltraCombineResponseDto })
+  combine(
+    @Req() request: AuthenticatedRequest,
+    @Param('blockchain') blockchain: string,
+    @Body() dto: UltraCombineRequestDto,
+  ): Promise<UltraCombineResponseDto> {
+    this.signatures.take(request.walletAccountId as string);
+    return this.ultra.combine(request.walletAccountId as string, blockchain, dto);
+  }
+
+  @Post('submit')
+  @HttpCode(200)
+  @BlockchainParam()
+  @ApiOkResponse({ type: BitcoinSubmitResponseDto, description: 'Broadcast (or already confirmed).' })
+  @ApiAcceptedResponse({ type: BitcoinSubmitResponseDto, description: 'Queued; the sync service keeps trying.' })
+  async submit(
+    @Req() request: AuthenticatedRequest,
+    @Param('blockchain') blockchain: string,
+    @Body() dto: UltraSubmitRequestDto,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<BitcoinSubmitResponseDto> {
+    this.signatures.take(request.walletAccountId as string);
+    let result: SubmitResult;
+    try {
+      result = await this.ultra.submit(request.walletAccountId as string, blockchain, dto);
+    } catch (error) {
+      retryLater(response, error);
+    }
+    response.status(result.httpStatus);
+    return result.body;
+  }
+}

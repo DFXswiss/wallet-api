@@ -20,13 +20,12 @@ import {
   parseHeader,
   scripthash,
 } from './chain-data';
+import { AddressChain } from '../../bitcoin/chain/wallet-descriptor';
 import {
-  AddressChain,
-  DESCRIPTOR_SCRIPT_TYPES,
-  WalletDescriptor,
-  deriveAddress,
-  parseWalletDescriptor,
-} from '../../bitcoin/chain/wallet-descriptor';
+  RegisteredDescriptor,
+  deriveRegisteredAddress,
+  parseRegisteredDescriptor,
+} from '../../bitcoin/chain/registered-descriptor';
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
 import type { HealthCheck } from '../health-server';
 import { ElectrumDisconnectedError, ElectrumTimeoutError } from './electrum-client';
@@ -217,7 +216,7 @@ export class BitcoinChainSync {
    * later one may have waited behind the first lookup and books nothing.
    */
   private firstTimeout: string | undefined;
-  private readonly descriptors = new Map<string, WalletDescriptor>();
+  private readonly descriptors = new Map<string, RegisteredDescriptor>();
   private loadedAll = false;
   /** Unix milliseconds of the next expiry of requested addresses (`expireRequested`); the first run expires. */
   private nextExpiry = 0;
@@ -1308,8 +1307,9 @@ export class BitcoinChainSync {
       let descriptor = this.descriptors.get(row.id);
       if (!descriptor) {
         try {
-          // wallet-api accepts `wpkh` for the passkey wallet and all four types for an imported seed (M-03 part B).
-          descriptor = parseWalletDescriptor(row.descriptor, this.chain.network, DESCRIPTOR_SCRIPT_TYPES);
+          // wallet-api accepts `wpkh` for the passkey wallet, all four types for an imported seed (M-03 part B), and
+          // `wsh(sortedmulti(2,...))` for a DFX Ultra account.
+          descriptor = parseRegisteredDescriptor(row.descriptor, this.chain.network);
         } catch (error) {
           this.log.warn('descriptor refused', { blockchain: this.blockchain, descriptorId: row.id, error });
           await this.store.markDescriptorError(row.id, error);
@@ -1321,7 +1321,7 @@ export class BitcoinChainSync {
     }
   }
 
-  private async extendGap(row: DescriptorRow, descriptor: WalletDescriptor): Promise<void> {
+  private async extendGap(row: DescriptorRow, descriptor: RegisteredDescriptor): Promise<void> {
     const gap = row.gapLimit ?? this.settings.gapLimit;
     const used = await this.store.lastUsedIndexes(row.id);
     const next: [number, number] = [row.nextReceiveIndex, row.nextChangeIndex];
@@ -1329,7 +1329,7 @@ export class BitcoinChainSync {
     for (const chain of [0, 1] as AddressChain[]) {
       const target = (used.get(chain) ?? -1) + 1 + gap;
       for (let index = next[chain]; index < target; index++) {
-        const address = deriveAddress(descriptor, chain, index);
+        const address = deriveRegisteredAddress(descriptor, chain, index);
         derived.push({
           address: address.address,
           scripthash: scripthash(address.script),

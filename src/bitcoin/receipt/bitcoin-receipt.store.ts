@@ -5,7 +5,7 @@ import type { PriceCurrency } from '../../prices/price-periods';
 import { ReceiptPriceStore, StoredPrice } from '../../receipts/receipt-price.store';
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../bitcoin-limits';
 import { requestExpired } from '../chain/address-request';
-import { notOwnedByOther } from '../chain/chain.store';
+import { MULTISIG_DESCRIPTOR_PREFIX, notOwnedByOther } from '../chain/chain.store';
 
 /** `btc_transaction`: the transaction as the sync service stored it. */
 export type ReceiptTransactionRow = {
@@ -43,12 +43,14 @@ const nullableNumber = (value: unknown): number | null => (value === null ? null
  * passkey wallet only (`account` takes given addresses only for it), an address the account asked to watch whose
  * request has not expired (`$4` and `$5` are the windows of `requestExpired`) and that the sync service synced after
  * the account's first request of it. Either way not an address another account owns (`btc_address_owner`). An address
- * someone else asked for, or that only another wallet's descriptor derives, is not the wallet's.
+ * someone else asked for, or that only another wallet's descriptor derives, is not the wallet's. A DFX Ultra descriptor
+ * (`wsh(`) is no descriptor of these wallets: its addresses belong to the Ultra account (docs/ultra-multisig.md).
  */
 const walletAddress = (w: string) => `(${notOwnedByOther(w)} AND (
   EXISTS (SELECT 1 FROM "btc_wallet_descriptor" receipt_descriptor
           WHERE receipt_descriptor."id" = ${w}."descriptor_id" AND receipt_descriptor."wallet_account_id" = $2
-            AND receipt_descriptor."encrypted_secret_id" IS NOT DISTINCT FROM $6::uuid)
+            AND receipt_descriptor."encrypted_secret_id" IS NOT DISTINCT FROM $6::uuid
+            AND receipt_descriptor."descriptor" NOT LIKE '${MULTISIG_DESCRIPTOR_PREFIX}')
   OR ($6::uuid IS NULL AND EXISTS (SELECT 1 FROM "btc_address_request" receipt_request
              WHERE receipt_request."blockchain" = ${w}."blockchain" AND receipt_request."address" = ${w}."address"
                AND receipt_request."wallet_account_id" = $2

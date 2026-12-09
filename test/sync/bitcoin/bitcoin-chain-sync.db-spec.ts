@@ -42,6 +42,7 @@ import {
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { ElectrumMock } from '../support/electrum-mock';
 import { MemoryLogger } from '../support/fakes';
+import { ultraAccountKey, ultraAddress, ultraDescriptor } from '../../ultra.fixtures';
 
 const REGTEST = BITCOIN_NETWORKS.BitcoinRegtest;
 const GAP = 3;
@@ -394,6 +395,50 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect(descriptor.scanned_at).toBeInstanceOf(Date);
       await sync.syncAddresses();
       expect(metrics.get('wallet_sync_bitcoin_watched_addresses', { blockchain: 'BitcoinRegtest' })).toBe(2 * GAP);
+    });
+
+    it('derives and watches the P2WSH addresses of a DFX Ultra 2-of-3 descriptor like any other descriptor', async () => {
+      const [{ id }] = await source.query(
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "descriptor", "account_key")
+         VALUES ('BitcoinRegtest', $1, $2) RETURNING "id"`,
+        [ultraDescriptor(), ultraAccountKey(ultraDescriptor())],
+      );
+      await connect();
+      await sync.syncAddresses();
+      const rows = await source.query(
+        `SELECT "chain", "derivation_index", "address", "scripthash", "status" FROM "btc_watched_address"
+         ORDER BY "chain", "derivation_index"`,
+      );
+      expect(rows).toHaveLength(2 * GAP);
+      for (const row of rows) {
+        const derived = ultraAddress(row.chain, row.derivation_index);
+        expect(row).toEqual({
+          chain: row.chain,
+          derivation_index: row.derivation_index,
+          address: derived.address,
+          scripthash: scripthash(derived.script),
+          status: 'synced',
+        });
+      }
+      // A payment to the first receive address extends the gap of the receive chain.
+      const first = ultraAddress(0, 0);
+      const funding = fundingTx([[first.address, 70_000n]]);
+      addTx(funding);
+      await setAddress(
+        scripthash(first.script),
+        [{ tx_hash: funding.txid, height: 0, fee: 150 }],
+        [{ tx_hash: funding.txid, tx_pos: 0, height: 0, value: 70_000 }],
+      );
+      await until(() => triggers.includes('addresses'));
+      await sync.syncAddresses();
+      expect(await watched(first.address)).toMatchObject({ status: 'synced', unconfirmed_balance: '70000' });
+      expect(
+        await one(`SELECT "next_receive_index", "next_change_index" FROM "btc_wallet_descriptor" WHERE "id" = $1`, [
+          id,
+        ]),
+      ).toEqual({ next_receive_index: GAP + 1, next_change_index: GAP });
+      await sync.syncAddresses();
+      expect(await watched(ultraAddress(0, GAP).address)).toMatchObject({ status: 'synced' });
     });
 
     it('stops following the addresses of a descriptor deleted with its imported seed', async () => {
