@@ -111,6 +111,36 @@ describe('the receipt renderer', () => {
     expect(texts).not.toContain(RECEIPT_TEXTS.de['line.netChange']);
   });
 
+  it('values each line at the rate of its asset, prints every rate, and leaves a line without a rate unvalued', async () => {
+    const document = genericDocument();
+    const other = { id: 'Other:OTH', symbol: 'OTH', decimals: 2 };
+    const unpriced = { id: 'Unpriced:UNP', symbol: 'UNP', decimals: 2 };
+    document.lines = [
+      ...document.lines,
+      { label: 'line.sentTo', direction: 'debit', amount: { asset: other, units: 300n } },
+      { label: 'line.networkFee', direction: 'debit', amount: { asset: unpriced, units: 700n } },
+    ];
+    document.valuation = {
+      state: 'valued',
+      currency: 'eur',
+      rate: { asset: document.lines[0].amount.asset, currency: 'eur', price: 2, time: ISSUED_AT },
+      source: 'valuation.source.storedHistory',
+      furtherRates: [
+        {
+          rate: { asset: other, currency: 'eur', price: 10, time: ISSUED_AT },
+          source: 'valuation.source.storedHistory',
+        },
+      ],
+    };
+    const { drawings } = await renderReceiptPdf(document, 'en');
+    const texts = drawings.flatMap((drawing) => (drawing.kind === 'text' ? [drawing.text] : []));
+    expect(texts).toEqual(
+      expect.arrayContaining(['+100.00 EUR', '-30.00 EUR', '1 EXA = 2.00 EUR', '1 OTH = 10.00 EUR', '-7.00 UNP']),
+    );
+    expect(texts.filter((text) => text.endsWith(' EUR') && text.startsWith('-'))).toEqual(['-30.00 EUR']);
+    expect(texts.filter((text) => text === RECEIPT_TEXTS.en['valuation.rate'])).toHaveLength(2);
+  });
+
   it('shrinks an amount that is wider than its column to fit it', async () => {
     const asset = { id: 'Bitcoin:BTC', symbol: 'BTC', decimals: 8 };
     const document = genericDocument();

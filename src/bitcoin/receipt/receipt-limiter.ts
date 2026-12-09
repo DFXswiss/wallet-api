@@ -12,7 +12,11 @@ export const RECEIPT_WINDOW_MS = 60 * 1000;
 /** Accounts tracked by the receipt limiter of one instance; the least recently used one is dropped beyond. */
 export const RECEIPT_LIMITER_MAX_ACCOUNTS = 100_000;
 
-/** The per-account budget of `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` in this instance. */
+/**
+ * The per-account budget of the receipt routes in this instance, one for all three: `GET
+ * /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` and, through BusinessReceiptModule, `GET
+ * /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`.
+ */
 @Injectable()
 export class ReceiptLimiter {
   readonly limiter = new SlidingWindowLimiter(

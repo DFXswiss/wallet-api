@@ -873,8 +873,9 @@ owns (`btc_address_owner`). Any other transaction, also one of another wallet of
 answers 404 `TransactionNotFound`, the same as a transaction the database does not hold and as an `importId` of no
 import of the account.
 
-Each wallet account may ask for 10 receipts per minute (a sliding window in the memory of each running instance); the
-next request answers 429 `ReceiptRateLimited` before anything is checked or read. Every request that passes the
+Each wallet account may ask for 10 receipts per minute (a sliding window in the memory of each running instance), one
+budget shared with the business receipts and the CoinTracking export (section "Business receipts"); the next request
+answers 429 `ReceiptRateLimited` before anything is checked or read. Every request that passes the
 session check uses the budget, also one that is then refused.
 
 The checks run in this order: family (403 `WalletFamilyDisabled`), feature (403 `WalletFeatureDisabled`), session
