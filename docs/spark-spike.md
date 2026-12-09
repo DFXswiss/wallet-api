@@ -18,7 +18,7 @@ Owner decision of 2026-12-01:
   DFX's own chain data. As built in S2, the SDK's chain service answers tip and fee rates from the rows the Bitcoin
   part of the sync service keeps (DFX's Electrum) and refuses every other lookup, so on-chain deposits and withdrawals
   stay off; see the S2 row of section 7.
-  The self-hosted LNURL server of the Lightning address is a separate program outside the architecture rule's scope (owner decision of 2026-12-09); it talks to the SSP and Breez itself ([lightning-address.md](lightning-address.md), section 1).
+  "Only the sync service" compares it with wallet-api, the passkey wallet and the app, the programs the architecture rule covers (owner decision of 2026-12-09); the self-hosted LNURL server of the Lightning address is a separate program outside that scope and talks to the SSP and Breez itself ([lightning-address.md](lightning-address.md), section 1).
 - **The device signs.** The two signers the SDK gets are proxies: every signer call becomes a row, the device reads it
   through wallet-api, checks it, signs locally and writes the answer through wallet-api. The device signs with
   `defaultExternalSigners(mnemonic, null, 'mainnet', 1)` of the SDK's WebAssembly, which only computes; step S3
