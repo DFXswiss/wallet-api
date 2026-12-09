@@ -56,8 +56,9 @@ async function visiblyUsed(
  * Adds the missing addresses of an `xpub` wallet of the account, inside the caller's transaction and under the
  * account's wallet lock: on each chain (receive 0, change 1) up to {@link XPUB_GAP_LIMIT} unused ones after the last one
  * with a transaction visible to the account (from index 0 on), also when another wallet of the account holds that one.
- * New addresses are requested for the account (`requestWatchedAddresses`); answers `too-many-addresses` and adds nothing when that would pass `cap` or the
- * waiting-request cap, else the number added. An address another wallet of the account holds is left to that wallet
+ * New addresses are requested for the account (`requestWatchedAddresses`); answers `too-many-addresses` and adds
+ * nothing when that would pass `cap` or the waiting-request cap (also as soon as more indexes are missing than `cap`),
+ * else the number added. An address another wallet of the account holds is left to that wallet
  * and added by the next top-up after that wallet is deleted (every missing index up to the target is derived).
  * A wallet that is not an `xpub` wallet of the account adds nothing.
  */
@@ -102,21 +103,29 @@ export async function topUpXpubWallet(
     // the account comes to this wallet once that wallet is gone, so no coins of the key are missed.
     const have = new Set((row?.have ?? []).map(Number));
     let used = row?.used === null || row?.used === undefined ? -1 : Number(row.used);
-    let missing: { address: string; chain: AddressChain; index: number }[];
+    const missing: { address: string; chain: AddressChain; index: number }[] = [];
+    // Each index is derived and checked once: every round widens the window from where the last one ended.
+    let next = 0;
     for (;;) {
-      missing = [];
-      for (let index = 0; index <= used + XPUB_GAP_LIMIT; index++) {
-        if (!have.has(index)) {
-          missing.push({ address: deriveAddress(descriptor, chain, index).address, chain, index });
+      const fresh: { address: string; chain: AddressChain; index: number }[] = [];
+      for (; next <= used + XPUB_GAP_LIMIT; next++) {
+        if (!have.has(next)) {
+          fresh.push({ address: deriveAddress(descriptor, chain, next).address, chain, index: next });
         }
+      }
+      missing.push(...fresh);
+      // More missing addresses than the cap allows can never be added: refused at once, before more work, so the
+      // answer is never one that would miss coins.
+      if (missing.length > cap) {
+        return 'too-many-addresses';
+      }
+      if (fresh.length === 0) {
+        break;
       }
       // An index another wallet of the account holds counts as used as well once the account sees its transaction,
       // so the gap runs from the last used index of the key, whichever wallet holds it.
-      const usedElsewhere = await visiblyUsed(runner, wallet.blockchain, walletAccountId, missing);
-      const highest = Math.max(
-        used,
-        ...missing.filter((entry) => usedElsewhere.has(entry.address)).map((e) => e.index),
-      );
+      const usedElsewhere = await visiblyUsed(runner, wallet.blockchain, walletAccountId, fresh);
+      const highest = Math.max(used, ...fresh.filter((entry) => usedElsewhere.has(entry.address)).map((e) => e.index));
       if (highest === used) {
         break;
       }
