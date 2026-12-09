@@ -1,10 +1,10 @@
 // The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
 // sending through the database, of the central asset registry, of the pre-computed portfolio (sync job, routes,
-// migration `1798800000000-PortfolioHistory`), of the wallets of an account (routes, migration
-// `1798820000000-WalletManagement`), and of the feature switches and their guard (`test/wallet-features.spec.ts`), with
-// 100 % coverage of these modules: `npm run test:sync`. The `*.db-spec.ts` tests need a Postgres database that they
-// wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the `*.spec.ts` tests as well, without
-// the database.
+// migration `1798800000000-PortfolioHistory`), of the DFX history (migration `1798950000000-DfxHistory`), of the wallets
+// of an account (routes, migration `1798960000000-WalletManagement`), and of the feature switches and their guard
+// (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. The `*.db-spec.ts` tests
+// need a Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the
+// `*.spec.ts` tests as well, without the database.
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
@@ -30,6 +30,8 @@ module.exports = {
     '<rootDir>/test/receipts/**/*.spec.ts',
     '<rootDir>/test/receipts/**/*.db-spec.ts',
     '<rootDir>/test/wallet-features.spec.ts',
+    // The DFX account link and the merged history (endpoint side; the sync side is under test/sync/dfx/).
+    '<rootDir>/test/dfx-history/**/*.spec.ts',
     // The pre-computed portfolio (sync job and routes).
     '<rootDir>/test/portfolio/**/*.spec.ts',
     '<rootDir>/test/portfolio/**/*.db-spec.ts',
@@ -63,6 +65,9 @@ module.exports = {
     'src/migrations/1798810000000-PasswordWallet.ts',
     // Step 6: the index of the unsubmitted prepared payments.
     'src/migrations/1798750000000-PreparedPaymentUnsubmittedIndex.ts',
+    // The DFX account link and the merged history (endpoint side).
+    'src/migrations/1798950000000-DfxHistory.ts',
+    'src/dfx-history/**/*.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
@@ -88,7 +93,7 @@ module.exports = {
     'src/migrations/1798800000000-PortfolioHistory.ts',
     // The wallets of an account (endpoint side).
     'src/wallets/**/*.ts',
-    'src/migrations/1798820000000-WalletManagement.ts',
+    'src/migrations/1798960000000-WalletManagement.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

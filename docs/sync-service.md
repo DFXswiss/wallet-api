@@ -32,13 +32,17 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads                                                                                   | Writes                                                                                                                                                                    |
-| ------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | everything except the sync service's own `btc_probe_turn`                               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows                                                                                  |
-| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`), the pre-computed portfolio (`portfolio_*`) and its own `btc_probe_turn`; nothing of the others |
+| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                         |
+| ------------- | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_api`  | everything except the sync service's own `btc_probe_turn`                               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                            |
+| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`) and its own `btc_probe_turn`; nothing of the others |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_registry_state`, README.md "Assets") is written
 by migrations only: `wallet_api` may only read it, and `wallet_sync` has no right on it.
+
+The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
+its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
+`wallet_history_entry`, and `wallet_history_state` (`test/sync/dfx/dfx-history.db-spec.ts` checks the grants).
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`), except those of a wallet's fixed addresses (`account_wallet_address`, which it
@@ -623,6 +627,72 @@ environment is on (`src/config/environments/<env>.ts`; off everywhere today). Th
 | `SPARK_PACKAGE_LIFETIME_SECONDS`   | no               | how long a prepared send package may be signed and published, 300                                                                                                  |
 | `SPARK_REQUEST_TIMEOUT_SECONDS`    | no               | a receive or send request not taken up by an open wallet fails after this (`no-session`), also while its session is live and its wallet waits for an instance, 600 |
 
+## DFX history
+
+The DFX history part (`src/sync/dfx/`, README.md "DFX history") runs only while the feature `dfxHistory` of the
+environment is on (`src/config/environments/<env>.ts`: on in `dev`, off in `stg`, `prd`, and `loc`). Then the job
+`history.match` always runs, and the job `dfx.links` when both variables below are set; without them the service warns
+and links stay unsynced, one without the other stops the start.
+
+| Variable                  | Required     | Meaning                                                                                                                |
+| ------------------------- | ------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| `SYNC_DFX_API_URL`        | with the key | origin of the DFX API, `https://`; outside `prd` also `http://` on a private IPv4 address or a host name without a dot |
+| `SYNC_DFX_CREDENTIAL_KEY` | with the URL | private X25519 key (32 bytes, base64url) of the sealed history credentials; wallet-api has its public key              |
+
+A key pair is made once per environment, for example with Node.js:
+`node -e "const k=require('crypto').generateKeyPairSync('x25519');console.log(k.privateKey.export({format:'jwk'}).d, k.publicKey.export({format:'jwk'}).x)"`;
+the first value is `SYNC_DFX_CREDENTIAL_KEY` of the sync service, the second `WALLET_DFX_CREDENTIAL_PUBLIC_KEY` of
+wallet-api. A new key pair makes every stored credential unreadable: those links become `refused`, and the users link
+again.
+
+| Job             | Interval | What it does                                                                                                                                                                                                                                                                                                                                                            |
+| --------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dfx.links`     | 10 s     | First the unlinked accounts (`revoking`): revokes the credential at the DFX API (`DELETE /v1/history-grant/current`), then deletes it and the account's DFX rows. Then up to 20 due links (`active`): reads `GET /v1/history-grant/transactions` with the credential (header `DFX-HISTORY-TOKEN`) and replaces the account's `dfx_transaction` rows in one transaction. |
+| `history.match` | 10 s     | Up to 50 due accounts: reads the account's chain transactions and DFX rows on one snapshot and replaces its `wallet_history_entry` rows when the result changed.                                                                                                                                                                                                        |
+
+- **Schedule.** A link is read again after 30 s while one of its business transactions created within the last day is
+  open, else after 5 minutes (an unassigned deposit, or a transaction that waits longer, for KYC for example).
+  A failure (no answer, a status other than 200, 401, or 403, a malformed answer) waits 1 minute, doubling up to 1 hour,
+  and is stored as a short code in `dfx_link.last_error` (`unreachable`, `http-<status>`, `malformed`), never as text of
+  the answer. A failing link does not stop the others; the run fails, so `/health` shows it, only when the DFX API
+  failed every link it tried.
+- **Refusal.** 401 or 403 of the DFX API, or a credential that does not open with the configured key (another key id,
+  another account, changed bytes), ends the link as `refused` (`credential-refused`, `credential-unreadable`): the
+  credential and the account's DFX rows are deleted.
+- **Revocation.** The DFX API answering 200, 204, 401, 403, or 404 counts as revoked. A revocation that keeps failing is
+  retried with the same backoff and given up after a day (`revoke-failed`); the credential and the rows are deleted all
+  the same, and the user can revoke the credential at the DFX API. A credential that does not open with the configured
+  key is deleted without asking the DFX API and ends the link with `credential-unreadable`, as it may still be valid
+  there.
+- **Matching failures.** An account whose match fails for another reason than a serialization failure is logged with
+  the database's error code only; the other accounts of the run are matched, and the run fails after them, so
+  `/health` shows it.
+- **Relinks.** Every write of the job names the sealed credential it read (`FOR UPDATE` of the link), so a relink of the
+  user meanwhile is never overwritten, ended, or filled with the rows of the old credential.
+- **Every wallet.** The chain transactions of an account are those of its addresses as the portfolio values them
+  (`accountAddressesSql`, `src/bitcoin/chain/account-addresses.ts`): the addresses of its own descriptors that no other
+  account owns, and the addresses it asked for whose request has not expired, each once it was synced after the
+  account's first request of it (`requestVisibleSql`, the rule of `account` and of the portfolio). So a wallet without
+  a descriptor (its requested and watched addresses, a fixed address) has the same history and the same matching as
+  one with a descriptor.
+- **Due accounts.** An account with descriptors, a current request of an address, a link, or stored entries (so the
+  entries of an account that lost every other source are rebuilt) is matched when it never was, when its DFX rows
+  changed (the link job marks its `wallet_history_state` as `due`), when a chain transaction of its addresses was
+  stored (the sync of an address writes them again, also when it becomes visible) or its link was written after the
+  last match, and at least every 10 minutes (a reorg, an expired request, or a transaction dropped from the mempool,
+  whose address rows the sync deletes, for example). A match records the start of its transaction. A write's time
+  stamp is the start of its own transaction, so a write that started shortly before a match and committed after the
+  match's snapshot is older than the match: such a chain transaction or link makes the account due once more a minute
+  after it was written (`COMMIT_MARGIN_SECONDS`). A change of the DFX rows during a match fails the match's write of
+  the state row with a serialization failure, also for an account that had no link at the snapshot, and the account
+  stays due.
+- **Backlog.** A run matches at most 50 accounts (`MATCH_BATCH`). Accounts due for a change come before the periodic
+  rematches, so a backlog of those never delays a change; with more accounts due than a run matches, the job runs
+  again right after a run that matched at least one account instead of waiting for its interval. A run in which every
+  account failed waits its interval like any failed run, so a persistent failure never loops without a pause.
+- **What the DFX API receives.** The credential of one account and nothing else of the account; the requests follow no
+  redirect and have a time limit (30 s) and a size limit (16 MiB).
+
 ## Health and metrics
 
 - `GET /health`, body `{"status":...,"jobs":[...],"checks":[...]}`:
@@ -677,11 +747,13 @@ every merge (CONTRIBUTING.md).
   (`src/bitcoin/chain/`, tests in `test/chain/`), the price routes (`src/prices/`), the central asset registry with
   the feature switches (`src/assets/`, `src/config/wallet-features.ts`, `src/config/wallet-feature.guard.ts`, the
   migration `1798741200000-AssetRegistry`, tests in `test/assets/` and `test/wallet-features.spec.ts`), the receipts
-  of chain transactions (`src/receipts/`, `src/bitcoin/receipt/`, tests in `test/receipts/`), and the pre-computed
+  of chain transactions (`src/receipts/`, `src/bitcoin/receipt/`, tests in `test/receipts/`), the pre-computed
   portfolio (its sync job in `src/sync/portfolio/`, its routes in `src/portfolio/`, the migration
-  `1798800000000-PortfolioHistory`, tests in `test/portfolio/`). It needs a Postgres server of its own: the tests wipe
-  the database of `SYNC_TEST_DATABASE_URL` and drop and recreate the roles `wallet_api` and `wallet_sync` (roles
-  belong to the server). Its user must be a superuser:
+  `1798800000000-PortfolioHistory`, tests in `test/portfolio/`), and the DFX history routes (`src/dfx-history/`, the
+  migration `1798950000000-DfxHistory`, tests in `test/dfx-history/`; its sync side is under `src/sync/dfx/`, tests in
+  `test/sync/dfx/`). It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
+  drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
+  superuser:
 
 ```sh
 docker run -d --name wallet-sync-test -e POSTGRES_USER=wallet -e POSTGRES_PASSWORD=wallet \

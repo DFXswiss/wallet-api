@@ -21,7 +21,7 @@ const migrations = [
   'src/migrations/1798741200000-AssetRegistry.ts',
   'src/migrations/1798800000000-PortfolioHistory.ts',
   'src/migrations/1798810000000-PasswordWallet.ts',
-  'src/migrations/1798820000000-WalletManagement.ts',
+  'src/migrations/1798960000000-WalletManagement.ts',
 ];
 const files = [
   ...migrations,

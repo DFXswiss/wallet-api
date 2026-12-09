@@ -293,8 +293,8 @@ export class WalletsService {
   }
 
   /**
-   * Adds an `xpub` wallet from an account's extended public key (`parseExtendedKey`), with the first 20 addresses of
-   * each chain. 400 `ExtendedKeyInvalid`, 409 `TooManyWallets`, 409 `DescriptorRegisteredInAccount`, 409
+   * Adds an `xpub` wallet from an account's extended public key (`parseExtendedKey`), with at least the first 20
+   * addresses of each chain (more when the account already sees a used address of the key, `topUpXpubWallet`). 400 `ExtendedKeyInvalid`, 409 `TooManyWallets`, 409 `DescriptorRegisteredInAccount`, 409
    * `TooManyAddresses`.
    */
   async createXpubWallet(

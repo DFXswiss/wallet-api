@@ -129,30 +129,81 @@ describe('sliding window retry time', () => {
  * The service stores ciphertexts it must never be able to open (README, section "Imported seeds"): no source file
  * decrypts. AES-GCM decryption in Node needs `createDecipheriv` or WebCrypto's `subtle.decrypt`/`unwrapKey`; the
  * cipher libraries would have to be imported.
+ *
+ * The one file that decrypts is the sync service's box of the DFX history credential (README, section "DFX history"):
+ * it opens only that format, sealed by wallet-api to the sync service's own key, and it reads no table; the keys of an
+ * imported seed never reach the service, so it cannot open one.
  */
+const DFX_CREDENTIAL_BOX = 'src/sync/dfx/credential-box.ts';
+
+/**
+ * The seal of the DFX history credential in wallet-api: it only encrypts, to the sync service's public X25519 key.
+ * The seal derives the AES key with HKDF-SHA-256 from the X25519 shared secret of a fresh key pair, never from a
+ * password, and the box uses that same step. The seal may contain exactly that one HKDF call and nothing else of the
+ * forbidden list; the box may contain only AES-GCM deciphering of it. No password key derivation (Argon2, PBKDF2,
+ * scrypt, WebCrypto `deriveKey`/`deriveBits`) anywhere.
+ */
+const DFX_CREDENTIAL_SEAL = 'src/dfx-history/credential-seal.ts';
+
 describe('no decryption in the service', () => {
+  const root = join(__dirname, '../..');
   const files = (dir: string): string[] =>
     readdirSync(dir).flatMap((entry) => {
       const path = join(dir, entry);
       return statSync(path).isDirectory() ? files(path) : path.endsWith('.ts') ? [path] : [];
     });
+  const sources = () =>
+    files(join(root, 'src')).map((file) => ({
+      path: file.slice(root.length + 1).replace(/\\/g, '/'),
+      text: readFileSync(file, 'utf8'),
+    }));
+
+  /** AES-GCM decryption with Node's cipher: the one thing the box may do. */
+  const DECIPHER = /createDecipher/;
+  /** A call of a key derivation: the one thing the seal may do, once, for its HKDF step. */
+  const KEY_DERIVATION_CALL = /\b(pbkdf2|scrypt|hkdf|argon2[a-z]*)(Sync)?\(/;
+  const FORBIDDEN = [
+    DECIPHER,
+    /privateDecrypt/,
+    /subtle\s*\.\s*(decrypt|unwrapKey|deriveKey|deriveBits)/,
+    /@noble\/ciphers/,
+    /node-forge|crypto-js|tweetnacl|libsodium|sjcl/,
+    // No password key derivation either (the password wallet): it would only serve to guess a password.
+    KEY_DERIVATION_CALL,
+    /from\s+['"](argon2|hash-wasm|@noble\/hashes\/(argon2|pbkdf2|scrypt|hkdf))/,
+    // The same libraries loaded with require() or a dynamic import().
+    /(require|import)\s*\(\s*['"](argon2|hash-wasm|@noble\/hashes\/(argon2|pbkdf2|scrypt|hkdf))/,
+  ];
 
   it('has no code that could open an encrypted secret', () => {
-    const forbidden = [
-      /createDecipher/,
-      /subtle\s*\.\s*(decrypt|unwrapKey|deriveKey|deriveBits)/,
-      /@noble\/ciphers/,
-      /node-forge|crypto-js|tweetnacl|libsodium|sjcl/,
-      // No password key derivation either (the password wallet): it would only serve to guess a password.
-      /\b(pbkdf2|scrypt|hkdf|argon2[a-z]*)(Sync)?\(/,
-      /from\s+['"](argon2|hash-wasm|@noble\/hashes\/(argon2|pbkdf2|scrypt|hkdf))/,
-      // The same libraries loaded with require() or a dynamic import().
-      /(require|import)\s*\(\s*['"](argon2|hash-wasm|@noble\/hashes\/(argon2|pbkdf2|scrypt|hkdf))/,
-    ];
-    const offenders = files(join(__dirname, '../../src')).filter((file) => {
-      const text = readFileSync(file, 'utf8');
-      return forbidden.some((pattern) => pattern.test(text));
-    });
-    expect(offenders).toEqual([]);
+    const offenders = sources()
+      .filter(({ text }) => FORBIDDEN.some((pattern) => pattern.test(text)))
+      .map(({ path }) => path);
+    expect(offenders).toEqual([DFX_CREDENTIAL_SEAL, DFX_CREDENTIAL_BOX]);
+  });
+
+  it('lets the DFX credential box only decipher, and the seal only its one HKDF step from an X25519 secret', () => {
+    const seal = readFileSync(join(root, DFX_CREDENTIAL_SEAL), 'utf8');
+    const box = readFileSync(join(root, DFX_CREDENTIAL_BOX), 'utf8');
+    // the box: every pattern of the list but AES-GCM deciphering stays forbidden (no HKDF, no WebCrypto derivation)
+    expect(FORBIDDEN.filter((pattern) => pattern !== DECIPHER && pattern.test(box))).toEqual([]);
+    // the seal: nothing of the list but exactly one key derivation call, HKDF-SHA-256 over the X25519 shared secret
+    expect(FORBIDDEN.filter((pattern) => pattern !== KEY_DERIVATION_CALL && pattern.test(seal))).toEqual([]);
+    expect(seal.match(new RegExp(KEY_DERIVATION_CALL.source, 'g'))).toEqual(['hkdfSync(']);
+    expect(seal).toMatch(/\bhkdfSync\('sha256', secret,/);
+    // both take the key from an X25519 shared secret; the box uses the seal's HKDF step, `sealKey`
+    for (const text of [seal, box]) {
+      expect(text).toMatch(/\bdiffieHellman\(/);
+    }
+    expect(box).toMatch(/\bsealKey\(secret,/);
+  });
+
+  it('opens the DFX credential only in the sync service, never a table of secrets', () => {
+    const box = readFileSync(join(root, DFX_CREDENTIAL_BOX), 'utf8');
+    expect(box).not.toMatch(/encrypted_secret|SELECT|query\(/);
+    const importers = sources()
+      .filter(({ text }) => /credential-box['"]/.test(text))
+      .map(({ path }) => path);
+    expect(importers.every((path) => path.startsWith('src/sync/dfx/'))).toBe(true);
   });
 });
