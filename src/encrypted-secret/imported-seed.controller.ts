@@ -3,6 +3,8 @@ import { ApiBearerAuth, ApiCreatedResponse, ApiNoContentResponse, ApiOkResponse,
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { walletError } from '../common/wallet-error';
+import { WalletFeatures } from '../config/wallet-features';
+import { assertNoPlaintextSecret } from './plaintext-secret';
 import {
   ImportedSeedListDto,
   ImportedSeedRequestDto,
@@ -16,7 +18,8 @@ import { ImportedSeedService } from './imported-seed.service';
 /**
  * `/v1/wallet/imported-seeds` (M-03 part B). Order: SessionGuard, the ValidationPipe (JSON types only), the
  * per-account budget, then the service, which checks shape and sizes and reads and writes only this service's database.
- * Deletes are POST routes, because CORS allows no DELETE (src/config/cors.ts).
+ * Deletes are POST routes, because CORS allows no DELETE (src/config/cors.ts). While the feature `passwordWallet` is
+ * on, the writes that take a key slot also refuse a raw body with a plaintext secret (400 `PlaintextSecretRefused`).
  */
 @ApiTags('imported-seeds')
 @ApiBearerAuth()
@@ -26,7 +29,18 @@ export class ImportedSeedController {
   constructor(
     private readonly seeds: ImportedSeedService,
     private readonly limiter: ImportedSeedLimiter,
+    private readonly features: WalletFeatures,
   ) {}
+
+  /**
+   * The plaintext guard of the password wallet, while its feature is on: on the raw request body (also the fields the
+   * validation pipe drops), after the validation pipe and the budget.
+   */
+  private screen(request: AuthenticatedRequest): void {
+    if (this.features.isEnabled('passwordWallet')) {
+      assertNoPlaintextSecret(request.body);
+    }
+  }
 
   private budget(kind: 'read' | 'write', request: AuthenticatedRequest, response: Response): string {
     const walletAccountId = request.walletAccountId as string;
@@ -52,7 +66,9 @@ export class ImportedSeedController {
     @Body() dto: ImportedSeedRequestDto,
     @Res({ passthrough: true }) response: Response,
   ) {
-    return this.seeds.create(this.budget('write', request, response), dto);
+    const walletAccountId = this.budget('write', request, response);
+    this.screen(request);
+    return this.seeds.create(walletAccountId, dto);
   }
 
   @Post(':id/slots')
@@ -64,7 +80,9 @@ export class ImportedSeedController {
     @Body() dto: ImportedSeedSlotRequestDto,
     @Res({ passthrough: true }) response: Response,
   ) {
-    return this.seeds.addSlot(this.budget('write', request, response), id, dto);
+    const walletAccountId = this.budget('write', request, response);
+    this.screen(request);
+    return this.seeds.addSlot(walletAccountId, id, dto);
   }
 
   @Post(':id/delete')

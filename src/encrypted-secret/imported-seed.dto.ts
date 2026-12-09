@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsArray, IsNumber, IsObject, IsString } from 'class-validator';
+import { IsArray, IsNumber, IsObject, IsString, ValidateIf } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import {
   MAX_CIPHERTEXT_BYTES,
@@ -9,8 +9,8 @@ import {
 } from './encrypted-secret.format';
 
 // The decorators check only JSON type and presence (400 `BadRequest`). Shape, version, and sizes are checked by
-// ImportedSeedService (400 `EncryptedSecretInvalid`, 400 `SlotKindNotSupported`). Binary fields are base64url
-// without padding.
+// ImportedSeedService and WalletSeedService (400 `EncryptedSecretInvalid`, 400 `SlotKindNotSupported`, 400
+// `KdfParametersTooWeak`). Binary fields are base64url without padding.
 
 export class EncryptedPayloadDto {
   @ApiProperty({ enum: [1] })
@@ -39,19 +39,25 @@ export class ImportedSeedSlotRequestDto {
 
   @ApiProperty({
     enum: ['passkey-prf', 'passphrase'],
-    description: '`passphrase` is reserved for the project for passkeys without PRF: 400 `SlotKindNotSupported`.',
+    description: '`passphrase` only while the feature `passwordWallet` is on, else 400 `SlotKindNotSupported`.',
   })
   @IsString()
   kind: string;
 
-  @ApiProperty({
+  @ApiPropertyOptional({
     maxLength: MAX_CREDENTIAL_ID_LENGTH,
-    description: 'The WebAuthn credential id of an active passkey of this account (base64url).',
+    description:
+      'The WebAuthn credential id of an active passkey of this account (base64url); absent or null on `passphrase`.',
   })
+  @ValidateIf((slot: { kind?: unknown }) => slot.kind !== 'passphrase')
   @IsString()
-  credentialId: string;
+  credentialId?: string | null;
 
-  @ApiPropertyOptional({ description: 'Key derivation of a `passphrase` slot; not allowed on `passkey-prf`.' })
+  @ApiPropertyOptional({
+    description:
+      'Key derivation of a `passphrase` slot: `{ name: "argon2id", version: 19, memoryKiB, iterations, ' +
+      'parallelism: 1, salt }`; not allowed on `passkey-prf`.',
+  })
   @IsAbsentOr()
   @IsObject()
   kdf?: Record<string, unknown>;
