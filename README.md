@@ -199,11 +199,11 @@ or value of a route that stays on refuses it while off as named below, with the 
 with 400 `SlotKindNotSupported`.
 
 | Environment (`ENVIRONMENT`) | `assetList` | `chainReceipts` | `dfxHistory` | `fiatBalances` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` | `ultra` | `walletManagement` |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `prd` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` |
-| `stg` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` |
-| `dev` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` |
-| `loc` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` |
+| --------------------------- | ----------- | --------------- | ------------ | -------------- | ----------------- | ---------------- | ------------------ | ------- | ------------------ |
+| `prd`                       | `false`     | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false` | `false`            |
+| `stg`                       | `false`     | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false` | `false`            |
+| `dev`                       | `true`      | `true`          | `true`       | `true`         | `true`            | `true`           | `true`             | `true`  | `true`             |
+| `loc`                       | `false`     | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false` | `false`            |
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
 - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
