@@ -21,6 +21,7 @@ export const PrdEnvironment: EnvironmentConfig = {
     hardwareWallets: false, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
     passwordWallet: false, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: false, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
+    ultra: false, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
     walletManagement: false, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets
   },
 };

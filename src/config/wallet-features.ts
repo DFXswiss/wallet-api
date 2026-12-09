@@ -16,6 +16,8 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   `POST /v1/wallet/register/finish`, and `passphrase` key slots of imported seeds; README.md, "Password wallet").
 // - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history`, the pre-computed total value
 //   of the account and its history, and the sync job that computes them (README.md, "Portfolio").
+// - `ultra`: the DFX Ultra 2-of-3 multisig account, the routes `/v1/wallet/ultra/:blockchain/*` (README.md, "DFX
+//   Ultra").
 // - `walletManagement`: the `/v1/wallet/wallets` routes, the wallet list of the account, watch-only wallets from
 //   addresses or extended public keys, and private-key wallets (README.md, "Wallets").
 //
@@ -29,6 +31,7 @@ export const WALLET_FEATURES = [
   'hardwareWallets',
   'passwordWallet',
   'portfolioHistory',
+  'ultra',
   'walletManagement',
 ] as const;
 

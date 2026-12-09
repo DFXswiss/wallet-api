@@ -31,6 +31,7 @@ const EXPECTED = {
     hardwareWallets: false,
     passwordWallet: false,
     portfolioHistory: false,
+    ultra: false,
     walletManagement: false,
   },
   stg: {
@@ -40,6 +41,7 @@ const EXPECTED = {
     hardwareWallets: false,
     passwordWallet: false,
     portfolioHistory: false,
+    ultra: false,
     walletManagement: false,
   },
   dev: {
@@ -49,6 +51,7 @@ const EXPECTED = {
     hardwareWallets: true,
     passwordWallet: true,
     portfolioHistory: true,
+    ultra: true,
     walletManagement: true,
   },
   loc: {
@@ -58,6 +61,7 @@ const EXPECTED = {
     hardwareWallets: false,
     passwordWallet: false,
     portfolioHistory: false,
+    ultra: false,
     walletManagement: false,
   },
 } as const;
@@ -68,7 +72,7 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the seven features, in alphabetical order', () => {
+  it('knows exactly the eight wallet features, in alphabetical order', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
       'chainReceipts',
@@ -76,6 +80,7 @@ describe('wallet feature configuration', () => {
       'hardwareWallets',
       'passwordWallet',
       'portfolioHistory',
+      'ultra',
       'walletManagement',
     ]);
     expect(isWalletFeature('assetList')).toBe(true);
@@ -84,6 +89,7 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('hardwareWallets')).toBe(true);
     expect(isWalletFeature('passwordWallet')).toBe(true);
     expect(isWalletFeature('portfolioHistory')).toBe(true);
+    expect(isWalletFeature('ultra')).toBe(true);
     expect(isWalletFeature('walletManagement')).toBe(true);
     expect(isWalletFeature('__proto__')).toBe(false);
     expect(isWalletFeature(1)).toBe(false);
@@ -109,6 +115,8 @@ describe('wallet feature configuration', () => {
       { ...allFeatures(true), hardwareWallets: null },
       'walletFeatures.hardwareWallets must be true or false',
     ],
+    ['a string for ultra', { ...allFeatures(true), ultra: 'true' }, 'walletFeatures.ultra must be true or false'],
+    ['null for ultra', { ...allFeatures(true), ultra: null }, 'walletFeatures.ultra must be true or false'],
     ['an unknown feature', { ...allFeatures(true), teleport: true }, 'unknown wallet features teleport'],
     ['an inherited key only', Object.create(allFeatures(true)), 'walletFeatures.assetList must be true or false'],
     ['an array', [true], 'walletFeatures must be an object'],
@@ -132,21 +140,25 @@ describe('wallet feature configuration', () => {
   });
 
   it('returns a frozen copy', () => {
-    const switches = parseWalletFeatureSwitches(allFeatures(true), 'test');
+    const switches = parseWalletFeatureSwitches({ ...allFeatures(false), ultra: true }, 'test');
     expect(Object.isFrozen(switches)).toBe(true);
-    expect(switches).toEqual(allFeatures(true));
+    expect(switches).toEqual({ ...allFeatures(false), ultra: true });
   });
 
   it('stops boot when an environment file has an invalid switch', () => {
     const config = PrdEnvironment as unknown as { walletFeatures: unknown };
     const original = config.walletFeatures;
     try {
+      config.walletFeatures = { ...allFeatures(false), ultra: 'yes' };
+      expect(() => readWalletRuntimeConfig({ ...BASE_ENV, ENVIRONMENT: 'prd' })).toThrow(
+        'src/config/environments/prd.ts: walletFeatures.ultra must be true or false',
+      );
+      expect(() => validateEnvironment({ ...BASE_ENV, ENVIRONMENT: 'prd' })).toThrow(
+        'walletFeatures.ultra must be true or false',
+      );
       config.walletFeatures = { ...allFeatures(false), hardwareWallets: 'yes' };
       expect(() => readWalletRuntimeConfig({ ...BASE_ENV, ENVIRONMENT: 'prd' })).toThrow(
         'src/config/environments/prd.ts: walletFeatures.hardwareWallets must be true or false',
-      );
-      expect(() => validateEnvironment({ ...BASE_ENV, ENVIRONMENT: 'prd' })).toThrow(
-        'walletFeatures.hardwareWallets must be true or false',
       );
       config.walletFeatures = undefined;
       expect(() => readWalletRuntimeConfig({ ...BASE_ENV, ENVIRONMENT: 'prd' })).toThrow(
@@ -163,9 +175,11 @@ describe('wallet feature configuration', () => {
   });
 
   it.each(WALLET_FEATURES)('refuses %s while it is off with 403 WalletFeatureDisabled', (feature) => {
-    expect(() => new WalletFeatures(allFeatures(true)).assertEnabled(feature)).not.toThrow();
+    // Every other feature is set to the opposite, so only the feature's own switch decides.
+    const switches = (on: boolean) => ({ ...allFeatures(!on), [feature]: on });
+    expect(() => new WalletFeatures(switches(true)).assertEnabled(feature)).not.toThrow();
     try {
-      new WalletFeatures({ ...allFeatures(true), [feature]: false }).assertEnabled(feature);
+      new WalletFeatures(switches(false)).assertEnabled(feature);
       throw new Error('Expected a refusal');
     } catch (error) {
       expect((error as any).getStatus()).toBe(403);
@@ -182,7 +196,7 @@ describe('WalletFeatureGuard over HTTP', () => {
   const work = jest.fn(() => ({ ok: true }));
 
   @Controller('wallet/feature-probe')
-  @RequireWalletFeature('assetList')
+  @RequireWalletFeature('ultra')
   @UseGuards(WalletFeatureGuard)
   class ProbeController {
     @Get()
@@ -203,10 +217,10 @@ describe('WalletFeatureGuard over HTTP', () => {
   let app: INestApplication;
   let baseUrl: string;
 
-  // Switches the probe's feature; every other feature is on, so only the probe's own switch decides.
-  async function start(assetList: boolean) {
+  // The probe needs `ultra`; every other feature is set to the opposite, so only the probe's own switch decides.
+  async function start(ultra: boolean) {
     await app?.close();
-    const features = new WalletFeatures({ ...allFeatures(true), assetList });
+    const features = new WalletFeatures({ ...allFeatures(!ultra), ultra });
     const moduleRef = await Test.createTestingModule({
       controllers: [ProbeController, UnmarkedController],
       providers: [WalletFeatureGuard, { provide: WalletFeatures, useValue: features }],
