@@ -64,11 +64,24 @@ export type DescriptorScriptType = 'wpkh' | 'tr' | 'sh-wpkh' | 'pkh';
 /** Every script type, in the order an imported seed registers them. */
 export const DESCRIPTOR_SCRIPT_TYPES: readonly DescriptorScriptType[] = Object.freeze(['wpkh', 'tr', 'sh-wpkh', 'pkh']);
 
+/** BIP-32: an index at or above this is a hardened step. */
+export const HARDENED_OFFSET = 0x80000000;
+
+/** The key origin of an account descriptor: the fingerprint of the master key and the hardened account path. */
+export type KeyOrigin = {
+  /** The master key fingerprint as a 32-bit number, as BIP-174 stores it (big-endian bytes of the hex). */
+  fingerprint: number;
+  /** `[purpose', coin type', account']`, each with {@link HARDENED_OFFSET} added. */
+  path: number[];
+};
+
 export type WalletDescriptor = {
   /** The account key, `xpub` or `tpub`. */
   key: HDKey;
   network: BitcoinNetwork;
   scriptType: DescriptorScriptType;
+  /** The origin of `key`, from the descriptor's `[fingerprint/purpose h/coin h/account h]`. */
+  origin: KeyOrigin;
 };
 
 /** 0: receive addresses (`/0/*`), 1: change addresses (`/1/*`). */
@@ -159,7 +172,11 @@ export function parseWalletDescriptor(
   if (key.depth !== 3) {
     throw new Error(`descriptor key is not at the depth of a BIP-${PURPOSE[scriptType]} account key`);
   }
-  return { key, network, scriptType };
+  const origin: KeyOrigin = {
+    fingerprint: parseInt(match[1], 16),
+    path: [PURPOSE[scriptType], Number(match[2]), Number(match[3])].map((step) => step + HARDENED_OFFSET),
+  };
+  return { key, network, scriptType, origin };
 }
 
 /**
@@ -191,7 +208,14 @@ export function descriptorAccountKey(descriptor: WalletDescriptor): string {
   );
 }
 
-export type DerivedAddress = { chain: AddressChain; index: number; address: string; script: Buffer };
+export type DerivedAddress = {
+  chain: AddressChain;
+  index: number;
+  address: string;
+  script: Buffer;
+  /** The compressed public key of `chain/index`. */
+  publicKey: Uint8Array;
+};
 
 /**
  * The address of `chain/index` below the account key, of the descriptor's script type: P2WPKH, P2TR with the BIP-86
@@ -215,5 +239,5 @@ export function deriveAddress(descriptor: WalletDescriptor, chain: AddressChain,
     default:
       payment = btc.p2wpkh(publicKey, params);
   }
-  return { chain, index, address: payment.address as string, script: Buffer.from(payment.script) };
+  return { chain, index, address: payment.address as string, script: Buffer.from(payment.script), publicKey };
 }

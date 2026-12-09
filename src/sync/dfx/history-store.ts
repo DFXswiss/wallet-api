@@ -1,0 +1,258 @@
+import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
+import { accountAddressesSql } from '../../bitcoin/chain/account-addresses';
+import { requestExpired } from '../../bitcoin/chain/address-request';
+import type { Queryable } from '../database';
+import type { TransactionalDb } from '../prices/price-writer';
+import type { DfxRow } from './dfx-parser';
+import type { ChainTx, MatchedEntry } from './history-matcher';
+
+/** An account is matched again at least this often, also without a change the due query sees (a reorg, for one). */
+export const REMATCH_AFTER_MINUTES = 10;
+
+/**
+ * A write of another job takes its time stamp (`now()`) when its database transaction starts, and a match does not see
+ * it while that transaction has not committed. A chain transaction or link written up to this long before the start of
+ * a match therefore makes the account due once more when this margin has passed; the writes it covers (an address sync,
+ * a link or unlink) write the database only and commit within it.
+ */
+export const COMMIT_MARGIN_SECONDS = 60;
+
+/** The SQLSTATE of a serialization failure: the link changed after the snapshot of a match was taken. */
+export const SERIALIZATION_FAILURE = '40001';
+
+type ChainRow = {
+  blockchain: string;
+  txid: string;
+  received: string;
+  sent: string;
+  fee: string | null;
+  status: ChainTx['status'];
+  block_time: Date | null;
+  synced_at: Date;
+};
+
+type DfxTransactionRow = {
+  uid: string;
+  kind: DfxRow['kind'];
+  state: string;
+  reason: string | null;
+  input_amount: string | null;
+  input_asset: string | null;
+  input_network: string | null;
+  input_payment_method: string | null;
+  input_tx_id: string | null;
+  output_amount: string | null;
+  output_asset: string | null;
+  output_network: string | null;
+  output_payment_method: string | null;
+  output_tx_id: string | null;
+  output_date: Date | null;
+  exchange_rate: string | null;
+  rate: string | null;
+  fees: DfxRow['fees'];
+  chargeback_amount: string | null;
+  chargeback_asset: string | null;
+  chargeback_tx_id: string | null;
+  chargeback_date: Date | null;
+  created_at: Date;
+};
+
+/** A numeric of Postgres as a plain decimal string (Postgres may answer trailing zeros: `0.10000000`). */
+export function plainDecimal(value: string | null): string | null {
+  if (value === null) {
+    return null;
+  }
+  return value.includes('.') ? value.replace(/0+$/, '').replace(/\.$/, '') : value;
+}
+
+/** The two windows of a request, the parameters after the ones of a query: `REQUESTED_*_WINDOW_DAYS`. */
+const REQUEST_WINDOWS = [REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS];
+
+/**
+ * The accounts with a history: a registered descriptor, a current request of an address (a wallet without a descriptor,
+ * the expiry rule of `currentRequestedAddressesSql`), or a DFX link; `$4` and `$5` are the windows of a request. An
+ * account with stored entries stays one until a match leaves it without entries, so the entries of an account that lost
+ * every source (its last request expired, without a descriptor or a link) are rebuilt as well and do not stay.
+ */
+const ACCOUNTS = `SELECT DISTINCT "wallet_account_id" AS "id" FROM "btc_wallet_descriptor" WHERE "wallet_account_id" IS NOT NULL
+  UNION SELECT r."wallet_account_id" FROM "btc_address_request" r WHERE NOT ${requestExpired('r', '$4', '$5')}
+  UNION SELECT "wallet_account_id" FROM "dfx_link"
+  UNION SELECT "wallet_account_id" FROM "wallet_history_entry"`;
+
+/**
+ * The sync service's side of the merged history: what the matching job reads (the account's chain transactions and its
+ * DFX rows) and writes (`wallet_history_entry`, `wallet_history_state`). The chain transactions of an account are those
+ * of its addresses ({@link accountAddressesSql}, the address set the portfolio values): the addresses of its registered
+ * descriptors that no other account owns (`btc_address_owner`, the rule of the Bitcoin routes) and the addresses it
+ * asked for that have not expired, once the sync service synced them after its first request (the rule of `account`),
+ * so a wallet without a descriptor has a history as well. They are summed per
+ * transaction, so a transfer between two of its addresses is one transaction.
+ */
+export class HistoryStore {
+  constructor(private readonly db: TransactionalDb) {}
+
+  /**
+   * Accounts with a history ({@link ACCOUNTS}) whose history is due: never matched, its DFX rows changed (the DFX store
+   * marks the state `due`), the last match older than {@link REMATCH_AFTER_MINUTES}, or a chain transaction of its
+   * addresses or its link (a link or unlink of wallet-api, an end by the link job) written after the last match. The
+   * sync of an address writes its chain transactions again, so an address that becomes visible to the account
+   * ({@link accountAddressesSql}) with its first sync after the request makes the account due as well. A write that started shortly before the last match and committed after its snapshot
+   * has an older time stamp: it makes the account due once more after {@link COMMIT_MARGIN_SECONDS}. Accounts due for a
+   * change (never matched, `due`, a written chain transaction or link) come before the periodic rematches, so a backlog
+   * of those never delays a change; within each group the longest unmatched first.
+   */
+  async dueAccounts(limit: number): Promise<string[]> {
+    const margin = 'make_interval(secs => $3::int)';
+    const written = (column: string) =>
+      `(${column} > s."matched_at"
+        OR (${column} > s."matched_at" - ${margin} AND ${column} <= now() - ${margin}))`;
+    const addresses = accountAddressesSql({ account: 'a."id"', windowDays: '$4', activeWindowDays: '$5' });
+    const rows = await this.db.query<{ id: string }>(
+      `WITH "accounts" AS (${ACCOUNTS}),
+       "candidates" AS (
+         SELECT a."id", s."matched_at",
+           (s."wallet_account_id" IS NULL
+            OR s."due"
+            OR s."matched_at" IS NULL
+            OR EXISTS (
+              SELECT 1 FROM (${addresses}) w
+              JOIN "btc_address_transaction" x ON x."blockchain" = w."blockchain" AND x."address" = w."address"
+              JOIN "btc_transaction" t ON t."blockchain" = x."blockchain" AND t."txid" = x."txid"
+              WHERE ${written('t."synced_at"')})
+            OR EXISTS (
+              SELECT 1 FROM "dfx_link" l WHERE l."wallet_account_id" = a."id" AND ${written('l."updated_at"')})
+           ) AS "changed"
+         FROM "accounts" a
+         LEFT JOIN "wallet_history_state" s ON s."wallet_account_id" = a."id"
+       )
+       SELECT c."id" FROM "candidates" c
+       WHERE c."changed" OR c."matched_at" < now() - make_interval(mins => $2::int)
+       ORDER BY c."changed" DESC, c."matched_at" NULLS FIRST, c."id"
+       LIMIT $1`,
+      [limit, REMATCH_AFTER_MINUTES, COMMIT_MARGIN_SECONDS, ...REQUEST_WINDOWS],
+    );
+    return rows.map((row) => row.id);
+  }
+
+  /**
+   * Matches one account on one snapshot of the database and stores the result (see {@link replace}); `match` computes
+   * the entries from what was read.
+   *
+   * The account's link row is locked `FOR SHARE` first: every change of its DFX rows (a sync, an unlink, a refusal)
+   * and every unlink or relink of wallet-api locks that row as well. A change that comes during the match waits for
+   * it and then makes the account due again; one that committed after the match's snapshot was taken fails the lock
+   * with a serialization failure ({@link SERIALIZATION_FAILURE}), nothing is written, and the account stays due. An
+   * account without a link row at the snapshot has nothing to lock: a first link and its first sync that commit during
+   * the match mark the state row `due`, and the match's own write of that row then fails the same way. So stored
+   * entries never stay built from DFX rows that were replaced or deleted.
+   */
+  rematch(
+    walletAccountId: string,
+    match: (chain: ChainTx[], dfx: DfxRow[]) => { entries: MatchedEntry[]; fingerprint: string },
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+      await tx.query(`SELECT 1 FROM "dfx_link" WHERE "wallet_account_id" = $1 FOR SHARE`, [walletAccountId]);
+      const chain = await this.chainTransactions(tx, walletAccountId);
+      const dfx = await this.dfxRows(tx, walletAccountId);
+      const result = match(chain, dfx);
+      return this.replace(tx, walletAccountId, result.entries, result.fingerprint);
+    });
+  }
+
+  private async chainTransactions(tx: Queryable, walletAccountId: string): Promise<ChainTx[]> {
+    const rows = await tx.query<ChainRow>(
+      `SELECT x."blockchain", x."txid", sum(x."received")::text AS "received", sum(x."sent")::text AS "sent",
+         t."fee"::text AS "fee", t."status", t."block_time", t."synced_at"
+       FROM (${accountAddressesSql({ account: '$1', windowDays: '$2', activeWindowDays: '$3' })}) w
+       JOIN "btc_address_transaction" x ON x."blockchain" = w."blockchain" AND x."address" = w."address"
+       JOIN "btc_transaction" t ON t."blockchain" = x."blockchain" AND t."txid" = x."txid"
+       WHERE t."status" <> 'dropped'
+       GROUP BY x."blockchain", x."txid", t."fee", t."status", t."block_time", t."synced_at"`,
+      [walletAccountId, ...REQUEST_WINDOWS],
+    );
+    return rows.map((row) => ({
+      networkId: row.blockchain,
+      txId: row.txid,
+      received: BigInt(row.received),
+      sent: BigInt(row.sent),
+      fee: row.fee === null ? null : BigInt(row.fee),
+      status: row.status,
+      blockTime: row.block_time,
+      seenAt: row.synced_at,
+    }));
+  }
+
+  /** The DFX rows of the account while its link is active; none otherwise. */
+  private async dfxRows(tx: Queryable, walletAccountId: string): Promise<DfxRow[]> {
+    const rows = await tx.query<DfxTransactionRow>(
+      `SELECT t.* FROM "dfx_transaction" t
+       JOIN "dfx_link" l ON l."wallet_account_id" = t."wallet_account_id" AND l."state" = 'active'
+       WHERE t."wallet_account_id" = $1`,
+      [walletAccountId],
+    );
+    return rows.map((row) => ({
+      uid: row.uid,
+      kind: row.kind,
+      state: row.state,
+      reason: row.reason,
+      inputAmount: plainDecimal(row.input_amount),
+      inputAsset: row.input_asset,
+      inputNetwork: row.input_network,
+      inputPaymentMethod: row.input_payment_method,
+      inputTxId: row.input_tx_id,
+      outputAmount: plainDecimal(row.output_amount),
+      outputAsset: row.output_asset,
+      outputNetwork: row.output_network,
+      outputPaymentMethod: row.output_payment_method,
+      outputTxId: row.output_tx_id,
+      outputDate: row.output_date,
+      exchangeRate: plainDecimal(row.exchange_rate),
+      rate: plainDecimal(row.rate),
+      fees: row.fees,
+      chargebackAmount: plainDecimal(row.chargeback_amount),
+      chargebackAsset: row.chargeback_asset,
+      chargebackTxId: row.chargeback_tx_id,
+      chargebackDate: row.chargeback_date,
+      createdAt: row.created_at,
+    }));
+  }
+
+  /**
+   * Replaces the account's entries when their fingerprint changed, and records the match with the start time of the
+   * transaction and clears `due` (a chain transaction stored during the match makes the account due again, see
+   * {@link dueAccounts}). Under REPEATABLE READ the write of the state row fails with a serialization failure when
+   * another transaction wrote that row after the snapshot. True when the entries were rewritten.
+   */
+  private async replace(
+    tx: Queryable,
+    walletAccountId: string,
+    entries: readonly MatchedEntry[],
+    fingerprint: string,
+  ): Promise<boolean> {
+    const [state] = await tx.query<{ fingerprint: string }>(
+      `SELECT "fingerprint" FROM "wallet_history_state" WHERE "wallet_account_id" = $1`,
+      [walletAccountId],
+    );
+    const changed = state?.fingerprint !== fingerprint;
+    if (changed) {
+      await tx.query(`DELETE FROM "wallet_history_entry" WHERE "wallet_account_id" = $1`, [walletAccountId]);
+      await tx.query(
+        `INSERT INTO "wallet_history_entry" ("wallet_account_id", "id", "kind", "state", "time", "entry", "detail",
+           "dfx_uid")
+         SELECT $1, e."id", e."kind", e."state", e."time", e."entry", e."detail", e."dfxUid"
+         FROM jsonb_to_recordset($2::jsonb) AS e("id" text, "kind" text, "state" text, "time" timestamptz,
+           "entry" jsonb, "detail" jsonb, "dfxUid" text)`,
+        [walletAccountId, JSON.stringify(entries)],
+      );
+    }
+    await tx.query(
+      `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint", "due")
+       VALUES ($1, now(), $2, false)
+       ON CONFLICT ("wallet_account_id") DO UPDATE SET "matched_at" = now(), "fingerprint" = EXCLUDED."fingerprint",
+         "due" = false`,
+      [walletAccountId, fingerprint],
+    );
+    return changed;
+  }
+}

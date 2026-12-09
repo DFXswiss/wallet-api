@@ -15,6 +15,8 @@ import {
   WatchedStatus,
 } from '../../src/bitcoin/bitcoin-send.store';
 import { compareUtxos } from '../../src/bitcoin/coin-selection';
+import type { StoredDerivation } from '../../src/bitcoin/hardware-wallet';
+import { WalletFeatures } from '../../src/config/wallet-features';
 import { isolatedConfig } from '../bitcoin-fixtures';
 import { PREVIOUS_TRANSACTIONS, RECEIVE, spendableUtxo } from '../bitcoin-service.fixtures';
 
@@ -152,6 +154,11 @@ export class MemorySendStore {
   /** The imported seed an address of the account belongs to (absent: the passkey wallet). */
   readonly imports = new Map<string, string>();
 
+  /** Addresses a registered descriptor derives, by wallet account, as `SpendTransaction.derivations` reads them. */
+  readonly derived = new Map<string, StoredDerivation[]>();
+  /** The addresses each derivation read asked for. */
+  readonly derivationReads: string[][] = [];
+
   async spansWallets(_blockchain: string, _walletAccountId: string, addresses: readonly string[]) {
     return new Set(addresses.map((address) => this.imports.get(address) ?? '')).size > 1;
   }
@@ -174,6 +181,15 @@ export class MemorySendStore {
     return [...this.outbox.values()]
       .filter((row) => row.walletAccountId === walletAccountId && row.blockchain === blockchain)
       .reverse();
+  }
+
+  /** Like the SQL: the account's oldest `queued` row of the blockchain. */
+  async unresolvedOfAccount(walletAccountId: string, blockchain: string): Promise<OutgoingRow | undefined> {
+    const row = [...this.outbox.values()].find(
+      (entry) =>
+        entry.walletAccountId === walletAccountId && entry.blockchain === blockchain && entry.status === 'queued',
+    );
+    return row && { ...row };
   }
 }
 
@@ -233,6 +249,15 @@ class MemorySpendTransaction {
     return this.store.countLive(walletAccountId);
   }
 
+  async derivations(walletAccountId: string, addresses: readonly string[]): Promise<StoredDerivation[]> {
+    this.store.derivationReads.push([...addresses]);
+    return (this.store.derived.get(walletAccountId) ?? []).filter((row) => addresses.includes(row.address));
+  }
+
+  unresolved(walletAccountId: string): Promise<OutgoingRow | undefined> {
+    return this.store.unresolvedOfAccount(walletAccountId, this.blockchain);
+  }
+
   /** Like the SQL: an address without owner becomes the account's; an owner is never replaced. */
   async claimOwnership(walletAccountId: string, addresses: readonly string[]): Promise<void> {
     for (const address of addresses) {
@@ -245,7 +270,8 @@ class MemorySpendTransaction {
   async sweepExpired(): Promise<void> {
     this.store.sweeps++;
     for (const [id, row] of this.store.prepared) {
-      if (row.expiresAt.getTime() <= this.store.now() - PREPARE_RETENTION_MS) {
+      // Like the SQL: a submitted prepared payment stays.
+      if (!row.submittedAt && row.expiresAt.getTime() <= this.store.now() - PREPARE_RETENTION_MS) {
         this.store.prepared.delete(id);
       }
     }
@@ -272,8 +298,33 @@ class MemorySpendTransaction {
     return { id, expiresAt };
   }
 
+  /** Like the SQL: ends an unsubmitted live prepared payment now. */
+  async endPrepared(id: string): Promise<boolean> {
+    const row = this.store.prepared.get(id) as MemoryPrepared;
+    if (row.submittedAt || !this.store.live(row)) {
+      return false;
+    }
+    row.expiresAt = new Date(this.store.now());
+    return true;
+  }
+
   async lockPrepared(id: string, walletAccountId: string): Promise<PreparedRow | undefined> {
     return this.store.findPrepared(id, walletAccountId, this.blockchain);
+  }
+
+  /** Like the SQL: the account's unsubmitted prepare expires now; an expired one keeps its expiry. */
+  async releasePrepared(id: string, walletAccountId: string): Promise<'released' | 'submitted' | 'missing'> {
+    const row = this.store.prepared.get(id);
+    if (!row || row.walletAccountId !== walletAccountId || row.blockchain !== this.blockchain) {
+      return 'missing';
+    }
+    if (row.submittedAt) {
+      return 'submitted';
+    }
+    if (this.store.live(row)) {
+      row.expiresAt = new Date(this.store.now());
+    }
+    return 'released';
   }
 
   async queue(outgoing: NewOutgoing): Promise<boolean> {
@@ -308,9 +359,12 @@ class MemorySpendTransaction {
   }
 }
 
-export type SendSetup = { environment?: string; timing?: SubmitTiming };
+export type SendSetup = { environment?: string; timing?: SubmitTiming; features?: WalletFeatures };
 
-/** A BitcoinSendService over the memory store; the configuration never comes from process.env. */
+/**
+ * A BitcoinSendService over the memory store; the configuration never comes from process.env. Without `features` the
+ * service has none, so every feature is off.
+ */
 export function sendSetup(options: SendSetup = {}) {
   const store = new MemorySendStore();
   const config = isolatedConfig({ ENVIRONMENT: options.environment ?? 'stg' });
@@ -318,6 +372,7 @@ export function sendSetup(options: SendSetup = {}) {
     config,
     store as unknown as BitcoinSendStore,
     options.timing ?? { waitMs: 200, pollMs: 10 },
+    options.features,
   );
   return { service, store };
 }

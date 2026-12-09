@@ -14,9 +14,9 @@ import { ClientKeys } from '../common/client-key.service';
 import { walletError } from '../common/wallet-error';
 import { RelyingPartyService } from '../config/relying-party.service';
 import { EncryptedSecretStore } from '../encrypted-secret/encrypted-secret.store';
-import { PasskeyChallenge } from '../entities/passkey-challenge.entity';
+import { PasskeyChallenge, PasskeyChallengePurpose } from '../entities/passkey-challenge.entity';
 import { PasskeyCredential } from '../entities/passkey-credential.entity';
-import { WalletAccount } from '../entities/wallet-account.entity';
+import { SeedProtection, WalletAccount } from '../entities/wallet-account.entity';
 import { END_ACCOUNT_SESSIONS_SQL, SessionService } from '../auth/session.service';
 import {
   WEBAUTHN_VERIFIER,
@@ -254,6 +254,7 @@ export class PasskeyService {
   async finishRegistration(
     body: unknown,
     beforeCreate: () => void = () => undefined,
+    seedProtection: SeedProtection = 'prf',
   ): Promise<{ token: string; accountId: string }> {
     const payload = (body ?? {}) as Record<string, unknown>;
     const response = payload.response as (RegistrationResponseJSON & PasskeyResponseLike) | undefined;
@@ -282,7 +283,9 @@ export class PasskeyService {
     try {
       return await this.dataSource.transaction(async (manager) => {
         await this.deleteUsableChallenge(manager, challenge.id, new Date());
-        const account = manager.create(WalletAccount, {});
+        // `prf` is the column's default; a password account stores its seed as ciphertext next (README, "Password
+        // wallet").
+        const account = manager.create(WalletAccount, seedProtection === 'password' ? { seedProtection } : {});
         await manager.save(account);
         const credential = manager.create(PasskeyCredential, {
           walletAccountId: account.id,
@@ -408,6 +411,76 @@ export class PasskeyService {
     client: ClientKeys | null,
     origin?: string,
   ): Promise<AuthenticateBeginResult> {
+    return this.beginAccountCeremony('revoke', walletAccountId, sessionKey, client, origin);
+  }
+
+  /**
+   * A step-up ceremony of a session (feature `passwordWallet`): a fresh assertion with user verification of an active
+   * passkey of the account, before a change that could cost the user the wallet seed (`POST /v1/wallet/seed/password`).
+   * Its challenge is bound to the account and the session and counts like a revoke challenge, under its own purpose.
+   */
+  async beginStepUp(
+    walletAccountId: string,
+    sessionKey: string,
+    client: ClientKeys | null,
+    origin?: string,
+  ): Promise<AuthenticateBeginResult> {
+    return this.beginAccountCeremony('step-up', walletAccountId, sessionKey, client, origin);
+  }
+
+  /**
+   * Checks and uses up a step-up assertion (`{ challengeId, response }`): a challenge of {@link beginStepUp} of the same
+   * account and session, answered by an active passkey of the account with user verification. Throws as the
+   * revocation does (400 `ChallengeInvalid`, 400 `PrfResultsRefused`, 404 `PasskeyCredentialNotFound`, 401
+   * `PasskeyCredentialRevoked`); returns once the challenge is used, so one assertion allows one change.
+   */
+  async verifyStepUp(walletAccountId: string, sessionKey: string, body: unknown): Promise<void> {
+    const payload = (body ?? {}) as Record<string, unknown>;
+    const response = payload.response as (AuthenticationResponseJSON & PasskeyResponseLike) | undefined;
+    const rp = this.relyingParty.assertConfigured(clientDataOrigin(response?.response?.clientDataJSON));
+    if (!response || typeof response !== 'object' || typeof response.id !== 'string' || !response.response) {
+      throw walletError(400, 'ChallengeInvalid');
+    }
+    if (hasPrfResults(response)) {
+      throw walletError(400, 'PrfResultsRefused');
+    }
+    const credential = await this.credentials.findOneBy({ credentialId: response.id, walletAccountId });
+    if (!credential) {
+      throw walletError(404, 'PasskeyCredentialNotFound');
+    }
+    if (credential.revokedAt) {
+      throw walletError(401, 'PasskeyCredentialRevoked');
+    }
+    const challenge = await this.findUsableChallenge(response.response?.clientDataJSON, payload.challengeId, 'step-up');
+    if (challenge.walletAccountId !== walletAccountId || challenge.sessionKey !== sessionKey) {
+      throw walletError(400, 'ChallengeInvalid');
+    }
+    const verified = await this.verifier.verifyAuthentication({
+      response,
+      expectedChallenge: challenge.challenge,
+      expectedOrigin: rp.origin,
+      expectedRPID: rp.rpId,
+      credential: {
+        id: credential.credentialId,
+        publicKey: credential.publicKey,
+        counter: 0,
+        transports: this.parseTransports(credential),
+      },
+    });
+    if (!verified.verified) {
+      throw walletError(400, 'ChallengeInvalid');
+    }
+    await this.consumeChallenge(challenge.id);
+  }
+
+  /** The begin of a ceremony of one session of an account (`revoke` or `step-up`). */
+  private async beginAccountCeremony(
+    purpose: 'revoke' | 'step-up',
+    walletAccountId: string,
+    sessionKey: string,
+    client: ClientKeys | null,
+    origin?: string,
+  ): Promise<AuthenticateBeginResult> {
     const rp = this.relyingParty.assertConfigured(origin);
     const credentials = await this.credentials.findBy({ walletAccountId });
     const active = credentials.filter((credential) => !credential.revokedAt);
@@ -426,7 +499,7 @@ export class PasskeyService {
     });
     const stored = await this.storeChallenge(
       options.challenge,
-      'revoke',
+      purpose,
       walletAccountId,
       client,
       randomUUID(),
@@ -542,13 +615,14 @@ export class PasskeyService {
    */
   private async storeChallenge(
     challenge: string,
-    purpose: 'register' | 'authenticate' | 'revoke',
+    purpose: PasskeyChallengePurpose,
     walletAccountId: string | null,
     client: ClientKeys | null,
     id = randomUUID(),
     sessionKey: string | null = null,
   ): Promise<PasskeyChallenge> {
-    const revoke = purpose === 'revoke';
+    // A step-up challenge is counted like a revoke challenge, under its own purpose.
+    const revoke = purpose === 'revoke' || purpose === 'step-up';
     // A revocation is owned by its account and session; an unowned one would escape the per-session limit.
     if (revoke && (!walletAccountId || !sessionKey)) {
       throw new Error('A revoke challenge needs its wallet account and session');
@@ -577,14 +651,14 @@ export class PasskeyService {
   /** The transaction of {@link storeChallenge}: waits at most {@link CHALLENGE_LOCK_TIMEOUT_MS} for a lock. */
   private lockedStore(
     challenge: string,
-    purpose: 'register' | 'authenticate' | 'revoke',
+    purpose: PasskeyChallengePurpose,
     walletAccountId: string | null,
     clientKey: string | null,
     clientNetworkKey: string | null,
     id: string,
     sessionKey: string | null,
   ): Promise<PasskeyChallenge> {
-    const revoke = purpose === 'revoke';
+    const revoke = purpose === 'revoke' || purpose === 'step-up';
     return this.dataSource.transaction(async (manager) => {
       await manager.query(`SELECT set_config('lock_timeout', $1, true)`, [`${CHALLENGE_LOCK_TIMEOUT_MS}ms`]);
       await manager.query('SELECT pg_advisory_xact_lock($1::bigint)', [CHALLENGE_ADVISORY_LOCK]);
@@ -602,6 +676,7 @@ export class PasskeyService {
           now,
           walletAccountId as string,
           sessionKey as string,
+          purpose,
         );
         // A replacement in the buckets of the rows it replaces adds nothing to any of them. One from another client or
         // network adds a row there, so it is checked like any begin that adds a row (the replaced rows no longer
@@ -610,11 +685,23 @@ export class PasskeyService {
           replaced.length > 0 &&
           replaced.every((row) => row.clientKey === clientKey && row.clientNetworkKey === clientNetworkKey);
         if (!sameBuckets) {
-          await this.checkRevokeLimits(challenges, now, walletAccountId as string, clientKey, clientNetworkKey);
+          await this.checkRevokeLimits(
+            challenges,
+            now,
+            walletAccountId as string,
+            clientKey,
+            clientNetworkKey,
+            purpose,
+          );
         }
       } else {
         await this.checkCeremonyLimits(challenges, now, clientKey, clientNetworkKey);
-        await this.makeRoomInPool(challenges, now, purpose, clientNetworkKey ?? clientKey);
+        await this.makeRoomInPool(
+          challenges,
+          now,
+          purpose as 'register' | 'authenticate',
+          clientNetworkKey ?? clientKey,
+        );
         await this.recordBegin(challenges, now, clientKey, clientNetworkKey);
       }
       const record = challenges.create({
@@ -642,11 +729,12 @@ export class PasskeyService {
     now: Date,
     walletAccountId: string,
     sessionKey: string,
+    purpose: PasskeyChallengePurpose = 'revoke',
   ): Promise<PasskeyChallenge[]> {
     const own = await challenges
       .createQueryBuilder('challenge')
       .where('challenge.expires_at > :now', { now })
-      .andWhere('challenge.purpose = :purpose', { purpose: 'revoke' })
+      .andWhere('challenge.purpose = :purpose', { purpose })
       .andWhere('challenge.wallet_account_id = :walletAccountId', { walletAccountId })
       .andWhere('challenge.session_key = :sessionKey', { sessionKey })
       .orderBy('challenge.expires_at', 'ASC')
@@ -710,12 +798,13 @@ export class PasskeyService {
     walletAccountId: string,
     clientKey: string | null,
     clientNetworkKey: string | null,
+    purpose: PasskeyChallengePurpose = 'revoke',
   ): Promise<void> {
     const live = () =>
       challenges
         .createQueryBuilder('challenge')
         .where('challenge.expires_at > :now', { now })
-        .andWhere('challenge.purpose = :purpose', { purpose: 'revoke' })
+        .andWhere('challenge.purpose = :purpose', { purpose })
         .andWhere('challenge.wallet_account_id = :walletAccountId', { walletAccountId });
     const own = clientKey
       ? live().andWhere('challenge.client_key = :clientKey', { clientKey })
@@ -779,7 +868,7 @@ export class PasskeyService {
   private async findUsableChallenge(
     clientDataJSON: string | undefined,
     challengeId: unknown,
-    purpose: 'register' | 'authenticate' | 'revoke',
+    purpose: PasskeyChallengePurpose,
   ): Promise<PasskeyChallenge> {
     let challengeFromClient: string | undefined;
     if (typeof clientDataJSON === 'string') {

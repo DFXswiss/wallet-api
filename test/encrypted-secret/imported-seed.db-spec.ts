@@ -5,6 +5,7 @@ import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balanc
 import { ChainService } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { featuresWith } from '../wallet-features.fixtures';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { EncryptedSecret1798730000000 } from '../../src/migrations/1798730000000-EncryptedSecret';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
@@ -48,7 +49,8 @@ describe('imported seeds in the database (M-03 part B)', () => {
     await owner.query(`GRANT "${API_ROLE}" TO "${LOGIN}"`);
     await owner.query(`GRANT CONNECT ON DATABASE "${new URL(testDatabaseUrl()).pathname.slice(1)}" TO "${LOGIN}"`);
     api = await apiSource();
-    service = new ImportedSeedService(new EncryptedSecretStore(api));
+    // The feature passwordWallet off: the behaviour before it (test/encrypted-secret/wallet-seed.db-spec.ts has it on).
+    service = new ImportedSeedService(new EncryptedSecretStore(api), featuresWith({ passwordWallet: false }));
   });
 
   afterAll(async () => {
@@ -457,10 +459,9 @@ describe('imported seeds in the database (M-03 part B)', () => {
       const pay = async (byte: string, address: string) => submit(byte, (await prepare(byte, address)).id, address);
       await pay('a', 'bcrt1qpasskey');
       await pay('b', 'bcrt1qfirst');
-      // A live prepared payment and a payment that is not final keep their import: its delete is refused, since the
-      // payment is followed through the import's watched addresses, which the delete would take with it.
+      // A payment that is not final keeps its import: its delete is refused, since the payment is followed through the
+      // import's watched addresses, which the delete would take with it.
       const late = await prepare('d', 'bcrt1qsecond');
-      expect(await failure(service.remove(ACCOUNT, uuid('a', 2)))).toBe('409 ImportedSeedPaymentPending');
       await submit('d', late.id, 'bcrt1qsecond');
       expect(await failure(service.remove(ACCOUNT, uuid('a', 2)))).toBe('409 ImportedSeedPaymentPending');
       const status = (value: string, txid: string) =>
@@ -524,6 +525,46 @@ describe('imported seeds in the database (M-03 part B)', () => {
       expect(
         await owner.query(`SELECT "encrypted_secret_id" FROM "bitcoin_prepared_payment" WHERE "id" = $1`, [foreign.id]),
       ).toEqual([{ encrypted_secret_id: null }]);
+    });
+
+    it('deletes an import whose only payment was prepared and never submitted, and releases that payment', async () => {
+      const own = await chain.registerDescriptor(ACCOUNT, 'BitcoinRegtest', forms(16).wpkh, uuid('a', 1));
+      await watch(own.descriptorId, 'bcrt1qcancelled');
+      const store = new BitcoinSendStore(api);
+      const prepared = await store.underSpendLock('BitcoinRegtest', ACCOUNT, (tx) =>
+        tx.insertPrepared({
+          walletAccountId: ACCOUNT,
+          blockchain: 'BitcoinRegtest',
+          txid: '7'.repeat(64),
+          psbt: 'psbt',
+          inputs: [{ txid: 'c'.repeat(64), vout: 0, value: 1, address: 'bcrt1qcancelled' }],
+          outputs: [],
+          amount: 1,
+          fee: 1,
+          feeRate: 1,
+          ttlMs: 600_000,
+        }),
+      );
+      // A prepared payment of the passkey wallet of the same account stays live.
+      const passkeyPayment = await store.underSpendLock('BitcoinRegtest', ACCOUNT, (tx) =>
+        tx.insertPrepared({
+          walletAccountId: ACCOUNT,
+          blockchain: 'BitcoinRegtest',
+          txid: '6'.repeat(64),
+          psbt: 'psbt',
+          inputs: [{ txid: 'c'.repeat(64), vout: 1, value: 1, address: 'bcrt1qgiven' }],
+          outputs: [],
+          amount: 1,
+          fee: 1,
+          feeRate: 1,
+          ttlMs: 600_000,
+        }),
+      );
+      await service.remove(ACCOUNT, uuid('a', 1));
+      expect(await owner.query(`SELECT 1 FROM "encrypted_secret" WHERE "id" = $1`, [uuid('a', 1)])).toEqual([]);
+      const live = async (id: string) => (await store.findPrepared(id, ACCOUNT, 'BitcoinRegtest'))?.live;
+      expect(await live(prepared.id)).toBe(false);
+      expect(await live(passkeyPayment.id)).toBe(true);
     });
 
     it('answers each wallet from its own descriptors only', async () => {

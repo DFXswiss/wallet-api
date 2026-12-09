@@ -15,10 +15,11 @@ import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/commo
 import { WalletFamilies } from '../src/config/wallet-families';
 import { CHANGE, RECEIVE } from './bitcoin-service.fixtures';
 import { allFamiliesOff, allFamiliesOn } from './wallet-families.fixtures';
+import { errorBody } from './wallet-error.fixtures';
 
 const VALID_TOKEN = 'valid-session-token';
 
-const error = (statusCode: number, code: string) => ({ statusCode, code, message: code });
+const error = errorBody;
 
 /**
  * The real ChainBalanceHistoryService on a fake database: a synced tip, CHANGE synced with 2500 sats and RECEIVE

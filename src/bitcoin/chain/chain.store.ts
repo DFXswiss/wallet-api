@@ -64,6 +64,12 @@ export type WalletSelector = { importId: string | null; scriptType?: DescriptorS
 /** The passkey wallet: the descriptors without an imported seed. */
 export const PASSKEY_WALLET: WalletSelector = Object.freeze({ importId: null });
 
+/**
+ * The LIKE pattern of the DFX Ultra descriptors (`wsh(sortedmulti(2,...))`, `src/bitcoin/ultra/`). They are wallets of
+ * their own: the selectors of the single-key wallets (passkey wallet, imported seeds) never include them.
+ */
+export const MULTISIG_DESCRIPTOR_PREFIX = 'wsh(%';
+
 /** The LIKE pattern of the stored descriptors of a script type; every descriptor without one. */
 function descriptorPrefix(scriptType: DescriptorScriptType | undefined): string {
   switch (scriptType) {
@@ -97,7 +103,7 @@ export type RequestedAddress = { address: string; status: AddressRow['status']; 
  * submit came after the link), and that address is not the descriptor account's. The subquery's own alias (`own_owner`)
  * is used nowhere else, so it never shadows a table of the caller.
  */
-const notOwnedByOther = (watched: string) => `NOT EXISTS (
+export const notOwnedByOther = (watched: string) => `NOT EXISTS (
   SELECT 1 FROM "btc_address_owner" own_owner
   WHERE own_owner."blockchain" = ${watched}."blockchain" AND own_owner."address" = ${watched}."address"
     AND own_owner."wallet_account_id" <> $2)`;
@@ -285,6 +291,28 @@ export class ChainStore {
   }
 
   /**
+   * The addresses of `addresses` the wallet account sees as used, read without writing: an address of its own
+   * descriptor, or one it requested (a request that has not expired) that the sync service synced after that request
+   * (the visibility rule of `requestWatchedAddresses`), with at least one transaction. Another account's request of an
+   * address tells nothing, so the receive scan cannot learn whether someone else uses an address.
+   */
+  async visibleUsed(blockchain: string, walletAccountId: string, addresses: readonly string[]): Promise<Set<string>> {
+    const rows: { address: string }[] = await this.db.query(
+      `SELECT w."address" FROM "btc_watched_address" w
+       LEFT JOIN "btc_address_request" r
+         ON r."blockchain" = w."blockchain" AND r."wallet_account_id" = $2 AND r."address" = w."address"
+       WHERE w."blockchain" = $1 AND w."address" = ANY($3::text[])
+         AND (${ownDescriptorAddress('w."address"')}
+              OR (r."address" IS NOT NULL AND NOT ${requestExpired('r', '$4', '$5')}
+                  AND w."synced_at" >= r."first_requested_at"))
+         AND EXISTS (SELECT 1 FROM "btc_address_transaction" a
+                     WHERE a."blockchain" = w."blockchain" AND a."address" = w."address")`,
+      [blockchain, walletAccountId, addresses, REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS],
+    );
+    return new Set(rows.map((row) => row.address));
+  }
+
+  /**
    * The addresses of the wallet account's registered descriptors of one wallet, in derivation order: the passkey
    * wallet's (`importId` null) or one imported seed's, optionally of one script type only. Coins of different seeds are
    * never answered together (M-03 part B). Without the addresses another account owns (see
@@ -296,6 +324,7 @@ export class ChainStore {
        JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
        WHERE d."blockchain" = $1 AND d."wallet_account_id" = $2
          AND d."encrypted_secret_id" IS NOT DISTINCT FROM $3::uuid AND d."descriptor" LIKE $4
+         AND d."descriptor" NOT LIKE '${MULTISIG_DESCRIPTOR_PREFIX}'
          AND ${notOwnedByOther('w')}
        ORDER BY w."chain", w."derivation_index"`,
       [blockchain, walletAccountId, wallet.importId, descriptorPrefix(wallet.scriptType)],
@@ -308,7 +337,8 @@ export class ChainStore {
     const [row] = await this.db.query(
       `SELECT count(*) AS "count" FROM "btc_wallet_descriptor"
        WHERE "blockchain" = $1 AND "wallet_account_id" = $2
-         AND "encrypted_secret_id" IS NOT DISTINCT FROM $3::uuid AND "descriptor" LIKE $4`,
+         AND "encrypted_secret_id" IS NOT DISTINCT FROM $3::uuid AND "descriptor" LIKE $4
+         AND "descriptor" NOT LIKE '${MULTISIG_DESCRIPTOR_PREFIX}'`,
       [blockchain, walletAccountId, wallet.importId, descriptorPrefix(wallet.scriptType)],
     );
     return number(row.count);

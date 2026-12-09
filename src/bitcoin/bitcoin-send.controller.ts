@@ -3,6 +3,7 @@ import {
   ApiAcceptedResponse,
   ApiBearerAuth,
   ApiCreatedResponse,
+  ApiNoContentResponse,
   ApiOkResponse,
   ApiParam,
   ApiTags,
@@ -15,6 +16,7 @@ import { BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } from './bitcoin-p
 import { BitcoinSendService, RETRY_LATER_CODES, SYNC_RETRY_AFTER_SECONDS, SubmitResult } from './bitcoin-send.service';
 import { BitcoinSubmitRequestDto, BitcoinSubmitResponseDto } from './bitcoin-submit.dto';
 import { PrepareLimiter } from './prepare-limiter';
+import { SubmitLimiter } from './submit-limiter';
 
 const BlockchainParam = () =>
   ApiParam({
@@ -47,6 +49,7 @@ export class BitcoinSendController {
   constructor(
     private readonly send: BitcoinSendService,
     private readonly prepares: PrepareLimiter,
+    private readonly submits: SubmitLimiter,
   ) {}
 
   @Post('prepare')
@@ -68,6 +71,27 @@ export class BitcoinSendController {
     }
   }
 
+  @Post('prepare/:prepareId/cancel')
+  @HttpCode(204)
+  @BlockchainParam()
+  @ApiParam({ name: 'prepareId', description: 'The `prepareId` of a prepared payment of this account.' })
+  @ApiNoContentResponse({
+    description:
+      'Released (also when it had expired): its coins are free for the next prepare. 404 `PrepareNotFound`, 409 `PrepareAlreadySubmitted`.',
+  })
+  async cancel(
+    @Req() request: AuthenticatedRequest,
+    @Param('blockchain') blockchain: string,
+    @Param('prepareId') prepareId: string,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<void> {
+    try {
+      await this.send.cancel(request.walletAccountId, blockchain, prepareId);
+    } catch (error) {
+      retryLater(response, error);
+    }
+  }
+
   @Post('submit')
   @HttpCode(200)
   @BlockchainParam()
@@ -79,6 +103,8 @@ export class BitcoinSendController {
     @Body() dto: BitcoinSubmitRequestDto,
     @Res({ passthrough: true }) response: Response,
   ): Promise<BitcoinSubmitResponseDto> {
+    // As for prepare: after the guards and the ValidationPipe, before any service check.
+    this.submits.take(request.walletAccountId as string);
     let result: SubmitResult;
     try {
       result = await this.send.submit(request.walletAccountId, blockchain, dto);
