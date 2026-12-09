@@ -49,11 +49,12 @@ export const DEFAULT_ELECTRUM_OPTIONS: ElectrumConnectionOptions = {
 };
 
 /**
- * How many subscriptions (and unsubscriptions) of a connection are open at the server at once: one, the next is sent
- * when the previous one is answered. electrs 0.12 takes every line a connection has sent so far as one batch and answers
- * all of them before it returns to its main loop, where it indexes new blocks, syncs its mempool, handles a stop signal,
- * and serves its other connections. A subscription reads the whole history of its address, seconds for a long one, so a
- * batch of many would block electrs for all of them together.
+ * How many subscriptions (or unsubscriptions) of one `subscribe`, `unsubscribe`, or resubscription after a connect are
+ * open at the server at once: one, the next is sent when the previous one is answered. electrs 0.12 takes every request
+ * that has reached it so far, from all connections, as one batch and answers all of them before it returns to its main
+ * loop, where it indexes new blocks, syncs its mempool, and handles a stop signal. A subscription reads the whole history
+ * of its address, seconds for a long one, so many sent at once would block electrs for all of them together. The sync
+ * starts no batch subscription and no expiry while a connection resubscribes (`resubscribing`).
  */
 export const SUBSCRIPTIONS_AT_ONCE = 1;
 

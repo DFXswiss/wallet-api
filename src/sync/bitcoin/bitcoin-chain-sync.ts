@@ -37,9 +37,9 @@ export type ElectrumApi = {
   readonly resubscribing: boolean;
   readonly tip: { height: number; hex: string } | undefined;
   request<T>(method: string, params?: readonly unknown[]): Promise<T>;
-  /** In batches; none is sent once `stop` answers true, and the rest stays wanted but not subscribed. */
+  /** One at a time; none is sent once `stop` answers true, and the rest stays wanted but not subscribed. */
   subscribe(scripthashes: readonly string[], stop?: () => boolean): Promise<Map<string, string | null>>;
-  /** In batches; none is sent once `stop` answers true, and the rest is unwatched all the same. */
+  /** One at a time; none is sent once `stop` answers true, and the rest is unwatched all the same. */
   unsubscribe(scripthashes: readonly string[], stop?: () => boolean): Promise<void>;
   isSubscribed(scripthash: string): boolean;
   unwatch(scripthash: string): void;
@@ -573,7 +573,9 @@ export class BitcoinChainSync {
    * next one. The
    * status hashes the run took go back to the next run (`endAfterTimeout`), and a suspect whose decision was cut short
    * stays a suspect. While a connection resubscribes after a reconnect, no read whose timeout would be booked at once
-   * (on probation, in a decision) is sent: the pass ends, nothing is booked, and the address waits for a later run. Only
+   * (on probation, in a decision) is sent: the pass ends, nothing is booked, and the address waits for a later run.
+   * While the address connection resubscribes, the run sends no batch subscription and no expiry either, so no second
+   * series of subscriptions or unsubscriptions runs beside it at the server; a later run sends them. Only
    * the first timeout of a run can be booked as an address's own (`bookTimeout`); a request
    * already on its way when another one timed out may time out behind it and books nothing. The run fails, and books nothing
    * on the address it was at, when the address connection is not connected at its start, when a connection is lost
@@ -632,7 +634,9 @@ export class BitcoinChainSync {
    */
   private async expireRequested(): Promise<void> {
     const now = Date.now();
-    if (now < this.nextExpiry) {
+    if (now < this.nextExpiry || this.addressElectrum.resubscribing) {
+      // While a reconnect resubscribes on the address connection, its unsubscribes would run beside that resubscription
+      // at the server; nothing expires now, and a later run expires.
       return;
     }
     const scripthashes = await this.store.expireRequested(
@@ -641,7 +645,7 @@ export class BitcoinChainSync {
     );
     this.nextExpiry = now + EXPIRE_INTERVAL_MS;
     if (scripthashes.length > 0) {
-      // No further batch after a timeout of this run; the rest is unwatched all the same.
+      // No further unsubscribe after a timeout of this run; the rest is unwatched all the same.
       await this.addressElectrum.unsubscribe(scripthashes, () => this.runTimedOut);
       this.log.info('requested addresses expired', { blockchain: this.blockchain, addresses: scripthashes.length });
     }
@@ -712,7 +716,7 @@ export class BitcoinChainSync {
    * the status hashes of the confirmed addresses again, so the ones the run took go back to the next run
    * (`keepNotifications`), as after a failed run. A step the timeout skipped or did not book (a confirming subscription
    * of an address synced on probation, a subscription that timed out behind an earlier timeout, a batch subscription
-   * stopped after its first batches) can leave an address confirmed in the database but not subscribed: the next run
+   * stopped after its first subscriptions) can leave an address confirmed in the database but not subscribed: the next run
    * loads every confirmed address and subscribes the ones that are not, as after a failed run.
    */
   private endAfterTimeout(used: boolean, statuses: ReadonlyMap<string, string | null>): false {
@@ -943,16 +947,23 @@ export class BitcoinChainSync {
       // A timeout of this run (also of a reconnect meanwhile): no batch, no read; the rest waits for the next run.
       return judged.used;
     }
-    try {
-      // A refused subscription is handled below; a lost connection throws, and the next run tries again. After a timeout
-      // of this run, on any connection, no further subscription is sent: the rest stays not subscribed, and the next run
-      // (`endAfterTimeout`) subscribes it.
-      (await this.addressElectrum.subscribe(unsubscribed, () => this.runTimedOut)).forEach((status, hash) =>
-        statuses.set(hash, status),
-      );
-      this.loadedAll = true;
-    } finally {
-      await this.demoteSubscribeFailures();
+    if (this.addressElectrum.resubscribing) {
+      // A reconnect still resubscribes on the address connection, one at a time: a batch now would run beside it at the
+      // server and send again the scripthashes it has not reached yet. The rest stays not subscribed, and a later run
+      // loads every confirmed address and subscribes the ones that are not; the subscribed ones are read below.
+      this.loadedAll = false;
+    } else {
+      try {
+        // A refused subscription is handled below; a lost connection throws, and the next run tries again. After a
+        // timeout of this run, on any connection, no further subscription is sent: the rest stays not subscribed, and
+        // the next run (`endAfterTimeout`) subscribes it.
+        (await this.addressElectrum.subscribe(unsubscribed, () => this.runTimedOut)).forEach((status, hash) =>
+          statuses.set(hash, status),
+        );
+        this.loadedAll = true;
+      } finally {
+        await this.demoteSubscribeFailures();
+      }
     }
     if (this.runTimedOut) {
       // A subscription of the batch timed out, and the others answered before it: the server may still be busy with its

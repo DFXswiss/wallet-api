@@ -181,12 +181,14 @@ addresses. The connections do not isolate the server's work: electrs 0.12 serves
 after the other, so a slow lookup of an address delays the requests of every other connection and can make them time
 out. Each address read therefore costs the server one lookup before the history bound decides (see "Requested
 addresses are bounded"); a timed-out request on probation puts its address into quarantine at once, and one of a
-confirmed address waits for a decision once the server is idle again (see "Quarantine"). Subscriptions and
-unsubscriptions go out one at a time per connection (`SUBSCRIPTIONS_AT_ONCE` in
-`src/sync/bitcoin/electrum-connection.ts`): electrs 0.12 takes every line a connection has sent so far as one batch and
-answers all of them before it returns to its main loop, where it indexes new blocks, syncs its mempool, handles a stop
-signal, and serves its other connections. A subscription reads the whole history of its address, so a batch of many
-would block electrs for all of them together; one at a time, every other request waits behind at most one. Full
+confirmed address waits for a decision once the server is idle again (see "Quarantine"). The subscriptions of one
+batch subscription and of a resubscription after a reconnect, and the unsubscriptions of an expiry, go out one at a
+time (`SUBSCRIPTIONS_AT_ONCE` in `src/sync/bitcoin/electrum-connection.ts`): electrs 0.12 takes every request that has
+reached it so far, from all connections, as one batch and answers all of them before it returns to its main loop,
+where it indexes new blocks, syncs its mempool, and handles a stop signal. A subscription reads the whole history of
+its address, so many sent at once would block electrs for all of them together. While the address connection
+resubscribes, a run sends no batch subscription and no expiry, so no second series runs beside it; a single
+subscription or unsubscription of one address (confirming, a decision, a history over the bound) still may. Full
 isolation needs a separate Electrum server for the addresses on probation; that is infrastructure outside this
 repository and not in place. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
 to Bitcoin Core, no `rpcauth` user, and no port of the node. electrs answers everything; fees, verbose transactions,
