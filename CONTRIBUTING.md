@@ -7,8 +7,9 @@ Changes to Wallet API come through a draft pull request against `develop`. Pull 
 ## Architecture rule
 
 Every endpoint reads and writes only the database of this service; only the separate sync service reaches providers
-and other programs; the passkey wallet talks to this service only, except the DFX login for buy and sell and for
-granting the read-only DFX history credential, which the rule names (wallet data never comes through it). The rule is
+and other programs; the passkey wallet talks to this service only, except the DFX login for buy, sell, the banking
+orders of the fiat balance, and granting the read-only DFX history credential, which the rule names (wallet data,
+balances and history included, never comes through it). The rule is
 [docs/architecture-rule.md](docs/architecture-rule.md). It is binding and comes before every other section here. A pull
 request that adds an outbound call (HTTP, RPC, websocket, forwarding) to an endpoint, imports a network client outside
 `src/sync/`, or lets endpoint code call the sync service is rejected.
@@ -112,19 +113,28 @@ slow job faster instead of raising its `timeout-minutes`.
   registry with the feature switches (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the
   pre-computed portfolio (its sync job, its routes, and the migration `1798800000000-PortfolioHistory`), of the DFX
   history (its sync jobs, its routes, and the migration `1798950000000-DfxHistory`) with its business receipts and
-  CoinTracking export, and of the wallets of an account (routes, the shared plaintext detector, and the migration
-  `1799010000000-WalletManagement`), among them the grants of the two database roles, and 100 % coverage of their
-  modules.
+  CoinTracking export, of the wallets of an account (routes, the shared plaintext detector, and the migration
+  `1799010000000-WalletManagement`), and of the fiat balances (their sync jobs, the route, and the migration
+  `1799100000000-FiatBalance`), among them the grants of the two database roles, and 100 % coverage of their modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
+- The full-stack E2E passes (Full-stack E2E): the workflow `full-stack-e2e.yml` calls the shared workflow
+  `.github/workflows/full-stack-e2e.yml` of [DFXswiss/app](https://github.com/DFXswiss/app) at its `develop` branch.
+  It runs this pull request's head together with the current heads of the pull request's base branch in the app, the
+  DFX API and front-api, in one Docker stack per shard, and drives the passkey wallet in Chromium (the specs live in
+  the app repository under `e2e-stack/`). The summary of the check lists the commit each repository ran. It reads the
+  private API repository with the read-only deploy key `E2E_API_CHECKOUT_KEY`, a repository secret; a pull request
+  from a fork does not get it, and the check then fails and says so.
 
-The A38 job inventory (`.github/a38.json`) covers only the first four, which need no database; the last three are
+The A38 job inventory (`.github/a38.json`) covers only the first four, which need no database; the other four are
 required all the same and run only in GitHub Actions.
 
 The time limits keep every run of a pull request or a push, waiting included, under ten minutes:
 
 - `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. A new commit of a pull request cancels the run of
   the older one; every push has a concurrency group of its own, so it neither waits nor is cancelled.
+- `full-stack-e2e.yml` (Full-stack E2E) runs the shared workflow of the app repository; its parts have the limits
+  set there (9 minutes each, in sequence: heads, images, shards, result).
 - `a38-pr-event.yml`, `release-pr-author.yml`, `main-from-develop.yml`: 1 minute each. They only signal a pull request
   event; their completion starts the guard or `main-pr-status.yml`.
 - `main-pr-status.yml`: 3 minutes. Its runs share one concurrency group, so a run waits at most 3 minutes for the one
@@ -212,11 +222,14 @@ Reviews follow [REVIEW.md](REVIEW.md).
 Commits must be signed.
 
 Keep changes scoped to this service. Wallet API owns its database and its session tokens; it does not implement customer
-identity verification, purchasing, or selling for another service. Its one link to an account of another service is the
-read-only DFX history link (README.md, section "DFX history"): the user grants it, the sync service reads the business
-transactions of the DFX account with it, and nothing in this service can buy, sell, change, or refund through it. This
-rule follows the owner's order of 8 December 2026 for the wallet product requirements ("make sure everything is
-completed in full").
+identity verification, purchasing, selling, or banking orders for another service. Its one link to an account of another
+service is the read-only DFX history link (README.md, section "DFX history"; table `dfx_link`): the user grants it, the
+sync service reads the business transactions and the fiat balances of the DFX account with it (README.md, "Fiat
+balances"), and nothing in this service can buy, sell, change, refund, or place an order through it. The banking
+orders and their deposit instructions (and buy and sell, as before) go from the wallet to the DFX API through the DFX
+login, the exception of the architecture rule. This rule
+follows the owner's order of 8 December 2026 for the wallet product requirements ("make sure everything is completed in
+full").
 
 ## Development and release workflow
 
@@ -379,15 +392,19 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
 5. A switched-off feature is off everywhere: its routes refuse before validation, database access, and outbound
    requests (`PUT /v1/wallet/addresses` after its session check, README.md "Wallet families"), its sync jobs do not
    run, and nothing calls its client; tests cover both positions. Met for `spark` (the Spark sync runs only while it is
-   on, `src/sync/spark/spark-config.ts`) and for `evm` (there is no EVM sync); the family switch is tested in both
-   positions for routes of all three families (`test/wallet-families.spec.ts`, `test/bitcoin-family-guard.spec.ts`,
-   `test/addresses-family-guard.spec.ts`, `test/spark/spark-http.spec.ts`). Deviation: the Bitcoin sync jobs start from
-   `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and do not read the `bitcoin` switch, so they
-   would keep running with `bitcoin` off; so would the timer of wallet-api that removes expired prepared Bitcoin
-   payments from its database (`src/bitcoin/bitcoin-send.store.ts`). Recommendation: a follow-up that starts both only
-   while `bitcoin` is on, with tests of both positions. The lookups have only the off position until their sync exists,
-   so only that position is tested. Met for the wallet features: while a feature is off, its routes answer 403
-   `WalletFeatureDisabled` before the session check, validation, and database access (`WalletFeatureGuard`, which
+   on, `src/sync/spark/spark-config.ts`), for `evm` (there is no EVM sync), and for `fiatBalances`
+   (`GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` before the session check; the fiat balance job
+   (`dfx.fiat-balances`) exists only while it and `dfxHistory` are on, `src/sync/dfx/dfx-fiat-config.ts`, and logs
+   nothing while it is off; `test/fiat/fiat-http.spec.ts`, `test/sync/dfx/dfx-fiat-module.spec.ts`); the family switch
+   is tested in both positions for routes of all three families (`test/wallet-families.spec.ts`,
+   `test/bitcoin-family-guard.spec.ts`, `test/addresses-family-guard.spec.ts`, `test/spark/spark-http.spec.ts`).
+   Deviation: the Bitcoin sync jobs start from `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and
+   do not read the `bitcoin` switch, so they would keep running with `bitcoin` off; so would the timer of wallet-api
+   that removes expired prepared Bitcoin payments from its database (`src/bitcoin/bitcoin-send.store.ts`).
+   Recommendation: a follow-up that starts both only while `bitcoin` is on, with tests of both positions. The lookups
+   have only the off position until their sync exists, so only that position is tested. Met for the wallet features:
+   while a feature is off, its routes answer 403 `WalletFeatureDisabled` before the session check, validation, and
+   database access (`WalletFeatureGuard`, which
    fails closed for a guarded route without a feature), a sync job of a feature is registered only while its switch is
    on, and `test/wallet-features.spec.ts` and the tests of each feature cover both positions
    (`test/dfx-history/dfx-history-http.spec.ts`, `test/sync/dfx/dfx-config.spec.ts`, `test/sync/dfx/dfx-module.spec.ts`

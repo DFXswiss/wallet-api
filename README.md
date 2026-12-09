@@ -8,8 +8,9 @@ exception for Spark.
 
 **Every endpoint of wallet-api reads and writes only the database of wallet-api. No endpoint reaches an external
 service or another program while it answers a request. Only a separate sync service talks to providers and other
-programs, and the passkey wallet talks to wallet-api only (the one exception, the DFX login for buy and sell and for
-granting the read-only history credential, is named in the rule; wallet data never comes through it).**
+programs, and the passkey wallet talks to wallet-api only (the one exception, the DFX login for buy, sell, the banking
+orders of the fiat balance, and granting the read-only history credential, is named in the rule; wallet data, balances
+and history included, never comes through it).**
 
 The rule, its reasons, and its checks are in [docs/architecture-rule.md](docs/architecture-rule.md). It takes
 precedence over every other section of this README. With steps 1 to 8 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md) no endpoint reaches outside the
@@ -59,10 +60,13 @@ imported seeds, and the wallet's own seed of a `password` account; it never hold
 password, and contains no code that could decrypt them or derive a key from a password (sections "Imported seeds" and
 "Password wallet").
 
-Buy, sell, KYC, swaps, banking, and related customer account flows run in the DFX API, outside this repository. This
-service only shows their business transactions in the merged history (section "DFX history"), which the sync service
-reads with a read-only credential the user grants; through it nothing can be bought, sold, changed, or refunded. Apart
-from that DFX link there are no claim, link, or account-merge endpoints.
+Buy, sell, KYC, swaps, banking orders, and related customer account flows run in the DFX API, outside this repository.
+Of these, only the app's existing buy and sell flows and the banking orders of the fiat balance (exactly the four routes
+the architecture rule names) use the DFX API directly, through the DFX login, the exception of the architecture rule.
+This service only shows their business transactions in the merged history (section "DFX history") and the EUR and CHF
+balances of the DFX account (section "Fiat balances"), which the sync service reads with a read-only credential the
+user grants; through it nothing can be bought, sold, changed, refunded, or ordered. Apart from that DFX link there are
+no claim, link, or account-merge endpoints.
 
 ## Requirements
 
@@ -107,10 +111,25 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
 `GET /v1/wallet/config` returns. The route needs no session:
 
 ```json
-{ "families": { "bitcoin": true, "spark": false, "evm": false } }
+{
+  "families": { "bitcoin": true, "spark": false, "evm": false },
+  "features": {
+    "assetList": false,
+    "businessReceipts": false,
+    "chainReceipts": false,
+    "dfxHistory": false,
+    "fiatBalances": false,
+    "hardwareWallets": false,
+    "passwordWallet": false,
+    "portfolioHistory": false,
+    "ultra": false,
+    "walletManagement": false
+  }
+}
 ```
 
-Every family is always present, as `true` (offered) or `false` (not offered). There is no other field.
+Every family is always present, as `true` (offered) or `false` (not offered), and so is every feature switch of
+`walletFeatures` (section "Features"). There is no other field.
 
 The switches are not environment variables. Each environment has its own file in this repository,
 `src/config/environments/<env>.ts`, selected by `ENVIRONMENT`. The process reads the file at boot. Every file must
@@ -174,18 +193,18 @@ A feature that is deployed before it is released has a switch of its own in each
 `walletFeatures` (src/config/wallet-features.ts). Every file must set every feature to `true` or `false`; a missing
 switch, another value, or an unknown feature stops boot. While a feature is off, its routes answer 403
 `WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
-else behaves as without the feature. `GET /v1/wallet/config` does not list the features. A feature is on in `dev` and
-off in `stg` and `prd` until it is released; `loc` follows Production (CONTRIBUTING.md, "Feature configuration", point
-7), so the tests of a feature switch it on themselves. A feature that is a request field or value of a route that stays
-on refuses it while off as named below, with the same answer or, for a `passphrase` slot, with 400
-`SlotKindNotSupported`.
+else behaves as without the feature. `GET /v1/wallet/config` lists every feature with its switch under `features`. A
+feature is on in `dev` and off in `stg` and `prd` until it is released; `loc` follows Production (CONTRIBUTING.md,
+"Feature configuration", point 7), so the tests of a feature switch it on themselves. A feature that is a request field
+or value of a route that stays on refuses it while off as named below, with the same answer or, for a `passphrase` slot,
+with 400 `SlotKindNotSupported`.
 
-| Environment (`ENVIRONMENT`) | `assetList` | `businessReceipts` | `chainReceipts` | `dfxHistory` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` | `ultra` | `walletManagement` |
-| --------------------------- | ----------- | ------------------ | --------------- | ------------ | ----------------- | ---------------- | ------------------ | ------- | ------------------ |
-| `prd`                       | `false`     | `false`            | `false`         | `false`      | `false`           | `false`          | `false`            | `false` | `false`            |
-| `stg`                       | `false`     | `false`            | `false`         | `false`      | `false`           | `false`          | `false`            | `false` | `false`            |
-| `dev`                       | `true`      | `true`             | `true`          | `true`       | `true`            | `true`           | `true`             | `true`  | `true`             |
-| `loc`                       | `false`     | `false`            | `false`         | `false`      | `false`           | `false`          | `false`            | `false` | `false`            |
+| Environment (`ENVIRONMENT`) | `assetList` | `businessReceipts` | `chainReceipts` | `dfxHistory` | `fiatBalances` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` | `ultra` | `walletManagement` |
+| --------------------------- | ----------- | ------------------ | --------------- | ------------ | -------------- | ----------------- | ---------------- | ------------------ | ------- | ------------------ |
+| `prd`                       | `false`     | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false` | `false`            |
+| `stg`                       | `false`     | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false` | `false`            |
+| `dev`                       | `true`      | `true`             | `true`          | `true`       | `true`         | `true`            | `true`           | `true`             | `true`  | `true`             |
+| `loc`                       | `false`     | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false` | `false`            |
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
 - `businessReceipts`: `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`, the PDF
@@ -197,6 +216,9 @@ on refuses it while off as named below, with the same answer or, for a `passphra
   receipts").
 - `dfxHistory`: the DFX account link and the merged history (`/v1/wallet/dfx-link`, `/v1/wallet/history`) and their
   sync jobs (section "DFX history").
+- `fiatBalances`: `GET /v1/wallet/fiat` and the fiat balance job `dfx.fiat-balances` (section "Fiat balances"; it runs
+  only while `dfxHistory` is on as well). Switching it on in `stg` or `prd` needs the regulatory and contractual check
+  of customer fiat balances first.
 - `hardwareWallets`: `bip32Derivation: true` of `POST /v1/wallet/bitcoin/:blockchain/prepare` (section "Hardware
   wallets"). While it is off, `bip32Derivation: true` answers 403 `WalletFeatureDisabled` after the family check, the
   session check, the JSON type check, and the prepare budget (429 `PrepareRateLimited`), before every check of the
@@ -1358,11 +1380,12 @@ account owns, as in `account`) and the addresses it asked for whose request has 
 and no wallet of section "Wallets" of the account holds the address; a fixed wallet address counts for as long as a
 wallet holds it), each address once. A transaction
 between two of these addresses counts once, with its fee. The descriptors of the account's DFX Ultra accounts (section
-"DFX Ultra") count like every other descriptor, although the Bitcoin routes leave them out. Each asset of each source is one holding (`assetId`, the key
-of the asset registry, and `source`, `chain` today); a further asset or source adds holdings, never a second count of
-the same wallet. Only the blockchains the sync service of the environment syncs are valued (`SYNC_BITCOIN_BLOCKCHAINS`,
-docs/sync-service.md; on `prd` only `Bitcoin`): the balance of a wallet on another blockchain is never known there, so
-it is not part of the portfolio and the answer has no asset for it.
+"DFX Ultra") count like every other descriptor, although the Bitcoin routes leave them out. Each asset of each source
+is one holding (`assetId`, the key of the asset registry, and `source`, `chain` today; the fiat balances are prepared as
+the source `fiat`, section "Fiat balances", but not taken in yet); a further asset or source adds holdings, never a
+second count of the same wallet. Only the blockchains the sync service of the environment syncs are valued
+(`SYNC_BITCOIN_BLOCKCHAINS`, docs/sync-service.md; on `prd` only `Bitcoin`): the balance of a wallet on another
+blockchain is never known there, so it is not part of the portfolio and the answer has no asset for it.
 
 ### `GET portfolio`
 
@@ -1594,6 +1617,102 @@ BIP-84 coins; its BIP-86, BIP-49, and BIP-44 coins are shown, not spent (the dev
 until spending of those types is built). The login seed check stays on `passkey_address`; imports never write there.
 Buy and sell stay with the passkey wallet.
 
+## Fiat balances
+
+The EUR and CHF balances of the DFX account a wallet linked, behind the feature switch `fiatBalances` of
+`walletFeatures` (`src/config/environments/<env>.ts`; `GET /v1/wallet/config` answers it under `features`):
+
+| Environment (`ENVIRONMENT`) | `fiatBalances` |
+| --------------------------- | -------------- |
+| `prd`                       | `false`        |
+| `stg`                       | `false`        |
+| `dev`                       | `true`         |
+| `loc`                       | `false`        |
+
+`loc` follows Production (section "Features"); the tests of the feature switch it on themselves. Switching it on in
+`stg` or `prd` needs the regulatory and contractual check of customer fiat balances first.
+
+While it is off, `GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` before the session check (as every
+switched-off feature), and the sync service has no fiat balance job (`dfx.fiat-balances`) and logs nothing about it.
+That job also needs the feature `dfxHistory`, which creates, unlinks, and ends the links it reads; while it is off it
+does not run either.
+
+Balances and their history come only from this service's database. The account is linked once, with the DFX link of
+section "DFX history": with the DFX login the app creates the read-only credential and hands it to this service
+(`PUT /v1/wallet/dfx-link`), which stores it only sealed to the sync service's key (`dfx_link`). The sync service opens
+it, reads the balances and their movements from the DFX API with it (`SYNC_DFX_CREDENTIAL_KEY` and `SYNC_DFX_API_URL`,
+as for the DFX history), and writes `fiat_balance`, `fiat_balance_movement`, and `fiat_sync_state`
+(docs/sync-service.md, "Fiat balances"). An unlink (`POST /v1/wallet/dfx-link/delete`) or a refused credential ends the
+link, and the sync service deletes these rows with the credential. Placing an order (deposit instructions, buy from
+the balance, sell into the balance, payout) goes from the wallet to the DFX API through the DFX login, the exception of
+the architecture rule; it shows here once the sync service has read it. The link routes need the feature `dfxHistory`;
+while it is off no account can link, and an account without an `active` link answers `notLinked`.
+
+### `GET /v1/wallet/fiat`
+
+Session required.
+
+```json
+{
+  "syncedAt": "2026-12-08T10:00:00.000Z",
+  "state": "ok",
+  "balances": [
+    {
+      "currency": "EUR",
+      "available": "120.50",
+      "reserved": "30.00",
+      "pending": "0.00",
+      "total": "150.50",
+      "state": "ok",
+      "syncedAt": "2026-12-08T10:00:00.000Z"
+    },
+    {
+      "currency": "CHF",
+      "available": "0.00",
+      "reserved": "0.00",
+      "pending": "12.40",
+      "total": "0.00",
+      "state": "ok",
+      "syncedAt": "2026-12-08T10:00:00.000Z"
+    }
+  ]
+}
+```
+
+- Amounts are decimal strings with two places. `total` is `available + reserved`: a reservation (a buy or a payout
+  from the balance that is not settled yet) is part of the balance, not a second one. `pending` (sale proceeds not
+  credited yet) is shown and never counted.
+- `state`: `notLinked` (no `active` DFX link: none, or one that is `revoking`, `refused`, or `revoked`) and
+  `notSynced` (linked, not synced yet) answer `syncedAt` null and no balances; `ok` once synced, `stale` once the last
+  sync is older than five minutes, with the last synced amounts. Each balance carries its own `state` (`ok` or `stale`)
+  and `syncedAt`.
+
+The time of the last sync of the fiat balances of a linked account, its last attempt, and the short code of its last
+failure come from `fiat_sync_state` only (`FiatStore.syncState`; no route answers it yet). `last_sync_at` and
+`last_error` of `dfx_link` belong to the DFX history's job `dfx.links`.
+
+### For the portfolio and the history
+
+The pre-computed portfolio (section "Portfolio") and the merged DFX history (section "DFX history") do not take the
+fiat balances in yet; this section describes the inputs prepared for them, which nothing calls until a later pull
+request connects them. For the portfolio, the fiat balances
+are holdings with the source `fiat` and the assets `fiat:EUR` and `fiat:CHF` (`fiatHoldings`,
+`src/sync/dfx/fiat-portfolio-source.ts`), for the current and the historic total value: the value is
+`available + reserved`, `pending` is not counted, and every movement counts with what it moved of
+`available + reserved`. A transfer between fiat and crypto therefore counts once on each side: a buy from the balance
+leaves the fiat balance when it settles and arrives as an on-chain transaction; a sale leaves the chain and arrives as
+credited sale proceeds. Their values in CHF, EUR, and USD use the rates derived from the stored BTC prices (price
+assets `eur` and `chf`, job `dfx.fiat-rates`, docs/sync-service.md "Fiat balances"), which is scheduled together with
+these holdings.
+
+For the merged DFX history, the movements become the entries `FiatDeposit`, `FiatBuy`, `FiatSell`, and `FiatPayout`
+(`fiatHistoryEntries`, `src/fiat/fiat-history.ts`): the movements of one order are one entry, and an order the history
+already shows as a DFX business transaction keeps that merged entry, with the movements in its detail. They do not fit
+`wallet_history_entry` yet: their ids (`fiat:<key>`, with characters outside `[A-Za-z0-9_-]`) and the kind `payout`,
+the extra fields `type` and `movementIds`, no detail (fees, rates, times, `dfx`), and `dfxReference` set to an order id.
+The change that connects them to the matching maps these, reads the movements in the match's snapshot of the active
+link, marks the history due on a fiat sync, and defines how a fiat order joins its DFX business transaction.
+
 ## Wallets
 
 A wallet account holds several wallets, and `GET /v1/wallet/wallets` lists them with the sources of their balances and
@@ -1769,7 +1888,8 @@ How it works, under the architecture rule:
 2. **Sync.** The sync service reads the account's business transactions from the DFX API with the credential
    (`dfx.links`, every 30 s while a business transaction of the last day is open, else every 5 minutes) and replaces
    the account's rows of `dfx_transaction`. A credential the DFX API refuses (401, 403) or that does not open with the
-   sync service's key is deleted, and the link becomes `refused`.
+   sync service's key is deleted, and the link becomes `refused`. With the same credential the sync service also reads
+   the EUR and CHF balances of the account (section "Fiat balances"), so the user links once.
 3. **Matching.** The sync service joins them with the wallet's chain transactions (`history.match`,
    `src/sync/dfx/history-matcher.ts`) and stores the result in `wallet_history_entry`. Matching runs whenever the DFX
    rows of an account change, a chain transaction of its addresses is stored or its link changes after its last match
@@ -1827,8 +1947,9 @@ user's DFX account gains) or `out`. Asset ids are `<network id>:<symbol>` (for e
   `DfxLinkActive` while a link is `active` or `revoking` (unlink first), 503 `DfxLinkNotConfigured` without
   `WALLET_DFX_CREDENTIAL_PUBLIC_KEY`.
 - `POST /v1/wallet/dfx-link/delete`: 204. Unlinks: the sync service revokes the credential at the DFX API, deletes it
-  and the account's DFX rows, and the history keeps only the chain transactions. A credential the DFX API does not
-  take back within a day is deleted all the same. Without an active link nothing changes.
+  and the account's DFX rows (its fiat balances included), and the history keeps only the chain transactions. A
+  credential the DFX API does not take back within a day is deleted all the same. Without an active link nothing
+  changes.
 - `GET /v1/wallet/history?limit=1..100&cursor=`: `{ entries, nextCursor, matchedAt }`, newest first (default 50).
   `nextCursor` is passed as `cursor` for the next page and is null on the last one; `matchedAt` is the last match of
   the account, null before the first. Each entry: `{ id, kind, state, time, legs: [{ assetId, amount, direction }],
@@ -1860,6 +1981,9 @@ Tables (other parts of the wallet, the fiat balance and the accounting, read the
 - `wallet_history_entry`: the merged entries (`entry` and `detail` as the routes answer them); `wallet_history_state`:
   the last match per account (`matched_at` null before the first) and `due` once the DFX rows changed after it. Only
   the sync service writes them.
+- `fiat_sync_state`, `fiat_balance`, `fiat_balance_movement` (section "Fiat balances"): the fiat balances read with the
+  same credential. Only the sync service writes them; they are deleted with the DFX rows when the link ends, and their
+  readers treat every state but `active` as not linked.
 
 ### Business receipts
 

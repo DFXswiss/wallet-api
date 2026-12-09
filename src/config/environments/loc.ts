@@ -14,12 +14,14 @@ export const LocEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
-  // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
+  // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off. A test that needs a
+  // feature switches it on itself (test/wallet-features.fixtures.ts; CONTRIBUTING.md, "Feature configuration", point 7).
   walletFeatures: {
     assetList: false, // GET /v1/wallet/assets: the central registry of networks and assets
     businessReceipts: false, // PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/...)
     chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
     dfxHistory: false, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
+    fiatBalances: false, // EUR and CHF balances of the linked DFX account
     hardwareWallets: false, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
     passwordWallet: false, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: false, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job

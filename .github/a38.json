@@ -124,6 +124,11 @@
       "reason": "Runs npm run test:spark against a Postgres service container that the job starts. It needs that database, so it runs only on GitHub-hosted runners and is required as the GitHub check Spark tests."
     },
     {
+      "workflow": ".github/workflows/full-stack-e2e.yml",
+      "job": "e2e",
+      "reason": "Calls the shared full-stack E2E workflow of the public app repository: a Docker stack of the four services with Playwright, in shards on GitHub-hosted runners. It needs the API deploy key, so it runs only on GitHub and is required as the GitHub check Full-stack E2E."
+    },
+    {
       "workflow": ".github/workflows/a38-guard.yml",
       "job": "guard",
       "reason": "Reconciles review and CI evidence for the pull request. It is not an author test."
