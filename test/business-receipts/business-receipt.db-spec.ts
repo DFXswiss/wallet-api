@@ -49,7 +49,7 @@ describe('the business receipts from the database', () => {
   beforeEach(async () => {
     await source.query(
       'TRUNCATE "wallet_history_entry", "price_point", "btc_address_transaction", "btc_transaction", ' +
-        '"btc_watched_address", "btc_wallet_descriptor", "encrypted_secret" CASCADE',
+        '"btc_watched_address", "btc_wallet_descriptor", "btc_address_owner", "encrypted_secret" CASCADE',
     );
     store = new BusinessReceiptStore(source);
   });
@@ -62,7 +62,7 @@ describe('the business receipts from the database', () => {
     );
 
   /** A descriptor of the account (the passkey wallet, or the imported seed `importId`) holding `address`. */
-  const holds = async (account: string, address: string, txid: string, importId: string | null) => {
+  const holds = async (account: string, address: string, txid: string, importId: string | null, script = 'wpkh') => {
     if (importId) {
       await source.query(
         `INSERT INTO "encrypted_secret" ("id", "wallet_account_id", "purpose", "format_version", "alg", "nonce",
@@ -71,7 +71,7 @@ describe('the business receipts from the database', () => {
         [importId, account, Buffer.alloc(12, 1), Buffer.alloc(32, 2)],
       );
     }
-    const text = `wpkh(test-${account}-${importId ?? 'passkey'}-${address})`;
+    const text = `${script}(test-${account}-${importId ?? 'passkey'}-${address})`;
     const [descriptor] = await source.query(
       `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key",
          "encrypted_secret_id")
@@ -128,6 +128,16 @@ describe('the business receipts from the database', () => {
     await holds(OTHER, 'bc1qother', receiveTx, null);
     expect((await store.read(ACCOUNT, RECEIVE.id, 'chf'))?.importId).toBeNull();
     await holds(ACCOUNT, 'bc1qimport', receiveTx, IMPORT);
+    expect((await store.read(ACCOUNT, RECEIVE.id, 'chf'))?.importId).toBe(IMPORT);
+    // A DFX Ultra descriptor of the account is no wallet of a chain receipt: the imported seed stays the wallet.
+    await holds(ACCOUNT, 'bc1qultra', receiveTx, null, 'wsh');
+    expect((await store.read(ACCOUNT, RECEIVE.id, 'chf'))?.importId).toBe(IMPORT);
+    // Neither is a passkey descriptor's address that another account owns.
+    await holds(ACCOUNT, 'bc1qowned', receiveTx, null);
+    await source.query(
+      `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id") VALUES ('Bitcoin', $1, $2)`,
+      ['bc1qowned', OTHER],
+    );
     expect((await store.read(ACCOUNT, RECEIVE.id, 'chf'))?.importId).toBe(IMPORT);
     await holds(ACCOUNT, 'bc1qpasskey', receiveTx, null);
     expect((await store.read(ACCOUNT, RECEIVE.id, 'chf'))?.importId).toBeNull();

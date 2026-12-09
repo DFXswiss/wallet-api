@@ -41,13 +41,14 @@ describe('the CoinTracking export of the history', () => {
     }
   });
 
-  it('books a buy as a trade: the amount paid less the included fees, the fees, and the value of its EUR side', () => {
+  it('books a buy as a trade: the whole amount paid, the included fees for information, the value of its EUR side', () => {
     const row = rowOf(BUY);
     expect(row).toEqual({
       type: 'Trade',
       buyAmount: '0.00136',
       buyAsset: 'BTC',
-      sellAmount: '98.25',
+      // CoinTracking books the amounts as the change of the balance; the fee column does not move it.
+      sellAmount: '100',
       sellAsset: 'CHF',
       fee: '1.75',
       feeAsset: 'CHF',
@@ -66,17 +67,18 @@ describe('the CoinTracking export of the history', () => {
       fees: [{ kind: 'dfx', amount: '1.255', currency: 'EUR' }],
     });
     expect(pick(inEur, 'sellAmount', 'fee', 'buyValueInEur', 'sellValueInEur')).toEqual({
-      sellAmount: '98.745',
+      sellAmount: '100',
       fee: '1.255',
-      buyValueInEur: '98.75',
-      sellValueInEur: '98.75',
+      buyValueInEur: '100.00',
+      sellValueInEur: '100.00',
     });
   });
 
-  it('books a sell to EUR with the network fee of the wallet in the fee', () => {
+  it('books a sell to EUR with the network fee of the wallet in the amount sold and in the fee', () => {
     expect(pick(rowOf(SELL), 'type', 'sellAmount', 'sellAsset', 'fee', 'feeAsset', 'buyAmount', 'txid')).toEqual({
       type: 'Trade',
-      sellAmount: '0.00198',
+      // 0.002 BTC paid to DFX and 0.000005 BTC network fee left the wallet.
+      sellAmount: '0.002005',
       sellAsset: 'BTC',
       fee: '0.000025',
       feeAsset: 'BTC',
@@ -95,23 +97,23 @@ describe('the CoinTracking export of the history', () => {
         type: 'Trade',
         buyAmount: '0.30125',
         buyAsset: 'ETH',
-        sellAmount: '0.0099',
+        sellAmount: '0.01',
         buyValueInEur: '',
-        sellValueInEur: '693.00',
+        sellValueInEur: '700.00',
       },
     );
     expect(rowOf(SWAP, null).sellValueInEur).toBe('');
-    // Fees above the amount paid leave nothing sold.
-    const overcharged = rowOf({ ...SWAP, fees: [{ kind: 'dfx', amount: '0.02', assetId: 'Bitcoin:BTC' }] });
-    expect(pick(overcharged, 'sellAmount', 'fee')).toEqual({ sellAmount: '0', fee: '0.02' });
+    // The fees of DFX never change the amount sold: they are part of what was paid.
+    const charged = rowOf({ ...SWAP, fees: [{ kind: 'dfx', amount: '0.02', assetId: 'Bitcoin:BTC' }] });
+    expect(pick(charged, 'sellAmount', 'fee')).toEqual({ sellAmount: '0.01', fee: '0.02' });
   });
 
   it('books a business transaction with one side as a deposit or a withdrawal, and one without any as nothing', () => {
     expect(pick(rowOf({ ...SELL, fiatLegs: [] }), 'type', 'sellAmount', 'fee', 'sellValueInEur')).toEqual({
       type: 'Withdrawal',
-      sellAmount: '0.002',
-      fee: '',
-      sellValueInEur: '140.00',
+      sellAmount: '0.002005',
+      fee: '0.000005',
+      sellValueInEur: '140.35',
     });
     expect(pick(rowOf({ ...BUY, fiatLegs: [] }), 'type', 'buyAmount')).toEqual({
       type: 'Deposit',
@@ -141,7 +143,8 @@ describe('the CoinTracking export of the history', () => {
     });
     expect(pick(rowOf(SEND), 'type', 'sellAmount', 'fee', 'feeAsset', 'txid')).toEqual({
       type: 'Withdrawal',
-      sellAmount: '0.003',
+      // The payment and its network fee left the wallet.
+      sellAmount: '0.00301',
       fee: '0.00001',
       feeAsset: 'BTC',
       txid: PAYIN_TXID,

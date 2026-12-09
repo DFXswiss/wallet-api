@@ -384,7 +384,13 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    fails closed for a guarded route without a feature), a sync job of a feature is registered only while its switch is
    on, and `test/wallet-features.spec.ts` and the tests of each feature cover both positions
    (`test/dfx-history/dfx-history-http.spec.ts`, `test/sync/dfx/dfx-config.spec.ts`, `test/sync/dfx/dfx-module.spec.ts`
-   for `dfxHistory`, `test/ultra-feature-guard.spec.ts` for `ultra`). Deviation: a feature that
+   for `dfxHistory`, `test/ultra-feature-guard.spec.ts` for `ultra`, `test/business-receipts/business-receipt-http.spec.ts`
+   for `businessReceipts`). Deviation: `GET /v1/wallet/history/:id/receipt` (on while `businessReceipts` and
+   `dfxHistory` are on) answers a chain entry with the chain receipt, and refuses it while `chainReceipts` is off (403
+   `WalletFeatureDisabled`) or the `bitcoin` family is off (403 `WalletFamilyDisabled`) only after the session check,
+   the receipt budget, the check of the query, and the read of the entry, because only the entry says whether it is a
+   chain entry (README.md, "Business receipts"). Recommendation: keep it so; the route itself is refused before the
+   session check while its own switches are off. Deviation: a feature that
    is a request field of a route that stays on (`hardwareWallets`, `bip32Derivation` of `POST prepare`) refuses that
    field with the same answer only after what the route does before its service runs: the family check
    (`BitcoinFamilyGuard`), the session check (which reads the session from the database), the JSON type check, and the

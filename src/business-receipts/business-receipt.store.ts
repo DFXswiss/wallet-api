@@ -1,5 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
+import { MULTISIG_DESCRIPTOR_PREFIX, notOwnedByOther } from '../bitcoin/chain/chain.store';
 import { readSnapshot } from '../database/read-snapshot';
 import type { HistoryDetail, HistoryEntry, HistoryEntryDetail } from '../dfx-history/history-entry';
 import { PRICE_ASSET, PriceCurrency } from '../prices/price-periods';
@@ -57,13 +58,16 @@ export class BusinessReceiptStore {
       let importId: string | null = null;
       const tx = entry.chainTxIds[0];
       if (!isBusinessKind(entry.kind) && tx) {
+        // As the chain receipt takes a wallet: a DFX Ultra descriptor (`wsh(`) is no descriptor of the passkey wallet or
+        // of an imported seed, and an address another account owns is no address of this account.
         const [wallet] = await db.query(
           `SELECT d."encrypted_secret_id" FROM "btc_address_transaction" x
            JOIN "btc_watched_address" w ON w."blockchain" = x."blockchain" AND w."address" = x."address"
            JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
-           WHERE x."blockchain" = $1 AND x."txid" = $2 AND d."wallet_account_id" = $3
+           WHERE x."blockchain" = $1 AND d."wallet_account_id" = $2 AND x."txid" = $3
+             AND d."descriptor" NOT LIKE '${MULTISIG_DESCRIPTOR_PREFIX}' AND ${notOwnedByOther('w')}
            ORDER BY d."encrypted_secret_id" NULLS FIRST LIMIT 1`,
-          [tx.networkId, tx.txId.toLowerCase(), walletAccountId],
+          [tx.networkId, walletAccountId, tx.txId.toLowerCase()],
         );
         importId = wallet?.encrypted_secret_id ?? null;
       }

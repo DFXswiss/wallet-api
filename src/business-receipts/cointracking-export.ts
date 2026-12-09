@@ -165,15 +165,25 @@ function oneSided(
 }
 
 /**
- * A buy, a sell, or a swap as a trade: the amount paid less the fees DFX charged (they are part of it) is sold, the
- * output is bought, and the fees DFX charged plus the wallet's own network fee in the same unit are the fee, so the
- * sold amount and the fee add up to what left the wallet. A trade against EUR has the value of its EUR side on both
- * sides; otherwise each side has its own value.
+ * What left the wallet on the side `input`: the amount paid plus the wallet's own network fee in the same unit (the
+ * history states a payment without its network fee), and that network fee. CoinTracking books the buy and sell amounts
+ * as the change of the balance; the fee column is information only ("Entering Fees" of CoinTracking), so a fee in the
+ * unit of the side belongs into its amount.
+ */
+function outflow(entry: HistoryEntryDetail, input: Side): { sold: Side; network: Side } {
+  const network = { unit: input.unit, units: feesIn(entry, input, isNetwork) };
+  return { sold: { unit: input.unit, units: input.units + network.units }, network };
+}
+
+/**
+ * A buy, a sell, or a swap as a trade: what left the wallet (the amount paid, in which the fees DFX charged are
+ * included, plus the wallet's own network fee in that unit) is sold, the output is bought, and the fees DFX charged
+ * plus that network fee are named as the fee. A trade against EUR has the value of its EUR side on both sides;
+ * otherwise each side has its own value.
  */
 function trade(entry: HistoryEntryDetail, input: Side, output: Side, eurPrice: StoredPrice | null): CoinTrackingRow {
-  const included = feesIn(entry, input, isIncluded);
-  const sold = { unit: input.unit, units: input.units > included ? input.units - included : 0n };
-  const fee = { unit: input.unit, units: included + feesIn(entry, input, isNetwork) };
+  const { sold, network } = outflow(entry, input);
+  const fee = { unit: input.unit, units: feesIn(entry, input, isIncluded) + network.units };
   const soldValue = eurValue(sold, eurPrice);
   const boughtValue = eurValue(output, eurPrice);
   const eurSide = 'currency' in sold.unit ? soldValue : 'currency' in output.unit ? boughtValue : null;
@@ -203,7 +213,8 @@ export function cointrackingRow({ entry, eurPrice }: ExportEntry): CoinTrackingR
         return trade(entry, input, output, eurPrice);
       }
       if (input) {
-        return oneSided(entry, 'Withdrawal', 'sell', input, eurPrice);
+        const { sold, network } = outflow(entry, input);
+        return oneSided(entry, 'Withdrawal', 'sell', sold, eurPrice, network);
       }
       return output ? oneSided(entry, 'Deposit', 'buy', output, eurPrice) : null;
     case 'referral':
@@ -211,14 +222,13 @@ export function cointrackingRow({ entry, eurPrice }: ExportEntry): CoinTrackingR
     case 'deposit':
     case 'receive':
       return output ? oneSided(entry, 'Deposit', 'buy', output, eurPrice) : null;
-    case 'send':
+    case 'send': {
       if (!input) {
         return null;
       }
-      return oneSided(entry, 'Withdrawal', 'sell', input, eurPrice, {
-        unit: input.unit,
-        units: feesIn(entry, input, isNetwork),
-      });
+      const { sold, network } = outflow(entry, input);
+      return oneSided(entry, 'Withdrawal', 'sell', sold, eurPrice, network);
+    }
     case 'self': {
       const fee = entry.fees.find((each) => each.kind === 'network' && each.assetId !== undefined);
       const paid = fee ? { unit: { assetId: fee.assetId as string }, units: scaled(fee.amount) } : null;

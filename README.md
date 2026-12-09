@@ -190,7 +190,9 @@ on refuses it while off as named below, with the same answer or, for a `passphra
   receipt of a history entry and the CoinTracking export (section "Business receipts"). Both also need `dfxHistory`.
 - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
   transaction (section "`GET transactions/:txid/receipt`"). The route belongs to the family `bitcoin`, which it checks
-  first: while the family is off it answers 403 `WalletFamilyDisabled`.
+  first: while the family is off it answers 403 `WalletFamilyDisabled`. The receipt of a chain entry of
+  `GET /v1/wallet/history/:id/receipt` needs both as well; it is refused after the entry is read (section "Business
+  receipts").
 - `dfxHistory`: the DFX account link and the merged history (`/v1/wallet/dfx-link`, `/v1/wallet/history`) and their
   sync jobs (section "DFX history").
 - `hardwareWallets`: `bip32Derivation: true` of `POST /v1/wallet/bitcoin/:blockchain/prepare` (section "Hardware
@@ -1712,10 +1714,11 @@ minute across the three receipt routes, then 429 `ReceiptRateLimited`. Answers c
   (`text/csv; charset=utf-8`, `attachment; filename="cointracking-dfx-wallet-<scope>-<UTC date>.csv"`), newest first,
   with the exchange `DFX Wallet` and the columns `type`, `buyAmount`, `buyAsset`, `sellAmount`, `sellAsset`, `fee`,
   `feeAsset`, `exchange`, `tradeGroup`, `comment` (`DFX <uid>` or empty), `date` (the completion time, ISO 8601),
-  `txid`, `buyValueInEur`, `sellValueInEur`. A buy, sell, or swap is a `Trade` (the amount paid less the fees of DFX is
-  sold, the fees of DFX plus the wallet's own network fee in that unit are the fee), a referral reward `Reward / Bonus`,
-  an incoming payment or bank deposit `Deposit`, a sent payment `Withdrawal` with its network fee, and a transfer
-  between own addresses `Other Fee`. EUR values: an amount in EUR at its face value, BTC at the stored EUR price at the
+  `txid`, `buyValueInEur`, `sellValueInEur`. The amounts are what moved the balance, as CoinTracking books them; the
+  fee column is information only. A buy, sell, or swap is a `Trade` (sold is the whole amount paid, in which the fees
+  of DFX are included, plus the wallet's own network fee in that unit; the fees of DFX plus that network fee are named
+  as the fee), a referral reward `Reward / Bonus`, an incoming payment or bank deposit `Deposit`, a sent payment
+  `Withdrawal` of the payment plus its network fee, and a transfer between own addresses `Other Fee`. EUR values: an amount in EUR at its face value, BTC at the stored EUR price at the
   entry's time, else empty. `withoutDfxExport` leaves out the buys, sells, swaps, and referral rewards that the
   CoinTracking export of the DFX account already holds, so the two exports together count nothing twice. The file holds
   amounts, symbols, times, transaction ids, and the DFX reference only; a field a spreadsheet would read as a formula is
