@@ -54,3 +54,15 @@ export const requestExpired = (request: string, windowDays: string, activeWindow
                      WHERE x."blockchain" = ${request}."blockchain" AND x."address" = ${request}."address"
                        AND ${refusedForHistory('x')})
      THEN ${activeWindowDays}::int ELSE ${windowDays}::int END)`;
+
+/**
+ * SQL: the row `request` (an alias of `btc_address_request`) has lapsed: it expired ({@link requestExpired}) and no
+ * wallet of its own account holds the address (`account_wallet_address`, README "Wallets"), whose request is kept while
+ * the wallet holds it. The readers that count an account's requested addresses as its own (the portfolio) use it, so a
+ * fixed wallet address never drops out of them; the subquery's alias (`held_fixed`) is used nowhere else.
+ */
+export const requestLapsed = (request: string, windowDays: string, activeWindowDays: string): string =>
+  `(${requestExpired(request, windowDays, activeWindowDays)} AND NOT EXISTS (
+     SELECT 1 FROM "account_wallet_address" held_fixed
+     WHERE held_fixed."blockchain" = ${request}."blockchain" AND held_fixed."address" = ${request}."address"
+       AND held_fixed."wallet_account_id" = ${request}."wallet_account_id"))`;

@@ -37,23 +37,39 @@ const nullableNumber = (value: unknown): number | null => (value === null ? null
 
 /**
  * SQL: the watched address `w` (an alias of `btc_watched_address`, of blockchain `$1`) is an address of one wallet of
- * the wallet account `$2`: of the passkey wallet while `$6` is null, else of the imported seed `$6` (M-03 part B; coins
- * of different seeds are never answered together, as in `account` and `balance-history`). An address of that wallet is
- * one of its registered descriptors (the descriptors of the account whose `encrypted_secret_id` is `$6`) or, for the
- * passkey wallet only (`account` takes given addresses only for it), an address the account asked to watch whose
- * request has not expired (`$4` and `$5` are the windows of `requestExpired`) and that the sync service synced after
- * the account's first request of it. Either way not an address another account owns (`btc_address_owner`). An address
- * someone else asked for, or that only another wallet's descriptor derives, is not the wallet's.
+ * the wallet account `$2`: of the passkey wallet while `$6` is null, else of the imported seed or the wallet of
+ * `account_wallet` `$6` (README, "Imported seeds" and "Wallets"; coins of different wallets are never answered
+ * together, as in `account` and `balance-history`). An address of that wallet is one of its registered descriptors
+ * (the descriptors of the account whose `encrypted_secret_id` is `$6`); for a wallet of `account_wallet`, one of its
+ * fixed addresses (`account_wallet_address`; of a private-key wallet only while no own descriptor of the account
+ * derives it, as `ChainStore.fixedAddresses` reads them), synced after the account's first request of it (the request
+ * of a fixed address never expires); for the passkey wallet only (`account` takes given addresses only for it), an
+ * address the account asked to watch that no wallet of `account_wallet` of the account holds, whose request has not
+ * expired (`$4` and `$5` are the windows of `requestExpired`) and that the sync service synced after the account's
+ * first request of it. Either way not an address another account owns (`btc_address_owner`). An address someone else
+ * asked for, or that only another wallet's descriptor derives, is not the wallet's.
  */
+const syncedSinceRequest = (w: string, condition = '') => `EXISTS (SELECT 1 FROM "btc_address_request" receipt_request
+  WHERE receipt_request."blockchain" = ${w}."blockchain" AND receipt_request."address" = ${w}."address"
+    AND receipt_request."wallet_account_id" = $2
+    AND COALESCE(${w}."synced_at" >= receipt_request."first_requested_at", false) ${condition})`;
+const fixedOfWallet = (w: string) => `EXISTS (SELECT 1 FROM "account_wallet_address" receipt_fixed
+  JOIN "account_wallet" receipt_wallet ON receipt_wallet."id" = receipt_fixed."wallet_id"
+  WHERE receipt_fixed."wallet_id" = $6::uuid AND receipt_fixed."wallet_account_id" = $2
+    AND receipt_fixed."blockchain" = ${w}."blockchain" AND receipt_fixed."address" = ${w}."address"
+    AND NOT (receipt_wallet."kind" = 'private-key' AND EXISTS (
+      SELECT 1 FROM "btc_wallet_descriptor" receipt_own
+      WHERE receipt_own."id" = ${w}."descriptor_id" AND receipt_own."wallet_account_id" = $2)))`;
+const heldByAnyWallet = (w: string) => `EXISTS (SELECT 1 FROM "account_wallet_address" receipt_held
+  WHERE receipt_held."wallet_account_id" = $2 AND receipt_held."blockchain" = ${w}."blockchain"
+    AND receipt_held."address" = ${w}."address")`;
 const walletAddress = (w: string) => `(${notOwnedByOther(w)} AND (
   EXISTS (SELECT 1 FROM "btc_wallet_descriptor" receipt_descriptor
           WHERE receipt_descriptor."id" = ${w}."descriptor_id" AND receipt_descriptor."wallet_account_id" = $2
             AND receipt_descriptor."encrypted_secret_id" IS NOT DISTINCT FROM $6::uuid)
-  OR ($6::uuid IS NULL AND EXISTS (SELECT 1 FROM "btc_address_request" receipt_request
-             WHERE receipt_request."blockchain" = ${w}."blockchain" AND receipt_request."address" = ${w}."address"
-               AND receipt_request."wallet_account_id" = $2
-               AND COALESCE(${w}."synced_at" >= receipt_request."first_requested_at", false)
-               AND NOT ${requestExpired('receipt_request', '$4', '$5')}))))`;
+  OR ($6::uuid IS NOT NULL AND ${fixedOfWallet(w)} AND ${syncedSinceRequest(w)})
+  OR ($6::uuid IS NULL AND NOT ${heldByAnyWallet(w)}
+      AND ${syncedSinceRequest(w, `AND NOT ${requestExpired('receipt_request', '$4', '$5')}`)})))`;
 
 /**
  * The reads of the receipt of one chain transaction, on one read-only snapshot of the database of wallet-api, so the

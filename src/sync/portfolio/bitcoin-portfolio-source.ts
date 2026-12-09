@@ -1,6 +1,6 @@
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
 import { bitcoinNetwork } from '../../bitcoin/bitcoin-network';
-import { refusedForHistory, requestExpired } from '../../bitcoin/chain/address-request';
+import { refusedForHistory, requestLapsed } from '../../bitcoin/chain/address-request';
 import { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS } from '../../bitcoin/chain/chain-account';
 import { CHAIN_SOURCE } from '../../portfolio/portfolio-model';
 import { PRICE_ASSET } from '../../prices/price-periods';
@@ -43,11 +43,12 @@ export async function readTips(db: Queryable, now: number): Promise<Map<string, 
 type TipRow = { blockchain: string; height: number; hash: string; node_height: number | null; synced_at: Date };
 
 /**
- * SQL: the request `r` (an alias of `btc_address_request`) has not expired (`requestExpired`); the arguments name the
- * parameters of the two windows.
+ * SQL: the request `r` (an alias of `btc_address_request`) has not lapsed (`requestLapsed`: the request of a fixed
+ * address of a wallet of the account, README "Wallets", never does); the arguments name the parameters of the two
+ * windows.
  */
 const currentRequest = (windowDays: string, activeWindowDays: string) =>
-  `NOT ${requestExpired('r', windowDays, activeWindowDays)}`;
+  `NOT ${requestLapsed('r', windowDays, activeWindowDays)}`;
 
 /**
  * The on-chain holdings of an account (source `chain`): per Bitcoin blockchain on which it registered a descriptor or

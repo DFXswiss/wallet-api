@@ -200,6 +200,7 @@ on refuses it while off as named below, with the same answer or, for a `passphra
   the portfolio job of the sync service, which does not run while the switch is off.
 - `walletManagement`: every route of `/v1/wallet/wallets` (section "Wallets"): the wallet list of the account,
   watch-only wallets from addresses or extended public keys, private-key wallets, their key slots, and their removal.
+  Wallets created while it was on stay in force while it is off (section "Wallets"), so no coin is hidden or stranded.
 
 ## Assets
 
@@ -824,8 +825,10 @@ The PDF receipt of one transaction of the wallet, for download from the transact
 `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt?currency=chf|eur|usd&language=de|en|fr|it&importId=<id>`
 with the wallet session. `currency` is required; `language` is optional, English without it. `importId` is optional
 and chooses the wallet as for `account`: without it the passkey wallet, with it that imported seed (section "Imported
-seeds"); coins of different seeds are never answered together, so a payment between two wallets of the account is
-outgoing for the one and incoming for the other. Nothing else of the request is read: no other query parameter, header,
+seeds") or that wallet of section "Wallets", read from its descriptors or its fixed addresses (a fixed address once the
+sync service synced it after the account first asked for it; an address a wallet of section "Wallets" holds is never
+the passkey wallet's here); coins of different wallets are never answered together, so a payment between two wallets
+of the account is outgoing for the one and incoming for the other. Nothing else of the request is read: no other query parameter, header,
 or body reaches the receipt, and the route needs no key, seed, or password of the wallet and accepts none. `:txid` must be 64 hex digits: a WIF key, an extended key, or a mnemonic in its place
 answers 400 before anything is read; any 64-hex value is only ever looked up as a transaction id of the account, never
 read as a key.
@@ -1519,7 +1522,10 @@ ciphertexts, as the imported seeds decided; a client keeps the name of a watch-o
 
 The routes belong to the feature `walletManagement` (section "Features": `true` in `dev`, `false` in `stg`, `prd`,
 and `loc`). While it is off, every route below answers 403 `WalletFeatureDisabled` before the session check and
-any other work; nothing else changes. While it is on, the checks run in this order: session (401), the
+any other work, so no wallet is created, changed, or deleted. The wallets an account created while it was on stay what
+they are: `POST account`, `POST balance-history`, and the receipts still answer for their ids, `prepare` still spends
+the coins of a private-key wallet as that wallet, and the sync service keeps their addresses watched, because switching
+the feature off must not hide or strand coins (CONTRIBUTING.md, "Feature configuration", point 5). While it is on, the checks run in this order: session (401), the
 plaintext-secret check (400 `PlaintextSecretRefused`), JSON types (400 `BadRequest`), the budget of the account (60
 writes and 600 lists per hour and instance; 429 `WalletsRateLimited` with `Retry-After`), then the service, which reads
 and writes only the database of this service. Creating a wallet answers 403 `WalletFamilyDisabled` while the `bitcoin`
@@ -1560,7 +1566,9 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
   follow `POST /v1/wallet/imported-seeds` (the associated data binds the purpose `private-key`); `publicKey` is the
   public key of the private key in hex, 33 bytes compressed or 65 bytes uncompressed. 201 with the `Wallet`.
 - `POST /v1/wallet/wallets/:id/slots` and `POST /v1/wallet/wallets/:id/slots/:slotId/delete`: the key slots of a
-  `private-key` or `seed` wallet, as for the imported seeds.
+  `private-key` or `seed` wallet, as for the imported seeds, but `passkey-prf` slots only, also while `passwordWallet`
+  is on (a `passphrase` slot answers 400 `SlotKindNotSupported`): a private-key wallet takes no passphrase slot, and the
+  passphrase slot of an imported seed is added through `POST /v1/wallet/imported-seeds/:id/slots`.
 - `POST /v1/wallet/wallets/:id/delete`: 204. Deletes a wallet of the account with its rows: an `address` or `xpub`
   wallet with its addresses (the account's requests of them stay and expire as usual), a `private-key` wallet or a
   `seed` with its ciphertext, slots, addresses, and descriptors (refused while one of its payments is live, as for the

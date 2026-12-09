@@ -389,7 +389,13 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    counts against the budget. On `POST imported-seeds/:id/slots` the JSON type check no longer asks such a slot for a
    `credentialId`, where before the feature one without it answered 400 `BadRequest` before the budget; on
    `POST imported-seeds` the answer is unchanged (README.md, "Features"). Recommendation: keep it so; the slot kind is
-   checked by the service that checks every other field of a slot.
+   checked by the service that checks every other field of a slot. Deviation: `walletManagement` switches off its
+   routes (`/v1/wallet/wallets`), so while it is off no wallet is created, changed, or deleted, but the wallets an
+   account created while it was on stay in force: `POST account`, `POST balance-history`, and the receipts still
+   answer for their ids, `prepare` still spends the coins of a private-key wallet as that wallet, and the sync service
+   keeps their addresses watched (README.md, "Wallets"). Recommendation: keep it so; switching a feature off must not
+   hide or strand coins that a user holds in such a wallet, and a feature that was on only on Staging leaves no such
+   wallet on Production.
 6. Runtime overrides may only switch further off, never on. Met for the switches of the files: there is no runtime
    override; they are read once at boot and do not change while the process runs. The Bitcoin sync of point 5 is the
    exception: a deployment variable starts it whatever the `bitcoin` switch says.
