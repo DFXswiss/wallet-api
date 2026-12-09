@@ -107,13 +107,17 @@ export class PortfolioStore {
     return row ? new Date(row.synced_at) : undefined;
   }
 
-  /** When the sync service wrote the price series of the currency and period (its oldest row), or undefined. */
+  /**
+   * When the sync service wrote the price series of the currency and period, or undefined before it did: the
+   * `synced_at` of its newest point, as `price-history` reads it. The series is kept and its older points keep the
+   * write time of their own step, so the oldest row says nothing about whether the series is current.
+   */
   async seriesSyncedAt(currency: PortfolioCurrency, period: PortfolioPeriod): Promise<Date | undefined> {
     const [row] = await this.db.query(
-      `SELECT min("synced_at") AS "synced_at" FROM "price_point"
-       WHERE "asset" = $1 AND "currency" = $2 AND "resolution" = $3`,
+      `SELECT "synced_at" FROM "price_point"
+       WHERE "asset" = $1 AND "currency" = $2 AND "resolution" = $3 ORDER BY "time" DESC LIMIT 1`,
       [PRICE_ASSET, currency, period],
     );
-    return row.synced_at === null ? undefined : new Date(row.synced_at);
+    return row ? new Date(row.synced_at) : undefined;
   }
 }

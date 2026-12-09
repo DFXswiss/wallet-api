@@ -1,7 +1,8 @@
 import { HttpException, Inject, Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomInt } from 'node:crypto';
-import { walletError } from '../common/wallet-error';
+import { walletError, WalletErrors } from '../common/wallet-error';
+import { WalletFeatures } from '../config/wallet-features';
 import { Queryable } from '../database/read-snapshot';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
 import {
@@ -26,7 +27,7 @@ import {
   CoinSelectionRequest,
   MAX_INPUTS,
   MAX_MONEY_SATS,
-  P2WPKH_INPUT_VBYTES,
+  P2WPKH_SPEND,
   SelectableUtxo,
   compareUtxos,
   estimateVsize,
@@ -35,7 +36,8 @@ import {
 import { FEE_RATE_CHOICES, FeeRates, MAX_FEE_RATE_SAT_PER_VB, feeRatesFromEstimates } from './fee-estimates';
 import { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS } from './chain/chain-account';
 import { chainNetwork } from './chain/chain-networks';
-import { FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from './psbt-builder';
+import { paymentDerivations } from './hardware-wallet';
+import { Bip32Derivation, FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from './psbt-builder';
 import {
   MAX_PREVIOUS_TRANSACTION_BYTES,
   ParsedTransaction,
@@ -67,8 +69,8 @@ export const RETRY_LATER_CODES: ReadonlySet<string> = new Set([
   'PaymentUnresolved',
 ]);
 
-/** 409 `PaymentUnresolved` naming the account's queued payment. */
-function paymentUnresolved(row: OutgoingRow) {
+/** 409 `PaymentUnresolved` naming the account's queued payment; the DFX Ultra routes answer it the same way. */
+export function paymentUnresolved(row: OutgoingRow) {
   return walletError(409, 'PaymentUnresolved', { prepareId: row.prepareId ?? undefined });
 }
 
@@ -85,8 +87,8 @@ export const DEFAULT_SUBMIT_TIMING: SubmitTiming = { waitMs: 5_000, pollMs: 100 
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** A selected input with the script of its wallet address. */
-type SpentInput = { txid: string; vout: number; value: number; script: Uint8Array };
+/** A selected input with the script of its wallet address (and, for a hardware wallet, the derivation of its key). */
+type SpentInput = { txid: string; vout: number; value: number; script: Uint8Array; derivation?: Bip32Derivation };
 
 /** Previous transactions read for one prepare, by txid. */
 type PreviousTransactions = Map<string, ParsedTransaction>;
@@ -159,7 +161,8 @@ function leftOutByLargestPrevious(
   for (;;) {
     while (
       total <
-      request.amount + estimateVsize(selected.length, [request.destinationScriptLength]) * request.feeRate
+      request.amount +
+        estimateVsize(selected.length, [request.destinationScriptLength], request.spend) * request.feeRate
     ) {
       if (next === ordered.length || selected.length === MAX_INPUTS) {
         return leftOut;
@@ -218,7 +221,8 @@ export function selectWithinPreviousBytes(
   request: Omit<CoinSelectionRequest, 'utxos'>,
   budget: number = MAX_PREVIOUS_TRANSACTIONS_BYTES,
 ): { selection: CoinSelection; oversized: number } {
-  const ordered = utxos.filter((utxo) => utxo.value > P2WPKH_INPUT_VBYTES * request.feeRate).sort(compareUtxos);
+  const inputVbytes = (request.spend ?? P2WPKH_SPEND).inputVbytes;
+  const ordered = utxos.filter((utxo) => utxo.value > inputVbytes * request.feeRate).sort(compareUtxos);
 
   /** One selection without `leftOut`; undefined when it fails (422) after a UTXO was left out. */
   const attempt = (leftOut: Set<SelectableUtxo>) => {
@@ -287,6 +291,8 @@ export class BitcoinSendService {
     private readonly config: ConfigService,
     private readonly store: BitcoinSendStore,
     @Optional() @Inject(SUBMIT_TIMING) timing?: SubmitTiming,
+    // Required by the application (WalletConfigModule provides it); a service built without it has every feature off.
+    private readonly features?: WalletFeatures,
   ) {
     this.timing = timing ?? DEFAULT_SUBMIT_TIMING;
   }
@@ -300,6 +306,12 @@ export class BitcoinSendService {
     blockchain: string,
     dto: BitcoinPrepareRequestDto,
   ): Promise<BitcoinPrepareResponseDto> {
+    // The derivation for a hardware wallet is part of the feature `hardwareWallets`: while it is off, asking for it is
+    // refused before any other check, and a prepare without it is the same as before the feature.
+    const withDerivation = dto.bip32Derivation === true;
+    if (withDerivation && this.features?.isEnabled('hardwareWallets') !== true) {
+      throw WalletErrors.walletFeatureDisabled();
+    }
     const network = chainNetwork(this.environment, blockchain);
     const wallet = decodeWalletAddresses(network, dto.addresses);
     const change = decodeWalletAddress(network, dto.changeAddress);
@@ -349,11 +361,21 @@ export class BitcoinSendService {
         destinationScriptLength: destination.script.length,
         destinationDust: DUST_THRESHOLD[destination.type],
       });
+      const derivations = withDerivation
+        ? await this.paymentDerivations(
+            tx,
+            network,
+            walletAccountId,
+            selection.inputs.map((input) => input.address),
+            selection.change > 0 ? change.address : undefined,
+          )
+        : undefined;
       const spent: SpentInput[] = selection.inputs.map(({ txid, vout, value, address }) => ({
         txid,
         vout,
         value,
         script: scripts.get(address) as Uint8Array,
+        derivation: derivations?.get(address),
       }));
       const previous = await this.readPreviousTransactions(tx, spent);
 
@@ -380,7 +402,12 @@ export class BitcoinSendService {
           ...input,
           previousTransaction: (previous.get(input.txid) as ParsedTransaction).withoutWitness,
         })),
-        outputs.map((output) => ({ value: output.value, script: output.script })),
+        outputs.map((output) => ({
+          value: output.value,
+          script: output.script,
+          // Only the change output is the wallet's own; the destination never carries a derivation.
+          derivation: output.kind === 'change' ? derivations?.get(output.address) : undefined,
+        })),
         sequence,
       );
 
@@ -651,10 +678,11 @@ export class BitcoinSendService {
   }
 
   /**
-   * Waits for the broadcaster's first result, then maps the row to the answer of submit. Called only for a submitted
-   * payment: one without a row was sent before the outbox existed and is answered as broadcast.
+   * Waits for the broadcaster's first result, then maps the row to the answer of submit; the DFX Ultra submit
+   * (`src/bitcoin/ultra/`) answers the same way. Called only for a submitted payment: one without a row was sent before
+   * the outbox existed and is answered as broadcast.
    */
-  private async answer(blockchain: string, record: PreparedRow, alreadySubmitted: boolean): Promise<SubmitResult> {
+  async answer(blockchain: string, record: PreparedRow, alreadySubmitted: boolean): Promise<SubmitResult> {
     const row = await this.waitForResult(blockchain, record);
     if (!row) {
       return {
@@ -738,6 +766,27 @@ export class BitcoinSendService {
     if (await this.store.spansWallets(blockchain, walletAccountId, addresses)) {
       throw walletError(400, 'AddressesOfSeveralWallets');
     }
+  }
+
+  /**
+   * The BIP-32 derivation of every input address and of the change address (when the payment has change) for a
+   * hardware wallet, from the registered descriptor of the account that derives them (`hardware-wallet.ts`). 422
+   * `DerivationUnknown` when one of them has none or they come from more than one descriptor: a device could not sign
+   * such a payment, or would show its own change as a payment to someone else. Nothing is stored then.
+   */
+  private async paymentDerivations(
+    tx: SpendTransaction,
+    network: BitcoinNetwork,
+    walletAccountId: string,
+    inputAddresses: readonly string[],
+    changeAddress: string | undefined,
+  ): Promise<Map<string, Bip32Derivation>> {
+    const addresses = changeAddress === undefined ? [...inputAddresses] : [...inputAddresses, changeAddress];
+    const derivations = paymentDerivations(network, await tx.derivations(walletAccountId, addresses), addresses);
+    if (!derivations) {
+      throw walletError(422, 'DerivationUnknown');
+    }
+    return derivations;
   }
 
   /**

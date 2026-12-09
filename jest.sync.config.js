@@ -1,6 +1,7 @@
 // The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
 // sending through the database, of the central asset registry, of the pre-computed portfolio (sync job, routes,
-// migration `1798800000000-PortfolioHistory`), and of the feature switches and their guard
+// migration `1798800000000-PortfolioHistory`), of the DFX history (migration `1798950000000-DfxHistory`), and of the
+// feature switches and their guard
 // (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs the passkey
 // database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a Postgres
 // database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the `*.spec.ts`
@@ -31,6 +32,8 @@ module.exports = {
     '<rootDir>/test/receipts/**/*.spec.ts',
     '<rootDir>/test/receipts/**/*.db-spec.ts',
     '<rootDir>/test/wallet-features.spec.ts',
+    // The DFX account link and the merged history (endpoint side; the sync side is under test/sync/dfx/).
+    '<rootDir>/test/dfx-history/**/*.spec.ts',
     // The pre-computed portfolio (sync job and routes).
     '<rootDir>/test/portfolio/**/*.spec.ts',
     '<rootDir>/test/portfolio/**/*.db-spec.ts',
@@ -57,11 +60,22 @@ module.exports = {
     // M-03 part B: the encrypted secrets (endpoint side).
     'src/migrations/1798730000000-EncryptedSecret.ts',
     'src/encrypted-secret/**/*.ts',
+    // The password wallet (feature passwordWallet) on top of them.
+    'src/migrations/1798810000000-PasswordWallet.ts',
+    // Step 6: the index of the unsubmitted prepared payments.
     'src/migrations/1798750000000-PreparedPaymentUnsubmittedIndex.ts',
+    // The DFX account link and the merged history (endpoint side).
+    'src/migrations/1798950000000-DfxHistory.ts',
+    'src/dfx-history/**/*.ts',
+    // The DFX Ultra account (endpoint side; its descriptors are in `src/bitcoin/chain/`).
+    'src/migrations/1799000000000-UltraMultisig.ts',
+    'src/bitcoin/ultra/**/*.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
     'src/bitcoin/bitcoin-send.store.ts',
+    // The derivation of a hardware wallet's keys in a prepared payment.
+    'src/bitcoin/hardware-wallet.ts',
     // Step 4: the price routes (endpoint side).
     'src/prices/**/*.ts',
     // Step 7: the lookups that wait for their sync.

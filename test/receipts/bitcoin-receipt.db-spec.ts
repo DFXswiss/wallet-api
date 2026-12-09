@@ -64,8 +64,8 @@ describe('the receipt of a chain transaction from the database', () => {
     account: string,
     blockchain = 'Bitcoin',
     importId: string | null = null,
+    text = `wpkh(test-${account}-${blockchain}-${importId ?? 'passkey'})`,
   ): Promise<string> => {
-    const text = `wpkh(test-${account}-${blockchain}-${importId ?? 'passkey'})`;
     const [row] = await source.query(
       `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key",
          "encrypted_secret_id")
@@ -390,6 +390,14 @@ describe('the receipt of a chain transaction from the database', () => {
       await watched(OWN_RECEIVE);
       const days = REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS + 1;
       await request(ACCOUNT, OWN_RECEIVE, `now() - interval '${days + 1} days'`, `now() - interval '${days} days'`);
+      await transaction(T1, INCOMING_RAW);
+      await moved(OWN_RECEIVE, T1, 150_000, 0);
+      await notFound();
+    });
+
+    it("a transaction of the account's DFX Ultra descriptor, which is no descriptor of the passkey wallet", async () => {
+      const id = await descriptor(ACCOUNT, 'Bitcoin', null, `wsh(sortedmulti(2,test-${ACCOUNT}-ultra))`);
+      await watched(OWN_RECEIVE, id);
       await transaction(T1, INCOMING_RAW);
       await moved(OWN_RECEIVE, T1, 150_000, 0);
       await notFound();

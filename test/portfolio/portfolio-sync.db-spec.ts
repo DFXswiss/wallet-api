@@ -17,6 +17,7 @@ import type { SyncContext } from '../../src/sync/sync-app';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
+import { ultraAccountKey, ultraAddress, ultraDescriptor } from '../ultra.fixtures';
 
 const A = '00000000-0000-4000-8000-0000000000f1';
 const B = '00000000-0000-4000-8000-0000000000f2';
@@ -514,6 +515,26 @@ describe('portfolio job (sync service)', () => {
     await run();
     expect((await holdings(A))[0].balance).toBe('1100');
     expect((await holdings(B))[0].balance).toBe('1000');
+  });
+
+  it('counts the addresses of a DFX Ultra account like those of every other descriptor', async () => {
+    const single = await descriptor(A);
+    await watched('a1', single, 100);
+    // An Ultra account of A, stored as `POST /v1/wallet/ultra/:blockchain/descriptor` stores it, with one address.
+    const [ultra] = await source.query(
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key", "scanned_at")
+       VALUES ($1, $2, $3, $4, NULL) RETURNING "id"`,
+      [CHAIN, A, ultraDescriptor(), ultraAccountKey(ultraDescriptor())],
+    );
+    await watched(ultraAddress(0, 0).address, ultra.id, 2_000, 30);
+    // Not scanned to its gap limit yet: the holding syncs, never a balance without the Ultra addresses.
+    await run();
+    expect((await holdings(A))[0]).toMatchObject({ state: 'syncing', balance: null });
+    await source.query(`UPDATE "btc_wallet_descriptor" SET "scanned_at" = now() WHERE "id" = $1`, [ultra.id]);
+    await run(NOW + 60);
+    expect(await holdings(A)).toEqual([
+      expect.objectContaining({ asset_id: `${CHAIN}:BTC`, state: 'synced', balance: '2130' }),
+    ]);
   });
 
   it('marks a holding stale while the chain data is behind, and values it all the same', async () => {

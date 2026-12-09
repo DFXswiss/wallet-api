@@ -18,7 +18,11 @@ export const PrdEnvironment: EnvironmentConfig = {
   walletFeatures: {
     assetList: false, // GET /v1/wallet/assets: the central registry of networks and assets
     chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
-    portfolioHistory: false, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
+    dfxHistory: false, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
+    hardwareWallets: false, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
     lastPasskeyConfirmation: false, // revoke/finish refuses the last passkey without confirmLast (M-05)
+    passwordWallet: false, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
+    portfolioHistory: false, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
+    ultra: false, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
   },
 };

@@ -133,4 +133,20 @@ describe('the network budget hook of register/finish on Postgres', () => {
     });
     expect(await count('wallet_account')).toBe(accounts + 1);
   });
+
+  it('stores the seed protection of the new account: prf by default, password when asked for', async () => {
+    const protection = async (accountId: string) =>
+      (await source.query(`SELECT "seed_protection" FROM "wallet_account" WHERE "id" = $1`, [accountId]))[0]
+        .seed_protection;
+    const prf = await service.finishRegistration(body(await challenge(), 'prf-passkey'));
+    const explicit = await service.finishRegistration(body(await challenge(), 'prf-explicit'), undefined, 'prf');
+    const password = await service.finishRegistration(body(await challenge(), 'no-prf-passkey'), undefined, 'password');
+    expect(await protection(prf.accountId)).toBe('prf');
+    expect(await protection(explicit.accountId)).toBe('prf');
+    expect(await protection(password.accountId)).toBe('password');
+    // The column takes nothing else.
+    await expect(
+      source.query(`UPDATE "wallet_account" SET "seed_protection" = 'pin' WHERE "id" = $1`, [prf.accountId]),
+    ).rejects.toThrow(/CHK_wallet_account_seed_protection/);
+  });
 });

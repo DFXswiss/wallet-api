@@ -311,6 +311,40 @@ describe('portfolio routes over HTTP', () => {
     expect((await get('?currency=chf', A)).body.pricesStale).toBe(true);
   });
 
+  it('takes the age of a price series from its newest point, not from the old points it keeps', async () => {
+    await prices();
+    await wallet(A, 'a1', 100_000_000);
+    await job(Date.now());
+    // The series is kept: its old point keeps the write time of its own step, the newest point is current.
+    await source.query(`UPDATE "price_point" SET "synced_at" = now() - interval '400 days'`);
+    await source.query(
+      `INSERT INTO "price_point" VALUES ('btc', 'chf', '1w', now() - interval '1 minute', 50000,
+         now() - interval '5 seconds')`,
+    );
+    const fresh = (await get('/history?currency=chf&period=1w', A)).body;
+    expect(fresh.pricesStale).toBe(false);
+    expect(Date.now() - new Date(fresh.pricesSyncedAt).getTime()).toBeLessThan(60_000);
+
+    // The newest point is old: the series is stale, with the age of that point. Neither a fresher write time of an
+    // older point of the series nor a fresh point of another series (of the currency, or of the period in another
+    // currency) makes it current.
+    await source.query(
+      `UPDATE "price_point" SET "synced_at" = now() - interval '1 hour'
+       WHERE "currency" = 'chf' AND "resolution" = '1w' AND "time" > now() - interval '1 day'`,
+    );
+    await source.query(
+      `UPDATE "price_point" SET "synced_at" = now()
+       WHERE "currency" = 'chf' AND "resolution" = '1w' AND "time" < now() - interval '1 day'`,
+    );
+    await source.query(
+      `INSERT INTO "price_point" VALUES ('btc', 'chf', '1d', now() - interval '30 seconds', 50000, now()),
+         ('btc', 'eur', '1w', now() - interval '20 seconds', 50000, now())`,
+    );
+    const old = (await get('/history?currency=chf&period=1w', A)).body;
+    expect(old.pricesStale).toBe(true);
+    expect(Date.now() - new Date(old.pricesSyncedAt).getTime()).toBeGreaterThan(3_000_000);
+  });
+
   it('answers the last confirmation of a chain tip that is behind as syncedAt, not the computation', async () => {
     await prices();
     await wallet(A, 'a1', 100_000_000);

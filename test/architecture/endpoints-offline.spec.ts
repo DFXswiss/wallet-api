@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import { HDKey } from '@scure/bip32';
 import { Test } from '@nestjs/testing';
@@ -5,6 +6,7 @@ import { DataSource } from 'typeorm';
 import { MAINNET_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import { FINAL_SEQUENCE, buildUnsignedPayment } from '../../src/bitcoin/psbt-builder';
 import { WalletFamilies } from '../../src/config/wallet-families';
+import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { p2wpkh } from '../bitcoin-fixtures';
 import {
   CHANGE,
@@ -18,7 +20,14 @@ import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { signSparkMessage } from '../spark-identity-proof.fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
-import { WalletFeatures } from '../../src/config/wallet-features';
+import {
+  cosign,
+  cosigners,
+  previousTransactionTo,
+  ultraAccountKey,
+  ultraAddress,
+  ultraDescriptor,
+} from '../ultra.fixtures';
 import { allFeaturesOn } from '../wallet-features.fixtures';
 import { KNOWN_ENDPOINT_VIOLATIONS } from './known-violations';
 import { NetworkGuard } from './network-guard';
@@ -50,6 +59,8 @@ import { TestAuthenticator } from './test-authenticator';
  */
 
 const ACCOUNT_ID = '00000000-0000-4000-8000-0000000000a1';
+/** The test account's DFX Ultra account (stored before the cases run). */
+const ULTRA_ID = '00000000-0000-4000-8000-0000000007a1';
 
 // Spark rows the cases below act on, stored directly in the database before the cases run.
 const SPARK_IDENTITY = (decodeSparkAddress(VALID_SPARK_ADDRESS) as { identityPublicKey: string }).identityPublicKey;
@@ -79,6 +90,8 @@ const UPSTREAMS = {
   WALLET_PRICE_PROXY_ORIGIN: 'http://10.206.0.30:8080',
   WALLET_PRICE_HISTORY_URL:
     'https://prices.example/api/v3/coins/bitcoin/market_chart?vs_currency={currency}&days={days}',
+  // The sync service's public key, so linking a DFX account runs its whole logic (seal, store) offline.
+  WALLET_DFX_CREDENTIAL_PUBLIC_KEY: generateKeyPairSync('x25519').publicKey.export({ format: 'jwk' }).x as string,
 };
 
 type Case = {
@@ -89,10 +102,11 @@ type Case = {
   method: 'GET' | 'POST' | 'PUT' | 'DELETE';
   path: string;
   /**
-   * Session of the test account (`true`), of the account whose passkey the revoke cases revoke, or a session of the
-   * test account of its own that the sign-out case ends.
+   * Session of the test account (`true`), of the account whose passkey the revoke cases revoke, a session of the
+   * test account of its own that the sign-out case ends, or of the account whose passkey signs the step-up of a
+   * password change.
    */
-  session?: boolean | 'revoker' | 'signOut';
+  session?: boolean | 'revoker' | 'signOut' | 'stepUp';
   /** The body, or a function that builds it right before the request (a passkey ceremony needs a fresh challenge). */
   json?: unknown | (() => Promise<unknown>);
   text?: string;
@@ -100,6 +114,8 @@ type Case = {
   status: number;
   /** The `code` of the error body, for a case whose endpoint answers with an error. */
   code?: string;
+  /** A feature of `walletFeatures` switched off for this case only (the test switches every feature on). */
+  featureOff?: WalletFeature;
 };
 
 type Context = {
@@ -107,12 +123,22 @@ type Context = {
   registerBody: () => Promise<unknown>;
   authenticateBody: () => Promise<unknown>;
   revokeBody: (confirmLast: boolean) => Promise<unknown>;
+  passwordChangeBody: () => Promise<unknown>;
   sparkSessionBody: () => Promise<unknown>;
+  /** The body of combine (two PSBTs, each signed by one key) or submit (one PSBT with both signatures). */
+  ultraBody: (route: 'combine' | 'submit') => Promise<unknown>;
+  /**
+   * The body of the Ultra prepare, after the payment the submit case queued was broadcast: no broadcaster runs here,
+   * and a queued payment of the account refuses every further prepare (409 `PaymentUnresolved`).
+   */
+  ultraPrepareBody: () => Promise<unknown>;
 };
 
 function cases(context: Context): Case[] {
   const bitcoin = '/v1/wallet/bitcoin/BitcoinRegtest';
   const bitcoinRoute = '/v1/wallet/bitcoin/:blockchain';
+  const ultra = '/v1/wallet/ultra/BitcoinRegtest';
+  const ultraRoute = '/v1/wallet/ultra/:blockchain';
   return [
     { route: 'GET /v1/wallet/health', label: 'health', status: 200, method: 'GET', path: '/v1/wallet/health' },
     { route: 'GET /v1/wallet/config', label: 'wallet families', status: 200, method: 'GET', path: '/v1/wallet/config' },
@@ -276,6 +302,26 @@ function cases(context: Context): Case[] {
     },
     {
       route: `POST ${bitcoinRoute}/prepare`,
+      label: 'prepare a payment for a hardware wallet',
+      // The feature switch reaches the Nest-wired service: with hardwareWallets on, the derivation logic ran and found
+      // none for the passkey addresses (a lost WalletFeatures injection would answer 403 WalletFeatureDisabled).
+      // Refused before anything is stored, so the next case still finds the coins.
+      status: 422,
+      code: 'DerivationUnknown',
+      method: 'POST',
+      path: `${bitcoin}/prepare`,
+      session: true,
+      json: {
+        addresses: [RECEIVE, CHANGE],
+        changeAddress: CHANGE,
+        destination: DESTINATION,
+        amount: '40000',
+        feeRateSatPerVb: 2,
+        bip32Derivation: true,
+      },
+    },
+    {
+      route: `POST ${bitcoinRoute}/prepare`,
       label: 'prepare a payment',
       status: 201,
       method: 'POST',
@@ -318,6 +364,67 @@ function cases(context: Context): Case[] {
       session: true,
       json: { addresses: [RECEIVE, CHANGE], currency: 'chf', period: '1w' },
     },
+
+    // DFX Ultra 2-of-3 account: the descriptor of the test keys, then a payment from the output stored for it,
+    // signed by two of the keys in the test, combined and queued.
+    {
+      route: `POST ${ultraRoute}/descriptor`,
+      label: 'register an Ultra descriptor',
+      status: 201,
+      method: 'POST',
+      path: `${ultra}/descriptor`,
+      session: true,
+      json: { descriptor: ultraDescriptor() },
+    },
+    {
+      route: `POST ${ultraRoute}/account`,
+      label: 'Ultra account view',
+      status: 200,
+      method: 'POST',
+      path: `${ultra}/account`,
+      session: true,
+      json: { id: ULTRA_ID },
+    },
+    {
+      route: `POST ${ultraRoute}/prepare`,
+      label: 'prepare an Ultra payment',
+      status: 201,
+      method: 'POST',
+      path: `${ultra}/prepare`,
+      session: true,
+      json: () => context.ultraPrepareBody(),
+    },
+    {
+      route: `POST ${ultraRoute}/combine`,
+      label: 'combine Ultra signatures',
+      status: 200,
+      method: 'POST',
+      path: `${ultra}/combine`,
+      session: true,
+      json: () => context.ultraBody('combine'),
+    },
+    {
+      route: `POST ${ultraRoute}/submit`,
+      label: 'submit an Ultra payment',
+      // Queued in the outbox; the broadcaster of the sync service does not run here.
+      status: 202,
+      method: 'POST',
+      path: `${ultra}/submit`,
+      session: true,
+      json: () => context.ultraBody('submit'),
+    },
+    // The same routes with the `ultra` feature switched off (stg and prd): refused before the session and the body.
+    ...(['descriptor', 'account', 'prepare', 'combine', 'submit'] as const).map((name): Case => ({
+      route: `POST ${ultraRoute}/${name}`,
+      label: `${name} while the ultra feature is off`,
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'POST',
+      path: `${ultra}/${name}`,
+      session: true,
+      json: {},
+      featureOff: 'ultra',
+    })),
 
     // Prices.
     {
@@ -495,7 +602,7 @@ function cases(context: Context): Case[] {
       session: true,
       json: {
         id: '00000000-0000-4000-8000-00000000a001',
-        payload: { v: 1, alg: 'A256GCM', nonce: 'AAAAAAAAAAAAAAAA', ciphertext: 'A'.repeat(64) },
+        payload: { v: 1, alg: 'A256GCM', nonce: 'AAAAAAAAAAAAAAAA', ciphertext: 'Q'.repeat(64) },
         slots: [
           {
             v: 1,
@@ -503,7 +610,7 @@ function cases(context: Context): Case[] {
             kind: 'passkey-prf',
             credentialId: 'bm90LW1pbmU',
             nonce: 'AAAAAAAAAAAAAAAA',
-            wrappedKey: 'A'.repeat(64),
+            wrappedKey: 'Q'.repeat(64),
           },
         ],
       },
@@ -522,7 +629,7 @@ function cases(context: Context): Case[] {
         kind: 'passkey-prf',
         credentialId: 'bm90LW1pbmU',
         nonce: 'AAAAAAAAAAAAAAAA',
-        wrappedKey: 'A'.repeat(64),
+        wrappedKey: 'Q'.repeat(64),
       },
     },
     {
@@ -542,6 +649,114 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: '/v1/wallet/imported-seeds/00000000-0000-4000-8000-00000000a001/slots/00000000-0000-4000-8000-00000000b001/delete',
       session: true,
+    },
+
+    // The DFX account link and the merged history (feature dfxHistory, switched on here): the database of this service only;
+    // the sync service reads the DFX API.
+    {
+      route: 'GET /v1/wallet/dfx-link',
+      label: 'DFX link state',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/dfx-link',
+      session: true,
+    },
+    {
+      route: 'PUT /v1/wallet/dfx-link',
+      label: 'link a DFX account',
+      status: 200,
+      method: 'PUT',
+      path: '/v1/wallet/dfx-link',
+      session: true,
+      json: { credential: `dfxh_${'A'.repeat(43)}` },
+    },
+    {
+      route: 'POST /v1/wallet/dfx-link/delete',
+      label: 'unlink the DFX account',
+      status: 204,
+      method: 'POST',
+      path: '/v1/wallet/dfx-link/delete',
+      session: true,
+    },
+    {
+      route: 'GET /v1/wallet/history',
+      label: 'merged history',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/history?limit=10',
+      session: true,
+    },
+    {
+      route: 'GET /v1/wallet/history/:id',
+      label: 'history entry',
+      status: 404,
+      code: 'HistoryEntryNotFound',
+      method: 'GET',
+      path: '/v1/wallet/history/d-T1',
+      session: true,
+    },
+
+    // The wallet seed of a password account (feature passwordWallet, switched on for this test): the database of this
+    // service only. The test account is inserted without seedProtection, so it is a prf account.
+    {
+      route: 'GET /v1/wallet/seed',
+      label: 'wallet seed',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/seed',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/seed',
+      label: 'store the wallet seed',
+      status: 409,
+      code: 'SeedProtectionMismatch',
+      method: 'POST',
+      path: '/v1/wallet/seed',
+      session: true,
+      json: {
+        id: '00000000-0000-4000-8000-00000000d001',
+        payload: { v: 1, alg: 'A256GCM', nonce: 'AAAAAAAAAAAAAAAA', ciphertext: 'Q'.repeat(64) },
+        slots: [
+          {
+            v: 1,
+            id: '00000000-0000-4000-8000-00000000e001',
+            kind: 'passphrase',
+            kdf: {
+              name: 'argon2id',
+              version: 19,
+              memoryKiB: 65536,
+              iterations: 3,
+              parallelism: 1,
+              salt: 'A'.repeat(22),
+            },
+            nonce: 'AAAAAAAAAAAAAAAA',
+            wrappedKey: 'Q'.repeat(64),
+          },
+        ],
+      },
+    },
+    {
+      // The account of a software passkey: the begin stores a step-up challenge for it.
+      route: 'POST /v1/wallet/seed/password/begin',
+      label: 'step-up of a password change',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/seed/password/begin',
+      session: 'stepUp',
+      json: {},
+    },
+    {
+      // A valid step-up assertion of that passkey: the change uses it up and reaches the replacement of the slots,
+      // which the account (no secret with a passphrase slot) refuses.
+      route: 'POST /v1/wallet/seed/password',
+      label: 'change the wallet password',
+      status: 409,
+      code: 'PassphraseSlotsMismatch',
+      method: 'POST',
+      path: '/v1/wallet/seed/password',
+      session: 'stepUp',
+      json: () => context.passwordChangeBody(),
     },
 
     // ENS (evm family).
@@ -607,10 +822,13 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
   let token: string;
   let revokerToken: string;
   let signOutToken: string;
+  let stepUpToken: string;
   let submitBody: unknown;
-  // Two software passkeys: one signs the authenticate case, the other belongs to the account the revoke cases revoke.
+  // Three software passkeys: one signs the authenticate case, one belongs to the account the revoke cases revoke, and
+  // one signs the step-up of the password change (the revoke cases revoke the second one).
   const signer = new TestAuthenticator('localhost', 'http://localhost:3000');
   const revoked = new TestAuthenticator('localhost', 'http://localhost:3000');
+  const stepper = new TestAuthenticator('localhost', 'http://localhost:3000');
   const context = (): Context => ({
     submitBody: () => submitBody,
     registerBody: async () => {
@@ -629,6 +847,34 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       const begin = await post('/v1/wallet/revoke/begin', {}, revokerToken);
       return { challengeId: begin.challengeId, response: revoked.authenticate(begin.challenge), confirmLast };
     },
+    // A fresh step-up of the passkey of the account, and one new passphrase slot for a secret the account does not have.
+    passwordChangeBody: async () => {
+      const begin = await post('/v1/wallet/seed/password/begin', {}, stepUpToken);
+      return {
+        challengeId: begin.challengeId,
+        response: stepper.authenticate(begin.challenge),
+        slots: [
+          {
+            secretId: '00000000-0000-4000-8000-00000000d001',
+            slot: {
+              v: 1,
+              id: '00000000-0000-4000-8000-00000000e002',
+              kind: 'passphrase',
+              kdf: {
+                name: 'argon2id',
+                version: 19,
+                memoryKiB: 65536,
+                iterations: 3,
+                parallelism: 1,
+                salt: 'A'.repeat(22),
+              },
+              nonce: 'AAAAAAAAAAAAAAAA',
+              wrappedKey: 'Q'.repeat(64),
+            },
+          },
+        ],
+      };
+    },
     // The stored Spark address is the key of the secret 1 (VALID_SPARK_ADDRESS); the device proves it holds it.
     sparkSessionBody: async () => {
       const issued = await post(
@@ -642,6 +888,28 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         challenge: issued.challenge,
         signature: signSparkMessage(1n, issued.message),
       };
+    },
+    // The payment the prepare case stored; two of the test keys sign it, as two devices would.
+    ultraBody: async (route) => {
+      const [prepared] = await app.get(DataSource).query(
+        `SELECT "id", "psbt" FROM "bitcoin_prepared_payment" WHERE "multisig_descriptor_id" = $1
+           ORDER BY "created_at" DESC LIMIT 1`,
+        [ULTRA_ID],
+      );
+      const [a, b] = cosigners();
+      return route === 'combine'
+        ? { preparedId: prepared.id, psbts: [cosign(prepared.psbt, a), cosign(prepared.psbt, b)] }
+        : { preparedId: prepared.id, psbt: cosign(cosign(prepared.psbt, a), b) };
+    },
+    // What the broadcaster of the sync service writes once the node took the queued payment.
+    ultraPrepareBody: async () => {
+      await app
+        .get(DataSource)
+        .query(
+          `UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast' WHERE "wallet_account_id" = $1 AND "status" = 'queued'`,
+          [ACCOUNT_ID],
+        );
+      return { id: ULTRA_ID, destination: DESTINATION, amount: '40000', feeRate: 2 };
     },
   });
 
@@ -691,11 +959,13 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     token = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     signOutToken = await app.get(SessionService).issue(ACCOUNT_ID, dataSource.manager);
     await storeSyncedChain(dataSource);
+    await storeUltraAccount(dataSource);
     submitBody = await storeSignedPayment(dataSource);
     await storeSparkRows(dataSource);
     await storeReceiptTransaction(dataSource);
     await registerPasskey(signer);
     revokerToken = await registerPasskey(revoked);
+    stepUpToken = await registerPasskey(stepper);
     guard.take();
   }, 60_000);
 
@@ -722,7 +992,18 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       const entry = cases(context()).find((item) => `${item.route} (${item.label})` === name) as Case;
       const json = typeof entry.json === 'function' ? await (entry.json as () => Promise<unknown>)() : entry.json;
       guard.take();
-      const { status, code } = await call(entry, json);
+      const features = app.get(WalletFeatures);
+      const off = entry.featureOff;
+      const switchedOff = off
+        ? jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== off)
+        : undefined;
+      let answer: { status: number; code?: string };
+      try {
+        answer = await call(entry, json);
+      } finally {
+        switchedOff?.mockRestore();
+      }
+      const { status, code } = answer;
       // Work the request started without awaiting it counts as well.
       await new Promise((resolve) => setTimeout(resolve, 50));
       const attempts = guard.take();
@@ -755,7 +1036,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     const headers: Record<string, string> = {};
     let body: string | undefined;
     if (entry.session) {
-      const sessions = { revoker: revokerToken, signOut: signOutToken };
+      const sessions = { revoker: revokerToken, signOut: signOutToken, stepUp: stepUpToken };
       headers.authorization = `Bearer ${entry.session === true ? token : sessions[entry.session]}`;
     }
     if (json !== undefined) {
@@ -905,6 +1186,39 @@ async function storeSyncedChain(dataSource: DataSource): Promise<void> {
       utxo.value,
       Buffer.from(decodeWalletAddress(network, RECEIVE).script).toString('hex'),
     ],
+  );
+}
+
+/**
+ * Stores what the sync service would have synced for the test account's DFX Ultra account on BitcoinRegtest: its
+ * descriptor scanned, its first receive and change address synced, one confirmed 100,000-sat output of the receive
+ * address and its previous transaction. The Ultra prepare case thereby runs its whole path.
+ */
+async function storeUltraAccount(dataSource: DataSource): Promise<void> {
+  await dataSource.query(
+    `INSERT INTO btc_wallet_descriptor (id, blockchain, wallet_account_id, descriptor, account_key, scanned_at)
+     VALUES ($1, 'BitcoinRegtest', $2, $3, $4, now())`,
+    [ULTRA_ID, ACCOUNT_ID, ultraDescriptor(), ultraAccountKey(ultraDescriptor())],
+  );
+  for (const chain of [0, 1] as const) {
+    await dataSource.query(
+      `INSERT INTO btc_watched_address (blockchain, address, wallet_account_id, descriptor_id, chain, derivation_index,
+         status, synced_at, synced_tip_height)
+       VALUES ('BitcoinRegtest', $1, $2, $3, $4, 0, 'synced', now(), 200)`,
+      [ultraAddress(chain, 0).address, ACCOUNT_ID, ULTRA_ID, chain],
+    );
+  }
+  const receive = ultraAddress(0, 0);
+  const previous = previousTransactionTo(receive.script, 100_000, 0x55);
+  await dataSource.query(
+    `INSERT INTO btc_transaction (blockchain, txid, raw_hex, block_height, vsize, status, synced_at)
+     VALUES ('BitcoinRegtest', $1, $2, 100, $3, 'confirmed', now())`,
+    [previous.txid, previous.hex, previous.hex.length / 2],
+  );
+  await dataSource.query(
+    `INSERT INTO btc_utxo (blockchain, txid, vout, address, value, script, block_height, synced_at)
+     VALUES ('BitcoinRegtest', $1, 0, $2, 100000, $3, 100, now())`,
+    [previous.txid, receive.address, receive.script.toString('hex')],
   );
 }
 
