@@ -3,8 +3,9 @@ import type { ReceiptTextKey } from './receipt-texts';
 
 /**
  * The document model of a receipt, independent of the kind of transaction (a chain transaction of the wallet, or a
- * business transaction of DFX: a buy, sell, swap, fiat deposit, or referral reward). A builder of one kind fills it from rows of the database of wallet-api;
- * `renderReceiptPdf` (receipt-pdf.ts) turns it into a PDF in one of the receipt languages. The model holds no
+ * business transaction of DFX: a buy, sell, swap, fiat deposit, or referral reward). A builder of one kind fills it
+ * from rows of the database of wallet-api; `renderReceiptPdf` (receipt-pdf.ts) turns it into a PDF in one of the
+ * receipt languages. The model holds no
  * translated text: labels are keys of the text catalog (receipt-texts.ts, one entry per language), and verbatim values
  * (ids, addresses, hashes) are `text` values that are printed as they are. Numbers are formatted by the renderer for
  * the language, and fiat values are computed by the renderer from the amounts and the rate of their asset in the
