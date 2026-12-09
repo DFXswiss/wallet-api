@@ -8,25 +8,6 @@ import type { FiatBalancesAnswer, FiatMovement } from './dfx-fiat-parsers';
  */
 export type DueFiatAccount = { walletAccountId: string; credential: Buffer; keyId: string };
 
-const FOREIGN_KEY_VIOLATION = '23503';
-
-/** The foreign keys from the `fiat_*` tables to `dfx_link` (migration FiatBalance1799100000000). */
-const LINK_FOREIGN_KEYS: ReadonlySet<string> = new Set([
-  'FK_fiat_sync_state_dfx_link',
-  'FK_fiat_balance_dfx_link',
-  'FK_fiat_balance_movement_dfx_link',
-]);
-
-/** True for the error of a row whose link row was deleted (with its wallet account) while it was written. */
-export function isLinkGone(error: unknown): boolean {
-  const failure = error as { code?: unknown; constraint?: unknown } | null;
-  return (
-    failure?.code === FOREIGN_KEY_VIOLATION &&
-    typeof failure.constraint === 'string' &&
-    LINK_FOREIGN_KEYS.has(failure.constraint)
-  );
-}
-
 /**
  * The reads and writes of the fiat balance job: it reads `dfx_link` (written by wallet-api and the DFX link job), and
  * writes `fiat_sync_state`, `fiat_balance`, and `fiat_balance_movement`, which wallet-api only reads. Like the DFX link
@@ -152,31 +133,26 @@ export class DfxFiatStore {
    * Records a failed sync of an account: the attempt and its short code; the last synced rows stay. Like `save`, it
    * first locks the link while it is still `active` with the credential that was read, so an end of the link either
    * waits and then deletes this row, or has ended it already and nothing is recorded. Records nothing when the link is
-   * no longer `active` with that credential, also when its row is deleted while this is written.
+   * no longer `active` with that credential, also when its row was deleted (with its wallet account) meanwhile; while
+   * the lock is held the row cannot be deleted, so the foreign key of the write always holds.
    */
   async recordFailure(account: DueFiatAccount, code: string, at: Date): Promise<void> {
-    try {
-      await this.db.transaction(async (tx) => {
-        const link = await tx.query(
-          `SELECT 1 FROM "dfx_link" WHERE "wallet_account_id" = $1 AND "state" = 'active' AND "credential" = $2
-           FOR UPDATE`,
-          [account.walletAccountId, account.credential],
-        );
-        if (link.length === 0) {
-          return;
-        }
-        await tx.query(
-          `INSERT INTO "fiat_sync_state" ("wallet_account_id", "synced_at", "attempted_at", "error")
-           VALUES ($1, NULL, $2, $3)
-           ON CONFLICT ("wallet_account_id") DO UPDATE SET "attempted_at" = EXCLUDED."attempted_at",
-             "error" = EXCLUDED."error"`,
-          [account.walletAccountId, at, code],
-        );
-      });
-    } catch (error) {
-      if (!isLinkGone(error)) {
-        throw error;
+    await this.db.transaction(async (tx) => {
+      const link = await tx.query(
+        `SELECT 1 FROM "dfx_link" WHERE "wallet_account_id" = $1 AND "state" = 'active' AND "credential" = $2
+         FOR UPDATE`,
+        [account.walletAccountId, account.credential],
+      );
+      if (link.length === 0) {
+        return;
       }
-    }
+      await tx.query(
+        `INSERT INTO "fiat_sync_state" ("wallet_account_id", "synced_at", "attempted_at", "error")
+         VALUES ($1, NULL, $2, $3)
+         ON CONFLICT ("wallet_account_id") DO UPDATE SET "attempted_at" = EXCLUDED."attempted_at",
+           "error" = EXCLUDED."error"`,
+        [account.walletAccountId, at, code],
+      );
+    });
   }
 }

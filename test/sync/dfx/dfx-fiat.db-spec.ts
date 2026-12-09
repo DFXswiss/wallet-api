@@ -365,7 +365,11 @@ describe('fiat balances in the database', () => {
   // the link, then finds it no longer active with the credential it read; nothing is recorded and nothing fails.
   it.each([
     ['deleted (with its wallet account)', `DELETE FROM "dfx_link" WHERE "wallet_account_id" = $1`],
-    ['ended (revoked)', `UPDATE "dfx_link" SET "state" = 'revoked' WHERE "wallet_account_id" = $1`],
+    [
+      'ended (revoked, as DfxStore.end does)',
+      `UPDATE "dfx_link" SET "state" = 'revoked', "credential" = NULL, "key_id" = NULL, "updated_at" = now()
+       WHERE "wallet_account_id" = $1`,
+    ],
   ])('records no failure for a link %s while it is written', async (_name, change) => {
     const b = await dueAccount(new DfxFiatStore(db), B);
     const other = source.createQueryRunner();
@@ -398,7 +402,7 @@ describe('fiat balances in the database', () => {
     ).toEqual([{ n: 0 }]);
   });
 
-  it('passes on every other database error of a sync or a failure', async () => {
+  it('passes on every database error of a sync or a failure', async () => {
     const boom = Object.assign(new Error('connection lost'), { code: '08006' });
     const otherKey = Object.assign(new Error('other key'), { code: '23503', constraint: 'FK_other' });
     const account: DueFiatAccount = { walletAccountId: A, credential: Buffer.from('sealed'), keyId: box.keyId };
