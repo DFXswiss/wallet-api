@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { parse } from 'yaml';
 
-// The release secrets (Docker Hub, dispatch) and any identity token a job may request are protected by
+// The release secrets (Docker Hub, dispatch) and the identity token of the image publish endpoint are protected by
 // GitHub environments, not by the branch check inside a workflow file that a branch can edit
 // (docs/release-image.md, "GitHub settings of the release workflows").
 //
@@ -133,6 +133,7 @@ function environmentOf(job: Job): string | undefined {
   return typeof name === 'string' && knownEnvironments.includes(name) ? name : undefined;
 }
 
+// Every job that reads a secret runs in an environment; there is no exemption.
 function unprotectedJobs(file: string, text: string): string[] {
   return jobsOf(text)
     .filter((job) => usesSecrets(job) && !environmentOf(job))
@@ -449,5 +450,38 @@ describe('release workflows', () => {
     expect(first.name).toBe('Check publish branch');
     expect(first.env).toEqual({ REF: '${{ github.ref }}' });
     expect(first.run).toContain(`if [ "\${REF}" != "refs/heads/${branch}" ]; then`);
+  });
+
+  // The release path develop -> staging -> main (CONTRIBUTING.md, "Branch flow and deployments").
+  it('opens the release pull requests develop -> staging and staging -> main', () => {
+    const workflow = parseWorkflow(readWorkflow('auto-release-pr.yaml'));
+    expect((workflow.on as Mapping).push).toEqual({ branches: ['develop', 'staging'] });
+    const [job] = jobsOf(readWorkflow('auto-release-pr.yaml'));
+    const create = (job.body.steps as Mapping[]).find((step) => step.name === 'Create draft release PRs when needed');
+    expect((create?.env as Mapping).PAIRS).toBe('develop:staging staging:main');
+  });
+
+  it('gates pull requests into staging and main by their source branch and author', () => {
+    for (const file of ['release-source-branch.yml', 'release-pr-author.yml']) {
+      const on = parseWorkflow(readWorkflow(file)).on as Mapping;
+      expect({ file, branches: (on.pull_request as Mapping).branches }).toEqual({
+        file,
+        branches: ['staging', 'main'],
+      });
+    }
+    const status = readWorkflow('release-pr-status.yml');
+    expect((parseWorkflow(status).on as Mapping).workflow_run).toEqual({
+      workflows: ['Release PR author', 'Release source branch', 'a38 pr event'],
+      types: ['completed'],
+    });
+    expect(status).toContain('for pair in staging:develop main:staging; do');
+    expect(status).toContain('"Release source branch"');
+    expect(status).toContain('"Release PR from the bot"');
+    expect(status).toContain('compare/main...${sha}');
+    expect(status).toContain('compare/develop...${sha}');
+    expect(status).not.toMatch(/actions\/checkout/);
+    for (const removed of ['staging-from-main.yml', 'main-from-develop.yml', 'main-pr-status.yml']) {
+      expect(workflowFiles()).not.toContain(removed);
+    }
   });
 });
