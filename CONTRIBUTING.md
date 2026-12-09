@@ -63,8 +63,9 @@ wrapped key. The one file that decrypts is the sync service's box of the DFX his
 the sync service's own key, reads no table, and cannot open a stored seed, whose keys never reach the service; the same
 test fails for any other file that decrypts and for a change of this file that reads a table. The seal of that
 credential in wallet-api, `src/dfx-history/credential-seal.ts`, only encrypts; it derives the key with HKDF-SHA-256 from
-the X25519 shared secret of a fresh key pair, never from a password, and the box uses that step. The test allows HKDF in
-the seal only and checks that neither file decrypts more than the box does or uses a password key derivation.
+the X25519 shared secret of a fresh key pair, never from a password, and the box uses that step. The test applies the
+whole forbidden list to both files: the seal may contain exactly that one HKDF call and nothing else of it, the box only
+the AES-GCM deciphering of the credential (no HKDF, no WebCrypto key derivation, no password key derivation).
 
 The repository starts with `main` only. The `ensure-branches.yml` workflow creates `develop` when that ref is absent.
 The `staging-from-main.yml` workflow owns `staging`, and nothing else does: it creates `staging` when absent,
