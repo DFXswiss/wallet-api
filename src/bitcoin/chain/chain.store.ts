@@ -56,13 +56,24 @@ export type DescriptorRegistration = {
 };
 
 /**
- * One wallet of a wallet account: the passkey wallet (`importId` null) or an imported seed (M-03 part B), optionally
- * narrowed to the descriptor of one script type.
+ * One wallet of a wallet account: the passkey wallet (`importId` null), an imported seed (M-03 part B), or a wallet of
+ * `account_wallet` (README, "Wallets": private key, extended public key, addresses; it answers from its fixed
+ * addresses), optionally narrowed to the descriptor or the addresses of one script type.
  */
 export type WalletSelector = { importId: string | null; scriptType?: DescriptorScriptType };
 
 /** The passkey wallet: the descriptors without an imported seed. */
 export const PASSKEY_WALLET: WalletSelector = Object.freeze({ importId: null });
+
+/**
+ * SQL: `address` (an SQL expression) is a fixed address of a wallet of the account `$2` on the blockchain `$1`
+ * (`account_wallet_address`, README "Wallets"). The account's request of such an address is kept while the wallet holds
+ * it: it never expires, never starts again, and never counts as fresh, like the address of a descriptor. The
+ * subquery's alias (`own_fixed`) is used nowhere else.
+ */
+const ownWalletAddress = (address: string) => `EXISTS (
+  SELECT 1 FROM "account_wallet_address" own_fixed
+  WHERE own_fixed."blockchain" = $1 AND own_fixed."wallet_account_id" = $2 AND own_fixed."address" = ${address})`;
 
 /**
  * The LIKE pattern of the DFX Ultra descriptors (`wsh(sortedmulti(2,...))`, `src/bitcoin/ultra/`). They are wallets of
@@ -152,9 +163,12 @@ export async function requestWatchedAddresses(
 ): Promise<RequestedAddress[] | undefined> {
   const sorted = [...addresses].sort();
   await runner.query(LOCK_ACCOUNT_REQUESTS, [blockchain, walletAccountId]);
-  /** SQL: `r` is a current request of the account; `days` names the parameter of the window. */
+  /**
+   * SQL: `r` is a current request of the account (`days` names the parameter of the window), or the kept request of a
+   * fixed address of one of its wallets ({@link ownWalletAddress}).
+   */
   const current = (days: string) => `r."blockchain" = $1 AND r."wallet_account_id" = $2
-    AND r."last_requested_at" > now() - make_interval(days => ${days}::int)`;
+    AND (r."last_requested_at" > now() - make_interval(days => ${days}::int) OR ${ownWalletAddress('r."address"')})`;
   const fresh: { address: string }[] = await runner.query(
     `SELECT a."address" FROM unnest($3::text[]) AS a("address")
      WHERE NOT ${ownDescriptorAddress('a."address"')}
@@ -207,7 +221,8 @@ export async function requestWatchedAddresses(
      WHERE NOT ${ownDescriptorAddress('a."address"')}
      ORDER BY a."address"
      ON CONFLICT ("blockchain", "wallet_account_id", "address") DO UPDATE SET "last_requested_at" = now(),
-       "first_requested_at" = CASE WHEN ${requestExpired('r', '$4', '$5')} THEN now() ELSE r."first_requested_at" END`,
+       "first_requested_at" = CASE WHEN ${requestExpired('r', '$4', '$5')} AND NOT ${ownWalletAddress('r."address"')}
+         THEN now() ELSE r."first_requested_at" END`,
     [blockchain, walletAccountId, sorted, REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS],
   );
   const rows: { address: string; status: AddressRow['status']; visible: boolean }[] = await runner.query(
@@ -344,6 +359,39 @@ export class ChainStore {
     return number(row.count);
   }
 
+  /** Runs `work` in one transaction of the DataSource. */
+  inTransaction<T>(work: (runner: Queryable) => Promise<T>): Promise<T> {
+    return this.dataSource().transaction((manager) => work(manager));
+  }
+
+  /**
+   * The fixed addresses of the selected wallet of the blockchain when it is a wallet of `account_wallet` of the account
+   * (an address, private-key, or `xpub` wallet, README "Wallets"), the derived ones of an `xpub` wallet in derivation
+   * order, narrowed to one script type when the selector names one; an address of a private-key wallet that an own
+   * descriptor of the account derives belongs to that descriptor's wallet, as it spends there, and is left out;
+   * `undefined` for every other wallet (an imported
+   * seed, or an id that is no wallet of the account), whose addresses come from descriptors.
+   */
+  async fixedAddresses(
+    blockchain: string,
+    walletAccountId: string,
+    wallet: WalletSelector & { importId: string },
+  ): Promise<string[] | undefined> {
+    const rows: { address: string | null }[] = await this.db.query(
+      `SELECT f."address" FROM "account_wallet" aw
+       LEFT JOIN "account_wallet_address" f
+         ON f."wallet_id" = aw."id" AND f."blockchain" = $1 AND ($4::text IS NULL OR f."script_type" = $4::text)
+           AND NOT (aw."kind" = 'private-key' AND EXISTS (
+             SELECT 1 FROM "btc_watched_address" ow JOIN "btc_wallet_descriptor" od ON od."id" = ow."descriptor_id"
+             WHERE ow."blockchain" = f."blockchain" AND ow."address" = f."address"
+               AND od."wallet_account_id" = aw."wallet_account_id"))
+       WHERE aw."id" = $3::uuid AND aw."wallet_account_id" = $2
+       ORDER BY f."chain" NULLS FIRST, f."derivation_index", f."address"`,
+      [blockchain, walletAccountId, wallet.importId, wallet.scriptType ?? null],
+    );
+    return rows.length === 0 ? undefined : rows.flatMap((row) => (row.address === null ? [] : [row.address]));
+  }
+
   async addresses(blockchain: string, addresses: readonly string[]): Promise<AddressRow[]> {
     const rows = await this.db.query(
       `SELECT w."address", w."status", w."confirmed_balance", w."unconfirmed_balance",
@@ -443,7 +491,9 @@ export class ChainStore {
    * whose it is); the database keeps one row per blockchain and account key. A new one is inserted only while the
    * account has fewer than `max` descriptors of the blockchain, else the answer is `undefined`. The lookup, the count,
    * and the insert run under a lock of the account key and then of the account, so parallel registrations can neither
-   * store one key twice nor pass the limit together.
+   * store one key twice nor pass the limit together. A key the account watches as an `xpub` wallet of the blockchain
+   * (README, "Wallets") answers `watched-in-account`: its coins would be in two wallets of the account (the `xpub`
+   * wallet takes the same lock of the account).
    */
   async registerDescriptor(
     blockchain: string,
@@ -453,11 +503,18 @@ export class ChainStore {
     max: number,
     importId: string | null,
     scriptType: DescriptorScriptType,
-  ): Promise<DescriptorRegistration | 'import-not-found' | 'type-registered' | undefined> {
+  ): Promise<DescriptorRegistration | 'import-not-found' | 'type-registered' | 'watched-in-account' | undefined> {
     return this.dataSource().transaction(async (manager) => {
       const lock = `SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text || ':' || $3::text))`;
       await manager.query(lock, [CHAIN_DESCRIPTOR_KEY_ADVISORY_LOCK, blockchain, accountKey]);
       await manager.query(lock, [CHAIN_DESCRIPTOR_ADVISORY_LOCK, blockchain, walletAccountId]);
+      const watched: unknown[] = await manager.query(
+        `SELECT 1 FROM "account_wallet" WHERE "wallet_account_id" = $1 AND "blockchain" = $2 AND "account_key" = $3`,
+        [walletAccountId, blockchain, accountKey],
+      );
+      if (watched.length > 0) {
+        return 'watched-in-account';
+      }
       if (importId !== null) {
         // The imported seed must be the account's own and stays while the descriptor is inserted (FOR SHARE blocks its
         // delete until this transaction ends; a delete that ran first leaves no row).
