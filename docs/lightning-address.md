@@ -288,7 +288,9 @@ paths of section 9.**
 
 - New `spark_lightning_address`: `id` (uuid), `wallet_account_id`, `identity_public_key` (compressed, lower-case hex),
   `domain`, `name` (`^[0-9a-f]{16}$`), `status` (`requested`, `registered`, `failed`), `error_code`, `attempts`,
-  `next_attempt_at`, `registered_at`, `updated_at`. Unique `(domain, identity_public_key)` and `(domain, name)`. Grants:
+  `next_attempt_at`, `registered_at`, `updated_at`. Unique `(domain, identity_public_key)`; `(domain, name)` is unique
+  only over `registered` rows (a partial index), so a second identity whose name collides is stored as `requested` and
+  ends `failed` with `name-taken` by the server's 409 (section 5), never by a failed insert. Grants:
   `wallet_sync` reads and writes it; `wallet_api` only reads it (`src/database/database-roles.ts`). The row is the sync service's decision at a session;
   the device has nothing to choose, so no endpoint writes it.
 - `spark_sign_request`: the check of `job` (`src/migrations/1798200000000-SparkWallet.ts:136`) gains `address` in a
@@ -300,9 +302,13 @@ paths of section 9.**
 **Routes the device uses.**
 
 - New `GET /v1/wallet/spark/lightning-address` (spark family, session, database only):
-  `{ status: "off" | "pending" | "registered" | "failed", id?, address?, errorCode? }`; `off` while the environment's
-  switch for the address is off, `pending` before a row exists and, with `id`, for a row in the table state `requested`.
-  It reads the row of the identity of the account's current Spark address.
+  `{ status: "pending" | "registered" | "failed", id?, address?, errorCode? }`; `pending` before a row exists and,
+  with `id`, for a row in the table state `requested`. It reads the row of the identity of the account's current Spark
+  address. The address is a wallet feature: a `walletFeatures` key `lightningAddress` in every environment file. While
+  it is off, the route answers 403 `WalletFeatureDisabled` before the session check, validation and database access
+  (`WalletFeatureGuard`, `CONTRIBUTING.md`, "Feature configuration", point 5), and the job `spark.address` is not
+  registered. It needs `spark`, so it stays off in `dev` as well while `spark` is, recorded as part of the Spark
+  exception of point 7, and off in `stg`, `prd` and `loc`.
 - As today: `GET /v1/wallet/spark/sign-requests` (now also job `address`), `POST /v1/wallet/spark/sign-requests/:id/answer`
   and `POST /v1/wallet/spark/sign-requests/:id/refusal`.
 
@@ -458,7 +464,7 @@ drops the `nostr` parameter (section 9).
 ## 12. Build steps
 
 One pull request each, in the order they can be built and tested; everything on DEV first, and the address stays off
-until the owner switches it on per environment.
+until a person orders the configuration pull requests of L6.
 
 | Step | Repository               | Content                                                                            | Acceptance test                                               |
 | ---- | ------------------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------- |
@@ -468,7 +474,7 @@ until the owner switches it on per environment.
 | L3   | DFXswiss/packages        | device rule of section 4, derivation, `WalletApi` route                            | unit tests of every message of section 4                      |
 | L4   | deployment configuration | LNURL server, internal route, edge rules                                           | the public surface of section 9, checked from outside on DEV  |
 | L5   | DFXswiss/app             | Receive shows the address and its states                                           | UI tests of `pending`, `registered`, `failed`                 |
-| L6   | wallet-api               | switch on for DEV, then STG; production after the owner's decision                 | live test on DEV, described below the table                   |
+| L6   | wallet-api               | configuration pull requests: `dev`, then `stg` and `prd` together                  | live test on DEV, described below the table                   |
 
 L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 and L4 before L6. In detail:
 
@@ -481,14 +487,16 @@ L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 a
   server, and that the proxy refuses `metadata`, `recover`, `available`, `transfer-from`, `transfer-to`, `unregister`
   and the forms from before `v2`.
 - **L1.** Migration with `spark_lightning_address` and the job `address` in `spark_sign_request`;
-  `GET /v1/wallet/spark/lightning-address`, database only, behind `families.spark` and an environment switch for the
-  address, added to the README's list of Spark routes. Accepted when `npm run test:spark` (route, table, grants, 100 % coverage) and `npm run check:architecture`
-  (the route reaches nothing outside the database) pass.
+  `GET /v1/wallet/spark/lightning-address`, database only, behind `families.spark` and the `walletFeatures` key
+  `lightningAddress` (section 7, off in every environment file), added to the README's list of Spark routes. Accepted
+  when `npm run test:spark` (route, table, grants, 100 % coverage; the route answers 403 `WalletFeatureDisabled` before
+  the session check while the key is off), `test/wallet-features.spec.ts` and `npm run check:architecture` (the route
+  reaches nothing outside the database) pass.
 - **L2.** The job `spark.address` of section 7, the proxy's register check bound to the row, and the derivation of
   section 5 with fixed test vectors. Accepted when, in `npm run test:sync`, a wallet with scripted device answers
   gets `registered` with the derived name from an LNURL server of the sync service's pin with its own Postgres on
   regtest, reached through a host entry with `Host` = the address domain; a refusal, a timeout, 409 and 429 give the
-  codes of section 6.
+  codes of section 6, and a second identity with a forced colliding name ends `failed` with `name-taken`.
 - **L3.** `@dfx.swiss/wallet`: the rule of section 4 for the job `address`, the derivation with the same test vectors,
   the address in the wallet state; `@dfx.swiss/core`: `WalletApi` for the new route. Accepted when unit tests show
   that a register message is signed only with the device's own name, domain, description and a fresh timestamp, that
@@ -502,8 +510,10 @@ L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 a
   404, and no response is ever `text/html`.
 - **L5.** Receive shows the address with copy and QR code, and the `pending` and `failed` states. Accepted with UI
   tests of the three states; the app reads the address only through `WalletApi`.
-- **L6.** The address switched on for DEV, then STG; production only after the owner's decision. Accepted live on
-  DEV: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
+- **L6.** Isolated configuration pull requests, each only on a person's order (`CONTRIBUTING.md`, "Development and
+  release workflow"): first `lightningAddress` on in `dev`; then one that switches it on in `stg` and `prd` together
+  (and `loc` while it follows Production), so Staging and Production never differ, tested on Staging; only the owner
+  merges into Production. Accepted live on DEV: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
   offline and the payment completes; the next session claims it; the same passkey on a second device shows the same
   address.
 
