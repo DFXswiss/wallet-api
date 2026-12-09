@@ -15,6 +15,8 @@ import {
   WatchedStatus,
 } from '../../src/bitcoin/bitcoin-send.store';
 import { compareUtxos } from '../../src/bitcoin/coin-selection';
+import type { StoredDerivation } from '../../src/bitcoin/hardware-wallet';
+import { WalletFeatures } from '../../src/config/wallet-features';
 import { isolatedConfig } from '../bitcoin-fixtures';
 import { PREVIOUS_TRANSACTIONS, RECEIVE, spendableUtxo } from '../bitcoin-service.fixtures';
 
@@ -152,6 +154,11 @@ export class MemorySendStore {
   /** The imported seed an address of the account belongs to (absent: the passkey wallet). */
   readonly imports = new Map<string, string>();
 
+  /** Addresses a registered descriptor derives, by wallet account, as `SpendTransaction.derivations` reads them. */
+  readonly derived = new Map<string, StoredDerivation[]>();
+  /** The addresses each derivation read asked for. */
+  readonly derivationReads: string[][] = [];
+
   async spansWallets(_blockchain: string, _walletAccountId: string, addresses: readonly string[]) {
     return new Set(addresses.map((address) => this.imports.get(address) ?? '')).size > 1;
   }
@@ -240,6 +247,11 @@ class MemorySpendTransaction {
 
   countLive(walletAccountId: string): Promise<number> {
     return this.store.countLive(walletAccountId);
+  }
+
+  async derivations(walletAccountId: string, addresses: readonly string[]): Promise<StoredDerivation[]> {
+    this.store.derivationReads.push([...addresses]);
+    return (this.store.derived.get(walletAccountId) ?? []).filter((row) => addresses.includes(row.address));
   }
 
   unresolved(walletAccountId: string): Promise<OutgoingRow | undefined> {
@@ -347,9 +359,12 @@ class MemorySpendTransaction {
   }
 }
 
-export type SendSetup = { environment?: string; timing?: SubmitTiming };
+export type SendSetup = { environment?: string; timing?: SubmitTiming; features?: WalletFeatures };
 
-/** A BitcoinSendService over the memory store; the configuration never comes from process.env. */
+/**
+ * A BitcoinSendService over the memory store; the configuration never comes from process.env. Without `features` the
+ * service has none, so every feature is off.
+ */
 export function sendSetup(options: SendSetup = {}) {
   const store = new MemorySendStore();
   const config = isolatedConfig({ ENVIRONMENT: options.environment ?? 'stg' });
@@ -357,6 +372,7 @@ export function sendSetup(options: SendSetup = {}) {
     config,
     store as unknown as BitcoinSendStore,
     options.timing ?? { waitMs: 200, pollMs: 10 },
+    options.features,
   );
   return { service, store };
 }

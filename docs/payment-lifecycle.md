@@ -89,8 +89,9 @@ answers `{ statusCode, code, message, userMessage, retryable }` on every route t
 code (released clients compare it), `userMessage` is a sentence meant for the user, and `retryable` says whether the
 same request can succeed when it is sent again (with `Retry-After` where the wait is known). The client shows
 `userMessage`, offers a retry only when `retryable` is true, and never shows a code. Codes of every route that the
-catalog does not hold (`BadRequest`, `PayloadTooLarge`, `SessionRequired`, `SessionInvalid`, `WalletFamilyDisabled`)
-answer without `userMessage` and `retryable`. `POST prepare/:prepareId/cancel` answers its codes the same way:
+catalog does not hold (`BadRequest`, `PayloadTooLarge`, `SessionRequired`, `SessionInvalid`, `WalletFamilyDisabled`,
+`WalletFeatureDisabled`) answer without `userMessage` and `retryable`; `POST prepare` answers `WalletFeatureDisabled`
+for `bip32Derivation: true` while the feature `hardwareWallets` is off. `POST prepare/:prepareId/cancel` answers its codes the same way:
 `PrepareNotFound`, and `PrepareAlreadySubmitted` for a payment that was submitted and is never released.
 
 ## Receive addresses

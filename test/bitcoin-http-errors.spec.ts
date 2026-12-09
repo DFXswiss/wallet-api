@@ -188,6 +188,8 @@ describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
       ['rbf null', { rbf: null }],
       ['includeUnconfirmed null', { includeUnconfirmed: null }],
       ['allowOwnDestination null', { allowOwnDestination: null }],
+      ['bip32Derivation null', { bip32Derivation: null }],
+      ['bip32Derivation as a string', { bip32Derivation: 'true' }],
     ])('answers 400 BadRequest for %s', async (_case, overrides) => {
       const response = await call('POST', 'BitcoinRegtest/prepare', prepareBody(overrides));
       expect(response.status).toBe(400);

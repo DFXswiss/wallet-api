@@ -4,6 +4,7 @@ import { walletError } from '../common/wallet-error';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
 import { PREPARE_RETENTION_MS, PREPARE_SWEEP_INTERVAL_MS, SPEND_LOCK_TIMEOUT_MS } from './bitcoin-limits';
 import { requestWatchedAddresses } from './chain/chain.store';
+import type { StoredDerivation } from './hardware-wallet';
 
 /** SQLSTATE of a lock wait that ran past `lock_timeout`. */
 const LOCK_NOT_AVAILABLE = '55P03';
@@ -238,6 +239,27 @@ export class SpendTransaction {
       [this.blockchain, txids],
     );
     return new Map(rows.map((row) => [row.txid, row.rawHex]));
+  }
+
+  /**
+   * The addresses of `addresses` that the sync service derived from a registered descriptor of the wallet account, with
+   * that descriptor and the address's `chain` and index: what a hardware wallet needs to find the key (README,
+   * "Hardware wallets"). An address another account owns (`btc_address_owner`) is left out, whatever descriptor
+   * derives it, as for prepare's spending check; so is an address without stored derivation.
+   */
+  async derivations(walletAccountId: string, addresses: readonly string[]): Promise<StoredDerivation[]> {
+    // `chain` (smallint) and `derivation_index` (integer) arrive as numbers.
+    return this.runner.query(
+      `SELECT w."address", d."id" AS "descriptorId", d."descriptor", w."chain", w."derivation_index" AS "index"
+       FROM "btc_watched_address" w
+       JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id" AND d."wallet_account_id" = $2::uuid
+       LEFT JOIN "btc_address_owner" o ON o."blockchain" = w."blockchain" AND o."address" = w."address"
+       WHERE w."blockchain" = $1 AND w."address" = ANY($3::text[])
+         AND w."chain" IS NOT NULL AND w."derivation_index" IS NOT NULL
+         AND (o."wallet_account_id" IS NULL OR o."wallet_account_id" = $2::uuid)
+       ORDER BY w."address"`,
+      [this.blockchain, walletAccountId, [...new Set(addresses)]],
+    );
   }
 
   /** Unexpired, unsubmitted prepared payments of the account, of every blockchain. */

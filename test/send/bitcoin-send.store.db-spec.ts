@@ -720,6 +720,54 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     ).resolves.toEqual([]);
   });
 
+  it('reads the derivation of the account’s own descriptor addresses for a hardware wallet', async () => {
+    const descriptor = async (account: string, key: string) =>
+      (
+        await owner.query(
+          `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+           VALUES ($1, $2, $3, ${fixtureAccountKeySql('$3')}) RETURNING "id", "descriptor"`,
+          [REGTEST, account, `wpkh([0badf00d/84h/1h/0h]${key}/<0;1>/*)`],
+        )
+      )[0] as { id: string; descriptor: string };
+    const watch = (address: string, id: string | null, chain: number | null, index: number | null, chainId = REGTEST) =>
+      owner.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index",
+           "status") VALUES ($1, $2, $3, $4, $5, 'synced')`,
+        [chainId, address, id, chain, index],
+      );
+    const own = await descriptor(ACCOUNT, 'tpubown');
+    const others = await descriptor(OTHER, 'tpubothers');
+    await watch('bcrt1qreceive', own.id, 0, 0);
+    await watch('bcrt1qchange', own.id, 1, 3);
+    // Claimed by the account itself: still its own.
+    await watch('bcrt1qclaimed', own.id, 0, 1);
+    await owner.query(
+      `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id") VALUES ($1, $2, $3)`,
+      [REGTEST, 'bcrt1qclaimed', ACCOUNT],
+    );
+    // Derived from the account's descriptor, but another account proved it holds the key: not the account's.
+    await watch('bcrt1qdisputed', own.id, 0, 2);
+    await owner.query(
+      `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id") VALUES ($1, $2, $3)`,
+      [REGTEST, 'bcrt1qdisputed', OTHER],
+    );
+    // Another account's descriptor, an address without descriptor, and one of another blockchain.
+    await watch('bcrt1qtheirs', others.id, 0, 0);
+    await watch('bcrt1qloose', null, null, null);
+    await watch('bcrt1qreceive', own.id, 0, 9, 'BitcoinTestnet4');
+    const asked = ['bcrt1qreceive', 'bcrt1qchange', 'bcrt1qclaimed', 'bcrt1qdisputed', 'bcrt1qtheirs', 'bcrt1qloose'];
+    const rows = await store.underSpendLock(REGTEST, ACCOUNT, (tx) =>
+      tx.derivations(ACCOUNT, [...asked, 'bcrt1qreceive', 'bcrt1qunknown']),
+    );
+    expect(rows).toEqual([
+      { address: 'bcrt1qchange', descriptorId: own.id, descriptor: own.descriptor, chain: 1, index: 3 },
+      { address: 'bcrt1qclaimed', descriptorId: own.id, descriptor: own.descriptor, chain: 0, index: 1 },
+      { address: 'bcrt1qreceive', descriptorId: own.id, descriptor: own.descriptor, chain: 0, index: 0 },
+    ]);
+    const theirs = await store.underSpendLock(REGTEST, OTHER, (tx) => tx.derivations(OTHER, asked));
+    expect(theirs.map((row) => row.address)).toEqual(['bcrt1qtheirs']);
+  });
+
   it('claims only addresses without owner and never replaces an owner', async () => {
     await store.underSpendLock(REGTEST, OTHER, (tx) => tx.claimOwnership(OTHER, ['bcrt1qtaken']));
     // A claim rolls back with the transaction it ran in.
