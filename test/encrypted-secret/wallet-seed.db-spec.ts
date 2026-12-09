@@ -413,6 +413,29 @@ describe('the password wallet in the database', () => {
           [{ seed_protection: 'password' }],
         );
         await owner.query(`TRUNCATE "wallet_account" CASCADE`);
+        // Each of the other two conditions refuses on its own, without a password account: an import of a prf account
+        // held by a passphrase slot, and a wallet seed row.
+        const secret = (id: string, purpose: string) =>
+          owner.query(
+            `INSERT INTO "encrypted_secret" ("id", "wallet_account_id", "purpose", "format_version", "alg", "nonce",
+               "ciphertext") VALUES ($1, $2, $3, 1, 'A256GCM', $4, $5)`,
+            [id, PRF, purpose, Buffer.alloc(12), Buffer.alloc(32)],
+          );
+        await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [PRF]);
+        await secret(uuid('e', 1), 'imported-seed');
+        await owner.query(
+          `INSERT INTO "encrypted_secret_slot" ("id", "encrypted_secret_id", "kind", "credential_id", "kdf", "nonce",
+             "wrapped_key") VALUES ($1, $2, 'passphrase', NULL, $3::jsonb, $4, $5)`,
+          [uuid('e', 2), uuid('e', 1), JSON.stringify(kdf()), Buffer.alloc(12), Buffer.alloc(48)],
+        );
+        await expect(migration.down(runner)).rejects.toThrow(/rollback is refused/);
+        await owner.query(`DELETE FROM "encrypted_secret" WHERE "id" = $1`, [uuid('e', 1)]);
+        await secret(uuid('e', 3), 'wallet-seed');
+        await expect(migration.down(runner)).rejects.toThrow(/rollback is refused/);
+        // Neither refusal dropped anything.
+        const kdfCheck = `SELECT 1 FROM pg_constraint WHERE "conname" = 'CHK_encrypted_secret_slot_kdf'`;
+        expect(await owner.query(kdfCheck)).toHaveLength(1);
+        await owner.query(`TRUNCATE "wallet_account" CASCADE`);
         await migration.down(runner);
         expect(
           await owner.query(

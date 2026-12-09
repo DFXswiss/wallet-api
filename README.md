@@ -167,8 +167,9 @@ switch, another value, or an unknown feature stops boot. While a feature is off,
 `WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
 else behaves as without the feature. `GET /v1/wallet/config` does not list the features. A feature is on in `dev` and
 off in `stg` and `prd` until it is released; `loc` follows Production (CONTRIBUTING.md, "Feature configuration", point
-7), so the tests of a feature switch it on themselves. A feature that is a request field of a route refuses that field
-with the same answer, as named below.
+7), so the tests of a feature switch it on themselves. A feature that is a request field or value of a route that stays
+on refuses it while off as named below, with the same answer or, for a `passphrase` slot, with 400
+`SlotKindNotSupported`.
 
 | Environment (`ENVIRONMENT`) | `assetList` | `chainReceipts` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` |
 | --------------------------- | ----------- | --------------- | ----------------- | ---------------- | ------------------ |
@@ -190,7 +191,11 @@ with the same answer, as named below.
   `GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password/begin` and `POST /v1/wallet/seed/password`, the
   field `seedProtection` of `POST /v1/wallet/register/finish` (while off, a request that carries it answers 403
   `WalletFeatureDisabled`), and the `passphrase` key slots and plaintext guard of the imported-seed writes that take a
-  key slot.
+  key slot. While it is off, a `passphrase` slot of `POST /v1/wallet/imported-seeds` or
+  `POST /v1/wallet/imported-seeds/:id/slots` answers 400 `SlotKindNotSupported` after the session check, the JSON type
+  check (which no longer asks such a slot for a `credentialId`), and the write budget (429 `ImportedSeedRateLimited`),
+  so it counts against the budget; before the feature, such a slot without `credentialId` answered 400 `BadRequest`
+  before the budget.
 - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history` (section "Portfolio"), and
   the portfolio job of the sync service, which does not run while the switch is off.
 
