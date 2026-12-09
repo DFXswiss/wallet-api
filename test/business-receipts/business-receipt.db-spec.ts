@@ -7,6 +7,8 @@ import { BusinessReceiptStore } from '../../src/business-receipts/business-recei
 import type { HistoryEntryDetail } from '../../src/dfx-history/history-entry';
 import { freshSchema } from '../sync/support/database';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
+import { allFamiliesOn } from '../wallet-families.fixtures';
+import { allFeaturesOn } from '../wallet-features.fixtures';
 import { BUY, PENDING, RECEIVE, SELL, SEND } from './business-receipt.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-00000000e0d1';
@@ -165,6 +167,8 @@ describe('the business receipts from the database', () => {
     const service = new BusinessReceiptService(
       store,
       new BitcoinReceiptService(config, new BitcoinReceiptStore(source)),
+      allFeaturesOn(),
+      allFamiliesOn(),
     );
     const file = await service.receipt(ACCOUNT, BUY.id, { currency: 'eur', language: 'en' }, NOW);
     expect(file.fileName).toBe('receipt-d-B1-en.pdf');

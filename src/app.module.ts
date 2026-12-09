@@ -6,6 +6,7 @@ import { AssetsModule } from './assets/assets.module';
 import { AuthModule } from './auth/auth.module';
 import { BitcoinModule } from './bitcoin/bitcoin.module';
 import { BitcoinReceiptModule } from './bitcoin/receipt/bitcoin-receipt.module';
+import { BusinessReceiptModule } from './business-receipts/business-receipt.module';
 import { WalletConfigModule } from './config/config.module';
 import { validateEnvironment } from './config/environment';
 import { DfxHistoryModule } from './dfx-history/dfx-history.module';
@@ -70,6 +71,7 @@ import { WalletModule } from './wallet/wallet.module';
     AssetsModule,
     DfxHistoryModule,
     BitcoinReceiptModule,
+    BusinessReceiptModule,
     PortfolioModule,
   ],
 })

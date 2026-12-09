@@ -1,6 +1,9 @@
 import { Injectable } from '@nestjs/common';
+import { BITCOIN_ROUTE_FAMILY } from '../bitcoin/bitcoin-family.guard';
 import { BitcoinReceiptService } from '../bitcoin/receipt/bitcoin-receipt.service';
 import { walletError } from '../common/wallet-error';
+import { WalletFamilies } from '../config/wallet-families';
+import { WalletFeatures } from '../config/wallet-features';
 import { parseCurrency } from '../prices/price-history';
 import type { ReceiptLanguage } from '../receipts/receipt-document';
 import { renderReceiptPdf } from '../receipts/receipt-pdf';
@@ -32,6 +35,8 @@ export class BusinessReceiptService {
   constructor(
     private readonly store: BusinessReceiptStore,
     private readonly chainReceipts: BitcoinReceiptService,
+    private readonly features: WalletFeatures,
+    private readonly families: WalletFamilies,
   ) {}
 
   /**
@@ -39,7 +44,8 @@ export class BusinessReceiptService {
    * entry the account does not have is 404 `HistoryEntryNotFound` (also an id of another account's entry or a malformed
    * one). A business transaction of DFX gets its business receipt; a chain transaction of the wallet (`send`,
    * `receive`, `self`) the chain receipt of that transaction, with its answers (README.md, "GET
-   * transactions/:txid/receipt").
+   * transactions/:txid/receipt"), under the same switches as that route: 403 `WalletFeatureDisabled` while
+   * `chainReceipts` is off, 403 `WalletFamilyDisabled` while the bitcoin family is off.
    */
   async receipt(
     walletAccountId: string,
@@ -56,6 +62,8 @@ export class BusinessReceiptService {
     }
     const { entry } = rows;
     if (tx && !isBusinessKind(entry.kind)) {
+      this.families.assertEnabled(BITCOIN_ROUTE_FAMILY);
+      this.features.assertEnabled('chainReceipts');
       return this.chainReceipts.receipt(
         walletAccountId,
         tx.networkId,

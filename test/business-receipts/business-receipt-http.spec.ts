@@ -20,10 +20,12 @@ import { COINTRACKING_COLUMNS, ExportEntry } from '../../src/business-receipts/c
 import { walletError } from '../../src/common/wallet-error';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../../src/common/wallet-exception.filter';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
+import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { WalletAccount } from '../../src/entities/wallet-account.entity';
 import { isolatedConfig } from '../bitcoin-fixtures';
-import { allFeaturesOn } from '../wallet-features.fixtures';
+import { allFamiliesOn } from '../wallet-families.fixtures';
+import { allFeaturesOn, featuresWith } from '../wallet-features.fixtures';
 import { BUY, RECEIVE, SEND } from './business-receipt.fixtures';
 
 const VALID_TOKEN = 'valid-session-token';
@@ -32,13 +34,8 @@ const SAME_ACCOUNT = '00000000-0000-4000-8000-00000000e0c1';
 const IMPORT_ID = '00000000-0000-4000-8000-00000000a0d1';
 const error = (statusCode: number, code: string) => ({ statusCode, code, message: code });
 
-const featuresWith = (off: WalletFeature[]) =>
-  new WalletFeatures({
-    assetList: true,
-    businessReceipts: !off.includes('businessReceipts'),
-    chainReceipts: true,
-    dfxHistory: !off.includes('dfxHistory'),
-  });
+const featuresOff = (off: WalletFeature[]) =>
+  featuresWith(Object.fromEntries(off.map((feature) => [feature, false])));
 
 type Mocks = {
   store: { read: jest.Mock; completed: jest.Mock };
@@ -46,11 +43,16 @@ type Mocks = {
   accounts: { requireAccountId: jest.Mock };
 };
 
-async function launch(mocks: Mocks, features: WalletFeatures = allFeaturesOn()): Promise<INestApplication> {
+async function launch(
+  mocks: Mocks,
+  features: WalletFeatures = allFeaturesOn(),
+  families: WalletFamilies = allFamiliesOn(),
+): Promise<INestApplication> {
   const moduleRef = await Test.createTestingModule({
     controllers: [BusinessReceiptController],
     providers: [
       { provide: WalletFeatures, useValue: features },
+      { provide: WalletFamilies, useValue: families },
       { provide: SessionAccountService, useValue: mocks.accounts },
       { provide: BusinessReceiptStore, useValue: mocks.store },
       { provide: BitcoinReceiptService, useValue: mocks.chain },
@@ -174,6 +176,22 @@ describe('GET /v1/wallet/history/:id/receipt and /v1/wallet/history/export/coint
     expect(dropped.body).toEqual(error(409, 'TransactionDropped'));
   });
 
+  it('gives a chain entry its receipt only under the switches of the chain receipt route', async () => {
+    for (const [features, families, code] of [
+      [featuresOff(['chainReceipts']), allFamiliesOn(), 'WalletFeatureDisabled'],
+      [allFeaturesOn(), new WalletFamilies({ bitcoin: false, spark: true, evm: true }), 'WalletFamilyDisabled'],
+    ] as const) {
+      await app.close();
+      m = mocks();
+      app = await launch(m, features, families);
+      m.store.read.mockResolvedValueOnce({ entry: RECEIVE, storedPrice: null, importId: null });
+      expect((await get(app, `${RECEIVE.id}/receipt?currency=chf`)).body).toEqual(error(403, code));
+      expect(m.chain.receipt).not.toHaveBeenCalled();
+      // A business transaction of DFX needs neither.
+      expect((await get(app, 'd-B1/receipt?currency=chf')).status).toBe(200);
+    }
+  });
+
   it('checks the currency and the language before the database', async () => {
     for (const [query, code] of [
       ['', 'CurrencyInvalid'],
@@ -239,7 +257,7 @@ describe('GET /v1/wallet/history/:id/receipt and /v1/wallet/history/export/coint
     for (const off of [['businessReceipts'], ['dfxHistory'], ['businessReceipts', 'dfxHistory']] as WalletFeature[][]) {
       await app.close();
       m = mocks();
-      app = await launch(m, featuresWith(off));
+      app = await launch(m, featuresOff(off));
       for (const path of ['d-B1/receipt?currency=chf', 'd-B1/receipt?currency=nope', 'export/cointracking?scope=x']) {
         for (const token of [null, 'wrong', VALID_TOKEN]) {
           const response = await get(app, path, token);
