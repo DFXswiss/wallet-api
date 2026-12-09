@@ -1,0 +1,198 @@
+import { Injectable } from '@nestjs/common';
+import { walletError } from '../common/wallet-error';
+import { priceFreshness } from '../prices/price-freshness';
+import { parseCurrency, parsePeriod } from '../prices/price-history';
+import { PERIOD_FRESH_MS, QUOTE_FRESH_MS } from '../prices/price-periods';
+import {
+  EMPTY_WALLETS_KEY,
+  PORTFOLIO_STALE_AFTER_MS,
+  PortfolioCurrency,
+  PortfolioPeriod,
+  PortfolioState,
+} from './portfolio-model';
+import { PortfolioAccountRow, PortfolioHoldingRow, PortfolioStore } from './portfolio.store';
+
+export type PortfolioAsset = {
+  /** The key of the asset registry, `<network id>:<symbol>`. */
+  assetId: string;
+  /** Where the balance comes from: `chain` (the wallets synced from the chain). */
+  source: string;
+  /** In the asset's smallest unit (satoshis for BTC), a decimal string; null while not known. */
+  balance: string | null;
+  /** Rounded to 2 decimals; null while the balance or the price is not known. */
+  value: number | null;
+  state: PortfolioState;
+  /** A test network: valued with the price of the main asset, as `balance-history` does. */
+  testValue: boolean;
+};
+
+type Header = {
+  currency: PortfolioCurrency;
+  state: PortfolioState;
+  /**
+   * When the sync service last found the stored portfolio current (ISO): its last look at the account, or, while an
+   * asset is stale, the computation of the stored values (or the last confirmation of a chain tip that was behind
+   * then); null before it first computed the account.
+   */
+  syncedAt: string | null;
+  /** When the sync service wrote the prices (ISO). */
+  pricesSyncedAt: string;
+  /** True once the prices are older than their limit; the values are still answered. */
+  pricesStale: boolean;
+  /** True when an asset of a test network is part of the answer. */
+  testValue: boolean;
+};
+
+export type PortfolioView = Header & {
+  /** The total value of all holdings; null while one of them is not known, never a sum that leaves one out. */
+  total: number | null;
+  assets: PortfolioAsset[];
+};
+
+export type PortfolioHistoryView = Header & {
+  period: PortfolioPeriod;
+  /** At most 120 points, oldest first; a value is null while it is not known. */
+  points: { time: number; value: number | null }[];
+};
+
+type Stored = {
+  state: PortfolioState;
+  syncedAt: string | null;
+  holdings: PortfolioHoldingRow[];
+  account: PortfolioAccountRow | undefined;
+  /** No wallet at all: an empty portfolio. */
+  empty: boolean;
+};
+
+/**
+ * The portfolio routes: the pre-computed total value of the session's account and its history, answered from the
+ * `portfolio_*` tables in one read-only snapshot. The sync service computes them (docs/sync-service.md, "Portfolio");
+ * this service reaches nothing but the database and computes no series. A value that is not known is null with its
+ * state, never 0.
+ */
+@Injectable()
+export class PortfolioService {
+  constructor(private readonly store: PortfolioStore) {}
+
+  /** 400 `CurrencyInvalid`; 503 `PricesNotSynced` while the current price of the currency is not stored. */
+  async portfolio(walletAccountId: string, rawCurrency: unknown, now: number = Date.now()): Promise<PortfolioView> {
+    const currency = parseCurrency(rawCurrency);
+    return this.store.snapshot(async (store) => {
+      const pricesSyncedAt = await store.quoteSyncedAt(currency);
+      if (!pricesSyncedAt) {
+        throw walletError(503, 'PricesNotSynced');
+      }
+      const stored = await this.stored(store, walletAccountId, currency, now);
+      const prices = priceFreshness(pricesSyncedAt, QUOTE_FRESH_MS, now);
+      // An account without any wallet holds nothing; an account whose stored row is missing syncs.
+      let total: number | null = 0;
+      if (!stored.empty) {
+        total = stored.state === 'syncing' ? null : (stored.account as PortfolioAccountRow).total;
+      }
+      return {
+        currency,
+        state: stored.state,
+        syncedAt: stored.syncedAt,
+        pricesSyncedAt: prices.syncedAt,
+        pricesStale: prices.stale,
+        testValue: stored.holdings.some((holding) => holding.testValue),
+        total,
+        assets: stored.holdings.map((holding) => ({
+          assetId: holding.assetId,
+          source: holding.source,
+          balance: holding.balance,
+          value: holding.value,
+          state: holding.state,
+          testValue: holding.testValue,
+        })),
+      };
+    });
+  }
+
+  /**
+   * 400 `CurrencyInvalid`, then 400 `PeriodInvalid`; 503 `PricesNotSynced` while the price series of the currency and
+   * period is not stored.
+   */
+  async history(
+    walletAccountId: string,
+    rawCurrency: unknown,
+    rawPeriod: unknown,
+    now: number = Date.now(),
+  ): Promise<PortfolioHistoryView> {
+    const currency = parseCurrency(rawCurrency);
+    const period = parsePeriod(rawPeriod);
+    return this.store.snapshot(async (store) => {
+      const pricesSyncedAt = await store.seriesSyncedAt(currency, period);
+      if (!pricesSyncedAt) {
+        throw walletError(503, 'PricesNotSynced');
+      }
+      const stored = await this.stored(store, walletAccountId, currency, now);
+      const prices = priceFreshness(pricesSyncedAt, PERIOD_FRESH_MS[period], now);
+      const points = stored.account ? await store.totalPoints(walletAccountId, currency, period) : [];
+      return {
+        currency,
+        period,
+        state: stored.state,
+        syncedAt: stored.syncedAt,
+        pricesSyncedAt: prices.syncedAt,
+        pricesStale: prices.stale,
+        testValue: stored.holdings.some((holding) => holding.testValue),
+        // While a wallet syncs, no point is a confirmed value: the stored ones leave that wallet out.
+        points: stored.state === 'syncing' ? points.map((point) => ({ time: point.time, value: null })) : points,
+      };
+    });
+  }
+
+  /**
+   * The stored portfolio of the account and its state: `syncing` while the account's wallets differ from those the
+   * sync service computed from (then every holding is answered `syncing` with balance and value null) or a holding
+   * syncs; `stale` while the sync service has not looked at the account within `PORTFOLIO_STALE_AFTER_MS` (then
+   * every `synced` holding is answered `stale` as well) or a holding is stale; `synced` otherwise, also for an account
+   * without any wallet.
+   */
+  private async stored(
+    store: PortfolioStore,
+    walletAccountId: string,
+    currency: PortfolioCurrency,
+    now: number,
+  ): Promise<Stored> {
+    const walletsKey = await store.walletsKey(walletAccountId);
+    const account = await store.account(walletAccountId, currency);
+    if (!account) {
+      const empty = walletsKey === EMPTY_WALLETS_KEY;
+      return { state: empty ? 'synced' : 'syncing', syncedAt: null, holdings: [], account, empty };
+    }
+    let holdings = await store.holdings(walletAccountId, currency);
+    // While a stored asset is stale (a wallet synced again, or data not complete), looking at the account confirms
+    // nothing: the stored values are those of the last computation, current up to its time, or up to the last
+    // confirmation of a chain tip that was behind then. Taken from the stored states, so a wallet added or removed
+    // meanwhile does not move it.
+    const staleHolding = holdings.some((holding) => holding.state === 'stale');
+    const syncedAt = staleHolding ? account.syncedAt : account.checkedAt;
+    const walletsChanged = account.walletsKey !== walletsKey;
+    if (walletsChanged) {
+      // A wallet was added or removed since the stored data was computed: no stored balance is known to be the
+      // balance of the account's wallets now, so every asset syncs until the sync service has computed it again.
+      holdings = holdings.map((holding): PortfolioHoldingRow => ({
+        ...holding,
+        state: 'syncing',
+        balance: null,
+        value: null,
+      }));
+    }
+    if (now - account.checkedAt.getTime() > PORTFOLIO_STALE_AFTER_MS) {
+      // The sync service has not looked at the account in time: no asset is known to be current.
+      holdings = holdings.map((holding): PortfolioHoldingRow =>
+        holding.state === 'synced' ? { ...holding, state: 'stale' } : holding,
+      );
+    }
+    let state: PortfolioState = 'synced';
+    // Changed wallets sync also when the stored portfolio has no holding at all (its stored total of 0 leaves them out).
+    if (walletsChanged || holdings.some((holding) => holding.state === 'syncing')) {
+      state = 'syncing';
+    } else if (now - account.checkedAt.getTime() > PORTFOLIO_STALE_AFTER_MS || staleHolding) {
+      state = 'stale';
+    }
+    return { state, syncedAt: syncedAt.toISOString(), holdings, account, empty: false };
+  }
+}

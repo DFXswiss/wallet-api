@@ -34,7 +34,10 @@ export type ChainBalanceHistory = {
    * false while a confirmed transaction has no block time yet.
    */
   complete: boolean;
-  /** When the sync service last wrote the price series (ISO), as `freshness.syncedAt` of `prices/btc/history`. */
+  /**
+   * Write time of the newest point of the price series (ISO; a point filled from the source counts at its own time), as
+   * `freshness.syncedAt` of `prices/btc/history`.
+   */
   pricesSyncedAt: string;
   /** True once the price series is older than its limit for the period; the points are still valued with it. */
   pricesStale: boolean;

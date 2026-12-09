@@ -88,8 +88,9 @@ slow job faster instead of raising its `timeout-minutes`.
 - `npm run test:sync` passes (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
   database, of the price routes, of the encrypted secrets (imported seeds), of the asset registry with the feature
-  switches, and of the receipts of chain transactions, among them the grants of the two database roles, and 100 %
-  coverage of their modules.
+  switches (`test/wallet-features.spec.ts`), of the receipts of chain transactions, and of the pre-computed portfolio
+  (its sync job, its routes, and the migration `1798800000000-PortfolioHistory`), among them the grants of the two
+  database roles, and 100 % coverage of their modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
 
