@@ -861,8 +861,8 @@ of the database only, read in one read-only snapshot: the transaction (`btc_tran
   an hour for `1w` and `1m`, a day for `1y` and `all`). Without such a price the receipt states no fiat value and says
   why; it never estimates one. A pending transaction, a confirmed one whose block time is not known yet, and a
   transaction on `BitcoinTestnet4` or `BitcoinRegtest` (no market value) get no fiat value either, each with its reason.
-  The rate is the stored price rounded half up to cents, and fiat values are the amounts times exactly that rate,
-  rounded half up to cents;
+  The rate is the stored price rounded half up to six significant digits but at least to cents (the price of BTC to
+  cents), and fiat values are the amounts times exactly that rate, rounded half up to cents;
 - the chain transaction: its id, block, block hash, and confirmations.
 
 The transaction must be one of the chosen wallet's addresses on that blockchain: an address of one of the wallet's
@@ -1704,8 +1704,10 @@ minute across the three receipt routes, then 429 `ReceiptRateLimited`. Answers c
   (`Reported by DFX` for one the wallet does not sync). Only a `completed` or `returned` transaction gets fiat values,
   each asset at its own rate: the rate of the DFX transaction between the asset and `currency` where it has one (taken
   the way that matches the transaction's own amounts), else BTC at the stored price at the time it was completed (as for
-  the chain receipt), and an amount in `currency` at its face value. An amount without such a rate is listed without a
-  value, with a note; without any rate the receipt states no fiat value and says why. It never estimates one.
+  the chain receipt), and an amount in `currency` at its face value. Each rate is stated as the chain receipt states
+  its rate (six significant digits, at least cents), so an asset priced below one keeps its digits. An amount without
+  such a rate is listed without a value, with a note; without any rate the receipt states no fiat value and says why.
+  It never estimates one.
 - `GET /v1/wallet/history/export/cointracking?scope=all|withoutDfxExport`: the completed entries as a CoinTracking CSV
   (`text/csv; charset=utf-8`, `attachment; filename="cointracking-dfx-wallet-<scope>-<UTC date>.csv"`), newest first,
   with the exchange `DFX Wallet` and the columns `type`, `buyAmount`, `buyAsset`, `sellAmount`, `sellAsset`, `fee`,

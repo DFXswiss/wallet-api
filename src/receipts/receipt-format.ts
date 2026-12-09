@@ -79,27 +79,47 @@ export function formatCents(cents: bigint, currency: string, language: ReceiptLa
   return `${joinParts(whole, fraction, language)} ${currency.toUpperCase()}`;
 }
 
+/** The significant digits a rate keeps; a rate always keeps at least the cents. */
+export const RATE_SIGNIFICANT_DIGITS = 6;
+/** The most decimals a rate has, for a price of one whole unit far below a cent. */
+export const RATE_MAX_DECIMALS = 18;
+
+/** A rate as an integer of `decimals` fraction digits: 0.79339 -> { units: 79339n, decimals: 5 }. */
+export type ReceiptRateUnits = { units: bigint; decimals: number };
+
 /**
- * The rate of a receipt: the stored price of one whole unit, rounded half up to cents. The receipt prints this rate and
- * computes every fiat value with it, so each value is the amount times the stated rate.
+ * The rate of a receipt: the price of one whole unit, rounded half up to `RATE_SIGNIFICANT_DIGITS` significant digits
+ * but never to fewer decimals than the cents (a price of 1'000 or more is rounded to cents). The receipt prints this
+ * rate and computes every fiat value with it, so each value is the amount times the stated rate; a price below one
+ * keeps its digits instead of becoming a rate of 0.79 or 0.00.
  */
-export function rateCents(price: number): bigint {
-  return BigInt(Math.round(price * 100));
+export function rateUnits(price: number): ReceiptRateUnits {
+  // A price is a finite number (a stored price, or a rate of DFX checked by its builder); zero has no magnitude.
+  const magnitude = price > 0 ? Math.floor(Math.log10(price)) + 1 : 0;
+  const decimals = Math.min(RATE_MAX_DECIMALS, Math.max(2, RATE_SIGNIFICANT_DIGITS - magnitude));
+  return { units: BigInt(Math.round(price * 10 ** decimals)), decimals };
 }
 
 /**
- * The value of a non-negative amount at the rate of `price` (one whole unit in fiat, taken as `rateCents`) in cents,
+ * The value of a non-negative amount at the rate of `price` (one whole unit in fiat, taken as `rateUnits`) in cents,
  * rounded half up. Computed in whole numbers, so the value is exact for any amount.
  */
 export function fiatCents(amount: ReceiptAmount, price: number): bigint {
-  const numerator = amount.units * rateCents(price);
-  const denominator = 10n ** BigInt(amount.asset.decimals);
+  const rate = rateUnits(price);
+  const numerator = amount.units * rate.units;
+  const denominator = 10n ** BigInt(amount.asset.decimals + rate.decimals - 2);
   return (numerator * 2n + denominator) / (2n * denominator);
 }
 
-/** The rate of `price` as the receipt states it, in cents: `72'000.50 CHF`. */
+/**
+ * The rate of `price` as the receipt states it (`rateUnits`), with at least two decimals and without trailing zeros
+ * beyond them: `72'000.50 CHF`, `0.79339 CHF`, `0.000004 CHF`.
+ */
 export function formatPrice(price: number, currency: string, language: ReceiptLanguage): string {
-  return formatCents(rateCents(price), currency, language);
+  const rate = rateUnits(price);
+  const { whole, fraction } = decimalParts(rate.units, rate.decimals);
+  const trimmed = fraction.slice(0, 2) + fraction.slice(2).replace(/0+$/, '');
+  return `${joinParts(whole, trimmed, language)} ${currency.toUpperCase()}`;
 }
 
 const pad = (value: number) => String(value).padStart(2, '0');

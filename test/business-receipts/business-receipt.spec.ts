@@ -143,6 +143,20 @@ describe('the receipt of a DFX business transaction', () => {
     expect(dfxPrice({ ...BUY, legs: [{ ...BUY.legs[0], amount: '0' }] }, 'Bitcoin:BTC', 'CHF')).toBeNull();
   });
 
+  it('values an asset priced below one at the full rate of the DFX transaction, not at a rate rounded to cents', async () => {
+    const document = build({
+      ...BUY,
+      legs: [{ assetId: 'Ethereum:USDT', amount: '10000', direction: 'in' }],
+      fiatLegs: [{ currency: 'CHF', amount: '7934', direction: 'out' }],
+      fees: [],
+      rates: [{ from: 'CHF', to: 'Ethereum:USDT', rate: '1.26039', kind: 'exchange' }],
+    });
+    const text = await drawnText(document);
+    expect(text).toContain('1 USDT = 0.793405 CHF');
+    // 10,000 USDT at the stated 0.793405 CHF.
+    expect(text).toContain('+7,934.05 CHF');
+  });
+
   it('lists the network fee of the wallet as a debit on top of a sell', async () => {
     const document = build(SELL, 'eur');
     expect(lines(document)).toEqual([

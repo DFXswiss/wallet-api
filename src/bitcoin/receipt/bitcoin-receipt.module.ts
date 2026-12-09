@@ -11,7 +11,7 @@ import { ReceiptLimiter } from './receipt-limiter';
 /**
  * The PDF receipt of a chain transaction of the wallet, behind the wallet feature `chainReceipts`. The service and the
  * receipt budget are exported for the business receipts (BusinessReceiptModule): a chain entry of the history gets this
- * receipt, and both receipt routes share one budget per account.
+ * receipt, and all three receipt routes share one budget per account.
  */
 @Module({
   imports: [AuthModule, WalletConfigModule],

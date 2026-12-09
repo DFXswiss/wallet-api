@@ -75,7 +75,8 @@ export type ReceiptRate = { asset: ReceiptAsset; currency: ReceiptCurrency; pric
 export type ReceiptSourcedRate = { rate: ReceiptRate; source: ReceiptTextKey };
 
 /** Why a receipt states no fiat value; each reason is a text of the catalog (`valuation.missing.<reason>`). */
-export type ReceiptValuationMissing = 'noPriceAtTime' | 'notConfirmed' | 'noTransactionTime' | 'testNetwork' | 'notCompleted';
+export type ReceiptValuationMissing =
+  'noPriceAtTime' | 'notConfirmed' | 'noTransactionTime' | 'testNetwork' | 'notCompleted';
 
 /**
  * `rate` values the lines of its asset. A receipt with amounts of several assets (a buy pays fiat and receives BTC)
