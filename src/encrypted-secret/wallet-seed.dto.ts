@@ -1,4 +1,4 @@
-import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { ApiProperty } from '@nestjs/swagger';
 import { IsArray, IsObject, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import { SEED_PROTECTIONS } from '../entities/wallet-account.entity';
@@ -37,17 +37,20 @@ export class PasswordChangeSlotDto {
 export class WalletSeedPasswordRequestDto {
   @ApiProperty({
     type: [PasswordChangeSlotDto],
+    minItems: 1,
+    maxItems: 21,
     description: 'One new passphrase slot for every secret of the account that has one, and no other.',
   })
   @IsArray()
   slots: PasswordChangeSlotDto[];
 
-  @ApiPropertyOptional({ description: 'The challenge of `POST /v1/wallet/seed/password/begin`.' })
+  // Required for a change; a request without it answers 400 `ChallengeInvalid` (the decorators only check the type).
+  @ApiProperty({ description: 'The challenge of `POST /v1/wallet/seed/password/begin`.' })
   @IsAbsentOr()
   @IsString()
   challengeId?: string;
 
-  @ApiPropertyOptional({
+  @ApiProperty({
     description:
       'The WebAuthn assertion (AuthenticationResponseJSON) of a passkey of the account, without PRF results.',
   })

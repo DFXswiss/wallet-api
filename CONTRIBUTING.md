@@ -43,10 +43,9 @@ device-made ciphertext, section "Seeds: device-encrypted ciphertext only".
 Seeds and private keys never reach this service in plaintext. A seed reaches it only as ciphertext made on the device,
 never with the key to it, and nothing in the service can decrypt it. Two kinds of seed are stored this way:
 
-- An imported seed (M-03 part B): the rule for the imported seeds of measure M-03 part B (DFXswiss/intern
-  `docs/systems/wallet/abgleich-endanwender-wallet-2026-12-04/massnahmen.md`), approved by the owner on 2026-12-07
-  ("alles vollständig und professionell umsetzen", including this rule change). Routes and format: README.md, section
-  "Imported seeds".
+- An imported seed (M-03 part B): the rule for the imported seeds of measure M-03 part B, approved by the owner on
+  2026-12-07 ("alles vollständig und professionell umsetzen", including this rule change). Routes and format:
+  README.md, section "Imported seeds".
 - The wallet's own seed of an account whose passkey has no PRF (feature `passwordWallet`): the device wraps its data key
   under a key it derives from the user's personal password with Argon2id, and the service stores the ciphertext, the
   wrapped key, and the public Argon2id parameters. The owner's requirements for the DFX Wallet ask for passkeys without

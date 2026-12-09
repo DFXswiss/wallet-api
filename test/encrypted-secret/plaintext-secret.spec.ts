@@ -110,6 +110,9 @@ describe('the plaintext guard of the password wallet', () => {
     const secrets = [
       key.toString('hex'),
       `0x${key.toString('hex').toUpperCase()}`,
+      // Upper and mixed case without 0x as well.
+      key.toString('hex').toUpperCase(),
+      `${key.toString('hex').slice(0, 32)}${key.toString('hex').slice(32).toUpperCase()}`,
       // The uncompressed mainnet example of the Bitcoin wiki.
       '5HueCGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvhTVqvbTLvyTJ',
       wif(0x80, true),
@@ -138,8 +141,8 @@ describe('the plaintext guard of the password wallet', () => {
       encode58check(Buffer.alloc(60, 0x80)),
       key.toString('hex').slice(2),
       b64(48, 3),
-      // Upper-case hex without 0x is a valid base64url wrapped key as well.
-      'A'.repeat(64),
+      // A base64url wrapped key of 48 bytes with letters outside the hex digits.
+      'Q'.repeat(64),
     ]) {
       expect(looksLikePlaintextSecret(text)).toBe(false);
     }

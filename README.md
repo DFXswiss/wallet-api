@@ -183,7 +183,8 @@ off in `stg` and `prd` until it is released; `loc` follows Production (CONTRIBUT
 - `passwordWallet`: the wallet seed of a passkey without PRF under a personal password (section "Password wallet"):
   `GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password/begin` and `POST /v1/wallet/seed/password`, the
   field `seedProtection` of `POST /v1/wallet/register/finish` (while off, a request that carries it answers 403
-  `WalletFeatureDisabled`), and the `passphrase` key slots and plaintext guard of the imported-seed writes.
+  `WalletFeatureDisabled`), and the `passphrase` key slots and plaintext guard of the imported-seed writes that take a
+  key slot.
 - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history` (section "Portfolio"), and
   the portfolio job of the sync service, which does not run while the switch is off.
 
@@ -1313,9 +1314,8 @@ request takes its challenge, also a refused one.
 ## Imported seeds
 
 A user can add existing BIP-39 seeds (recovery words of other wallets) to the passkey wallet as further wallets
-(measure M-03 part B of DFXswiss/intern `docs/systems/wallet/abgleich-endanwender-wallet-2026-12-04/massnahmen.md`;
-decision of the product owner of 2026-12-04, rule change approved by the owner on 2026-12-07: "alles vollständig und
-professionell umsetzen"). The rule is CONTRIBUTING.md, section "Seeds: device-encrypted ciphertext only": seeds and
+(measure M-03 part B; decision of the product owner of 2026-12-04, rule change approved by the owner on 2026-12-07:
+"alles vollständig und professionell umsetzen"). The rule is CONTRIBUTING.md, section "Seeds: device-encrypted ciphertext only": seeds and
 private keys never reach this service in plaintext; an imported seed is stored only as ciphertext made on the device,
 never with its key, and nothing in this service can decrypt it.
 
@@ -1469,11 +1469,12 @@ raise the floor for new slots while old ones stay readable; a password change re
 parameters. Sizes as for imported seeds: `nonce` 12 bytes, `ciphertext` 32 to 4096 bytes, `wrappedKey` 48 bytes; ids
 lower-case UUIDs chosen by the device.
 
-Plaintext guard: the writes of this section, and those of the imported seeds while the feature is on, refuse a raw body
-with 400 `PlaintextSecretRefused` when a field at any depth is named like a secret (for example `mnemonic`, `seed`,
-`privateKey`, `wif`, `xprv`, `password`, `passphrase`, `dataKey`, also inside a longer name such as `newPassword`) or a
-text is shaped like one (a phrase of twelve or more words, a WIF or extended private key, a 32-byte key in lower-case or
-`0x` hex). Nothing is stored. The WebAuthn assertion (`response`) of a password change is left to the passkey check,
+Plaintext guard: the writes that take a key slot (`POST seed`, `POST seed/password`, and, while the feature is on,
+`POST imported-seeds` and `POST imported-seeds/:id/slots`) refuse a raw body with 400 `PlaintextSecretRefused` when a
+field at any depth is named like a secret (for example `mnemonic`, `seed`, `privateKey`, `wif`, `xprv`, `password`,
+`passphrase`, `dataKey`, also inside a longer name such as `newPassword`) or a text is shaped like one (a phrase of
+twelve or more words, a WIF or extended private key, a 32-byte key in hex of any case, with or without `0x`). Nothing
+is stored. The WebAuthn assertion (`response`) of a password change is left to the passkey check,
 which refuses PRF results with 400 `PrfResultsRefused` as on the other ceremonies; it is never stored.
 
 Each wallet account may send 30 reads and 10 writes per hour to one instance (a sliding window in its memory); the next

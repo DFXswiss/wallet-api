@@ -5,7 +5,11 @@ import { PasskeyChallenge } from '../../src/entities/passkey-challenge.entity';
 import { PasskeyCredential } from '../../src/entities/passkey-credential.entity';
 import { PasskeyDiagnostic } from '../../src/entities/passkey-diagnostic.entity';
 import { WalletAccount } from '../../src/entities/wallet-account.entity';
-import { MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION, PasskeyService } from '../../src/passkey/passkey.service';
+import {
+  MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT,
+  MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION,
+  PasskeyService,
+} from '../../src/passkey/passkey.service';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 
 const ACCOUNT = '00000000-0000-4000-8000-00000000c0a1';
@@ -178,6 +182,19 @@ describe('the passkey step-up on Postgres', () => {
     expect(
       await failure(service.verifyStepUp(ACCOUNT, 'session-a', { challengeId: started.challengeId, response: prf })),
     ).toBe('400 PrfResultsRefused');
+  });
+
+  it('keeps at most twenty live step-up challenges per account and client, apart from its revoke challenges', async () => {
+    // Five live ones in each of four sessions: the limit of the account and client.
+    const sessions = MAX_LIVE_REVOKE_CHALLENGES_PER_CLIENT / MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION;
+    for (let session = 0; session < sessions; session++) {
+      for (let n = 0; n < MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION; n++) {
+        await begin(`session-${session}`);
+      }
+    }
+    expect(await failure(begin('session-new'))).toBe('429 ChallengeRateLimited');
+    // The revoke challenges of the account and client are counted on their own.
+    await service.beginRevocation(ACCOUNT, 'session-new', CLIENT, 'https://localhost');
   });
 
   it('keeps at most five live step-up challenges per session, apart from its revoke challenges', async () => {

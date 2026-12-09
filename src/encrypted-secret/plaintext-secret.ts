@@ -39,10 +39,10 @@ const SECRET_FIELD_WORDS = [
 /** A recovery phrase: twelve or more words of letters (any script) separated by white space. */
 const PHRASE = /^\p{L}+(?:\s+\p{L}+){11,}$/u;
 /**
- * A raw 32-byte private key in hex: lower case, or with `0x` in any case. Upper-case hex without `0x` is also a
- * canonical base64url text of 48 bytes (a wrapped key), so it is left to the other checks.
+ * A raw 32-byte private key in hex, in any case, with or without `0x`. A wrapped key or ciphertext of the same length in
+ * base64url uses 64 letters, digits, `-` and `_`; one made of hex digits only is too unlikely to matter.
  */
-const HEX_KEY = /^(?:0x[0-9a-fA-F]{64}|[0-9a-f]{64})$/;
+const HEX_KEY = /^(?:0x)?[0-9a-fA-F]{64}$/;
 /** A base58 text as long as a WIF key (51 or 52 characters) or an extended key (111 or 112). */
 const BASE58_CANDIDATE = /^[1-9A-HJ-NP-Za-km-z]{50,120}$/;
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';

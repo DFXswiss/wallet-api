@@ -487,7 +487,7 @@ function cases(context: Context): Case[] {
       session: true,
       json: {
         id: '00000000-0000-4000-8000-00000000a001',
-        payload: { v: 1, alg: 'A256GCM', nonce: 'AAAAAAAAAAAAAAAA', ciphertext: 'A'.repeat(64) },
+        payload: { v: 1, alg: 'A256GCM', nonce: 'AAAAAAAAAAAAAAAA', ciphertext: 'Q'.repeat(64) },
         slots: [
           {
             v: 1,
@@ -495,7 +495,7 @@ function cases(context: Context): Case[] {
             kind: 'passkey-prf',
             credentialId: 'bm90LW1pbmU',
             nonce: 'AAAAAAAAAAAAAAAA',
-            wrappedKey: 'A'.repeat(64),
+            wrappedKey: 'Q'.repeat(64),
           },
         ],
       },
@@ -514,7 +514,7 @@ function cases(context: Context): Case[] {
         kind: 'passkey-prf',
         credentialId: 'bm90LW1pbmU',
         nonce: 'AAAAAAAAAAAAAAAA',
-        wrappedKey: 'A'.repeat(64),
+        wrappedKey: 'Q'.repeat(64),
       },
     },
     {
@@ -556,7 +556,7 @@ function cases(context: Context): Case[] {
       session: true,
       json: {
         id: '00000000-0000-4000-8000-00000000d001',
-        payload: { v: 1, alg: 'A256GCM', nonce: 'AAAAAAAAAAAAAAAA', ciphertext: 'A'.repeat(64) },
+        payload: { v: 1, alg: 'A256GCM', nonce: 'AAAAAAAAAAAAAAAA', ciphertext: 'Q'.repeat(64) },
         slots: [
           {
             v: 1,
@@ -571,7 +571,7 @@ function cases(context: Context): Case[] {
               salt: 'A'.repeat(22),
             },
             nonce: 'AAAAAAAAAAAAAAAA',
-            wrappedKey: 'A'.repeat(64),
+            wrappedKey: 'Q'.repeat(64),
           },
         ],
       },
@@ -708,7 +708,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
                 salt: 'A'.repeat(22),
               },
               nonce: 'AAAAAAAAAAAAAAAA',
-              wrappedKey: 'A'.repeat(64),
+              wrappedKey: 'Q'.repeat(64),
             },
           },
         ],
