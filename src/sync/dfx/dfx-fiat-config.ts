@@ -25,8 +25,6 @@ export type DfxFiatSyncConfig =
       box: CredentialBox;
       /** Interval of `dfx.fiat-balances`. */
       balanceIntervalMs: number;
-      /** Interval of `dfx.fiat-rates`. */
-      rateIntervalMs: number;
       /** Linked accounts one run syncs at most; with more due, the job runs again right after the run. */
       batch: number;
       /** Entries per page of the movement history, and the pages one account reads at most per currency and run. */
@@ -59,7 +57,6 @@ export function readDfxFiatSyncConfig(
     apiUrl: dfx.link.apiUrl,
     box: dfx.link.box,
     balanceIntervalMs: integerVariable(env, 'SYNC_DFX_FIAT_INTERVAL_SECONDS', 60, 10, 3600) * 1000,
-    rateIntervalMs: integerVariable(env, 'SYNC_DFX_FIAT_RATE_INTERVAL_SECONDS', 60, 10, 3600) * 1000,
     batch: integerVariable(env, 'SYNC_DFX_FIAT_BATCH', 50, 1, 1000),
     historyPageSize: DFX_HISTORY_PAGE_SIZE,
     maxHistoryPages: DFX_MAX_HISTORY_PAGES,

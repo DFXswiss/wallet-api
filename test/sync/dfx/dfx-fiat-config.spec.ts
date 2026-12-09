@@ -28,13 +28,12 @@ describe('fiat balance sync configuration', () => {
     ).toThrow('SYNC_DFX_API_URL must be an https origin');
   });
 
-  it('reads the URL, the key, the intervals, and the batch', () => {
+  it('reads the URL, the key, the interval, and the batch', () => {
     const config = readDfxFiatSyncConfig(
       {
         SYNC_DFX_API_URL: 'https://api.example',
         SYNC_DFX_CREDENTIAL_KEY: KEY,
         SYNC_DFX_FIAT_INTERVAL_SECONDS: '30',
-        SYNC_DFX_FIAT_RATE_INTERVAL_SECONDS: '120',
         SYNC_DFX_FIAT_BATCH: '5',
       },
       'dev',
@@ -45,7 +44,6 @@ describe('fiat balance sync configuration', () => {
       configured: true,
       apiUrl: new URL('https://api.example'),
       balanceIntervalMs: 30_000,
-      rateIntervalMs: 120_000,
       batch: 5,
       historyPageSize: 100,
       maxHistoryPages: 20,
@@ -56,7 +54,7 @@ describe('fiat balance sync configuration', () => {
       'dev',
       on,
     );
-    expect(defaults).toMatchObject({ balanceIntervalMs: 60_000, rateIntervalMs: 60_000, batch: 50 });
+    expect(defaults).toMatchObject({ balanceIntervalMs: 60_000, batch: 50 });
     expect(() =>
       readDfxFiatSyncConfig(
         { SYNC_DFX_API_URL: 'https://api.example', SYNC_DFX_CREDENTIAL_KEY: KEY, SYNC_DFX_FIAT_BATCH: '0' },

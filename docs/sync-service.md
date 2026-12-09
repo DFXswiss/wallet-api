@@ -642,8 +642,10 @@ reservedDelta, orderId?, transactionUid?, created }`, `type` one of `DepositCred
   never with the credential or an answer.
 - **`dfx.fiat-balances`** (`SYNC_DFX_FIAT_INTERVAL_SECONDS`, 60 s): per run at most `SYNC_DFX_FIAT_BATCH` (50)
   `active` links that were not tried within the interval, never tried first. Per account the balances, then per
-  currency the movements created at or after the newest stored one (pages of 100, the next page from the newest time of
-  the page before, at most 20 pages per currency and run), stored in one transaction with `fiat_sync_state.synced_at`.
+  currency the movements created at or after one hour before the newest stored one (`HISTORY_OVERLAP_MS`, so a movement
+  the DFX API shows only after a newer one is still read; one read again is stored once; pages of 100, the next page
+  from the newest time of the page before, at most 20 pages per currency and run), stored in one transaction with
+  `fiat_sync_state.synced_at`.
   Like `dfx.links`, the store first locks the link while it is still `active` with the sealed credential that was read
   (`FOR UPDATE`), so nothing is stored for a link that was unlinked, refused, or linked again meanwhile. A failure for
   one account (`unauthorized`, `http-<status>`, `no-json`, `too-large`, `malformed`, `unreachable`, `history-stuck`, or
@@ -655,25 +657,26 @@ reservedDelta, orderId?, transactionUid?, created }`, `type` one of `DepositCred
 - **End of a link.** When `dfx.links` ends a link (`revoked` after an unlink, `refused`), it deletes the account's
   `fiat_*` rows with the credential in the same transaction, so a later link, possibly of another DFX account, starts
   empty. Deleting the wallet account deletes them as well (`ON DELETE CASCADE` over `dfx_link`).
-- **`dfx.fiat-rates`** (`SYNC_DFX_FIAT_RATE_INTERVAL_SECONDS`, 60 s): the value of one EUR and one CHF in `chf`,
+- **`dfx.fiat-rates`** (`fiatRateJob`, prepared, not scheduled yet): the value of one EUR and one CHF in `chf`,
   `eur`, and `usd`, derived from the stored BTC prices (BTC in the currency divided by BTC in EUR or CHF), written as
   `price_quote` and `price_point` rows of the assets `eur` and `chf`. No further source is asked. A derived quote
   carries the older `source_time` and `synced_at` of its two BTC quotes, and every point of a derived series the oldest
   `synced_at` of its two BTC series, so a rate never looks fresher than the BTC prices it comes from; a series is
   written again when its points or that time change. They are there for the pre-computed portfolio, which does not
-  value fiat holdings yet.
+  value fiat holdings yet. The portfolio job keys on every stored price series, so these rows would make it compute
+  every account again without any holding using them; the job is therefore scheduled together with the portfolio's
+  fiat holdings, in a later pull request.
 - **Portfolio source.** `fiatHoldings` (`src/sync/dfx/fiat-portfolio-source.ts`) gives the holdings `fiat:EUR` and
   `fiat:CHF` (source `fiat`, cents) with their ledger: value `available + reserved`, `pending` never counted, each
   movement with what it moved of `available + reserved`, and an opening entry for what the stored movements do not
   explain. It is the input for the pre-computed portfolio; the portfolio job does not call it yet.
 
-| Variable                              | Required | Meaning                                                                       |
-| ------------------------------------- | -------- | ----------------------------------------------------------------------------- |
-| `SYNC_DFX_API_URL`                    | yes      | as for the DFX history (below)                                                |
-| `SYNC_DFX_CREDENTIAL_KEY`             | yes      | as for the DFX history (below): the key that opens the sealed link credential |
-| `SYNC_DFX_FIAT_INTERVAL_SECONDS`      | no       | interval of `dfx.fiat-balances`, 60 (10 to 3600)                              |
-| `SYNC_DFX_FIAT_RATE_INTERVAL_SECONDS` | no       | interval of `dfx.fiat-rates`, 60 (10 to 3600)                                 |
-| `SYNC_DFX_FIAT_BATCH`                 | no       | linked accounts one run of `dfx.fiat-balances` syncs, 50                      |
+| Variable                         | Required | Meaning                                                                       |
+| -------------------------------- | -------- | ----------------------------------------------------------------------------- |
+| `SYNC_DFX_API_URL`               | yes      | as for the DFX history (below)                                                |
+| `SYNC_DFX_CREDENTIAL_KEY`        | yes      | as for the DFX history (below): the key that opens the sealed link credential |
+| `SYNC_DFX_FIAT_INTERVAL_SECONDS` | no       | interval of `dfx.fiat-balances`, 60 (10 to 3600)                              |
+| `SYNC_DFX_FIAT_BATCH`            | no       | linked accounts one run of `dfx.fiat-balances` syncs, 50                      |
 
 ## DFX history
 

@@ -118,7 +118,8 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
     "fiatBalances": false,
     "hardwareWallets": false,
     "passwordWallet": false,
-    "portfolioHistory": false
+    "portfolioHistory": false,
+    "ultra": false
   }
 }
 ```
@@ -1660,8 +1661,9 @@ are holdings with the source `fiat` and the assets `fiat:EUR` and `fiat:CHF` (`f
 `available + reserved`, `pending` is not counted, and every movement counts with what it moved of
 `available + reserved`. A transfer between fiat and crypto therefore counts once on each side: a buy from the balance
 leaves the fiat balance when it settles and arrives as an on-chain transaction; a sale leaves the chain and arrives as
-credited sale proceeds. Their values in CHF, EUR, and USD use the rates the sync service derives from the stored BTC
-prices (price assets `eur` and `chf`).
+credited sale proceeds. Their values in CHF, EUR, and USD use the rates derived from the stored BTC prices (price
+assets `eur` and `chf`, job `dfx.fiat-rates`, docs/sync-service.md "Fiat balances"), which is scheduled together with
+these holdings.
 
 For the merged DFX history, the movements become the entries `FiatDeposit`, `FiatBuy`, `FiatSell`, and `FiatPayout`
 (`fiatHistoryEntries`, `src/fiat/fiat-history.ts`): the movements of one order are one entry, and an order the history

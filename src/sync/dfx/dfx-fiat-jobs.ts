@@ -15,6 +15,12 @@ export const FIAT_RATES_JOB = 'dfx.fiat-rates';
 /** The history of an account is read from here on its first sync: everything the DFX API keeps. */
 const HISTORY_START = new Date(0);
 
+/**
+ * A later run reads again from this long before the newest stored movement, so a movement the DFX API makes visible
+ * after a newer one (with an older `created`) is still read; a movement read again is stored once.
+ */
+export const HISTORY_OVERLAP_MS = 60 * 60 * 1000;
+
 type Client = Pick<DfxFiatClient, 'balances' | 'history'>;
 
 export type FiatBalanceJobConfig = {
@@ -25,10 +31,11 @@ export type FiatBalanceJobConfig = {
 };
 
 /**
- * Reads the movements of every currency of one account created at or after the newest stored one (the same time is
- * read again and stored once). A page shorter than the page size is the end; a full page continues at the newest time
- * it holds. A full page whose entries all carry the time it started at cannot move on: the code `history-stuck`.
- * After `maxPages` pages the rest waits for the next run, which starts at the newest movement stored.
+ * Reads the movements of every currency of one account created at or after `HISTORY_OVERLAP_MS` before the newest
+ * stored one (what is read again is stored once). A page shorter than the page size is the end; a full page continues
+ * at the newest time it holds. A full page whose entries all carry the time it started at cannot move on: the code
+ * `history-stuck`. After `maxPages` pages the rest waits for the next run, which starts again from the newest movement
+ * stored, less the overlap.
  */
 async function readMovements(
   store: DfxFiatStore,
@@ -40,7 +47,8 @@ async function readMovements(
   // Pages overlap at the time they start at: a movement read twice is stored once, as last read.
   const movements = new Map<string, FiatMovement>();
   for (const currency of FIAT_CURRENCIES) {
-    let from = (await store.newestMovement(account.walletAccountId, currency)) ?? HISTORY_START;
+    const newest = await store.newestMovement(account.walletAccountId, currency);
+    let from = newest === null ? HISTORY_START : new Date(newest.getTime() - HISTORY_OVERLAP_MS);
     for (let page = 0; page < config.maxHistoryPages; page += 1) {
       const answer = await client.history(credential, currency, from, config.historyPageSize);
       for (const movement of answer.movements) {

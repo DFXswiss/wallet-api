@@ -2,7 +2,7 @@ import { parseX25519PublicKey, sealCredential } from '../../../src/dfx-history/c
 import { readSyncConfig } from '../../../src/sync/config';
 import { CredentialBox } from '../../../src/sync/dfx/credential-box';
 import { dfxFiatModule } from '../../../src/sync/dfx/dfx-fiat.module';
-import { FIAT_BALANCES_JOB, FIAT_RATES_JOB } from '../../../src/sync/dfx/dfx-fiat-jobs';
+import { FIAT_BALANCES_JOB } from '../../../src/sync/dfx/dfx-fiat-jobs';
 import type { SyncContext } from '../../../src/sync/sync-app';
 import { MemoryLogger, RecordingDb } from '../support/fakes';
 import { CREDENTIAL, testKeys } from './fixtures';
@@ -50,7 +50,7 @@ describe('fiat balance module of the sync service', () => {
     ]);
   });
 
-  it('runs the balance and the rate job while the feature is on, and triggers the balance job on a backlog', async () => {
+  it('runs only the balance job while the feature is on, and triggers it on a backlog', async () => {
     const keys = testKeys();
     const { ctx, trigger } = context({
       SYNC_DFX_API_URL: 'http://dfx-api:1',
@@ -62,10 +62,8 @@ describe('fiat balance module of the sync service', () => {
     const module = await dfxFiatModule({ enabled: () => true, fetch: async () => Promise.reject(new Error('down')) })(
       ctx,
     );
-    expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([
-      [FIAT_BALANCES_JOB, 60_000],
-      [FIAT_RATES_JOB, 60_000],
-    ]);
+    // `dfx.fiat-rates` is not scheduled until the portfolio takes fiat holdings in.
+    expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([[FIAT_BALANCES_JOB, 60_000]]);
     const keyId = CredentialBox.fromEncoded(keys.privateKey, 'KEY').keyId;
     const recipient = parseX25519PublicKey(keys.publicKey, 'KEY');
     const due = ['a', 'b'].map((account) => ({

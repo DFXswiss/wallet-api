@@ -203,16 +203,17 @@ describe('fiat balances in the database', () => {
   });
 
   it('syncs every linked account with its own credential, reads the history page by page, and stores it once', async () => {
+    const accountA = {
+      balances: balances([10_000n, 2_000n, 500n], [5_000n, 0n, 0n]),
+      movements: [
+        mv('d1', 'DepositCredited', '2026-12-01T10:00:00Z', 15_000n, 0n),
+        mv('r1', 'BuyReserved', '2026-12-02T10:00:00Z', -5_000n, 5_000n, { orderId: 'o1' }),
+        mv('s1', 'BuySettled', '2026-12-03T10:00:00Z', 0n, -3_000n, { orderId: 'o1' }),
+        mv('c1', 'DepositCredited', '2026-12-04T10:00:00Z', 5_000n, 0n, { currency: 'CHF', transactionUid: 'T1' }),
+      ],
+    };
     const api = fakeApi({
-      [CRED_A]: {
-        balances: balances([10_000n, 2_000n, 500n], [5_000n, 0n, 0n]),
-        movements: [
-          mv('d1', 'DepositCredited', '2026-12-01T10:00:00Z', 15_000n, 0n),
-          mv('r1', 'BuyReserved', '2026-12-02T10:00:00Z', -5_000n, 5_000n, { orderId: 'o1' }),
-          mv('s1', 'BuySettled', '2026-12-03T10:00:00Z', 0n, -3_000n, { orderId: 'o1' }),
-          mv('c1', 'DepositCredited', '2026-12-04T10:00:00Z', 5_000n, 0n, { currency: 'CHF', transactionUid: 'T1' }),
-        ],
-      },
+      [CRED_A]: accountA,
       [CRED_B]: { balances: balances([0n, 0n, 0n]), movements: [] },
     });
     const log = new MemoryLogger();
@@ -265,7 +266,8 @@ describe('fiat balances in the database', () => {
     ]);
     expect(await store.account('00000000-0000-4000-8000-0000000000ee')).toEqual({ link: null, balances: [] });
 
-    // The next run starts at the newest stored movement of each currency and stores it once.
+    // The next run starts one overlap (an hour) before the newest stored movement of each currency and stores what it
+    // reads again once.
     api.history.mockClear();
     await job.run();
     expect(
@@ -273,10 +275,19 @@ describe('fiat balances in the database', () => {
         .filter(([credential]) => credential === CRED_A)
         .map(([, currency, from]) => [currency, from.toISOString()]),
     ).toEqual([
-      ['EUR', '2026-12-03T10:00:00.000Z'],
-      ['CHF', '2026-12-04T10:00:00.000Z'],
+      ['EUR', '2026-12-03T09:00:00.000Z'],
+      ['CHF', '2026-12-04T09:00:00.000Z'],
     ]);
     expect(await source.query(`SELECT count(*)::int AS "n" FROM "fiat_balance_movement"`)).toEqual([{ n: 4 }]);
+
+    // A movement the DFX API shows only now, created before the newest stored one but within the overlap, is read.
+    accountA.movements.push(mv('late', 'DepositCredited', '2026-12-03T09:30:00Z', 1_000n, 0n));
+    await job.run();
+    expect(
+      (
+        await source.query(`SELECT "id" FROM "fiat_balance_movement" WHERE "wallet_account_id" = $1 ORDER BY "id"`, [A])
+      ).map((row: { id: string }) => row.id),
+    ).toEqual(['c1', 'd1', 'late', 'r1', 's1']);
     expect(log.entries).toEqual([]);
   });
 
