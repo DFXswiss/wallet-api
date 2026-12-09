@@ -121,7 +121,8 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
     "hardwareWallets": false,
     "passwordWallet": false,
     "portfolioHistory": false,
-    "ultra": false
+    "ultra": false,
+    "walletManagement": false
   }
 }
 ```
