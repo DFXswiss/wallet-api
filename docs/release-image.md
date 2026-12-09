@@ -7,7 +7,7 @@ of pull requests run again, the release workflows run again on GitHub-hosted run
 a person with write access to
 `dfxswiss/wallet-api` on Docker Hub publishes the image by hand with `scripts/release-image.sh`. The script does what
 the workflow does and checks the image before anything is published. This manual fallback is a deviation from the rule
-that deployments are fully automatic (CONTRIBUTING.md, "Branch flow and deployments: rule and today's deviation"); it
+that deployments are fully automatic (CONTRIBUTING.md, "Branch flow and deployments"); it
 ends once an admin switches the release workflows on again.
 
 ## What you need
@@ -113,13 +113,7 @@ secret only through the `with:`, `env:` or `secrets:` the test scans), and a dif
 `yaml` package read a file (the test resolves merge keys and refuses duplicate keys, so it reads at least as much as
 GitHub runs). `secrets['GITHUB_TOKEN']` counts as a stored secret (stricter than needed).
 
-One job reads a secret outside an environment: `e2e` of `full-stack-e2e.yml` (the Full-stack E2E check, see
-CONTRIBUTING.md). It hands exactly the repository secret `E2E_API_CHECKOUT_KEY`, a read-only deploy key of the private
-API repository, to the shared full-stack workflow, and nothing else. It runs without an environment because the check
-must not create a GitHub deployment on every pull request event. The test exempts exactly that shape: that file, that
-job, a `secrets:` map with only that key whose value names only that secret, no other secret use, no identity token and
-no `environment:`; any other form of it fails. The key grants read access to the API source only; it is no release
-credential, and it is not one of the secrets steps 1 to 3 below move into the environments.
+No job reads a secret outside an environment; the test has no exemption.
 
 The `environment:` lines alone protect nothing. When a job names an environment that does not exist, GitHub creates it
 on the first run, without a branch policy and without secrets, and the job runs; repository and organization secrets
@@ -160,20 +154,9 @@ or `develop` starts one:
    (a change in that repository, made by its owner); otherwise a `development` job can send `image-published` with the
    tag `latest`.
 5. Branch protection (Settings > Branches or rulesets) of `main`, `staging` and `develop` against direct pushes and
-   force pushes: changes only through pull requests with at least one required approval, `develop` included. `staging`
-   is today updated only by `staging-from-main.yml`, so its rule must let GitHub Actions push. This is a deviation
-   from the rule of the DFX development and release workflow (CONTRIBUTING.md, "Branch flow and deployments: rule and
-   today's deviation"): under the rule `staging` takes changes only through the release pull request from `develop`,
-   and its rule then lets no workflow push. Until then, the limit: a workflow run's
-   `GITHUB_TOKEN` acts as the GitHub Actions app, whichever workflow it is, so a rule that lets `staging-from-main.yml`
-   push lets every workflow run with `contents: write` push to `staging` as well, also a workflow that a person with
-   write access adds on a branch of their own and starts with `workflow_dispatch`. GitHub offers no rule that allows
-   one workflow file only. A push made with a run's `GITHUB_TOKEN` starts no `push` workflow, so such a push publishes
-   `stg` only when a run with `actions: write` or a person with write access then dispatches `wallet-api-stg.yml` on
-   `staging` (as `staging-from-main.yml` does with `gh workflow run wallet-api-stg.yml --ref staging`; a dispatch by a
-   person would be a manual step, which the rule of automatic deployments excludes). A `GITHUB_TOKEN` cannot push
-   changes to workflow files (that needs the `workflows` permission, which it never has), so such a push cannot change
-   the workflows that `staging` runs.
+   force pushes: changes only through pull requests with at least one required approval, `develop` included. `staging` takes changes only through the
+   release pull request from `develop` (CONTRIBUTING.md, "Branch flow and deployments"), so its rule lets no workflow
+   push.
 6. Required: the image publish endpoint (`https://image-published.dfxserve.com/v1/image-published`) checks the claims
    of the identity token. For every tag it requires the claim `repository` `DFXswiss/wallet-api`, and it accepts a
    token for the `latest` tag only with `environment` `production` and `ref` `refs/heads/main`; for `stg` only with
@@ -184,6 +167,6 @@ or `develop` starts one:
    an endpoint still configured for the old `sub` refuses the tokens of the release jobs, so its configuration must be
    changed together with steps 1 and 2. This is a setting of the endpoint, not of GitHub.
 7. No required reviewers and no wait timer on `production`, `staging` or `development`: a deployment runs without a
-   manual step or approval between the merge and the rollout (CONTRIBUTING.md, "Branch flow and deployments: rule and
-   today's deviation"). `main` itself only moves through the reviewed release pull request (`main-from-develop.yml`,
-   `release-pr-author.yml`) once step 5 is applied.
+   manual step or approval between the merge and the rollout (CONTRIBUTING.md, "Branch flow and deployments").
+   `staging` and `main` only move through the release pull requests (`release-source-branch.yml`,
+   `release-pr-author.yml`, `release-pr-status.yml`) once step 5 is applied.
