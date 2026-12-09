@@ -209,8 +209,8 @@ with 400 `SlotKindNotSupported`.
 - `dfxHistory`: the DFX account link and the merged history (`/v1/wallet/dfx-link`, `/v1/wallet/history`) and their
   sync jobs (section "DFX history").
 - `fiatBalances`: `GET /v1/wallet/fiat` and the fiat balance job `dfx.fiat-balances` (section "Fiat balances"; it runs
-  only while `dfxHistory` is on as well). Switching it on in `stg` or `prd` needs the regulatory and contractual check of customer
-  fiat balances first.
+  only while `dfxHistory` is on as well). Switching it on in `stg` or `prd` needs the regulatory and contractual check
+  of customer fiat balances first.
 - `hardwareWallets`: `bip32Derivation: true` of `POST /v1/wallet/bitcoin/:blockchain/prepare` (section "Hardware
   wallets"). While it is off, `bip32Derivation: true` answers 403 `WalletFeatureDisabled` after the family check, the
   session check, the JSON type check, and the prepare budget (429 `PrepareRateLimited`), before every check of the
@@ -1602,9 +1602,9 @@ Balances and their history come only from this service's database. The account i
 section "DFX history": with the DFX login the app creates the read-only credential and hands it to this service
 (`PUT /v1/wallet/dfx-link`), which stores it only sealed to the sync service's key (`dfx_link`). The sync service opens
 it, reads the balances and their movements from the DFX API with it (`SYNC_DFX_CREDENTIAL_KEY` and `SYNC_DFX_API_URL`,
-as for the DFX history), and writes `fiat_balance`, `fiat_balance_movement`, and `fiat_sync_state` (docs/sync-service.md,
-"Fiat balances"). An unlink (`POST /v1/wallet/dfx-link/delete`) or a refused credential ends the link, and the sync
-service deletes these rows with the credential. Placing an order (deposit instructions, buy from the balance, sell into
+as for the DFX history), and writes `fiat_balance`, `fiat_balance_movement`, and `fiat_sync_state`
+(docs/sync-service.md, "Fiat balances"). An unlink (`POST /v1/wallet/dfx-link/delete`) or a refused credential ends the
+link, and the sync service deletes these rows with the credential. Placing an order (deposit instructions, buy from the balance, sell into
 the balance, payout) goes from the wallet to the DFX API through the DFX login, the exception of the architecture rule;
 it shows here once the sync service has read it. The link routes need the feature `dfxHistory`; while it is off no
 account can link, and an account without an `active` link answers `notLinked`.
@@ -1760,8 +1760,8 @@ user's DFX account gains) or `out`. Asset ids are `<network id>:<symbol>` (for e
   `DfxLinkActive` while a link is `active` or `revoking` (unlink first), 503 `DfxLinkNotConfigured` without
   `WALLET_DFX_CREDENTIAL_PUBLIC_KEY`.
 - `POST /v1/wallet/dfx-link/delete`: 204. Unlinks: the sync service revokes the credential at the DFX API, deletes it
-  and the account's DFX rows (its fiat balances included), and the history keeps only the chain transactions. A credential the DFX API does not
-  take back within a day is deleted all the same. Without an active link nothing changes.
+  and the account's DFX rows (its fiat balances included), and the history keeps only the chain transactions. A
+  credential the DFX API does not take back within a day is deleted all the same. Without an active link nothing changes.
 - `GET /v1/wallet/history?limit=1..100&cursor=`: `{ entries, nextCursor, matchedAt }`, newest first (default 50).
   `nextCursor` is passed as `cursor` for the next page and is null on the last one; `matchedAt` is the last match of
   the account, null before the first. Each entry: `{ id, kind, state, time, legs: [{ assetId, amount, direction }],
