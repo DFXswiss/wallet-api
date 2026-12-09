@@ -29,7 +29,9 @@ Owner decisions, stated as given:
 
 **The LNURL server and the rule.** The LNURL server talks to the SSP and to Breez itself: it asks the SSP for invoices
 for the wallets' identities, under its own Spark identity and the Breez API key (sections 8 and 10). It holds no wallet
-key and no wallet data from wallet-api, and it reaches neither wallet-api nor the device. The sync service is the only
+key and no access to wallet-api's database; of a wallet it receives only the registration the sync service sends (the
+identity public key, the derived name, the domain and the description), and it reaches neither wallet-api nor the
+device. The sync service is the only
 caller of its `/lnurlpay` paths (sections 3 and 7); the edge is its only other caller, limited to the public GET paths
 of section 9. These limits hold for every deployment of the server. By the owner decision of 2026-12-09 the server is
 outside the scope of [architecture-rule.md](architecture-rule.md), which stays unchanged; its own calls to the SSP and
@@ -511,9 +513,10 @@ L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 a
 - **L5.** Receive shows the address with copy and QR code, and the `pending` and `failed` states. Accepted with UI
   tests of the three states; the app reads the address only through `WalletApi`.
 - **L6.** Isolated configuration pull requests, each only on a person's order (`CONTRIBUTING.md`, "Development and
-  release workflow"): first `lightningAddress` on in `dev`; then one that switches it on in `stg` and `prd` together
-  (and `loc` while it follows Production), so Staging and Production never differ, tested on Staging; only the owner
-  merges into Production. Accepted live on DEV: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
+  release workflow"), each for an environment where `spark` is on or together with `spark` in the same pull request:
+  first `lightningAddress` on in `dev`; then one that switches it on in `stg` and `prd` together (and `loc` while it
+  follows Production), so `stg.ts` and `prd.ts` stay equal and the deployed Staging and Production differ only during
+  that ordered release, while it is tested on Staging; only the owner merges into Production. Accepted live on DEV: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
   offline and the payment completes; the next session claims it; the same passkey on a second device shows the same
   address.
 
@@ -549,8 +552,8 @@ Findings, where the decided setup does not work exactly as stated:
   invoices and holds a Breez API key (sections 8 and 10). Owner decision of 2026-12-09: the architecture rule covers
   only wallet-api, the passkey wallet in packages and the app, so this separate program is outside its scope and the
   sync service registering with it is what rule 3 allows. [architecture-rule.md](architecture-rule.md) stays
-  unchanged. The server keeps the limits of section 1: no wallet key, no wallet-api data, no path into wallet-api or
-  the device, the sync service the only caller of `/lnurlpay`, public traffic only through the edge.
+  unchanged. The server keeps the limits of section 1: no wallet key, no access to wallet-api's database (only the
+  registration data the sync service sends), no path into wallet-api or the device, the sync service the only caller of `/lnurlpay`, public traffic only through the edge.
 
 Open points for the owner or for a run:
 
