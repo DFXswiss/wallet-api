@@ -1,0 +1,148 @@
+import { Inject, Injectable } from '@nestjs/common';
+import { DataSource } from 'typeorm';
+import { MULTISIG_DESCRIPTOR_PREFIX, notOwnedByOther } from '../bitcoin/chain/chain.store';
+import { fixedOfWallet } from '../bitcoin/receipt/bitcoin-receipt.store';
+import { readSnapshot } from '../database/read-snapshot';
+import type { HistoryDetail, HistoryEntry, HistoryEntryDetail } from '../dfx-history/history-entry';
+import { PRICE_ASSET, PriceCurrency } from '../prices/price-periods';
+import {
+  NearestPoint,
+  PRICE_TOLERANCE_SECONDS,
+  ReceiptPriceStore,
+  StoredPrice,
+  selectStoredPrice,
+} from '../receipts/receipt-price.store';
+import { isBusinessKind, needsStoredPrice, valuationTime } from './business-receipt';
+import type { ExportEntry } from './cointracking-export';
+
+/** The widest tolerance of a stored price: rows farther away than this are never read. */
+const MAX_TOLERANCE_SECONDS = Math.max(...Object.values(PRICE_TOLERANCE_SECONDS));
+
+export type BusinessReceiptRows = {
+  entry: HistoryEntryDetail;
+  /** A business transaction that needs it: the stored BTC price at its valuation time, or null. */
+  storedPrice: StoredPrice | null;
+  /**
+   * A chain transaction of the wallet: the wallet of the account whose descriptor holds an address of it (null: the
+   * passkey wallet, else the id of the imported seed), else the wallet of `account_wallet` that holds a fixed address
+   * of it (its id), as the chain receipt takes it; null when none does.
+   */
+  importId: string | null;
+};
+
+/**
+ * The reads of the business receipts and the CoinTracking export: the merged history the sync service stored
+ * (`wallet_history_entry`), the stored BTC prices (`price_point`), and for a chain transaction the descriptor or the
+ * wallet of `account_wallet` that holds it. Only reads, on one read-only snapshot each; nothing else is reached.
+ */
+@Injectable()
+export class BusinessReceiptStore {
+  constructor(@Inject(DataSource) private readonly dataSource: DataSource) {}
+
+  /** The entry `id` of the account with what its receipt needs, or null when the account has no such entry. */
+  read(walletAccountId: string, id: string, currency: PriceCurrency): Promise<BusinessReceiptRows | null> {
+    return readSnapshot(this.dataSource, async (db) => {
+      const [row] = await db.query(
+        `SELECT "entry", "detail" FROM "wallet_history_entry" WHERE "wallet_account_id" = $1 AND "id" = $2`,
+        [walletAccountId, id],
+      );
+      if (!row) {
+        return null;
+      }
+      const entry: HistoryEntryDetail = {
+        ...(row.entry as HistoryEntry),
+        ...(row.detail as HistoryDetail),
+      };
+      let storedPrice: StoredPrice | null = null;
+      if (needsStoredPrice(entry)) {
+        storedPrice = await new ReceiptPriceStore(db).priceAt(currency, valuationTime(entry));
+      }
+      let importId: string | null = null;
+      const tx = entry.chainTxIds[0];
+      if (!isBusinessKind(entry.kind) && tx) {
+        // As the chain receipt takes a wallet: a DFX Ultra descriptor (`wsh(`) is no descriptor of the passkey wallet or
+        // of an imported seed, and an address another account owns is no address of this account.
+        const [wallet] = await db.query(
+          `SELECT d."encrypted_secret_id" FROM "btc_address_transaction" x
+           JOIN "btc_watched_address" w ON w."blockchain" = x."blockchain" AND w."address" = x."address"
+           JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id"
+           WHERE x."blockchain" = $1 AND d."wallet_account_id" = $2 AND x."txid" = $3
+             AND d."descriptor" NOT LIKE '${MULTISIG_DESCRIPTOR_PREFIX}' AND ${notOwnedByOther('w')}
+           ORDER BY d."encrypted_secret_id" NULLS FIRST LIMIT 1`,
+          [tx.networkId, walletAccountId, tx.txId.toLowerCase()],
+        );
+        if (wallet) {
+          importId = wallet.encrypted_secret_id;
+        } else {
+          // Else the wallet of section "Wallets" that holds a fixed address of it (`fixedOfWallet`, as the chain receipt
+          // takes it): its own receipt, never the passkey wallet's.
+          const [held] = await db.query(
+            `SELECT a."id" FROM "btc_address_transaction" x
+             JOIN "btc_watched_address" w ON w."blockchain" = x."blockchain" AND w."address" = x."address"
+             JOIN "account_wallet_address" f ON f."blockchain" = x."blockchain" AND f."address" = x."address"
+             JOIN "account_wallet" a ON a."id" = f."wallet_id"
+             WHERE x."blockchain" = $1 AND f."wallet_account_id" = $2 AND x."txid" = $3
+               AND ${notOwnedByOther('w')} AND ${fixedOfWallet('w', 'a."id"')}
+             ORDER BY a."created_at", a."id" LIMIT 1`,
+            [tx.networkId, walletAccountId, tx.txId.toLowerCase()],
+          );
+          importId = held?.id ?? null;
+        }
+      }
+      return { entry, storedPrice, importId };
+    });
+  }
+
+  /**
+   * The completed entries of the account, newest first, each with the stored BTC price in EUR at its valuation time
+   * (the nearest point of each series within the widest tolerance, chosen as for a receipt).
+   */
+  completed(walletAccountId: string): Promise<ExportEntry[]> {
+    return readSnapshot(this.dataSource, async (db) => {
+      const rows: {
+        id: string;
+        entry: HistoryEntry;
+        detail: HistoryDetail;
+        resolution: string | null;
+        price_time: Date | null;
+        price: number | string | null;
+        distance: number | string | null;
+      }[] = await db.query(
+        `SELECT e."id", e."entry", e."detail", p."resolution", p."time" AS "price_time", p."price", p."distance"
+         FROM "wallet_history_entry" e
+         CROSS JOIN LATERAL (
+           SELECT COALESCE((e."detail" -> 'times' ->> 'completed')::timestamptz, e."time") AS "at") v
+         LEFT JOIN LATERAL (
+           SELECT DISTINCT ON ("resolution") "resolution", "time", "price",
+             abs(extract(epoch FROM ("time" - v."at"))) AS "distance"
+           FROM "price_point"
+           WHERE "asset" = $2 AND "currency" = 'eur'
+             AND "time" BETWEEN v."at" - make_interval(secs => $3) AND v."at" + make_interval(secs => $3)
+           ORDER BY "resolution", abs(extract(epoch FROM ("time" - v."at"))), "time") p ON true
+         WHERE e."wallet_account_id" = $1 AND e."state" = 'completed'
+         ORDER BY e."time" DESC, e."id" DESC, p."resolution"`,
+        [walletAccountId, PRICE_ASSET, MAX_TOLERANCE_SECONDS],
+      );
+      const entries = new Map<string, { entry: HistoryEntryDetail; points: NearestPoint[] }>();
+      for (const row of rows) {
+        let item = entries.get(row.id);
+        if (!item) {
+          item = { entry: { ...row.entry, ...row.detail }, points: [] };
+          entries.set(row.id, item);
+        }
+        if (row.resolution !== null) {
+          item.points.push({
+            resolution: row.resolution,
+            time: new Date(row.price_time as Date),
+            price: Number(row.price),
+            distance: Number(row.distance),
+          });
+        }
+      }
+      return [...entries.values()].map(({ entry, points }) => ({
+        entry,
+        eurPrice: selectStoredPrice(points),
+      }));
+    });
+  }
+}

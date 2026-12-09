@@ -7,7 +7,7 @@ import {
   formatPrice,
   formatTime,
   groupDigits,
-  rateCents,
+  rateUnits,
 } from '../../src/receipts/receipt-format';
 import { parseReceiptLanguage } from '../../src/receipts/receipt-request';
 
@@ -38,8 +38,9 @@ describe('receipt formats', () => {
   });
 
   it('values an amount with exactly the stated rate, the price rounded half up to cents', () => {
-    expect(rateCents(72_000.004)).toBe(7_200_000n);
-    expect(rateCents(72_000.125)).toBe(7_200_013n); // half up
+    expect(rateUnits(72_000.004)).toEqual({ units: 7_200_000n, decimals: 2 });
+    expect(rateUnits(72_000.125)).toEqual({ units: 7_200_013n, decimals: 2 }); // half up
+    expect(rateUnits(1_000)).toEqual({ units: 100_000n, decimals: 2 });
     expect(formatPrice(72_000.004, 'chf', 'en')).toBe('72,000.00 CHF');
     // 100 BTC at the stated 72,000.00 CHF: 7,200,000.00 CHF, not 7,200,000.40 from the unrounded price.
     expect(fiatCents(btc(10_000_000_000n), 72_000.004)).toBe(720_000_000n);
@@ -60,6 +61,24 @@ describe('receipt formats', () => {
 
   it('formats a price to cents', () => {
     expect(formatPrice(72_000.5, 'eur', 'de')).toBe("72'000.50 EUR");
+  });
+
+  it('keeps six significant digits of a price below 1000, so a cheap asset is valued at its own rate', () => {
+    const usdt = { id: 'Ethereum:USDT', symbol: 'USDT', decimals: 6 };
+    // 10,000 USDT bought for 7,934 CHF: the rate 0.7934 is stated and used as it is, not as 0.79.
+    expect(rateUnits(0.7934)).toEqual({ units: 793_400n, decimals: 6 });
+    expect(formatPrice(0.7934, 'chf', 'en')).toBe('0.7934 CHF');
+    expect(fiatCents({ asset: usdt, units: 10_000_000_000n }, 0.7934)).toBe(793_400n);
+    // A price far below a cent keeps its digits: 10,000,000 units at 0.000004 CHF are 40.00 CHF, not 0.00.
+    const shib = { id: 'Ethereum:SHIB', symbol: 'SHIB', decimals: 0 };
+    expect(rateUnits(0.000004)).toEqual({ units: 400_000n, decimals: 11 });
+    expect(formatPrice(0.000004, 'chf', 'fr')).toBe('0,000004 CHF');
+    expect(fiatCents({ asset: shib, units: 10_000_000n }, 0.000004)).toBe(4_000n);
+    // Six significant digits, half up; at least the cents; at most 18 decimals.
+    expect(formatPrice(12.3456789, 'eur', 'de')).toBe('12.3457 EUR');
+    expect(formatPrice(2, 'eur', 'en')).toBe('2.00 EUR');
+    expect(rateUnits(1e-30)).toEqual({ units: 0n, decimals: 18 });
+    expect(rateUnits(0)).toEqual({ units: 0n, decimals: 6 });
   });
 
   it('writes times in UTC, ISO order in English and day first otherwise', () => {

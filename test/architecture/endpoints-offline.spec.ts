@@ -712,6 +712,25 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/history/d-T1',
       session: true,
     },
+    // The business receipts of the merged history (feature businessReceipts, switched on here): rendered in the process
+    // from the rows of this service's database.
+    {
+      route: 'GET /v1/wallet/history/:id/receipt',
+      label: 'PDF receipt of a history entry',
+      status: 404,
+      code: 'HistoryEntryNotFound',
+      method: 'GET',
+      path: '/v1/wallet/history/d-T1/receipt?currency=chf',
+      session: true,
+    },
+    {
+      route: 'GET /v1/wallet/history/export/cointracking',
+      label: 'CoinTracking export',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/history/export/cointracking',
+      session: true,
+    },
 
     // The wallet seed of a password account (feature passwordWallet, switched on for this test): the database of this
     // service only. The test account is inserted without seedProtection, so it is a prf account.

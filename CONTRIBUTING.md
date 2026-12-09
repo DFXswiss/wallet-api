@@ -112,10 +112,10 @@ slow job faster instead of raising its `timeout-minutes`.
   with the passkey step-up of a password change and the migration `1798810000000-PasswordWallet`), of the asset
   registry with the feature switches (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the
   pre-computed portfolio (its sync job, its routes, and the migration `1798800000000-PortfolioHistory`), of the DFX
-  history (its sync jobs, its routes, and the migration `1798950000000-DfxHistory`), of the wallets of an account
-  (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat balances
-  (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), among them the grants of the two
-  database roles, and 100 % coverage of their modules.
+  history (its sync jobs, its routes, and the migration `1798950000000-DfxHistory`) with its business receipts and
+  CoinTracking export, of the wallets of an account (routes, the shared plaintext detector, and the migration
+  `1799010000000-WalletManagement`), and of the fiat balances (their sync jobs, the route, and the migration
+  `1799100000000-FiatBalance`), among them the grants of the two database roles, and 100 % coverage of their modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
 - The full-stack E2E passes (Full-stack E2E): the workflow `full-stack-e2e.yml` calls the shared workflow
@@ -408,7 +408,13 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    fails closed for a guarded route without a feature), a sync job of a feature is registered only while its switch is
    on, and `test/wallet-features.spec.ts` and the tests of each feature cover both positions
    (`test/dfx-history/dfx-history-http.spec.ts`, `test/sync/dfx/dfx-config.spec.ts`, `test/sync/dfx/dfx-module.spec.ts`
-   for `dfxHistory`, `test/ultra-feature-guard.spec.ts` for `ultra`). Deviation: a feature that
+   for `dfxHistory`, `test/ultra-feature-guard.spec.ts` for `ultra`, `test/business-receipts/business-receipt-http.spec.ts`
+   for `businessReceipts`). Deviation: `GET /v1/wallet/history/:id/receipt` (on while `businessReceipts` and
+   `dfxHistory` are on) answers a chain entry with the chain receipt, and refuses it while `chainReceipts` is off (403
+   `WalletFeatureDisabled`) or the `bitcoin` family is off (403 `WalletFamilyDisabled`) only after the session check,
+   the receipt budget, the check of the query, and the read of the entry, because only the entry says whether it is a
+   chain entry (README.md, "Business receipts"). Recommendation: keep it so; the route itself is refused before the
+   session check while its own switches are off. Deviation: a feature that
    is a request field of a route that stays on (`hardwareWallets`, `bip32Derivation` of `POST prepare`) refuses that
    field with the same answer only after what the route does before its service runs: the family check
    (`BitcoinFamilyGuard`), the session check (which reads the session from the database), the JSON type check, and the

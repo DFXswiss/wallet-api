@@ -19,6 +19,13 @@ class WalletFeaturesDto {
   assetList: boolean;
 
   @ApiProperty({
+    description:
+      'PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/:id/receipt, /v1/wallet/history/export/cointracking)',
+    example: false,
+  })
+  businessReceipts: boolean;
+
+  @ApiProperty({
     description: 'PDF receipt of a chain transaction (GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt)',
     example: false,
   })

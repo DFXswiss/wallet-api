@@ -115,6 +115,7 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
   "families": { "bitcoin": true, "spark": false, "evm": false },
   "features": {
     "assetList": false,
+    "businessReceipts": false,
     "chainReceipts": false,
     "dfxHistory": false,
     "fiatBalances": false,
@@ -198,17 +199,21 @@ feature is on in `dev` and off in `stg` and `prd` until it is released; `loc` fo
 or value of a route that stays on refuses it while off as named below, with the same answer or, for a `passphrase` slot,
 with 400 `SlotKindNotSupported`.
 
-| Environment (`ENVIRONMENT`) | `assetList` | `chainReceipts` | `dfxHistory` | `fiatBalances` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` | `ultra` | `walletManagement` |
-| --------------------------- | ----------- | --------------- | ------------ | -------------- | ----------------- | ---------------- | ------------------ | ------- | ------------------ |
-| `prd`                       | `false`     | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false` | `false`            |
-| `stg`                       | `false`     | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false` | `false`            |
-| `dev`                       | `true`      | `true`          | `true`       | `true`         | `true`            | `true`           | `true`             | `true`  | `true`             |
-| `loc`                       | `false`     | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false` | `false`            |
+| Environment (`ENVIRONMENT`) | `assetList` | `businessReceipts` | `chainReceipts` | `dfxHistory` | `fiatBalances` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` | `ultra` | `walletManagement` |
+| --------------------------- | ----------- | ------------------ | --------------- | ------------ | -------------- | ----------------- | ---------------- | ------------------ | ------- | ------------------ |
+| `prd`                       | `false`     | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false` | `false`            |
+| `stg`                       | `false`     | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false` | `false`            |
+| `dev`                       | `true`      | `true`             | `true`          | `true`       | `true`         | `true`            | `true`           | `true`             | `true`  | `true`             |
+| `loc`                       | `false`     | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false` | `false`            |
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
+- `businessReceipts`: `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`, the PDF
+  receipt of a history entry and the CoinTracking export (section "Business receipts"). Both also need `dfxHistory`.
 - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
   transaction (section "`GET transactions/:txid/receipt`"). The route belongs to the family `bitcoin`, which it checks
-  first: while the family is off it answers 403 `WalletFamilyDisabled`.
+  first: while the family is off it answers 403 `WalletFamilyDisabled`. The receipt of a chain entry of
+  `GET /v1/wallet/history/:id/receipt` needs both as well; it is refused after the entry is read (section "Business
+  receipts").
 - `dfxHistory`: the DFX account link and the merged history (`/v1/wallet/dfx-link`, `/v1/wallet/history`) and their
   sync jobs (section "DFX history").
 - `fiatBalances`: `GET /v1/wallet/fiat` and the fiat balance job `dfx.fiat-balances` (section "Fiat balances"; it runs
@@ -902,8 +907,8 @@ of the database only, read in one read-only snapshot: the transaction (`btc_tran
   an hour for `1w` and `1m`, a day for `1y` and `all`). Without such a price the receipt states no fiat value and says
   why; it never estimates one. A pending transaction, a confirmed one whose block time is not known yet, and a
   transaction on `BitcoinTestnet4` or `BitcoinRegtest` (no market value) get no fiat value either, each with its reason.
-  The rate is the stored price rounded half up to cents, and fiat values are the amounts times exactly that rate,
-  rounded half up to cents;
+  The rate is the stored price rounded half up to six significant digits but at least to cents (the price of BTC to
+  cents), and fiat values are the amounts times exactly that rate, rounded half up to cents;
 - the chain transaction: its id, block, block hash, and confirmations.
 
 The transaction must be one of the chosen wallet's addresses on that blockchain: an address of one of the wallet's
@@ -919,8 +924,9 @@ another wallet of the account that none of these rules gives to the chosen walle
 `TransactionNotFound`, the same as a transaction the database does not hold and as an `importId` of no wallet of the
 account.
 
-Each wallet account may ask for 10 receipts per minute (a sliding window in the memory of each running instance); the
-next request answers 429 `ReceiptRateLimited` before anything is checked or read. Every request that passes the
+Each wallet account may ask for 10 receipts per minute (a sliding window in the memory of each running instance), one
+budget shared with the business receipts and the CoinTracking export (section "Business receipts"); the next request
+answers 429 `ReceiptRateLimited` before anything is checked or read. Every request that passes the
 session check uses the budget, also one that is then refused.
 
 The checks run in this order: family (403 `WalletFamilyDisabled`), feature (403 `WalletFeatureDisabled`), session
@@ -1978,6 +1984,49 @@ Tables (other parts of the wallet, the fiat balance and the accounting, read the
 - `fiat_sync_state`, `fiat_balance`, `fiat_balance_movement` (section "Fiat balances"): the fiat balances read with the
   same credential. Only the sync service writes them; they are deleted with the DFX rows when the link ends, and their
   readers treat every state but `active` as not linked.
+
+### Business receipts
+
+Documents of the merged history, behind the feature `businessReceipts` and the feature `dfxHistory` (section
+"Features"): while either is off, both routes answer 403 `WalletFeatureDisabled` before the session check. Both need a
+wallet session and are rendered in this process from the rows of this service's database only (`wallet_history_entry`,
+`price_point`, and for a chain entry the rows of its chain receipt), each read in one read-only snapshot; nothing else is
+reached and nothing is written. They share the receipt budget of the chain receipt: 10 requests per wallet account and
+minute across the three receipt routes, then 429 `ReceiptRateLimited`. Answers carry `Cache-Control: no-store`.
+
+- `GET /v1/wallet/history/:id/receipt?currency=chf|eur|usd&language=de|en|fr|it`: the PDF receipt of the entry `:id`
+  of `GET /v1/wallet/history`, `Content-Disposition: attachment; filename="receipt-<id>-<language>.pdf"`. Checks in
+  this order: `currency` (400 `CurrencyInvalid`), `language` (400 `LanguageInvalid`), then the entry: one the account
+  does not have, also another account's or a malformed id, answers 404 `HistoryEntryNotFound`. A chain entry (`send`,
+  `receive`, `self`) answers the chain receipt of its transaction, of the wallet of the account that holds it (the
+  passkey wallet first, else the imported seed, else the wallet of section "Wallets" that holds it as a fixed address,
+  as the chain receipt takes its `importId`), with the answers of that route
+  (section "`GET transactions/:txid/receipt`") and under its switches: 403 `WalletFamilyDisabled` while the bitcoin
+  family is off, 403 `WalletFeatureDisabled` while `chainReceipts` is off. A business transaction of DFX (`buy`, `sell`, `swap`,
+  `deposit`, `referral`) gets the receipt of that transaction: its status, type, times, and payment method; its amounts
+  as DFX reported them from the wallet's point of view (what was paid to DFX, what came from it, a chargeback), the fees
+  DFX charged as included in the amount paid, and the wallet's own network fee as a debit on top; the DFX reference,
+  state, and reason; and each chain transaction with its network, id, direction, the wallet's amount, and block time
+  (`Reported by DFX` for one the wallet does not sync). Only a `completed` or `returned` transaction gets fiat values,
+  each asset at its own rate: the rate of the DFX transaction between the asset and `currency` where it has one (taken
+  the way that matches the transaction's own amounts), else BTC at the stored price at the time it was completed (as for
+  the chain receipt), and an amount in `currency` at its face value. Each rate is stated as the chain receipt states
+  its rate (six significant digits, at least cents), so an asset priced below one keeps its digits. An amount without
+  such a rate is listed without a value, with a note; without any rate the receipt states no fiat value and says why.
+  It never estimates one.
+- `GET /v1/wallet/history/export/cointracking?scope=all|withoutDfxExport`: the completed entries as a CoinTracking CSV
+  (`text/csv; charset=utf-8`, `attachment; filename="cointracking-dfx-wallet-<scope>-<UTC date>.csv"`), newest first,
+  with the exchange `DFX Wallet` and the columns `type`, `buyAmount`, `buyAsset`, `sellAmount`, `sellAsset`, `fee`,
+  `feeAsset`, `exchange`, `tradeGroup`, `comment` (`DFX <uid>` or empty), `date` (the completion time, ISO 8601),
+  `txid`, `buyValueInEur`, `sellValueInEur`. The amounts are what moved the balance, as CoinTracking books them; the
+  fee column is information only. A buy, sell, or swap is a `Trade` (sold is the whole amount paid, in which the fees
+  of DFX are included, plus the wallet's own network fee in that unit; the fees of DFX plus that network fee are named
+  as the fee), a referral reward `Reward / Bonus`, an incoming payment or bank deposit `Deposit`, a sent payment
+  `Withdrawal` of the payment plus its network fee, and a transfer between own addresses `Other Fee`. EUR values: an amount in EUR at its face value, BTC at the stored EUR price at the
+  entry's time, else empty. `withoutDfxExport` leaves out the buys, sells, swaps, and referral rewards that the
+  CoinTracking export of the DFX account already holds, so the two exports together count nothing twice. The file holds
+  amounts, symbols, times, transaction ids, and the DFX reference only; a field a spreadsheet would read as a formula is
+  prefixed with an apostrophe. 400 `ScopeInvalid` for any other `scope`.
 
 ## Password wallet
 

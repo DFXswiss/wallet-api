@@ -4,6 +4,9 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 
 // The features of wallet-api that are deployed switched off until they are released, one boolean switch each:
 // - `assetList`: `GET /v1/wallet/assets`, the central registry of networks and assets (README.md, "Assets").
+// - `businessReceipts`: `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`, the PDF
+//   receipt of an entry of the merged history and its CoinTracking export (README.md, "Business receipts"); they also
+//   need `dfxHistory`.
 // - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
 //   transaction of the wallet (README.md, "GET transactions/:txid/receipt").
 // - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
@@ -29,6 +32,7 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // (WalletFeatureGuard). `GET /v1/wallet/config` answers every switch under `features`.
 export const WALLET_FEATURES = [
   'assetList',
+  'businessReceipts',
   'chainReceipts',
   'dfxHistory',
   'fiatBalances',
