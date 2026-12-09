@@ -160,10 +160,10 @@ every 30 s fetch adds a row. A source time already stored stays as it is, and th
 never change or delete one. Receipts read a price there first (docs/receipts.md); the series below keep one point per
 step and drop what is older than their period.
 
-`price_quote` and the series take the same source time; `price_quote` takes only a newer source time; on the same
-or an older one it keeps its price and source time and only refreshes `synced_at`. A series point at a source time it
-already holds keeps its price, so a current price fetched again for a source time already stored changes none of
-them.
+`price_quote` and `price_tick` take the source time, the series the same time to the whole second; `price_quote` takes
+only a newer source time; on the same or an older one it keeps its price and source time and only refreshes `synced_at`.
+A series point at a source time it already holds keeps its price, so a current price fetched again for a source time
+already stored changes none of them.
 
 A past price does not change, so a series is kept, not fetched again. Its history job starts it from the source; until
 then the price routes answer 503 `PricesNotSynced` for it. From then on the current price extends every series: one
