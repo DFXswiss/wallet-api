@@ -17,9 +17,10 @@ Owner decisions, stated as given:
 - On the address domain a thin edge proxy answers only the public LNURL paths, forces JSON responses and refuses every
   name that does not match the pattern. Registration paths (`/lnurlpay/*`) are not public.
 - [architecture-rule.md](architecture-rule.md) is binding: no wallet-api endpoint reaches another service or forwards a
-  request; only the sync service does. The device only signs ([spark-spike.md](spark-spike.md), sections 1 and 6). Rule
-  3 also forbids the decided LNURL server's own calls to the SSP and Breez; that exception has not been granted (F6),
-  and no build step that runs the server starts before the F6 gate of section 12 is passed.
+  request; only the sync service does. The device only signs ([spark-spike.md](spark-spike.md), sections 1 and 6).
+- Owner decision of 2026-12-09: the architecture rule covers only wallet-api, the passkey wallet in packages and the
+  app. Breez's LNURL server is a separate program outside its scope, and the sync service registering with it is what
+  rule 3 allows. No exception to the rule is needed (F6, settled).
 - Zap receipts and the payment webhook are out of scope (section 11).
 - Owner decision of 2026-12-07: the first version is plain receive only, without Nostr zaps and without a payment
   webhook. The LNURL server runs without Nostr and webhook configuration (no `--nsec`, no `--webhook-domain`), and the
@@ -30,13 +31,12 @@ Owner decisions, stated as given:
 for the wallets' identities, under its own Spark identity and the Breez API key (sections 8 and 10). It holds no wallet
 key and no wallet data from wallet-api, and it reaches neither wallet-api nor the device. The sync service is the only
 caller of its `/lnurlpay` paths (sections 3 and 7); the edge is its only other caller, limited to the public GET paths
-of section 9. Rule 3 of [architecture-rule.md](architecture-rule.md) lets only the sync service reach external
-providers, and [spark-spike.md](spark-spike.md), section 1, says only the sync service talks to the SSP and Breez. The
-decided LNURL server therefore needs an exception to the rule, which only the owner can grant (F6 in section 13). This
-document does not change the rule.
+of section 9. These limits hold for every deployment of the server. By the owner decision of 2026-12-09 the server is
+outside the scope of [architecture-rule.md](architecture-rule.md), which stays unchanged; its own calls to the SSP and
+Breez are therefore no breach of rule 3, and the sync service's calls to it are what rule 3 allows.
 
-Three points of this list do not work exactly as stated; they are written down in section 13 (F1, F2 and F6) and are
-not designed around.
+Two points of this list do not work exactly as stated; they are written down in section 13 (F1 and F2) and are not
+designed around.
 
 ## 2. Sources and method
 
@@ -464,21 +464,13 @@ until the owner switches it on per environment.
 | ---- | ------------------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------- |
 | L0   | wallet-api (sync)        | no LNURL server while off; the proxy forwards only the expected register signature | `syncWallet` writes no sign request and calls no LNURL server |
 | L1   | wallet-api               | table, job `address`, `GET /v1/wallet/spark/lightning-address`                     | `test:spark` and `check:architecture`                         |
-| L2   | wallet-api (sync)        | once the F6 gate is passed: job `spark.address`, register check, derivation        | option 1: register against a local LNURL server on regtest    |
+| L2   | wallet-api (sync)        | job `spark.address`, proxy register check, derivation                              | register against a local LNURL server on regtest              |
 | L3   | DFXswiss/packages        | device rule of section 4, derivation, `WalletApi` route                            | unit tests of every message of section 4                      |
-| L4   | deployment configuration | once the F6 gate is passed: LNURL server, internal route, edge rules               | option 1: public surface of section 9, from outside on DEV    |
+| L4   | deployment configuration | LNURL server, internal route, edge rules                                           | the public surface of section 9, checked from outside on DEV  |
 | L5   | DFXswiss/app             | Receive shows the address and its states                                           | UI tests of `pending`, `registered`, `failed`                 |
 | L6   | wallet-api               | switch on for DEV, then STG; production after the owner's decision                 | live test on DEV, described below the table                   |
 
-"Option 1" in the table is F6's first option; under the second, those acceptance tests are replaced (the F6 gate below).
-
-L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 and L4 before L6.
-
-**The F6 gate.** L2 and L4 run the Breez LNURL server, which connects to the SSP at start. Both wait for the owner's
-decision on F6. With the first option they start only once rule 3 of [architecture-rule.md](architecture-rule.md) and
-[spark-spike.md](spark-spike.md), section 1, are amended. With the second option no Breez LNURL server that connects
-to the SSP runs at all: L2's register test, L4 and the checks of O6 are replaced by invoice requests that leave only
-through the sync service. In detail:
+L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 and L4 before L6. In detail:
 
 - **L0.** While the address is off, the sync service overwrites the default with `lnurlDomain = undefined`, so the
   SDK builds no LNURL server client (`resolve_lnurl_server_client`, `breez-sdk/core/src/sdk_builder.rs:1044`; F4); the
@@ -492,7 +484,7 @@ through the sync service. In detail:
   `GET /v1/wallet/spark/lightning-address`, database only, behind `families.spark` and an environment switch for the
   address, added to the README's list of Spark routes. Accepted when `npm run test:spark` (route, table, grants, 100 % coverage) and `npm run check:architecture`
   (the route reaches nothing outside the database) pass.
-- **L2.** Starts only once the F6 gate is passed. The job `spark.address` of section 7, the proxy's register check bound to the row, and the derivation of
+- **L2.** The job `spark.address` of section 7, the proxy's register check bound to the row, and the derivation of
   section 5 with fixed test vectors. Accepted when, in `npm run test:sync`, a wallet with scripted device answers
   gets `registered` with the derived name from an LNURL server of the sync service's pin with its own Postgres on
   regtest, reached through a host entry with `Host` = the address domain; a refusal, a timeout, 409 and 429 give the
@@ -502,7 +494,7 @@ through the sync service. In detail:
   that a register message is signed only with the device's own name, domain, description and a fresh timestamp, that
   every other message of section 4, the forms from before `v2`, a DFX login text and the proof title are refused, and
   that the shown address equals the derivation.
-- **L4.** Starts only once the F6 gate is passed. Then, per environment:
+- **L4.** Per environment:
   the LNURL server at the sync service's pin with its own database, allow-list, mainnet
   Breez API key and `--scheme https`; the internal route from the sync service's container (section 3); the edge
   rules of section 9 on the address domain. Accepted when, on DEV from outside, the public paths answer JSON with the
@@ -543,15 +535,12 @@ Findings, where the decided setup does not work exactly as stated:
   the wire (`0.28.3` `breez-sdk/lnurl-models/src/lib.rs:34-41`) and the server has domain aliases; a `0.27.2` server
   requires the description. With the description always sent (section 7) both versions verify the same bytes, but
   the server should run at the sync service's pin and move with it.
-- **F6, the LNURL server under the architecture rule.** The decided self-hosted LNURL server asks the SSP for invoices
-  and holds a Breez API key (sections 8 and 10). Rule 3 of [architecture-rule.md](architecture-rule.md) lets only the
-  sync service reach external providers, and only its container may reach the outside (same document, "What the rule
-  means in practice"); [spark-spike.md](spark-spike.md), section 1, says the same for the SSP and Breez. So the
-  decision cannot work while the rule stays unchanged. Owner, choose one: amend rule 3 and that sentence to name this
-  server as a second program that may talk to the SSP and Breez, within the limits of section 1 (no wallet key, no
-  wallet-api data, no path into wallet-api or the device, the sync service the only caller of `/lnurlpay`, public
-  traffic only through the edge); or run the invoice requests through the sync service instead, which the Breez LNURL
-  server does not support as built.
+- **F6, the LNURL server under the architecture rule: settled.** The self-hosted LNURL server asks the SSP for
+  invoices and holds a Breez API key (sections 8 and 10). Owner decision of 2026-12-09: the architecture rule covers
+  only wallet-api, the passkey wallet in packages and the app, so this separate program is outside its scope and the
+  sync service registering with it is what rule 3 allows. [architecture-rule.md](architecture-rule.md) stays
+  unchanged. The server keeps the limits of section 1: no wallet key, no wallet-api data, no path into wallet-api or
+  the device, the sync service the only caller of `/lnurlpay`, public traffic only through the edge.
 
 Open points for the owner or for a run:
 
@@ -570,7 +559,7 @@ Open points for the owner or for a run:
   `comment` until the wallet shows comments.
 - **O5, not in the first build.** Giving up an address (no account deletion exists; the device refuses `unregister`),
   and the bech32 LNURL form `/lnurlp/<name>` (needed only if the app shows an LNURL QR code instead of the address).
-- **O6, to be measured or checked**, all only once the F6 gate of section 12 is passed. Acceptance of L2: a register through the proxy signers
+- **O6, to be measured or checked.** Acceptance of L2: a register through the proxy signers
   and a device with the delays of [spark-spike.md](spark-spike.md), section 4; that the SDK's Node build reaches the
   internal route through the container's host entry (its HTTP goes through the runtime's `fetch`). Acceptance of L4
   and L6: a payment to the address while the device is offline and its claim at the next session; whether the server
