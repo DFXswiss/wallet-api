@@ -23,6 +23,28 @@ export const slot = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
+/** Argon2id parameters at the floor, as the device sends them. */
+export const kdf = (overrides: Record<string, unknown> = {}) => ({
+  name: 'argon2id',
+  version: 19,
+  memoryKiB: 65536,
+  iterations: 3,
+  parallelism: 1,
+  salt: b64(16, 7),
+  ...overrides,
+});
+
+/** A valid passphrase slot envelope as the device sends it (feature passwordWallet). */
+export const passphraseSlot = (overrides: Record<string, unknown> = {}) => ({
+  v: 1,
+  id: '00000000-0000-4000-8000-0000000000c1',
+  kind: 'passphrase',
+  kdf: kdf(),
+  nonce: b64(12, 4),
+  wrappedKey: b64(48, 5),
+  ...overrides,
+});
+
 /** A lower-case UUID numbered `n` in its last group. */
 export const uuid = (prefix: string, n: number) =>
   `00000000-0000-4000-8000-${prefix}${String(n).padStart(12 - prefix.length, '0')}`;

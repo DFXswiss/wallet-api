@@ -35,22 +35,30 @@ this service and the sync service, not from the device (there is no exception fo
 Spark address and return destination checks and prices from its database. LNURL and Lightning-address lookups go
 through this service, which answers from its database; only the sync service contacts the LNURL servers (until step
 7b of docs/sync-migration-plan.md they are switched off). A pull
-request that moves the seed or the private key into this service is incomplete; the one exception is an imported seed
-as device-made ciphertext, section "Imported seeds: device-encrypted ciphertext only".
+request that moves the seed or the private key into this service in plaintext is incomplete; a seed reaches it only as
+device-made ciphertext, section "Seeds: device-encrypted ciphertext only".
 
-## Imported seeds: device-encrypted ciphertext only
+## Seeds: device-encrypted ciphertext only
 
-Seeds and private keys never reach this service. The one exception is an imported seed (M-03 part B): the service
-stores it only as ciphertext made on the device, never in plaintext and never with the key to it, and nothing in the
-service can decrypt it. This is the rule for the imported seeds
-of measure M-03 part B (DFXswiss/intern `docs/systems/wallet/abgleich-endanwender-wallet-2026-12-04/massnahmen.md`),
-approved by the owner on 2026-12-07 ("alles vollständig und professionell umsetzen", including this rule change). The
-routes and the format are README.md, section "Imported seeds".
+Seeds and private keys never reach this service in plaintext. A seed reaches it only as ciphertext made on the device,
+never with the key to it, and nothing in the service can decrypt it. Two kinds of seed are stored this way:
 
-A pull request is incomplete when it lets a seed, a BIP-39 passphrase, a private key, a PRF output, a data key, or a key
-that wraps one reach this service in plaintext (in a request, a response, a log, the database, or a backup); when it
-adds code that could decrypt a stored ciphertext or wrapped key (`test/encrypted-secret/imported-seed.controller.spec.ts`
-checks `src/` for it); or when it logs a stored ciphertext or wrapped key.
+- An imported seed (M-03 part B): the rule for the imported seeds of measure M-03 part B, approved by the owner on
+  2026-12-07 ("alles vollständig und professionell umsetzen", including this rule change). Routes and format:
+  README.md, section "Imported seeds".
+- The wallet's own seed of an account whose passkey has no PRF (feature `passwordWallet`): the device wraps its data key
+  under a key it derives from the user's personal password with Argon2id, and the service stores the ciphertext, the
+  wrapped key, and the public Argon2id parameters. The owner's requirements for the DFX Wallet ask for passkeys without
+  PRF with a mandatory personal password; this extension of the rule came with the pull request that adds the feature
+  and was approved by the owner on 2026-12-08, with the order to merge the wallet requirements completed in full.
+  Routes and format: README.md, section "Password wallet".
+
+A pull request is incomplete when it lets a seed, a BIP-39 passphrase, a private key, a PRF output, a personal
+password, a key derived from one, a data key, or a key that wraps one reach this service in plaintext (in a request, a
+response, a log, the database, or a backup); when it adds code that could decrypt a stored ciphertext or wrapped key, or
+derive a key from a password (`test/encrypted-secret/imported-seed.controller.spec.ts` checks `src/` for both); when it
+weakens the minimum Argon2id parameters of README.md, section "Password wallet"; or when it logs a stored ciphertext or
+wrapped key.
 
 The repository starts with `main` only. The `ensure-branches.yml` workflow creates `develop` when that ref is absent.
 The `staging-from-main.yml` workflow owns `staging`, and nothing else does: it creates `staging` when absent,
@@ -87,10 +95,11 @@ slow job faster instead of raising its `timeout-minutes`.
   [docs/architecture-rule.md](docs/architecture-rule.md)).
 - `npm run test:sync` passes (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
-  database, of the price routes, of the encrypted secrets (imported seeds), of the asset registry with the feature
-  switches (`test/wallet-features.spec.ts`), of the receipts of chain transactions, and of the pre-computed portfolio
-  (its sync job, its routes, and the migration `1798800000000-PortfolioHistory`), among them the grants of the two
-  database roles, and 100 % coverage of their modules.
+  database, of the price routes, of the encrypted secrets (imported seeds and the wallet seed of the password wallet,
+  with the passkey step-up of a password change and the migration `1798810000000-PasswordWallet`), of the asset
+  registry with the feature switches (`test/wallet-features.spec.ts`), of the receipts of chain transactions, and of
+  the pre-computed portfolio (its sync job, its routes, and the migration `1798800000000-PortfolioHistory`), among them
+  the grants of the two database roles, and 100 % coverage of their modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
 
@@ -369,12 +378,19 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    prepare budget (429 `PrepareRateLimited`); it comes before every check of the service and before any database
    access of the route's own logic (README.md, "Features"), because the route itself must keep working without the
    field. Recommendation: keep it so; a request
-   field cannot be refused before the route that carries it. Deviation: `ultra` has no sync job of its own; the Bitcoin
-   sync derives, scans and watches every stored `wsh(` descriptor whatever `ultra` says, the portfolio job counts their
-   addresses, and `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel` releases an Ultra prepared payment
-   while `ultra` is off. While it is off no descriptor can be registered, so this concerns only descriptors stored while
-   it was on. Recommendation: in the follow-up of the Bitcoin sync above, the sync leaves out `wsh(` descriptors and the
-   cancel route leaves out Ultra prepared payments while `ultra` is off, with tests of both positions.
+   field cannot be refused before the route that carries it. Deviation: `passwordWallet` is also a request value of
+   the imported-seed writes, which stay on: while it is off, a `passphrase` slot answers 400 `SlotKindNotSupported`
+   (not 403) after the session check, the JSON type check, and the write budget (429 `ImportedSeedRateLimited`), so it
+   counts against the budget. On `POST imported-seeds/:id/slots` the JSON type check no longer asks such a slot for a
+   `credentialId`, where before the feature one without it answered 400 `BadRequest` before the budget; on
+   `POST imported-seeds` the answer is unchanged (README.md, "Features"). Recommendation: keep it so; the slot kind is
+   checked by the service that checks every other field of a slot. Deviation: `ultra` has no sync job of its own; the
+   Bitcoin sync derives, scans and watches every stored `wsh(` descriptor whatever `ultra` says, the portfolio job
+   counts their addresses, and `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel` releases an Ultra
+   prepared payment while `ultra` is off. While it is off no descriptor can be registered, so this concerns only
+   descriptors stored while it was on. Recommendation: in the follow-up of the Bitcoin sync above, the sync leaves out
+   `wsh(` descriptors and the cancel route leaves out Ultra prepared payments while `ultra` is off, with tests of both
+   positions.
 6. Runtime overrides may only switch further off, never on. Met for the switches of the files: there is no runtime
    override; they are read once at boot and do not change while the process runs. The Bitcoin sync of point 5 is the
    exception: a deployment variable starts it whatever the `bitcoin` switch says.

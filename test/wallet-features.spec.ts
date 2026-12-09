@@ -24,10 +24,38 @@ const BASE_ENV = {
 // The switches each environment file must carry: on in dev, off in stg and prd until released, and off in loc, which
 // follows Production (CONTRIBUTING.md, "Feature configuration", point 7).
 const EXPECTED = {
-  prd: { assetList: false, chainReceipts: false, hardwareWallets: false, portfolioHistory: false, ultra: false },
-  stg: { assetList: false, chainReceipts: false, hardwareWallets: false, portfolioHistory: false, ultra: false },
-  dev: { assetList: true, chainReceipts: true, hardwareWallets: true, portfolioHistory: true, ultra: true },
-  loc: { assetList: false, chainReceipts: false, hardwareWallets: false, portfolioHistory: false, ultra: false },
+  prd: {
+    assetList: false,
+    chainReceipts: false,
+    hardwareWallets: false,
+    passwordWallet: false,
+    portfolioHistory: false,
+    ultra: false,
+  },
+  stg: {
+    assetList: false,
+    chainReceipts: false,
+    hardwareWallets: false,
+    passwordWallet: false,
+    portfolioHistory: false,
+    ultra: false,
+  },
+  dev: {
+    assetList: true,
+    chainReceipts: true,
+    hardwareWallets: true,
+    passwordWallet: true,
+    portfolioHistory: true,
+    ultra: true,
+  },
+  loc: {
+    assetList: false,
+    chainReceipts: false,
+    hardwareWallets: false,
+    passwordWallet: false,
+    portfolioHistory: false,
+    ultra: false,
+  },
 } as const;
 
 // Every feature set to the same value.
@@ -36,17 +64,19 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the asset list, the chain receipts, the hardware wallets, the portfolio history and DFX Ultra', () => {
+  it('knows exactly the six wallet features, in alphabetical order', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
       'chainReceipts',
       'hardwareWallets',
+      'passwordWallet',
       'portfolioHistory',
       'ultra',
     ]);
     expect(isWalletFeature('assetList')).toBe(true);
     expect(isWalletFeature('chainReceipts')).toBe(true);
     expect(isWalletFeature('hardwareWallets')).toBe(true);
+    expect(isWalletFeature('passwordWallet')).toBe(true);
     expect(isWalletFeature('portfolioHistory')).toBe(true);
     expect(isWalletFeature('ultra')).toBe(true);
     expect(isWalletFeature('__proto__')).toBe(false);

@@ -28,9 +28,10 @@ Owner decision of 2026-12-01:
   see the Spark balance and history in its own database, exactly as it sees Bitcoin data: the wallet reads only from the
   wallet-api database.
 
-  Note (2026-12-07): this still holds for Spark. The only seed wallet-api stores is an imported seed (M-03 part B) as
-  ciphertext made on the device, without the key to it (README.md, section "Imported seeds"; CONTRIBUTING.md, section
-  "Imported seeds: device-encrypted ciphertext only").
+  Note (2026-12-07, extended 2026-12-08): this still holds for Spark. The only seeds wallet-api stores are ciphertexts
+  made on the device, without the key to them: imported seeds (M-03 part B) and the wallet seed of a passkey without
+  PRF under the user's password (README.md, sections "Imported seeds" and "Password wallet"; CONTRIBUTING.md, section
+  "Seeds: device-encrypted ciphertext only"). DFX holds no key that can open them.
 
 ## 2. Sources and method
 

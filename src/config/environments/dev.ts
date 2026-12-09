@@ -18,6 +18,7 @@ export const DevEnvironment: EnvironmentConfig = {
     assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
     chainReceipts: true, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
     hardwareWallets: true, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
+    passwordWallet: true, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
     ultra: true, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
   },

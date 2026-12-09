@@ -55,6 +55,9 @@ module.exports = {
     // M-03 part B: the encrypted secrets (endpoint side).
     'src/migrations/1798730000000-EncryptedSecret.ts',
     'src/encrypted-secret/**/*.ts',
+    // The password wallet (feature passwordWallet) on top of them.
+    'src/migrations/1798810000000-PasswordWallet.ts',
+    // Step 6: the index of the unsubmitted prepared payments.
     'src/migrations/1798750000000-PreparedPaymentUnsubmittedIndex.ts',
     // The DFX Ultra account (endpoint side; its descriptors are in `src/bitcoin/chain/`).
     'src/migrations/1798900000000-UltraMultisig.ts',

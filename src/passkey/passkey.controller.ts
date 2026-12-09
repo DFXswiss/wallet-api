@@ -3,6 +3,9 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Request, Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { ClientKeyService, ClientKeys } from '../common/client-key.service';
+import { walletError } from '../common/wallet-error';
+import { WalletFeatures } from '../config/wallet-features';
+import { SEED_PROTECTIONS, SeedProtection } from '../entities/wallet-account.entity';
 import { PasskeyConfiguredGuard } from './passkey-configured.guard';
 import { CHALLENGE_RETRY_AFTER_SECONDS, PasskeyService } from './passkey.service';
 import { RegistrationLimiter } from './registration-limiter';
@@ -10,8 +13,11 @@ import { RegistrationLimiter } from './registration-limiter';
 /** At most one warning per this interval about requests without a public client address. */
 export const NO_CLIENT_WARNING_INTERVAL_MS = 60_000;
 
-/** Runs a begin and adds `Retry-After` when the challenge lock was busy; the exception filter answers. */
-async function retryWhenBusy<T>(response: Response, begin: () => Promise<T>): Promise<T> {
+/**
+ * Runs a begin and adds `Retry-After` when the challenge lock was busy; the exception filter answers. Also used by the
+ * step-up begin of a password change (`WalletSeedController`).
+ */
+export async function retryWhenBusy<T>(response: Response, begin: () => Promise<T>): Promise<T> {
   try {
     return await begin();
   } catch (error) {
@@ -32,6 +38,7 @@ export class PasskeyController {
     private readonly passkeys: PasskeyService,
     private readonly clients: ClientKeyService,
     private readonly registrations: RegistrationLimiter,
+    private readonly features: WalletFeatures,
   ) {}
 
   /**
@@ -69,18 +76,37 @@ export class PasskeyController {
     };
   }
 
+  /**
+   * The optional `seedProtection` of a registration (feature `passwordWallet`): absent is `prf`, as before the feature.
+   * While the feature is off, a present field answers 403 `WalletFeatureDisabled`, so a device that asks for a password
+   * wallet never gets a `prf` account; another value than `prf` or `password` answers 400 `SeedProtectionInvalid`.
+   */
+  private seedProtectionOf(body: unknown): SeedProtection {
+    const value = (body as { seedProtection?: unknown } | null | undefined)?.seedProtection;
+    if (value === undefined) {
+      return 'prf';
+    }
+    this.features.assertEnabled('passwordWallet');
+    if (!(SEED_PROTECTIONS as readonly unknown[]).includes(value)) {
+      throw walletError(400, 'SeedProtectionInvalid');
+    }
+    return value as SeedProtection;
+  }
+
   @Post('register/finish')
   @HttpCode(200)
   @UseGuards(PasskeyConfiguredGuard)
   finishRegistration(@Req() request: Request, @Body() body: unknown) {
+    // First, so a refused field charges no budget.
+    const seedProtection = this.seedProtectionOf(body);
     // Before the service: every finish of a known client uses its client budget, also one that then fails. The budget
     // its network shares is charged only by a finish that creates an account.
     const client = this.clientOf(request, 'register/finish', 'no registration limit applies');
     if (!client) {
-      return this.passkeys.finishRegistration(body);
+      return this.passkeys.finishRegistration(body, undefined, seedProtection);
     }
     this.registrations.takeClient(client);
-    return this.passkeys.finishRegistration(body, () => this.registrations.takeNetwork(client));
+    return this.passkeys.finishRegistration(body, () => this.registrations.takeNetwork(client), seedProtection);
   }
 
   @Post('authenticate/begin')
