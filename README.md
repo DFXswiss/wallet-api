@@ -2206,9 +2206,8 @@ a manual run publishes only from the channel's own branch. The publishing jobs r
 `development`, `staging` and `production`. These protect the release secrets only once the settings in
 [docs/release-image.md](docs/release-image.md), "GitHub settings of the release workflows", are applied: the
 environments with their branch policy and secrets, the repository secrets deleted, separate credentials per
-environment and branch protection by an admin of this repository, the check of `image-published` per tag by the owner
-of the repository in `DISPATCH_REPO`, and the required claim check by the operator of the image publish endpoint;
-until then the
+environment and branch protection by an admin of this repository, and the check of `image-published` per tag by the owner
+of the repository in `DISPATCH_REPO`; until then the
 `environment:` lines alone protect nothing. Separate credentials keep the `staging` and `development` jobs from
 writing `latest` only once `stg` and `beta` are published to repositories of their own; until then that residual
 stays. The image is built for
