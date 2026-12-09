@@ -451,9 +451,9 @@ and accepted (2.2) and the sync service at the tip.
   exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell`, and
   `POST /v1/fiat-balance/payout`). Wallet data, the fiat balances, their history, and the state of an order included,
   never reaches the wallet through the DFX API (the app never reads it there); it comes only from wallet-api, so C2 to
-  C4 stay violations. With the owner's order of 8 December 2026 the login also creates the read-only DFX history credential,
-  which the app hands to wallet-api; the sync service reads the DFX business transactions and the fiat balances with it
-  (README.md, "DFX history" and "Fiat balances").
+  C4 stay violations. With the owner's order of 8 December 2026 the login also creates the read-only DFX history
+  credential, which the app hands to wallet-api; the sync service reads the DFX business transactions and the fiat
+  balances with it (README.md, "DFX history" and "Fiat balances").
 
 Open:
 

@@ -1347,8 +1347,8 @@ between two of these addresses counts once, with its fee. The descriptors of the
 is one holding (`assetId`, the key of the asset registry, and `source`, `chain` today; the fiat balances are prepared as
 the source `fiat`, section "Fiat balances", but not taken in yet); a further asset or source adds holdings, never a
 second count of the same wallet. Only the blockchains the sync service of the environment syncs are valued
-(`SYNC_BITCOIN_BLOCKCHAINS`, docs/sync-service.md; on `prd` only `Bitcoin`): the balance of a wallet on another blockchain is never known there, so
-it is not part of the portfolio and the answer has no asset for it.
+(`SYNC_BITCOIN_BLOCKCHAINS`, docs/sync-service.md; on `prd` only `Bitcoin`): the balance of a wallet on another
+blockchain is never known there, so it is not part of the portfolio and the answer has no asset for it.
 
 ### `GET portfolio`
 
