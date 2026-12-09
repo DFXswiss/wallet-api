@@ -146,6 +146,8 @@ describe('no decryption in the service', () => {
       // No password key derivation either (the password wallet): it would only serve to guess a password.
       /\b(pbkdf2|scrypt|hkdf|argon2[a-z]*)(Sync)?\(/,
       /from\s+['"](argon2|hash-wasm|@noble\/hashes\/(argon2|pbkdf2|scrypt|hkdf))/,
+      // The same libraries loaded with require() or a dynamic import().
+      /(require|import)\s*\(\s*['"](argon2|hash-wasm|@noble\/hashes\/(argon2|pbkdf2|scrypt|hkdf))/,
     ];
     const offenders = files(join(__dirname, '../../src')).filter((file) => {
       const text = readFileSync(file, 'utf8');

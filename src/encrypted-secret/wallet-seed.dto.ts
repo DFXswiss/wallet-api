@@ -13,7 +13,18 @@ import {
 // `passphrase`. The decorators check only JSON type and presence (400 `BadRequest`); WalletSeedService checks shape,
 // sizes, and the key derivation, and PasskeyService the step-up assertion.
 
-export class WalletSeedRequestDto extends ImportedSeedRequestDto {}
+export class WalletSeedRequestDto extends ImportedSeedRequestDto {
+  @ApiProperty({
+    type: [ImportedSeedSlotRequestDto],
+    minItems: 1,
+    maxItems: 1,
+    description:
+      'Exactly one slot, of kind `passphrase` (with `kdf`, without `credentialId`); any other answers 400 ' +
+      '`EncryptedSecretInvalid`.',
+  })
+  @IsArray()
+  slots: ImportedSeedSlotRequestDto[];
+}
 
 export class PasswordChangeSlotDto {
   @ApiProperty({ format: 'uuid', description: 'The wallet seed or an import of the account with a passphrase slot.' })

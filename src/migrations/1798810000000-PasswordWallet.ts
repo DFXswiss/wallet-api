@@ -46,14 +46,17 @@ export class PasswordWallet1798810000000 implements MigrationInterface {
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
-    // A stored wallet seed may be the only copy of a wallet: never dropped by a rollback.
+    // A stored wallet seed, or a secret behind a passphrase slot, may be the only copy of a wallet: never dropped by a
+    // rollback.
     const [{ count }] = await queryRunner.query(
       `SELECT (SELECT count(*) FROM "encrypted_secret" WHERE "purpose" = 'wallet-seed')
             + (SELECT count(*) FROM "encrypted_secret_slot" WHERE "kind" = 'passphrase')
             + (SELECT count(*) FROM "wallet_account" WHERE "seed_protection" = 'password') AS "count"`,
     );
     if (Number(count) > 0) {
-      throw new Error('PasswordWallet: password wallets exist; their seeds would be lost, the rollback is refused');
+      throw new Error(
+        'PasswordWallet: a password wallet or a passphrase slot exists; its secret would be lost, the rollback is refused',
+      );
     }
     await queryRunner.query(`DROP INDEX IF EXISTS "UQ_encrypted_secret_slot_passphrase"`);
     await queryRunner.query(

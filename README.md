@@ -46,9 +46,9 @@ Wallet API is the public, non-custodial wallet HTTP API. It stores passkey crede
 wallet addresses, diagnostics, prepared Bitcoin payments (unsigned PSBT, inputs with their wallet addresses,
 outputs, amount, fee, txid), imported seeds encrypted on the device (ciphertexts and wrapped keys only, section
 "Imported seeds"), and the wallet seed of a passkey without PRF, encrypted on the device under the user's password
-(section "Password wallet"), in a Postgres database owned by this service. With imported seeds one wallet account holds the
-descriptors and addresses of several seeds, kept apart per import. A wallet session issued by this API is a
-session for Wallet API only; it is not a customer session or a token for any other service.
+(section "Password wallet"), in a Postgres database owned by this service. With imported seeds one wallet account holds
+the descriptors and addresses of several seeds, kept apart per import. A wallet session issued by this API is a session
+for Wallet API only; it is not a customer session or a token for any other service.
 
 The seed and the passkey private key never reach this process in plaintext. Registration stores the COSE public key,
 the WebAuthn credential id, the user handle, backup eligibility, the backup flag, the AAGUID, the transports, and the
@@ -1451,8 +1451,8 @@ gets a `prf` account; another value answers 400 `SeedProtectionInvalid`. The res
   remove the only slot of an import (409 `LastSlot`); an import that also has a passkey slot may have its passphrase
   slot removed and a new one added there, which needs no step-up because the import stays openable with its passkey.
 
-`PassphraseSlot`: `{ v: 1, id, kind: "passphrase", kdf, nonce, wrappedKey }` with `credentialId` absent or null (answered
-as null), and `kdf` exactly `{ name: "argon2id", version: 19, memoryKiB, iterations, parallelism: 1, salt }`:
+`PassphraseSlot`: `{ v: 1, id, kind: "passphrase", kdf, nonce, wrappedKey }` with `credentialId` absent or null
+(answered as null), and `kdf` exactly `{ name: "argon2id", version: 19, memoryKiB, iterations, parallelism: 1, salt }`:
 
 | Field        | Floor (400 `KdfParametersTooWeak` below it) | Ceiling (400 `EncryptedSecretInvalid` above it) |
 | ------------ | ------------------------------------------- | ----------------------------------------------- |
@@ -1465,9 +1465,9 @@ The floor takes the memory (64 MiB), the passes (3), and the salt (128 bits) of 
 lanes give no speed-up, and a fixed `parallelism` keeps one parameter set. So a device must send `parallelism: 1`, not
 the RFC's 4. `parallelism` other than 1, another name or version, a missing or extra field, or a value that is no
 integer answers 400 `EncryptedSecretInvalid`. The parameters are stored with the slot, so a later pull request can
-raise the floor for new slots while old ones stay readable; a password change
-re-wraps the data key with the current parameters. Sizes as for imported seeds: `nonce` 12 bytes, `ciphertext` 32 to
-4096 bytes, `wrappedKey` 48 bytes; ids lower-case UUIDs chosen by the device.
+raise the floor for new slots while old ones stay readable; a password change re-wraps the data key with the current
+parameters. Sizes as for imported seeds: `nonce` 12 bytes, `ciphertext` 32 to 4096 bytes, `wrappedKey` 48 bytes; ids
+lower-case UUIDs chosen by the device.
 
 Plaintext guard: the writes of this section, and those of the imported seeds while the feature is on, refuse a raw body
 with 400 `PlaintextSecretRefused` when a field at any depth is named like a secret (for example `mnemonic`, `seed`,
@@ -1477,7 +1477,8 @@ text is shaped like one (a phrase of twelve or more words, a WIF or extended pri
 which refuses PRF results with 400 `PrfResultsRefused` as on the other ceremonies; it is never stored.
 
 Each wallet account may send 30 reads and 10 writes per hour to one instance (a sliding window in its memory); the next
-one answers 429 `WalletSeedRateLimited` with `Retry-After`, before any database access.
+one answers 429 `WalletSeedRateLimited` with `Retry-After`, before any database access. The writes are `POST seed`,
+`POST seed/password/begin`, and `POST seed/password`, so one password change takes two of them.
 
 Errors: 400 `BadRequest` (a top-level field of the wrong JSON type), 400 `EncryptedSecretInvalid`, 400
 `KdfParametersTooWeak`, 400 `PlaintextSecretRefused`, 403 `WalletFeatureDisabled`, 409 `PassphraseSlotsMismatch` (a
@@ -1486,9 +1487,8 @@ for a `prf` account), 409 `WalletSeedExists`, 409 `EncryptedSecretIdTaken` (the 
 in any account), 429 `WalletSeedRateLimited`. The step-up adds: on `password/begin` 404 `PasskeyCredentialNotFound`
 (the account has no active passkey), 429 `ChallengeRateLimited` (its limits, below the limits table of the passkey
 begins), and 503 `ChallengeLockBusy` with `Retry-After: 2` (the challenge lock, as on every begin); on `password` 400
-`ChallengeInvalid`, 400 `PrfResultsRefused`, 404
-`PasskeyCredentialNotFound`, and 401 `PasskeyCredentialRevoked`; on both 503 `PasskeyNotConfigured` on an instance
-without a relying party, as on the other passkey routes.
+`ChallengeInvalid`, 400 `PrfResultsRefused`, 404 `PasskeyCredentialNotFound`, and 401 `PasskeyCredentialRevoked`; on
+both 503 `PasskeyNotConfigured` on an instance without a relying party, as on the other passkey routes.
 
 ### Threat model and decisions
 

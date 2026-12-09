@@ -3,7 +3,7 @@ import { SlidingWindowLimiter } from '../common/sliding-window-limiter';
 
 /** Reads of the wallet seed (the ciphertext and its wrapped key) of one wallet account per hour. */
 export const WALLET_SEED_READS_PER_HOUR = 30;
-/** Writes (store, password change) of one wallet account per hour. */
+/** Writes (store, step-up begin, password change; one change takes two) of one wallet account per hour. */
 export const WALLET_SEED_WRITES_PER_HOUR = 10;
 export const WALLET_SEED_WINDOW_MS = 60 * 60 * 1000;
 /** Accounts each window keeps in memory; beyond that the least recently used one is dropped. */

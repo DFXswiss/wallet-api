@@ -132,7 +132,9 @@ describe('the plaintext guard of the password wallet', () => {
       // Another version byte, and a WIF-sized payload whose compression flag is not 0x01.
       encode58check(Buffer.concat([Buffer.from([0x81]), key])),
       encode58check(Buffer.concat([Buffer.from([0x80]), key, Buffer.from([2])])),
-      // A 78-byte payload of another length class, and one long enough but of no known size.
+      // A 78-byte payload whose key does not start with the 0x00 of a private key, and one long enough but of no known
+      // size.
+      encode58check(Buffer.concat([Buffer.from([0x01, 0x02, 0x03, 0x04]), Buffer.alloc(74, 0x80)])),
       encode58check(Buffer.alloc(60, 0x80)),
       key.toString('hex').slice(2),
       b64(48, 3),
