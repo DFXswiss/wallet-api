@@ -103,25 +103,31 @@ export class BusinessReceiptStore {
         id: string;
         entry: HistoryEntry;
         detail: HistoryDetail;
-        resolution: string | null;
+        source: string | null;
         price_time: Date | null;
         price: number | string | null;
         distance: number | string | null;
       }[] = await db.query(
-        `SELECT e."id", e."entry", e."detail", p."resolution", p."time" AS "price_time", p."price", p."distance"
+        `SELECT e."id", e."entry", e."detail", p."source", p."time" AS "price_time", p."price", p."distance"
          FROM "wallet_history_entry" e
          CROSS JOIN LATERAL (
            SELECT COALESCE((e."detail" -> 'times' ->> 'completed')::timestamptz, e."time") AS "at") v
          LEFT JOIN LATERAL (
-           SELECT DISTINCT ON ("resolution") "resolution", "time", "price",
+           SELECT DISTINCT ON ("source") "source", "time", "price",
              abs(extract(epoch FROM ("time" - v."at"))) AS "distance"
-           FROM "price_point"
-           WHERE "asset" = $2 AND "currency" = 'eur'
-             AND "time" BETWEEN v."at" - make_interval(secs => $3) AND v."at" + make_interval(secs => $3)
-           ORDER BY "resolution", abs(extract(epoch FROM ("time" - v."at"))), "time") p ON true
+           FROM (
+             SELECT 'tick' AS "source", "time", "price" FROM "price_tick"
+             WHERE "asset" = $2 AND "currency" = 'eur'
+               AND "time" BETWEEN v."at" - make_interval(secs => $4) AND v."at" + make_interval(secs => $4)
+             UNION ALL
+             SELECT "resolution" AS "source", "time", "price" FROM "price_point"
+             WHERE "asset" = $2 AND "currency" = 'eur'
+               AND "time" BETWEEN v."at" - make_interval(secs => $3) AND v."at" + make_interval(secs => $3)
+           ) AS "stored"
+           ORDER BY "source", abs(extract(epoch FROM ("time" - v."at"))), "time") p ON true
          WHERE e."wallet_account_id" = $1 AND e."state" = 'completed'
-         ORDER BY e."time" DESC, e."id" DESC, p."resolution"`,
-        [walletAccountId, PRICE_ASSET, MAX_TOLERANCE_SECONDS],
+         ORDER BY e."time" DESC, e."id" DESC, p."source"`,
+        [walletAccountId, PRICE_ASSET, MAX_TOLERANCE_SECONDS, PRICE_TOLERANCE_SECONDS.tick],
       );
       const entries = new Map<string, { entry: HistoryEntryDetail; points: NearestPoint[] }>();
       for (const row of rows) {
@@ -130,9 +136,9 @@ export class BusinessReceiptStore {
           item = { entry: { ...row.entry, ...row.detail }, points: [] };
           entries.set(row.id, item);
         }
-        if (row.resolution !== null) {
+        if (row.source !== null) {
           item.points.push({
-            resolution: row.resolution,
+            source: row.source,
             time: new Date(row.price_time as Date),
             price: Number(row.price),
             distance: Number(row.distance),

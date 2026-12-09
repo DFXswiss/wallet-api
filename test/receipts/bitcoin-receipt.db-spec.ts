@@ -45,7 +45,7 @@ describe('the receipt of a chain transaction from the database', () => {
   beforeEach(async () => {
     await source.query(
       'TRUNCATE "btc_address_transaction", "btc_transaction", "btc_watched_address", "btc_wallet_descriptor", ' +
-        '"btc_chain_tip", "price_point", "btc_address_request", "btc_address_owner", "encrypted_secret", ' +
+        '"btc_chain_tip", "price_point", "price_tick", "btc_address_request", "btc_address_owner", "encrypted_secret", ' +
         '"account_wallet" CASCADE',
     );
     environment = 'loc';
@@ -139,6 +139,12 @@ describe('the receipt of a chain transaction from the database', () => {
       [currency, resolution, time, value],
     );
 
+  const tick = (time: Date, value: number, currency = 'chf') =>
+    source.query(
+      `INSERT INTO "price_tick" ("asset", "currency", "time", "price", "synced_at") VALUES ('btc', $1, $2, $3, now())`,
+      [currency, time, value],
+    );
+
   const at = (offsetSeconds: number) => new Date(BLOCK_TIME.getTime() + offsetSeconds * 1000);
 
   /** The outgoing sample: OWN_RECEIVE (of the account's descriptor) pays EXTERNAL and OWN_CHANGE. */
@@ -173,7 +179,7 @@ describe('the receipt of a chain transaction from the database', () => {
         { address: OWN_CHANGE, received: 29_000, sent: 0 },
       ].sort((a, b) => (a.address < b.address ? -1 : 1)),
       tipHeight: 870_005,
-      prices: { stored: true, price: { price: 72_000.5, time: at(-1800), resolution: '1w' } },
+      prices: { stored: true, price: { price: 72_000.5, time: at(-1800), source: '1w' } },
     });
   });
 
@@ -223,7 +229,7 @@ describe('the receipt of a chain transaction from the database', () => {
     });
     await price('1m', at(PRICE_TOLERANCE_SECONDS['1m']), 5);
     await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf', null)).resolves.toMatchObject({
-      prices: { stored: true, price: { price: 5, resolution: '1m' } },
+      prices: { stored: true, price: { price: 5, source: '1m' } },
     });
   });
 
@@ -235,28 +241,61 @@ describe('the receipt of a chain transaction from the database', () => {
     await price('1w', at(600), 4);
     await price('1w', at(2400), 5);
     await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf', null)).resolves.toMatchObject({
-      prices: { stored: true, price: { price: 3, time: at(-600), resolution: '1w' } },
+      prices: { stored: true, price: { price: 3, time: at(-600), source: '1w' } },
     });
     await price('1w', at(300), 6); // nearer than both
     await price('1m', at(0), 7); // a coarser series, nearer still: the finest series that has one wins
     await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf', null)).resolves.toMatchObject({
-      prices: { stored: true, price: { price: 6, time: at(300), resolution: '1w' } },
+      prices: { stored: true, price: { price: 6, time: at(300), source: '1w' } },
+    });
+  });
+
+  it('reads a stored current price first, within its tolerance, and the series beyond it', async () => {
+    await outgoing();
+    await price('1d', at(0), 1);
+    await tick(at(-PRICE_TOLERANCE_SECONDS.tick - 1), 2);
+    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf', null)).resolves.toMatchObject({
+      prices: { stored: true, price: { price: 1, source: '1d' } },
+    });
+    await tick(at(PRICE_TOLERANCE_SECONDS.tick), 3);
+    await tick(at(30), 4);
+    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf', null)).resolves.toMatchObject({
+      prices: { stored: true, price: { price: 4, time: at(30), source: 'tick' } },
+    });
+  });
+
+  it('does not count stored current prices alone as synced prices of the currency', async () => {
+    await outgoing();
+    await tick(at(10), 5);
+    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf', null)).resolves.toMatchObject({
+      prices: { stored: false, price: null },
+    });
+    await price('all', at(-86_400 * 3), 1);
+    await expect(store.read('Bitcoin', ACCOUNT, T1, 'chf', null)).resolves.toMatchObject({
+      prices: { stored: true, price: { price: 5, source: 'tick' } },
     });
   });
 
   it('prefers the finest series with a point within its tolerance over a nearer point of a coarser one', () => {
     expect(
       selectStoredPrice([
-        { resolution: '1y', time: at(0), price: 1, distance: PRICE_TOLERANCE_SECONDS['1y'] },
-        { resolution: 'all', time: at(0), price: 2, distance: 0 },
+        { source: '1y', time: at(0), price: 1, distance: PRICE_TOLERANCE_SECONDS['1y'] },
+        { source: 'all', time: at(0), price: 2, distance: 0 },
       ]),
-    ).toEqual({ price: 1, time: at(0), resolution: '1y' });
-    expect(selectStoredPrice([{ resolution: 'other', time: at(0), price: 1, distance: 0 }])).toBeNull();
+    ).toEqual({ price: 1, time: at(0), source: '1y' });
+    expect(
+      selectStoredPrice([
+        { source: '1d', time: at(0), price: 1, distance: 0 },
+        { source: 'tick', time: at(0), price: 2, distance: PRICE_TOLERANCE_SECONDS.tick },
+      ]),
+    ).toEqual({ price: 2, time: at(0), source: 'tick' });
+    expect(selectStoredPrice([{ source: 'other', time: at(0), price: 1, distance: 0 }])).toBeNull();
   });
 
-  it('answers 503 PricesNotSynced on Bitcoin while no price of the currency is stored', async () => {
+  it('answers 503 PricesNotSynced on Bitcoin while no price series of the currency is stored, ticks or not', async () => {
     await outgoing();
     await price('1w', at(0), 1, 'usd');
+    await tick(at(0), 2);
     await expect(walletCodeAsync(() => receipt())).resolves.toEqual({ status: 503, code: 'PricesNotSynced' });
     await expect(receipt({ currency: 'usd' })).resolves.toMatchObject({ language: 'en' });
   });

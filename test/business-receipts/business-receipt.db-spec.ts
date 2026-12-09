@@ -50,7 +50,7 @@ describe('the business receipts from the database', () => {
 
   beforeEach(async () => {
     await source.query(
-      'TRUNCATE "wallet_history_entry", "price_point", "btc_address_transaction", "btc_transaction", ' +
+      'TRUNCATE "wallet_history_entry", "price_point", "price_tick", "btc_address_transaction", "btc_transaction", ' +
         '"btc_watched_address", "btc_wallet_descriptor", "btc_address_owner", "btc_address_request", ' +
         '"encrypted_secret", "account_wallet" CASCADE',
     );
@@ -108,7 +108,7 @@ describe('the business receipts from the database', () => {
     const rows = await store.read(ACCOUNT, BUY.id, 'chf');
     expect(rows).toEqual({
       entry: BUY,
-      storedPrice: { price: 71_000, time: new Date('2026-11-30T11:03:00Z'), resolution: '1d' },
+      storedPrice: { price: 71_000, time: new Date('2026-11-30T11:03:00Z'), source: '1d' },
       importId: null,
     });
     expect(await store.read(OTHER, BUY.id, 'chf')).toBeNull();
@@ -272,11 +272,29 @@ describe('the business receipts from the database', () => {
     expect(entries.map(({ entry }) => entry.id)).toEqual([BUY.id, SELL.id, RECEIVE.id]);
     expect(entries[0]).toEqual({
       entry: BUY,
-      eurPrice: { price: 70_100, time: new Date('2026-11-30T11:02:00Z'), resolution: '1d' },
+      eurPrice: { price: 70_100, time: new Date('2026-11-30T11:02:00Z'), source: '1d' },
     });
     expect(entries[1].eurPrice).toBeNull();
     expect(entries[2].eurPrice).toBeNull();
     expect(await store.completed(OTHER)).toHaveLength(1);
+  });
+
+  it('takes a stored EUR current price at most 2 minutes from an entry before the series', async () => {
+    await storeEntry(source, ACCOUNT, BUY);
+    const tick = (time: string, value: number, currency = 'eur') =>
+      source.query(
+        `INSERT INTO "price_tick" ("asset", "currency", "time", "price", "synced_at") VALUES ('btc', $1, $2, $3, now())`,
+        [currency, time, value],
+      );
+    await price('1d', '2026-11-30T11:00:30Z', 70_100, 'eur');
+    await tick('2026-11-30T10:57:00Z', 69_900);
+    await tick('2026-11-30T11:00:10Z', 99_999, 'chf');
+    await tick('2026-11-30T11:01:30Z', 70_300);
+    expect((await store.completed(ACCOUNT))[0].eurPrice).toEqual({
+      price: 70_300,
+      time: new Date('2026-11-30T11:01:30Z'),
+      source: 'tick',
+    });
   });
 
   it('renders the receipt and the export of an account from its rows', async () => {

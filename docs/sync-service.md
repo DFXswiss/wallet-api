@@ -32,10 +32,10 @@ CREATE ROLE <api login> LOGIN PASSWORD '...' IN ROLE wallet_api;
 CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 ```
 
-| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                   |
-| ------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_api`  | everything except the sync service's own `btc_probe_turn`                               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                      |
-| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`) and its own `btc_probe_turn`; nothing of the others |
+| Role          | Reads                                                                                   | Writes                                                                                                                                                                                                                                                                                                                               |
+| ------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `wallet_api`  | everything except the sync service's own `btc_probe_turn`                               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                  |
+| `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`) and its own `btc_probe_turn`; nothing of the others |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_registry_state`, README.md "Assets") is written
 by migrations only: `wallet_api` may only read it, and `wallet_sync` has no right on it.
@@ -147,10 +147,23 @@ Without both URLs, in every environment including
 `PricesNotSynced`. One URL without the other stops the start. Requests carry only the asset, the currency, and the period, never
 customer data; they follow no redirect and have a time and size limit.
 
-| Job                 | Interval | Writes                                                                                    |
-| ------------------- | -------- | ----------------------------------------------------------------------------------------- |
-| `price-quotes`      | 30 s     | `price_quote` per currency, and the newest point of every series of `price_point`         |
-| `price-history-<p>` | 10 min   | per period `1d`, `1w`, `1m`, `1y`, `all`: drops points older than the period, fills holes |
+| Job                 | Interval | Writes                                                                                          |
+| ------------------- | -------- | ----------------------------------------------------------------------------------------------- |
+| `price-quotes`      | 30 s     | `price_quote` per currency, `price_tick`, and the newest point of every series of `price_point` |
+| `price-history-<p>` | 10 min   | per period `1d`, `1w`, `1m`, `1y`, `all`: drops points older than the period, fills holes       |
+
+Every current price is also kept for good in `price_tick`, one row per currency and source time: CoinGecko's
+`last_updated_at`, or the time of the fetch without one; a source time ahead of the database's clock is taken as its
+now, so no price is stored for a time it was not yet known at. With `last_updated_at`
+(`include_last_updated_at=true`) and the proxy's 60 s cache that is about one row a minute per currency; without it
+every 30 s fetch adds a row. A source time already stored stays as it is, and the sync service may only add rows there,
+never change or delete one. Receipts read a price there first (docs/receipts.md); the series below keep one point per
+step and drop what is older than their period.
+
+`price_quote` and the series take the same source time; `price_quote` takes only a newer source time; on the same
+or an older one it keeps its price and source time and only refreshes `synced_at`. A series point at a source time it
+already holds keeps its price, so the current price, `price_tick` and the series answer the same price for one source
+time.
 
 A past price does not change, so a series is kept, not fetched again. Its history job starts it from the source; until
 then the price routes answer 503 `PricesNotSynced` for it. From then on the current price extends every series: one

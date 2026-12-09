@@ -60,9 +60,10 @@ export function priceJobs(
     intervalMs: QUOTE_INTERVAL_MS,
     run: async () => {
       const parsed = parseSimplePrice(await client.getJson(config.quoteUrl, config.access, QUOTE_MAX_BYTES));
+      // The writer takes a source time ahead of the database's clock as its now.
       const sourceTime = parsed.sourceTime ?? new Date(now());
       await writer.saveQuotes(parsed.quotes, sourceTime);
-      return { lagSeconds: lag(now(), sourceTime.getTime() / 1000) };
+      return { lagSeconds: lag(now(), Math.min(sourceTime.getTime(), now()) / 1000) };
     },
   };
   // Holes the source could not fill either, per series: asked again only after a restart, or once they change.

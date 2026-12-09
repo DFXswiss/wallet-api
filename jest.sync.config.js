@@ -79,6 +79,8 @@ module.exports = {
     // The DFX Ultra account (endpoint side; its descriptors are in `src/bitcoin/chain/`).
     'src/migrations/1799000000000-UltraMultisig.ts',
     'src/bitcoin/ultra/**/*.ts',
+    // Every fetched current price kept for good (sync side).
+    'src/migrations/1799110000000-PriceTick.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
