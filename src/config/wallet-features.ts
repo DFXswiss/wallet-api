@@ -18,6 +18,8 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   `POST /v1/wallet/register/finish`, and `passphrase` key slots of imported seeds; README.md, "Password wallet").
 // - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history`, the pre-computed total value
 //   of the account and its history, and the sync job that computes them (README.md, "Portfolio").
+// - `ultra`: the DFX Ultra 2-of-3 multisig account, the routes `/v1/wallet/ultra/:blockchain/*` (README.md, "DFX
+//   Ultra").
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
@@ -30,6 +32,7 @@ export const WALLET_FEATURES = [
   'hardwareWallets',
   'passwordWallet',
   'portfolioHistory',
+  'ultra',
 ] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];

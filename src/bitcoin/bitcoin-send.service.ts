@@ -27,7 +27,7 @@ import {
   CoinSelectionRequest,
   MAX_INPUTS,
   MAX_MONEY_SATS,
-  P2WPKH_INPUT_VBYTES,
+  P2WPKH_SPEND,
   SelectableUtxo,
   compareUtxos,
   estimateVsize,
@@ -69,8 +69,8 @@ export const RETRY_LATER_CODES: ReadonlySet<string> = new Set([
   'PaymentUnresolved',
 ]);
 
-/** 409 `PaymentUnresolved` naming the account's queued payment. */
-function paymentUnresolved(row: OutgoingRow) {
+/** 409 `PaymentUnresolved` naming the account's queued payment; the DFX Ultra routes answer it the same way. */
+export function paymentUnresolved(row: OutgoingRow) {
   return walletError(409, 'PaymentUnresolved', { prepareId: row.prepareId ?? undefined });
 }
 
@@ -161,7 +161,8 @@ function leftOutByLargestPrevious(
   for (;;) {
     while (
       total <
-      request.amount + estimateVsize(selected.length, [request.destinationScriptLength]) * request.feeRate
+      request.amount +
+        estimateVsize(selected.length, [request.destinationScriptLength], request.spend) * request.feeRate
     ) {
       if (next === ordered.length || selected.length === MAX_INPUTS) {
         return leftOut;
@@ -220,7 +221,8 @@ export function selectWithinPreviousBytes(
   request: Omit<CoinSelectionRequest, 'utxos'>,
   budget: number = MAX_PREVIOUS_TRANSACTIONS_BYTES,
 ): { selection: CoinSelection; oversized: number } {
-  const ordered = utxos.filter((utxo) => utxo.value > P2WPKH_INPUT_VBYTES * request.feeRate).sort(compareUtxos);
+  const inputVbytes = (request.spend ?? P2WPKH_SPEND).inputVbytes;
+  const ordered = utxos.filter((utxo) => utxo.value > inputVbytes * request.feeRate).sort(compareUtxos);
 
   /** One selection without `leftOut`; undefined when it fails (422) after a UTXO was left out. */
   const attempt = (leftOut: Set<SelectableUtxo>) => {
@@ -676,10 +678,11 @@ export class BitcoinSendService {
   }
 
   /**
-   * Waits for the broadcaster's first result, then maps the row to the answer of submit. Called only for a submitted
-   * payment: one without a row was sent before the outbox existed and is answered as broadcast.
+   * Waits for the broadcaster's first result, then maps the row to the answer of submit; the DFX Ultra submit
+   * (`src/bitcoin/ultra/`) answers the same way. Called only for a submitted payment: one without a row was sent before
+   * the outbox existed and is answered as broadcast.
    */
-  private async answer(blockchain: string, record: PreparedRow, alreadySubmitted: boolean): Promise<SubmitResult> {
+  async answer(blockchain: string, record: PreparedRow, alreadySubmitted: boolean): Promise<SubmitResult> {
     const row = await this.waitForResult(blockchain, record);
     if (!row) {
       return {

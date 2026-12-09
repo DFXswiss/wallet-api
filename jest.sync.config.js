@@ -69,6 +69,9 @@ module.exports = {
     // The DFX account link and the merged history (endpoint side).
     'src/migrations/1798950000000-DfxHistory.ts',
     'src/dfx-history/**/*.ts',
+    // The DFX Ultra account (endpoint side; its descriptors are in `src/bitcoin/chain/`).
+    'src/migrations/1799000000000-UltraMultisig.ts',
+    'src/bitcoin/ultra/**/*.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',

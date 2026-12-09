@@ -388,7 +388,9 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   key refused: the passkey wallet's BIP-84 descriptor (`wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)`) and,
   for an imported seed (`encrypted_secret_id` set), one descriptor per script type: also
   `tr([fingerprint/86h/coin h/account h]xpub/<0;1>/*)`, `sh(wpkh([fingerprint/49h/coin h/account h]xpub/<0;1>/*))`
-  and `pkh([fingerprint/44h/coin h/account h]xpub/<0;1>/*)`. Every type is scanned the same way. The
+  and `pkh([fingerprint/44h/coin h/account h]xpub/<0;1>/*)`; for a DFX Ultra account the 2-of-3 multisig
+  `wsh(sortedmulti(2,[fingerprint/48h/coin h/account h/2h]xpub/<0;1>/*,...))` with three keys, whose P2WSH addresses
+  are derived with the child keys sorted ([ultra-multisig.md](ultra-multisig.md)). Every type is scanned the same way. The
   sync derives receive (`/0/*`) and change (`/1/*`) addresses until `gap_limit` (or `SYNC_BITCOIN_GAP_LIMIT`) unused
   ones follow the last used one, and sets `scanned_at` once all of them are synced. An address wallet-api added before
   is linked to its descriptor, unless another wallet account owns it (`btc_address_owner`, the account that submitted
@@ -430,7 +432,8 @@ columns, and each holding is one asset of one source, so nothing is counted twic
 
 **Sources.** `chain` (`bitcoin-portfolio-source.ts`): per Bitcoin blockchain on which the account registered a
 descriptor or asked for an address, one holding of BTC (`<blockchain>:BTC`) over the addresses of its descriptors
-(without those another account owns, `btc_address_owner`) and the addresses it asked for that have not expired
+(the `wsh(` descriptors of its DFX Ultra accounts included; without the addresses another account owns,
+`btc_address_owner`) and the addresses it asked for that have not expired
 (`requestExpired`), each address once. Its current balance is the confirmed plus unconfirmed balance of the addresses;
 its history is the net change per confirmed transaction of these addresses together (a transaction between two of
 them counts once, with its fee) at its block time. Test networks are valued with the BTC price and flagged

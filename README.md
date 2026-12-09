@@ -144,7 +144,8 @@ lookups, database access, and outbound requests. `PUT /v1/wallet/addresses` chec
 session it answers 401. After the session check, the refusal comes before body validation, lookups, database access,
 and outbound requests. The `/v1/wallet/bitcoin/:blockchain/*` routes check the family first: while `bitcoin` is off
 they answer 403 even without a session or with an invalid one, and no session lookup happens. The
-`/v1/wallet/spark/*` routes do the same while `spark` is off. The JSON body parser runs before any of these checks. On every route, a JSON (`application/json`) body
+`/v1/wallet/ultra/:blockchain/*` routes do the same while `bitcoin` is off, and answer 403 `WalletFeatureDisabled`
+while the feature `ultra` is off ("DFX Ultra" below). The `/v1/wallet/spark/*` routes do the same while `spark` is off. The JSON body parser runs before any of these checks. On every route, a JSON (`application/json`) body
 that cannot be parsed is answered with 400, and one larger than 1 MB with 413 `PayloadTooLarge`. JSON is the only body
 format: there is no form parser, so a form (`application/x-www-form-urlencoded`) body, a body of any other content type,
 or one without a content type is not read and gets neither answer, whatever its size; the route sees an empty body.
@@ -153,7 +154,8 @@ The routes per family:
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
   `PUT /v1/wallet/addresses` with chain `bitcoin`, and every `/v1/wallet/bitcoin/:blockchain/*` route (`account`,
   `balance-history`, `descriptor`, `fees`, `prepare`, `prepare/:prepareId/cancel`, `submit`,
-  `transactions/:txid/receipt`). The Esplora and Bitcoin routes belong to this family for every blockchain id
+  `transactions/:txid/receipt`), and every `/v1/wallet/ultra/:blockchain/*` route (`descriptor`, `account`, `prepare`,
+  `combine`, `submit`). The Esplora, Bitcoin and Ultra routes belong to this family for every blockchain id
   (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
   the blockchain lookup, so an unknown id answers 403 rather than 404 while the family is off.
   `GET /v1/wallet/esplora/:blockchain/*` needs no session and answers only the paths in "Esplora proxy" below, from the
@@ -192,12 +194,12 @@ feature is on in `dev` and off in `stg` and `prd` until it is released; `loc` fo
 or value of a route that stays on refuses it while off as named below, with the same answer or, for a `passphrase` slot,
 with 400 `SlotKindNotSupported`.
 
-| Environment (`ENVIRONMENT`) | `assetList` | `chainReceipts` | `dfxHistory` | `fiatBalances` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` |
-| --------------------------- | ----------- | --------------- | ------------ | -------------- | ----------------- | ---------------- | ------------------ |
-| `prd`                       | `false`     | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            |
-| `stg`                       | `false`     | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            |
-| `dev`                       | `true`      | `true`          | `true`       | `true`         | `true`            | `true`           | `true`             |
-| `loc`                       | `false`     | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            |
+| Environment (`ENVIRONMENT`) | `assetList` | `chainReceipts` | `dfxHistory` | `fiatBalances` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` | `ultra` |
+| --------------------------- | ----------- | --------------- | ------------ | -------------- | ----------------- | ---------------- | ------------------ | ------- |
+| `prd`                       | `false`     | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false` |
+| `stg`                       | `false`     | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false` |
+| `dev`                       | `true`      | `true`          | `true`       | `true`         | `true`            | `true`           | `true`             | `true`  |
+| `loc`                       | `false`     | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false` |
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
 - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
@@ -224,6 +226,7 @@ with 400 `SlotKindNotSupported`.
   `BadRequest` there, before the budget.
 - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history` (section "Portfolio"), and
   the portfolio job of the sync service, which does not run while the switch is off.
+- `ultra`: the five `/v1/wallet/ultra/:blockchain/*` routes (section "DFX Ultra").
 
 ## Assets
 
@@ -741,7 +744,8 @@ fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, re
   `broadcast` transaction as pending until `history` has it: its inputs are reserved, and prepare does not spend them.
 - `unresolvedPayment`: the account's oldest `queued` transaction of this blockchain, in the shape of `outgoing[]`, or
   null. While there is one, `prepare` (and `submit` of another prepared payment) answers 409 `PaymentUnresolved`. It may
-  belong to any wallet of the account (the passkey wallet or an imported seed): the refusal is account-wide, so the
+  belong to any wallet of the account (the passkey wallet, an imported seed or a DFX Ultra account): the refusal is
+  account-wide, so the
   view of every wallet names it, while `outgoing` lists the payments of the wallet the view answers.
 
 Errors:
@@ -1143,7 +1147,10 @@ While the account has a `queued` payment of this blockchain other than this one,
 Unsubmitted prepared payments are deleted once they expired more than 24 hours ago. The delete runs in every prepare
 and once an hour in each running instance, so such a payment is gone at the latest about 25 hours after it expired even
 without further requests; after that, its `prepareId` answers 404 `PrepareNotFound`. A submitted prepared payment is
-kept, so its outcome is answered by its `prepareId` at any time.
+kept, so its outcome is answered by its `prepareId` at any time. This holds for the passkey wallet and the imported
+seeds: a DFX Ultra prepared payment is not found here (404 `PrepareNotFound`, also when it was sent); its status is in
+`outgoing` and `unresolvedPayment` of `POST /v1/wallet/ultra/:blockchain/account`, or in the answer of a repeated
+Ultra `submit` with its PSBT (section "DFX Ultra").
 
 Errors:
 
@@ -1156,7 +1163,8 @@ Errors:
   two items, an empty or longer than 73-byte signature, a public key that is not compressed or not the key of the
   prepared input's address), also on a repeat after a successful submit; or the PSBT cannot be finalized.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
-- 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id.
+- 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id,
+  or the id of a DFX Ultra prepared payment (submitted or not; section "DFX Ultra").
 - 409 `PaymentNotSubmitted`: without a signed transaction, for a payment whose signed transaction never arrived.
 - 409 `PaymentUnresolved` (with `Retry-After` and `prepareId`): another payment of the account is `queued`.
 - 410 `PrepareExpired`: the prepared payment expired before it was submitted.
@@ -1193,6 +1201,67 @@ Errors:
 - 503 `SpendLockBusy` (with `Retry-After: 5`): the locks were not free within 5 seconds; nothing was released.
 
 These codes are in the catalog: the answers add `userMessage` and `retryable`, as on prepare and submit.
+
+## DFX Ultra
+
+A watch-only 2-of-3 multisig account: two hardware devices of the customer and the DFX co-signer
+([docs/ultra-multisig.md](docs/ultra-multisig.md)). Only public keys reach this service; it never signs. The routes
+`POST /v1/wallet/ultra/:blockchain/...` need a wallet session, the `bitcoin` family and the feature `ultra` switched on
+(`walletFeatures.ultra` in `src/config/environments/`: on in `dev`, off in `stg`, `prd` and `loc`). While the
+family is off they answer 403 `WalletFamilyDisabled`, while the feature is off 403 `WalletFeatureDisabled`, both before
+the session check and the body. Each one answers from the database only.
+
+- `descriptor` `{ descriptor }`: registers `wsh(sortedmulti(2,K1,K2,K3))`, with each key
+  `[fingerprint/48h/coin h/account h/2h]xpub/<0;1>/*` and an optional `#checksum`; up to 5 per account and blockchain.
+  Answer 201 `{ id, descriptor, firstAddress }`. The same key set again, in any order or spelling, answers the stored
+  registration. 400 `DescriptorInvalid`, 409 `DescriptorRegisteredElsewhere`, 409 `TooManyDescriptors`.
+- `account` `{ id?, historyLimit? }`: answers `{ wallets: [...] }`, each Ultra account of the wallet account (or the one
+  of `id`). Each entry has `id`, `descriptor`, `scannedAt`, and the account view of `POST account` of the Bitcoin routes:
+  addresses (receive, then change), balance, UTXOs, history, `syncedAt`, `complete`. It also has `outgoing`, the
+  account's transactions from the outbox. Next to `wallets`, `unresolvedPayment` is that of `POST account` of the
+  Bitcoin routes: the wallet account's oldest `queued` payment of this blockchain (of any of its wallets), or null.
+  404 `DescriptorNotRegistered`.
+- `prepare` `{ id, destination, amount | sendAll: true, feeRate? }`: `amount` is integer sats as a string; `feeRate` is
+  `fast`, `normal` (the default), `slow`, or integer sat/vB. It spends confirmed outputs only. Answer 201 with these
+  fields:
+  - `preparedId`, `txid`, `expiresAt`;
+  - `psbt`: every input with `witnessUtxo`, `nonWitnessUtxo`, `witnessScript`, and the BIP-32 derivations of all three
+    keys, and the change output (change chain 1) with its witness script and derivations;
+  - `fee`, `feeRate`, `vsize`;
+  - `change`, `changeAddress`;
+  - `amount`, `destination`;
+  - `inputs`, `outputs`.
+
+  409 `AccountSyncPending` (with `Retry-After`) until the sync service scanned the account and synced its addresses.
+  409 `PaymentUnresolved` (with `Retry-After` and `prepareId`) while a payment of the wallet account (of any of its
+  wallets, an Ultra account too) is `queued` on this blockchain, as on the Bitcoin routes. The other answers are those
+  of `POST prepare` of the Bitcoin routes.
+
+- `combine` `{ preparedId, psbts }`: 1 to 3 partially signed PSBTs of that prepared payment. Answer 200
+  `{ psbt, signatures, complete }`: `signatures` counts the valid signatures per input, and `complete` is true when every
+  input has two. 404 `PrepareNotFound`, 400 `PsbtCountInvalid`, 400 `TransactionInvalid`, 422 `TransactionMismatch` (a
+  PSBT of another transaction), 422 `SignatureInvalid` (a key outside the witness script, or a signature that does not
+  verify), 410 `PrepareExpired` (expired or cancelled before it was submitted). An input offers at most 3 distinct
+  signatures; a finalized input is taken only as `[empty, 1 or 2 signatures, the stored witness script]`; anything
+  else answers 400 `TransactionInvalid`. The whole body must fit the 1 MB body limit (413 `PayloadTooLarge` otherwise).
+  A device PSBT carries the previous transactions of `prepare` and can come close to that limit alone, so a client
+  combines the devices one at a time: it sends the first device's PSBT, then the `psbt` of that answer, which carries
+  no previous transactions, together with the second device's PSBT.
+- `submit` `{ preparedId, psbt }`: finalizes a PSBT with two valid signatures on every input (400 `TransactionNotSigned`
+  otherwise) and queues the transaction for the broadcaster of the sync service. It answers like `POST submit` of the
+  Bitcoin routes, also 409 `PaymentUnresolved` while another payment of the wallet account is `queued`.
+- `combine` and `submit` share a budget of 20 requests per wallet account and minute in each instance (429
+  `SignatureRateLimited`), taken before the PSBTs are decoded.
+- An Ultra prepared payment is released like a single-key one with
+  `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel` (same rules: 204, 409 `PrepareAlreadySubmitted` once
+  submitted); afterwards `combine` and `submit` answer 410 `PrepareExpired`. `POST /v1/wallet/bitcoin/:blockchain/submit`
+  does not find an Ultra prepared payment (404 `PrepareNotFound`, by its id alone or with a signed transaction) and
+  changes nothing: only the Ultra `submit` sends it.
+- The Ultra accounts are wallets of the wallet account in the portfolio (section "Portfolio"): their addresses count in
+  the BTC holding of their blockchain like those of every other descriptor, also while the feature `ultra` is off.
+- The Ultra accounts are wallets of the wallet account in the DFX history as well (section "DFX history"): the history
+  matches the chain transactions of the same address set as the portfolio, so a payment of an Ultra account is an entry
+  of the account's history like one of every other descriptor, also while the feature `ultra` is off.
 
 ## Hardware wallets
 
@@ -1272,7 +1341,8 @@ belong to the feature `portfolioHistory` (section "Features"): while it is off t
 What is covered today: BTC on every Bitcoin blockchain on which the account registered a descriptor or asked for an
 address (`account`, `balance-history`, `prepare`): the addresses of its descriptors (without the addresses another
 account owns, as in `account`) and the addresses it asked for that have not expired, each address once. A transaction
-between two of these addresses counts once, with its fee. Each asset of each source is one holding (`assetId`, the key
+between two of these addresses counts once, with its fee. The descriptors of the account's DFX Ultra accounts (section
+"DFX Ultra") count like every other descriptor, although the Bitcoin routes leave them out. Each asset of each source is one holding (`assetId`, the key
 of the asset registry, and `source`, `chain` today; the fiat balances are prepared as the source `fiat`, section "Fiat
 balances", but not taken in yet); a further asset or source adds holdings, never a second count of the same wallet. Only the blockchains the sync service of the environment syncs are valued (`SYNC_BITCOIN_BLOCKCHAINS`,
 docs/sync-service.md; on `prd` only `Bitcoin`): the balance of a wallet on another blockchain is never known there, so
@@ -1660,8 +1730,8 @@ address rows, so it leaves the history with the next match (at the latest after 
 
 Every wallet has this history, with or without a registered descriptor. The chain transactions are those of the
 account's addresses, the same address set the portfolio values (`accountAddressesSql`,
-`src/bitcoin/chain/account-addresses.ts`): the addresses of its registered descriptors (the passkey wallet and its
-imported seeds) that no other account owns, and the addresses it asked for (`account`, `balance-history`, `prepare`)
+`src/bitcoin/chain/account-addresses.ts`): the addresses of its registered descriptors (the passkey wallet, its
+imported seeds and its DFX Ultra accounts) that no other account owns, and the addresses it asked for (`account`, `balance-history`, `prepare`)
 whose request has not expired, among them the fixed addresses of a wallet without a descriptor; today on the Bitcoin
 networks. A requested address counts once the sync service synced it after the account first asked for it, the rule by
 which `account` answers it `pending` until then, so the history does not tell either whether another account watched it

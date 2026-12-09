@@ -11,6 +11,7 @@ import { HistoryStore, plainDecimal } from '../../../src/sync/dfx/history-store'
 import { SyncDatabase } from '../../../src/sync/database';
 import { MemoryLogger } from '../support/fakes';
 import { freshSchema, testDatabaseUrl } from '../support/database';
+import { ultraAccountKey, ultraAddress, ultraDescriptor } from '../../ultra.fixtures';
 import { CREDENTIAL, TXID, testKeys } from './fixtures';
 
 const A = '00000000-0000-4000-8000-00000000000a';
@@ -23,6 +24,8 @@ const FIXED_ADDRESS = 'bcrt1qaccountc0000000000000000000000000000';
 const EXPIRED_ADDRESS = 'bcrt1qaccountc0000000000000000000000000001';
 /** Account D: a wallet without a descriptor and without a DFX link. */
 const D = '00000000-0000-4000-8000-00000000000d';
+/** Account E: a DFX Ultra account only (a `wsh(sortedmulti(...))` descriptor), without a DFX link. */
+const E = '00000000-0000-4000-8000-00000000000e';
 
 /** A connection string that logs in as the test user and acts as `role` (the role of wallet-api or the sync). */
 function roleUrl(role: string): string {
@@ -816,6 +819,49 @@ describe('DFX history on the database', () => {
     await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect(await history.dueAccounts(10)).toEqual([]);
     expect((await service.page(A, undefined, undefined)).entries.map((entry) => entry.id)).not.toContain(dropped);
+  });
+
+  it('builds the history of a DFX Ultra account from its addresses, like that of every other descriptor', async () => {
+    const history = new HistoryStore(sync);
+    await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [E]);
+    // An Ultra account of E, stored as `POST /v1/wallet/ultra/:blockchain/descriptor` stores it, with one address.
+    const [ultra] = await source.query(
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+       VALUES ('Bitcoin', $1, $2, $3) RETURNING "id"`,
+      [E, ultraDescriptor(), ultraAccountKey(ultraDescriptor())],
+    );
+    const address = ultraAddress(0, 0).address;
+    await source.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
+         "derivation_index", "status")
+       VALUES ('Bitcoin', $1, $2, $3, 0, 0, 'synced')`,
+      [address, E, ultra.id],
+    );
+    await source.query(
+      `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "block_time", "fee", "vsize",
+         "status", "synced_at")
+       VALUES ('Bitcoin', $1, '00', 100, '2026-12-09T13:00:00.000Z', 300, 100, 'confirmed', now() - interval '1 hour')`,
+      [TXID(11)],
+    );
+    await source.query(
+      `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent")
+       VALUES ('Bitcoin', $1, $2, 60000, 0)`,
+      [address, TXID(11)],
+    );
+    // the descriptor alone makes E an account with a history, without a DFX link
+    expect(await history.dueAccounts(10)).toContain(E);
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
+    expect(await history.dueAccounts(10)).not.toContain(E);
+    const page = await service.page(E, undefined, undefined);
+    expect(page.entries.map((entry) => [entry.id, entry.kind, entry.state])).toEqual([
+      [`c-Bitcoin-${TXID(11)}`, 'receive', 'completed'],
+    ]);
+    // the Ultra address is E's only: no other account's history has its transaction
+    for (const other of [A, B, C, D]) {
+      expect((await service.page(other, undefined, undefined)).entries.some((e) => e.id.endsWith(TXID(11)))).toBe(
+        false,
+      );
+    }
   });
 
   it('answers decimals of Postgres without trailing zeros', () => {
