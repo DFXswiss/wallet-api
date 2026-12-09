@@ -132,7 +132,8 @@ The time limits keep every run of a pull request or a push, waiting included, un
 - `release-pr-status.yml`: 3 minutes. Its runs share one concurrency group, so a run waits at most 3 minutes for the one
   before it and ends within 6 minutes; signal and status end within 7 minutes after GitHub starts the signal run. Its
   sweep every 10 minutes is no pull request or push run and has the same 3-minute limit.
-- `a38-guard.yml`: 4 minutes for a pull request event, a comment or a finished CI run; the runs of one pull request
+- `a38-guard.yml`: 4 minutes for a pull request event or a comment (a finished CI run starts no guard run, the owner's
+  lean-CI rule of 2026-12-09; the sweep at minutes 17 and 47 picks it up); the runs of one pull request
   share one concurrency group, so a run that waits for the run of the same pull request before it still ends within 8
   minutes. The sweep of all open pull requests (schedule, or manual dispatch with `all_open`) may take 45 minutes; it
   is no pull request or push run.
