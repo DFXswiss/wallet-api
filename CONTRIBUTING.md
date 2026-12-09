@@ -83,7 +83,10 @@ repository's `develop` and one into `main` whose head is not this repository's `
 
 A38 is the review and local CI standard. The job inventory is `.github/a38.json`. The branch scope is
 `.github/pr-guard.json`. The guard enforces A38 on pull requests into `develop`. `staging` and `main` are excluded: their
-only pull requests are the release pull requests, which carry changes that already passed A38 on `develop`.
+only pull requests are the release pull requests, which carry changes that already passed A38 on `develop`, so the
+bot-opened release pull requests get no A38 review comments. The guard reads `.github/pr-guard.json` from the default
+branch: while that is `main`, the exclusion of `staging` takes effect only once this file reaches `main`; once the
+default branch is `develop`, it takes effect with the merge into `develop`.
 
 The standard is pinned at
 <https://github.com/DFXswiss/agent/blob/3528240c62d72e8f50f8ec5ddda0c4d213f0f04a/docs/a38.md>.
@@ -308,8 +311,9 @@ Where this repository still differs from the rule:
   repository, so the production image is published by hand ([docs/release-image.md](docs/release-image.md)), and
   which server runs a tag is set outside this repository.
 - The default branch of this repository is still `main`. GitHub runs `release-pr-status.yml` (schedule, workflow_run)
-  and the guard's `workflow_run` trigger only from the default branch, so the statuses of pull requests into `staging`
-  come only once these files are on the default branch (section on the two gates above). Switching the default branch
+  and the guard's `workflow_run` trigger only from the default branch, and the guard reads `.github/pr-guard.json`
+  from there, so the statuses of pull requests into `staging` and their exclusion from A38 come only once these files
+  are on the default branch (section on the two gates above). Switching the default branch
   to `develop` removes that delay.
 
 Settings outside the files of this repository: the default branch `develop`; the branch rules of `staging` and `main`
