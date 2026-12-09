@@ -505,5 +505,34 @@ describe('the password wallet in the database', () => {
       }
       expect(await purposeChecks()).toEqual(check('CHK_encrypted_secret_purpose', ['imported-seed', 'wallet-seed']));
     });
+
+    it('refuses to migrate up, and changes nothing, while the purpose check is missing under both names', async () => {
+      const migration = new PasswordWallet1798810000000();
+      const runner = owner.createQueryRunner();
+      const seedProtection = () =>
+        owner.query(
+          `SELECT 1 FROM information_schema.columns WHERE table_name = 'wallet_account' AND column_name = 'seed_protection'`,
+        );
+      try {
+        await owner.query(`TRUNCATE "wallet_account" CASCADE`);
+        await migration.down(runner);
+        await owner.query(`ALTER TABLE "encrypted_secret" DROP CONSTRAINT "encrypted_secret_purpose_check"`);
+        await expect(migration.up(runner)).rejects.toThrow(/purpose check of encrypted_secret is missing/);
+        // Nothing was added: no column, and still no purpose check.
+        expect(await seedProtection()).toEqual([]);
+        expect(
+          await owner.query(
+            `SELECT 1 FROM pg_constraint WHERE "conrelid" = '"encrypted_secret"'::regclass AND "conname" LIKE '%purpose%'`,
+          ),
+        ).toEqual([]);
+        await owner.query(
+          `ALTER TABLE "encrypted_secret" ADD CONSTRAINT "encrypted_secret_purpose_check" CHECK ("purpose" IN ('imported-seed'))`,
+        );
+        await migration.up(runner);
+      } finally {
+        await runner.release();
+      }
+      expect(await seedProtection()).toEqual([{ '?column?': 1 }]);
+    });
   });
 });

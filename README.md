@@ -1401,9 +1401,10 @@ The passkey wallet derives its seed on the device from the PRF output of the pas
 Such a passkey still registers and signs in (this service checks no PRF; it refuses PRF results in a ceremony response,
 400 `PrfResultsRefused`), and the wallet then needs a mandatory personal password: the device draws the seed, encrypts
 it, and stores the ciphertext here; a passkey with PRF stays usable without a password. The rule is CONTRIBUTING.md,
-section "Seeds: device-encrypted ciphertext only" (this extension approved by the owner on 2026-12-08). Every route of this section belongs to the feature `passwordWallet`
-(section "Features": while it is off, 403 `WalletFeatureDisabled` before any other work), needs a wallet session, and
-reads and writes only the database of this service. Binary fields are base64url without padding.
+section "Seeds: device-encrypted ciphertext only" (this extension approved by the owner on 2026-12-08). Every route of
+this section belongs to the feature `passwordWallet` (section "Features": while it is off, 403 `WalletFeatureDisabled`
+before any other work), needs a wallet session, and reads and writes only the database of this service. Binary fields
+are base64url without padding.
 
 How the device encrypts (the same envelope as an imported seed): the seed under a random 256-bit data key with
 AES-256-GCM (`payload`); the data key wrapped with AES-256-GCM under a key the device derives from the password with
@@ -1462,8 +1463,9 @@ as null), and `kdf` exactly `{ name: "argon2id", version: 19, memoryKiB, iterati
 The floor takes the memory (64 MiB), the passes (3), and the salt (128 bits) of the second recommended option of RFC
 9106 (section 4), but one lane instead of its four: the device computes Argon2id in one JavaScript thread, where more
 lanes give no speed-up, and a fixed `parallelism` keeps one parameter set. So a device must send `parallelism: 1`, not
-the RFC's 4. `parallelism` other than 1, another name or version, a missing or extra field, or a value that is no integer answers 400 `EncryptedSecretInvalid`. The parameters are stored with the
-slot, so a later pull request can raise the floor for new slots while old ones stay readable; a password change
+the RFC's 4. `parallelism` other than 1, another name or version, a missing or extra field, or a value that is no
+integer answers 400 `EncryptedSecretInvalid`. The parameters are stored with the slot, so a later pull request can
+raise the floor for new slots while old ones stay readable; a password change
 re-wraps the data key with the current parameters. Sizes as for imported seeds: `nonce` 12 bytes, `ciphertext` 32 to
 4096 bytes, `wrappedKey` 48 bytes; ids lower-case UUIDs chosen by the device.
 
@@ -1479,11 +1481,12 @@ one answers 429 `WalletSeedRateLimited` with `Retry-After`, before any database 
 
 Errors: 400 `BadRequest` (a top-level field of the wrong JSON type), 400 `EncryptedSecretInvalid`, 400
 `KdfParametersTooWeak`, 400 `PlaintextSecretRefused`, 403 `WalletFeatureDisabled`, 409 `PassphraseSlotsMismatch` (a
-password change that does not name exactly the secrets with a passphrase slot), 409 `SeedProtectionMismatch` (a seed for a `prf` account), 409 `WalletSeedExists`, 409
-`EncryptedSecretIdTaken` (the seed id or the slot id exists already, in any account), 429 `WalletSeedRateLimited`.
-The step-up adds: on `password/begin` 404 `PasskeyCredentialNotFound` (the account has no active passkey), 429
-`ChallengeRateLimited` (its limits, below the limits table of the passkey begins), and 503 `ChallengeLockBusy` with `Retry-After: 2` (the
-challenge lock, as on every begin); on `password` 400 `ChallengeInvalid`, 400 `PrfResultsRefused`, 404
+password change that does not name exactly the secrets with a passphrase slot), 409 `SeedProtectionMismatch` (a seed
+for a `prf` account), 409 `WalletSeedExists`, 409 `EncryptedSecretIdTaken` (the seed id or the slot id exists already,
+in any account), 429 `WalletSeedRateLimited`. The step-up adds: on `password/begin` 404 `PasskeyCredentialNotFound`
+(the account has no active passkey), 429 `ChallengeRateLimited` (its limits, below the limits table of the passkey
+begins), and 503 `ChallengeLockBusy` with `Retry-After: 2` (the challenge lock, as on every begin); on `password` 400
+`ChallengeInvalid`, 400 `PrfResultsRefused`, 404
 `PasskeyCredentialNotFound`, and 401 `PasskeyCredentialRevoked`; on both 503 `PasskeyNotConfigured` on an instance
 without a relying party, as on the other passkey routes.
 

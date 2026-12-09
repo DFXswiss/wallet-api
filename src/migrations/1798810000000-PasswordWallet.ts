@@ -23,9 +23,14 @@ export class PasswordWallet1798810000000 implements MigrationInterface {
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));
+    const purposes = await allowedPurposes(queryRunner);
+    // The check of `EncryptedSecret` allows `imported-seed`; without it under either name the schema is not the one
+    // this migration builds on, and a new check would refuse every imported seed. Refused before any change.
+    if (!purposes.includes('imported-seed')) {
+      throw new Error('PasswordWallet: the purpose check of encrypted_secret is missing, the migration is refused');
+    }
     await queryRunner.query(`ALTER TABLE "wallet_account" ADD COLUMN "seed_protection" text NOT NULL DEFAULT 'prf'
       CONSTRAINT "CHK_wallet_account_seed_protection" CHECK ("seed_protection" IN ('prf', 'password'))`);
-    const purposes = await allowedPurposes(queryRunner);
     await replacePurposeCheck(queryRunner, [...purposes.filter((purpose) => purpose !== WALLET_SEED), WALLET_SEED]);
     await queryRunner.query(
       `CREATE UNIQUE INDEX "UQ_encrypted_secret_wallet_seed" ON "encrypted_secret" ("wallet_account_id")

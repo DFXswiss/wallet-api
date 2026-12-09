@@ -130,6 +130,17 @@ describe('the passkey step-up on Postgres', () => {
       ),
     ).toBe('404 PasskeyCredentialNotFound');
     expect(await failure(service.verifyStepUp(OTHER, 'session-a', body))).toBe('404 PasskeyCredentialNotFound');
+    // A challenge of another account, under the same session key, answered with this account's own passkey: the
+    // passkey is found, and the account the challenge is bound to refuses it.
+    const others = await begin('session-a', OTHER);
+    expect(
+      await failure(
+        service.verifyStepUp(ACCOUNT, 'session-a', {
+          challengeId: others.challengeId,
+          response: assertion(others.options.challenge),
+        }),
+      ),
+    ).toBe('400 ChallengeInvalid');
     expect(
       await failure(
         service.verifyStepUp(ACCOUNT, 'session-a', {
