@@ -100,7 +100,8 @@ export class PortfolioStore {
 
   /**
    * The current prices and the price series of every asset, currency, and period. When a price was written does not
-   * matter: the job keys on the prices themselves, so the price jobs that rewrite unchanged prices make no account due.
+   * matter: the job keys on the prices themselves, so a write of the price jobs that changes no price the stored
+   * points depend on makes no account due.
    */
   async prices(): Promise<StoredPrices> {
     const quotes = await this.db.query<QuoteRow>(
