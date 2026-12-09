@@ -18,7 +18,7 @@ const PKCS8_X25519_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex
  * The private key of the sync service for the sealed DFX history credentials (format: src/dfx-history/credential-seal.ts).
  * This is the only code of the repository that opens a ciphertext, and it opens only this format: a credential that
  * wallet-api sealed to this key for one wallet account. It cannot open an imported seed or any other secret of the
- * database, whose keys never reach the service (CONTRIBUTING.md, "Imported seeds: device-encrypted ciphertext only").
+ * database, whose keys never reach the service (CONTRIBUTING.md, "Seeds: device-encrypted ciphertext only").
  */
 export class CredentialBox {
   readonly keyId: string;
