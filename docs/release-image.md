@@ -61,8 +61,7 @@ bash scripts/release-image.sh publish <sha from build> # sign in, confirm, push
 
 ## After publishing
 
-The workflow also told the infrastructure about the new digest (`image-published`). By hand, put the printed
-`dfxswiss/wallet-api:latest@sha256:<digest>` into the PRD stack (DFXServer/dfxcore,
+Put the printed `dfxswiss/wallet-api:latest@sha256:<digest>` into the PRD stack (DFXServer/dfxcore,
 `infrastructure/dfxcoreprd/wallet-api/`) for both `wallet-api` and `wallet-sync`. The roles `wallet_api` and
 `wallet_sync` and their logins must exist on the PRD database before the first start of an image that contains the
 migration `SyncJobState` (`docs/sync-service.md`, "Database roles").
@@ -84,8 +83,7 @@ Once the release workflows run again, the workflow publishes as before and this 
 
 ## GitHub settings of the release workflows
 
-The release workflows read the Docker Hub and dispatch secrets and request an identity token for the image publish
-endpoint. The branch check at the top of each workflow is part of the workflow file, which anyone with write access
+The release workflows read the Docker Hub and dispatch secrets; they request no identity token. The branch check at the top of each workflow is part of the workflow file, which anyone with write access
 can change on a branch of their own and start with `workflow_dispatch`; it does not protect the secrets. They are
 protected by GitHub environments: every job that reads a secret or requests an identity token names its environment,
 and GitHub releases the environment's secrets only to a run from a branch that the environment allows.
@@ -116,16 +114,15 @@ GitHub runs). `secrets['GITHUB_TOKEN']` counts as a stored secret (stricter than
 The `environment:` lines alone protect nothing. When a job names an environment that does not exist, GitHub creates it
 on the first run, without a branch policy and without secrets, and the job runs; repository and organization secrets
 stay readable by every job, with or without an environment. The protection holds only once all of the required
-steps 1 to 6 below are applied. Step 3 (repository and organization secrets deleted) is the one that keeps the
+steps 1 to 5 below are applied. Step 3 (repository and organization secrets deleted) is the one that keeps the
 secrets away from runs of other branches; step 4 keeps the `development` and `staging` credentials from writing
 `latest` only once `stg` and `beta` are published to repositories of their own (until then the residual of step 4
-stays); step 5 keeps people from pushing to the release branches directly; step 6 keeps identity tokens of other
-branches and environments away from the image publish endpoint. After steps 1 to 3, a release job on its
+stays); step 5 keeps people from pushing to the release branches directly. After steps 1 to 3, a release job on its
 own branch whose environment lacks a secret fails: without the Docker Hub secrets before anything is pushed; without
 `DISPATCH_TOKEN` or `DISPATCH_REPO` (`production` and `development`, manual runs only) in the step "Notify
 infrastructure", which fails the run, but only after the promote step has already moved the channel tag. An admin of
-this repository applies steps 1 to 5 and 7, except the check of `image-published` per tag in step 4, which the owner
-of the repository in `DISPATCH_REPO` makes there; the operator of the image publish endpoint applies step 6. All of
+this repository applies steps 1 to 6, except the check of `image-published` per tag in step 4, which the owner
+of the repository in `DISPATCH_REPO` makes there. All of
 this is done before the release workflows run with their `environment:` lines, since every push to `main`, `staging`
 or `develop` starts one:
 
@@ -166,16 +163,7 @@ or `develop` starts one:
    person would be a manual step, which the rule of automatic deployments excludes). A `GITHUB_TOKEN` cannot push
    changes to workflow files (that needs the `workflows` permission, which it never has), so such a push cannot change
    the workflows that `staging` runs.
-6. Required: the image publish endpoint (`https://image-published.dfxserve.com/v1/image-published`) checks the claims
-   of the identity token. For every tag it requires the claim `repository` `DFXswiss/wallet-api`, and it accepts a
-   token for the `latest` tag only with `environment` `production` and `ref` `refs/heads/main`; for `stg` only with
-   `environment` `staging` and `ref` `refs/heads/staging`, for `beta` only with `environment` `development` and `ref`
-   `refs/heads/develop`. Without this check any branch can request an identity token (a workflow on it only needs
-   `id-token: write`, no secret and no environment) and have the endpoint accept it. With an environment the token's
-   `sub` becomes `repo:DFXswiss/wallet-api:environment:<environment>` instead of `repo:DFXswiss/wallet-api:ref:<ref>`:
-   an endpoint still configured for the old `sub` refuses the tokens of the release jobs, so its configuration must be
-   changed together with steps 1 and 2. This is a setting of the endpoint, not of GitHub.
-7. No required reviewers and no wait timer on `production`, `staging` or `development`: a deployment runs without a
+6. No required reviewers and no wait timer on `production`, `staging` or `development`: a deployment runs without a
    manual step or approval between the merge and the rollout (CONTRIBUTING.md, "Branch flow and deployments: rule and
    today's deviation"). `main` itself only moves through the reviewed release pull request (`main-from-develop.yml`,
    `release-pr-author.yml`) once step 5 is applied.
