@@ -93,7 +93,7 @@ slow job faster instead of raising its `timeout-minutes`.
   database roles, and 100 % coverage of their modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
-- The full-stack E2E passes (Full-stack E2E): job `e2e` of `wallet-api-ci.yml` calls the shared workflow
+- The full-stack E2E passes (Full-stack E2E): the workflow `full-stack-e2e.yml` calls the shared workflow
   `.github/workflows/full-stack-e2e.yml` of [DFXswiss/app](https://github.com/DFXswiss/app) at its `develop` branch.
   It runs this pull request's head together with the current heads of the pull request's base branch in the app, the
   DFX API and front-api, in one Docker stack per shard, and drives the passkey wallet in Chromium (the specs live in
@@ -107,9 +107,9 @@ required all the same and run only in GitHub Actions.
 The time limits keep every run of a pull request or a push, waiting included, under ten minutes:
 
 - `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. A new commit of a pull request cancels the run of
-  the older one; every push has a concurrency group of its own, so it neither waits nor is cancelled. Its job `e2e`
-  (Full-stack E2E) is the shared workflow of the app repository; its parts have the limits set there (9 minutes
-  each, built in sequence: heads, images, shards, result).
+  the older one; every push has a concurrency group of its own, so it neither waits nor is cancelled.
+- `full-stack-e2e.yml` (Full-stack E2E) runs the shared workflow of the app repository; its parts have the limits
+  set there (9 minutes each, in sequence: heads, images, shards, result).
 - `a38-pr-event.yml`, `release-pr-author.yml`, `main-from-develop.yml`: 1 minute each. They only signal a pull request
   event; their completion starts the guard or `main-pr-status.yml`.
 - `main-pr-status.yml`: 3 minutes. Its runs share one concurrency group, so a run waits at most 3 minutes for the one

@@ -1,8 +1,7 @@
 # Checks of every pull request and of every push to the long-lived branches.
-# Runs on GitHub-hosted runners only. The token is read-only. The only secret is the read-only deploy key that the
-# job Full-stack E2E hands to the shared full-stack workflow; a pull request from a fork does not get it, and that
-# job then fails and says so. Keep every run under ten minutes; make a slow job faster instead of raising
-# timeout-minutes.
+# Runs on GitHub-hosted runners only. Pull requests from forks get no secret: no job here reads one, and the
+# token is read-only. Keep every run under ten minutes; make a slow job faster instead of raising timeout-minutes.
+# The full-stack E2E is its own workflow (full-stack-e2e.yml).
 
 name: Wallet API CI
 
@@ -184,18 +183,3 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm run test:spark
-
-  # The full-stack E2E of the product (CONTRIBUTING.md, "Full-stack E2E"): this pull request's head together with
-  # the current heads of the pull request's base branch in the app, the DFX API and front-api, driven in a real
-  # browser. The workflow lives in the public app repository and is called at its develop branch on purpose: the
-  # check always runs the current harness. Only pull requests: a push has no base branch to pair with.
-  e2e:
-    name: Full-stack E2E
-    if: github.event_name == 'pull_request'
-    uses: DFXswiss/app/.github/workflows/full-stack-e2e.yml@develop
-    with:
-      repository: wallet-api
-      sha: ${{ github.event.pull_request.head.sha }}
-      branch: ${{ github.base_ref }}
-    secrets:
-      E2E_API_CHECKOUT_KEY: ${{ github.event.pull_request.head.repo.full_name == github.repository && secrets.E2E_API_CHECKOUT_KEY || '' }}

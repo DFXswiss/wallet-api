@@ -8,12 +8,16 @@
   "one_review_authors": ["davidleomay", "TaprootFreak", "TaprootFreakAI", "Danswar", "davidleomayAI", "Daniel-DFX"],
   "workflow_approval": {
     "enabled": true,
-    "workflows": [".github/workflows/wallet-api-ci.yml", ".github/workflows/a38-pr-event.yml"]
+    "workflows": [
+      ".github/workflows/wallet-api-ci.yml",
+      ".github/workflows/full-stack-e2e.yml",
+      ".github/workflows/a38-pr-event.yml"
+    ]
   },
   "lifecycle": {
     "enabled": true,
     "auto_ready": true,
-    "required_workflows": [".github/workflows/wallet-api-ci.yml"],
+    "required_workflows": [".github/workflows/wallet-api-ci.yml", ".github/workflows/full-stack-e2e.yml"],
     "ignored_workflows": [
       ".github/workflows/a38-guard.yml",
       ".github/workflows/a38-pr-event.yml",
@@ -35,9 +39,9 @@
         "Test",
         "Architecture",
         "Sync tests",
-        "Spark tests",
-        "Full-stack E2E"
-      ]
+        "Spark tests"
+      ],
+      ".github/workflows/full-stack-e2e.yml": ["Full-stack E2E"]
     }
   }
 }
