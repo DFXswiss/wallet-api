@@ -399,12 +399,14 @@ describe('payment life cycle over HTTP (Postgres)', () => {
     );
     expect(otherState).toMatchObject({ status: 200, body: { unresolvedPayment: null } });
 
-    // The payment's passkey is revoked while the payment is queued: the revocation is not refused.
+    // The payment's passkey is revoked while the payment is queued: the revocation is not refused. It is the
+    // account's last passkey, so the block carries the confirmation (feature lastPasskeyConfirmation, on in loc).
     const begin = await call('POST', '/v1/wallet/revoke/begin', {});
     expect(begin.status).toBe(200);
     const revoked = await call('POST', '/v1/wallet/revoke/finish', {
       challengeId: begin.body.challengeId,
       response: passkey.authenticate(begin.body.challenge),
+      confirmLast: true,
     });
     expect(revoked.status).toBe(200);
     // Revoking the account's passkey ends its sessions; the payment does not depend on them.

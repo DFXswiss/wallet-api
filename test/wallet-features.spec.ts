@@ -22,7 +22,8 @@ const BASE_ENV = {
 };
 
 // The switches each environment file must carry: on in dev, off in stg and prd until released, and off in loc, which
-// follows Production (CONTRIBUTING.md, "Feature configuration", point 7).
+// follows Production (CONTRIBUTING.md, "Feature configuration", point 7), except lastPasskeyConfirmation, which loc
+// already has as Production will have it once M-05 is released (src/config/environments/loc.ts).
 const EXPECTED = {
   prd: {
     assetList: false,
@@ -59,7 +60,7 @@ const EXPECTED = {
     chainReceipts: false,
     dfxHistory: false,
     hardwareWallets: false,
-    lastPasskeyConfirmation: false,
+    lastPasskeyConfirmation: true,
     passwordWallet: false,
     portfolioHistory: false,
     ultra: false,

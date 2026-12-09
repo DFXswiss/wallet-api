@@ -183,7 +183,7 @@ on refuses it while off as named below, with the same answer or, for a `passphra
 | `prd`                       | `false`     | `false`         | `false`      | `false`           | `false`                   | `false`          | `false`            | `false` |
 | `stg`                       | `false`     | `false`         | `false`      | `false`           | `false`                   | `false`          | `false`            | `false` |
 | `dev`                       | `true`      | `true`          | `true`       | `true`            | `true`                    | `true`           | `true`             | `true`  |
-| `loc`                       | `false`     | `false`         | `false`      | `false`           | `false`                   | `false`          | `false`            | `false` |
+| `loc`                       | `false`     | `false`         | `false`      | `false`           | `true`                    | `false`          | `false`            | `false` |
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
 - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
@@ -198,7 +198,9 @@ on refuses it while off as named below, with the same answer or, for a `passphra
   before the feature.
 - `lastPasskeyConfirmation`: `POST /v1/wallet/revoke/finish` refuses the last active passkey without `confirmLast`
   (the revocation notes of the passkey routes, measure M-05). It has no route of its own; while it is off, the last
-  passkey is revoked as any other.
+  passkey is revoked as any other. It is on in `loc` already, as Production will have it once M-05 is released, so a
+  local run and the app's full-stack E2E (DFXswiss/app, `e2e-stack/specs/passkey-wallet-block.spec.ts`) test the
+  refusal against this service; `stg` and `prd` stay off until the app that sends `confirmLast` is live.
 - `passwordWallet`: the wallet seed of a passkey without PRF under a personal password (section "Password wallet"):
   `GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password/begin` and `POST /v1/wallet/seed/password`, the
   field `seedProtection` of `POST /v1/wallet/register/finish` (while off, a request that carries it answers 403
