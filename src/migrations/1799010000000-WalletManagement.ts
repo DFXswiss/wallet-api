@@ -15,8 +15,9 @@ import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles'
  *   public key of a private-key wallet (with its single-key descriptor), and those this service derives for an `xpub`
  *   wallet (with `chain` and `derivation_index`). An address is in at most one wallet of an account. The sync service
  *   reads it so it never expires the watch of such an address or the account's request of it.
- * - `wallet_api` may set `descriptor_id`, `chain`, and `derivation_index` of a watch row (to null), so the delete of an
+ * - `wallet_api` may update `descriptor_id`, `chain`, and `derivation_index` of a watch row, so the delete of an
  *   imported seed keeps the watch of a fixed wallet address that its descriptor derived, instead of cascading it away.
+ *   The column grant allows any value; only the code of wallet-api limits it to null (`EncryptedSecretStore.remove`).
  */
 /** The first name of the check of `encrypted_secret.purpose` (migration `1798730000000-EncryptedSecret`). */
 const FIRST_PURPOSE_CHECK = 'encrypted_secret_purpose_check';

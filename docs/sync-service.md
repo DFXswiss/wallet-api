@@ -60,9 +60,10 @@ txid of a transaction the key holder sent elsewhere, is kept as well (the same l
 `POST prepare`, "What remains"). The owner decides over a
 descriptor of another account that derives the address: prepare, `account`, and `balance-history` treat such an
 address as no address of that descriptor, also while its row stays linked (an owner whose signed submit came after the
-gap extension linked the address; wallet-api may update only `last_requested_at` of `btc_watched_address` and set
-`descriptor_id`, `chain`, and `derivation_index` to null, which it does only for the fixed wallet addresses of an
-imported seed it deletes, so it does not unlink such a row and never links one). The last turn of each account on probation (`btc_probe_turn`, below) is the sync service's alone;
+gap extension linked the address; wallet-api may update `last_requested_at`, `descriptor_id`, `chain`, and
+`derivation_index` of `btc_watched_address`. The database allows any value in the last three columns: only the code of
+wallet-api limits them to null, which it sets only for the fixed wallet addresses of an imported seed it deletes, so it
+does not unlink such a row and never links one). The last turn of each account on probation (`btc_probe_turn`, below) is the sync service's alone;
 wallet-api has no access to it.
 
 **Deploy condition of `ProvenAddressOwner1798480000000`.** The migration runs once, when the first container of the new
