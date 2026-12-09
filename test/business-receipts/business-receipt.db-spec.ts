@@ -1,5 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import { DataSource } from 'typeorm';
+import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS } from '../../src/bitcoin/bitcoin-limits';
 import { BitcoinReceiptService } from '../../src/bitcoin/receipt/bitcoin-receipt.service';
 import { BitcoinReceiptStore } from '../../src/bitcoin/receipt/bitcoin-receipt.store';
 import { BusinessReceiptService } from '../../src/business-receipts/business-receipt.service';
@@ -14,6 +15,7 @@ import { BUY, PENDING, RECEIVE, SELL, SEND } from './business-receipt.fixtures';
 const ACCOUNT = '00000000-0000-4000-8000-00000000e0d1';
 const OTHER = '00000000-0000-4000-8000-00000000e0d2';
 const IMPORT = '00000000-0000-4000-8000-00000000a0e1';
+const PRIVATE_KEY_WALLET = '00000000-0000-4000-8000-00000000a0e2';
 const NOW = Date.parse('2026-12-08T10:00:00Z');
 
 /** Stores an entry as the sync service does: the list view in `entry`, the rest in `detail`. */
@@ -49,7 +51,8 @@ describe('the business receipts from the database', () => {
   beforeEach(async () => {
     await source.query(
       'TRUNCATE "wallet_history_entry", "price_point", "btc_address_transaction", "btc_transaction", ' +
-        '"btc_watched_address", "btc_wallet_descriptor", "btc_address_owner", "encrypted_secret" CASCADE',
+        '"btc_watched_address", "btc_wallet_descriptor", "btc_address_owner", "btc_address_request", ' +
+        '"encrypted_secret", "account_wallet" CASCADE',
     );
     store = new BusinessReceiptStore(source);
   });
@@ -147,6 +150,112 @@ describe('the business receipts from the database', () => {
     await storeEntry(source, ACCOUNT, empty);
     expect((await store.read(ACCOUNT, empty.id, 'chf'))?.importId).toBeNull();
   });
+
+  /**
+   * A wallet of section "Wallets" of `account` holding the fixed address `address` of the transaction `txid`: watched
+   * (derived by `descriptorId` or by none), requested by the account at `requested`, and synced. Its id.
+   */
+  const fixedWallet = async (
+    account: string,
+    kind: 'private-key' | 'xpub' | 'address',
+    address: string,
+    txid: string,
+    { descriptorId = null as string | null, requested = "now() - interval '1 hour'" } = {},
+  ): Promise<string> => {
+    const id = kind === 'private-key' ? PRIVATE_KEY_WALLET : null;
+    if (id) {
+      await source.query(
+        `INSERT INTO "encrypted_secret" ("id", "wallet_account_id", "purpose", "format_version", "alg", "nonce",
+           "ciphertext")
+         VALUES ($1, $2, 'private-key', 1, 'A256GCM', $3, $4)`,
+        [id, account, Buffer.alloc(12, 1), Buffer.alloc(32, 2)],
+      );
+    }
+    const xpub = kind === 'xpub' ? `wpkh(xpub-test-${account})` : null;
+    const [wallet] = await source.query(
+      `INSERT INTO "account_wallet" ("id", "wallet_account_id", "kind", "blockchain", "encrypted_secret_id",
+         "descriptor", "account_key")
+       VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, 'Bitcoin', $1::uuid, $4, $4) RETURNING "id"`,
+      [id, account, kind, xpub],
+    );
+    await source.query(
+      `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address", "script_type")
+       VALUES ($1, $2, 'Bitcoin', $3, 'wpkh')`,
+      [wallet.id, account, address],
+    );
+    await source.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "status", "synced_at", "scripthash")
+       VALUES ('Bitcoin', $1, $2, 'synced', now(), 'x')`,
+      [address, descriptorId],
+    );
+    await source.query(
+      `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+         "last_requested_at")
+       VALUES ('Bitcoin', $1, $2, ${requested}, ${requested})`,
+      [account, address],
+    );
+    await source.query(
+      `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "block_hash", "block_time", "fee",
+         "vsize", "status", "synced_at")
+       VALUES ('Bitcoin', $1, '00', 870000, $2, now(), 1000, 141, 'confirmed', now()) ON CONFLICT DO NOTHING`,
+      [txid, 'cd'.repeat(32)],
+    );
+    await source.query(
+      `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height",
+         "block_time")
+       VALUES ('Bitcoin', $1, $2, 500000, 0, NULL, NULL)`,
+      [address, txid],
+    );
+    return wallet.id as string;
+  };
+
+  /** Whether the chain receipt of `txid` answers it for the wallet `importId` (null: the passkey wallet). */
+  const chainReceiptAnswers = async (txid: string, importId: string | null) =>
+    (await new BitcoinReceiptStore(source).read('Bitcoin', ACCOUNT, txid, null, importId)) !== null;
+
+  it("finds the private-key wallet that holds a chain transaction's fixed address, as the chain receipt does", async () => {
+    await storeEntry(source, ACCOUNT, RECEIVE);
+    const txid = RECEIVE.chainTxIds[0].txId;
+    const wallet = await fixedWallet(ACCOUNT, 'private-key', 'bc1qkey', txid);
+    const rows = await store.read(ACCOUNT, RECEIVE.id, 'chf');
+    expect(rows?.importId).toBe(wallet);
+    // The chain receipt answers it for that wallet, never for the passkey wallet (that would be 404).
+    expect(await chainReceiptAnswers(txid, wallet)).toBe(true);
+    expect(await chainReceiptAnswers(txid, null)).toBe(false);
+    // Another account has no wallet of it.
+    await storeEntry(source, OTHER, RECEIVE);
+    expect((await store.read(OTHER, RECEIVE.id, 'chf'))?.importId).toBeNull();
+  });
+
+  it("leaves a private-key wallet's address that an own descriptor derives to that descriptor's wallet", async () => {
+    await storeEntry(source, ACCOUNT, RECEIVE);
+    const txid = RECEIVE.chainTxIds[0].txId;
+    // Derived only by a DFX Ultra descriptor of the account: an own descriptor, but no wallet of a chain receipt.
+    const [ultra] = await source.query(
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+       VALUES ('Bitcoin', $1, $2, ${fixtureAccountKeySql('$2')}) RETURNING "id"`,
+      [ACCOUNT, 'wsh(test-ultra)'],
+    );
+    await fixedWallet(ACCOUNT, 'private-key', 'bc1qkey', txid, { descriptorId: ultra.id });
+    expect((await store.read(ACCOUNT, RECEIVE.id, 'chf'))?.importId).toBeNull();
+  });
+
+  it.each(['xpub', 'address'] as const)(
+    'finds the %s wallet that holds a chain transaction, also after its request expired',
+    async (kind) => {
+      await storeEntry(source, ACCOUNT, RECEIVE);
+      const txid = RECEIVE.chainTxIds[0].txId;
+      const long = `now() - interval '${REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS + 30} days'`;
+      const wallet = await fixedWallet(ACCOUNT, kind, 'bc1qwatch', txid, { requested: long });
+      // That wallet's receipt (its reference and coin scope), not the passkey wallet's, which no longer answers it.
+      expect((await store.read(ACCOUNT, RECEIVE.id, 'chf'))?.importId).toBe(wallet);
+      expect(await chainReceiptAnswers(txid, wallet)).toBe(true);
+      expect(await chainReceiptAnswers(txid, null)).toBe(false);
+      // A passkey descriptor's address in the same transaction makes it the passkey wallet's, as before.
+      await holds(ACCOUNT, 'bc1qpasskey', txid, null);
+      expect((await store.read(ACCOUNT, RECEIVE.id, 'chf'))?.importId).toBeNull();
+    },
+  );
 
   it('lists the completed entries of the account newest first, each with the stored EUR price at its time', async () => {
     for (const entry of [BUY, SELL, PENDING, RECEIVE]) {

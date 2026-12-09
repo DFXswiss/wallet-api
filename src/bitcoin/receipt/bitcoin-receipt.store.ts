@@ -57,9 +57,16 @@ const syncedSinceRequest = (w: string, condition = '') => `EXISTS (SELECT 1 FROM
   WHERE receipt_request."blockchain" = ${w}."blockchain" AND receipt_request."address" = ${w}."address"
     AND receipt_request."wallet_account_id" = $2
     AND COALESCE(${w}."synced_at" >= receipt_request."first_requested_at", false) ${condition})`;
-const fixedOfWallet = (w: string) => `EXISTS (SELECT 1 FROM "account_wallet_address" receipt_fixed
+/**
+ * SQL: the watched address `w` is a fixed address of the wallet `walletId` (an SQL expression of a uuid) of
+ * `account_wallet` of the wallet account `$2`; of a private-key wallet only while no own descriptor of the account
+ * derives it. The chain receipt asks it for its wallet `$6`; the business receipts use it to find that wallet of a chain
+ * transaction (`BusinessReceiptStore.read`), so both choose a wallet by one rule.
+ */
+export const fixedOfWallet = (w: string, walletId = '$6::uuid') => `EXISTS (
+  SELECT 1 FROM "account_wallet_address" receipt_fixed
   JOIN "account_wallet" receipt_wallet ON receipt_wallet."id" = receipt_fixed."wallet_id"
-  WHERE receipt_fixed."wallet_id" = $6::uuid AND receipt_fixed."wallet_account_id" = $2
+  WHERE receipt_fixed."wallet_id" = ${walletId} AND receipt_fixed."wallet_account_id" = $2
     AND receipt_fixed."blockchain" = ${w}."blockchain" AND receipt_fixed."address" = ${w}."address"
     AND NOT (receipt_wallet."kind" = 'private-key' AND EXISTS (
       SELECT 1 FROM "btc_wallet_descriptor" receipt_own

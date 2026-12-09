@@ -1875,7 +1875,8 @@ minute across the three receipt routes, then 429 `ReceiptRateLimited`. Answers c
   this order: `currency` (400 `CurrencyInvalid`), `language` (400 `LanguageInvalid`), then the entry: one the account
   does not have, also another account's or a malformed id, answers 404 `HistoryEntryNotFound`. A chain entry (`send`,
   `receive`, `self`) answers the chain receipt of its transaction, of the wallet of the account that holds it (the
-  passkey wallet first, else the imported seed), with the answers of that route
+  passkey wallet first, else the imported seed, else the wallet of section "Wallets" that holds it as a fixed address,
+  as the chain receipt takes its `importId`), with the answers of that route
   (section "`GET transactions/:txid/receipt`") and under its switches: 403 `WalletFamilyDisabled` while the bitcoin
   family is off, 403 `WalletFeatureDisabled` while `chainReceipts` is off. A business transaction of DFX (`buy`, `sell`, `swap`,
   `deposit`, `referral`) gets the receipt of that transaction: its status, type, times, and payment method; its amounts

@@ -1,6 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { MULTISIG_DESCRIPTOR_PREFIX, notOwnedByOther } from '../bitcoin/chain/chain.store';
+import { fixedOfWallet } from '../bitcoin/receipt/bitcoin-receipt.store';
 import { readSnapshot } from '../database/read-snapshot';
 import type { HistoryDetail, HistoryEntry, HistoryEntryDetail } from '../dfx-history/history-entry';
 import { PRICE_ASSET, PriceCurrency } from '../prices/price-periods';
@@ -23,15 +24,16 @@ export type BusinessReceiptRows = {
   storedPrice: StoredPrice | null;
   /**
    * A chain transaction of the wallet: the wallet of the account whose descriptor holds an address of it (null: the
-   * passkey wallet, else the id of the imported seed), as the chain receipt takes it.
+   * passkey wallet, else the id of the imported seed), else the wallet of `account_wallet` that holds a fixed address
+   * of it (its id), as the chain receipt takes it; null when none does.
    */
   importId: string | null;
 };
 
 /**
  * The reads of the business receipts and the CoinTracking export: the merged history the sync service stored
- * (`wallet_history_entry`), the stored BTC prices (`price_point`), and for a chain transaction the descriptor that
- * holds it. Only reads, on one read-only snapshot each; nothing else is reached.
+ * (`wallet_history_entry`), the stored BTC prices (`price_point`), and for a chain transaction the descriptor or the
+ * wallet of `account_wallet` that holds it. Only reads, on one read-only snapshot each; nothing else is reached.
  */
 @Injectable()
 export class BusinessReceiptStore {
@@ -69,7 +71,23 @@ export class BusinessReceiptStore {
            ORDER BY d."encrypted_secret_id" NULLS FIRST LIMIT 1`,
           [tx.networkId, walletAccountId, tx.txId.toLowerCase()],
         );
-        importId = wallet?.encrypted_secret_id ?? null;
+        if (wallet) {
+          importId = wallet.encrypted_secret_id;
+        } else {
+          // Else the wallet of section "Wallets" that holds a fixed address of it (`fixedOfWallet`, as the chain receipt
+          // takes it): its own receipt, never the passkey wallet's.
+          const [held] = await db.query(
+            `SELECT a."id" FROM "btc_address_transaction" x
+             JOIN "btc_watched_address" w ON w."blockchain" = x."blockchain" AND w."address" = x."address"
+             JOIN "account_wallet_address" f ON f."blockchain" = x."blockchain" AND f."address" = x."address"
+             JOIN "account_wallet" a ON a."id" = f."wallet_id"
+             WHERE x."blockchain" = $1 AND f."wallet_account_id" = $2 AND x."txid" = $3
+               AND ${notOwnedByOther('w')} AND ${fixedOfWallet('w', 'a."id"')}
+             ORDER BY a."created_at", a."id" LIMIT 1`,
+            [tx.networkId, walletAccountId, tx.txId.toLowerCase()],
+          );
+          importId = held?.id ?? null;
+        }
       }
       return { entry, storedPrice, importId };
     });
