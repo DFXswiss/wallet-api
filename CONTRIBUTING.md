@@ -381,14 +381,15 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    (`GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` before the session check; the fiat balance job
    (`dfx.fiat-balances`) exists only while it and `dfxHistory` are on, `src/sync/dfx/dfx-fiat-config.ts`, and logs
    nothing while it is off; `test/fiat/fiat-http.spec.ts`, `test/sync/dfx/dfx-fiat-module.spec.ts`); the family switch
-   is tested in both positions for routes of all three families (`test/wallet-families.spec.ts`, `test/bitcoin-family-guard.spec.ts`,
-   `test/addresses-family-guard.spec.ts`, `test/spark/spark-http.spec.ts`). Deviation: the Bitcoin sync jobs start from
-   `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and do not read the `bitcoin` switch, so they
-   would keep running with `bitcoin` off; so would the timer of wallet-api that removes expired prepared Bitcoin
-   payments from its database (`src/bitcoin/bitcoin-send.store.ts`). Recommendation: a follow-up that starts both only
-   while `bitcoin` is on, with tests of both positions. The lookups have only the off position until their sync exists,
-   so only that position is tested. Met for the wallet features: while a feature is off, its routes answer 403
-   `WalletFeatureDisabled` before the session check, validation, and database access (`WalletFeatureGuard`, which
+   is tested in both positions for routes of all three families (`test/wallet-families.spec.ts`,
+   `test/bitcoin-family-guard.spec.ts`, `test/addresses-family-guard.spec.ts`, `test/spark/spark-http.spec.ts`).
+   Deviation: the Bitcoin sync jobs start from `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and
+   do not read the `bitcoin` switch, so they would keep running with `bitcoin` off; so would the timer of wallet-api
+   that removes expired prepared Bitcoin payments from its database (`src/bitcoin/bitcoin-send.store.ts`).
+   Recommendation: a follow-up that starts both only while `bitcoin` is on, with tests of both positions. The lookups
+   have only the off position until their sync exists, so only that position is tested. Met for the wallet features:
+   while a feature is off, its routes answer 403 `WalletFeatureDisabled` before the session check, validation, and
+   database access (`WalletFeatureGuard`, which
    fails closed for a guarded route without a feature), a sync job of a feature is registered only while its switch is
    on, and `test/wallet-features.spec.ts` and the tests of each feature cover both positions
    (`test/dfx-history/dfx-history-http.spec.ts`, `test/sync/dfx/dfx-config.spec.ts`, `test/sync/dfx/dfx-module.spec.ts`

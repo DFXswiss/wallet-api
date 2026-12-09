@@ -1343,10 +1343,11 @@ What is covered today: BTC on every Bitcoin blockchain on which the account regi
 address (`account`, `balance-history`, `prepare`): the addresses of its descriptors (without the addresses another
 account owns, as in `account`) and the addresses it asked for that have not expired, each address once. A transaction
 between two of these addresses counts once, with its fee. The descriptors of the account's DFX Ultra accounts (section
-"DFX Ultra") count like every other descriptor, although the Bitcoin routes leave them out. Each asset of each source is one holding (`assetId`, the key
-of the asset registry, and `source`, `chain` today; the fiat balances are prepared as the source `fiat`, section "Fiat
-balances", but not taken in yet); a further asset or source adds holdings, never a second count of the same wallet. Only the blockchains the sync service of the environment syncs are valued (`SYNC_BITCOIN_BLOCKCHAINS`,
-docs/sync-service.md; on `prd` only `Bitcoin`): the balance of a wallet on another blockchain is never known there, so
+"DFX Ultra") count like every other descriptor, although the Bitcoin routes leave them out. Each asset of each source
+is one holding (`assetId`, the key of the asset registry, and `source`, `chain` today; the fiat balances are prepared as
+the source `fiat`, section "Fiat balances", but not taken in yet); a further asset or source adds holdings, never a
+second count of the same wallet. Only the blockchains the sync service of the environment syncs are valued
+(`SYNC_BITCOIN_BLOCKCHAINS`, docs/sync-service.md; on `prd` only `Bitcoin`): the balance of a wallet on another blockchain is never known there, so
 it is not part of the portfolio and the answer has no asset for it.
 
 ### `GET portfolio`
@@ -1604,10 +1605,10 @@ section "DFX history": with the DFX login the app creates the read-only credenti
 it, reads the balances and their movements from the DFX API with it (`SYNC_DFX_CREDENTIAL_KEY` and `SYNC_DFX_API_URL`,
 as for the DFX history), and writes `fiat_balance`, `fiat_balance_movement`, and `fiat_sync_state`
 (docs/sync-service.md, "Fiat balances"). An unlink (`POST /v1/wallet/dfx-link/delete`) or a refused credential ends the
-link, and the sync service deletes these rows with the credential. Placing an order (deposit instructions, buy from the balance, sell into
-the balance, payout) goes from the wallet to the DFX API through the DFX login, the exception of the architecture rule;
-it shows here once the sync service has read it. The link routes need the feature `dfxHistory`; while it is off no
-account can link, and an account without an `active` link answers `notLinked`.
+link, and the sync service deletes these rows with the credential. Placing an order (deposit instructions, buy from
+the balance, sell into the balance, payout) goes from the wallet to the DFX API through the DFX login, the exception of
+the architecture rule; it shows here once the sync service has read it. The link routes need the feature `dfxHistory`;
+while it is off no account can link, and an account without an `active` link answers `notLinked`.
 
 ### `GET /v1/wallet/fiat`
 
@@ -1761,7 +1762,8 @@ user's DFX account gains) or `out`. Asset ids are `<network id>:<symbol>` (for e
   `WALLET_DFX_CREDENTIAL_PUBLIC_KEY`.
 - `POST /v1/wallet/dfx-link/delete`: 204. Unlinks: the sync service revokes the credential at the DFX API, deletes it
   and the account's DFX rows (its fiat balances included), and the history keeps only the chain transactions. A
-  credential the DFX API does not take back within a day is deleted all the same. Without an active link nothing changes.
+  credential the DFX API does not take back within a day is deleted all the same. Without an active link nothing
+  changes.
 - `GET /v1/wallet/history?limit=1..100&cursor=`: `{ entries, nextCursor, matchedAt }`, newest first (default 50).
   `nextCursor` is passed as `cursor` for the next page and is null on the last one; `matchedAt` is the last match of
   the account, null before the first. Each entry: `{ id, kind, state, time, legs: [{ assetId, amount, direction }],
