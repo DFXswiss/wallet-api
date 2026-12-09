@@ -547,6 +547,15 @@ describe('the receipt of a chain transaction from the database', () => {
       await expect(store.read('Bitcoin', ACCOUNT, T1, null, wallet)).resolves.toBeNull();
     });
 
+    it('answers the fixed address of a watch-only wallet that an own descriptor derives, without a request', async () => {
+      const wallet = await fixedWallet(ACCOUNT, OWN_RECEIVE);
+      await watched(OWN_RECEIVE, await descriptor(ACCOUNT));
+      await transaction(T1, INCOMING_RAW);
+      await moved(OWN_RECEIVE, T1, 150_000, 0);
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, wallet)).resolves.not.toBeNull();
+      await expect(store.read('Bitcoin', ACCOUNT, T1, null, null)).resolves.not.toBeNull();
+    });
+
     it("leaves a private-key wallet's address that an own descriptor derives to that descriptor's wallet", async () => {
       const wallet = await fixedWallet(ACCOUNT, OWN_RECEIVE, 'private-key');
       await watched(OWN_RECEIVE, await descriptor(ACCOUNT));

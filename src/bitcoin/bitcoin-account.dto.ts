@@ -55,7 +55,9 @@ export class BitcoinAccountRequestDto {
 
   @ApiPropertyOptional({
     enum: ['wpkh', 'tr', 'sh-wpkh', 'pkh'],
-    description: 'With `importId`: only the descriptor of this script type.',
+    description:
+      'With `importId`: only the descriptor of this script type, or for a wallet of `GET /v1/wallet/wallets` the ' +
+      'fixed addresses of this script type.',
   })
   @IsAbsentOr()
   @IsString()

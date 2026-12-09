@@ -89,11 +89,11 @@ function isWord(piece: string): boolean {
 }
 
 /**
- * 32 bytes in hex, in any case, with or without `0x`: a raw private key (a public key has 33 or 65). A wrapped key or
- * ciphertext of the same length in base64url uses 64 letters, digits, `-` and `_`; one made of hex digits only is too
- * unlikely to matter.
+ * 32 bytes in hex, a raw private key (a public key has 33 or 65), or 64 bytes in hex, a BIP-39 seed, in any case, with
+ * or without `0x`. A wrapped key or ciphertext of the same length in base64url uses letters, digits, `-` and `_`; one
+ * made of hex digits only is too unlikely to matter.
  */
-const RAW_PRIVATE_KEY_PATTERN = /^(?:0x)?[0-9a-fA-F]{64}$/;
+const RAW_PRIVATE_KEY_PATTERN = /^(?:0x)?(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{128})$/;
 
 /** A run of base58 characters at least as long as the shortest private key text (an uncompressed WIF, 51). */
 const BASE58_RUN = /[1-9A-HJ-NP-Za-km-z]{51,}/g;

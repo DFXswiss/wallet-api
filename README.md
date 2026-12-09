@@ -865,7 +865,8 @@ of the database only, read in one read-only snapshot: the transaction (`btc_tran
 The transaction must be one of the chosen wallet's addresses on that blockchain: an address of one of the wallet's
 registered descriptors (of the passkey wallet, or with `importId` of that imported seed); with `importId` of a wallet
 of section "Wallets", one of its fixed addresses that the sync service synced after the account's first request of it
-(a private-key wallet's address that an own descriptor of the account derives belongs to that descriptor's wallet);
+or that an own descriptor of the account derives (a private-key wallet's address that an own descriptor derives
+belongs to that descriptor's wallet);
 or, for the passkey wallet only, an address the account asked for (`account`, `balance-history`, `prepare`) that no
 wallet of section "Wallets" holds, whose request has not expired, and that the sync service synced after the account's
 first request of it; in every case not an address another account owns (`btc_address_owner`). Any other transaction,
@@ -1527,10 +1528,10 @@ and `loc`). While it is off, every route below answers 403 `WalletFeatureDisable
 any other work, so no wallet is created, changed, or deleted. The wallets an account created while it was on stay what
 they are: `POST account`, `POST balance-history`, and the receipts still answer for their ids, `prepare` still spends
 the coins of a private-key wallet as that wallet, and the sync service keeps their addresses watched, because switching
-the feature off must not hide or strand coins (CONTRIBUTING.md, "Feature configuration", point 5). While it is on, the checks run in this order: session (401), the
-plaintext-secret check (400 `PlaintextSecretRefused`), JSON types (400 `BadRequest`), the budget of the account (60
-writes and 600 lists per hour and instance; 429 `WalletsRateLimited` with `Retry-After`), then the service, which reads
-and writes only the database of this service. Creating a wallet answers 403 `WalletFamilyDisabled` while the `bitcoin`
+the feature off must not hide or strand coins (CONTRIBUTING.md, "Feature configuration", point 5). While it is on, the
+checks run in this order: session (401), the plaintext-secret check (400 `PlaintextSecretRefused`), JSON types (400
+`BadRequest`), the budget of the account (60 writes and 600 lists per hour and instance; 429 `WalletsRateLimited` with
+`Retry-After`), then the service, which reads and writes only the database of this service. Creating a wallet answers 403 `WalletFamilyDisabled` while the `bitcoin`
 family is off and 404 `EsploraNotConfigured` for an unknown `blockchain`. Deletes are `POST` routes, because CORS allows
 no `DELETE`.
 
@@ -1582,8 +1583,9 @@ answers from its fixed addresses of the blockchain (`scriptType` narrows them). 
 with no balance, until the sync service synced it after the account first asked for it, never as a confirmed zero. The
 account's request of a fixed address is kept while a wallet holds it: it never expires, never starts again after a
 pause, and never counts as a new request against the caps, and the sync service never stops watching the address
-(docs/sync-service.md), like the addresses of a descriptor. When the cap stops the top-up of an `xpub` wallet, `POST account` and `POST
-balance-history` of it answer 409 `TooManyAddresses` instead of an answer that would miss coins.
+(docs/sync-service.md), like the addresses of a descriptor. When the cap stops the top-up of an `xpub` wallet,
+`POST account` and `POST balance-history` of it answer 409 `TooManyAddresses` instead of an answer that would miss
+coins.
 
 Spending: `prepare` spends the P2WPKH coins of a `private-key` wallet as that wallet (the payment and its outgoing
 transaction carry the wallet's id, and `outgoing` of `POST account` with its `importId` lists them). An address the
