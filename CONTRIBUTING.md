@@ -7,8 +7,8 @@ Changes to Wallet API come through a draft pull request against `develop`. Pull 
 ## Architecture rule
 
 Every endpoint reads and writes only the database of this service; only the separate sync service reaches providers
-and other programs; the passkey wallet talks to this service only, except the DFX login for buy and sell that the
-rule names (wallet data never comes through it). The rule is
+and other programs; the passkey wallet talks to this service only, except the DFX login for buy and sell and for
+granting the read-only DFX history credential, which the rule names (wallet data never comes through it). The rule is
 [docs/architecture-rule.md](docs/architecture-rule.md). It is binding and comes before every other section here. A pull
 request that adds an outbound call (HTTP, RPC, websocket, forwarding) to an endpoint, imports a network client outside
 `src/sync/`, or lets endpoint code call the sync service is rejected.
@@ -58,7 +58,14 @@ password, a key derived from one, a data key, or a key that wraps one reach this
 response, a log, the database, or a backup); when it adds code that could decrypt a stored ciphertext or wrapped key, or
 derive a key from a password (`test/encrypted-secret/imported-seed.controller.spec.ts` checks `src/` for both); when it
 weakens the minimum Argon2id parameters of README.md, section "Password wallet"; or when it logs a stored ciphertext or
-wrapped key.
+wrapped key. The one file that decrypts is the sync service's box of the DFX history credential,
+`src/sync/dfx/credential-box.ts` (README.md, section "DFX history"): it opens only a credential that wallet-api sealed to
+the sync service's own key, reads no table, and cannot open a stored seed, whose keys never reach the service; the same
+test fails for any other file that decrypts and for a change of this file that reads a table. The seal of that
+credential in wallet-api, `src/dfx-history/credential-seal.ts`, only encrypts; it derives the key with HKDF-SHA-256 from
+the X25519 shared secret of a fresh key pair, never from a password, and the box uses that step. The test applies the
+whole forbidden list to both files: the seal may contain exactly that one HKDF call and nothing else of it, the box only
+the AES-GCM deciphering of the credential (no HKDF, no WebCrypto key derivation, no password key derivation).
 
 The repository starts with `main` only. The `ensure-branches.yml` workflow creates `develop` when that ref is absent.
 The `staging-from-main.yml` workflow owns `staging`, and nothing else does: it creates `staging` when absent,
@@ -97,9 +104,10 @@ slow job faster instead of raising its `timeout-minutes`.
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
   database, of the price routes, of the encrypted secrets (imported seeds and the wallet seed of the password wallet,
   with the passkey step-up of a password change and the migration `1798810000000-PasswordWallet`), of the asset
-  registry with the feature switches (`test/wallet-features.spec.ts`), of the receipts of chain transactions, and of
-  the pre-computed portfolio (its sync job, its routes, and the migration `1798800000000-PortfolioHistory`), among them
-  the grants of the two database roles, and 100 % coverage of their modules.
+  registry with the feature switches (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the
+  pre-computed portfolio (its sync job, its routes, and the migration `1798800000000-PortfolioHistory`), and of the
+  DFX history (its sync jobs, its routes, and the migration `1798950000000-DfxHistory`), among them the grants of the
+  two database roles, and 100 % coverage of their modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
 
@@ -197,7 +205,11 @@ Reviews follow [REVIEW.md](REVIEW.md).
 Commits must be signed.
 
 Keep changes scoped to this service. Wallet API owns its database and its session tokens; it does not implement customer
-identity verification, purchasing, selling, or account linking for another service.
+identity verification, purchasing, or selling for another service. Its one link to an account of another service is the
+read-only DFX history link (README.md, section "DFX history"): the user grants it, the sync service reads the business
+transactions of the DFX account with it, and nothing in this service can buy, sell, change, or refund through it. This
+rule follows the owner's order of 8 December 2026 for the wallet product requirements ("make sure everything is
+completed in full").
 
 ## Development and release workflow
 
@@ -371,7 +383,8 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    `WalletFeatureDisabled` before the session check, validation, and database access (`WalletFeatureGuard`, which
    fails closed for a guarded route without a feature), a sync job of a feature is registered only while its switch is
    on, and `test/wallet-features.spec.ts` and the tests of each feature cover both positions
-   (`test/ultra-feature-guard.spec.ts` for `ultra`). Deviation: a feature that
+   (`test/dfx-history/dfx-history-http.spec.ts`, `test/sync/dfx/dfx-config.spec.ts`, `test/sync/dfx/dfx-module.spec.ts`
+   for `dfxHistory`, `test/ultra-feature-guard.spec.ts` for `ultra`). Deviation: a feature that
    is a request field of a route that stays on (`hardwareWallets`, `bip32Derivation` of `POST prepare`) refuses that
    field with the same answer only after what the route does before its service runs: the family check
    (`BitcoinFamilyGuard`), the session check (which reads the session from the database), the JSON type check, and the
@@ -386,7 +399,7 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    `POST imported-seeds` the answer is unchanged (README.md, "Features"). Recommendation: keep it so; the slot kind is
    checked by the service that checks every other field of a slot. Deviation: `ultra` has no sync job of its own; the
    Bitcoin sync derives, scans and watches every stored `wsh(` descriptor whatever `ultra` says, the portfolio job
-   counts their addresses, and `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel` releases an Ultra
+   counts their addresses, the matching job of the DFX history (while `dfxHistory` is on) takes their transactions, and `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel` releases an Ultra
    prepared payment while `ultra` is off. While it is off no descriptor can be registered, so this concerns only
    descriptors stored while it was on. Recommendation: in the follow-up of the Bitcoin sync above, the sync leaves out
    `wsh(` descriptors and the cancel route leaves out Ultra prepared payments while `ultra` is off, with tests of both

@@ -53,7 +53,8 @@ export async function discard(stream: { cancel(): Promise<void> } | null): Promi
   }
 }
 
-async function readLimited(response: Response, maxBytes: number, host: string): Promise<string> {
+/** Reads a body up to `maxBytes`; more is an error that names the host. */
+export async function readLimited(response: Response, maxBytes: number, host: string): Promise<string> {
   const chunks: Uint8Array[] = [];
   let size = 0;
   if (response.body) {

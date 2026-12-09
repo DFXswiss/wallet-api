@@ -446,7 +446,9 @@ and accepted (2.2) and the sync service at the tip.
   `rpcauth` user of its own, and no second forwarded port.
 - **D4 DFX login (decided 2026-12-01).** The DFX login for buy and sell is the one named exception of the rule, drawn
   narrowly: only the login and the app's existing buy and sell flows. Wallet data never comes through the DFX API, so
-  C2 to C4 stay violations.
+  C2 to C4 stay violations. With the owner's order of 8 December 2026 the login also creates the read-only DFX history
+  credential, which the app hands to wallet-api; the sync service reads the DFX business transactions with it
+  (README.md, "DFX history").
 
 Open:
 
