@@ -20,19 +20,8 @@ export type WatchedAddress = {
   syncedAt: Date | null;
 };
 
-/**
- * An address on probation, with the account whose turn it is (null: a derived address, or one without a request), and
- * whether it is a requested address whose last failure was the timeout of its history lookup (`HISTORY_TIMED_OUT`),
- * with no successful read since.
- */
-export type ProbationAddress = WatchedAddress & { turnAccountId: string | null; historyTimedOut: boolean };
-
-/** `last_error` of an address whose history lookup (`blockchain.scripthash.get_history`) timed out. */
-export const HISTORY_TIMED_OUT = errorText(new ElectrumTimeoutError('blockchain.scripthash.get_history'));
-
-/** SQL: the row (of `table` when named) is a requested address whose last failure was `HISTORY_TIMED_OUT` (`$param`). */
-const HISTORY_TIMED_OUT_ROW = (table: string, param: string): string =>
-  `(${table}."descriptor_id" IS NULL AND ${table}."failed_attempts" > 0 AND ${table}."last_error" = ${param})`;
+/** An address on probation, with the account whose turn it is (null: a derived address, or one without a request). */
+export type ProbationAddress = WatchedAddress & { turnAccountId: string | null };
 
 /**
  * The first pause of an address the server refused (`QUARANTINE_MIN_SECONDS`) or did not answer in time
@@ -326,36 +315,27 @@ export class BitcoinStore {
   }
 
   /**
-   * The own history lookup (`blockchain.scripthash.get_history`) of the address timed out again: when it is a requested
-   * address (no descriptor) whose last failure was this same timeout (`HISTORY_TIMED_OUT`), with no successful read
-   * since (`failed_attempts` above 0; a read clears `last_error`), it is marked like a history that is too long
-   * ({@link markHistoryTooLong}), in one transaction, and the answer is true. Otherwise nothing is written and the
-   * answer is false: the caller quarantines it as before. A descriptor that linked the address meanwhile keeps it
-   * followed.
+   * The own history lookup (`blockchain.scripthash.get_history`) of the address timed out: when it is still a requested
+   * address (no descriptor), it is marked like a history that is too long ({@link markHistoryTooLong}), in one
+   * transaction, and the answer is true. Otherwise (a descriptor linked it meanwhile, which keeps it followed) nothing is
+   * written and the answer is false: the caller quarantines it.
    */
   async refuseAfterHistoryTimeout(address: string): Promise<boolean> {
-    return this.db.transaction((tx) =>
-      this.refuseForHistory(
-        tx,
-        address,
-        `AND ${HISTORY_TIMED_OUT_ROW('"btc_watched_address"', '$4')}`,
-        HISTORY_TIMED_OUT,
-      ),
-    );
+    return this.db.transaction((tx) => this.refuseForHistory(tx, address, `AND "descriptor_id" IS NULL`));
   }
 
   /**
-   * Marks the address `HISTORY_TOO_LONG` when it matches `condition` (SQL after the address, with `$4` the `value`),
-   * then deletes its transaction and output rows, in the caller's transaction; answers whether it was marked.
+   * Marks the address `HISTORY_TOO_LONG` when it matches `condition` (SQL after the address), then deletes its
+   * transaction and output rows, in the caller's transaction; answers whether it was marked.
    */
-  private async refuseForHistory(tx: Queryable, address: string, condition: string, value?: string): Promise<boolean> {
+  private async refuseForHistory(tx: Queryable, address: string, condition: string): Promise<boolean> {
     const params = [this.blockchain, address];
     const marked = await tx.query(
       `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $3, "confirmed_balance" = 0,
          "unconfirmed_balance" = 0, "electrum_status" = NULL
        WHERE "blockchain" = $1 AND "address" = $2 ${condition}
        RETURNING "address"`,
-      value === undefined ? [...params, HISTORY_TOO_LONG] : [...params, HISTORY_TOO_LONG, value],
+      [...params, HISTORY_TOO_LONG],
     );
     if (marked.length === 0) {
       return false;
@@ -490,16 +470,14 @@ export class BitcoinStore {
    * of rounds; failed addresses come after, in turns per failure count. A round reads the list it took at its start, so
    * a round already underway when the address comes due first finishes that list: up to `limit` reads, possibly several
    * of one account (when fewer accounts wait than the list holds), and at most one timeout. `turnAccountId` names the account whose turn the address is (null for a derived address or
-   * one without a request); `historyTimedOut` says the address's last failure was the timeout of its history lookup.
-   * An address refused as no address of this network (`error` without scripthash) is not tried again; it stays visible
-   * as an error.
+   * one without a request). An address refused as no address of this network (`error` without scripthash) is not tried
+   * again; it stays visible as an error.
    */
   probationAddresses(limit: number): Promise<ProbationAddress[]> {
     return this.db.query<ProbationAddress>(
       `WITH "probation" AS (
          SELECT w."address", w."scripthash", w."status", w."electrum_status", w."descriptor_id", w."synced_at",
-           w."failed_attempts", w."first_requested_at", COALESCE(${HISTORY_TIMED_OUT_ROW('w', '$3')}, false)
-             AS "history_timed_out"
+           w."failed_attempts", w."first_requested_at"
          FROM "btc_watched_address" w
          WHERE w."blockchain" = $1 AND NOT (${CONFIRMED_ROW('w')}) AND NOT (w."status" = 'error' AND w."scripthash" IS NULL)
            AND (w."next_retry_at" IS NULL OR w."next_retry_at" <= now()) AND NOT ${refused('w')}
@@ -518,13 +496,12 @@ export class BitcoinStore {
          ORDER BY t."address", t."turn", t."due", t."first_requested_at", t."wallet_account_id"
        )
        SELECT p."address", p."scripthash", p."status", p."electrum_status" AS "electrumStatus",
-         p."descriptor_id" AS "descriptorId", p."synced_at" AS "syncedAt", t."wallet_account_id" AS "turnAccountId",
-         p."history_timed_out" AS "historyTimedOut"
+         p."descriptor_id" AS "descriptorId", p."synced_at" AS "syncedAt", t."wallet_account_id" AS "turnAccountId"
        FROM "probation" p LEFT JOIN "turns" t ON t."address" = p."address"
        ORDER BY p."descriptor_id" IS NULL, p."failed_attempts", COALESCE(t."turn", 1),
          COALESCE(t."due", p."first_requested_at"), p."address"
        LIMIT $2`,
-      [this.blockchain, limit, HISTORY_TIMED_OUT],
+      [this.blockchain, limit],
     );
   }
 

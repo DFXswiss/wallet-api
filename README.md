@@ -736,7 +736,7 @@ transaction, and within 180 days if it had (so a wallet that comes back within h
 one that comes back later sees its addresses as `syncing` for one pass). An address without
 descriptor with more than 5000
 transactions is not followed (it stays `syncing`), nor is one whose history the Electrum server failed to answer in
-time twice in a row; the addresses of registered descriptors always are. Everything of
+time; the addresses of registered descriptors always are. Everything of
 the answer, `outgoing` included, is read in one
 read-only snapshot of the database, so balances, outputs, history, and tip are of one moment. Response 200:
 

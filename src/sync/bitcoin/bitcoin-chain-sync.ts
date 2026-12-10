@@ -63,8 +63,8 @@ function timeoutKey(method: string, params: readonly unknown[]): string {
  * sync follows. Anyone can ask to watch any address, and every status change of an address reads and writes its whole
  * history under the lock of the blockchain; a longer one is marked `HISTORY_TOO_LONG`, unsubscribed, and not read
  * again. electrs builds a whole history in memory before it answers, so a history far too long for this bound never
- * arrives: the second own timeout of its lookup in a row, read right after the server proved idle, marks such an
- * address the same way (`bookReadTimeout`). The addresses of registered descriptors are always followed.
+ * arrives: the first own timeout of its lookup, read after the server proved idle, marks such an address the same way
+ * (`bookReadTimeout`). The addresses of registered descriptors are always followed.
  */
 export const MAX_REQUESTED_ADDRESS_HISTORY = 5_000;
 
@@ -322,16 +322,15 @@ export class BitcoinChainSync {
   }
 
   /**
-   * Books a timed-out read on probation or in a decision (`bookTimeout`). When the read came right after the server
-   * proved idle (`serverIdle`: in a decision, or on probation right after the control request passed, `syncRows`), the
-   * first timeout of this run was its history lookup, and it is a requested address (no descriptor) whose last failure
-   * was the same timeout, with no successful read since, it is refused like a history over
-   * {@link MAX_REQUESTED_ADDRESS_HISTORY}: marked `HISTORY_TOO_LONG`, its rows deleted, and no longer watched (no
-   * unsubscribe is sent after a timeout of the run; the timeout closed the connection, which does not subscribe it
-   * again). electrs 0.12 builds a whole history in memory and has no limit, so a history far too long never arrives, and
-   * each further lookup costs the server its memory and every other request its turn. The first such timeout only
-   * quarantines, and so does one without the proof: a read on probation can otherwise have waited behind a lookup an
-   * earlier run abandoned, and the refusal lasts as long as the request.
+   * Books a timed-out read on probation or in a decision (`bookTimeout`). When the server proved idle before the read
+   * (`serverIdle`: in a decision, or on probation after the control request passed, `syncRows`), the first timeout of
+   * this run was its history lookup, and it is a requested address (no descriptor), it is refused like a history over
+   * {@link MAX_REQUESTED_ADDRESS_HISTORY} at once: marked `HISTORY_TOO_LONG`, its rows deleted, and no longer watched
+   * (no unsubscribe is sent after a timeout of the run; the timeout closed the connection, which does not subscribe it
+   * again). electrs 0.12 builds a whole history in memory, has no limit, and goes on with a lookup after the client gave
+   * up, so a history far too long never arrives and every lookup of it can cost the server a restart; quarantine and a
+   * retry would only repeat that. A read without the proof could have waited behind a lookup an earlier run abandoned,
+   * so it is booked as before.
    */
   private async bookReadTimeout(
     row: WatchedAddress,
@@ -350,7 +349,7 @@ export class BitcoinChainSync {
       await this.quarantine(hash, error);
       return;
     }
-    this.log.warn('address refused', { blockchain: this.blockchain, reason: 'history lookup timed out again' });
+    this.log.warn('address refused', { blockchain: this.blockchain, reason: 'history lookup timed out' });
     this.addressElectrum.unwatch(hash);
     this.suspects.delete(hash);
     this.metrics.inc('wallet_sync_bitcoin_address_syncs_total', 'Address syncs by result.', {
@@ -623,7 +622,8 @@ export class BitcoinChainSync {
    * during a read or a subscription (the batch of the confirmed addresses, or the subscription that confirms an address
    * after its read on probation), when the server fails the control request after the read or the confirming
    * subscription of an address failed other than by a timeout, when the server fails the control request before the
-   * suspects are decided, or when the database fails. A failed control request while refused batch subscriptions are
+   * suspects are decided or before the first requested address of a probe pass is read, or when the database fails. A
+   * failed control request while refused batch subscriptions are
    * handled fails nothing: nothing is booked, every confirmed address is loaded again, and the run goes on. A timeout
    * closes its connection. After a timed-out read or decision the remaining addresses of that connection wait for the
    * next run, and the run does not fail; a timed-out subscription fails its scripthash, and the other subscriptions
@@ -1082,9 +1082,8 @@ export class BitcoinChainSync {
    * held while a connection resubscribes, or the connection is gone). `pass` says whose a timeout is: on `probation`
    * (each address alone after its read is confirmed by its subscription, `confirmAddress`) and in a `verdict`
    * (`judgeSuspects`) it is the address's own and puts it into quarantine; among the `confirmed` addresses it makes the
-   * address a suspect, decided on a later run. On probation, a requested address whose last failure was the timeout of
-   * its history lookup (`historyTimedOut`) is read only right after the control request passed; when it does not pass,
-   * the pass ends there (`cut`). `read` follows every row whose read was sent and ended (synced, failed,
+   * address a suspect, decided on a later run. On probation, the first requested address (no descriptor) of the pass is
+   * read only after the control request passed; when it does not pass, the run fails. `read` follows every row whose read was sent and ended (synced, failed,
    * timed out, or refused for its long history), before its confirmation and before the next one starts; not a row the
    * pass did not reach, nor a read held while a connection resubscribes (`HELD`), nor one that a lost connection or a
    * failing database ended.
@@ -1098,27 +1097,27 @@ export class BitcoinChainSync {
     let ok = 0;
     let descriptorUsed = false;
     let cut = false;
+    // Whether the server has proved idle before the next read: a decision follows the control request
+    // (`judgeSuspects`), and every read of a pass follows the answer to the one before it.
+    let idle = pass === 'verdict';
     for (const row of rows) {
       if (!electrum.connected || this.runTimedOut) {
         // Lost before this row, or a timeout of this run (also of a reconnect meanwhile); the rest waits for the next run.
         cut = true;
         break;
       }
-      // A requested address whose last failure was the timeout of its history lookup is read on probation only right
-      // after the control request passed: every lookup ahead of it is done then, so a timeout of its lookup is its own
-      // and refuses it (`bookReadTimeout`). While the server does not pass, it is not read, and nothing is booked or
-      // taken; the pass ends.
-      const historySuspect = pass === 'probation' && (row as Partial<ProbationAddress>).historyTimedOut === true;
-      if (historySuspect && !(await this.serverWorks())) {
-        cut = true;
-        break;
+      // The first requested address of a pass on probation is read only after the control request passed: a lookup an
+      // earlier run abandoned is done then, so a timeout of its history lookup is its own and refuses it
+      // (`bookReadTimeout`). When it fails or times out, the server is busy or fails: no requested address is read,
+      // nothing is booked or taken, and the run fails, as before a decision (`judgeSuspects`). While a connection
+      // resubscribes, the read is held (`guarded`) and no control request is sent either.
+      if (pass === 'probation' && row.descriptorId === null && !idle && !this.resubscribing) {
+        if (!(await this.serverWorks())) {
+          throw new Error(`${this.blockchain} Electrum server failing: control request before a requested address`);
+        }
+        idle = true;
       }
-      const used = await this.syncAddressOrQuarantine(
-        row,
-        electrum,
-        pass !== 'confirmed',
-        pass === 'verdict' || historySuspect,
-      );
+      const used = await this.syncAddressOrQuarantine(row, electrum, pass !== 'confirmed', idle);
       if (used === HELD) {
         // Not read: nothing booked, no turn taken; the address waits for a later run.
         cut = true;
@@ -1159,8 +1158,8 @@ export class BitcoinChainSync {
    * Syncs one address; answers whether it is used, or `undefined` when it was not synced: it failed and was put into
    * quarantine (it is no longer watched until then), or it is a requested address whose history is too long (marked,
    * unsubscribed, and left out until a descriptor derives it; no failure of the run or of the address). A timeout
-   * answers `TIMED_OUT`, without a control request: with `timeoutIsOwn` it is the address's failure (the second timeout
-   * in a row of a requested address's history lookup refuses it, `bookReadTimeout`); otherwise the
+   * answers `TIMED_OUT`, without a control request: with `timeoutIsOwn` it is the address's failure (an own timeout of a
+   * requested address's history lookup refuses it, `bookReadTimeout`); otherwise the
    * address becomes a suspect and nothing is booked on it yet. A read held while a connection resubscribes answers
    * `HELD`. A lost Electrum connection, a failing server (an error answer, and the control request fails too), and a
    * failing database (`AddressStoreError`) are no failure of the address: they end the run and book nothing on it.

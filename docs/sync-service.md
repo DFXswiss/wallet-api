@@ -200,7 +200,7 @@ addresses. The connections do not isolate the server's work: electrs 0.12 serves
 after the other, so a slow lookup of an address delays the requests of every other connection and can make them time
 out. Each address read therefore costs the server one lookup before the history bound decides (see "Requested
 addresses are bounded"); a timed-out request on probation puts its address into quarantine at once (a requested
-address whose history lookup timed out twice in a row is refused instead, see there), and one of a
+address whose own history lookup timed out is refused instead, see there), and one of a
 confirmed address waits for a decision once the server is idle again (see "Quarantine"). The subscriptions of one
 batch subscription and of a resubscription after a reconnect, and the unsubscriptions of an expiry, go out one at a
 time (`SUBSCRIPTIONS_AT_ONCE` in `src/sync/bitcoin/electrum-connection.ts`): electrs 0.12 takes every request that has
@@ -331,7 +331,8 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
     run. The confirming subscription goes on `addresses`, the only connection with subscriptions, so its timer starts
     only after that connection's own resubscriptions. What is not this run's can still be ahead of a read and then
     costs it one pause: a lookup an earlier run abandoned, or resubscriptions that reached the server before a request
-    already on its way. After another timeout of the same run (also of a reconnect, an unsubscribe or a ping) nothing
+    already on its way. A requested address (no descriptor) is not read before the control request of its pass passed,
+    so no abandoned lookup is ahead of it (see "Requested addresses are bounded"). After another timeout of the same run (also of a reconnect, an unsubscribe or a ping) nothing
     is booked on it.
   - A confirmed address whose read or subscription times out on `addresses` is not booked: it may have waited behind
     another address's slow lookup (for example a requested address on probation). It becomes a suspect (kept in
@@ -350,8 +351,8 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   refused, the control request on `chain` decides whose failure it is: the server's tip, the coinbase of its tip block
   from the node (`blockchain.transaction.get`), and the subscription of a script nobody pays to. When it fails too, the
   server fails: the run fails and nothing is booked on the address, so everything is tried again on the next run.
-  Otherwise, and after every timeout booked as above (except the second timeout in a row of a requested address's
-  history lookup, which refuses it, see "Requested addresses are bounded"), the address is marked `error` with
+  Otherwise, and after every timeout booked as above (except an own timeout of a requested address's history
+  lookup, which refuses it, see "Requested addresses are bounded"), the address is marked `error` with
   `last_error`, counts
   `failed_attempts`, and waits until `next_retry_at`: 1 h after a timeout and 1 min after any other failure, doubling with
   every further failure up to 24 h. Meanwhile it is neither subscribed nor read (also not on a notification); a
@@ -361,7 +362,8 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   addresses, or the subscription that confirms an address after its read on probation), the server fails the control
   request after the read or the confirming subscription of an address failed other than by a timeout (not when it
   fails while refused batch subscriptions are handled: then nothing is booked and the run goes on), the server fails
-  the control request before the suspects are decided, or the database fails (also while an address is read or
+  the control request before the suspects are decided or before the first requested address of a probe pass is
+  read, or the database fails (also while an address is read or
   written: that is no failure of the address). A timeout closes its connection. After a timed-out read or decision the
   other addresses of that connection wait for the next run, and the run does not fail; a timed-out subscription fails
   its scripthash, and the other subscriptions still open on that connection are lost, which fails the run. So one
@@ -378,15 +380,18 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   from before are deleted (no stale balance; it counts as an address without activity for every expiry), it is
   unsubscribed (`blockchain.scripthash.unsubscribe`), and
   left out (also after a restart); it does not fail the run. electrs builds a whole history in memory before it
-  answers, so a history far over the bound never arrives: its lookup times out (and can exhaust the server's memory). The
-  first timeout of such a lookup quarantines the address as above. Once its quarantine is over, the probe reads it
-  only right after the control request passed (while it does not pass, the address is not read and nothing is
-  booked), so every lookup ahead of it is done: when its lookup times out again as the first timeout of the run, with
-  no successful read in between, it is its own, and the address is marked the same way (`history too long`, rows
-  deleted, left out), without an unsubscribe, which is never sent after a timeout of the run: it is no longer watched,
-  so no reconnect subscribes it again. A decision on a suspect proves the server idle as well. A timeout behind an
-  earlier timeout of the run books nothing, and one whose last failure was another one only quarantines. The addresses of registered descriptors
-  are always followed: a timeout of theirs only quarantines them. A descriptor that derives it syncs it again. At most once
+  answers, so a history far over the bound never arrives: its lookup times out, and electrs goes on with it after the
+  client gave up until it runs out of memory and restarts. So the first own timeout of such a lookup marks the address
+  the same way (`history too long`, rows deleted, left out), without an unsubscribe, which is never sent after a
+  timeout of the run: it is no longer watched, so no reconnect subscribes it again. Own means: the first timeout of
+  the run, read after the server proved idle. On probation the first requested address of a pass is read only after
+  the control request passed (when it fails, no requested address is read, nothing is booked, and the run fails), so no
+  lookup an earlier run abandoned is ahead of it, and each further read follows the answer to the one before; a
+  decision on a suspect follows the control request as well. A timeout behind an earlier timeout of the run books
+  nothing. One such request can still cost one restart of electrs: the Electrum protocol gives no way to learn the
+  size of a history before it is built. This bound removes the repetition, not the first one. The addresses of
+  registered descriptors are always followed: a timeout of theirs only quarantines them. A descriptor that derives it
+  syncs it again. At most once
   an hour the address job deletes the addresses without descriptor that no account asked for within 30 days
   (`REQUESTED_ADDRESSES_WINDOW_DAYS`) when they never had any activity (no transaction, no output, an empty history),
   or within 180 days (`REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS`) when they had; their `btc_address_transaction` and
