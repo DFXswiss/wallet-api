@@ -856,6 +856,10 @@ describe('CI start rule', () => {
       "github.ref == '${{ github.ref }}'",
       "success() && 'a}}b'",
       "success() && contains(github.ref, '${{')",
+      // unreadable for the tokenizer (no `${{`): refused when it may hold a status function
+      'success() && github.ref == "refs/heads/main"',
+      'always() | true',
+      'success() && `x`',
     ]) {
       expect({ condition, problems: mutate((_, steps) => (steps[3].if = condition)) }).toEqual({
         condition,
