@@ -13,6 +13,7 @@ import { chainNetwork } from './chain-networks';
 import { ChainStore, PASSKEY_WALLET, WalletSelector } from './chain.store';
 import { ReceiveState, nextUnused, receiveState, receiveWindow } from './receive-scan';
 import { parseImportId, parseWalletSelector } from './wallet-selector';
+import { walletFixedAddresses } from './xpub-wallet';
 import {
   DESCRIPTOR_SCRIPT_TYPES,
   WalletDescriptor,
@@ -114,6 +115,11 @@ export class ChainService {
     } else if (hasAddresses) {
       given = decodeWalletAddresses(network, request.addresses).map((decoded) => decoded.address);
       fresh = await this.requestAddresses(blockchain, walletAccountId, given);
+    } else {
+      // An address or private-key wallet (README, "Wallets") answers from its fixed addresses, requested like given
+      // ones, so an address not synced since the account first asked for it is answered as not synced.
+      given = await walletFixedAddresses(this.store, blockchain, walletAccountId, wallet);
+      fresh = given ? await this.requestAddresses(blockchain, walletAccountId, given) : fresh;
     }
     const view = await this.store.snapshot(async (chain, db) => {
       let addresses: string[];
@@ -266,6 +272,10 @@ export class ChainService {
     }
     if (row === 'type-registered') {
       throw walletError(409, 'DescriptorTypeRegistered');
+    }
+    if (row === 'watched-in-account') {
+      // The key is an xpub wallet of this account (README, "Wallets").
+      throw walletError(409, 'DescriptorRegisteredInAccount');
     }
     if (!row) {
       throw walletError(409, 'TooManyDescriptors');

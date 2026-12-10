@@ -40,7 +40,7 @@ const ROWS: ChainReceiptRows = {
     { address: OWN_CHANGE, received: 29_000, sent: 0 },
   ],
   tipHeight: 870_005,
-  prices: { stored: true, price: { price: 72_000.5, time: new Date('2026-11-30T14:00:00Z'), resolution: '1w' } },
+  prices: { stored: true, price: { price: 72_000.5, time: new Date('2026-11-30T14:00:00Z'), source: '1w' } },
 };
 
 /** What looks like a key, a seed, or a password; none may reach the receipt. */

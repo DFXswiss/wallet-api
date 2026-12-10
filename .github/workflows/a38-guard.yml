@@ -27,9 +27,10 @@ on:
         type: boolean
         default: false
   workflow_run:
-    # The pull request event signal and each CI workflow whose completion can change readiness. Never include this
-    # guard workflow itself or the job loops.
-    workflows: ['a38 pr event', 'Wallet API CI']
+    # Only the pull request event signal: a finished CI run starts no guard run (the owner's lean-CI rule of
+    # 2026-12-09), so the guard runs once per pull request event; the schedule above picks up a finished CI run
+    # within half an hour. Never include this guard workflow itself or the job loops.
+    workflows: ['a38 pr event']
     types: [completed]
 
 permissions:

@@ -1,6 +1,6 @@
 // The prices of the wallet: which asset, currencies, and chart periods exist, and how fresh each must be. Shared by the
-// endpoints (which read `price_quote` and `price_point`) and the sync service (which writes them); no imports, so both
-// sides can use it.
+// endpoints (which read `price_quote`, `price_tick`, and `price_point`) and the sync service (which writes them); no
+// imports, so both sides can use it.
 
 /** The asset whose price the wallet shows. */
 export const PRICE_ASSET = 'btc';

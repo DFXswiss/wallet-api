@@ -78,6 +78,11 @@ const DESCRIPTOR_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 1), { private: 0x04
   "m/84'/1'/0'",
 ).publicExtendedKey;
 
+/** Another regtest account key (tpub) for the xpub wallet case, from another fixed seed. */
+const WATCH_ONLY_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 2), { private: 0x04358394, public: 0x043587cf }).derive(
+  "m/84'/1'/0'",
+).publicExtendedKey;
+
 const UPSTREAMS = {
   ESPLORA_BASE_URLS: JSON.stringify({ Bitcoin: 'https://esplora.example', BitcoinTestnet4: 'https://esplora.example' }),
   ESPLORA_REGTEST_URL: 'http://regtest-esplora.example:3000',
@@ -660,6 +665,28 @@ function cases(context: Context): Case[] {
       session: true,
       json: { credential: `dfxh_${'A'.repeat(43)}` },
     },
+    // Fiat balances of the linked DFX account (feature fiatBalances, switched on for this test): from the database only.
+    // Here, after the link above made the stored link active again, so the case reads the whole answer with the synced
+    // balances (storeFiatRows), and before the unlink below.
+    {
+      route: 'GET /v1/wallet/fiat',
+      label: 'fiat balances',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/fiat',
+      session: true,
+    },
+    // The same route with the `fiatBalances` feature switched off (stg and prd): refused before the session.
+    {
+      route: 'GET /v1/wallet/fiat',
+      label: 'fiat balances while the fiatBalances feature is off',
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'GET',
+      path: '/v1/wallet/fiat',
+      session: true,
+      featureOff: 'fiatBalances',
+    },
     {
       route: 'POST /v1/wallet/dfx-link/delete',
       label: 'unlink the DFX account',
@@ -683,6 +710,25 @@ function cases(context: Context): Case[] {
       code: 'HistoryEntryNotFound',
       method: 'GET',
       path: '/v1/wallet/history/d-T1',
+      session: true,
+    },
+    // The business receipts of the merged history (feature businessReceipts, switched on here): rendered in the process
+    // from the rows of this service's database.
+    {
+      route: 'GET /v1/wallet/history/:id/receipt',
+      label: 'PDF receipt of a history entry',
+      status: 404,
+      code: 'HistoryEntryNotFound',
+      method: 'GET',
+      path: '/v1/wallet/history/d-T1/receipt?currency=chf',
+      session: true,
+    },
+    {
+      route: 'GET /v1/wallet/history/export/cointracking',
+      label: 'CoinTracking export',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/history/export/cointracking',
       session: true,
     },
 
@@ -747,6 +793,111 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/seed/password',
       session: 'stepUp',
       json: () => context.passwordChangeBody(),
+    },
+
+    // Wallets (feature walletManagement, switched on for this test): the database of this service only.
+    {
+      route: 'GET /v1/wallet/wallets',
+      label: 'wallet list',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/wallets',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/wallets/addresses',
+      label: 'add an address wallet',
+      status: 201,
+      method: 'POST',
+      path: '/v1/wallet/wallets/addresses',
+      session: true,
+      json: { blockchain: 'BitcoinRegtest', addresses: ['bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080'] },
+    },
+    {
+      route: 'POST /v1/wallet/wallets/xpub',
+      label: 'add an xpub wallet',
+      status: 201,
+      method: 'POST',
+      path: '/v1/wallet/wallets/xpub',
+      session: true,
+      json: { blockchain: 'BitcoinRegtest', extendedKey: WATCH_ONLY_KEY, scriptType: 'wpkh' },
+    },
+    {
+      route: 'POST /v1/wallet/wallets/xpub',
+      label: 'add the same xpub wallet again: the existing one',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/wallets/xpub',
+      session: true,
+      json: { blockchain: 'BitcoinRegtest', extendedKey: WATCH_ONLY_KEY, scriptType: 'wpkh' },
+    },
+    {
+      route: 'GET /v1/wallet/wallets',
+      label: 'wallet list filtered by kind and blockchain',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/wallets?kind=xpub&blockchain=BitcoinRegtest',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/wallets/private-key',
+      label: 'add a private-key wallet',
+      status: 400,
+      code: 'CredentialNotOwned',
+      method: 'POST',
+      path: '/v1/wallet/wallets/private-key',
+      session: true,
+      json: {
+        id: '00000000-0000-4000-8000-00000000c001',
+        payload: { v: 1, alg: 'A256GCM', nonce: 'AAAAAAAAAAAAAAAA', ciphertext: 'Q'.repeat(64) },
+        slots: [
+          {
+            v: 1,
+            id: '00000000-0000-4000-8000-00000000d001',
+            kind: 'passkey-prf',
+            credentialId: 'bm90LW1pbmU',
+            nonce: 'AAAAAAAAAAAAAAAA',
+            wrappedKey: 'Q'.repeat(64),
+          },
+        ],
+        blockchain: 'BitcoinRegtest',
+        publicKey: '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798',
+      },
+    },
+    {
+      route: 'POST /v1/wallet/wallets/:id/slots',
+      label: 'add a key slot to a wallet',
+      status: 404,
+      code: 'WalletNotFound',
+      method: 'POST',
+      path: '/v1/wallet/wallets/00000000-0000-4000-8000-00000000c001/slots',
+      session: true,
+      json: {
+        v: 1,
+        id: '00000000-0000-4000-8000-00000000d002',
+        kind: 'passkey-prf',
+        credentialId: 'bm90LW1pbmU',
+        nonce: 'AAAAAAAAAAAAAAAA',
+        wrappedKey: 'Q'.repeat(64),
+      },
+    },
+    {
+      route: 'POST /v1/wallet/wallets/:id/slots/:slotId/delete',
+      label: 'delete a key slot of a wallet',
+      status: 404,
+      code: 'WalletNotFound',
+      method: 'POST',
+      path: '/v1/wallet/wallets/00000000-0000-4000-8000-00000000c001/slots/00000000-0000-4000-8000-00000000d001/delete',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/wallets/:id/delete',
+      label: 'delete a wallet',
+      status: 404,
+      code: 'WalletNotFound',
+      method: 'POST',
+      path: '/v1/wallet/wallets/00000000-0000-4000-8000-00000000c001/delete',
+      session: true,
     },
 
     // ENS (evm family).
@@ -951,6 +1102,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     await storeUltraAccount(dataSource);
     submitBody = await storeSignedPayment(dataSource);
     await storeSparkRows(dataSource);
+    await storeFiatRows(dataSource);
     await storeReceiptTransaction(dataSource);
     await registerPasskey(signer);
     revokerToken = await registerPasskey(revoked);
@@ -1129,6 +1281,23 @@ async function storeSparkRows(dataSource: DataSource): Promise<void> {
       [id, ACCOUNT_ID, VALID_SPARK_ADDRESS],
     );
   }
+}
+
+/**
+ * Synced EUR and CHF balances of the test account's DFX link. The link is stored `refused` (no credential), so the case
+ * `PUT /v1/wallet/dfx-link` links it again and the fiat case after it reads its whole answer.
+ */
+async function storeFiatRows(dataSource: DataSource): Promise<void> {
+  await dataSource.query(`INSERT INTO dfx_link (wallet_account_id, state) VALUES ($1, 'refused')`, [ACCOUNT_ID]);
+  await dataSource.query(
+    `INSERT INTO fiat_sync_state (wallet_account_id, synced_at, attempted_at) VALUES ($1, now(), now())`,
+    [ACCOUNT_ID],
+  );
+  await dataSource.query(
+    `INSERT INTO fiat_balance (wallet_account_id, currency, available, reserved, pending, source_updated_at, synced_at)
+     VALUES ($1, 'EUR', 100, 20, 5, now(), now()), ($1, 'CHF', 0, 0, 0, now(), now())`,
+    [ACCOUNT_ID],
+  );
 }
 
 /**

@@ -1,4 +1,4 @@
-import { requestExpired } from './address-request';
+import { requestLapsed } from './address-request';
 
 /**
  * The parameters of the account's address set: SQL expressions (usually parameters such as `$2`) of the wallet account,
@@ -30,10 +30,11 @@ export const ownDescriptorAddressesSql = ({ account, blockchain }: AccountAddres
                        AND acc_owner."wallet_account_id" <> ${account})`;
 
 /**
- * SQL: the addresses the account asked for that have not expired (`blockchain`, `address`, `first_requested_at`): the
- * requested and watched addresses of a wallet without a descriptor, among them the fixed addresses of a wallet with
- * one address. A request counts whether or not another account or a descriptor has the address watched; an expired
- * request ({@link requestExpired}) no longer counts.
+ * SQL: the addresses the account asked for whose request has not lapsed (`blockchain`, `address`,
+ * `first_requested_at`): the requested and watched addresses of a wallet without a descriptor, among them the fixed
+ * addresses of the wallets of README "Wallets". A request counts whether or not another account or a descriptor has the
+ * address watched; a lapsed request ({@link requestLapsed}: expired, and no wallet of the account holds the address)
+ * no longer counts.
  */
 export const currentRequestedAddressesSql = ({
   account,
@@ -43,7 +44,7 @@ export const currentRequestedAddressesSql = ({
 }: AccountAddressParams): string =>
   `SELECT r."blockchain", r."address", r."first_requested_at" FROM "btc_address_request" r
    WHERE r."wallet_account_id" = ${account}${onBlockchain('r', blockchain)}
-     AND NOT ${requestExpired('r', windowDays, activeWindowDays)}`;
+     AND NOT ${requestLapsed('r', windowDays, activeWindowDays)}`;
 
 /**
  * SQL: the requested address row `request` (a row of {@link currentRequestedAddressesSql}) is visible to the account:
@@ -56,8 +57,8 @@ export const requestVisibleSql = (watched: string, request: string): string =>
 
 /**
  * SQL: every address of the account whose chain data the wallet shows (`blockchain`, `address`, each once): the
- * addresses of its own descriptors ({@link ownDescriptorAddressesSql}) and the addresses it asked for that have not
- * expired ({@link currentRequestedAddressesSql}), each once it is visible ({@link requestVisibleSql}). The portfolio
+ * addresses of its own descriptors ({@link ownDescriptorAddressesSql}) and the addresses it asked for whose request has
+ * not lapsed ({@link currentRequestedAddressesSql}), each once it is visible ({@link requestVisibleSql}). The portfolio
  * values exactly these addresses (it knows a holding only once every one is visible), and the DFX history matches
  * their chain transactions: one definition for a wallet with a descriptor and one without.
  */

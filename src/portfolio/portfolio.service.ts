@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
+import { WalletFeatures } from '../config/wallet-features';
 import { priceFreshness } from '../prices/price-freshness';
 import { parseCurrency, parsePeriod } from '../prices/price-history';
 import { PERIOD_FRESH_MS, QUOTE_FRESH_MS } from '../prices/price-periods';
@@ -13,11 +14,14 @@ import {
 import { PortfolioAccountRow, PortfolioHoldingRow, PortfolioStore } from './portfolio.store';
 
 export type PortfolioAsset = {
-  /** The key of the asset registry, `<network id>:<symbol>`. */
+  /** The key of the asset registry, `<network id>:<symbol>`, or `fiat:EUR` and `fiat:CHF` of the source `fiat`. */
   assetId: string;
-  /** Where the balance comes from: `chain` (the wallets synced from the chain). */
+  /**
+   * Where the balance comes from: `chain` (the wallets synced from the chain) or `fiat` (the EUR and CHF balances of
+   * the linked DFX account, assets `fiat:EUR` and `fiat:CHF`, while the fiat balances are part of the portfolio).
+   */
   source: string;
-  /** In the asset's smallest unit (satoshis for BTC), a decimal string; null while not known. */
+  /** In the asset's smallest unit (satoshis for BTC, cents for fiat), a decimal string; null while not known. */
   balance: string | null;
   /** Rounded to 2 decimals; null while the balance or the price is not known. */
   value: number | null;
@@ -32,7 +36,8 @@ type Header = {
   /**
    * When the sync service last found the stored portfolio current (ISO): its last look at the account, or, while an
    * asset is stale, the computation of the stored values (or the last confirmation of a chain tip that was behind
-   * then); null before it first computed the account.
+   * then, or the last sync of fiat balances that were stale then, whichever is earlier); null before it first computed
+   * the account.
    */
   syncedAt: string | null;
   /** When the sync service wrote the prices (ISO). */
@@ -72,7 +77,18 @@ type Stored = {
  */
 @Injectable()
 export class PortfolioService {
-  constructor(private readonly store: PortfolioStore) {}
+  constructor(
+    private readonly store: PortfolioStore,
+    private readonly features: WalletFeatures,
+  ) {}
+
+  /**
+   * Whether the fiat balances of the linked DFX account are part of the portfolio: while the features `fiatBalances`
+   * and `dfxHistory` are on, as the sync service reads them (src/sync/portfolio/portfolio.module.ts).
+   */
+  private fiat(): boolean {
+    return this.features.isEnabled('fiatBalances') && this.features.isEnabled('dfxHistory');
+  }
 
   /** 400 `CurrencyInvalid`; 503 `PricesNotSynced` while the current price of the currency is not stored. */
   async portfolio(walletAccountId: string, rawCurrency: unknown, now: number = Date.now()): Promise<PortfolioView> {
@@ -156,7 +172,7 @@ export class PortfolioService {
     currency: PortfolioCurrency,
     now: number,
   ): Promise<Stored> {
-    const walletsKey = await store.walletsKey(walletAccountId);
+    const walletsKey = await store.walletsKey(walletAccountId, this.fiat());
     const account = await store.account(walletAccountId, currency);
     if (!account) {
       const empty = walletsKey === EMPTY_WALLETS_KEY;
@@ -165,8 +181,8 @@ export class PortfolioService {
     let holdings = await store.holdings(walletAccountId, currency);
     // While a stored asset is stale (a wallet synced again, or data not complete), looking at the account confirms
     // nothing: the stored values are those of the last computation, current up to its time, or up to the last
-    // confirmation of a chain tip that was behind then. Taken from the stored states, so a wallet added or removed
-    // meanwhile does not move it.
+    // confirmation of a chain tip that was behind then, or the last sync of fiat balances that were stale then. Taken
+    // from the stored states, so a wallet added or removed meanwhile does not move it.
     const staleHolding = holdings.some((holding) => holding.state === 'stale');
     const syncedAt = staleHolding ? account.syncedAt : account.checkedAt;
     const walletsChanged = account.walletsKey !== walletsKey;

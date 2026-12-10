@@ -1,0 +1,104 @@
+import { Injectable } from '@nestjs/common';
+import { BITCOIN_ROUTE_FAMILY } from '../bitcoin/bitcoin-family.guard';
+import { BitcoinReceiptService } from '../bitcoin/receipt/bitcoin-receipt.service';
+import { walletError } from '../common/wallet-error';
+import { WalletFamilies } from '../config/wallet-families';
+import { WalletFeatures } from '../config/wallet-features';
+import { parseCurrency } from '../prices/price-history';
+import type { ReceiptLanguage } from '../receipts/receipt-document';
+import { renderReceiptPdf } from '../receipts/receipt-pdf';
+import { parseReceiptLanguage } from '../receipts/receipt-request';
+import { buildBusinessReceipt, isBusinessKind } from './business-receipt';
+import { BusinessReceiptStore } from './business-receipt.store';
+import { cointrackingCsv, cointrackingRows, parseScope } from './cointracking-export';
+
+/** The id of a history entry, as `GET /v1/wallet/history/:id` takes it. */
+const ENTRY_ID = /^[a-z]-[A-Za-z0-9_-]{1,200}$/;
+
+export type BusinessReceiptFile = {
+  fileName: string;
+  language: ReceiptLanguage;
+  pdf: Uint8Array;
+};
+export type CoinTrackingFile = { fileName: string; csv: string };
+
+/** The query of the receipt route; nothing else of the request is read. */
+export type BusinessReceiptQuery = { currency: unknown; language: unknown };
+
+/**
+ * `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking` (feature `businessReceipts`):
+ * documents of the merged history (feature `dfxHistory`), rendered in this process from the rows of the database of
+ * wallet-api. Nothing else is reached, and nothing is written.
+ */
+@Injectable()
+export class BusinessReceiptService {
+  constructor(
+    private readonly store: BusinessReceiptStore,
+    private readonly chainReceipts: BitcoinReceiptService,
+    private readonly features: WalletFeatures,
+    private readonly families: WalletFamilies,
+  ) {}
+
+  /**
+   * Checks in this order: currency (400 `CurrencyInvalid`), language (400 `LanguageInvalid`); then the database: an
+   * entry the account does not have is 404 `HistoryEntryNotFound` (also an id of another account's entry or a malformed
+   * one). A business transaction of DFX gets its business receipt; a chain transaction of the wallet (`send`,
+   * `receive`, `self`) the chain receipt of that transaction, with its answers (README.md, "GET
+   * transactions/:txid/receipt"), under the same switches as that route: 403 `WalletFeatureDisabled` while
+   * `chainReceipts` is off, 403 `WalletFamilyDisabled` while the bitcoin family is off.
+   */
+  async receipt(
+    walletAccountId: string,
+    id: string,
+    query: BusinessReceiptQuery,
+    now: number = Date.now(),
+  ): Promise<BusinessReceiptFile> {
+    const currency = parseCurrency(query.currency);
+    const language = parseReceiptLanguage(query.language);
+    const rows = ENTRY_ID.test(id) ? await this.store.read(walletAccountId, id, currency) : null;
+    const tx = rows?.entry.chainTxIds[0];
+    if (!rows || (!isBusinessKind(rows.entry.kind) && !tx)) {
+      throw walletError(404, 'HistoryEntryNotFound');
+    }
+    const { entry } = rows;
+    if (tx && !isBusinessKind(entry.kind)) {
+      this.families.assertEnabled(BITCOIN_ROUTE_FAMILY);
+      this.features.assertEnabled('chainReceipts');
+      return this.chainReceipts.receipt(
+        walletAccountId,
+        tx.networkId,
+        {
+          txid: tx.txId,
+          currency,
+          language,
+          importId: rows.importId ?? undefined,
+        },
+        now,
+      );
+    }
+    const document = buildBusinessReceipt({
+      walletAccountId,
+      entry,
+      currency,
+      storedPrice: rows.storedPrice,
+      issuedAt: new Date(now),
+    });
+    const { pdf } = await renderReceiptPdf(document, language);
+    return {
+      fileName: `receipt-${entry.id.slice(0, 66)}-${language}.pdf`,
+      language,
+      pdf,
+    };
+  }
+
+  /** The CoinTracking CSV of the account's completed entries; 400 `ScopeInvalid` for an unknown scope. */
+  async cointracking(walletAccountId: string, rawScope: unknown, now: number = Date.now()): Promise<CoinTrackingFile> {
+    const scope = parseScope(rawScope);
+    const entries = await this.store.completed(walletAccountId);
+    const day = new Date(now).toISOString().slice(0, 10);
+    return {
+      fileName: `cointracking-dfx-wallet-${scope}-${day}.csv`,
+      csv: cointrackingCsv(cointrackingRows(entries, scope)),
+    };
+  }
+}
