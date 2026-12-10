@@ -88,7 +88,7 @@ jobs:
             # other pair.
             git fetch --quiet origin "+refs/heads/${head}:refs/remotes/origin/${head}" "+refs/heads/${base}:refs/remotes/origin/${base}"
             if ! bash scripts/release-ancestry.sh "${base}" "origin/${base}" "origin/${head}"; then
-              echo "::error::${head} -> ${base}: the ancestry check failed; the release pull request is not opened, and an open one stays conflicting until the history is repaired (see above)."
+              echo "::error::${head} -> ${base}: the ancestry check failed; the release pull request is not opened; an open one stays blocked (conflicting on GitHub, or failing Release source branch) until the history is repaired (see above)."
               failed="${failed} ${head}->${base}"
               continue
             fi
