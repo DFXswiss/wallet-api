@@ -122,10 +122,11 @@ describe('A38 guard follows the agent template', () => {
     expect(Object.keys(dispatch.inputs).sort()).toEqual(['all_open', 'pr']);
   });
 
-  it('follows the pull request event signal and the CI, never itself', () => {
+  it('follows only the pull request event signal, never the CI or itself', () => {
     const listed = (guard.on?.workflow_run as { workflows: string[] }).workflows;
     const names = workflowFiles().map((name) => readWorkflow(name).name);
-    expect(listed).toEqual(expect.arrayContaining(['a38 pr event', 'Wallet API CI']));
+    // the owner's lean-CI rule of 2026-12-09: a finished CI run starts no guard run; the schedule picks it up
+    expect(listed).toEqual(['a38 pr event']);
     expect(listed).not.toContain(guard.name);
     for (const name of listed) expect(names).toContain(name);
   });

@@ -54,20 +54,33 @@ export const EMPTY_WALLETS_KEY = 'd41d8cd98f00b204e9800998ecf8427e';
 /**
  * SQL: the wallets of the accounts `filter` selects (`= $1`, or `IS NOT NULL` for all), one text part per wallet: a
  * registered descriptor, or a requested address with the time of its first request (an expired request that starts
- * again is a new wallet). The sync service stores the md5 of an account's parts (`wallets_key`) with the series it
+ * again is a new wallet). With `fiat` (the fiat balances are part of the portfolio: the features `fiatBalances` and
+ * `dfxHistory` are on), the `active` DFX link of the account is a wallet as well, with the time it was linked (a new
+ * link is a new wallet). The sync service stores the md5 of an account's parts (`wallets_key`) with the series it
  * computed; an endpoint that finds other parts knows that a wallet is not in the stored data yet.
  */
-export const walletPartsSql = (filter: string): string => `
+export const walletPartsSql = (filter: string, fiat: boolean): string => `
   SELECT d."wallet_account_id" AS "account", concat_ws(',', 'd', d."blockchain", d."id") AS "part"
   FROM "btc_wallet_descriptor" d WHERE d."wallet_account_id" ${filter}
   UNION ALL
   SELECT r."wallet_account_id" AS "account",
     concat_ws(',', 'r', r."blockchain", r."address", extract(epoch FROM r."first_requested_at")) AS "part"
-  FROM "btc_address_request" r WHERE r."wallet_account_id" ${filter}`;
+  FROM "btc_address_request" r WHERE r."wallet_account_id" ${filter}${
+    fiat
+      ? `
+  UNION ALL
+  SELECT l."wallet_account_id" AS "account", concat_ws(',', 'f', extract(epoch FROM l."linked_at")) AS "part"
+  FROM "dfx_link" l WHERE l."state" = 'active' AND l."wallet_account_id" ${filter}`
+      : ''
+  }`;
 
-/** SQL: the md5 of the wallet parts of the account `$1`, in one order; `EMPTY_WALLETS_KEY` without a wallet. */
-export const WALLETS_KEY_SQL = `SELECT md5(coalesce(string_agg(p."part", '|' ORDER BY p."part"), '')) AS "key"
-  FROM (${walletPartsSql('= $1')}) p`;
+/**
+ * SQL: the md5 of the wallet parts of the account `$1`, in one order; `EMPTY_WALLETS_KEY` without a wallet. `fiat` as
+ * in {@link walletPartsSql}.
+ */
+export const walletsKeySql = (fiat: boolean): string =>
+  `SELECT md5(coalesce(string_agg(p."part", '|' ORDER BY p."part"), '')) AS "key"
+  FROM (${walletPartsSql('= $1', fiat)}) p`;
 
 export function isPortfolioPeriod(value: unknown): value is PortfolioPeriod {
   return typeof value === 'string' && (PORTFOLIO_PERIODS as readonly string[]).includes(value);

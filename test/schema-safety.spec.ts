@@ -22,7 +22,12 @@ const migrations = [
   'src/migrations/1798750000000-PreparedPaymentUnsubmittedIndex.ts',
   'src/migrations/1798800000000-PortfolioHistory.ts',
   'src/migrations/1798810000000-PasswordWallet.ts',
+  'src/migrations/1798950000000-DfxHistory.ts',
   'src/migrations/1799000000000-UltraMultisig.ts',
+  'src/migrations/1799010000000-WalletManagement.ts',
+  'src/migrations/1799100000000-FiatBalance.ts',
+  'src/migrations/1799110000000-PriceTick.ts',
+  'src/migrations/1799120000000-PortfolioFiatHolding.ts',
 ];
 const files = [
   ...migrations,
@@ -77,6 +82,7 @@ describe('wallet schema safety', () => {
       'btc_probe_turn',
       'price_quote',
       'price_point',
+      'price_tick',
       'spark_session',
       'spark_wallet_state',
       'spark_sign_request',
@@ -95,6 +101,12 @@ describe('wallet schema safety', () => {
       'portfolio_holding',
       'portfolio_point',
       'portfolio_total_point',
+      'account_wallet',
+      'account_wallet_address',
+      'dfx_link',
+      'fiat_sync_state',
+      'fiat_balance',
+      'fiat_balance_movement',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }

@@ -15,7 +15,7 @@ export type LedgerEntry = { time: number; amount: bigint };
 
 /** What a source knows of one holding of an account (one asset of one source). */
 export type HoldingInput = {
-  /** The key of the asset registry, `<network id>:<symbol>`. */
+  /** The key of the asset registry, `<network id>:<symbol>`, or `fiat:EUR` and `fiat:CHF` of the source `fiat`. */
   assetId: string;
   source: string;
   /** Decimal places of the smallest unit. */
@@ -46,8 +46,9 @@ export type HoldingData = {
   /** False while the source is behind (see `stale` of `PortfolioState`). */
   complete: boolean;
   /**
-   * While the source is behind with its chain: when it was last current (Unix milliseconds, the last confirmation of
-   * the tip). Absent while the source is current, or behind for another reason.
+   * While the source is behind: when it was last current (Unix milliseconds): the last confirmation of the tip while
+   * the chain source is behind with its chain, the last fiat sync while the fiat source is stale. Absent while the
+   * source is current, or behind for another reason (a confirmed transaction without its block time).
    */
   currentAt?: number;
 };

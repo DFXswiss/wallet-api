@@ -1,5 +1,7 @@
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
-import { requestExpired } from '../../bitcoin/chain/address-request';
+import { requestLapsed } from '../../bitcoin/chain/address-request';
+import { FIAT_STALE_AFTER_MS } from '../../fiat/fiat-model';
+import { FIAT_KNOWN_SINCE_SQL } from '../dfx/fiat-portfolio-source';
 import {
   PORTFOLIO_CURRENCIES,
   PORTFOLIO_PERIODS,
@@ -30,12 +32,39 @@ export type StoredPrices = PortfolioPrices & { quoteRows: QuoteRow[] };
  * of every row the portfolio of the account is computed from, besides the prices and tips, which the job reads for all
  * accounts at once: its descriptors and how far they are scanned, the synced state and balances of their addresses
  * (and whether another account owns one), and its requests with the synced state and balances of their addresses and
- * whether they expired. A transaction of an address changes the address's sync time, so it changes the key as well.
- * `$1` and `$2` are the windows of `requestExpired`.
+ * whether they lapsed (`requestLapsed`). A transaction of an address changes the address's sync time, so it changes the
+ * key as well. `$1` and `$2` are the windows of `requestExpired`.
+ *
+ * With `fiat` (the fiat balances are part of the portfolio), the `active` DFX link is a wallet (`walletPartsSql`), and
+ * the key also holds what `fiatHoldings` reads of it: each balance (`available`, `reserved`, and since when it is
+ * known, `FIAT_KNOWN_SINCE_SQL`), each movement, and whether the fiat balances were synced within
+ * `FIAT_STALE_AFTER_MS` before `now` (`nowParam`, Unix milliseconds). Neither the time of each fiat sync nor the source
+ * time of each answer, so a sync that changes nothing makes no account due, but one that turns the balances stale (or
+ * current again) does.
  */
-const accountKeysSql = (filter: string) => `
+const accountKeysSql = (filter: string, fiat: boolean, nowParam: string) => `
   WITH "parts" AS (
-    SELECT p."account", true AS "member", p."part" FROM (${walletPartsSql(filter)}) p
+    SELECT p."account", true AS "member", p."part" FROM (${walletPartsSql(filter, fiat)}) p${
+      fiat
+        ? `
+    UNION ALL
+    SELECT b."wallet_account_id", false, concat_ws(',', 'fb', b."currency", b."available", b."reserved",
+      floor(extract(epoch FROM ${FIAT_KNOWN_SINCE_SQL('b', 'l."linked_at"')})))
+    FROM "fiat_balance" b JOIN "dfx_link" l ON l."wallet_account_id" = b."wallet_account_id" AND l."state" = 'active'
+    WHERE b."wallet_account_id" ${filter}
+    UNION ALL
+    SELECT m."wallet_account_id", false, concat_ws(',', 'fm', m."id", m."currency", m."available_delta",
+      m."reserved_delta", extract(epoch FROM m."created"))
+    FROM "fiat_balance_movement" m
+    JOIN "dfx_link" l ON l."wallet_account_id" = m."wallet_account_id" AND l."state" = 'active'
+    WHERE m."wallet_account_id" ${filter}
+    UNION ALL
+    SELECT s."wallet_account_id", false, concat_ws(',', 'fs', s."synced_at" IS NOT NULL
+      AND extract(epoch FROM s."synced_at") * 1000 >= ${nowParam}::double precision - ${FIAT_STALE_AFTER_MS})
+    FROM "fiat_sync_state" s JOIN "dfx_link" l ON l."wallet_account_id" = s."wallet_account_id" AND l."state" = 'active'
+    WHERE s."wallet_account_id" ${filter}`
+        : ''
+    }
     UNION ALL
     SELECT d."wallet_account_id", false, concat_ws(',', 's', d."id", extract(epoch FROM d."scanned_at"))
     FROM "btc_wallet_descriptor" d WHERE d."wallet_account_id" ${filter}
@@ -49,7 +78,7 @@ const accountKeysSql = (filter: string) => `
     UNION ALL
     SELECT r."wallet_account_id", false, concat_ws(',', 'q', r."blockchain", r."address", w."status",
       extract(epoch FROM w."synced_at"), w."confirmed_balance", w."unconfirmed_balance",
-      ${requestExpired('r', '$1', '$2')})
+      ${requestLapsed('r', '$1', '$2')})
     FROM "btc_address_request" r
     LEFT JOIN "btc_watched_address" w ON w."blockchain" = r."blockchain" AND w."address" = r."address"
     WHERE r."wallet_account_id" ${filter}
@@ -96,7 +125,11 @@ const valuesOf = (row: Record<string, unknown>): CurrencyValues => ({
  * reads them.
  */
 export class PortfolioStore {
-  constructor(private readonly db: TransactionalDb) {}
+  /** `fiat`: the fiat balances of the linked DFX account are part of the portfolio (`accountKeysSql`). */
+  constructor(
+    private readonly db: TransactionalDb,
+    private readonly fiat: boolean,
+  ) {}
 
   /**
    * The current prices and the price series of every asset, currency, and period. When a price was written does not
@@ -216,16 +249,23 @@ export class PortfolioStore {
     );
   }
 
-  /** The keys of every account that has a wallet. */
-  async accountKeys(): Promise<Map<string, AccountKeys>> {
-    const rows = await this.db.query<KeysRow & { wallet_account_id: string }>(accountKeysSql('IS NOT NULL'), WINDOWS);
+  /** The keys of every account that has a wallet, at `now` (Unix milliseconds). */
+  async accountKeys(now: number): Promise<Map<string, AccountKeys>> {
+    const params = this.fiat ? [...WINDOWS, now] : WINDOWS;
+    const rows = await this.db.query<KeysRow & { wallet_account_id: string }>(
+      accountKeysSql('IS NOT NULL', this.fiat, '$3'),
+      params,
+    );
     return new Map(rows.map((row) => [row.wallet_account_id, toKeys(row)]));
   }
 
-  /** The keys of one account, inside the transaction `db`; undefined when it has no wallet any more. */
-  async accountKeysOf(db: Queryable, walletAccountId: string): Promise<AccountKeys | undefined> {
-    const params = [...WINDOWS, walletAccountId];
-    const [row] = await db.query<KeysRow>(accountKeysSql('= $3'), params);
+  /**
+   * The keys of one account at `now` (Unix milliseconds), inside the transaction `db`; undefined when it has no wallet
+   * any more.
+   */
+  async accountKeysOf(db: Queryable, walletAccountId: string, now: number): Promise<AccountKeys | undefined> {
+    const params = this.fiat ? [...WINDOWS, walletAccountId, now] : [...WINDOWS, walletAccountId];
+    const [row] = await db.query<KeysRow>(accountKeysSql('= $3', this.fiat, '$4'), params);
     return row ? toKeys(row) : undefined;
   }
 
@@ -268,7 +308,7 @@ export class PortfolioStore {
    * transaction rewrites the points from its block time on and a new price series only the points it moves.
    * `computed_at` is `time`, the time of the current points (Unix seconds), so `revalue` finds them; `checked_at` is
    * `now` and `synced_at` is `syncedAt`, the time up to which the computed values are known current (both Unix
-   * milliseconds; `syncedAt` is `now` unless a chain tip is behind).
+   * milliseconds; `syncedAt` is `now` unless a chain tip is behind or the fiat balances are stale).
    */
   async save(
     db: Queryable,

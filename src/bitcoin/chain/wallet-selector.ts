@@ -20,8 +20,9 @@ export function parseImportId(raw: unknown): string | null {
 
 /**
  * The wallet a read route answers: without `importId` the passkey wallet ({@link PASSKEY_WALLET}), else that imported
- * seed; `scriptType` (`wpkh`, `tr`, `sh-wpkh`, `pkh`) narrows an import to the descriptor of that type and needs
- * `importId`. 400 `ImportIdInvalid`, 400 `WalletSelectorInvalid`.
+ * seed or wallet of `account_wallet` (README, "Wallets"); `scriptType` (`wpkh`, `tr`, `sh-wpkh`, `pkh`) narrows it to
+ * the descriptor or the addresses of that type and needs `importId`. 400 `ImportIdInvalid`, 400
+ * `WalletSelectorInvalid`.
  */
 export function parseWalletSelector(request: { importId?: unknown; scriptType?: unknown }): WalletSelector {
   const importId = parseImportId(request.importId);

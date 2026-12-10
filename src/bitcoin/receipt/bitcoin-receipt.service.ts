@@ -23,7 +23,8 @@ export type ChainReceiptQuery = { txid: unknown; currency: unknown; language: un
 
 /**
  * `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`: the PDF receipt of a transaction of one wallet of
- * the wallet account (the passkey wallet, or with `importId` one imported seed, as `account` answers it), rendered in
+ * the wallet account (the passkey wallet, or with `importId` one imported seed or wallet of README "Wallets", as
+ * `account` answers it), rendered in
  * this process from the rows of the database of wallet-api (the transaction, the wallet's part in it, the tip, and the
  * stored prices, read on one snapshot). Nothing else is reached, and nothing is written.
  */
@@ -40,7 +41,8 @@ export class BitcoinReceiptService {
    * transaction of none of the wallet's addresses, or none at all, is 404 `TransactionNotFound` (the two are not told
    * apart; an import id of no import of the account answers the same), a dropped one 409
    * `TransactionDropped`, and on `Bitcoin` 503 `PricesNotSynced` for a confirmed transaction with a known block time
-   * while no price of the currency is stored (a pending one needs no price).
+   * while no price series of the currency is stored; stored current prices alone do not count (a pending one needs no
+   * price).
    */
   async receipt(
     walletAccountId: string,

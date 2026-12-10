@@ -761,8 +761,9 @@ export class BitcoinSendService {
     if (foreign.length > 0 || !addresses.every(synced)) {
       throw walletError(409, 'AccountSyncPending');
     }
-    // One payment spends the coins of one wallet: the passkey wallet or one imported seed (M-03 part B). Checked only
-    // after the addresses proved to be the account's, so the answer tells nothing about another account.
+    // One payment spends the coins of one wallet: the passkey wallet, one imported seed (M-03 part B), or one
+    // private-key wallet (README, "Wallets"). Checked only after the addresses proved to be the account's, so the
+    // answer tells nothing about another account.
     if (await this.store.spansWallets(blockchain, walletAccountId, addresses)) {
       throw walletError(400, 'AddressesOfSeveralWallets');
     }

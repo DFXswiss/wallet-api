@@ -43,6 +43,21 @@ describe('price tables (step 4)', () => {
     expect(await asRole(source, API_ROLE, 'SELECT * FROM "price_point"')).toBe('ok');
   });
 
+  it('lets the sync service only add prices to price_tick, and wallet-api read them', async () => {
+    const tick = `INSERT INTO "price_tick" VALUES ('btc', 'chf', '2000-01-01T00:00:00Z', 1, now())`;
+    expect(await asRole(source, SYNC_ROLE, tick)).toBe('ok');
+    expect(await asRole(source, SYNC_ROLE, `UPDATE "price_tick" SET "price" = 2`)).toContain('permission denied');
+    expect(await asRole(source, SYNC_ROLE, `DELETE FROM "price_tick"`)).toContain('permission denied');
+    expect(await asRole(source, SYNC_ROLE, 'SELECT * FROM "price_tick"')).toBe('ok');
+    expect(await asRole(source, API_ROLE, tick)).toContain('permission denied');
+    expect(await asRole(source, API_ROLE, `UPDATE "price_tick" SET "price" = 2`)).toContain('permission denied');
+    expect(await asRole(source, API_ROLE, `DELETE FROM "price_tick"`)).toContain('permission denied');
+    expect(await asRole(source, API_ROLE, 'SELECT * FROM "price_tick"')).toBe('ok');
+    expect(
+      await asRole(source, SYNC_ROLE, `INSERT INTO "price_tick" VALUES ('btc', 'chf', now(), 0, now())`),
+    ).toContain('check constraint');
+  });
+
   it('refuses a price that is not positive', async () => {
     expect(
       await asRole(source, SYNC_ROLE, `INSERT INTO "price_quote" VALUES ('btc', 'chf', 0, now(), now())`),
@@ -68,6 +83,25 @@ describe('price tables (step 4)', () => {
         { currency: 'eur', price: 77_000, sourceTime: new Date('2026-12-01T10:00:00Z') },
       ]);
       expect(quotes[0].syncedAt).toBeInstanceOf(Date);
+      // Every current price stays at its source time; the same source time again (10:01, saved with 73,000 above)
+      // changes nothing but the sync time of the current price.
+      await source.query(`UPDATE "price_quote" SET "synced_at" = '2020-01-01T00:00:00Z' WHERE "currency" = 'chf'`);
+      await writer.saveQuotes([{ currency: 'chf', price: 1 }], new Date('2026-12-01T10:01:00Z'));
+      expect((await store.quotes()).find((quote) => quote.currency === 'chf')?.syncedAt.getTime()).toBeGreaterThan(
+        Date.parse('2021-01-01'),
+      );
+      expect(
+        await source.query(
+          `SELECT "currency", "time", "price" FROM "price_tick" WHERE "asset" = 'btc' AND "time" >= '2026-12-01T10:00:00Z'
+             AND "time" < '2026-12-01T10:02:00Z' ORDER BY "time", "currency"`,
+        ),
+      ).toEqual([
+        { currency: 'chf', time: new Date('2026-12-01T10:00:00Z'), price: 72_000.25 },
+        { currency: 'eur', time: new Date('2026-12-01T10:00:00Z'), price: 77_000 },
+        { currency: 'chf', time: new Date('2026-12-01T10:01:00Z'), price: 73_000 },
+      ]);
+      // The current price keeps it too: both answer the same price for that source time.
+      expect((await store.quotes()).find((quote) => quote.currency === 'chf')?.price).toBe(73_000);
       // The current price does not start a series: the history job starts it from the source.
       expect(await store.series('chf', '1d')).toBeNull();
       expect(await store.series('eur', 'all')).toBeNull();
@@ -82,7 +116,7 @@ describe('price tables (step 4)', () => {
       const writer = new PriceWriter(db);
       const store = new PriceStore(source);
       // Starts a step of 5 minutes and of an hour.
-      const t = 1_800_000_000;
+      const t = 1_679_040_000;
       await writer.addPoints(
         'usd',
         '1d',
@@ -98,6 +132,13 @@ describe('price tables (step 4)', () => {
       await writer.saveQuotes([{ currency: 'usd', price: 5 }], new Date((t + 300) * 1000));
       // An older price than the newest point does not enter the series.
       await writer.saveQuotes([{ currency: 'usd', price: 9 }], new Date((t + 200) * 1000));
+      // The same source time again keeps the price the series holds for it, like price_quote and price_tick; the
+      // older source time before did not move the current price back either.
+      await writer.saveQuotes([{ currency: 'usd', price: 8 }], new Date((t + 300) * 1000));
+      expect((await store.quotes()).find((quote) => quote.currency === 'usd')).toMatchObject({
+        price: 5,
+        sourceTime: new Date((t + 300) * 1000),
+      });
       expect((await store.series('usd', '1d'))?.points).toEqual([
         { time: t - 600, price: 1 },
         { time: t - 300, price: 2 },
@@ -162,8 +203,11 @@ describe('price tables (step 4)', () => {
   it('keeps the price and the series as they were when a series write fails', async () => {
     const db = syncDatabase();
     // Starts a step of 5 minutes; the failing price lands in the step of the newest point, after its removal.
-    const t = 1_800_000_000;
+    const t = 1_679_040_000;
     try {
+      // Earlier tests leave newer eur prices, which this one's older source times would not move.
+      await source.query(`DELETE FROM "price_point" WHERE "currency" = 'eur'`);
+      await source.query(`DELETE FROM "price_quote" WHERE "currency" = 'eur'`);
       await source.query(`CREATE FUNCTION "refuse_13"() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN IF NEW."price" = 13 THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$`);
       await source.query(`CREATE TRIGGER "refuse_13" BEFORE INSERT ON "price_point"
@@ -215,16 +259,16 @@ describe('price tables (step 4)', () => {
         'usd',
         '1d',
         [
-          { time: 1_800_000_000, price: 4 },
-          { time: 1_800_000_300, price: 5 },
+          { time: 1_679_040_000, price: 4 },
+          { time: 1_679_040_300, price: 5 },
         ],
         300,
       );
       // A step of 5 minutes starts here.
-      const now = 1_900_000_200;
+      const now = 1_779_040_200;
       const from = now - 86_400;
       await writer.prune('usd', '1d', from, 900);
-      expect((await writer.series('usd', '1d')).map((point) => point.time)).toEqual([1_800_000_300]);
+      expect((await writer.series('usd', '1d')).map((point) => point.time)).toEqual([1_679_040_300]);
 
       const config = readPriceSyncConfig({
         WALLET_PRICE_URL: 'https://prices.example/simple',
@@ -240,7 +284,7 @@ describe('price tables (step 4)', () => {
 
       // The stale end keeps the current price out until the gap is filled.
       await writer.saveQuotes([{ currency: 'usd', price: 7 }], new Date(now * 1000));
-      expect((await writer.series('usd', '1d')).map((point) => point.time)).toEqual([1_800_000_300]);
+      expect((await writer.series('usd', '1d')).map((point) => point.time)).toEqual([1_679_040_300]);
 
       await history.run();
       expect(client.getJson).toHaveBeenCalledTimes(3);
@@ -259,13 +303,46 @@ describe('price tables (step 4)', () => {
     }
   });
 
+  it('takes a stored source time ahead of the clock back to its sync time when price_tick comes', async () => {
+    while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'PriceTick%'`)).length > 0) {
+      await source.undoLastMigration();
+    }
+    await source.query(`DELETE FROM "price_quote" WHERE "currency" IN ('eur', 'usd', 'gbp')`);
+    await source.query(`DELETE FROM "price_point" WHERE "currency" = 'eur' AND "resolution" = 'all'`);
+    await source.query(`INSERT INTO "price_quote" VALUES ('btc', 'eur', 1, now() + interval '1 day', now())`);
+    await source.query(`INSERT INTO "price_quote" VALUES ('btc', 'usd', 2, '2000-01-01T00:00:00Z', now())`);
+    // Past, but after its own sync time.
+    await source.query(
+      `INSERT INTO "price_quote" VALUES ('btc', 'gbp', 5, '2001-01-01T00:00:00Z', '2000-01-01T00:00:00Z')`,
+    );
+    await source.query(`INSERT INTO "price_point" VALUES ('btc', 'eur', 'all', '2000-01-01T00:00:00Z', 3, now())`);
+    await source.query(`INSERT INTO "price_point" VALUES ('btc', 'eur', 'all', now() + interval '1 day', 4, now())`);
+    await source.runMigrations();
+    const quotes = await source.query(
+      `SELECT "currency", "price", "source_time" = "synced_at" AS "capped", "source_time" FROM "price_quote"
+       WHERE "asset" = 'btc' AND "currency" IN ('eur', 'gbp', 'usd') ORDER BY "currency"`,
+    );
+    expect(quotes[0]).toMatchObject({ currency: 'eur', price: 1, capped: true });
+    expect(quotes[1]).toMatchObject({ currency: 'gbp', price: 5, source_time: new Date('2000-01-01T00:00:00Z') });
+    // A source time before its sync time stays as it is.
+    expect(quotes[2]).toMatchObject({ currency: 'usd', price: 2, source_time: new Date('2000-01-01T00:00:00Z') });
+    // A series point ahead of the clock is gone, one in the past stays.
+    expect(
+      await source.query(
+        `SELECT "price" FROM "price_point" WHERE "currency" = 'eur' AND "resolution" = 'all' ORDER BY "time"`,
+      ),
+    ).toEqual([{ price: 3 }]);
+  });
+
   it('migrates down and up again', async () => {
     while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'PriceSync%'`)).length > 0) {
       await source.undoLastMigration();
     }
-    expect(await source.query(`SELECT to_regclass('price_quote') AS q, to_regclass('price_point') AS p`)).toEqual([
-      { q: null, p: null },
-    ]);
+    expect(
+      await source.query(
+        `SELECT to_regclass('price_quote') AS q, to_regclass('price_point') AS p, to_regclass('price_tick') AS t`,
+      ),
+    ).toEqual([{ q: null, p: null, t: null }]);
     await source.runMigrations();
     expect(await asRole(source, API_ROLE, 'SELECT * FROM "price_quote"')).toBe('ok');
   });
