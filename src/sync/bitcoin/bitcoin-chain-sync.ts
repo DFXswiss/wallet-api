@@ -51,6 +51,7 @@ export type ElectrumApi = {
 type ElectrumReads = Pick<ElectrumApi, 'tip' | 'request'>;
 
 const SUBSCRIBE = 'blockchain.scripthash.subscribe';
+const GET_HISTORY = 'blockchain.scripthash.get_history';
 
 /** Names one request (method and parameters), to tell which request was the first timeout of a run. */
 function timeoutKey(method: string, params: readonly unknown[]): string {
@@ -61,7 +62,9 @@ function timeoutKey(method: string, params: readonly unknown[]): string {
  * Longest history (entries of `blockchain.scripthash.get_history`) of a requested address without descriptor that the
  * sync follows. Anyone can ask to watch any address, and every status change of an address reads and writes its whole
  * history under the lock of the blockchain; a longer one is marked `HISTORY_TOO_LONG`, unsubscribed, and not read
- * again. The addresses of registered descriptors are always followed.
+ * again. electrs builds a whole history in memory before it answers, so a history far too long for this bound never
+ * arrives: the second own timeout of its lookup in a row marks such an address the same way
+ * (`refuseAfterHistoryTimeout`). The addresses of registered descriptors are always followed.
  */
 export const MAX_REQUESTED_ADDRESS_HISTORY = 5_000;
 
@@ -315,6 +318,36 @@ export class BitcoinChainSync {
     this.log.warn('address timed out behind an earlier timeout of this run, nothing booked', {
       blockchain: this.blockchain,
       error,
+    });
+  }
+
+  /**
+   * Books a timed-out read on probation or in a decision (`bookTimeout`). When the first timeout of this run was the
+   * history lookup of a requested address (no descriptor) and its last failure was the same timeout, with no successful
+   * read since, it is refused like a history over {@link MAX_REQUESTED_ADDRESS_HISTORY}: marked `HISTORY_TOO_LONG`, its
+   * rows deleted, and no longer watched (no unsubscribe is sent after a timeout of the run; the timeout closed the
+   * connection, which does not subscribe it again). electrs 0.12 builds a whole history in memory and has no limit, so a
+   * history far too long never arrives, and each further lookup costs the server its memory and every other request its
+   * turn. The first such timeout only quarantines: a read on probation can still have waited behind a lookup an earlier
+   * run abandoned, and the refusal lasts as long as the request.
+   */
+  private async bookReadTimeout(row: WatchedAddress, error: Error, sent: ReadonlySet<string>): Promise<void> {
+    const hash = row.scripthash as string;
+    const lookup = timeoutKey(GET_HISTORY, [hash]);
+    if (row.descriptorId !== null || this.firstTimeout !== lookup || !sent.has(lookup)) {
+      await this.bookTimeout(hash, error, sent);
+      return;
+    }
+    if (!(await this.store.refuseAfterHistoryTimeout(row.address, error))) {
+      await this.quarantine(hash, error);
+      return;
+    }
+    this.log.warn('address refused', { blockchain: this.blockchain, reason: 'history lookup timed out again' });
+    this.addressElectrum.unwatch(hash);
+    this.suspects.delete(hash);
+    this.metrics.inc('wallet_sync_bitcoin_address_syncs_total', 'Address syncs by result.', {
+      ...this.labels,
+      result: 'history_timed_out',
     });
   }
 
@@ -1102,7 +1135,8 @@ export class BitcoinChainSync {
    * Syncs one address; answers whether it is used, or `undefined` when it was not synced: it failed and was put into
    * quarantine (it is no longer watched until then), or it is a requested address whose history is too long (marked,
    * unsubscribed, and left out until a descriptor derives it; no failure of the run or of the address). A timeout
-   * answers `TIMED_OUT`, without a control request: with `timeoutIsOwn` it is the address's failure; otherwise the
+   * answers `TIMED_OUT`, without a control request: with `timeoutIsOwn` it is the address's failure (the second timeout
+   * in a row of a requested address's history lookup refuses it, `bookReadTimeout`); otherwise the
    * address becomes a suspect and nothing is booked on it yet. A read held while a connection resubscribes answers
    * `HELD`. A lost Electrum connection, a failing server (an error answer, and the control request fails too), and a
    * failing database (`AddressStoreError`) are no failure of the address: they end the run and book nothing on it.
@@ -1157,7 +1191,7 @@ export class BitcoinChainSync {
         // one (also of a reconnect, an unsubscribe, or a read refused by `guarded`) books nothing (`bookTimeout`).
         this.runTimedOut = true;
         if (timeoutIsOwn) {
-          await this.bookTimeout(row.scripthash as string, error, sent);
+          await this.bookReadTimeout(row, error, sent);
         } else {
           this.log.warn('address read timed out, decided on a later run', { blockchain: this.blockchain, error });
           this.suspects.set(row.scripthash as string, error);

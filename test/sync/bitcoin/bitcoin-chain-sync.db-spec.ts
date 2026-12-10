@@ -2889,6 +2889,137 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(addressConnection.isSubscribed(hashOf(0, 0))).toBe(false);
       });
     });
+
+    describe('an address whose history lookup times out again and again, like a huge one at electrs', () => {
+      const TIMED_OUT_HISTORY = 'ElectrumTimeoutError: Electrum blockchain.scripthash.get_history timed out';
+      const refusedAfterTimeouts = () =>
+        metrics.get('wallet_sync_bitcoin_address_syncs_total', {
+          blockchain: 'BitcoinRegtest',
+          result: 'history_timed_out',
+        });
+
+      it('refuses a requested address like a too long history on its second own timeout, also after a restart', async () => {
+        await connectAll();
+        const address = account.address(0, 0);
+        await insertAddresses(address);
+        await requestedBy(TURN_ACCOUNTS[0], address, 1);
+        slow(hashOf(0, 0));
+        // The first own timeout only quarantines it.
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(await watched(address)).toMatchObject({
+          status: 'error',
+          failed_attempts: 1,
+          last_error: TIMED_OUT_HISTORY,
+        });
+        expect(refusedAfterTimeouts()).toBeUndefined();
+        // The second one, after its quarantine, refuses it.
+        await endQuarantine(address);
+        await until(() => probeConnection.connected);
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(historyReads(hashOf(0, 0))).toBe(2);
+        expect(await watched(address)).toMatchObject({
+          status: 'error',
+          last_error: HISTORY_TOO_LONG,
+          confirmed_balance: '0',
+          unconfirmed_balance: '0',
+          electrum_status: null,
+        });
+        expect(refusedAfterTimeouts()).toBe(1);
+        expect(log.entries).toContainEqual(
+          expect.objectContaining({
+            message: 'address refused',
+            fields: expect.objectContaining({ reason: 'history lookup timed out again' }),
+          }),
+        );
+        // No longer watched: no request after the timeout of the run, and no subscription at a reconnect.
+        expect(addressConnection.watched()).not.toContain(hashOf(0, 0));
+        expect(mock.calls.filter((call) => call.method === 'blockchain.scripthash.unsubscribe')).toEqual([]);
+        // Not read again: neither by the next run, nor by a sync started anew over the same database.
+        await until(() => probeConnection.connected);
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        const restarted = new BitcoinChainSync(
+          { network: REGTEST, genesisHash: GENESIS, electrum: { host: '127.0.0.1', port: mock.port } },
+          { gapLimit: GAP, reorgDepth: DEPTH, maxIndexLag: 2 },
+          new BitcoinStore(db, 'BitcoinRegtest'),
+          () => connection,
+          metrics,
+          log,
+          (job) => triggers.push(job),
+          () => addressConnection,
+          () => probeConnection,
+        );
+        await expect(restarted.syncAddresses()).resolves.toBeUndefined();
+        expect(historyReads(hashOf(0, 0))).toBe(2);
+        expect(addressConnection.isSubscribed(hashOf(0, 0))).toBe(false);
+        const store = new BitcoinStore(db, 'BitcoinRegtest');
+        expect((await store.probationAddresses(100)).map((row) => row.address)).not.toContain(address);
+        expect(await store.countFailing()).toBe(0);
+      });
+
+      it('keeps quarantining an address of a registered descriptor, whose lookup is retried', async () => {
+        await addDescriptor();
+        await connectAll();
+        const address = account.address(0, 0);
+        slow(hashOf(0, 0));
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(await watched(address)).toMatchObject({
+          status: 'error',
+          failed_attempts: 1,
+          last_error: TIMED_OUT_HISTORY,
+        });
+        await endQuarantine(address);
+        await until(() => probeConnection.connected);
+        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        expect(historyReads(hashOf(0, 0))).toBe(2);
+        expect(await watched(address)).toMatchObject({
+          status: 'error',
+          failed_attempts: 2,
+          last_error: TIMED_OUT_HISTORY,
+        });
+        expect(await pauseSeconds(address)).toBeCloseTo(2 * QUARANTINE_TIMEOUT_SECONDS, -1);
+        expect(refusedAfterTimeouts()).toBeUndefined();
+      });
+
+      it('does not refuse a requested address whose lookup timed out behind an earlier timeout of the run', async () => {
+        await connectAll();
+        const address = account.address(0, 0);
+        await insertAddresses(address);
+        // Its last failure was the timeout of its lookup, and its quarantine is over.
+        await source.query(
+          `UPDATE "btc_watched_address" SET "scripthash" = $3, "status" = 'error', "failed_attempts" = 1,
+             "last_error" = $2, "next_retry_at" = now() - interval '1 second'
+           WHERE "address" = $1`,
+          [address, TIMED_OUT_HISTORY, hashOf(0, 0)],
+        );
+        slow(hashOf(0, 0));
+        // Another request of the run times out first, while its lookup is on its way.
+        const request = probeConnection.request.bind(probeConnection);
+        const spy = jest
+          .spyOn(probeConnection, 'request')
+          .mockImplementation(async (method: string, params?: readonly unknown[]) => {
+            const answer = request(method, params);
+            if (method === 'blockchain.scripthash.get_history' && params?.[0] === hashOf(0, 0)) {
+              split.onTimeout('server.ping', []);
+            }
+            return answer;
+          });
+        try {
+          await expect(split.syncAddresses()).resolves.toBeUndefined();
+        } finally {
+          spy.mockRestore();
+        }
+        expect(historyReads(hashOf(0, 0))).toBe(1);
+        expect(await watched(address)).toMatchObject({
+          status: 'error',
+          failed_attempts: 1,
+          last_error: TIMED_OUT_HISTORY,
+        });
+        expect(log.messages('warn')).toContain(
+          'address timed out behind an earlier timeout of this run, nothing booked',
+        );
+        expect(refusedAfterTimeouts()).toBeUndefined();
+      });
+    });
   });
 
   describe('reconnect', () => {

@@ -374,7 +374,14 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   (`history too long`) before its unspent outputs or any of its transactions are read (one lookup at the server), its rows of `btc_address_transaction` and `btc_utxo`
   from before are deleted (no stale balance; it counts as an address without activity for every expiry), it is
   unsubscribed (`blockchain.scripthash.unsubscribe`), and
-  left out (also after a restart); it does not fail the run. A descriptor that derives it syncs it again. At most once
+  left out (also after a restart); it does not fail the run. electrs builds a whole history in memory before it
+  answers, so a history far over the bound never arrives: its lookup times out (and can exhaust the server's memory). The
+  second own timeout in a row of the history lookup of such an address (the first timeout of a run, on probation or in
+  a decision on a suspect, with no successful read since the first one, which quarantined it as above) marks it the
+  same way (`history too long`, rows deleted, left out), without an unsubscribe, which is never sent after a timeout of
+  the run: it is no longer watched, so no reconnect subscribes it again. A timeout behind an earlier timeout of the run
+  counts for nothing. The addresses of registered descriptors are always followed: a timeout of theirs only
+  quarantines them. A descriptor that derives it syncs it again. At most once
   an hour the address job deletes the addresses without descriptor that no account asked for within 30 days
   (`REQUESTED_ADDRESSES_WINDOW_DAYS`) when they never had any activity (no transaction, no output, an empty history),
   or within 180 days (`REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS`) when they had; their `btc_address_transaction` and

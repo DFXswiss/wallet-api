@@ -310,16 +310,47 @@ export class BitcoinStore {
    */
   async markHistoryTooLong(address: string): Promise<void> {
     await this.db.transaction(async (tx) => {
-      const params = [this.blockchain, address];
-      await tx.query(`DELETE FROM "btc_address_transaction" WHERE "blockchain" = $1 AND "address" = $2`, params);
-      await tx.query(`DELETE FROM "btc_utxo" WHERE "blockchain" = $1 AND "address" = $2`, params);
-      await tx.query(
-        `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $3, "confirmed_balance" = 0,
-           "unconfirmed_balance" = 0, "electrum_status" = NULL
-         WHERE "blockchain" = $1 AND "address" = $2`,
-        [...params, HISTORY_TOO_LONG],
-      );
+      await this.refuseForHistory(tx, address, '');
     });
+  }
+
+  /**
+   * The own history lookup (`blockchain.scripthash.get_history`) of the address timed out again: when it is a requested
+   * address (no descriptor) whose last failure was this same timeout, with no successful read since (`last_error`
+   * equal, `failed_attempts` above 0), it is marked like a history that is too long ({@link markHistoryTooLong}), in one
+   * transaction, and the answer is true. Otherwise nothing is written and the answer is false: the caller quarantines it
+   * as before. A descriptor that linked the address meanwhile keeps it followed.
+   */
+  async refuseAfterHistoryTimeout(address: string, error: unknown): Promise<boolean> {
+    return this.db.transaction((tx) =>
+      this.refuseForHistory(
+        tx,
+        address,
+        `AND "descriptor_id" IS NULL AND "failed_attempts" > 0 AND "last_error" = $4`,
+        errorText(error),
+      ),
+    );
+  }
+
+  /**
+   * Marks the address `HISTORY_TOO_LONG` when it matches `condition` (SQL after the address, with `$4` the `value`),
+   * then deletes its transaction and output rows, in the caller's transaction; answers whether it was marked.
+   */
+  private async refuseForHistory(tx: Queryable, address: string, condition: string, value?: string): Promise<boolean> {
+    const params = [this.blockchain, address];
+    const marked = await tx.query(
+      `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $3, "confirmed_balance" = 0,
+         "unconfirmed_balance" = 0, "electrum_status" = NULL
+       WHERE "blockchain" = $1 AND "address" = $2 ${condition}
+       RETURNING "address"`,
+      value === undefined ? [...params, HISTORY_TOO_LONG] : [...params, HISTORY_TOO_LONG, value],
+    );
+    if (marked.length === 0) {
+      return false;
+    }
+    await tx.query(`DELETE FROM "btc_address_transaction" WHERE "blockchain" = $1 AND "address" = $2`, params);
+    await tx.query(`DELETE FROM "btc_utxo" WHERE "blockchain" = $1 AND "address" = $2`, params);
+    return true;
   }
 
   /**
