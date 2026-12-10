@@ -25,7 +25,10 @@
       ".github/workflows/wallet-api-prd.yml",
       ".github/workflows/release-source-branch.yml",
       ".github/workflows/release-pr-status.yml",
-      ".github/workflows/wallet-api-heavy.yml"
+      ".github/workflows/wallet-api-heavy.yml",
+      ".github/workflows/ci-after-review-1.yml",
+      ".github/workflows/cancel-light-wallet-api-ci.yml",
+      ".github/workflows/cancel-heavy-wallet-api-heavy.yml"
     ],
     "required_checks": {
       ".github/workflows/wallet-api-ci.yml": ["Format", "Lint", "Build", "Test"]
