@@ -12,7 +12,8 @@ import {
   StoredPrice,
   selectStoredPrice,
 } from '../receipts/receipt-price.store';
-import { isBusinessKind, needsStoredPrice, valuationTime } from './business-receipt';
+import { FiatCurrency, fiatPriceAsset } from '../fiat/fiat-model';
+import { isBusinessKind, needsStoredPrice, storedFiatCodes, valuationTime } from './business-receipt';
 import type { ExportEntry } from './cointracking-export';
 
 /** The widest tolerance of a stored price: rows farther away than this are never read. */
@@ -22,6 +23,11 @@ export type BusinessReceiptRows = {
   entry: HistoryEntryDetail;
   /** A business transaction that needs it: the stored BTC price at its valuation time, or null. */
   storedPrice: StoredPrice | null;
+  /**
+   * A business transaction with amounts in another fiat currency than the receipt's (`storedFiatCodes`): the stored
+   * value of one unit of each in the receipt's currency at its valuation time, where one is stored.
+   */
+  storedFiatPrices?: Partial<Record<FiatCurrency, StoredPrice>>;
   /**
    * A chain transaction of the wallet: the wallet of the account whose descriptor holds an address of it (null: the
    * passkey wallet, else the id of the imported seed), else the wallet of `account_wallet` that holds a fixed address
@@ -55,8 +61,16 @@ export class BusinessReceiptStore {
         ...(row.detail as HistoryDetail),
       };
       let storedPrice: StoredPrice | null = null;
+      const prices = new ReceiptPriceStore(db);
       if (needsStoredPrice(entry)) {
-        storedPrice = await new ReceiptPriceStore(db).priceAt(currency, valuationTime(entry));
+        storedPrice = await prices.priceAt(currency, valuationTime(entry));
+      }
+      const storedFiatPrices: Partial<Record<FiatCurrency, StoredPrice>> = {};
+      for (const code of storedFiatCodes(entry, currency)) {
+        const price = await prices.priceAt(currency, valuationTime(entry), fiatPriceAsset(code));
+        if (price) {
+          storedFiatPrices[code] = price;
+        }
       }
       let importId: string | null = null;
       const tx = entry.chainTxIds[0];
@@ -90,14 +104,15 @@ export class BusinessReceiptStore {
           importId = held?.id ?? null;
         }
       }
-      return { entry, storedPrice, importId };
+      return { entry, storedPrice, storedFiatPrices, importId };
     });
   }
 
   /**
    * The completed entries of the account, newest first, each with the stored BTC price in EUR at its valuation time
    * (the nearest stored current price within its tolerance and the nearest point of each series within the widest
-   * tolerance, chosen as for a receipt).
+   * tolerance, chosen as for a receipt), and for an entry with amounts in CHF the stored value of one CHF in EUR at the
+   * same time, where one is stored.
    */
   completed(walletAccountId: string): Promise<ExportEntry[]> {
     return readSnapshot(this.dataSource, async (db) => {
@@ -147,10 +162,20 @@ export class BusinessReceiptStore {
           });
         }
       }
-      return [...entries.values()].map(({ entry, points }) => ({
-        entry,
-        eurPrice: selectStoredPrice(points),
-      }));
+      const prices = new ReceiptPriceStore(db);
+      const exported: ExportEntry[] = [];
+      for (const { entry, points } of entries.values()) {
+        // An amount in another fiat currency than EUR (CHF) is valued with its stored rate in EUR at the same time.
+        const fiatEurPrices: Partial<Record<FiatCurrency, StoredPrice>> = {};
+        for (const code of storedFiatCodes(entry, 'eur')) {
+          const price = await prices.priceAt('eur', valuationTime(entry), fiatPriceAsset(code));
+          if (price) {
+            fiatEurPrices[code] = price;
+          }
+        }
+        exported.push({ entry, eurPrice: selectStoredPrice(points), fiatEurPrices });
+      }
+      return exported;
     });
   }
 }

@@ -81,6 +81,7 @@ export class BusinessReceiptService {
       entry,
       currency,
       storedPrice: rows.storedPrice,
+      storedFiatPrices: rows.storedFiatPrices,
       issuedAt: new Date(now),
     });
     const { pdf } = await renderReceiptPdf(document, language);

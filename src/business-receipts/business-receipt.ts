@@ -6,7 +6,7 @@ import type {
   HistoryKind,
   HistoryState,
 } from '../dfx-history/history-entry';
-import { isFiatMovementType } from '../fiat/fiat-model';
+import { FiatCurrency, isFiatCurrency, isFiatMovementType } from '../fiat/fiat-model';
 import type {
   ReceiptAsset,
   ReceiptCurrency,
@@ -56,12 +56,31 @@ export function needsStoredPrice(entry: HistoryEntryDetail): boolean {
   );
 }
 
+/**
+ * The fiat currencies of a valued business transaction other than the receipt's `currency` that a stored rate can
+ * value (EUR and CHF, the price assets `eur` and `chf` that `dfx.fiat-rates` derives from the BTC prices while the fiat
+ * balances are part of the portfolio): the currencies of its fiat legs and fees, each once.
+ */
+export function storedFiatCodes(entry: HistoryEntryDetail, currency: string): FiatCurrency[] {
+  if (!isBusinessKind(entry.kind) || !VALUED_STATES.includes(entry.state)) {
+    return [];
+  }
+  const code = currency.toUpperCase();
+  const codes = [...entry.fiatLegs.map((leg) => leg.currency), ...entry.fees.map((fee) => fee.currency)];
+  return [...new Set(codes)].filter((each): each is FiatCurrency => isFiatCurrency(each) && each !== code);
+}
+
 export type BusinessReceiptInput = {
   walletAccountId: string;
   entry: HistoryEntryDetail;
   currency: ReceiptCurrency;
   /** The stored BTC price of `currency` at the valuation time; null when there is none or none was read. */
   storedPrice: StoredPrice | null;
+  /**
+   * The stored value of one unit of each fiat currency of {@link storedFiatCodes} in `currency` at the valuation time,
+   * by ISO code; a currency without a stored rate is absent.
+   */
+  storedFiatPrices?: Readonly<Partial<Record<FiatCurrency, StoredPrice>>>;
   issuedAt: Date;
 };
 
@@ -230,6 +249,16 @@ export function buildBusinessReceipt(input: BusinessReceiptInput): ReceiptDocume
         });
       } else if (asset.id === STORED_PRICE_ASSET_ID && input.storedPrice) {
         const stored = input.storedPrice;
+        rates.push({
+          rate: { asset, currency, price: stored.price, time: stored.time },
+          source: 'valuation.source.storedHistory',
+        });
+      }
+    }
+    // Another fiat currency with its stored rate against the receipt's currency at the valuation time.
+    for (const asset of assets.filter((each) => each.id.startsWith('fiat:') && each.id !== `fiat:${code}`)) {
+      const stored = input.storedFiatPrices?.[asset.symbol as FiatCurrency];
+      if (stored) {
         rates.push({
           rate: { asset, currency, price: stored.price, time: stored.time },
           source: 'valuation.source.storedHistory',

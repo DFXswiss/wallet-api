@@ -2081,7 +2081,11 @@ no-store`.
   (`fiatMovements`) with its type, direction, amount, and booking time. Only a `completed` or `returned` transaction
   gets fiat values, each asset at its own rate: the rate of the DFX transaction between the asset and `currency` where
   it has one (taken the way that matches the transaction's own amounts), else BTC at the stored price at the time it
-  was completed (as for the chain receipt), and an amount in `currency` at its face value. Each rate is stated as the
+  was completed (as for the chain receipt), an amount in EUR or CHF other than `currency` at the stored value of one
+  unit in `currency` at that time (the series of the price assets `eur` and `chf` that `dfx.fiat-rates` derives from
+  the BTC prices; they exist only while `fiatBalances`, `dfxHistory`, and `portfolioHistory` are on, section
+  "Portfolio"; within the tolerance of each series, as for BTC), and an amount in `currency` at its face value. Each
+  rate is stated as the
   chain receipt states its rate (six significant digits, at least cents), so an asset priced below one keeps its
   digits. An amount without such a rate is listed without a value, with a note; without any rate the receipt states
   no fiat value and says why. It never estimates one.
@@ -2097,7 +2101,8 @@ no-store`.
   fiat balance has its fiat leg only: a deposit to it and sale proceeds credited to it are a `Deposit` of the currency,
   a bank payout from it and a buy from it that the history shows without a DFX business transaction (its crypto arrives
   as an entry of its own) a `Withdrawal` of the currency; a returned payout and a released buy are not `completed`,
-  so they are not exported (nothing left the balance). EUR values: an amount in EUR at its face value, BTC at the
+  so they are not exported (nothing left the balance). EUR values: an amount in EUR at its face value, an amount in
+  CHF at the stored value of one CHF in EUR at the entry's time (`dfx.fiat-rates`, as for the receipt), BTC at the
   stored EUR price at the entry's time, else empty. `withoutDfxExport` leaves out the buys, sells, swaps, and referral
   rewards that the CoinTracking export of the DFX account already holds, the buys from and sales into the fiat balance
   with them (that export's trade moves their fiat side), and keeps the deposits to and the payouts from the fiat

@@ -714,7 +714,8 @@ warns once, and the route then answers `notSynced` for every linked account.
   `price_point` rows of the assets `eur` and `chf`. No further source is asked. A derived quote carries the older
   `source_time` and `synced_at` of its two BTC quotes, and every point of a derived series the oldest `synced_at` of its
   two BTC series, so a rate never looks fresher than the BTC prices it comes from; a series is written again when its
-  points or that time change. They value the fiat holdings of the pre-computed portfolio. The portfolio job keys on
+  points or that time change. They value the fiat holdings of the pre-computed portfolio, and on the business receipts
+  and in the CoinTracking export an amount in EUR or CHF in the other currency (README.md, "Business receipts"). The portfolio job keys on
   every stored price series, so these rows would make it compute every account again without any holding using them;
   the portfolio module (`src/sync/portfolio/portfolio.module.ts`) therefore schedules this job, and only while the fiat
   balances are part of the portfolio (`portfolioHistory`, `fiatBalances`, and `dfxHistory` on; section "Portfolio").

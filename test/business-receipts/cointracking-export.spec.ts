@@ -73,7 +73,16 @@ describe('the CoinTracking export of the history', () => {
       fee: '',
       comment: 'DFX PO1',
       date: '2026-12-02T09:00:00.000Z',
-      // CHF has no EUR value of its own
+      // without a stored rate of CHF in EUR at that time, no EUR value
+      sellValueInEur: '',
+    });
+    // with the stored rate (dfx.fiat-rates): 250.00 CHF at 1.0625 EUR, half a cent rounded up
+    const chfInEur = { price: 1.0625, time: new Date('2026-12-02T09:00:00.000Z'), source: '1d' as const };
+    expect(cointrackingRow({ entry: FIAT_PAYOUT, eurPrice: null, fiatEurPrices: { CHF: chfInEur } })).toMatchObject({
+      sellValueInEur: '265.63',
+    });
+    // a rate of another currency does not value CHF
+    expect(cointrackingRow({ entry: FIAT_PAYOUT, eurPrice: null, fiatEurPrices: { USD: chfInEur } })).toMatchObject({
       sellValueInEur: '',
     });
     // a buy from the balance without a DFX business transaction: the fiat leaves the balance, the crypto arrives as a

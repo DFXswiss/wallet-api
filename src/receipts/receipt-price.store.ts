@@ -72,8 +72,11 @@ export class ReceiptPriceStore {
     return row.stored === true;
   }
 
-  /** The stored price at `time` (see {@link selectStoredPrice}), or null. */
-  async priceAt(currency: PriceCurrency, time: Date): Promise<StoredPrice | null> {
+  /**
+   * The stored price of `asset` at `time` (see {@link selectStoredPrice}), or null: BTC by default, or `eur` and `chf`,
+   * the rates the sync service derives from the BTC prices (`dfx.fiat-rates`, only `price_point` rows).
+   */
+  async priceAt(currency: PriceCurrency, time: Date, asset: string = PRICE_ASSET): Promise<StoredPrice | null> {
     const rows: { source: string; time: Date; price: number | string; distance: number | string }[] =
       await this.db.query(
         `SELECT DISTINCT ON ("source") "source", "time", "price",
@@ -90,7 +93,7 @@ export class ReceiptPriceStore {
                AND $3::timestamptz + make_interval(secs => $4)
          ) AS "stored"
          ORDER BY "source", abs(extract(epoch FROM ("time" - $3::timestamptz))), "time"`,
-        [PRICE_ASSET, currency, time, MAX_TOLERANCE_SECONDS, PRICE_TOLERANCE_SECONDS.tick],
+        [asset, currency, time, MAX_TOLERANCE_SECONDS, PRICE_TOLERANCE_SECONDS.tick],
       );
     return selectStoredPrice(
       rows.map((row) => ({

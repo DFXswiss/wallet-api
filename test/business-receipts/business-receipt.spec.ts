@@ -3,6 +3,7 @@ import {
   dfxPrice,
   isBusinessKind,
   needsStoredPrice,
+  storedFiatCodes,
   valuationTime,
 } from '../../src/business-receipts/business-receipt';
 import {
@@ -187,8 +188,45 @@ describe('the receipt of a DFX business transaction', () => {
     expect(await drawnText(document, 'de')).toContain('Bankauszahlung aus dem DFX-Guthaben');
     expect(await drawnText(document, 'fr')).toContain('Versement bancaire depuis le solde DFX');
     expect(await drawnText(document, 'it')).toContain('Bonifico in uscita dal saldo DFX');
-    // in another currency the receipt states no value: no rate between the two fiat currencies is stored for it
+    // in another currency without a stored rate between the two (dfx.fiat-rates did not run) the receipt states none
     expect(build(FIAT_PAYOUT, 'eur').valuation).toEqual({ state: 'missing', currency: 'eur', reason: 'noPriceAtTime' });
+    // with the stored rate of CHF in EUR at the valuation time, the payout is valued with it
+    const stored = { price: 1.0625, time: new Date('2026-12-02T09:00:00.000Z'), source: '1d' as const };
+    const valued = buildBusinessReceipt({
+      walletAccountId: ACCOUNT,
+      entry: FIAT_PAYOUT,
+      currency: 'eur',
+      storedPrice: null,
+      storedFiatPrices: { CHF: stored },
+      issuedAt: ISSUED_AT,
+    });
+    expect(valued.valuation).toMatchObject({
+      state: 'valued',
+      currency: 'eur',
+      rate: { asset: { id: 'fiat:CHF' }, currency: 'eur', price: 1.0625, time: stored.time },
+      source: 'valuation.source.storedHistory',
+      furtherRates: [],
+    });
+    expect(await drawnText(valued)).toContain('265.63');
+  });
+
+  it('names the other fiat currencies of a valued business transaction that a stored rate values', () => {
+    expect(storedFiatCodes(FIAT_PAYOUT, 'eur')).toEqual(['CHF']);
+    expect(storedFiatCodes(FIAT_PAYOUT, 'chf')).toEqual([]);
+    // fees count, once per currency; a fee in an asset and a currency without a stored rate do not
+    const fees: HistoryEntryDetail = {
+      ...FIAT_PAYOUT,
+      fiatLegs: [...FIAT_PAYOUT.fiatLegs, { currency: 'USD', amount: '1.00', direction: 'out' }],
+      fees: [
+        { kind: 'bank', amount: '1.00', currency: 'EUR' },
+        { kind: 'bank', amount: '2.00', currency: 'CHF' },
+        { kind: 'network', amount: '0.0001', assetId: 'Bitcoin:BTC' },
+      ],
+    };
+    expect(storedFiatCodes(fees, 'usd')).toEqual(['CHF', 'EUR']);
+    // only a valued business transaction
+    expect(storedFiatCodes({ ...FIAT_PAYOUT, state: 'processing' }, 'eur')).toEqual([]);
+    expect(storedFiatCodes({ ...FIAT_PAYOUT, kind: 'receive' }, 'eur')).toEqual([]);
   });
 
   it('shows a returned payout as paid out and returned, not as a bank payout of the whole amount', async () => {
