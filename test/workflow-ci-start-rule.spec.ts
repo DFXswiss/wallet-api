@@ -1396,7 +1396,7 @@ describe('CI start rule: what the conditions do', () => {
         "github.event.comment.author_association == 'MEMBER' || " +
         "github.event.comment.author_association == 'COLLABORATOR'))",
     );
-    expect(evaluate(GATE_JOB_IF, dispatchContext('main', { pr: '7' }))).toBe(true);
+    expect(evaluate(GATE_JOB_IF, dispatchContext('develop', { pr: '7' }))).toBe(true);
     const refused: [string, Parameters<typeof commentContext>[0]][] = [
       ['contributor', { body, association: 'CONTRIBUTOR' }],
       ['first-time contributor', { body, association: 'FIRST_TIME_CONTRIBUTOR' }],
@@ -1456,7 +1456,7 @@ describe('CI start rule: what the conditions do', () => {
     const group = (context: Record<string, unknown>) => interpolate(STATUS_GROUP, context);
     expect(run(scheduleContext())).toBe(true);
     expect(group(scheduleContext())).toBe('release-pr-status');
-    expect(run(dispatchContext('main', {}))).toBe(true);
+    expect(run(dispatchContext('develop', {}))).toBe(true);
     expect(run(workflowRunContext({ event: 'pull_request', conclusion: 'success' }))).toBe(true);
     expect(group(workflowRunContext({ event: 'pull_request', conclusion: 'success' }))).toBe('release-pr-status');
     for (const conclusion of ['skipped', 'cancelled']) {

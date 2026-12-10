@@ -96,7 +96,7 @@ export function closedContext(pr: { number: number; head: string; headRepo?: str
       repository: REPO,
       event: {
         action: 'closed',
-        repository: { default_branch: 'main' },
+        repository: { default_branch: 'develop' },
         pull_request: {
           number: pr.number,
           head: { ref: pr.head, repo: pr.headRepo === null ? null : { full_name: pr.headRepo ?? REPO } },
@@ -377,7 +377,7 @@ export function pushContext(branch: string, sha = 'b'.repeat(40)): Record<string
       ref_name: branch,
       sha,
       repository: REPO,
-      event: { repository: { default_branch: 'main' } },
+      event: { repository: { default_branch: 'develop' } },
     },
     inputs: {},
   };
@@ -391,7 +391,7 @@ export function dispatchContext(branch: string, inputs: Record<string, Value>, s
       ref_name: branch,
       sha,
       repository: REPO,
-      event: { inputs, repository: { default_branch: 'main' } },
+      event: { inputs, repository: { default_branch: 'develop' } },
     },
     inputs,
   };
@@ -419,7 +419,7 @@ export function pullRequestContext(pr: PullRequestShape): Record<string, Value> 
       repository: REPO,
       event: {
         action: 'opened',
-        repository: { default_branch: 'main' },
+        repository: { default_branch: 'develop' },
         pull_request: {
           number,
           draft: pr.draft ?? true,
@@ -445,14 +445,14 @@ export function commentContext(comment: CommentShape): Record<string, Value> {
   return {
     github: {
       event_name: 'issue_comment',
-      ref: 'refs/heads/main',
-      ref_name: 'main',
+      ref: 'refs/heads/develop',
+      ref_name: 'develop',
       sha: 'd'.repeat(40),
       repository: REPO,
       run_id: 99,
       event: {
         action: 'created',
-        repository: { default_branch: 'main' },
+        repository: { default_branch: 'develop' },
         issue: { number: 12, ...(comment.onPullRequest === false ? {} : { pull_request: { url: 'x' } }) },
         comment: {
           id: 5,
@@ -470,13 +470,13 @@ export function workflowRunContext(run: { event: string; conclusion: string; bra
   return {
     github: {
       event_name: 'workflow_run',
-      ref: 'refs/heads/main',
-      ref_name: 'main',
+      ref: 'refs/heads/develop',
+      ref_name: 'develop',
       sha: 'e'.repeat(40),
       repository: REPO,
       run_id: 98,
       event: {
-        repository: { default_branch: 'main' },
+        repository: { default_branch: 'develop' },
         workflow_run: {
           event: run.event,
           conclusion: run.conclusion,
@@ -494,12 +494,12 @@ export function scheduleContext(): Record<string, Value> {
   return {
     github: {
       event_name: 'schedule',
-      ref: 'refs/heads/main',
-      ref_name: 'main',
+      ref: 'refs/heads/develop',
+      ref_name: 'develop',
       sha: 'f'.repeat(40),
       repository: REPO,
       run_id: 97,
-      event: { repository: { default_branch: 'main' } },
+      event: { repository: { default_branch: 'develop' } },
     },
     inputs: {},
   };

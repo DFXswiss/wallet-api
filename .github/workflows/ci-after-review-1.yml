@@ -16,7 +16,8 @@
 # order nothing starts until a person starts this workflow by hand or the Review 1 comment is posted again
 # (CONTRIBUTING.md; no label trigger and no schedule, which would take runners before Review 1).
 # It checks out nothing and runs no code of the pull request; it reads the pull request and the comment through the API.
-# GitHub runs issue_comment workflows only from the default branch (main): a change here takes effect once it is on main.
+# GitHub runs issue_comment workflows only from the default branch (develop): a change here takes effect once it is
+# merged into develop.
 # test/workflow-ci-start-rule.spec.ts pins the job condition and runs the script below against recorded answers.
 
 name: ci after review 1

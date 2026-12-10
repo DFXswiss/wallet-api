@@ -319,7 +319,7 @@ gh workflow run wallet-api-ci.yml --ref <head branch> -f pr=<number> -f head=<he
 
 A light job of a dispatched run runs only while `head` is still the head of the branch (`inputs.head == github.sha`):
 a commit pushed between the gate's check and the dispatch skips it. GitHub runs `issue_comment` workflows only from the
-default branch (`main`), so a change of the gate takes effect once it is released to `main`. The gate has no
+default branch (`develop`), so a change of the gate takes effect once it is merged into `develop`. The gate has no
 concurrency group: a comment run whose job is skipped must never replace or cancel a real gate run in a shared group,
 and two real runs for the same head only dispatch the light checks twice (the second cancels the first).
 
@@ -356,7 +356,7 @@ and two real runs for the same head only dispatch the light checks twice (the se
   head.
 
 - A person can start the light checks of a branch of this repository directly (for example for this repository's own
-  pull request that brings the gate, before it is on `main`):
+  pull request that brings the gate, before it is merged into `develop`):
 
   ```sh
   gh workflow run wallet-api-ci.yml --ref <branch> -f pr=<number> -f head=$(git rev-parse origin/<branch>)

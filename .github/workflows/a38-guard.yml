@@ -3,8 +3,8 @@
 # This file follows the template of DFXswiss/agent (examples/a38-guard.yml and that repository's own
 # .github/workflows/a38-guard.yml); test/workflow-runners.spec.ts pins its parts that must stay the template's.
 # The composite action is pinned to a reviewed full commit SHA of DFXswiss/agent; move the pin only through a
-# reviewed change. GitHub runs issue_comment, schedule and workflow_run only from the default branch (main): a change
-# here takes effect only once it is released to main.
+# reviewed change. GitHub runs issue_comment, schedule and workflow_run only from the default branch (develop): a
+# change here takes effect once it is merged into develop.
 # No pull_request_target: GitHub restricts it on public repositories. Pull request events of the release pull requests
 # reach the guard through the completion of a38-pr-event.yml (workflow_run), which runs on pull_request without any
 # permission.
