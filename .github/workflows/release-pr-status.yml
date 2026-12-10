@@ -10,7 +10,14 @@
 # GitHub runs workflow_run, schedule and workflow_dispatch from the default branch only: a pull request cannot change
 # this definition, and a change of it takes effect only once it is on the default branch. A fork pull request's
 # signal run may wait for the approval of its workflows; the sweep does not.
-# It reads the pull requests through the API only. It never checks out or runs pull request code and never reads
+# The head of a release pull request must also have exactly one merge base with its base, and a release into main fails
+# when main has a commit outside the staging head that is no release merge of staging (scripts/release-ancestry.sh).
+# GitHub judges a pull request against one merge base; with two (a criss-cross, for example after staging was recreated
+# from main while releases still went develop -> main) it may report a conflict for content that merges cleanly
+# (DFXswiss/app#1854). The compare API returns one merge base and cannot tell, so this needs git: the job checks out the
+# default branch (trusted, this definition's own commit, with the history of every branch) and fetches the head commit
+# of the pull request as objects only, after its source was checked to be this repository's develop or staging.
+# It reads the pull requests through the API and git. It never checks out or runs pull request code and never reads
 # workflow_run.pull_requests or artifacts.
 # Statuses belong to a commit, not to a pull request: every open pull request into staging or main at the same head SHA
 # is judged, and one failure fails the status of that SHA (fail closed).
@@ -31,6 +38,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  contents: read
   pull-requests: read
   statuses: write
 
@@ -46,6 +54,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
+      # The default branch at this run's commit, never a ref of a pull request: workflow_run, schedule and
+      # workflow_dispatch all run on the default branch.
+      - name: Checkout the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Judge every open pull request into staging and main and post the statuses
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -84,7 +100,23 @@ jobs:
               if [ "${head_repo}" != "${REPO}" ] || [ "${head_ref}" != "${expected}" ]; then
                 source_state[${sha}]=failure
                 source_note[${sha}]="#${number} into ${base} comes from ${head_repo:-a deleted repository}:${head_ref}; only ${REPO}@${expected}."
-              elif [ "${base}" = "main" ]; then
+                continue
+              fi
+              # One merge base, and into main no main commit outside the head but the release merges of staging. The
+              # head commit is fetched as objects only; the script is the default branch's. Its output (the offending
+              # commits and the repair) is in the log of this run, which the status links.
+              echo "::group::#${number} ${expected} -> ${base}: release ancestry"
+              ancestry=success
+              # </dev/null: the loop reads the pull requests from stdin.
+              git fetch --quiet --no-tags origin "+refs/heads/${base}:refs/remotes/origin/${base}" "${sha}" </dev/null &&
+                bash scripts/release-ancestry.sh "${base}" "origin/${base}" "${sha}" </dev/null || ancestry=failure
+              echo "::endgroup::"
+              if [ "${ancestry}" != "success" ]; then
+                echo "::error::#${number} ${expected} -> ${base}: the release ancestry check failed; see the group above."
+                source_state[${sha}]=failure
+                source_note[${sha}]="#${number}: release ancestry check failed (merge bases or main-only commits); the run log names the commits and the repair."
+              fi
+              if [ "${base}" = "main" ]; then
                 # staging may only carry what came from develop: a non-merge commit of the head that is neither on
                 # main nor on develop (a commit made on staging, a squash or rebase of the release) fails. Read
                 # through the compare API only; nothing of the pull request is checked out.
