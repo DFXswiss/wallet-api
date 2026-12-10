@@ -114,10 +114,9 @@ slow job faster instead of raising its `timeout-minutes`.
   (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the pre-computed portfolio (its sync job,
   its routes, and the migrations `1798800000000-PortfolioHistory` and `1799120000000-PortfolioFiatHolding`), of the
   DFX history (its sync jobs, its routes, and the migration `1798950000000-DfxHistory`) with its business receipts and
-  CoinTracking export, of the wallets of an
-  account (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat
-  balances (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), among them the grants of the two
-  database roles, and 100 % coverage of their modules.
+  CoinTracking export, of the wallets of an account (routes, the shared plaintext detector, and the migration
+  `1799010000000-WalletManagement`), and of the fiat balances (their sync jobs, the route, and the migration
+  `1799100000000-FiatBalance`), among them the grants of the two database roles, and 100 % coverage of their modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
 

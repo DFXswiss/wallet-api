@@ -1407,9 +1407,9 @@ The movements the DFX API keeps do not always reach back to the first deposit: t
 counts from the oldest stored movement, or, without movements, from the earlier of the balance's source time (`updated`
 of the DFX API) and the time of the link, a time that does not move while the amounts stay, whether the DFX API moves
 `updated` with each answer or only with a change; so a fiat sync that changes nothing changes neither the history nor
-the stored values. A fiat balance is valued in
-CHF, EUR, and USD at rates derived from the stored BTC prices (BTC in the currency divided by BTC in EUR or CHF; job
-`dfx.fiat-rates`, docs/sync-service.md "Fiat balances"), so a total in EUR counts EUR 1.00 as 1.00. Its state follows
+the stored values. A fiat balance is valued in CHF, EUR, and USD at rates derived from the stored BTC prices (BTC in
+the currency divided by BTC in EUR or CHF; job `dfx.fiat-rates`, docs/sync-service.md "Fiat balances"), so a total in
+EUR counts EUR 1.00 as 1.00. Its state follows
 the fiat sync: `syncing` before the first sync of the linked account (its balance is not known, never 0), `stale` once
 the last sync is older than five minutes (then `syncedAt` is no later than that sync), else `synced`. While either
 switch is off, the link is no wallet of the portfolio and nothing of this paragraph applies.

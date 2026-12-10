@@ -481,8 +481,9 @@ portfolio job. The link is then a wallet of the account (`walletPartsSql`, with 
 account's inputs also holds each fiat balance (its amounts and since when it is known: the earlier of its source time
 and the link, `FIAT_KNOWN_SINCE_SQL`), each movement, and whether the last fiat sync is within five minutes of the run;
 neither the time of each fiat sync nor the source time of each answer: a fiat sync that changes nothing makes no
-account due, one that turns the balances stale or current again does. A fiat holding is `syncing` before the first fiat sync, `stale` (and the
-account's `synced_at` no later than the last fiat sync) once that sync is older than five minutes.
+account due, one that turns the balances stale or current again does. A fiat holding is `syncing` before the first
+fiat sync, `stale` (and the account's `synced_at` no later than the last fiat sync) once that sync is older than five
+minutes.
 
 **A run.**
 
