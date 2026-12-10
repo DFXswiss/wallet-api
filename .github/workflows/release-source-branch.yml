@@ -29,6 +29,11 @@ on:
 
 permissions: {}
 
+# A newer event of the same pull request cancels the older signal; the newer one starts the status as well.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   signal:
     name: Release source branch signal

@@ -128,10 +128,15 @@ required all the same and run only in GitHub Actions.
 
 The time limits keep every run of a pull request or a push, waiting included, under ten minutes:
 
-- `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. A new commit of a pull request cancels the run of
-  the older one; every push has a concurrency group of its own, so it neither waits nor is cancelled.
+- `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. Its concurrency group is the pull request or the
+  pushed branch, never the commit: a newer commit of a pull request or a newer push to the same branch cancels the run
+  of the older one, so no run waits and the run of the head is never cancelled.
 - `a38-pr-event.yml`, `release-pr-author.yml`, `release-source-branch.yml`: 1 minute each. They only signal a pull
-  request event; their completion starts the guard or `release-pr-status.yml`.
+  request event; their completion starts the guard or `release-pr-status.yml`. A newer event of the same pull request
+  cancels the older signal.
+- `ensure-branches.yml`: 5 minutes; a newer push to `main` cancels the older run, the newer one does the same work.
+  The deploy workflows (`wallet-api-dev.yml`, `wallet-api-stg.yml`,
+  `wallet-api-prd.yml`, `auto-release-pr.yaml`) never cancel a run.
 - `release-pr-status.yml`: 3 minutes. Its runs share one concurrency group, so a run waits at most 3 minutes for the one
   before it and ends within 6 minutes; signal and status end within 7 minutes after GitHub starts the signal run. Its
   sweep every 10 minutes is no pull request or push run and has the same 3-minute limit.

@@ -15,9 +15,11 @@ on:
 permissions:
   contents: read
 
+# One group per pull request or pushed branch, never per commit: a newer commit cancels the run of the older one, for
+# pull_request and push alike. The run of the newest commit is never cancelled, so its checks finish on the head.
 concurrency:
-  group: wallet-api-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   format:

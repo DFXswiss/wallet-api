@@ -11,6 +11,11 @@ on:
 
 permissions: {}
 
+# A newer event of the same pull request cancels the older signal; the guard skips a cancelled run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   event:
     runs-on: ubuntu-latest

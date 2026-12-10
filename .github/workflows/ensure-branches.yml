@@ -8,6 +8,11 @@ on:
 permissions:
   contents: write
 
+# A newer push to main cancels the run of the older one; the newer run does the same idempotent work.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   ensure:
     runs-on: ubuntu-latest
