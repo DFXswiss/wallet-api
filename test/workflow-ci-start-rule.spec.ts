@@ -824,6 +824,19 @@ describe('CI start rule', () => {
       "always() && hashFiles('package.json') != ''",
       '!(success())',
       'always() &&',
+      // GitHub's type coercion: all of these are true, so GitHub runs the step
+      "always() && 1 == '1'",
+      'always() && null == 0',
+      'always() && false == 0',
+      "always() && '' == 0",
+      "always() && fromJSON('true') == 1",
+      "always() && contains(fromJSON('[1]'), '1')",
+      "always() && format('{{0}}', 'x') == '{0}'",
+      "always() && format('{0}}}', 'x') == 'x}'",
+      "always() && 'a' < 'b'",
+      "always() && 'B' > 'a'",
+      "always() && 'abc' >= 'ABC'",
+      "always() && fromJSON('bad json')",
     ]) {
       expect({ condition, problems: mutate((_, steps) => (steps[3].if = condition)) }).toEqual({
         condition,
@@ -1718,6 +1731,36 @@ describe('CI start rule: what the conditions do', () => {
       const context = workflowRunContext({ event: 'pull_request', conclusion });
       expect({ conclusion, run: run(context) }).toEqual({ conclusion, run: false });
       expect(group(context)).toBe('release-pr-status-idle-98');
+    }
+  });
+
+  it("reads values with GitHub's type coercion", () => {
+    // equality across types coerces to numbers; strings compare without case
+    for (const expression of [
+      "1 == '1'",
+      'null == 0',
+      'false == 0',
+      "'' == 0",
+      'true == 1',
+      "fromJSON('true') == 1",
+      "contains(fromJSON('[1]'), '1')",
+      "'ABC' == 'abc'",
+      "'a' < 'b'",
+      "'B' > 'a'",
+      "'abc' <= 'ABC'",
+      '2 > 1',
+      "'2' > 1",
+    ]) {
+      expect({ expression, value: evaluate(expression, {}) }).toEqual({ expression, value: true });
+    }
+    // format(): {{ and }} are escaped braces
+    expect(evaluate("format('{{0}}', 'x')", {})).toBe('{0}');
+    expect(evaluate("format('{0}}}', 'x')", {})).toBe('x}');
+    expect(evaluate("format('{{{0}}}', 'x')", {})).toBe('{x}');
+    expect(evaluate("format('{0}-{1}', 'a', 'b')", {})).toBe('a-b');
+    // what is not equal
+    for (const expression of ["'abc' == 0", "fromJSON('[1]') == fromJSON('[1]')", "'b' < 'a'"]) {
+      expect({ expression, value: evaluate(expression, {}) }).toEqual({ expression, value: false });
     }
   });
 

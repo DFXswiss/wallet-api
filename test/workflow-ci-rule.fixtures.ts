@@ -241,8 +241,11 @@ const FUNCTIONS: Record<string, (...args: Value[]) => Value> = {
       : stringOf(haystack).toLowerCase().includes(stringOf(needle).toLowerCase()),
   startswith: (text, prefix) => stringOf(text).toLowerCase().startsWith(stringOf(prefix).toLowerCase()),
   endswith: (text, suffix) => stringOf(text).toLowerCase().endsWith(stringOf(suffix).toLowerCase()),
+  // `{{` and `}}` are escaped braces, as in GitHub's format()
   format: (template, ...args) =>
-    stringOf(template).replace(/\{(\d+)\}/g, (_, index: string) => stringOf(args[Number(index)])),
+    stringOf(template).replace(/\{\{|\}\}|\{(\d+)\}/g, (match: string, index: string | undefined) =>
+      match === '{{' ? '{' : match === '}}' ? '}' : stringOf(args[Number(index)]),
+    ),
   fromjson: (text) => JSON.parse(stringOf(text)),
 };
 
@@ -322,6 +325,12 @@ class Parser {
     if (isSentinel(left) || isSentinel(right)) return UNKNOWN;
     if (op === '==') return looseEqual(left, right);
     if (op === '!=') return !looseEqual(left, right);
+    // two strings compare as strings (without case), as in GitHub; other types as numbers
+    if (typeof left === 'string' && typeof right === 'string') {
+      const x = left.toLowerCase();
+      const y = right.toLowerCase();
+      return op === '<' ? x < y : op === '<=' ? x <= y : op === '>' ? x > y : x >= y;
+    }
     const a = toNumber(left);
     const b = toNumber(right);
     return op === '<' ? a < b : op === '<=' ? a <= b : op === '>' ? a > b : a >= b;
