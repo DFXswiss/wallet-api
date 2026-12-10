@@ -2085,10 +2085,9 @@ no-store`.
   unit in `currency` at that time (the series of the price assets `eur` and `chf` that `dfx.fiat-rates` derives from
   the BTC prices; they exist only while `fiatBalances`, `dfxHistory`, and `portfolioHistory` are on, section
   "Portfolio"; within the tolerance of each series, as for BTC), and an amount in `currency` at its face value. Each
-  rate is stated as the
-  chain receipt states its rate (six significant digits, at least cents), so an asset priced below one keeps its
-  digits. An amount without such a rate is listed without a value, with a note; without any rate the receipt states
-  no fiat value and says why. It never estimates one.
+  rate is stated as the chain receipt states its rate (six significant digits, at least cents), so an asset priced
+  below one keeps its digits. An amount without such a rate is listed without a value, with a note; without any rate
+  the receipt states no fiat value and says why. It never estimates one.
 - `GET /v1/wallet/history/export/cointracking?scope=all|withoutDfxExport`: the completed entries as a CoinTracking CSV
   (`text/csv; charset=utf-8`, `attachment; filename="cointracking-dfx-wallet-<scope>-<UTC date>.csv"`), newest first,
   with the exchange `DFX Wallet` and the columns `type`, `buyAmount`, `buyAsset`, `sellAmount`, `sellAsset`, `fee`,
