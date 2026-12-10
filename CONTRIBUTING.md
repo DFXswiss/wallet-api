@@ -152,9 +152,11 @@ The time limits keep every run of a pull request or a push, waiting included, un
   pull request share one concurrency group, so a run that waits for the run of the same pull request before it still
   ends within 8 minutes. The sweep of all open pull requests (schedule, or manual dispatch with `all_open`) may take 45 minutes; it
   is no pull request or push run.
-- `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml`: build 5 minutes, then promote 2 minutes. Promote
-  queues behind the promote of the same tag, so build, wait and promote end within 9 minutes.
-- `auto-release-pr.yaml` queues behind its own previous run: 4 minutes, so wait and run end within 8 minutes.
+- `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml`: build 5 minutes, then promote 2 minutes. A promote
+  waits for the promote of the same tag in progress (a newer promote replaces a waiting one), so build, wait and promote
+  end within 9 minutes.
+- `auto-release-pr.yaml` waits for its own run in progress (a newer run replaces a waiting one): 4 minutes, so wait and
+  run end within 8 minutes.
 - `ensure-branches.yml`: 5 minutes; a newer push to `main` cancels the older run, the newer one does the same work.
 
 The workflows use GitHub-hosted runners only, never self-hosted ones: `test/workflow-runners.spec.ts` (part of
@@ -285,7 +287,8 @@ The owner's rule, binding for every workflow of this repository: **No CI before 
    schedule, A38 guard or CI controller). They start only by hand, by a person or on a person's explicit order. No suite
    is deleted; each stays runnable by hand.
 4. A newer commit cancels everything of the older one at once (light runs and heavy runs of its branch). The deploy
-   workflows keep their non-cancelling serialization. This does not hold in the cases that section "Limits of the
+   workflows keep their serialization: a run in progress is never cancelled, and a newer run replaces a waiting one of
+   the same group. This does not hold in the cases that section "Limits of the
    cancellers" lists: the close of a conflicted pull request, a newer commit that leaves a release pull request
    conflicted, a skip instruction (the `[skip ci]` markers or the trailer `skip-checks: true`) in a push or in the head
    commit of a pull request, and a branch created before this rule until `develop` is merged into it once.
@@ -590,9 +593,12 @@ concurrency group per pull request, a newer event cancels the older signal), `en
 `main` cancels the older run), `ci-after-review-1.yml`, and `a38-guard.yml`, `release-pr-status.yml` and
 `auto-release-pr.yaml`, which are serialized by design (`cancel-in-progress: false`: the guard and the status sweep work
 through every open pull request, the release automation must not stop half-way; a completion with nothing to do gets a
-group of its own, so it never replaces a waiting run). Deploy workflows (`wallet-api-dev.yml`, `wallet-api-stg.yml`,
-`wallet-api-prd.yml`) are never cancelled: each pushed head is built, and the promote job is serialized per tag with
-`cancel-in-progress: false`.
+group of its own, so it never replaces a waiting run). A concurrency group holds one run in progress and at most one
+waiting run: with `cancel-in-progress: false` a run in progress is never cancelled, and a newer run replaces a waiting
+one of the same group, which ends cancelled; the newest run decides. Deploy workflows (`wallet-api-dev.yml`,
+`wallet-api-stg.yml`, `wallet-api-prd.yml`) have no workflow concurrency, so each pushed head is built; their promote
+job is serialized per tag with `cancel-in-progress: false`, so a promote in progress is never cancelled, a newer
+promote replaces a waiting one of the same tag, and the newest head is published.
 
 ### The test of the rule
 

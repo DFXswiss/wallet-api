@@ -100,11 +100,13 @@ export const DEPLOY: Record<string, string[]> = {
 };
 export const HEAVY_FILE = 'wallet-api-heavy.yml';
 export const GATE_FILE = 'ci-after-review-1.yml';
-// Control workflows serialized by design: one run at a time, never cancelled (cancel-in-progress false).
+// Control workflows serialized by design: one run at a time (cancel-in-progress false), so a run in progress is never
+// cancelled; a newer run replaces a waiting one of the same group.
 export const SERIALIZED_CONTROL = ['a38-guard.yml', 'release-pr-status.yml', 'auto-release-pr.yaml'];
 
-// The concurrency of the deploy and serialized control workflows, per scope (`workflow` or a job id): never cancelled
-// (cancel-in-progress false). A string is the exact group, `contains` a part of a longer expression.
+// The concurrency of the deploy and serialized control workflows, per scope (`workflow` or a job id): a run in progress
+// is never cancelled (cancel-in-progress false), and a newer run replaces a waiting one of the same group. A string is
+// the exact group, `contains` a part of a longer expression.
 type GroupPin = string | { contains: string };
 export const NON_CANCELLING: Record<string, Record<string, GroupPin>> = {
   'wallet-api-dev.yml': { promote: 'wallet-api-image-beta' },
@@ -218,6 +220,11 @@ export const CI_RULE_SENTENCES = [
   'The only exception: the release pull requests that `auto-release-pr.yaml` opens (`develop` -> `staging` and ' +
     '`staging` -> `main`, head branch in this repository, opened by `github-actions[bot]`).',
   'so they keep their light checks automatically, draft or not, and the signals of their status (below).',
+  'The deploy workflows keep their serialization: a run in progress is never cancelled, and a newer run replaces a ' +
+    'waiting one of the same group.',
+  'A concurrency group holds one run in progress and at most one waiting run: with `cancel-in-progress: false` a run ' +
+    'in progress is never cancelled, and a newer run replaces a waiting one of the same group, which ends cancelled; ' +
+    'the newest run decides.',
   // "What runs when"
   'There is no `labeled` and no `ready_for_review` trigger: neither a label nor leaving draft starts CI.',
 ];
@@ -1627,6 +1634,62 @@ describe('CI start rule', () => {
         key,
         problems: [`j) pull_request has the filter ${key}`],
       });
+    }
+  });
+
+  it('claims no serialized run is never cancelled: a newer run replaces a waiting one', () => {
+    // a concurrency group holds one run in progress and one waiting run; cancel-in-progress false protects only the run
+    // in progress, so no text may say that a deploy, serialized or guard run is never cancelled
+    const claim =
+      /no run is ever cancelled|none is cancelled|are never cancelled|queues? (?:behind|and never cancels)/i;
+    const texts: [string, string][] = [
+      ['CONTRIBUTING.md', readFileSync(join(__dirname, '..', 'CONTRIBUTING.md'), 'utf8')],
+      ['.github/a38.json', readFileSync(join(__dirname, '..', '.github', 'a38.json'), 'utf8')],
+      ...workflowFiles().map((file) => [file, readFileSync(join(workflowDir, file), 'utf8')] as [string, string]),
+    ];
+    for (const [file, text] of texts) {
+      const flat = text.replace(/\s*\n\s*#?\s*/g, ' ');
+      expect({ file, claim: claim.exec(flat)?.[0] ?? null }).toEqual({ file, claim: null });
+    }
+    for (const old of [
+      'Deploy workflows (`wallet-api-dev.yml`) are never cancelled: each pushed head is built',
+      'A deploy workflow of the CI start rule (CONTRIBUTING.md): no run is ever cancelled;',
+      'Promote queues behind the promote of the same tag',
+    ]) {
+      expect({ old, caught: claim.test(old) }).toEqual({ old, caught: true });
+    }
+  });
+
+  it('k) keys a merged close by the pull request, never by github.ref (the base branch then)', () => {
+    // for a pull request closed by merge github.ref is the base branch; the keys must not read it on pull_request
+    for (const [file, { group }] of Object.entries(CANCELLERS)) {
+      for (const [head, base, headRepo] of [
+        ['feature', 'develop', REPO],
+        ['develop', 'staging', REPO],
+        ['staging', 'main', REPO],
+        ['feature', 'develop', 'someone/wallet-api'],
+      ] as [string, string, string][]) {
+        const merged = closedContext({ number: 21, head, base, headRepo });
+        const github = merged.github as Mapping;
+        github.ref = `refs/heads/${base}`;
+        github.ref_name = base;
+        const key = interpolate(group, merged);
+        expect({ file, head, base, key }).toEqual({
+          file,
+          head,
+          base,
+          key: interpolate(group, closedContext({ number: 21, head, base, headRepo })),
+        });
+        for (const branch of LONG_LIVED_BRANCHES) {
+          expect({ file, head, base, branch, push: key === interpolate(group, pushContext(branch)) }).toEqual({
+            file,
+            head,
+            base,
+            branch,
+            push: false,
+          });
+        }
+      }
     }
   });
 
