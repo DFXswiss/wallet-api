@@ -231,6 +231,91 @@ export const SEND: HistoryEntryDetail = {
   chainTransactions: [{ ...RECEIVE.chainTransactions[0], txId: PAYIN_TXID, direction: 'out', amount: '0.003' }],
 };
 
+/** A completed bank payout of 250 CHF from the fiat balance of the linked DFX account, reserved, then sent. */
+export const FIAT_PAYOUT: HistoryEntryDetail = {
+  id: 'f-PAYOUT_PO1_hash',
+  kind: 'payout',
+  state: 'completed',
+  time: '2026-12-02T08:00:00.000Z',
+  legs: [],
+  fiatLegs: [{ currency: 'CHF', amount: '250.00', direction: 'out' }],
+  chainTxIds: [],
+  dfxReference: 'PO1',
+  fees: [],
+  rates: [],
+  paymentMethod: 'bank',
+  times: {
+    created: '2026-12-02T08:00:00.000Z',
+    updated: '2026-12-02T09:00:00.000Z',
+    completed: '2026-12-02T09:00:00.000Z',
+  },
+  chainTransactions: [],
+  dfx: null,
+  fiatMovements: [
+    {
+      id: 'q1',
+      type: 'PayoutReserved',
+      currency: 'CHF',
+      amount: '250.00',
+      direction: 'out',
+      time: '2026-12-02T08:00:00.000Z',
+    },
+    {
+      id: 'q2',
+      type: 'PayoutSent',
+      currency: 'CHF',
+      amount: '250.00',
+      direction: 'out',
+      time: '2026-12-02T09:00:00.000Z',
+    },
+  ],
+};
+
+/** A completed deposit of 80 EUR to the fiat balance, without an order. */
+export const FIAT_DEPOSIT: HistoryEntryDetail = {
+  ...FIAT_PAYOUT,
+  id: 'f-DEPOSIT_d1_hash',
+  kind: 'deposit',
+  fiatLegs: [{ currency: 'EUR', amount: '80.00', direction: 'in' }],
+  dfxReference: null,
+  times: {
+    created: '2026-12-01T08:00:00.000Z',
+    updated: '2026-12-01T08:00:00.000Z',
+    completed: '2026-12-01T08:00:00.000Z',
+  },
+  time: '2026-12-01T08:00:00.000Z',
+  fiatMovements: [
+    {
+      id: 'd1',
+      type: 'DepositCredited',
+      currency: 'EUR',
+      amount: '80.00',
+      direction: 'in',
+      time: '2026-12-01T08:00:00.000Z',
+    },
+  ],
+};
+
+/** A completed buy from the fiat balance (30 EUR) that the history shows without a DFX business transaction. */
+export const FIAT_BUY: HistoryEntryDetail = {
+  ...FIAT_DEPOSIT,
+  id: 'f-BUY_o1_hash',
+  kind: 'buy',
+  fiatLegs: [{ currency: 'EUR', amount: '30.00', direction: 'out' }],
+  dfxReference: 'o1',
+  paymentMethod: null,
+  fiatMovements: [],
+};
+
+/** Sale proceeds of 45.50 EUR credited to the fiat balance. */
+export const FIAT_SALE: HistoryEntryDetail = {
+  ...FIAT_BUY,
+  id: 'f-SALE_p1_hash',
+  kind: 'sell',
+  fiatLegs: [{ currency: 'EUR', amount: '45.50', direction: 'in' }],
+  dfxReference: 'S9',
+};
+
 /** A transfer between the wallet's own addresses, with its network fee. */
 export const SELF: HistoryEntryDetail = {
   ...SEND,

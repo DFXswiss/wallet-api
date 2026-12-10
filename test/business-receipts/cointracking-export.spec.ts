@@ -13,6 +13,10 @@ import type { StoredPrice } from '../../src/receipts/receipt-price.store';
 import {
   BUY,
   DEPOSIT,
+  FIAT_BUY,
+  FIAT_DEPOSIT,
+  FIAT_PAYOUT,
+  FIAT_SALE,
   PAYIN_TXID,
   PAYOUT_TXID,
   PENDING,
@@ -38,6 +42,78 @@ describe('the CoinTracking export of the history', () => {
     expect(parseScope('withoutDfxExport')).toBe('withoutDfxExport');
     for (const raw of ['', 'ALL', ['all'], 1]) {
       expect(() => parseScope(raw)).toThrow('ScopeInvalid');
+    }
+  });
+
+  it('books the entries of the fiat balance as deposits and withdrawals of the currency', () => {
+    const columns = ['type', 'buyAmount', 'buyAsset', 'sellAmount', 'sellAsset', 'fee', 'comment', 'txid'] as const;
+    const deposit = rowOf(FIAT_DEPOSIT);
+    expect(pick(deposit, ...columns)).toEqual({
+      type: 'Deposit',
+      buyAmount: '80',
+      buyAsset: 'EUR',
+      sellAmount: '',
+      sellAsset: '',
+      fee: '',
+      comment: '',
+      txid: '',
+    });
+    expect(deposit.buyValueInEur).toBe('80.00');
+    expect(pick(rowOf(FIAT_SALE), 'type', 'buyAmount', 'buyAsset', 'comment')).toEqual({
+      type: 'Deposit',
+      buyAmount: '45.5',
+      buyAsset: 'EUR',
+      comment: 'DFX S9',
+    });
+    const payout = rowOf(FIAT_PAYOUT);
+    expect(pick(payout, 'type', 'sellAmount', 'sellAsset', 'fee', 'comment', 'date', 'sellValueInEur')).toEqual({
+      type: 'Withdrawal',
+      sellAmount: '250',
+      sellAsset: 'CHF',
+      fee: '',
+      comment: 'DFX PO1',
+      date: '2026-12-02T09:00:00.000Z',
+      // without a stored rate of CHF in EUR at that time, no EUR value
+      sellValueInEur: '',
+    });
+    // with the stored rate (dfx.fiat-rates): 250.00 CHF at 1.0625 EUR, half a cent rounded up
+    const chfInEur = { price: 1.0625, time: new Date('2026-12-02T09:00:00.000Z'), source: '1d' as const };
+    expect(cointrackingRow({ entry: FIAT_PAYOUT, eurPrice: null, fiatEurPrices: { CHF: chfInEur } })).toMatchObject({
+      sellValueInEur: '265.63',
+    });
+    // a rate of another currency does not value CHF
+    expect(cointrackingRow({ entry: FIAT_PAYOUT, eurPrice: null, fiatEurPrices: { USD: chfInEur } })).toMatchObject({
+      sellValueInEur: '',
+    });
+    // a buy from the balance without a DFX business transaction: the fiat leaves the balance, the crypto arrives as a
+    // chain entry of its own
+    expect(pick(rowOf(FIAT_BUY), 'type', 'sellAmount', 'sellAsset', 'buyAmount', 'sellValueInEur')).toEqual({
+      type: 'Withdrawal',
+      sellAmount: '30',
+      sellAsset: 'EUR',
+      buyAmount: '',
+      sellValueInEur: '30.00',
+    });
+    expect(cointrackingRow({ entry: { ...FIAT_PAYOUT, fiatLegs: [] }, eurPrice: null })).toBeNull();
+    // the DFX export holds the trades of a buy and a sale, not the bank transfers of the balance
+    const all = [FIAT_PAYOUT, FIAT_SALE, FIAT_BUY, FIAT_DEPOSIT].map((entry) => ({ entry, eurPrice: null }));
+    expect(cointrackingRows(all, 'all').map((row) => row.type)).toEqual([
+      'Withdrawal',
+      'Deposit',
+      'Withdrawal',
+      'Deposit',
+    ]);
+    expect(cointrackingRows(all, 'withoutDfxExport').map((row) => [row.type, row.sellAsset || row.buyAsset])).toEqual([
+      ['Withdrawal', 'CHF'],
+      ['Deposit', 'EUR'],
+    ]);
+    // not exported: a payout that is not completed, a returned payout, a released buy (nothing left the balance)
+    for (const entry of [
+      { ...FIAT_PAYOUT, state: 'processing' as const },
+      { ...FIAT_PAYOUT, state: 'returned' as const },
+      { ...FIAT_BUY, state: 'failed' as const },
+    ]) {
+      expect(cointrackingRows([{ entry, eurPrice: null }], 'all')).toEqual([]);
     }
   });
 
@@ -71,6 +147,33 @@ describe('the CoinTracking export of the history', () => {
       fee: '1.255',
       buyValueInEur: '100.00',
       sellValueInEur: '100.00',
+    });
+  });
+
+  it('values a trade against CHF with the stored rate of CHF in EUR on both sides, else each side on its own', () => {
+    const chfInEur = { price: 1.0625, time: new Date('2026-11-30T11:00:00Z'), source: '1d' as const };
+    const withRate = (entry: HistoryEntryDetail) =>
+      cointrackingRow({ entry, eurPrice: EUR_PRICE, fiatEurPrices: { CHF: chfInEur } }) as CoinTrackingRow;
+    // A buy paid with 100 CHF: the CHF side at 1.0625 EUR defines the value of both sides.
+    expect(pick(withRate(BUY), 'sellAsset', 'buyValueInEur', 'sellValueInEur')).toEqual({
+      sellAsset: 'CHF',
+      buyValueInEur: '106.25',
+      sellValueInEur: '106.25',
+    });
+    // A sell into CHF: 140 CHF received.
+    const sellChf: HistoryEntryDetail = {
+      ...SELL,
+      fiatLegs: SELL.fiatLegs.map((leg) => ({ ...leg, currency: 'CHF' })),
+    };
+    expect(pick(withRate(sellChf), 'buyAsset', 'buyValueInEur', 'sellValueInEur')).toEqual({
+      buyAsset: 'CHF',
+      buyValueInEur: '148.75',
+      sellValueInEur: '148.75',
+    });
+    // Without a stored rate the CHF side has no value and the BTC side keeps its own.
+    expect(pick(rowOf(sellChf), 'buyValueInEur', 'sellValueInEur')).toEqual({
+      buyValueInEur: '',
+      sellValueInEur: '140.35',
     });
   });
 

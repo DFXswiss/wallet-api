@@ -1,8 +1,8 @@
 // The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
 // the stored current prices (migration `1799110000000-PriceTick`), of sending through the database, of the central
 // asset registry, of the pre-computed portfolio (sync job, routes, migrations `1798800000000-PortfolioHistory` and
-// `1799120000000-PortfolioFiatHolding`), of the
-// DFX history (migration `1798950000000-DfxHistory`) and its business receipts and CoinTracking export, of the wallets
+// `1799120000000-PortfolioFiatHolding`), of the DFX history (migrations `1798950000000-DfxHistory` and
+// `1799130000000-HistoryPayoutKind`) and its business receipts and CoinTracking export, of the wallets
 // of an account (routes, migration `1799010000000-WalletManagement`), of the fiat balances (endpoint side in
 // test/fiat/, sync side in test/sync/dfx/, migration `1799100000000-FiatBalance`), and of the feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. The
@@ -82,6 +82,8 @@ module.exports = {
     'src/bitcoin/ultra/**/*.ts',
     // Every fetched current price kept for good (sync side).
     'src/migrations/1799110000000-PriceTick.ts',
+    // The kind `payout` of the merged history (the movements of the fiat balances).
+    'src/migrations/1799130000000-HistoryPayoutKind.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
