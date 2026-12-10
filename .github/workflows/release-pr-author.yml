@@ -20,6 +20,12 @@ on:
 
 permissions: {}
 
+# A control workflow of the CI start rule (CONTRIBUTING.md): it builds and tests nothing, so it runs on every event.
+# A newer event of the same pull request cancels the older signal; the newer one starts the status as well.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   signal:
     name: Release PR author signal

@@ -13,9 +13,10 @@ balances and history included, never comes through it). The rule is
 request that adds an outbound call (HTTP, RPC, websocket, forwarding) to an endpoint, imports a network client outside
 `src/sync/`, or lets endpoint code call the sync service is rejected.
 
-`npm run check:architecture` checks the rule. It is one of the **npm scripts required before every merge** (list below)
-and must pass; it needs a Postgres database, see the rule. It runs on every pull request as the check "Architecture"
-of the GitHub Actions workflow `.github/workflows/wallet-api-ci.yml`. Today's violations are listed
+`npm run check:architecture` checks the rule; it needs a Postgres database, see the rule. It is a heavy suite of the CI
+start rule (section "CI start rule"): no pull request and no push starts it, it runs by hand as the job "Architecture"
+of the GitHub Actions workflow `.github/workflows/wallet-api-heavy.yml`, and it is no required check. The rule itself
+stays binding, and the reviews check it in the code. Today's violations are listed
 in `test/architecture/known-violations.ts`: the check passes with them, fails on every violation that is not listed,
 and fails on every listed one that is gone, so each step of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)
 removes its entries. Nothing may be added to that list. From step 9 of the plan on, the check is part of `npm test`.
@@ -97,19 +98,22 @@ The standard is pinned at
 The guard guide is pinned at
 <https://github.com/DFXswiss/agent/blob/3528240c62d72e8f50f8ec5ddda0c4d213f0f04a/docs/a38-guard.md>.
 
-Required before a pull request is marked ready for review and before every merge: these npm scripts pass on the head of
-the pull request. They run in GitHub Actions on GitHub-hosted runners, one job each of
-`.github/workflows/wallet-api-ci.yml` (the check name in brackets); the database jobs start their own Postgres server.
-Without a green run of every check on the head the pull request is not merged. Each run stays under ten minutes: make a
-slow job faster instead of raising its `timeout-minutes`.
+Required before every merge: these npm scripts, the light checks, pass on the head of the pull request. They run in
+GitHub Actions on GitHub-hosted runners, one job each of `.github/workflows/wallet-api-ci.yml` (the check name in
+brackets), and need no service. Without a green run of every light check on the head the pull request is not merged.
+Each run stays under ten minutes: make a slow job faster instead of raising its `timeout-minutes`.
 
 - `npm run format:check` passes (Format).
 - `npm run lint` passes (Lint).
-- `npm test` passes (Test).
+- `npm test` passes (Test; the `*.spec.ts` files, without the `*.db-spec.ts` database tests).
 - `npm run build` passes (Build).
-- `npm run check:architecture` passes (Architecture; needs `ARCHITECTURE_TEST_DATABASE_URL`, see
+
+The heavy suites need a Postgres database. They are no required check and start only by hand, as jobs of
+`.github/workflows/wallet-api-heavy.yml` (section "CI start rule"); each job starts its own Postgres server:
+
+- `npm run check:architecture` (Architecture; needs `ARCHITECTURE_TEST_DATABASE_URL`, see
   [docs/architecture-rule.md](docs/architecture-rule.md)).
-- `npm run test:sync` passes (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
+- `npm run test:sync` (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
   database, of the price routes and the stored current prices (the migration `1799110000000-PriceTick`), of the
   encrypted secrets (imported seeds and the wallet seed of the password wallet, with the passkey step-up of a password
@@ -121,18 +125,23 @@ slow job faster instead of raising its `timeout-minutes`.
   (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat balances
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), among them the grants of the two
   database roles, and 100 % coverage of their modules.
-- `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
-  and grants, and 100 % coverage of `src/spark/` and the Spark migration.
+- `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
+  grants, and 100 % coverage of `src/spark/` and the Spark migration.
 
-The A38 job inventory (`.github/a38.json`) covers only the first four, which need no database; the other three are
-required all the same and run only in GitHub Actions.
+The A38 job inventory (`.github/a38.json`) and the required checks of `.github/pr-guard.json` cover only the four light
+checks; the three heavy suites are listed as exclusions there. The rule that decides which checks start when is the
+section "CI start rule" below.
 
 The time limits keep every run of a pull request or a push, waiting included, under ten minutes:
 
-- `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. A new commit of a pull request cancels the run of
-  the older one; every push has a concurrency group of its own, so it neither waits nor is cancelled.
+- `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. Its concurrency group is the pull request or the
+  pushed branch, never the commit: a newer commit of a pull request or a newer push to the same branch cancels the run
+  of the older one, so no run waits. A newer event of the same head (a `labeled` event) cancels the head's run and
+  starts it again, so the head always keeps a run of its own.
+- `wallet-api-heavy.yml`: the jobs run in parallel with 8 minutes each; it starts only by hand.
 - `a38-pr-event.yml`, `release-pr-author.yml`, `release-source-branch.yml`: 1 minute each. They only signal a pull
-  request event; their completion starts the guard or `release-pr-status.yml`.
+  request event; their completion starts the guard or `release-pr-status.yml`. A newer event of the same pull request
+  cancels the older signal.
 - `release-pr-status.yml`: 3 minutes. Its runs share one concurrency group, so a run waits at most 3 minutes for the one
   before it and ends within 6 minutes; signal and status end within 7 minutes after GitHub starts the signal run. Its
   sweep every 10 minutes is no pull request or push run and has the same 3-minute limit.
@@ -143,7 +152,8 @@ The time limits keep every run of a pull request or a push, waiting included, un
   is no pull request or push run.
 - `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml`: build 5 minutes, then promote 2 minutes. Promote
   queues behind the promote of the same tag, so build, wait and promote end within 9 minutes.
-- `auto-release-pr.yaml` queues behind its own previous run: 4 minutes, so wait and run end within 8 minutes. The other workflows have one job of 5 minutes and no queue.
+- `auto-release-pr.yaml` queues behind its own previous run: 4 minutes, so wait and run end within 8 minutes.
+- `ensure-branches.yml`: 5 minutes; a newer push to `main` cancels the older run, the newer one does the same work.
 
 The workflows use GitHub-hosted runners only, never self-hosted ones: `test/workflow-runners.spec.ts` (part of
 `npm test`) fails on a `runs-on` that is not one of its GitHub-hosted labels, because a job whose label no runner serves
@@ -236,6 +246,118 @@ login, the exception of the architecture rule. This rule
 follows the owner's order of 8 December 2026 for the wallet product requirements ("make sure everything is completed in
 full").
 
+## CI start rule
+
+The owner's decision of 2026-12-10, binding for every workflow of this repository:
+
+1. A draft pull request without the label `ci` starts no CI job: no build, lint, format, type check, test or other
+   suite. Its run of `wallet-api-ci.yml` shows every job as skipped.
+2. The label `ci` (draft or not) starts only the light checks. No label ever starts a heavy suite; a label such as
+   `ci:full` has no effect.
+3. A pull request that is not a draft starts only the light checks, on its events `opened`, `synchronize`, `reopened`
+   and `labeled`. Leaving draft (ready for review) starts nothing at all.
+4. Heavy suites never start automatically (no push, pull request, label, ready for review, `workflow_run`, schedule, A38
+   guard or platform CI controller). They start only by hand, by a person or on a person's explicit order. No suite is
+   deleted; each stays runnable by hand.
+5. A newer commit cancels the CI run of the older one at once: `wallet-api-ci.yml` has one concurrency group per pull
+   request or pushed branch with `cancel-in-progress: true`. The deploy workflows keep their non-cancelling
+   serialization.
+
+Light checks (`.github/workflows/wallet-api-ci.yml`, on `pull_request` with the types `opened`, `synchronize`,
+`reopened` and `labeled`, on every push to `develop`, `staging` and `main`, and by hand): Format,
+Lint, Build and Test. They need no service, database, browser or Docker build and take well under a minute each
+(Format 27 s, Lint 32 s, Build 24 s, Test 53 s on average over the runs of 2026-12-10). Every job carries the gate of
+points 1 to 3: on a pull request it runs only when the pull request is not a draft or carries the label `ci`. GitHub
+compares label names without case, so `CI` is the label `ci` as well.
+
+Every `labeled` event, whatever the label, re-runs the light checks of a pull request that is not a draft or carries
+`ci`; it never skips them there. This matters because GitHub's required checks read only the newest check suite of a
+workflow on a commit, and a job skipped by its `if:` reports success: a skipped newer run would hide a red one. A
+skipped run arises only on a draft without `ci`. It stays the newest light run of that head when the pull request
+leaves draft by hand (below), so it can be the deciding check of a pull request that is about to be merged; GitHub then
+counts it as passing.
+
+`ready_for_review` is no trigger of the light checks. The shared CI start rule of the five repositories leaves it out:
+leaving draft must not start CI, and the light checks of a draft come from the label `ci`. Where a guard acts with an
+App token, a run started by its Ready would let its next pass see the newest required run queued or in progress and
+return Triage or fork pull requests to draft (no write hold for them), then set Ready again once it was green, without
+end. In this repository the guard (`a38-guard.yml`) acts with `GITHUB_TOKEN`, and GitHub starts no workflow run for an
+event that `GITHUB_TOKEN` caused, so here its Ready starts no run either way.
+
+A person who marks a draft without `ci` ready for review gets no run: the newest light run of the head is still the
+skipped draft run. What happens next depends on the A38 guard's write hold:
+
+- When the author has no write access (Triage or a fork) and no write collaborator marked it Ready, the guard accepts
+  only `success`, so it returns the pull request to draft; there only the label `ci` starts a real run (a commit pushed
+  to the draft gives another skipped run).
+- When the author has write access, or a write collaborator marked the pull request Ready, the guard holds Ready even
+  on checks that are not green; only a conflict or a review problem sends it back. The pull request then stays Ready on
+  the skipped run, which GitHub counts as passing.
+
+Before such a pull request is merged, someone sets the label `ci` (or pushes a commit while it is not a draft), so that
+the head gets a real light run that ends in `success`. A pull request held Ready whose newest light checks are skipped
+is not merged.
+
+Heavy suites (`.github/workflows/wallet-api-heavy.yml`, `workflow_dispatch` only): Architecture, Sync tests and Spark
+tests, each with a Postgres service. Start them for a branch with
+
+```sh
+gh workflow run wallet-api-heavy.yml --ref <branch>
+```
+
+or in GitHub under Actions -> "Wallet API heavy suites" -> Run workflow, choosing the branch. A newer start for the same
+branch cancels the older run. Locally they run as `npm run check:architecture`, `npm run test:sync` and
+`npm run test:spark` against a Postgres database (docs/architecture-rule.md, docs/sync-service.md).
+
+Release pull requests are opened as drafts by `auto-release-pr.yaml` as `github-actions[bot]`. GitHub creates their
+`pull_request` runs and holds them for approval ("Action required", for example the runs of #125). Once a run is
+approved, the light jobs run when the release pull request is not a draft or carries `ci`; otherwise they are skipped.
+While they are skipped, the light checks of the head come from the push run of the head branch (`develop` or
+`staging`), whose head is the same commit. A release pull request that is still a draft gets a real `pull_request` run
+only from the label `ci`, never from ready for review, which starts nothing; a new push to its head branch gives a real
+push run of that branch, but its `pull_request` run on the draft is skipped again. A release pull request
+gets the label `ci` instead of being marked ready for review to start its checks: marked ready without `ci`, it would
+keep the skipped draft run as its newest light check. The run that `ci` starts is the newest suite of the head, so the
+release pull request is merged only once it is green.
+
+A light check that is skipped on a draft without `ci` is the expected skip of this rule. It is no evidence that the
+check passed, although GitHub reports a skipped job as success and counts it as passing for a required check. Read
+it never as green; a pull request whose newest light checks are skipped gets the label `ci` (or a new commit while it
+is not a draft) and a real `success` run before it is merged.
+
+On a pull request into `develop` the A38 guard needs green light checks. The order is: Review 1, then the label `ci`,
+then the light checks, then the guard, which sets Ready; Ready starts no run and stays.
+
+Control workflows build and test nothing and keep running on their events: `a38-pr-event.yml`,
+`release-pr-author.yml`, `release-source-branch.yml` (one concurrency group per pull request, a newer event cancels
+the older signal), `ensure-branches.yml` (a newer push to `main` cancels the older run), and `a38-guard.yml`,
+`release-pr-status.yml` and `auto-release-pr.yaml`, which are serialized by design (`cancel-in-progress: false`: the
+guard and the status sweep work through every open pull request, the release automation must not stop half-way).
+Deploy workflows (`wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml`) are never cancelled: each pushed
+head is built, and the promote job is serialized per tag with `cancel-in-progress: false`.
+
+`test/workflow-ci-start-rule.spec.ts` (part of `npm test`, so of the light check Test) reads every workflow and fails
+when a job outside its light, control or deploy lists can start automatically; when a light workflow has a trigger
+other than `pull_request`, `push`, `workflow_dispatch` or `workflow_call`, lacks `push` or `workflow_dispatch`, or its
+`push` does not name exactly the branches `develop`, `staging` and `main` (all three, no other filter); when a light job
+has a service, a container or a Docker step (also `uses: docker://<image>`); when any job that starts automatically
+(light, control or deploy) has a service or a container, starts a browser or a service (`playwright install`,
+`playwright test`, puppeteer, cypress, `browser-actions/`, `systemctl start`, `service <name> start`, `pg_ctl`), runs a
+heavy suite (`npm run check:architecture`, `npm run test:sync`, `npm run test:spark`, `npm run regtest:up`,
+`npm run regtest:down`, or jest with
+`jest.architecture.config.js`, `jest.sync.config.js`, `jest.spark.config.js` or `jest.regtest.config.js`, also through
+`npx`), starts a workflow (`gh workflow run`, a
+workflow dispatch or re-run through the API, `gh run rerun`, a call of `wallet-api-heavy.yml`) or uses Docker outside
+the deploy jobs (`build-and-push` builds the image, `promote` only retags it); when a control job runs a build or test
+tool (`npm`, `npx`, `node`, `yarn`, `pnpm`, `make`, `docker`) or `actions/setup-node`; when a job of a pull request
+workflow lacks the gate or its `pull_request` types are not exactly `opened`, `synchronize`, `reopened` and `labeled`
+(`ready_for_review` fails); when a push or pull request workflow other than a deploy or serialized control
+workflow lacks `cancel-in-progress: true` or its group is not exactly
+`${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}` (with a pull request trigger) or
+`${{ github.workflow }}-${{ github.ref }}` (push only); when a deploy or serialized control workflow loses its
+non-cancelling concurrency (`cancel-in-progress: false` and today's group names); when a workflow other than a control
+workflow uses `schedule` or `workflow_run`; or when a condition reacts to a label other than `ci`.
+
 ## Development and release workflow
 
 The binding development and release workflow of the DFX team rule set applies to this repository. Its binding core
@@ -268,8 +390,10 @@ The binding development and release workflow of the DFX team rule set applies to
 An AI agent merges a pull request into `develop` itself once every condition of this repository is met on the final
 head of that pull request:
 
-- every required check is green on that head (the checks of `wallet-api-ci.yml` listed above); a failed, cancelled, or
-  missing check is not green;
+- every required check is green on that head (the checks of `wallet-api-ci.yml` listed above); a failed, cancelled,
+  skipped, or missing check is not green. A pull request held Ready by the guard's write hold (section "CI start rule")
+  may still have the skipped draft run as its newest light checks; it gets the label `ci` (or a new commit) and a real
+  `success` run first;
 - the comments of both reviews ([REVIEW.md](REVIEW.md), A38) name exactly that head and report no finding;
 - the A38 report or its waiver covers that head where the guard requires one;
 - the A38 guard has taken the pull request out of draft;
@@ -283,12 +407,16 @@ excludes `staging`), so no review comments are written for it and the guard does
 conditions on its final head are:
 
 - it was opened by the release automation, and its head is `develop` of this repository;
-- every required check is green on that head;
+- every required check is green on that head, from a real run (a skipped light check is not green);
 - GitHub reports no conflict with the base;
 - the branch rule of `staging` is satisfied, a required approval included: while a rule requires one, the agent merges
   only after a person has given it.
 
-Once they are met, the agent marks the pull request ready for review and merges it.
+Before that, the agent sets the label `ci` on the draft release pull request, which starts its light checks (section
+"CI start rule"; a run held for approval needs a person's approval first). Once these light checks are green on the
+head and the conditions above are met, the agent marks the pull request ready for review, which starts no run, and
+merges it. It never marks a release pull request ready for review to get its checks: without `ci` it would stay on
+the skipped draft run.
 
 For both, it merges with one explicit merge of exactly that head, never with auto-merge, and then checks that the pull request is
 merged and its merge commit is on the base. A release pull request is merged with a merge commit, never squashed or

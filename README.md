@@ -21,7 +21,8 @@ routes (section "Spark") answer from this database only, the Breez SDK runs in t
 switched off by configuration until it is accepted. LNURL and Lightning-address lookups go through this service, which
 answers from its database; only the sync service contacts the LNURL servers.
 Until that sync exists (step 7b of the plan) the lookups are switched off and answer 403 `LookupDisabled`.
-`npm run check:architecture` checks the rule and is required before every merge.
+`npm run check:architecture` checks the rule; it is a heavy suite that starts only by hand (CONTRIBUTING.md, "CI start
+rule").
 
 ## Where the logic lives
 
