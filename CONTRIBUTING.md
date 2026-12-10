@@ -289,8 +289,10 @@ The owner's rule, binding for every workflow of this repository: **No CI before 
    they get no review comments (section "Merging"), so they keep their light checks automatically, draft or not, and
    the signals of their status (below).
 
-A Review 1 comment for the head is an issue comment on the pull request whose author is `OWNER`, `MEMBER` or
-`COLLABORATOR` (GitHub's `author_association`), that holds `<!-- A38-REVIEW:v1 -->`, a first-run title line
+A Review 1 comment for the head is an issue comment on the pull request whose author is `OWNER`, `MEMBER`,
+`COLLABORATOR` or `CONTRIBUTOR` (GitHub's `author_association`; an organization member with a private membership shows
+as `CONTRIBUTOR`) and has write, maintain or admin permission on this repository (the gate reads it through
+`GET /repos/{repo}/collaborators/{login}/permission` before it dispatches anything), that holds `<!-- A38-REVIEW:v1 -->`, a first-run title line
 `First review with <reviewer>` (or `Erster Review mit <reviewer>`), and in the JSON block between the markers `"head"`
 equal to the pull request's current 40-hex head and zero defects, written compactly as A38 writes its JSON:
 `"defects":0`, without a space. A spaced form such as `"defects": 0` does not start the gate (its job condition looks
@@ -306,19 +308,24 @@ runs is none.
 `.github/workflows/ci-after-review-1.yml` ("ci after review 1") runs on every new issue comment, but its only job runs
 only for a comment on a pull request that holds `<!-- A38-REVIEW:v1 -->`, `First review with ` or
 `Erster Review mit ` (any reviewer) and the text `"defects":0` (the compact JSON A38 writes), and whose author is
-`OWNER`, `MEMBER` or `COLLABORATOR`; for every other comment the job is skipped and takes no runner. It checks out nothing and runs no code of the pull request. With `gh api` it reads
-the pull request and the comment and checks that the comment has a first-run title line naming a reviewer, that its
-JSON names the current head with zero defects (and, when it lists lanes, exactly `conformity-a` with `logic-a`), that
-the pull request is open, that its head branch is in this repository, and for a draft that it carries the label `ci`
-(any letter case). Then it dispatches every light
-workflow for the head branch:
+`OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR`; for every other comment the job is skipped and takes no runner. It
+checks out nothing and runs no code of the pull request. With `gh api` it reads the pull request and the comment and
+checks that the comment has a first-run title line naming a reviewer, that its JSON names the current head with zero
+defects (and, when it lists lanes, exactly `conformity-a` with `logic-a`), that the pull request is open, that its head
+branch is in this repository, and for a draft that it carries the label `ci` (any letter case). Then it checks the
+author's permission (`write`, `maintain` or `admin`; started by hand: of any author of such a comment): without it the
+gate logs a notice and stops; a lookup that fails otherwise than with "not found" fails the run. Then it dispatches
+every light workflow for the head branch:
 
 ```sh
 gh workflow run wallet-api-ci.yml --ref <head branch> -f pr=<number> -f head=<head SHA>
 ```
 
-A light job of a dispatched run runs only while `head` is still the head of the branch (`inputs.head == github.sha`):
-a commit pushed between the gate's check and the dispatch skips it. GitHub runs `issue_comment` workflows only from the
+Every light job of a dispatched run starts with the step "Check the dispatched head", before any checkout: when `head`
+is no longer the head of the branch (`inputs.head != github.sha`, a commit pushed between the gate's check and the
+dispatch), it fails with "The branch moved after the gate's check; post Review 1 for the new head." The job never ends
+skipped there, because a skipped required check counts as passed: the race fails closed. It costs a few seconds of a
+runner, only in that race. GitHub runs `issue_comment` workflows only from the
 default branch (`develop`), so a change of the gate takes effect once it is merged into `develop`. The gate has no
 concurrency group: a comment run whose job is skipped must never replace or cancel a real gate run in a shared group,
 and two real runs for the same head only dispatch the light checks twice (the second cancels the first).
@@ -362,7 +369,7 @@ and two real runs for the same head only dispatch the light checks twice (the se
   gh workflow run wallet-api-ci.yml --ref <branch> -f pr=<number> -f head=$(git rev-parse origin/<branch>)
   ```
 
-  With a `head` that is not the branch's head every job is skipped.
+  With a `head` that is not the branch's head every job fails in its first step.
 
 - Pull requests from forks: a fork's branch cannot be dispatched in this repository, so the gate dispatches nothing for
   them (its log says so), and a fork pull request into `develop` has no run of its own. Never push a fork's head to a
@@ -376,7 +383,9 @@ and two real runs for the same head only dispatch the light checks twice (the se
 Two workflows run a job for comments, and only for trusted A38 comments of the review process: the gate (above) for a
 Review 1 comment with `"defects":0`, and the guard (`a38-guard.yml`) for a comment that carries the Review marker
 `<!-- A38-REVIEW:v1 -->` or the local CI report marker `<!-- DFX-LOCAL-CI:v1 -->`, in both cases only by `OWNER`,
-`MEMBER` or `COLLABORATOR` and only on a pull request. These runs build and test nothing and run no code of the pull
+`MEMBER`, `COLLABORATOR` or `CONTRIBUTOR` (a private organization member shows as `CONTRIBUTOR`) and only on a pull
+request. The gate dispatches only after it confirmed the author's write, maintain or admin permission; the guard judges
+the evidence itself. These runs build and test nothing and run no code of the pull
 request: the gate (about 10 s) checks the comment and starts the light checks, the guard (up to 4 minutes) reconciles
 the review and report state of the pull request. So a trusted local CI report or a Review comment posted before
 Review 1 gives a guard run; that is part of the review, not CI. Every other comment (any other text, any other author,
@@ -412,10 +421,11 @@ name can hold the colon). Their only job is skipped by `if: false` and takes no 
 no required check names: a skipped job reports success, and under a required name it would count as a passed check.
 
 A skipped light check is never green, although GitHub reports a skipped job as success and counts it as passing for a
-required check. It arises on a pull request into `staging` or `main` that is no release pull request, and on a
-dispatched run whose `head` is no longer the head of the branch (the commit that moved the branch then shows skipped
-light checks until the gate dispatches a real run for it after its own Review 1). A pull request whose newest light
-checks are skipped gets a real `success` run before it is merged; the A38 guard requires `success` as well.
+required check. It arises only on a pull request into `staging` or `main` that is no release pull request (below). A
+dispatched run whose `head` is no longer the head of the branch never ends skipped: its jobs fail in their first step
+(above), and the commit that moved the branch gets its real run after its own Review 1. A pull request whose newest
+light checks are skipped or failed gets a real `success` run before it is merged; the A38 guard requires `success` as
+well.
 
 A pull request into `staging` or `main` that is no release pull request cannot pass on skipped runs. Its light checks
 and its signal jobs are skipped, but the branch rules of `staging` and `main` require the commit statuses
@@ -467,7 +477,7 @@ runs of `wallet-api-ci.yml` run the light jobs, draft or not (no label needed); 
 
 The guard consumes the comment markers `<!-- A38-REVIEW:v1 -->` (the Review comments) and `<!-- DFX-LOCAL-CI:v1 -->`
 (the local CI report) (docs/a38-guard.md of the pinned agent revision); a comment of another author than `OWNER`,
-`MEMBER` or `COLLABORATOR` (a fork's author, for example) reaches it through the sweep. Its own comments stay set aside
+`MEMBER`, `COLLABORATOR` or `CONTRIBUTOR` (a first-time contributor, for example) reaches it through the sweep. Its own comments stay set aside
 as in the template. Unlike the template it follows the completed light runs (`Wallet API CI`), but only dispatched ones
 and those of a release pull request.
 
@@ -499,6 +509,10 @@ when:
   pull request of a branch, of a release and of a fork), lacks `cancel-in-progress: true`, has a permission, or a job
   that is not skipped; or a light or heavy workflow has no canceller;
 - the gate has a concurrency group;
+- a light job does not start with the step "Check the dispatched head" exactly as pinned (before any checkout), or the
+  step or the job continues on error;
+- the gate's script dispatches without the write, maintain or admin permission of a Review 1 author, accepts
+  `triage`, or ignores a failed permission lookup;
 - a job outside the light workflow carries a required check name (Format, Lint, Build, Test, in any case), or a job of
   any workflow carries a required release status name (`Release source branch`, `Release PR from the bot`);
 - the trigger set of a workflow differs from its pin: every workflow's triggers are pinned completely (names, branches,

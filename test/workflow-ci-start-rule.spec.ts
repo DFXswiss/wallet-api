@@ -11,6 +11,7 @@ import {
   GUARD_JOB_IF,
   HEAVY_CANCEL_GROUP,
   HEAVY_GROUP,
+  HEAD_CHECK_STEP,
   interpolate,
   LIGHT_CANCEL_GROUP,
   LIGHT_GROUP,
@@ -590,6 +591,27 @@ function canonical(value: unknown): unknown {
 }
 
 /**
+ * n) Fail closed on the race: the first step of every light job is exactly the head check (before any checkout), and
+ * neither the step nor the job may continue on error, so a dispatch whose head moved fails instead of ending skipped.
+ */
+export function headCheckProblems(file: string, workflow: Mapping): string[] {
+  const problems: string[] = [];
+  for (const [id, job] of jobsOf(workflow)) {
+    if (!(LIGHT[file] ?? []).includes(id)) continue;
+    const [first] = stepsOf(job);
+    const same =
+      isMapping(first) &&
+      sameList(Object.keys(first).sort(), ['if', 'name', 'run']) &&
+      first.name === HEAD_CHECK_STEP.name &&
+      normalize(first.if) === normalize(HEAD_CHECK_STEP.if) &&
+      first.run === HEAD_CHECK_STEP.run;
+    if (!same) problems.push(`n) job ${id} does not start with the head check`);
+    if (job['continue-on-error'] !== undefined) problems.push(`n) job ${id} continues on error`);
+  }
+  return problems;
+}
+
+/**
  * m) The complete trigger set of every workflow is pinned: trigger names, branches, types, inputs (without their
  * descriptions), schedules and the workflows a workflow_run follows. Any other trigger (status, check_suite, check_run,
  * merge_group, repository_dispatch, pull_request_target, ...), any other branch and any other followed workflow fails.
@@ -721,6 +743,27 @@ describe('CI start rule', () => {
     expect(triggerProblems(file, readWorkflow(file))).toEqual([]);
   });
 
+  it('n) starts every light job with the head check, so a stale dispatch fails instead of ending skipped', () => {
+    for (const file of Object.keys(LIGHT)) expect(headCheckProblems(file, readWorkflow(file))).toEqual([]);
+    const mutate = (change: (job: Mapping, steps: Mapping[]) => void) => {
+      const workflow = readWorkflow('wallet-api-ci.yml');
+      const job = (workflow.jobs as Record<string, Mapping>).test;
+      change(job, job.steps as Mapping[]);
+      return headCheckProblems('wallet-api-ci.yml', workflow);
+    };
+    const missing = ['n) job test does not start with the head check'];
+    expect(mutate((_, steps) => steps.shift())).toEqual(missing);
+    expect(mutate((_, steps) => steps.reverse())).toEqual(missing);
+    expect(
+      mutate((_, steps) => (steps[0].if = "github.event_name == 'workflow_dispatch' && inputs.head == github.sha")),
+    ).toEqual(missing);
+    expect(mutate((_, steps) => (steps[0].run = 'echo moved\nexit 0\n'))).toEqual(missing);
+    expect(mutate((_, steps) => (steps[0]['continue-on-error'] = true))).toEqual(missing);
+    expect(mutate((job) => (job['continue-on-error'] = true))).toEqual(['n) job test continues on error']);
+    // the step never checks out: it is the first step and runs no action
+    expect(HEAD_CHECK_STEP).not.toHaveProperty('uses');
+  });
+
   it('gives the gate no concurrency group', () => {
     // a set-aside comment run (job skipped) in a shared group would replace a waiting real gate run
     const gate = readWorkflow(GATE_FILE);
@@ -832,6 +875,14 @@ describe('CI start rule', () => {
     expect(prose).toContain('There is no window in which such a pull request passes.');
     // old branches: what can be skipped and the remedy
     expect(prose).toContain('The remedy for every old branch is to merge `develop` into it');
+    // the race fails closed, and a CONTRIBUTOR needs write permission
+    expect(prose).toContain(
+      'The job never ends skipped there, because a skipped required check counts as passed: the race fails closed. It ' +
+        'costs a few seconds of a runner, only in that race.',
+    );
+    expect(prose).toContain('an organization member with a private membership shows as `CONTRIBUTOR`');
+    expect(prose).toContain('`GET /repos/{repo}/collaborators/{login}/permission`');
+    expect(prose).not.toMatch(/every job is skipped|the dispatch skips it/);
     // the compact JSON of the Review 1 comment
     expect(prose).toContain(
       'written compactly as A38 writes its JSON: `"defects":0`, without a space. A spaced form such as `"defects": 0` ' +
@@ -1337,11 +1388,23 @@ describe('CI start rule: what the conditions do', () => {
       expect(evaluate(LIGHT_JOB_IF, pushContext(branch))).toBe(false);
   });
 
-  it('runs the light jobs of a dispatch only for the current head', () => {
-    expect(evaluate(LIGHT_JOB_IF, dispatchContext('feature', { pr: '7', head: sha }, sha))).toBe(true);
-    expect(evaluate(LIGHT_JOB_IF, dispatchContext('feature', { pr: '7', head: 'b'.repeat(40) }, sha))).toBe(false);
-    expect(evaluate(LIGHT_JOB_IF, dispatchContext('feature', { pr: '7', head: '' }, sha))).toBe(false);
-    expect(evaluate(LIGHT_JOB_IF, dispatchContext('feature', {}, sha))).toBe(false);
+  it('runs the light jobs of every dispatch and fails them in the first step when the head moved', () => {
+    // fail closed: the job runs (never skipped, a skipped required check counts as passed) and its first step fails
+    const fails = (inputs: Record<string, unknown>) =>
+      Boolean(evaluate(HEAD_CHECK_STEP.if, dispatchContext('feature', inputs, sha)));
+    for (const inputs of [{ pr: '7', head: sha }, { pr: '7', head: 'b'.repeat(40) }, { pr: '7', head: '' }, {}]) {
+      expect({ inputs, runs: evaluate(LIGHT_JOB_IF, dispatchContext('feature', inputs, sha)) }).toEqual({
+        inputs,
+        runs: true,
+      });
+    }
+    expect(fails({ pr: '7', head: sha })).toBe(false);
+    expect(fails({ pr: '7', head: 'b'.repeat(40) })).toBe(true);
+    expect(fails({ pr: '7', head: '' })).toBe(true);
+    expect(fails({})).toBe(true);
+    // a push or a release pull request never fails there
+    expect(Boolean(evaluate(HEAD_CHECK_STEP.if, pushContext('develop')))).toBe(false);
+    expect(Boolean(evaluate(HEAD_CHECK_STEP.if, pullRequestContext({})))).toBe(false);
   });
 
   it('runs the light jobs and signals of a pull request only for the release pull requests', () => {
@@ -1371,7 +1434,8 @@ describe('CI start rule: what the conditions do', () => {
 
   it('starts the gate job only for a Review 1 comment of a trusted author on a pull request, or by hand', () => {
     const body = reviewOneBody(sha);
-    for (const association of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
+    // CONTRIBUTOR too: an organization member with a private membership; the job then checks the write permission
+    for (const association of ['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR']) {
       expect(evaluate(GATE_JOB_IF, commentContext({ body, association }))).toBe(true);
     }
     // every first-run title the A38 guard counts: the platform's review session and a local review run's reviewer
@@ -1394,12 +1458,14 @@ describe('CI start rule: what the conditions do', () => {
         'contains(github.event.comment.body, \'"defects":0\') && ' +
         "(github.event.comment.author_association == 'OWNER' || " +
         "github.event.comment.author_association == 'MEMBER' || " +
-        "github.event.comment.author_association == 'COLLABORATOR'))",
+        "github.event.comment.author_association == 'COLLABORATOR' || " +
+        "github.event.comment.author_association == 'CONTRIBUTOR'))",
     );
     expect(evaluate(GATE_JOB_IF, dispatchContext('develop', { pr: '7' }))).toBe(true);
     const refused: [string, Parameters<typeof commentContext>[0]][] = [
-      ['contributor', { body, association: 'CONTRIBUTOR' }],
       ['first-time contributor', { body, association: 'FIRST_TIME_CONTRIBUTOR' }],
+      ['first-timer', { body, association: 'FIRST_TIMER' }],
+      ['mannequin', { body, association: 'MANNEQUIN' }],
       ['no association', { body, association: 'NONE' }],
       ['an issue, not a pull request', { body, onPullRequest: false }],
       ['no marker', { body: body.replace('<!-- A38-REVIEW:v1 -->', '') }],
@@ -1427,10 +1493,12 @@ describe('CI start rule: what the conditions do', () => {
     const report = 'EN:\nA38 report\n<!-- DFX-LOCAL-CI:v1 -->\n{}';
     expect(runs(commentContext({ body: reviewOneBody(sha) }))).toBe(true);
     expect(runs(commentContext({ body: report, association: 'OWNER' }))).toBe(true);
+    expect(runs(commentContext({ body: report, association: 'CONTRIBUTOR' }))).toBe(true);
     expect(runs(commentContext({ body: reviewOneBody(sha, 1, 'Second review with Review session 1') }))).toBe(true);
     for (const comment of [
       { body: 'thanks' },
-      { body: report, association: 'CONTRIBUTOR' },
+      { body: report, association: 'NONE' },
+      { body: report, association: 'FIRST_TIME_CONTRIBUTOR' },
       { body: reviewOneBody(sha), onPullRequest: false },
       { body: '<!-- PR-GUARD:A38:v1 --> <!-- A38-REVIEW:v1 -->', userType: 'Bot' },
     ]) {
@@ -1499,6 +1567,12 @@ describeScript('CI start rule: the gate script', () => {
     '    repos/*/pulls/*) cat "${STUB_DIR}/pr.json" ;;',
     '    repos/*/issues/comments/*) cat "${STUB_DIR}/comment.json" ;;',
     '    repos/*/issues/*/comments*) cat "${STUB_DIR}/comments.json" ;;',
+    // the repository permission of a comment's author; no file: not a collaborator (404); an error file: that error
+    '    repos/*/collaborators/*/permission)',
+    '      login="${path#*/collaborators/}"; login="${login%/permission}"',
+    '      if [ -f "${STUB_DIR}/permission-error" ]; then cat "${STUB_DIR}/permission-error" >&2; exit 1; fi',
+    '      if [ ! -f "${STUB_DIR}/permission-${login}.json" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi',
+    '      cat "${STUB_DIR}/permission-${login}.json" ;;',
     // the light workflow at the head, raw; a case may answer with an error or without the file
     '    repos/*/contents/.github/workflows/*)',
     '      if [ -n "${STUB_CONTENTS_ERROR}" ]; then echo "${STUB_CONTENTS_ERROR}" >&2; exit 1; fi',
@@ -1516,6 +1590,9 @@ describeScript('CI start rule: the gate script', () => {
   ].join('\n');
 
   interface Case {
+    // the permission answer per login (default: reviewer has write); a missing login is no collaborator (404)
+    permissions?: Record<string, Mapping>;
+    permissionError?: string;
     pr?: Mapping;
     comment?: Mapping;
     comments?: Mapping[][];
@@ -1537,7 +1614,13 @@ describeScript('CI start rule: the gate script', () => {
   }
 
   function comment(overrides: Mapping = {}): Mapping {
-    return { id: 5, author_association: 'COLLABORATOR', body: reviewOneBody(head), ...overrides };
+    return {
+      id: 5,
+      author_association: 'COLLABORATOR',
+      user: { login: 'reviewer' },
+      body: reviewOneBody(head),
+      ...overrides,
+    };
   }
 
   function run(
@@ -1550,6 +1633,12 @@ describeScript('CI start rule: the gate script', () => {
       chmodSync(join(dir, 'gh'), 0o755);
       writeFileSync(join(dir, 'pr.json'), JSON.stringify(c.pr ?? pr()));
       writeFileSync(join(dir, 'comment.json'), JSON.stringify(c.comment ?? comment()));
+      for (const [login, answer] of Object.entries(
+        c.permissions ?? { reviewer: { permission: 'write', role_name: 'write' } },
+      )) {
+        writeFileSync(join(dir, `permission-${login}.json`), JSON.stringify(answer));
+      }
+      if (c.permissionError !== undefined) writeFileSync(join(dir, 'permission-error'), c.permissionError);
       writeFileSync(
         join(dir, 'comments.json'),
         (c.comments ?? [[comment()]]).map((page) => JSON.stringify(page)).join('\n'),
@@ -1754,7 +1843,7 @@ describeScript('CI start rule: the gate script', () => {
       { comment: comment({ body: reviewOneBody(head).replace('"defects":0', '"defects":"0"') }) },
     ],
     ['no defects field', { comment: comment({ body: reviewOneBody(head).replace('"defects":0,', '') }) }],
-    ['a contributor', { comment: comment({ author_association: 'CONTRIBUTOR' }) }],
+    ['an untrusted association', { comment: comment({ author_association: 'FIRST_TIME_CONTRIBUTOR' }) }],
     [
       'the second review',
       { comment: comment({ body: reviewOneBody(head, 0, 'Second review with Review session 7') }) },
@@ -1782,7 +1871,74 @@ describeScript('CI start rule: the gate script', () => {
     ],
     ['one lane only', { comment: comment({ body: reviewOneBody(head, 0, undefined, ['conformity-a']) }) }],
     ['a title without reviewer', { comment: comment({ body: reviewOneBody(head, 0, 'First review with ') }) }],
+    [
+      'a contributor without write access',
+      {
+        comment: comment({ author_association: 'CONTRIBUTOR' }),
+        permissions: { reviewer: { permission: 'read', role_name: 'read' } },
+      },
+    ],
+    ['an author with triage', { permissions: { reviewer: { permission: 'read', role_name: 'triage' } } }],
+    ['an author who is no collaborator', { permissions: {} }],
+    ['a login that is no GitHub login', { comment: comment({ user: { login: 'x y' } }), permissions: {} }],
   ];
+
+  it('dispatches only for an author with write, maintain or admin permission', () => {
+    const accepted: Mapping[] = [
+      { permission: 'write', role_name: 'write' },
+      { permission: 'write', role_name: 'maintain' },
+      { permission: 'admin', role_name: 'admin' },
+      { permission: 'write' },
+      { permission: 'admin' },
+    ];
+    for (const answer of accepted) {
+      // a private organization member shows as CONTRIBUTOR
+      const result = run({
+        comment: comment({ author_association: 'CONTRIBUTOR' }),
+        permissions: { reviewer: answer },
+      });
+      expect({ answer, dispatched: result.dispatched }).toEqual({ answer, dispatched: [DISPATCH] });
+      expect(result.calls).toContain(`gh api repos/${REPO}/collaborators/reviewer/permission`);
+    }
+    // a lookup that fails otherwise than "no collaborator" fails the run
+    const denied = run({ permissionError: 'gh: Resource not accessible by integration (HTTP 403)' });
+    expect({ status: denied.status, dispatched: denied.dispatched }).toEqual({ status: 1, dispatched: [] });
+    // by hand: any qualifying author with write access is enough
+    const reader = comment({ id: 6, user: { login: 'reader' }, author_association: 'CONTRIBUTOR' });
+    const writer = comment({ id: 7, user: { login: 'writer' } });
+    const both = run({
+      event: 'workflow_dispatch',
+      comments: [[reader, writer]],
+      permissions: {
+        reader: { permission: 'read', role_name: 'read' },
+        writer: { permission: 'write', role_name: 'write' },
+      },
+    });
+    expect(both.dispatched).toEqual([DISPATCH]);
+    expect(
+      run({ event: 'workflow_dispatch', comments: [[reader]], permissions: { reader: { role_name: 'read' } } })
+        .dispatched,
+    ).toEqual([]);
+  });
+
+  // Each mutation alone weakens the permission check; the case named with it then ends otherwise.
+  const permissionMutations: [string, string, string, Case][] = [
+    ['no permission check', 'admin|maintain|write) allowed=', '*) allowed=', refusals[16][1]],
+    ['triage accepted', 'admin|maintain|write)', 'admin|maintain|write|triage)', refusals[17][1]],
+    ['lookup errors ignored', 'echo "${permission}" >&2', 'continue', { permissionError: 'HTTP 403' }],
+    [
+      'the association list without CONTRIBUTOR',
+      '"COLLABORATOR", "CONTRIBUTOR"',
+      '"COLLABORATOR"',
+      { comment: comment({ author_association: 'CONTRIBUTOR' }) },
+    ],
+  ];
+
+  it.each(permissionMutations)('the permission tests catch %s', (_, original, replacement, c) => {
+    expect(script).toContain(original);
+    const outcome = (r: ReturnType<typeof run>) => ({ status: r.status, dispatched: r.dispatched });
+    expect(outcome(run(c, script.replace(original, replacement)))).not.toEqual(outcome(run(c)));
+  });
 
   it.each(refusals)('dispatches nothing for %s', (_, c) => {
     const result = run(c);
@@ -1803,7 +1959,7 @@ describeScript('CI start rule: the gate script', () => {
     expect(found.calls).toContain(`gh api --paginate repos/${REPO}/issues/12/comments?per_page=100`);
     expect(run({ event: 'workflow_dispatch', comments: [[other, stale]] }).dispatched).toEqual([]);
     expect(run({ event: 'workflow_dispatch', comments: [[]] }).dispatched).toEqual([]);
-    const untrusted = comment({ id: 4, author_association: 'CONTRIBUTOR' });
+    const untrusted = comment({ id: 4, author_association: 'NONE' });
     expect(run({ event: 'workflow_dispatch', comments: [[untrusted]] }).dispatched).toEqual([]);
   });
 
@@ -1812,7 +1968,12 @@ describeScript('CI start rule: the gate script', () => {
   const mutations: [string, string, string, Case][] = [
     ['head check', '.head == $head and ', '', { comment: comment({ body: reviewOneBody('2'.repeat(40)) }) }],
     ['defects check', ' and .defects == 0', '', { comment: comment({ body: reviewOneBody(head, 1) }) }],
-    ['association check', '(.author_association | IN("OWNER", "MEMBER", "COLLABORATOR"))', 'true', refusals[4][1]],
+    [
+      'association check',
+      '(.author_association | IN("OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"))',
+      'true',
+      refusals[4][1],
+    ],
     ['title check', '(First review with|Erster Review mit)', '(First|Second) review', refusals[5][1]],
     ['first-run lanes check', '([.lanes[] | .id?] | sort) == ["conformity-a", "logic-a"]', 'true', refusals[12][1]],
     ['reviewer check', ' [^ \\t\\n]"))', ' ?"))', refusals[15][1]],

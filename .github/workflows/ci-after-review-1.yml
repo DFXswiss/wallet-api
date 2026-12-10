@@ -1,14 +1,16 @@
 # Gate of the CI start rule (CONTRIBUTING.md): no CI before Review 1. It starts the light checks of a pull request once
 # a Review 1 comment names the pull request's current head:
-# - an issue comment on a pull request by OWNER, MEMBER or COLLABORATOR (author_association) that holds
+# - an issue comment on a pull request by OWNER, MEMBER, COLLABORATOR or CONTRIBUTOR (author_association; an
+#   organization member with a private membership shows as CONTRIBUTOR) whose author has write, maintain or admin
+#   permission on this repository (checked through the API before anything is dispatched), and that holds
 #   `<!-- A38-REVIEW:v1 -->` and a first-run title `First review with <reviewer>` (or `Erster Review mit <reviewer>`),
 #   any reviewer: a platform review session (`Review session <ID>`) or a local review run (the model it names), every
 #   Review 1 comment the A38 guard counts; whose JSON block names the current head (`"head"`) with `"defects": 0`, and
 #   whose lanes, when the block lists them, are exactly the first run (`conformity-a` with `logic-a`);
 # - the pull request is open, its head branch is in this repository (a fork's branch cannot be dispatched), and a draft
 #   carries the label `ci` (any letter case).
-# Then it dispatches every light workflow for the head branch with the inputs pr and head; a light job runs only while
-# that head is still the head of the branch. The job condition already requires the marker, a first-run title, the
+# Then it dispatches every light workflow for the head branch with the inputs pr and head; a light job fails in its
+# first step when that head is no longer the head of the branch. The job condition already requires the marker, a first-run title, the
 # text `"defects":0` and a trusted author; every other comment skips the job, which takes no runner. Such a run is part
 # of the review process: it builds and tests nothing.
 # A person may start it by hand for a pull request (workflow_dispatch with pr): it then looks for such a comment among
@@ -41,7 +43,7 @@ permissions:
 jobs:
   gate:
     name: Start light checks after Review 1
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '<!-- A38-REVIEW:v1 -->') && (contains(github.event.comment.body, 'First review with ') || contains(github.event.comment.body, 'Erster Review mit ')) && contains(github.event.comment.body, '"defects":0') && (github.event.comment.author_association == 'OWNER' || github.event.comment.author_association == 'MEMBER' || github.event.comment.author_association == 'COLLABORATOR'))
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '<!-- A38-REVIEW:v1 -->') && (contains(github.event.comment.body, 'First review with ') || contains(github.event.comment.body, 'Erster Review mit ')) && contains(github.event.comment.body, '"defects":0') && (github.event.comment.author_association == 'OWNER' || github.event.comment.author_association == 'MEMBER' || github.event.comment.author_association == 'COLLABORATOR' || github.event.comment.author_association == 'CONTRIBUTOR'))
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -92,20 +94,43 @@ jobs:
             def first_run: if (.lanes | type) == "array" and (.lanes | length) > 0
               then ([.lanes[] | .id?] | sort) == ["conformity-a", "logic-a"] else true end;
             def review1($head):
-              (.author_association | IN("OWNER", "MEMBER", "COLLABORATOR"))
+              (.author_association | IN("OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"))
               and ((.body // "") | test("(^|\n)[ \t]*(First review with|Erster Review mit) [^ \t\n]"))
               and (block | type == "object" and .head == $head and .defects == 0 and first_run);'
+          # The authors of the qualifying comments (the event's comment, or every comment when a person starts this).
           if [ "${EVENT}" = "issue_comment" ]; then
-            found=$(gh api "repos/${REPO}/issues/comments/${COMMENT_ID}" |
-              jq -r --arg head "${head_sha}" "${review_filter} review1(\$head)")
+            authors=$(gh api "repos/${REPO}/issues/comments/${COMMENT_ID}" |
+              jq -r --arg head "${head_sha}" "${review_filter} select(review1(\$head)) | .user.login // empty")
           else
-            found=$(gh api --paginate "repos/${REPO}/issues/${PR}/comments?per_page=100" |
-              jq -rs --arg head "${head_sha}" "${review_filter} [add // [] | .[] | review1(\$head)] | any")
+            authors=$(gh api --paginate "repos/${REPO}/issues/${PR}/comments?per_page=100" |
+              jq -rs --arg head "${head_sha}" "${review_filter} [add // [] | .[] | select(review1(\$head)) | .user.login // empty] | unique | .[]")
           fi
-          if [ "${found}" != "true" ]; then
+          if [ -z "${authors}" ]; then
             echo "::notice::No Review 1 comment with zero defects names the head ${head_sha} of #${PR}; no CI."
             exit 0
           fi
+          # The author must have write access (write, maintain or admin): author_association shows an organization
+          # member with a private membership as CONTRIBUTOR, so the association alone is no proof. No such author -> stop.
+          allowed=""
+          for login in ${authors}; do
+            [[ "${login}" =~ ^[A-Za-z0-9-]+$ ]] || continue
+            if ! permission=$(gh api "repos/${REPO}/collaborators/${login}/permission" 2>&1); then
+              if [[ "${permission}" == *"HTTP 404"* ]]; then
+                continue
+              fi
+              echo "${permission}" >&2
+              exit 1
+            fi
+            role=$(jq -r '.role_name // .permission // ""' <<< "${permission}")
+            case "${role}" in
+              admin|maintain|write) allowed="${login}"; break ;;
+            esac
+          done
+          if [ -z "${allowed}" ]; then
+            echo "::notice::No author of a Review 1 comment for ${head_sha} of #${PR} has write access; no CI."
+            exit 0
+          fi
+          echo "Review 1 for ${head_sha} by ${allowed} (write access)."
           # The light workflow as the head commit has it (read as data, never run): a branch created before the CI start
           # rule carries the old one, whose workflow_dispatch has no inputs (GitHub would refuse pr and head with HTTP
           # 422) and which runs its jobs on every workflow_dispatch. So: inputs pr and head declared -> dispatch with

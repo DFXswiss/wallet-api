@@ -4,7 +4,9 @@
 
 export const REQUIRED_CHECK_NAMES = ['Format', 'Lint', 'Build', 'Test'];
 export const LONG_LIVED_BRANCHES = ['develop', 'staging', 'main'];
-export const TRUSTED_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
+// CONTRIBUTOR as well: an organization member with a private membership shows as CONTRIBUTOR. The gate checks the
+// author's write permission through the API before it dispatches.
+export const TRUSTED_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR'];
 export const REVIEW_MARKER = '<!-- A38-REVIEW:v1 -->';
 export const REPORT_MARKER = '<!-- DFX-LOCAL-CI:v1 -->';
 // The title prefixes of a first-run Review comment, any reviewer: `First review with Review session <ID>` from the
@@ -25,12 +27,22 @@ export const RELEASE_PR_IF =
   "((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || " +
   "(github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))";
 
-/** Every job of a light workflow: a push to a long-lived branch, a release pull request, or a dispatch for the head. */
+/** Every job of a light workflow: a push to a long-lived branch, a release pull request, or a dispatch. */
 export const LIGHT_JOB_IF =
   "(github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || " +
   "github.ref == 'refs/heads/main')) || " +
   `(${RELEASE_PR_IF}) || ` +
-  "(github.event_name == 'workflow_dispatch' && inputs.head == github.sha)";
+  "github.event_name == 'workflow_dispatch'";
+
+/**
+ * The first step of every light job: a dispatch whose head is no longer the head of the branch fails here, before any
+ * checkout (fail closed: a skipped required check would count as passed).
+ */
+export const HEAD_CHECK_STEP = {
+  name: 'Check the dispatched head',
+  if: "github.event_name == 'workflow_dispatch' && inputs.head != github.sha",
+  run: 'echo "::error::The branch moved after the gate\'s check; post Review 1 for the new head."\n' + 'exit 1\n',
+};
 
 /** The job of ci-after-review-1.yml: a person's dispatch, or a Review 1 comment on a pull request by a trusted author. */
 export const GATE_JOB_IF =

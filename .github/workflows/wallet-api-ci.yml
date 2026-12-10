@@ -2,8 +2,9 @@
 # The heavy suites (Architecture, Sync tests, Spark tests) are in wallet-api-heavy.yml and start only by hand.
 # CI start rule (CONTRIBUTING.md): no CI before Review 1. An ordinary pull request starts no run of this workflow; the
 # gate ci-after-review-1.yml dispatches it once a Review 1 comment names the current head (workflow_dispatch with the
-# inputs pr and head). A job of a dispatched run runs only while inputs.head is still the head of the branch, so a
-# commit pushed between the gate's check and the dispatch skips it. The only pull requests with a run of their own are
+# inputs pr and head). A commit pushed between the gate's check and the dispatch makes every job of the dispatched run
+# fail in its first step, before any checkout: a skipped required check would count as passed, so the race fails
+# closed (it costs a few seconds of a runner, only then). The only pull requests with a run of their own are
 # the release pull requests of auto-release-pr.yaml (develop -> staging, staging -> main, head in this repository,
 # opened by github-actions[bot]), which get no review comments. Pushes to develop, staging and main run it as well.
 # Runs on GitHub-hosted runners only and reads no secret; the token is read-only. Keep every run under ten minutes.
@@ -28,7 +29,7 @@ on:
         required: true
         type: string
       head:
-        description: Head commit SHA the run is for; the jobs are skipped when the branch moved on
+        description: Head commit SHA the run is for; the jobs fail when the branch moved on
         required: true
         type: string
 
@@ -47,12 +48,18 @@ concurrency:
 jobs:
   format:
     name: Format
-    # CI start rule (CONTRIBUTING.md): a push to develop, staging or main, a release pull request, or a dispatch for
-    # the current head.
-    if: (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))) || (github.event_name == 'workflow_dispatch' && inputs.head == github.sha)
+    # CI start rule (CONTRIBUTING.md): a push to develop, staging or main, a release pull request, or a dispatch (whose
+    # first step fails when its head is no longer the head of the branch).
+    if: (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
+      # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch.
+      - name: Check the dispatched head
+        if: github.event_name == 'workflow_dispatch' && inputs.head != github.sha
+        run: |
+          echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -66,10 +73,16 @@ jobs:
   lint:
     name: Lint
     # CI start rule (CONTRIBUTING.md): as the job format.
-    if: (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))) || (github.event_name == 'workflow_dispatch' && inputs.head == github.sha)
+    if: (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
+      # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch.
+      - name: Check the dispatched head
+        if: github.event_name == 'workflow_dispatch' && inputs.head != github.sha
+        run: |
+          echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -83,10 +96,16 @@ jobs:
   build:
     name: Build
     # CI start rule (CONTRIBUTING.md): as the job format.
-    if: (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))) || (github.event_name == 'workflow_dispatch' && inputs.head == github.sha)
+    if: (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
+      # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch.
+      - name: Check the dispatched head
+        if: github.event_name == 'workflow_dispatch' && inputs.head != github.sha
+        run: |
+          echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -101,13 +120,19 @@ jobs:
   test:
     name: Test
     # CI start rule (CONTRIBUTING.md): as the job format.
-    if: (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))) || (github.event_name == 'workflow_dispatch' && inputs.head == github.sha)
+    if: (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:
       ENVIRONMENT: loc
       WALLET_SESSION_SECRET: wallet-api-ci-test-secret-32-characters
     steps:
+      # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch.
+      - name: Check the dispatched head
+        if: github.event_name == 'workflow_dispatch' && inputs.head != github.sha
+        run: |
+          echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
