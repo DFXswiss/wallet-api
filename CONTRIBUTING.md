@@ -337,10 +337,11 @@ nothing can let it pass: no `if`, `continue-on-error` (also not as an expression
 `defaults`, whose shell would replace the step's. No later step of a light job may run after the failed check, and
 the test decides this without evaluating anything, whatever the event: in a later step's `if:` (the `${{ }}` wrapper
 removed, function names in any letter case), a condition without a status function is allowed, because GitHub reads it
-as `success() && ...`; with a status function only exactly `success()`, exactly `cancelled()`, or a top-level
+as `success() && ...`; with a status function only exactly `success()` or a top-level
 conjunction that starts with `success() &&` (also `success() && (...)`) is allowed. Everything else is refused, such as
-`always()`, `Always()`, `failure()`, `!success()`, `always() == 1` or `always() && 1 == '1'`, unless the step is an
-exactly pinned cleanup step; no light job has one. A condition that still holds `${{` or `}}` after removing one outer
+`always()`, `Always()`, `failure()`, `cancelled()` (it runs after the failed check when the run is cancelled),
+`!success()`, `always() == 1` or `always() && 1 == '1'`, unless the step is an exactly pinned cleanup step; no light job
+has one. A condition that still holds `${{` or `}}` after removing one outer
 `${{ }}` around the whole value is refused in every case, also inside quotes: GitHub splits such a value into a
 `format(...)` of its parts and drops the implicit `success() &&`, so `success() && '${{ always() }}'` would run after
 the failed check. GitHub runs `issue_comment` workflows only from the
@@ -500,7 +501,10 @@ The guard consumes the comment markers `<!-- A38-REVIEW:v1 -->` (the Review comm
 (the local CI report) (docs/a38-guard.md of the pinned agent revision); a comment of another author than `OWNER`,
 `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR` (a first-time contributor, for example) reaches it through the sweep. Its own comments stay set aside
 as in the template. Unlike the template it follows the completed light runs (`Wallet API CI`), but only dispatched ones
-and those of a release pull request.
+and those of a release pull request. A cancelled run never starts the guard: a dispatched light run that a new commit or
+the close of the pull request cancelled (while the new head has no Review 1 yet) has the conclusion `cancelled`, and
+the guard's condition (`github.event.workflow_run.conclusion == 'cancelled'` among the runs it sets aside, the same in
+its concurrency group) skips its job, which takes no runner.
 
 Control workflows build and test nothing: `a38-pr-event.yml`, `release-pr-author.yml`, `release-source-branch.yml` (one
 concurrency group per pull request, a newer event cancels the older signal), `ensure-branches.yml` (a newer push to
@@ -535,8 +539,8 @@ when:
   workflow sets `defaults`;
 - the gate's script dispatches without the `permission` `admin`, `maintain` or `write` of a Review 1 author, decides
   on `role_name` instead of `permission`, accepts `read`, or ignores a failed permission lookup;
-- a later step of a light job has an `if:` with a status function that is not exactly `success()`, exactly
-  `cancelled()` or a top-level conjunction starting with `success() &&`, and is no exactly pinned cleanup step;
+- a later step of a light job has an `if:` with a status function that is not exactly `success()` or a top-level
+  conjunction starting with `success() &&` (`cancelled()` is refused), and is no exactly pinned cleanup step;
 - a job outside the light workflow carries a required check name (Format, Lint, Build, Test, in any case), or a job of
   any workflow carries a required release status name (`Release source branch`, `Release PR from the bot`);
 - the trigger set of a workflow differs from its pin: every workflow's triggers are pinned completely (names, branches,

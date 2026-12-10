@@ -839,6 +839,10 @@ describe('CI start rule', () => {
       'success() && a)',
       '${{ always() }}',
       "${{ success() }} && github.event_name == 'push'",
+      // cancelled() runs after the failed check when the run is cancelled
+      'cancelled()',
+      'Cancelled()',
+      '${{ cancelled() }}',
       'cancelled() && true',
       'cancelled() || success()',
       'always() && false',
@@ -866,19 +870,18 @@ describe('CI start rule', () => {
         problems: ['n) step 4 of job test runs after a failure'],
       });
     }
-    // allowed: no status function (GitHub prefixes success() &&), exactly success() or cancelled() in any letter case,
-    // and a top-level conjunction that starts with success() &&
+    // allowed: no status function (GitHub prefixes success() &&), exactly success() in any letter case, and a top-level
+    // conjunction that starts with success() &&
     for (const condition of [
       "github.event_name == 'push'",
       'true',
       true,
       "'always()'",
+      "'cancelled()'",
       'success()',
       'SUCCESS()',
       '${{ success() }}',
       'success ( )',
-      'cancelled()',
-      'Cancelled()',
       "success() && github.event_name == 'push'",
       "success() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')",
       "Success() && github.ref == 'refs/heads/main' && always()",
@@ -1045,8 +1048,13 @@ describe('CI start rule', () => {
     expect(prose).toContain('deciding on the `permission` field of the answer');
     // no later step after the failed head check
     expect(prose).toContain(
-      'with a status function only exactly `success()`, exactly `cancelled()`, or a top-level conjunction that starts ' +
+      'with a status function only exactly `success()` or a top-level conjunction that starts ' +
         'with `success() &&` (also `success() && (...)`) is allowed. Everything else is refused',
+    );
+    // a cancelled run never starts the guard
+    expect(prose).toContain(
+      'A cancelled run never starts the guard: a dispatched light run that a new commit or the close of the pull request ' +
+        'cancelled',
     );
     // an inner `${{` or `}}` is refused
     expect(prose).toContain(
@@ -1741,6 +1749,15 @@ describe('CI start rule: what the conditions do', () => {
     expect(runs(workflowRunContext({ event: 'pull_request', conclusion: 'success', pr: 5 }))).toBe(true);
     expect(runs(workflowRunContext({ event: 'workflow_dispatch', conclusion: 'skipped' }))).toBe(false);
     expect(runs(workflowRunContext({ event: 'pull_request', conclusion: 'skipped', pr: 5 }))).toBe(false);
+    // a cancelled run (a dispatched light run cancelled by a new commit or the close, a cancelled release run) never
+    // starts the guard: its job is skipped and it has a group of its own, so it never replaces a waiting guard run
+    for (const event of ['workflow_dispatch', 'pull_request']) {
+      const cancelled = workflowRunContext({ event, conclusion: 'cancelled', pr: 5 });
+      expect({ event, runs: runs(cancelled) }).toEqual({ event, runs: false });
+      expect(group(cancelled)).toBe('a38-pr-guard-idle-98');
+    }
+    expect(normalize(GUARD_JOB_IF)).toContain("github.event.workflow_run.conclusion == 'cancelled'");
+    expect(guardGroup).toContain("github.event.workflow_run.conclusion == 'cancelled'");
     for (const branch of ['develop', 'staging', 'main']) {
       const push = workflowRunContext({ event: 'push', conclusion: 'success', branch });
       expect({ branch, runs: runs(push) }).toEqual({ branch, runs: false });

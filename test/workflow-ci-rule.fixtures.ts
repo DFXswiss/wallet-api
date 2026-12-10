@@ -411,10 +411,10 @@ const STATUS_NAMES = ['success', 'failure', 'always', 'cancelled'];
  * Whether the `if:` of a later step of a light job is allowed, independent of the event and certain, without
  * evaluating anything (the `${{ }}` wrapper removed, function names in any letter case):
  * - without a status function: allowed (GitHub reads it as `success() && (<if>)`, false after the failed check);
- * - with one: only exactly `success()`, exactly `cancelled()`, or a top-level conjunction that starts with
- *   `success() &&` (also `success() && (...)`; no `||` outside parentheses, so `success()` binds the whole condition).
- * Everything else is refused (`always()`, `failure()`, `!success()`, `always() == 1`, `success() || ...`, a condition
- * that cannot be read, ...). An exactly pinned cleanup step is the only exception (test/workflow-ci-start-rule.spec.ts).
+ * - with one: only exactly `success()` or a top-level conjunction that starts with `success() &&` (also
+ *   `success() && (...)`; no `||` outside parentheses, so `success()` binds the whole condition).
+ * Everything else is refused (`always()`, `failure()`, `cancelled()`, `!success()`, `always() == 1`, `success() || ...`,
+ * a condition that cannot be read, ...). An exactly pinned cleanup step is the only exception (test/workflow-ci-start-rule.spec.ts).
  */
 export function laterStepConditionAllowed(condition: unknown): boolean {
   if (condition === undefined || typeof condition === 'boolean' || typeof condition === 'number') return true;
@@ -447,7 +447,8 @@ export function laterStepConditionAllowed(condition: unknown): boolean {
     tokens[index + 1].text === '(' &&
     tokens[index + 2]?.kind === 'op' &&
     tokens[index + 2].text === ')';
-  if (tokens.length === 3 && (call(0, 'success') || call(0, 'cancelled'))) return true;
+  // not cancelled(): a step on cancelled() runs after the failed check when the run is cancelled
+  if (tokens.length === 3 && call(0, 'success')) return true;
   if (!call(0, 'success') || tokens[3]?.kind !== 'op' || tokens[3].text !== '&&' || tokens.length < 5) return false;
   // the rest: balanced parentheses and no `||` at the top level
   let depth = 0;
