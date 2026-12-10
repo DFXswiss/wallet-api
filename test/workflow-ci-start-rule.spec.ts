@@ -21,6 +21,7 @@ import {
   pushContext,
   closedContext,
   PLATFORM_APPS,
+  canRunAfterFailure,
   RELEASE_PR_IF,
   RELEASE_STATUS_NAMES,
   REPO,
@@ -593,8 +594,6 @@ function canonical(value: unknown): unknown {
 
 // The keys of the head check step, exactly: no if, continue-on-error, shell, timeout-minutes or working-directory.
 const HEAD_CHECK_KEYS = ['env', 'name', 'run'];
-// The status functions that run a step after a failed one: always(), failure(), cancelled() (also as !cancelled()).
-const STATUS_FUNCTION = /\b(?:always|failure|cancelled)\s*\(/i;
 
 /**
  * n) Fail closed on the race: the first step of every light job is exactly the head check (before any checkout, keys
@@ -623,7 +622,8 @@ export function headCheckProblems(file: string, workflow: Mapping): string[] {
     stepsOf(job)
       .slice(1)
       .forEach((step, index) => {
-        if (STATUS_FUNCTION.test(String(step.if ?? ''))) {
+        // evaluated as after the failed first step (test/workflow-ci-rule.fixtures.ts, canRunAfterFailure)
+        if (canRunAfterFailure(step.if)) {
           problems.push(`n) step ${index + 2} of job ${id} runs after a failure`);
         }
       });
@@ -804,23 +804,50 @@ describe('CI start rule', () => {
       });
     }
     expect(mutate((job) => (job.defaults = { run: { shell: 'true {0}' } }))).toEqual(['n) job test sets defaults']);
-    // a later step that runs after the failed check
+    // a later step whose condition can be true after the failed check (evaluated with success() false, failure() true,
+    // always() true, cancelled() false, case-insensitive, every context value unknown)
     for (const condition of [
       'always()',
+      'Always()',
       'failure()',
+      'FAILURE()',
       '!cancelled()',
-      '${{ always() }}',
+      '!success()',
+      '!Success()',
+      'success() || true',
       'success() || failure()',
+      "success() || github.event_name == 'push'",
+      '${{ always() }}',
       "ALWAYS() && github.event_name == 'workflow_dispatch'",
-      'cancelled ( )',
+      "failure() && contains(github.ref, 'x')",
+      "always() && hashFiles('package.json') != ''",
+      '!(success())',
+      'always() &&',
     ]) {
       expect({ condition, problems: mutate((_, steps) => (steps[3].if = condition)) }).toEqual({
         condition,
         problems: ['n) step 4 of job test runs after a failure'],
       });
     }
-    // a later step's ordinary condition stays allowed (none exists today)
-    expect(mutate((_, steps) => (steps[3].if = "github.event_name == 'push'"))).toEqual([]);
+    // conditions that are false after the failed check stay allowed: no status function (GitHub prefixes success() &&),
+    // plain success(), success() combined by &&, cancelled(), and status functions combined with false
+    for (const condition of [
+      "github.event_name == 'push'",
+      'true',
+      true,
+      'success()',
+      'SUCCESS()',
+      "success() && github.event_name == 'push'",
+      'cancelled()',
+      'always() && false',
+      "failure() && 'a' == 'b'",
+      '!always()',
+    ]) {
+      expect({ condition, problems: mutate((_, steps) => (steps[3].if = condition)) }).toEqual({
+        condition,
+        problems: [],
+      });
+    }
     for (const [, job] of jobsOf(readWorkflow('wallet-api-ci.yml'))) {
       expect(
         stepsOf(job)
@@ -976,7 +1003,10 @@ describe('CI start rule', () => {
     expect(prose).toContain('The association alone proves no write access');
     expect(prose).toContain('deciding on the `permission` field of the answer');
     // no later step after the failed head check
-    expect(prose).toContain('No later step of a light job has `always()`, `failure()` or `cancelled()`');
+    expect(prose).toContain(
+      "test reads every later step's `if:` as after a failed first step (`success()` false, `failure()` true, " +
+        '`always()` true, `cancelled()` false, in any letter case, every other value unknown)',
+    );
     // the platform Apps: an explicit allowlist, no other bot
     expect(prose).toContain('`dfx-agent[bot]` or `dfx-agent-ci[bot]` with `user.type` `Bot`');
     expect(prose).toContain('any other bot is refused');

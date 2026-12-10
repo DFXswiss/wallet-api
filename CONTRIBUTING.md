@@ -334,9 +334,12 @@ skipped there, because a skipped required check counts as passed: the race fails
 runner, only in that race. The step has exactly the keys `name`, `env` and `run` (the comparison is in its script), so
 nothing can let it pass: no `if`, `continue-on-error` (also not as an expression), `shell`, `timeout-minutes` or
 `working-directory`; no light job has `continue-on-error`, and neither a light job nor the light workflow sets
-`defaults`, whose shell would replace the step's. No later step of a light job has `always()`, `failure()` or
-`cancelled()` (so also not `!cancelled()`) in its `if:`: after the failed check no step runs, and no light job has a
-cleanup step that would need to. GitHub runs `issue_comment` workflows only from the
+`defaults`, whose shell would replace the step's. No later step of a light job may run after the failed check: the
+test reads every later step's `if:` as after a failed first step (`success()` false, `failure()` true, `always()` true,
+`cancelled()` false, in any letter case, every other value unknown) and refuses a step whose condition can be true
+then, such as `always()`, `failure()`, `!cancelled()`, `!success()` or `success() || true`. A condition without a status
+function (GitHub reads it as `success() && ...`) and a plain `success()` stay allowed. No light job has a cleanup step
+that would need to run. GitHub runs `issue_comment` workflows only from the
 default branch (`develop`), so a change of the gate takes effect once it is merged into `develop`. The gate has no
 concurrency group: a comment run whose job is skipped must never replace or cancel a real gate run in a shared group,
 and two real runs for the same head only dispatch the light checks twice (the second cancels the first).
@@ -528,7 +531,8 @@ when:
   workflow sets `defaults`;
 - the gate's script dispatches without the `permission` `admin`, `maintain` or `write` of a Review 1 author, decides
   on `role_name` instead of `permission`, accepts `read`, or ignores a failed permission lookup;
-- a later step of a light job has `always()`, `failure()` or `cancelled()` in its `if:`;
+- a later step of a light job has an `if:` that can be true after the failed first step (read with the status values
+  after a failure, every other value unknown);
 - a job outside the light workflow carries a required check name (Format, Lint, Build, Test, in any case), or a job of
   any workflow carries a required release status name (`Release source branch`, `Release PR from the bot`);
 - the trigger set of a workflow differs from its pin: every workflow's triggers are pinned completely (names, branches,

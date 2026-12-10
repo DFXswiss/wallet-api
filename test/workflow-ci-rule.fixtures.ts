@@ -246,11 +246,29 @@ const FUNCTIONS: Record<string, (...args: Value[]) => Value> = {
   fromjson: (text) => JSON.parse(stringOf(text)),
 };
 
+// The after-failure mode: every context value is unknown (UNKNOWN), a value whose truth is known but not its content is
+// TRUTHY, and the status functions have their values after a failed step.
+const UNKNOWN = Symbol('unknown');
+const TRUTHY = Symbol('truthy');
+const AFTER_FAILURE: Record<string, boolean> = { success: false, failure: true, always: true, cancelled: false };
+
+function isSentinel(value: Value): boolean {
+  return value === UNKNOWN || value === TRUTHY;
+}
+
+/** true, false, or null when it cannot be known. */
+function truth(value: Value): boolean | null {
+  if (value === UNKNOWN) return null;
+  if (value === TRUTHY) return true;
+  return truthy(value);
+}
+
 class Parser {
   private index = 0;
   constructor(
     private readonly tokens: Token[],
     private readonly context: Record<string, Value>,
+    private readonly afterFailure = false,
   ) {}
 
   parse(): Value {
@@ -275,7 +293,9 @@ class Parser {
     while (this.peek().text === '||') {
       this.take();
       const right = this.and();
-      left = truthy(left) ? left : right;
+      const t = truth(left);
+      if (t === null) left = truth(right) === true ? TRUTHY : UNKNOWN;
+      else left = t ? left : right;
     }
     return left;
   }
@@ -285,7 +305,10 @@ class Parser {
     while (this.peek().text === '&&') {
       this.take();
       const right = this.comparison();
-      left = truthy(left) ? right : left;
+      const t = truth(left);
+      // unknown && falsy is falsy either way
+      if (t === null) left = truth(right) === false ? false : UNKNOWN;
+      else left = t ? right : left;
     }
     return left;
   }
@@ -296,6 +319,7 @@ class Parser {
     if (!['==', '!=', '<', '<=', '>', '>='].includes(op) || this.peek().kind !== 'op') return left;
     this.take();
     const right = this.unary();
+    if (isSentinel(left) || isSentinel(right)) return UNKNOWN;
     if (op === '==') return looseEqual(left, right);
     if (op === '!=') return !looseEqual(left, right);
     const a = toNumber(left);
@@ -306,7 +330,8 @@ class Parser {
   private unary(): Value {
     if (this.peek().text === '!' && this.peek().kind === 'op') {
       this.take();
-      return !truthy(this.unary());
+      const t = truth(this.unary());
+      return t === null ? UNKNOWN : !t;
     }
     return this.postfix(this.primary());
   }
@@ -325,8 +350,10 @@ class Parser {
       if (name === 'false') return false;
       if (name === 'null') return null;
       if (this.peek().text === '(') {
-        const fn = FUNCTIONS[name.toLowerCase()];
-        if (!fn) throw new Error(`unknown function ${name}`);
+        const lower = name.toLowerCase();
+        const status = this.afterFailure && lower in AFTER_FAILURE;
+        const fn = FUNCTIONS[lower];
+        if (!fn && !status && !this.afterFailure) throw new Error(`unknown function ${name}`);
         this.take('(');
         const args: Value[] = [];
         if (this.peek().text !== ')') {
@@ -337,8 +364,12 @@ class Parser {
           }
         }
         this.take(')');
+        if (status) return AFTER_FAILURE[lower];
+        // after a failure, any other function (hashFiles, ...) or one of an unknown value gives an unknown value
+        if (!fn || args.some(isSentinel)) return UNKNOWN;
         return fn(...args);
       }
+      if (this.afterFailure) return UNKNOWN;
       if (!(name in this.context)) throw new Error(`unknown context ${name}`);
       return this.context[name];
     }
@@ -346,6 +377,21 @@ class Parser {
   }
 
   private postfix(value: Value): Value {
+    if (isSentinel(value)) {
+      // a property of an unknown value is unknown; read past the path
+      for (;;) {
+        if (this.peek().text === '.') {
+          this.take();
+          this.take();
+        } else if (this.peek().text === '[') {
+          this.take();
+          this.or();
+          this.take(']');
+        } else {
+          return UNKNOWN;
+        }
+      }
+    }
     let current = value;
     // after `.*` (an object filter) every further property applies to each item
     let filtered = false;
@@ -392,6 +438,28 @@ export function evaluate(expression: unknown, context: Record<string, Value>): V
   const wrapped = /^\$\{\{([\s\S]*)\}\}$/.exec(text);
   if (wrapped && !wrapped[1].includes('${{')) text = wrapped[1];
   return new Parser(tokenize(text), context).parse();
+}
+
+// A status function, in any letter case (GitHub reads function names without case).
+const STATUS_CALL = /\b(?:success|failure|always|cancelled)\s*\(/i;
+
+/**
+ * Whether a step's `if:` can be true after an earlier step of its job failed. Without a status function GitHub reads
+ * it as `success() && (<if>)`, which is false then. With one it is read as written, with success() false, failure() true,
+ * always() true and cancelled() false, and every context value unknown: the step is refused unless the condition is
+ * false for every value. A condition that cannot be read counts as true (fail closed).
+ */
+export function canRunAfterFailure(condition: unknown): boolean {
+  if (condition === undefined || typeof condition === 'boolean' || typeof condition === 'number') return false;
+  let text = String(condition).trim();
+  const wrapped = /^\$\{\{([\s\S]*)\}\}$/.exec(text);
+  if (wrapped && !wrapped[1].includes('${{')) text = wrapped[1];
+  if (!STATUS_CALL.test(text)) return false;
+  try {
+    return truth(new Parser(tokenize(text), {}, true).parse()) !== false;
+  } catch {
+    return true;
+  }
 }
 
 /** A string with every `${{ }}` replaced by its value, as GitHub reads a concurrency group. */
