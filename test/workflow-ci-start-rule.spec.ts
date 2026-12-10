@@ -1572,6 +1572,42 @@ describe('CI start rule', () => {
     }
   });
 
+  it('states what ready for review starts on a release pull request, and that matches the triggers', () => {
+    const contributing = readFileSync(join(__dirname, '..', 'CONTRIBUTING.md'), 'utf8').replace(/\s+/g, ' ');
+    expect(contributing).toContain(
+      'Marking a release pull request ready for review starts no light check and no heavy suite; it starts only the ' +
+        'signal jobs of `a38-pr-event.yml`, `release-pr-author.yml` and `release-source-branch.yml` (their ' +
+        '`ready_for_review` trigger, each job a few seconds, its exact first step "Check the release pull request" and ' +
+        'an echo), whose completion starts `release-pr-status.yml` and the guard to read the new state at once.',
+    );
+    expect(contributing).not.toContain('marks the pull request ready for review, which starts no run');
+    // the sentence holds: exactly these workflows have the trigger, and no light or heavy workflow has it
+    const withReady = workflowFiles().filter((file) => {
+      const config = triggersOf(readWorkflow(file)).pull_request;
+      return isMapping(config) && Array.isArray(config.types) && config.types.map(String).includes('ready_for_review');
+    });
+    expect(withReady).toEqual(Object.keys(RELEASE_SIGNAL_JOBS).sort());
+  });
+
+  it('m) and j) refuse a path filter on the light workflow, so a newer release commit always cancels the older run', () => {
+    expect(triggerProblems('wallet-api-ci.yml', readWorkflow('wallet-api-ci.yml'))).toEqual([]);
+    for (const [key, value] of [
+      ['paths', ['src/**']],
+      ['paths-ignore', ['docs/**', '**.md']],
+    ] as [string, string[]][]) {
+      const workflow = readWorkflow('wallet-api-ci.yml');
+      ((workflow.on as Mapping).pull_request as Mapping)[key] = value;
+      expect({ key, problems: triggerProblems('wallet-api-ci.yml', workflow) }).toEqual({
+        key,
+        problems: ['m) trigger pull_request of wallet-api-ci.yml differs from its pin'],
+      });
+      expect({ key, problems: startRuleProblems('wallet-api-ci.yml', workflow) }).toEqual({
+        key,
+        problems: [`j) pull_request has the filter ${key}`],
+      });
+    }
+  });
+
   it('requires only light checks', () => {
     const root = join(__dirname, '..');
     const ci = readWorkflow('wallet-api-ci.yml');

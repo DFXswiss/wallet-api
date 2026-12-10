@@ -694,7 +694,12 @@ conditions on its final head are:
 
 Its light checks start by themselves, draft or not: it is the one exception of the CI start rule (section "CI start
 rule"; a run held for approval needs a person's approval first). Once these light checks are green on the head and the
-conditions above are met, the agent marks the pull request ready for review, which starts no run, and merges it.
+conditions above are met, the agent marks the pull request ready for review and merges it. Marking a release pull
+request ready for review starts no light check and no heavy suite; it starts only the signal jobs of
+`a38-pr-event.yml`, `release-pr-author.yml` and `release-source-branch.yml` (their `ready_for_review` trigger, each
+job a few seconds, its exact first step "Check the release pull request" and an echo), whose completion starts
+`release-pr-status.yml` and the guard to read the new state at once. The trigger stays: without it the statuses and the
+guard would wait for their sweeps.
 
 For both, it merges with one explicit merge of exactly that head, never with auto-merge, and then checks that the pull request is
 merged and its merge commit is on the base. A release pull request is merged with a merge commit, never squashed or
