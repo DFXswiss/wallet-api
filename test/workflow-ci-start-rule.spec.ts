@@ -22,7 +22,7 @@ import {
   closedContext,
   PLATFORM_APPS,
   RETIRED_APP_LOGINS,
-  canRunAfterFailure,
+  laterStepConditionAllowed,
   RELEASE_PR_IF,
   RELEASE_STATUS_NAMES,
   REPO,
@@ -595,6 +595,9 @@ function canonical(value: unknown): unknown {
 
 // The keys of the head check step, exactly: no if, continue-on-error, shell, timeout-minutes or working-directory.
 const HEAD_CHECK_KEYS = ['env', 'name', 'run'];
+// The cleanup steps of light jobs that may run after a failure, each pinned exactly (name, condition, command). No light
+// job has one; a new one is added here on purpose, in the same reviewed change.
+const PINNED_CLEANUP_STEPS: Mapping[] = [];
 
 /**
  * n) Fail closed on the race: the first step of every light job is exactly the head check (before any checkout, keys
@@ -623,8 +626,10 @@ export function headCheckProblems(file: string, workflow: Mapping): string[] {
     stepsOf(job)
       .slice(1)
       .forEach((step, index) => {
-        // evaluated as after the failed first step (test/workflow-ci-rule.fixtures.ts, canRunAfterFailure)
-        if (canRunAfterFailure(step.if)) {
+        // an exact allowlist, independent of the event (test/workflow-ci-rule.fixtures.ts, laterStepConditionAllowed);
+        // only an exactly pinned cleanup step is exempt
+        const pinned = PINNED_CLEANUP_STEPS.some((cleanup) => JSON.stringify(cleanup) === JSON.stringify(step));
+        if (!pinned && !laterStepConditionAllowed(step.if)) {
           problems.push(`n) step ${index + 2} of job ${id} runs after a failure`);
         }
       });
@@ -805,8 +810,8 @@ describe('CI start rule', () => {
       });
     }
     expect(mutate((job) => (job.defaults = { run: { shell: 'true {0}' } }))).toEqual(['n) job test sets defaults']);
-    // a later step whose condition can be true after the failed check (evaluated with success() false, failure() true,
-    // always() true, cancelled() false, case-insensitive, every context value unknown)
+    // with a status function only exactly success(), exactly cancelled() or a top-level `success() && ...`; everything
+    // else is refused without evaluating anything, whatever the event
     for (const condition of [
       'always()',
       'Always()',
@@ -815,47 +820,56 @@ describe('CI start rule', () => {
       '!cancelled()',
       '!success()',
       '!Success()',
+      'always() == 1',
+      "failure() == '1'",
+      "always() && github.ref == 'refs/heads/main'",
+      "always() && 1 == '1'",
+      "always() && format('{{0}}','x') == '{0}'",
+      'always() && null == 0',
+      "always() && contains(fromJSON('[1]'), '1')",
       'success() || true',
       'success() || failure()',
       "success() || github.event_name == 'push'",
+      "success() && github.event_name == 'push' || always()",
+      'success() && (a) || b',
+      '(success() && true)',
+      'success() == true',
+      'success()&&',
+      'success() && (a',
+      'success() && a)',
       '${{ always() }}',
-      "ALWAYS() && github.event_name == 'workflow_dispatch'",
-      "failure() && contains(github.ref, 'x')",
+      "${{ success() }} && github.event_name == 'push'",
+      'cancelled() && true',
+      'cancelled() || success()',
+      'always() && false',
+      "failure() && 'a' == 'b'",
+      '!always()',
       "always() && hashFiles('package.json') != ''",
       '!(success())',
       'always() &&',
-      // GitHub's type coercion: all of these are true, so GitHub runs the step
-      "always() && 1 == '1'",
-      'always() && null == 0',
-      'always() && false == 0',
-      "always() && '' == 0",
-      "always() && fromJSON('true') == 1",
-      "always() && contains(fromJSON('[1]'), '1')",
-      "always() && format('{{0}}', 'x') == '{0}'",
-      "always() && format('{0}}}', 'x') == 'x}'",
-      "always() && 'a' < 'b'",
-      "always() && 'B' > 'a'",
-      "always() && 'abc' >= 'ABC'",
-      "always() && fromJSON('bad json')",
     ]) {
       expect({ condition, problems: mutate((_, steps) => (steps[3].if = condition)) }).toEqual({
         condition,
         problems: ['n) step 4 of job test runs after a failure'],
       });
     }
-    // conditions that are false after the failed check stay allowed: no status function (GitHub prefixes success() &&),
-    // plain success(), success() combined by &&, cancelled(), and status functions combined with false
+    // allowed: no status function (GitHub prefixes success() &&), exactly success() or cancelled() in any letter case,
+    // and a top-level conjunction that starts with success() &&
     for (const condition of [
       "github.event_name == 'push'",
       'true',
       true,
+      "'always()'",
       'success()',
       'SUCCESS()',
-      "success() && github.event_name == 'push'",
+      '${{ success() }}',
+      'success ( )',
       'cancelled()',
-      'always() && false',
-      "failure() && 'a' == 'b'",
-      '!always()',
+      'Cancelled()',
+      "success() && github.event_name == 'push'",
+      "success() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')",
+      "Success() && github.ref == 'refs/heads/main' && always()",
+      "${{ success() && contains('a||b', 'b') }}",
     ]) {
       expect({ condition, problems: mutate((_, steps) => (steps[3].if = condition)) }).toEqual({
         condition,
@@ -1018,8 +1032,8 @@ describe('CI start rule', () => {
     expect(prose).toContain('deciding on the `permission` field of the answer');
     // no later step after the failed head check
     expect(prose).toContain(
-      "test reads every later step's `if:` as after a failed first step (`success()` false, `failure()` true, " +
-        '`always()` true, `cancelled()` false, in any letter case, every other value unknown)',
+      'with a status function only exactly `success()`, exactly `cancelled()`, or a top-level conjunction that starts ' +
+        'with `success() &&` (also `success() && (...)`) is allowed. Everything else is refused',
     );
     // the platform App: exactly its one current login, no other bot, no retired login
     expect(prose).toContain('`dfx-agent[bot]` with `user.type` `Bot`, its only current login');
