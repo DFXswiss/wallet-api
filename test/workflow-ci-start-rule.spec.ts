@@ -1443,8 +1443,20 @@ describe('CI start rule', () => {
       'A newer commit that leaves a release pull request conflicted starts no `pull_request` run, so the older run ends ' +
         'by itself within its time limits; its check runs stay on the old head.',
     );
-    expect(prose).toContain('Skip-CI markers');
-    expect(prose).toContain('must not be used');
+    expect(prose).toContain(
+      'Skip instructions must not be used: the markers `[skip ci]`, `[ci skip]`, `[no ci]`, `[skip actions]` and ' +
+        '`[actions skip]` in a commit message, and the commit trailer `skip-checks: true` or `skip-checks:true`',
+    );
+    expect(prose).toContain(
+      'A skip instruction in a push skips the cancellers of that push, and the run of the older commit goes on. One in ' +
+        'the HEAD commit of a pull request also skips its `pull_request` runs, the close canceller included, so closing ' +
+        'such a pull request cancels nothing.',
+    );
+    expect(prose).toContain(
+      'A branch created before this rule carries no cancellers and the old group names until `develop` is merged into ' +
+        'it once. Until then a newer commit or the close of its pull request cancels no run started by hand on that ' +
+        'branch (the gate dispatches nothing for it).',
+    );
     expect(prose).toContain('GitHub compares concurrency group names without letter case');
     expect(prose).toContain('no branch may be a case variant of `develop`, `staging` or `main`');
     expect(prose).toContain('keyed by its number, `release-pr:<number>`, with a `:` separator');
