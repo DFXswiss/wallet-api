@@ -421,6 +421,10 @@ export function laterStepConditionAllowed(condition: unknown): boolean {
   let text = String(condition).trim();
   const wrapped = /^\$\{\{([\s\S]*)\}\}$/.exec(text);
   if (wrapped && !wrapped[1].includes('${{')) text = wrapped[1].trim();
+  // GitHub's template reader splits any further `${{` of the raw value into a format(...) of its parts, also inside
+  // quotes, and drops the implicit success() &&: `success() && '${{ always() }}'` runs after a failure. So a condition
+  // that still holds `${{` or `}}` anywhere is refused.
+  if (text.includes('${{') || text.includes('}}')) return false;
   let tokens: Token[];
   try {
     tokens = tokenize(text).filter((token) => token.kind !== 'eof');

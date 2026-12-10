@@ -847,6 +847,15 @@ describe('CI start rule', () => {
       "always() && hashFiles('package.json') != ''",
       '!(success())',
       'always() &&',
+      // a `${{` or `}}` left after removing one outer wrapper: GitHub splits it into format(...) and runs the step
+      "success() && '${{ always() }}'",
+      "success() && '${{ success() }}'",
+      "success() && github.ref != '${{ always() }}'",
+      "success() && 'x${{ failure() }}y'",
+      "${{ success() && '${{ always() }}' }}",
+      "github.ref == '${{ github.ref }}'",
+      "success() && 'a}}b'",
+      "success() && contains(github.ref, '${{')",
     ]) {
       expect({ condition, problems: mutate((_, steps) => (steps[3].if = condition)) }).toEqual({
         condition,
@@ -1034,6 +1043,11 @@ describe('CI start rule', () => {
     expect(prose).toContain(
       'with a status function only exactly `success()`, exactly `cancelled()`, or a top-level conjunction that starts ' +
         'with `success() &&` (also `success() && (...)`) is allowed. Everything else is refused',
+    );
+    // an inner `${{` or `}}` is refused
+    expect(prose).toContain(
+      'A condition that still holds `${{` or `}}` after removing one outer `${{ }}` around the whole value is refused in ' +
+        'every case, also inside quotes',
     );
     // the platform App: exactly its one current login, no other bot, no retired login
     expect(prose).toContain('`dfx-agent[bot]` with `user.type` `Bot`, its only current login');

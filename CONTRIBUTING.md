@@ -340,7 +340,10 @@ removed, function names in any letter case), a condition without a status functi
 as `success() && ...`; with a status function only exactly `success()`, exactly `cancelled()`, or a top-level
 conjunction that starts with `success() &&` (also `success() && (...)`) is allowed. Everything else is refused, such as
 `always()`, `Always()`, `failure()`, `!success()`, `always() == 1` or `always() && 1 == '1'`, unless the step is an
-exactly pinned cleanup step; no light job has one. GitHub runs `issue_comment` workflows only from the
+exactly pinned cleanup step; no light job has one. A condition that still holds `${{` or `}}` after removing one outer
+`${{ }}` around the whole value is refused in every case, also inside quotes: GitHub splits such a value into a
+`format(...)` of its parts and drops the implicit `success() &&`, so `success() && '${{ always() }}'` would run after
+the failed check. GitHub runs `issue_comment` workflows only from the
 default branch (`develop`), so a change of the gate takes effect once it is merged into `develop`. The gate has no
 concurrency group: a comment run whose job is skipped must never replace or cancel a real gate run in a shared group,
 and two real runs for the same head only dispatch the light checks twice (the second cancels the first).
