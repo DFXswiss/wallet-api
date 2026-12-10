@@ -496,7 +496,41 @@ describe('release workflows', () => {
     expect(status).toContain('"Release PR from the bot"');
     expect(status).toContain('compare/main...${sha}');
     expect(status).toContain('compare/develop...${sha}');
-    expect(status).not.toMatch(/actions\/checkout/);
+    // The only checkout is the default branch (no ref, so never a ref of a pull request), without credentials.
+    const [statusJob] = jobsOf(status);
+    const checkouts = (statusJob.body.steps as Mapping[]).filter((step) =>
+      String(step.uses ?? '').startsWith('actions/checkout@'),
+    );
+    expect(checkouts).toHaveLength(1);
+    expect(checkouts[0].with).toEqual({ 'fetch-depth': 0, 'persist-credentials': false });
+    expect(status.match(/actions\/checkout@/g)).toHaveLength(1);
+  });
+
+  // Two merge bases between a release head and its base make GitHub report a false conflict (DFXswiss/app#1854):
+  // the status and the release automation both run scripts/release-ancestry.sh and fail when it fails.
+  it('runs the release ancestry check in the status and before a release pull request', () => {
+    const status = readWorkflow('release-pr-status.yml');
+    expect(parseWorkflow(status).permissions).toEqual({
+      contents: 'read',
+      'pull-requests': 'read',
+      statuses: 'write',
+    });
+    expect(status).toContain(
+      'bash scripts/release-ancestry.sh "${base}" "origin/${base}" "${sha}" </dev/null || ancestry=failure',
+    );
+    expect(status).toContain('source_state[${sha}]=failure');
+    const [job] = jobsOf(readWorkflow('auto-release-pr.yaml'));
+    const create = (job.body.steps as Mapping[]).find((step) => step.name === 'Create draft release PRs when needed');
+    const run = create?.run as string;
+    const check = run.indexOf(
+      'if ! bash scripts/release-ancestry.sh "${base}" "origin/${base}" "origin/${head}"; then',
+    );
+    expect(check).toBeGreaterThan(-1);
+    // before the open release pull request is skipped and before a new one is created
+    expect(check).toBeLessThan(run.indexOf('is already open; skipping.'));
+    expect(check).toBeLessThan(run.indexOf('gh pr create'));
+    expect(run).toContain('failed="${failed} ${head}->${base}"');
+    expect(run.slice(run.lastIndexOf('done'))).toContain('exit 1');
     for (const removed of ['staging-from-main.yml', 'main-from-develop.yml', 'main-pr-status.yml']) {
       expect(workflowFiles()).not.toContain(removed);
     }
