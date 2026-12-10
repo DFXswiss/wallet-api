@@ -789,7 +789,7 @@ export function workflowHash(workflow: unknown): string {
 // The stable control workflows, pinned as whole files: any change of their content (a trigger, a permission, a
 // condition, a line of a script) fails here and is made on purpose, with a new hash, in the same reviewed change.
 export const STABLE_CONTROL_HASHES: Record<string, string> = {
-  'ci-after-review-1.yml': '7e794bb5f6191c2a4a05ca522152c70c278527d9982a22dd97a69a56535bcb9f',
+  'ci-after-review-1.yml': 'c9cb517af1637c38d9978f8e70718ca4d2595986fc8ebf4838447a4d6b892280',
   'cancel-light-wallet-api-ci.yml': 'd7e2f8b92482c1deb6394fa2975e4908313b87c81473eee40d3ac6945c31e515',
   'cancel-heavy-wallet-api-heavy.yml': '1bd9a4c99d0e779e6af4a156c1a4fea2ced20a19d63dd5cdd48bd43a4b51a5f0',
   'a38-guard.yml': '9cf3b6ec3d5cbf2c3759fbc136add42ea9141b2936c10d0332da64a4149032e7',
@@ -799,7 +799,7 @@ export const STABLE_CONTROL_HASHES: Record<string, string> = {
   'release-pr-status.yml': '633bc0a735904f021d7d923fe700d003074d03be7aabb4bef7f22bef925d09ac',
 };
 // The gate's script alone, pinned exactly (also covered by the hash of its file).
-export const GATE_SCRIPT_SHA256 = '16160a39bbd2442b5917ca7c3003b68a240ee17940eca35cd6d8721f1804b27c';
+export const GATE_SCRIPT_SHA256 = '7c8c92402ba28f53153423b9b90bf5ba55636fd2ba48db92a9377705de104353';
 
 const lightWorkflow = (): Mapping => ({
   on: {
@@ -1446,7 +1446,7 @@ describe('CI start rule', () => {
     expect(prose).toContain('keyed by its number, `release-pr:<number>`, with a `:` separator');
     // the gate's base and the head check of a pull_request run
     expect(prose).toContain('that its base is exactly `develop`');
-    expect(prose).toContain('that its head branch is none of `develop`, `staging` and `main`');
+    expect(prose).toContain('that its head branch is none of `develop`, `staging` and `main` in any letter case');
     // the limits for changes to workflow files
     expect(prose).toContain(
       "A pull request's own changes to workflow files take effect before Review 1: a commit that adds or changes a " +
@@ -2981,31 +2981,44 @@ describeScript('CI start rule: the gate script', () => {
     expect({ status: result.status, dispatched: result.dispatched }).toEqual({ status: 0, dispatched: [] });
   });
 
-  it('starts nothing for a long-lived head, and its tests catch a script without that check', () => {
-    const check = 'case "${head_ref}" in\n  develop|staging|main)';
+  it('starts nothing for a long-lived head in any letter case, and its tests catch a script without that check', () => {
+    const check = 'case "${head_ref,,}" in\n  develop|staging|main)';
     expect(script).toContain(check);
+    const withHead = (ref: string): Case => ({ pr: pr({ head: { sha: head, ref, repo: { full_name: REPO } } }) });
+    const dispatchOf = (ref: string) => `wallet-api-ci.yml --repo ${REPO} --ref ${ref} -f pr=12 -f head=${head}`;
     for (const ref of ['develop', 'staging', 'main']) {
-      const c: Case = { pr: pr({ head: { sha: head, ref, repo: { full_name: REPO } } }) };
-      const real = run(c);
+      const real = run(withHead(ref));
       expect({ ref, status: real.status, dispatched: real.dispatched }).toEqual({ ref, status: 0, dispatched: [] });
       expect(real.output).toContain(`has the long-lived head ${ref}`);
       for (const mutated of [
-        script.replace(check, 'case "${head_ref}" in\n  no-such-branch)'),
+        script.replace(check, 'case "${head_ref,,}" in\n  no-such-branch)'),
         // the check without this one branch
         script.replace(
           check,
-          `case "\${head_ref}" in\n  ${LONG_LIVED_BRANCHES.filter((branch) => branch !== ref).join('|')})`,
+          `case "\${head_ref,,}" in\n  ${LONG_LIVED_BRANCHES.filter((branch) => branch !== ref).join('|')})`,
         ),
       ]) {
         expect(mutated).not.toBe(script);
-        expect(run(c, mutated).dispatched).toEqual([
-          `wallet-api-ci.yml --repo ${REPO} --ref ${ref} -f pr=12 -f head=${head}`,
-        ]);
+        expect(run(withHead(ref), mutated).dispatched).toEqual([dispatchOf(ref)]);
       }
     }
-    // a branch that only starts with a long-lived name is no long-lived head
-    const similar = run({ pr: pr({ head: { sha: head, ref: 'develop-fix', repo: { full_name: REPO } } }) });
-    expect(similar.dispatched).toEqual([`wallet-api-ci.yml --repo ${REPO} --ref develop-fix -f pr=12 -f head=${head}`]);
+    // a case variant: its dispatch run would join the push group of the long-lived branch (group names have no case)
+    const caseSensitive = script.replace(check, 'case "${head_ref}" in\n  develop|staging|main)');
+    expect(caseSensitive).not.toBe(script);
+    for (const ref of ['Develop', 'STAGING', 'Main', 'DeVeLoP', 'sTaGiNg', 'MAIN']) {
+      const real = run(withHead(ref));
+      expect({ ref, status: real.status, dispatched: real.dispatched }).toEqual({ ref, status: 0, dispatched: [] });
+      expect(real.output).toContain(`has the long-lived head ${ref}`);
+      // the mutation restoring the case-sensitive match dispatches it
+      expect({ ref, dispatched: run(withHead(ref), caseSensitive).dispatched }).toEqual({
+        ref,
+        dispatched: [dispatchOf(ref)],
+      });
+    }
+    // a branch that only contains a long-lived name is no long-lived head
+    for (const ref of ['develop-fix', 'develop-feature', 'Develop-Feature', 'feature/main', 'staging2', 'mainline']) {
+      expect({ ref, dispatched: run(withHead(ref)).dispatched }).toEqual({ ref, dispatched: [dispatchOf(ref)] });
+    }
   });
 
   it('fails for a pull request number that is none', () => {
