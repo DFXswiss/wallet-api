@@ -9,9 +9,11 @@
 #   any reviewer: a platform review session (`Review session <ID>`) or a local review run (the model it names), every
 #   Review 1 comment the A38 guard counts; whose JSON block names the current head (`"head"`) with `"defects": 0`, and
 #   whose lanes, when the block lists them, are exactly the first run (`conformity-a` with `logic-a`);
-# - the pull request is open, its head branch is in this repository (a fork's branch cannot be dispatched), and a draft
-#   carries the label `ci` (any letter case).
-# Then it dispatches every light workflow for the head branch with the inputs pr and head; a light job fails in its
+# - the pull request is open, its head branch is in this repository (a fork's branch cannot be dispatched), its base is
+#   develop (exactly), and a draft carries the label `ci` (any letter case).
+# Then it reads every light workflow at the head SHA and dispatches it for the head branch with the inputs pr and head
+# only when it declares both; otherwise (a branch older than the rule) it dispatches nothing and names the remedy: take
+# develop into the branch once, then Review 1 for the new head. A light job fails in its
 # first step when that head is no longer the head of the branch. The job condition already requires the marker, a first-run title, the
 # text `"defects":0` and an author association or platform App of the list above (the write permission is checked in
 # the job); every other comment skips the job, which takes no runner. Such a run is part
@@ -23,7 +25,11 @@
 # It checks out nothing and runs no code of the pull request; it reads the pull request and the comment through the API.
 # GitHub runs issue_comment workflows only from the default branch (develop): a change here takes effect once it is
 # merged into develop.
-# test/workflow-ci-start-rule.spec.ts pins the job condition and runs the script below against recorded answers.
+# The dispatched light workflow runs from the head branch (the ref named in the dispatch).
+# No concurrency group (a skipped comment run must never replace a real one), minimal permissions, and no expression in
+# the script: every value of the event reaches it through env.
+# test/workflow-ci-start-rule.spec.ts pins this whole file by its normalised content hash, pins the job condition and
+# runs the script below against recorded answers through a stand-in gh.
 
 name: ci after review 1
 
@@ -69,6 +75,7 @@ jobs:
           head_sha=$(jq -r '.head.sha' <<< "${pr_json}")
           head_ref=$(jq -r '.head.ref' <<< "${pr_json}")
           head_repo=$(jq -r '.head.repo.full_name // ""' <<< "${pr_json}")
+          base_ref=$(jq -r '.base.ref // ""' <<< "${pr_json}")
           draft=$(jq -r '.draft' <<< "${pr_json}")
           has_ci=$(jq -r '[.labels[]?.name | ascii_downcase] | any(. == "ci")' <<< "${pr_json}")
           if [ "${state}" != "open" ]; then
@@ -81,6 +88,11 @@ jobs:
           fi
           if [ "${head_repo}" != "${REPO}" ]; then
             echo "::notice::#${PR} comes from ${head_repo:-a deleted repository}; a fork's branch cannot be dispatched, a person starts its CI (CONTRIBUTING.md, \"CI start rule\")."
+            exit 0
+          fi
+          # Only pull requests into develop: a release pull request runs its own light checks, any other base gets none.
+          if [ "${base_ref}" != "develop" ]; then
+            echo "::notice::#${PR} targets ${base_ref:-no branch}, not develop; the gate starts nothing for it (CONTRIBUTING.md, \"CI start rule\")."
             exit 0
           fi
           if [ "${draft}" = "true" ] && [ "${has_ci}" != "true" ]; then
@@ -142,15 +154,14 @@ jobs:
             exit 0
           fi
           echo "Review 1 for ${head_sha} by ${allowed} (write access)."
-          # The light workflow as the head commit has it (read as data, never run): a branch created before the CI start
-          # rule carries the old one, whose workflow_dispatch has no inputs (GitHub would refuse pr and head with HTTP
-          # 422) and which runs its jobs on every workflow_dispatch. So: inputs pr and head declared -> dispatch with
-          # them; workflow_dispatch without them -> dispatch without inputs and a notice; no workflow_dispatch or no
-          # file at the head -> skip with a notice. Any other error fails the run.
+          # The light workflow as the head commit has it (read as data, never run). Only a workflow whose
+          # workflow_dispatch declares the inputs pr and head carries the head check, so only such a one is dispatched.
+          # A branch created before the CI start rule carries the old one (no inputs, no head check): it is skipped with
+          # the remedy, as is a workflow without workflow_dispatch or no file at the head. Any other error fails the run.
           for workflow in ${LIGHT_WORKFLOWS}; do
             if ! definition=$(gh api -H "Accept: application/vnd.github.raw" "repos/${REPO}/contents/.github/workflows/${workflow}?ref=${head_sha}" 2>&1); then
               if [[ "${definition}" == *"HTTP 404"* ]]; then
-                echo "::notice::${workflow} does not exist at ${head_sha}; nothing to dispatch."
+                echo "::notice::${workflow} does not exist at ${head_sha}; nothing dispatched. Take develop into the branch once, then post Review 1 for the new head."
                 continue
               fi
               echo "${definition}" >&2
@@ -158,23 +169,13 @@ jobs:
             fi
             mode=$(yq -o=json '.' <<< "${definition}" | jq -r '
               (.on // .true // null) as $on
-              | ($on | if type == "string" then . == "workflow_dispatch"
-                  elif type == "array" then any(.[]; . == "workflow_dispatch")
-                  elif type == "object" then has("workflow_dispatch") else false end) as $dispatch
-              | ($on | type == "object" and ((.workflow_dispatch // {}) | type == "object")
-                  and ((.workflow_dispatch.inputs // {}) | has("pr") and has("head"))) as $inputs
-              | if $dispatch and $inputs then "inputs" elif $dispatch then "plain" else "none" end')
-            echo "Dispatching ${workflow} for #${PR} at ${head_ref} ${head_sha} (${mode})."
-            case "${mode}" in
-              inputs)
-                gh workflow run "${workflow}" --repo "${REPO}" --ref "${head_ref}" -f pr="${PR}" -f head="${head_sha}"
-                ;;
-              plain)
-                echo "::notice::${workflow} at ${head_sha} declares no inputs pr and head (a branch older than the CI start rule); dispatching it without inputs."
-                gh workflow run "${workflow}" --repo "${REPO}" --ref "${head_ref}"
-                ;;
-              *)
-                echo "::notice::${workflow} at ${head_sha} has no workflow_dispatch; nothing to dispatch, a person starts its CI."
-                ;;
-            esac
+              | ($on | type == "object" and ((.workflow_dispatch // null) | type == "object")
+                  and ((.workflow_dispatch.inputs // null) | type == "object" and has("pr") and has("head"))) as $inputs
+              | if $inputs then "inputs" else "none" end')
+            if [ "${mode}" != "inputs" ]; then
+              echo "::notice::${workflow} at ${head_sha} declares no inputs pr and head (a branch older than the CI start rule); nothing dispatched. Take develop into the branch once, then post Review 1 for the new head."
+              continue
+            fi
+            echo "Dispatching ${workflow} for #${PR} at ${head_ref} ${head_sha}."
+            gh workflow run "${workflow}" --repo "${REPO}" --ref "${head_ref}" -f pr="${PR}" -f head="${head_sha}"
           done

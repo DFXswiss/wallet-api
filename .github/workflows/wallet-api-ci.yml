@@ -4,8 +4,10 @@
 # gate ci-after-review-1.yml dispatches it once a Review 1 comment names the current head (workflow_dispatch with the
 # inputs pr and head). A commit pushed between the gate's check and the dispatch makes every job of the dispatched run
 # fail in its first step, before any checkout: a skipped required check would count as passed, so the race fails
-# closed (it costs a few seconds of a runner, only then). That step has exactly the keys name, env and run, and no job
-# here continues on error or sets defaults (a shell or continue-on-error would let it pass). The only pull requests with
+# closed (it costs a few seconds of a runner, only then). On a pull request the same step checks the release pair and
+# the head repository by exact names (the job condition compares them without case). That step has exactly the keys
+# name, env and run, and no job here continues on error, sets defaults, a container, services or needs; job env,
+# runs-on and actions are pinned by the test. The only pull requests with
 # a run of their own are
 # the release pull requests of auto-release-pr.yaml (develop -> staging, staging -> main, head in this repository,
 # opened by github-actions[bot]), which get no review comments. Pushes to develop, staging and main run it as well.
@@ -56,16 +58,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch.
+      # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch, and a pull request
+      # that is no release pull request by exact (case-sensitive) names, which the job condition compares without case.
       - name: Check the dispatched head
         env:
           EVENT: ${{ github.event_name }}
           DISPATCHED_HEAD: ${{ inputs.head }}
           SHA: ${{ github.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
         run: |
           if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then
             echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
             exit 1
+          fi
+          if [ "${EVENT}" = "pull_request" ]; then
+            pair="${HEAD_REF} -> ${BASE_REF}"
+            if [ "${HEAD_REPO}" != "${REPO}" ] || { [ "${pair}" != "develop -> staging" ] && [ "${pair}" != "staging -> main" ]; }; then
+              echo "::error::Only a release pull request (develop -> staging or staging -> main, head in ${REPO}) runs here."
+              exit 1
+            fi
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,16 +98,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch.
+      # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch, and a pull request
+      # that is no release pull request by exact (case-sensitive) names, which the job condition compares without case.
       - name: Check the dispatched head
         env:
           EVENT: ${{ github.event_name }}
           DISPATCHED_HEAD: ${{ inputs.head }}
           SHA: ${{ github.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
         run: |
           if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then
             echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
             exit 1
+          fi
+          if [ "${EVENT}" = "pull_request" ]; then
+            pair="${HEAD_REF} -> ${BASE_REF}"
+            if [ "${HEAD_REPO}" != "${REPO}" ] || { [ "${pair}" != "develop -> staging" ] && [ "${pair}" != "staging -> main" ]; }; then
+              echo "::error::Only a release pull request (develop -> staging or staging -> main, head in ${REPO}) runs here."
+              exit 1
+            fi
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,16 +138,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch.
+      # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch, and a pull request
+      # that is no release pull request by exact (case-sensitive) names, which the job condition compares without case.
       - name: Check the dispatched head
         env:
           EVENT: ${{ github.event_name }}
           DISPATCHED_HEAD: ${{ inputs.head }}
           SHA: ${{ github.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
         run: |
           if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then
             echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
             exit 1
+          fi
+          if [ "${EVENT}" = "pull_request" ]; then
+            pair="${HEAD_REF} -> ${BASE_REF}"
+            if [ "${HEAD_REPO}" != "${REPO}" ] || { [ "${pair}" != "develop -> staging" ] && [ "${pair}" != "staging -> main" ]; }; then
+              echo "::error::Only a release pull request (develop -> staging or staging -> main, head in ${REPO}) runs here."
+              exit 1
+            fi
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -144,16 +182,28 @@ jobs:
       ENVIRONMENT: loc
       WALLET_SESSION_SECRET: wallet-api-ci-test-secret-32-characters
     steps:
-      # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch.
+      # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch, and a pull request
+      # that is no release pull request by exact (case-sensitive) names, which the job condition compares without case.
       - name: Check the dispatched head
         env:
           EVENT: ${{ github.event_name }}
           DISPATCHED_HEAD: ${{ inputs.head }}
           SHA: ${{ github.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
         run: |
           if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then
             echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
             exit 1
+          fi
+          if [ "${EVENT}" = "pull_request" ]; then
+            pair="${HEAD_REF} -> ${BASE_REF}"
+            if [ "${HEAD_REPO}" != "${REPO}" ] || { [ "${pair}" != "develop -> staging" ] && [ "${pair}" != "staging -> main" ]; }; then
+              echo "::error::Only a release pull request (develop -> staging or staging -> main, head in ${REPO}) runs here."
+              exit 1
+            fi
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

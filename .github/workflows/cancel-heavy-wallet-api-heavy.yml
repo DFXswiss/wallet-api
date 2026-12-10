@@ -1,28 +1,28 @@
 # Canceller of the CI start rule (CONTRIBUTING.md): a newer commit, or the close of the pull request, cancels a heavy
-# suite started by hand for a branch at once. Every push to a branch other than develop, staging and main, and every
-# closed pull request, starts a run of this workflow in the concurrency group of wallet-api-heavy.yml for that branch,
-# with cancel-in-progress. A closed pull request into staging or main, or one whose head is develop, staging or main, is
-# keyed `release-pr:<number>`, and a fork's pull request `fork:<number>`; both match no heavy group (no branch name can
-# hold the colon), so their close never cancels a heavy run of a long-lived branch or of a branch here. Any other closed
-# pull request is keyed by its head branch. Its only job is skipped by its condition and takes no runner. The job name is no
-# required check name.
-# test/workflow-ci-start-rule.spec.ts pins the group to the one of wallet-api-heavy.yml and the job to be skipped.
+# suite started by hand for a branch at once. Every push to any branch (develop, staging and main included: a heavy run
+# started by hand there is cancelled by their next commit as well), and every closed pull request, starts a run of this
+# workflow in the concurrency group of wallet-api-heavy.yml for that branch, with cancel-in-progress. It runs from the
+# commit of its event. A closed pull request is keyed by its head branch only when the gate could have dispatched for it
+# (head in this repository, base develop, head no long-lived branch); every other one is keyed `release-pr:<number>`,
+# which matches no heavy group (no branch name can hold the colon), so its close never cancels a heavy run of a
+# long-lived branch or of another branch. Its only job is skipped by its condition and takes no runner. The job name is
+# no required check name.
+# test/workflow-ci-start-rule.spec.ts pins this whole file by its normalised content hash, the group to the one of
+# wallet-api-heavy.yml and the job to be skipped.
 
 name: cancel heavy suites on push
 
 on:
   push:
-    branches-ignore:
-      - develop
-      - staging
-      - main
+    branches:
+      - '**'
   pull_request:
     types: [closed]
 
 permissions: {}
 
 concurrency:
-  group: heavy-wallet-api-heavy-${{ github.event_name != 'pull_request' && github.ref_name || ((contains(fromJSON('["staging","main"]'), github.base_ref) || contains(fromJSON('["develop","staging","main"]'), github.head_ref)) && format('release-pr:{0}', github.event.pull_request.number)) || (github.event.pull_request.head.repo.full_name != github.repository && format('fork:{0}', github.event.pull_request.number)) || github.head_ref }}
+  group: heavy-wallet-api-heavy-${{ github.event_name != 'pull_request' && github.ref_name || (github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'develop' && !contains(fromJSON('["develop","staging","main"]'), github.head_ref) && github.head_ref) || format('release-pr:{0}', github.event.pull_request.number) }}
   cancel-in-progress: true
 
 jobs:

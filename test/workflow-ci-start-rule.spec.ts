@@ -1,4 +1,5 @@
 import { spawnSync } from 'child_process';
+import { createHash } from 'crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, chmodSync, existsSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -23,6 +24,10 @@ import {
   PLATFORM_APPS,
   RETIRED_APP_LOGINS,
   laterStepConditionAllowed,
+  LIGHT_ACTIONS,
+  LIGHT_JOB_KEYS,
+  LIGHT_JOB_PINS,
+  rawConditionAllowed,
   RELEASE_PR_IF,
   RELEASE_STATUS_NAMES,
   REPO,
@@ -62,19 +67,26 @@ export const CONTROL: Record<string, string[]> = {
   'auto-release-pr.yaml': ['create-release-pr'],
   'ci-after-review-1.yml': ['gate'],
 };
-// Cancellers: one per light or heavy workflow; a push to a branch joins that workflow's group for the branch.
-export const CANCELLERS: Record<string, { target: string; job: string; group: string; targetGroup: string }> = {
+// Cancellers: one per light or heavy workflow; a push to a branch joins that workflow's group for the branch. The light
+// one on every branch but develop, staging and main (their push runs cancel each other in their own group), the heavy
+// one on every branch (a heavy run started by hand on a long-lived branch is cancelled by its next commit as well).
+export const CANCELLERS: Record<
+  string,
+  { target: string; job: string; group: string; targetGroup: string; push: Mapping }
+> = {
   'cancel-light-wallet-api-ci.yml': {
     target: 'wallet-api-ci.yml',
     job: 'cancel',
     group: LIGHT_CANCEL_GROUP,
     targetGroup: LIGHT_GROUP,
+    push: { 'branches-ignore': LONG_LIVED_BRANCHES },
   },
   'cancel-heavy-wallet-api-heavy.yml': {
     target: 'wallet-api-heavy.yml',
     job: 'cancel',
     group: HEAVY_CANCEL_GROUP,
     targetGroup: HEAVY_GROUP,
+    push: { branches: ['**'] },
   },
 };
 // Deploy workflows: they keep their non-cancelling serialization.
@@ -145,15 +157,13 @@ export const PR_JOB_IF: Record<string, Record<string, string>> = {
   'a38-guard.yml': { guard: GUARD_JOB_IF },
   'release-pr-status.yml': { status: STATUS_JOB_IF },
 };
-// The lines of the gate that start a workflow, in this order, and the workflows they may start: the light ones only.
-// The dispatch with the inputs pr and head, and the dispatch without inputs for an old light workflow (a branch older
-// than the CI start rule, whose workflow file at the head declares no inputs).
+// The one line of the gate that starts a workflow, and the workflows it may start: the light ones only, always with the
+// inputs pr and head (a light workflow at the head that declares no such inputs is skipped, never dispatched).
 export const GATE_DISPATCH =
   'gh workflow run "${workflow}" --repo "${REPO}" --ref "${head_ref}" -f pr="${PR}" -f head="${head_sha}"';
-export const GATE_DISPATCH_LINES = [
-  GATE_DISPATCH,
-  'gh workflow run "${workflow}" --repo "${REPO}" --ref "${head_ref}"',
-];
+export const GATE_DISPATCH_LINES = [GATE_DISPATCH];
+// The remedy the gate names for a branch whose light workflow at the head declares no inputs pr and head.
+export const GATE_REMEDY = 'Take develop into the branch once, then post Review 1 for the new head.';
 // How the gate reads the light workflow at the head: raw, as data.
 export const GATE_READ =
   'if ! definition=$(gh api -H "Accept: application/vnd.github.raw" ' +
@@ -523,7 +533,17 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
       const pinned = PR_JOB_IF[file]?.[id];
       if (pinned === undefined || normalize(job.if) !== normalize(pinned)) {
         problems.push(`j) job ${id} can take a runner on ${prEvents.join(', ')} before Review 1`);
+      } else if (!rawConditionAllowed(job.if)) {
+        // the normalised text matches, but GitHub would read the raw value as a format(...) string, always true
+        problems.push(`j) job ${id} condition is no single expression`);
       }
+    }
+  }
+  // the raw value of every pinned job condition, also of a workflow without a pull request event (the light workflow
+  // on push and dispatch)
+  for (const [id, job] of jobs) {
+    if (prEvents.length === 0 && PR_JOB_IF[file]?.[id] !== undefined && !rawConditionAllowed(job.if)) {
+      problems.push(`j) job ${id} condition is no single expression`);
     }
   }
 
@@ -533,13 +553,8 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
     if (!sameList([...names].sort(), ['pull_request', 'push'])) {
       problems.push('k) canceller starts on something else than push and a closed pull request');
     }
-    const push = triggers.push;
-    if (
-      !isMapping(push) ||
-      !sameList(Object.keys(push), ['branches-ignore']) ||
-      !sameList(push['branches-ignore'], LONG_LIVED_BRANCHES)
-    ) {
-      problems.push(`k) canceller push does not ignore exactly ${LONG_LIVED_BRANCHES.join(', ')}`);
+    if (JSON.stringify(canonical(triggers.push)) !== JSON.stringify(canonical(canceller.push))) {
+      problems.push(`k) canceller push is not exactly ${JSON.stringify(canceller.push)}`);
     }
     const concurrency = workflow.concurrency;
     if (
@@ -609,6 +624,8 @@ export function headCheckProblems(file: string, workflow: Mapping): string[] {
   if (!(file in LIGHT)) return [];
   const problems: string[] = [];
   if ('defaults' in workflow) problems.push('n) the light workflow sets defaults');
+  // a workflow env (BASH_ENV, PATH, ...) would reach the head check as well
+  if ('env' in workflow) problems.push('n) the light workflow sets env');
   for (const [id, job] of jobsOf(workflow)) {
     if (!LIGHT[file].includes(id)) continue;
     const [first] = stepsOf(job);
@@ -621,6 +638,22 @@ export function headCheckProblems(file: string, workflow: Mapping): string[] {
     if (!same) problems.push(`n) job ${id} does not start with the head check`);
     if ('continue-on-error' in job) problems.push(`n) job ${id} continues on error`);
     if ('defaults' in job) problems.push(`n) job ${id} sets defaults`);
+    // the pinned shape: only the allowed keys (no needs, container, services, strategy, ...), runs-on, env and actions
+    for (const key of Object.keys(job)) {
+      if (!LIGHT_JOB_KEYS.includes(key) && key !== 'continue-on-error' && key !== 'defaults') {
+        problems.push(`n) job ${id} has the key ${key}`);
+      }
+    }
+    const pin = LIGHT_JOB_PINS[id];
+    if (pin === undefined || job['runs-on'] !== pin['runs-on']) problems.push(`n) job ${id} runs-on is not pinned`);
+    if (pin === undefined || JSON.stringify(job.env) !== JSON.stringify(pin.env)) {
+      problems.push(`n) job ${id} env is not exactly as pinned`);
+    }
+    const uses = stepsOf(job)
+      .filter((step) => step.uses !== undefined)
+      .map((step) => String(step.uses))
+      .sort();
+    if (!sameList(uses, [...LIGHT_ACTIONS].sort())) problems.push(`n) job ${id} uses other actions than pinned`);
     // no later step runs after the failed check: no status function that runs a step after a failure or a cancel
     // (no light job has a cleanup step that would need one)
     stepsOf(job)
@@ -675,7 +708,7 @@ export const TRIGGER_PINS: Record<string, Mapping> = {
     workflow_dispatch: { inputs: { pr: { required: true, type: 'string' } } },
   },
   'cancel-light-wallet-api-ci.yml': { push: { 'branches-ignore': LONG_LIVED }, pull_request: { types: ['closed'] } },
-  'cancel-heavy-wallet-api-heavy.yml': { push: { 'branches-ignore': LONG_LIVED }, pull_request: { types: ['closed'] } },
+  'cancel-heavy-wallet-api-heavy.yml': { push: { branches: ['**'] }, pull_request: { types: ['closed'] } },
   'wallet-api-heavy.yml': { workflow_dispatch: null },
   'a38-pr-event.yml': {
     pull_request: { ...PR_BASES, types: ['opened', 'reopened', 'synchronize', 'edited', 'ready_for_review'] },
@@ -711,6 +744,39 @@ export const TRIGGER_PINS: Record<string, Mapping> = {
   'wallet-api-stg.yml': { push: { branches: ['staging'] }, workflow_dispatch: null },
   'wallet-api-prd.yml': { push: { branches: ['main'] }, workflow_dispatch: null },
 };
+
+/** A value with the keys of every mapping sorted, so the hash depends on the content, not on comments or key order. */
+function sortedKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortedKeys);
+  if (!isMapping(value)) return value ?? null;
+  return Object.fromEntries(
+    Object.keys(value)
+      .sort()
+      .map((key) => [key, sortedKeys(value[key])]),
+  );
+}
+
+/** The normalised content hash of a workflow: SHA-256 of its parsed content with sorted keys (comments are ignored). */
+export function workflowHash(workflow: unknown): string {
+  return createHash('sha256')
+    .update(JSON.stringify(sortedKeys(workflow)))
+    .digest('hex');
+}
+
+// The stable control workflows, pinned as whole files: any change of their content (a trigger, a permission, a
+// condition, a line of a script) fails here and is made on purpose, with a new hash, in the same reviewed change.
+export const STABLE_CONTROL_HASHES: Record<string, string> = {
+  'ci-after-review-1.yml': '418210c5ce1380e650adee83ca1d7355c359d011d2b40bb019ffe3a1fbe6f4d5',
+  'cancel-light-wallet-api-ci.yml': 'd7e2f8b92482c1deb6394fa2975e4908313b87c81473eee40d3ac6945c31e515',
+  'cancel-heavy-wallet-api-heavy.yml': '1bd9a4c99d0e779e6af4a156c1a4fea2ced20a19d63dd5cdd48bd43a4b51a5f0',
+  'a38-guard.yml': 'b31c32453f62e605de2c7cae7b65a632a4c01638459ce09cedb20a636ee91407',
+  'a38-pr-event.yml': 'ea709cb4c6843219c4c6de2146dd8207bfe27609923839635d01a90b884f2e08',
+  'release-source-branch.yml': 'c1682071850856b5dff89184fcf04b59b2caf07ddfcdc76fcd1cee5ec256a493',
+  'release-pr-author.yml': '6632f8c8694c8f5a0377f4b9d055f1d505a8080adeffaad75b6e852357517a2b',
+  'release-pr-status.yml': '633bc0a735904f021d7d923fe700d003074d03be7aabb4bef7f22bef925d09ac',
+};
+// The gate's script alone, pinned exactly (also covered by the hash of its file).
+export const GATE_SCRIPT_SHA256 = '1516d768e898810320bac27c902f67a2d7684254d98e91e45d814f797f269ecf';
 
 const lightWorkflow = (): Mapping => ({
   on: {
@@ -790,7 +856,6 @@ describe('CI start rule', () => {
       ['timeout-minutes', 0],
       ['working-directory', '/nonexistent'],
       ['if', 'false'],
-      ['uses', 'actions/checkout@v4'],
     ] as [string, unknown][]) {
       expect({ key, value, problems: mutate((_, steps) => (steps[0][key] = value)) }).toEqual({
         key,
@@ -798,6 +863,39 @@ describe('CI start rule', () => {
         problems: missing,
       });
     }
+    expect(mutate((_, steps) => (steps[0].uses = 'actions/checkout@v4'))).toEqual([
+      ...missing,
+      'n) job test uses other actions than pinned',
+    ]);
+    // the pinned shape of the job: keys, runs-on, env, actions
+    const shape: [string, (job: Mapping, steps: Mapping[]) => void, string[]][] = [
+      ['needs', (job) => (job.needs = ['lint']), ['n) job test has the key needs']],
+      ['container', (job) => (job.container = 'node:24'), ['n) job test has the key container']],
+      ['services', (job) => (job.services = { pg: { image: 'postgres:16' } }), ['n) job test has the key services']],
+      ['strategy', (job) => (job.strategy = { matrix: { os: ['a'] } }), ['n) job test has the key strategy']],
+      ['runs-on', (job) => (job['runs-on'] = 'ubuntu-24.04'), ['n) job test runs-on is not pinned']],
+      ['BASH_ENV', (job) => ((job.env as Mapping).BASH_ENV = '/tmp/x'), ['n) job test env is not exactly as pinned']],
+      ['env removed', (job) => delete job.env, ['n) job test env is not exactly as pinned']],
+      [
+        'another checkout',
+        (_, steps) => (steps[1].uses = 'actions/checkout@v4'),
+        ['n) job test uses other actions than pinned'],
+      ],
+      [
+        'one more action',
+        (_, steps) => steps.push({ uses: 'some/action@0000000000000000000000000000000000000000' }),
+        ['n) job test uses other actions than pinned'],
+      ],
+    ];
+    for (const [why, change, problems] of shape) {
+      expect({ why, problems: mutate(change) }).toEqual({ why, problems });
+    }
+    const workflowEnv = readWorkflow('wallet-api-ci.yml');
+    workflowEnv.env = { BASH_ENV: '/tmp/x' };
+    expect(headCheckProblems('wallet-api-ci.yml', workflowEnv)).toEqual(['n) the light workflow sets env']);
+    const lintEnv = readWorkflow('wallet-api-ci.yml');
+    (lintEnv.jobs as Record<string, Mapping>).lint.env = { PATH: '/tmp' };
+    expect(headCheckProblems('wallet-api-ci.yml', lintEnv)).toEqual(['n) job lint env is not exactly as pinned']);
     // an env that makes the comparison always equal or never a dispatch
     expect(mutate((_, steps) => ((steps[0].env as Mapping).DISPATCHED_HEAD = '${{ github.sha }}'))).toEqual(missing);
     expect(mutate((_, steps) => ((steps[0].env as Mapping).EVENT = 'push'))).toEqual(missing);
@@ -919,8 +1017,75 @@ describe('CI start rule', () => {
     expect(moved.stdout).toContain("::error::The branch moved after the gate's check; post Review 1 for the new head.");
     expect(check({ EVENT: 'workflow_dispatch', DISPATCHED_HEAD: '', SHA: sha }).status).toBe(1);
     expect(check({ EVENT: 'workflow_dispatch', DISPATCHED_HEAD: sha, SHA: sha }).status).toBe(0);
-    for (const event of ['push', 'pull_request'])
-      expect(check({ EVENT: event, DISPATCHED_HEAD: '', SHA: sha }).status).toBe(0);
+    expect(check({ EVENT: 'push', DISPATCHED_HEAD: '', SHA: sha }).status).toBe(0);
+    // a pull_request run: only the release pairs with the head in this repository, by exact names
+    const pr = (headRef: string, baseRef: string, headRepo = REPO) =>
+      check({ EVENT: 'pull_request', SHA: sha, HEAD_REF: headRef, BASE_REF: baseRef, HEAD_REPO: headRepo, REPO });
+    expect(pr('develop', 'staging').status).toBe(0);
+    expect(pr('staging', 'main').status).toBe(0);
+    for (const [headRef, baseRef, headRepo] of [
+      ['Develop', 'staging', REPO],
+      ['develop', 'Staging', REPO],
+      ['STAGING', 'main', REPO],
+      ['staging', 'Main', REPO],
+      ['develop', 'main', REPO],
+      ['feature', 'staging', REPO],
+      ['develop', 'staging', 'someone/wallet-api'],
+      ['develop', 'staging', REPO.toLowerCase()],
+      ['develop', 'staging', ''],
+      ['', '', REPO],
+    ]) {
+      const result = pr(headRef, baseRef, headRepo);
+      expect({ headRef, baseRef, headRepo, status: result.status }).toEqual({ headRef, baseRef, headRepo, status: 1 });
+      expect(result.stdout).toContain('::error::Only a release pull request');
+    }
+  });
+
+  it('n) the tests of the head check catch each weakening of it', () => {
+    const sha = 'a'.repeat(40);
+    const status = (run: string, env: Record<string, string>) =>
+      spawnSync('bash', ['-e', '-c', run], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', ...env } }).status;
+    const prEnv = (headRef: string, baseRef: string, headRepo = REPO) => ({
+      EVENT: 'pull_request',
+      SHA: sha,
+      HEAD_REF: headRef,
+      BASE_REF: baseRef,
+      HEAD_REPO: headRepo,
+      REPO,
+    });
+    const mutations: [string, string, string, Record<string, string>][] = [
+      ['no repository check', '[ "${HEAD_REPO}" != "${REPO}" ] || ', '', prEnv('develop', 'staging', 'x/y')],
+      [
+        'no pair check',
+        '{ [ "${pair}" != "develop -> staging" ] && [ "${pair}" != "staging -> main" ]; }',
+        'false',
+        prEnv('feature', 'staging'),
+      ],
+      [
+        'no pull_request branch',
+        'if [ "${EVENT}" = "pull_request" ]; then',
+        'if false; then',
+        prEnv('Develop', 'staging'),
+      ],
+      [
+        'a case-insensitive pair',
+        'pair="${HEAD_REF} -> ${BASE_REF}"',
+        'pair="$(echo "${HEAD_REF} -> ${BASE_REF}" | tr A-Z a-z)"',
+        prEnv('Develop', 'staging'),
+      ],
+      [
+        'no dispatch check',
+        '[ "${DISPATCHED_HEAD}" != "${SHA}" ]',
+        'false',
+        { EVENT: 'workflow_dispatch', DISPATCHED_HEAD: 'b'.repeat(40), SHA: sha },
+      ],
+    ];
+    for (const [why, original, replacement, env] of mutations) {
+      expect(HEAD_CHECK_STEP.run).toContain(original);
+      const real = status(HEAD_CHECK_STEP.run, env);
+      const mutated = status(HEAD_CHECK_STEP.run.replace(original, replacement), env);
+      expect({ why, real, mutated }).toEqual({ why, real: 1, mutated: 0 });
+    }
   });
 
   it('gives the gate no concurrency group', () => {
@@ -928,6 +1093,125 @@ describe('CI start rule', () => {
     const gate = readWorkflow(GATE_FILE);
     expect('concurrency' in gate).toBe(false);
     for (const [, job] of jobsOf(gate)) expect('concurrency' in job).toBe(false);
+  });
+
+  it('G) pins every stable control workflow as a whole file by its normalised content hash', () => {
+    for (const [file, hash] of Object.entries(STABLE_CONTROL_HASHES)) {
+      expect({ file, hash: workflowHash(readWorkflow(file)) }).toEqual({ file, hash });
+    }
+    const gateScript = String(stepsOf((readWorkflow(GATE_FILE).jobs as Record<string, Mapping>).gate)[0].run);
+    expect(createHash('sha256').update(gateScript).digest('hex')).toBe(GATE_SCRIPT_SHA256);
+    // comments and key order are no content
+    const text = readFileSync(join(workflowDir, GATE_FILE), 'utf8');
+    expect(workflowHash(parse(`# a new comment\n${text}`))).toBe(STABLE_CONTROL_HASHES[GATE_FILE]);
+    // every change of content is caught: one mutation per pinned file, and for the gate one per kind of change
+    const mutations: [string, (workflow: Mapping) => void][] = [
+      ['ci-after-review-1.yml', (w) => ((w.permissions as Mapping).contents = 'write')],
+      ['ci-after-review-1.yml', (w) => (w.concurrency = { group: 'gate', 'cancel-in-progress': false })],
+      [
+        'ci-after-review-1.yml',
+        (w) => {
+          const step = stepsOf((w.jobs as Record<string, Mapping>).gate)[0];
+          step.run = String(step.run).replace('"develop"', '"staging"');
+        },
+      ],
+      [
+        'ci-after-review-1.yml',
+        (w) => {
+          const step = stepsOf((w.jobs as Record<string, Mapping>).gate)[0];
+          step.run = `${String(step.run)}echo "\${{ github.event.comment.body }}"\n`;
+        },
+      ],
+      ['cancel-light-wallet-api-ci.yml', (w) => ((w.jobs as Record<string, Mapping>).cancel.if = true)],
+      ['cancel-heavy-wallet-api-heavy.yml', (w) => (w.permissions = { actions: 'write' })],
+      ['a38-guard.yml', (w) => ((w.jobs as Record<string, Mapping>).guard['timeout-minutes'] = 60)],
+      ['a38-pr-event.yml', (w) => (w.permissions = { 'pull-requests': 'write' })],
+      ['release-source-branch.yml', (w) => ((w.on as Mapping).pull_request_target = null)],
+      ['release-pr-author.yml', (w) => (w.name = 'Release PR author 2')],
+      ['release-pr-status.yml', (w) => ((w.on as Mapping).schedule = [{ cron: '* * * * *' }])],
+    ];
+    for (const [file, change] of mutations) {
+      const workflow = readWorkflow(file);
+      change(workflow);
+      expect({ file, changed: workflowHash(workflow) !== STABLE_CONTROL_HASHES[file] }).toEqual({
+        file,
+        changed: true,
+      });
+    }
+    // every file of the list exists and is a control workflow or a canceller
+    for (const file of Object.keys(STABLE_CONTROL_HASHES)) expect(file in CONTROL || file in CANCELLERS).toBe(true);
+  });
+
+  it('F) the guard tests catch each weakening of its workflow_run condition', () => {
+    const mutations: [string, string, string, Parameters<typeof workflowRunContext>[0]][] = [
+      [
+        'no head repository check',
+        'github.event.workflow_run.head_repository.full_name == github.repository && ',
+        '',
+        { event: 'pull_request', conclusion: 'success', pr: 5, branch: 'develop', headRepo: 'someone/wallet-api' },
+      ],
+      [
+        'no release head check',
+        "(github.event.workflow_run.head_branch == 'develop' || github.event.workflow_run.head_branch == 'staging')",
+        'true',
+        { event: 'pull_request', conclusion: 'success', pr: 5, branch: 'feature' },
+      ],
+      [
+        'no cancelled check',
+        "github.event.workflow_run.conclusion == 'cancelled' || ",
+        '',
+        { event: 'workflow_dispatch', conclusion: 'cancelled' },
+      ],
+      [
+        'any event',
+        "!(github.event.workflow_run.event == 'workflow_dispatch' || ",
+        '!(true || ',
+        { event: 'push', conclusion: 'success', branch: 'feature' },
+      ],
+    ];
+    for (const [why, original, replacement, run] of mutations) {
+      expect(GUARD_JOB_IF).toContain(original);
+      const real = Boolean(evaluate(GUARD_JOB_IF, workflowRunContext(run)));
+      const mutated = Boolean(evaluate(GUARD_JOB_IF.replace(original, replacement), workflowRunContext(run)));
+      expect({ why, changed: real !== mutated }).toEqual({ why, changed: true });
+    }
+  });
+
+  it('D) refuses a pinned job condition whose raw value GitHub would not read as one expression', () => {
+    for (const condition of [
+      `\${{ ${LIGHT_JOB_IF} }}`,
+      LIGHT_JOB_IF,
+      `\${{\n  ${LIGHT_JOB_IF}\n}}`,
+      true,
+      undefined,
+      "github.ref == 'refs/heads/main'",
+    ]) {
+      expect({ condition, allowed: rawConditionAllowed(condition) }).toEqual({ condition, allowed: true });
+    }
+    for (const condition of [
+      `\${{ ${LIGHT_JOB_IF} }} || \${{ false }}`,
+      `\${{ ${LIGHT_JOB_IF} }} `.repeat(2),
+      `${LIGHT_JOB_IF} && '\${{ x }}'`,
+      `\${{ ${LIGHT_JOB_IF} && '}}' }}`,
+      `${LIGHT_JOB_IF} }}`,
+      `\${{ ${LIGHT_JOB_IF}`,
+    ]) {
+      expect({ condition, allowed: rawConditionAllowed(condition) }).toEqual({ condition, allowed: false });
+    }
+    // in a workflow: a raw value that matches the pin after normalising, but holds a second wrapper, is refused
+    const workflow = readWorkflow('wallet-api-ci.yml');
+    (workflow.jobs as Record<string, Mapping>).lint.if = `\${{ ${LIGHT_JOB_IF} }}`;
+    expect(startRuleProblems('wallet-api-ci.yml', workflow)).toEqual([]);
+    const gate = readWorkflow(GATE_FILE);
+    (gate.jobs as Record<string, Mapping>).gate.if = `\${{ ${GATE_JOB_IF} && '}}' == '}}' }}`;
+    expect(startRuleProblems(GATE_FILE, gate)).toContain(
+      'j) job gate can take a runner on issue_comment before Review 1',
+    );
+    // the raw check alone, with the normalised comparison satisfied
+    const pinned = readWorkflow('a38-guard.yml');
+    const guardIf = String((pinned.jobs as Record<string, Mapping>).guard.if);
+    expect(rawConditionAllowed(guardIf)).toBe(true);
+    expect(rawConditionAllowed(`${guardIf} && \${{ true }}`)).toBe(false);
   });
 
   it('pins the trigger set of exactly the workflows there are', () => {
@@ -1032,12 +1316,38 @@ describe('CI start rule', () => {
     expect(prose).toContain('### Runs on comments are part of the review process');
     // a non-release pull request into staging or main has no window to pass on skipped runs
     expect(prose).toContain('There is no window in which such a pull request passes.');
-    // old branches: what can be skipped and the remedy
-    expect(prose).toContain('The remedy for every old branch is to merge `develop` into it');
-    // the race fails closed, and a CONTRIBUTOR needs write permission
+    // old branches: nothing dispatched, the remedy
+    expect(prose).toContain('The remedy for every old branch is to merge `develop` into it once');
+    expect(prose).toContain(`logs the remedy, "${GATE_REMEDY}"`);
+    // point 1 names the review-process exception
+    expect(prose).toContain(
+      'The one exception are the runs of the review process itself: the gate and the guard run a job for the A38 ' +
+        'comments of the listed authors',
+    );
+    // where the workflows run from, and the release pull request exception
+    expect(prose).toContain('### Where the workflows run from');
+    expect(prose).toContain('run from the default branch (`develop`)');
+    expect(prose).toContain('A dispatched light run runs the light workflow of the ref the dispatch names');
+    expect(prose).toContain('The cancellers run from the commit of their event');
+    expect(prose).toContain('are the exception of point 5: their own `pull_request` runs start the light checks only');
+    // the canceller limits
+    expect(prose).toContain('the close of a conflicted pull request cancels nothing');
+    expect(prose).toContain('Skip-CI markers');
+    expect(prose).toContain('must not be used');
+    expect(prose).toContain('GitHub compares concurrency group names without letter case');
+    expect(prose).toContain('no branch may be a case variant of `develop`, `staging` or `main`');
+    expect(prose).toContain('keyed by its number, `release-pr:<number>`, with a `:` separator');
+    // the gate's base and the head check of a pull_request run
+    expect(prose).toContain('that its base is exactly `develop`');
+    expect(prose).toContain('in bash and so with letter case');
+    // no decision dates in this section
+    expect(section).not.toMatch(
+      /\b20\d\d-\d\d-\d\d\b|\b\d{1,2} (?:January|February|March|April|May|June|July|August|September|October|November|December) 20\d\d\b/,
+    );
+    // the race fails closed and its cost, and a CONTRIBUTOR needs write permission
     expect(prose).toContain(
       'The job never ends skipped there, because a skipped required check counts as passed: the race fails closed. It ' +
-        'costs a few seconds of a runner, only in that race.',
+        'costs a few seconds of a runner and one guard job',
     );
     expect(prose).toContain('an organization member with a private membership shows as `CONTRIBUTOR`');
     expect(prose).toContain('`GET /repos/{repo}/collaborators/{login}/permission`');
@@ -1053,9 +1363,13 @@ describe('CI start rule', () => {
     );
     // a cancelled run never starts the guard
     expect(prose).toContain(
-      'A cancelled run never starts the guard: a dispatched light run that a new commit or the close of the pull request ' +
-        'cancelled',
+      'A cancelled or skipped run never starts the guard: a dispatched light run that a new commit or the close of the ' +
+        'pull request cancelled',
     );
+    expect(prose).toContain(
+      'only dispatched ones and `pull_request` runs whose head is `develop` or `staging` of this repository',
+    );
+    expect(prose).toContain('The race of the head check costs one guard job');
     // an inner `${{` or `}}` is refused
     expect(prose).toContain(
       'A condition that still holds `${{` or `}}` after removing one outer `${{ }}` around the whole value is refused in ' +
@@ -1072,7 +1386,8 @@ describe('CI start rule', () => {
         'does not start the gate',
     );
     // cancellers also on a closed pull request; the gate without a concurrency group
-    expect(prose).toContain('and on every closed pull request (`pull_request` with the type `closed`)');
+    expect(prose).toContain('and both on every closed pull request (`pull_request` with the type `closed`)');
+    expect(prose).toContain('`cancel-heavy-wallet-api-heavy.yml` on every push to any branch');
     expect(prose).toContain('The gate has no concurrency group');
     // the whole document: the A38 signal runs only for the release pull requests
     const all = contributing.replace(/\s+/g, ' ');
@@ -1080,10 +1395,10 @@ describe('CI start rule', () => {
     expect(all).toContain('An ordinary pull request has no signal run');
     expect(all).not.toMatch(/runs on every pull request event/);
     expect(prose).toContain(
-      'It dispatches with `-f pr -f head` only when that workflow declares both inputs. A branch created before this ' +
-        'rule carries the old light workflow, whose `workflow_dispatch` has no inputs (GitHub would refuse them with ' +
-        'HTTP 422): the gate dispatches it without inputs and logs a notice',
+      'It dispatches, always with `-f pr -f head`, only when that workflow declares the input `head` (with `pr`): only ' +
+        'such a workflow carries the head check.',
     );
+    expect(prose).not.toMatch(/dispatches it without inputs/);
   });
 
   it('requires only light checks', () => {
@@ -1464,8 +1779,16 @@ describe('CI start rule', () => {
     const everyBranch = readWorkflow(file);
     (everyBranch.on as Mapping).push = { 'branches-ignore': ['develop', 'main'] };
     expect(startRuleProblems(file, everyBranch)).toEqual([
-      'k) canceller push does not ignore exactly develop, staging, main',
+      'k) canceller push is not exactly {"branches-ignore":["develop","staging","main"]}',
     ]);
+    // the heavy canceller on every branch, the long-lived ones included
+    for (const push of [{ 'branches-ignore': LONG_LIVED_BRANCHES }, { branches: ['feature/**'] }, null]) {
+      const heavyPush = readWorkflow('cancel-heavy-wallet-api-heavy.yml');
+      (heavyPush.on as Mapping).push = push;
+      expect(startRuleProblems('cancel-heavy-wallet-api-heavy.yml', heavyPush)).toEqual([
+        'k) canceller push is not exactly {"branches":["**"]}',
+      ]);
+    }
     const writer = readWorkflow(file);
     writer.permissions = { actions: 'write' };
     expect(startRuleProblems(file, writer)).toEqual(['k) canceller has permissions']);
@@ -1497,6 +1820,12 @@ describe('CI start rule', () => {
       expect(interpolate(LIGHT_GROUP, dispatchContext(branch, { pr: '5', head: 'a'.repeat(40) }))).not.toBe(release);
     }
     expect(interpolate(LIGHT_GROUP, pushContext('develop'))).toBe('light-wallet-api-ci-develop');
+    // a push to a long-lived branch cancels a heavy run started by hand there
+    for (const branch of LONG_LIVED_BRANCHES) {
+      expect(interpolate(HEAVY_CANCEL_GROUP, pushContext(branch))).toBe(
+        interpolate(HEAVY_GROUP, dispatchContext(branch, {})),
+      );
+    }
   });
 
   it('k) cancels the light and heavy runs of a pull request when it closes, and nothing else', () => {
@@ -1517,12 +1846,42 @@ describe('CI start rule', () => {
         expect(closed.endsWith('release-pr:9')).toBe(true);
         expect(closed).not.toBe(interpolate(targetGroup, pushContext(head)));
       }
-      // a fork's pull request: no group of this repository, also for a branch name that exists here
-      for (const headRepo of ['someone/wallet-api', null]) {
-        const closed = interpolate(group, closedContext({ number: 9, head: 'feature', headRepo }));
-        expect(closed.endsWith('fork:9')).toBe(true);
+      // a fork's pull request, and one into another base than develop: keyed by its number, never the group of a
+      // branch here, also for a branch name that exists here
+      for (const [headRepo, base] of [
+        ['someone/wallet-api', 'develop'],
+        [null, 'develop'],
+        [REPO, 'feature/base'],
+        [REPO, 'release'],
+        [REPO, 'Develop2'],
+      ] as [string | null, string][]) {
+        const closed = interpolate(group, closedContext({ number: 9, head: 'feature', headRepo, base }));
+        expect({ headRepo, base, closed: closed.endsWith('release-pr:9') }).toEqual({ headRepo, base, closed: true });
         expect(closed).not.toBe(dispatched(targetGroup, 'feature'));
       }
+    }
+    // each part of the key is needed: a mutation of it lets one of the closes above reach a branch's dispatch group
+    const keyMutations: [string, string, string, Parameters<typeof closedContext>[0]][] = [
+      [
+        'no head repository check',
+        'github.event.pull_request.head.repo.full_name == github.repository && ',
+        '',
+        { number: 9, head: 'feature', headRepo: 'someone/wallet-api' },
+      ],
+      ['no base check', "github.base_ref == 'develop' && ", '', { number: 9, head: 'feature', base: 'feature/base' }],
+      [
+        'no long-lived head check',
+        '!contains(fromJSON(\'["develop","staging","main"]\'), github.head_ref) && ',
+        '',
+        { number: 9, head: 'develop', base: 'develop' },
+      ],
+    ];
+    for (const [why, original, replacement, pr] of keyMutations) {
+      expect(LIGHT_CANCEL_GROUP).toContain(original);
+      const mutated = interpolate(LIGHT_CANCEL_GROUP.replace(original, replacement), closedContext(pr));
+      const real = interpolate(LIGHT_CANCEL_GROUP, closedContext(pr));
+      expect({ why, real: real.endsWith(`release-pr:${pr.number}`) }).toEqual({ why, real: true });
+      expect({ why, mutated: mutated.endsWith(`release-pr:${pr.number}`) }).toEqual({ why, mutated: false });
     }
     // the release pull request's own light run is cancelled by its close
     expect(interpolate(LIGHT_CANCEL_GROUP, closedContext({ number: 5, head: 'develop', base: 'staging' }))).toBe(
@@ -1745,14 +2104,35 @@ describe('CI start rule: what the conditions do', () => {
       expect({ comment, runs: runs(commentContext(comment)) }).toEqual({ comment, runs: false });
       expect(group(commentContext(comment))).toBe('a38-pr-guard-idle-99');
     }
-    expect(runs(workflowRunContext({ event: 'workflow_dispatch', conclusion: 'success' }))).toBe(true);
-    expect(runs(workflowRunContext({ event: 'pull_request', conclusion: 'success', pr: 5 }))).toBe(true);
+    // a dispatched light run, also a failed one (the race: its first step failed, one guard job follows)
+    for (const conclusion of ['success', 'failure'])
+      expect(runs(workflowRunContext({ event: 'workflow_dispatch', conclusion }))).toBe(true);
+    // a pull_request run only of a release head of this repository
+    for (const branch of ['develop', 'staging']) {
+      expect(runs(workflowRunContext({ event: 'pull_request', conclusion: 'success', pr: 5, branch }))).toBe(true);
+    }
+    for (const [branch, headRepo] of [
+      ['feature', REPO],
+      ['main', REPO],
+      ['develop', 'someone/wallet-api'],
+      ['staging', 'someone/wallet-api'],
+    ]) {
+      const context = workflowRunContext({ event: 'pull_request', conclusion: 'success', pr: 5, branch, headRepo });
+      expect({ branch, headRepo, runs: runs(context) }).toEqual({ branch, headRepo, runs: false });
+      expect(group(context)).toBe('a38-pr-guard-idle-98');
+    }
+    for (const event of ['push', 'schedule', 'issue_comment', 'workflow_run']) {
+      const context = workflowRunContext({ event, conclusion: 'success', pr: 5, branch: 'staging' });
+      expect({ event, runs: runs(context) }).toEqual({ event, runs: false });
+    }
     expect(runs(workflowRunContext({ event: 'workflow_dispatch', conclusion: 'skipped' }))).toBe(false);
-    expect(runs(workflowRunContext({ event: 'pull_request', conclusion: 'skipped', pr: 5 }))).toBe(false);
+    expect(runs(workflowRunContext({ event: 'pull_request', conclusion: 'skipped', pr: 5, branch: 'develop' }))).toBe(
+      false,
+    );
     // a cancelled run (a dispatched light run cancelled by a new commit or the close, a cancelled release run) never
     // starts the guard: its job is skipped and it has a group of its own, so it never replaces a waiting guard run
     for (const event of ['workflow_dispatch', 'pull_request']) {
-      const cancelled = workflowRunContext({ event, conclusion: 'cancelled', pr: 5 });
+      const cancelled = workflowRunContext({ event, conclusion: 'cancelled', pr: 5, branch: 'develop' });
       expect({ event, runs: runs(cancelled) }).toEqual({ event, runs: false });
       expect(group(cancelled)).toBe('a38-pr-guard-idle-98');
     }
@@ -1888,6 +2268,7 @@ describeScript('CI start rule: the gate script', () => {
       draft: false,
       labels: [],
       head: { sha: head, ref: 'feature/x', repo: { full_name: REPO } },
+      base: { ref: 'develop' },
       ...overrides,
     };
   }
@@ -1951,7 +2332,6 @@ describeScript('CI start rule: the gate script', () => {
   }
 
   const DISPATCH = `wallet-api-ci.yml --repo ${REPO} --ref feature/x -f pr=12 -f head=${head}`;
-  const DISPATCH_WITHOUT_INPUTS = `wallet-api-ci.yml --repo ${REPO} --ref feature/x`;
   const READ_CALL = `gh api -H Accept: application/vnd.github.raw repos/${REPO}/contents/.github/workflows/wallet-api-ci.yml?ref=${head}`;
   const DENIED_403 = 'gh: Resource not accessible by integration (HTTP 403)';
   const outcome = (r: ReturnType<typeof run>) => ({
@@ -1966,33 +2346,32 @@ describeScript('CI start rule: the gate script', () => {
     expect(script).toContain(GATE_READ);
   });
 
-  it('dispatches the light workflow of an older branch without inputs, with a notice', () => {
+  it('dispatches nothing for an older branch whose light workflow declares no input head, and names the remedy', () => {
     const plain = [
       OLD_LIGHT_WORKFLOW,
       'on: workflow_dispatch\njobs: {}\n',
       'on: [push, workflow_dispatch]\njobs: {}\n',
       // only one of the two inputs is no declaration of both
       'on:\n  workflow_dispatch:\n    inputs:\n      pr:\n        type: string\njobs: {}\n',
+      'on:\n  workflow_dispatch:\n    inputs: [head]\njobs: {}\n',
     ];
     for (const workflowFile of plain) {
       const result = run({ workflowFile });
-      expect({ workflowFile, ...outcome(result) }).toEqual({
-        workflowFile,
-        status: 0,
-        dispatched: [DISPATCH_WITHOUT_INPUTS],
-        readHead: true,
-      });
+      expect({ workflowFile, ...outcome(result) }).toEqual({ workflowFile, status: 0, dispatched: [], readHead: true });
       expect(result.output).toContain(
         '::notice::wallet-api-ci.yml at 1111111111111111111111111111111111111111 declares no inputs pr and head',
       );
+      expect(result.output).toContain(GATE_REMEDY);
+      expect(result.calls.filter((call) => call.startsWith('gh workflow run'))).toEqual([]);
     }
   });
 
-  it('skips with a notice when the workflow at the head has no workflow_dispatch or does not exist', () => {
+  it('skips with the remedy when the workflow at the head has no workflow_dispatch or does not exist', () => {
     for (const workflowFile of ['on: [push]\njobs: {}\n', 'on:\n  pull_request:\njobs: {}\n', null]) {
       const result = run({ workflowFile });
       expect({ workflowFile, ...outcome(result) }).toEqual({ workflowFile, status: 0, dispatched: [], readHead: true });
       expect(result.output).toContain('::notice::wallet-api-ci.yml');
+      expect(result.output).toContain(GATE_REMEDY);
     }
   });
 
@@ -2012,20 +2391,21 @@ describeScript('CI start rule: the gate script', () => {
   });
 
   // Each mutation alone breaks how the gate reads the workflow; the case named with it then ends otherwise.
-  const decision = 'if $dispatch and $inputs then "inputs" elif $dispatch then "plain" else "none" end';
+  const decision = 'if $inputs then "inputs" else "none" end';
   const readMutations: [string, string, string, Case][] = [
-    ['no inputs check', ' and has("head"))) as $inputs', ')) as $inputs', { workflowFile: plain1() }],
+    ['no input head check', ' and has("head"))) as $inputs', ')) as $inputs', { workflowFile: plain1() }],
+    ['inputs always assumed', decision, 'if true then "inputs" else "none" end', { workflowFile: OLD_LIGHT_WORKFLOW }],
     [
-      'inputs always assumed',
-      decision,
-      'if $dispatch then "inputs" else "none" end',
-      { workflowFile: OLD_LIGHT_WORKFLOW },
+      'no skip for an old branch',
+      'if [ "${mode}" != "inputs" ]; then',
+      'if false; then',
+      { workflowFile: 'on: [push]\njobs: {}\n' },
     ],
     [
-      'no dispatch check',
-      decision,
-      'if $inputs then "inputs" else "plain" end',
-      { workflowFile: 'on: [push]\njobs: {}\n' },
+      'a dispatch without inputs for an old branch',
+      'declares no inputs pr and head (a branch older than the CI start rule); nothing dispatched. Take develop into the branch once, then post Review 1 for the new head."\n    continue',
+      'declares no inputs pr and head"\n    gh workflow run "${workflow}" --repo "${REPO}" --ref "${head_ref}"\n    continue',
+      { workflowFile: OLD_LIGHT_WORKFLOW },
     ],
     [
       'a skip on any read error',
@@ -2040,12 +2420,6 @@ describeScript('CI start rule: the gate script', () => {
       { workflowFile: null },
     ],
     ['the branch tip instead of the head', '?ref=${head_sha}', '?ref=${head_ref}', {}],
-    [
-      'a plain dispatch with the inputs',
-      `${GATE_DISPATCH_LINES[1]}\n`,
-      `${GATE_DISPATCH}\n`,
-      { workflowFile: OLD_LIGHT_WORKFLOW },
-    ],
   ];
 
   function plain1(): string {
@@ -2073,7 +2447,13 @@ describeScript('CI start rule: the gate script', () => {
       COMMENT_ID: '${{ github.event.comment.id }}',
       LIGHT_WORKFLOWS: Object.keys(LIGHT).join(' '),
     });
+    // minimal: dispatch, read the workflow file, read the pull request and its comments; nothing else
     expect(gate.permissions).toEqual({ actions: 'write', contents: 'read', issues: 'read', 'pull-requests': 'read' });
+    for (const [, job] of jobsOf(gate)) expect(job.permissions).toBeUndefined();
+    // no expression in the script: every value of the event reaches it through env, never spliced into the code
+    expect(script).not.toContain('${{');
+    expect(script).not.toContain('}}');
+    expect(Object.keys(step).sort()).toEqual(['env', 'name', 'run']);
     expect(Object.keys(triggersOf(gate))).toEqual(['issue_comment', 'workflow_dispatch']);
     expect(triggersOf(gate).issue_comment).toEqual({ types: ['created'] });
     const inputs = (triggersOf(gate).workflow_dispatch as Mapping).inputs as Mapping;
@@ -2160,6 +2540,12 @@ describeScript('CI start rule: the gate script', () => {
     ['an author with triage', { permissions: { reviewer: { permission: 'read', role_name: 'triage' } } }],
     ['an author who is no collaborator', { permissions: {} }],
     ['a login that is no GitHub login', { comment: comment({ user: { login: 'x y' } }), permissions: {} }],
+    // only pull requests into develop, by its exact name
+    ['a pull request into staging', { pr: pr({ base: { ref: 'staging' } }) }],
+    ['a pull request into main', { pr: pr({ base: { ref: 'main' } }) }],
+    ['a pull request into another branch', { pr: pr({ base: { ref: 'feature/y' } }) }],
+    ['a base Develop', { pr: pr({ base: { ref: 'Develop' } }) }],
+    ['no base', { pr: pr({ base: null }) }],
   ];
 
   it('dispatches only for an author with write, maintain or admin permission', () => {
@@ -2359,6 +2745,18 @@ describeScript('CI start rule: the gate script', () => {
     ['fork check', 'if [ "${head_repo}" != "${REPO}" ]; then', 'if false; then', refusals[9][1]],
     ['draft check', 'if [ "${draft}" = "true" ] && [ "${has_ci}" != "true" ]; then', 'if false; then', refusals[11][1]],
     ['label case', 'ascii_downcase', 'ascii_upcase', { pr: pr({ draft: true, labels: [{ name: 'CI' }] }) }],
+    [
+      'base check',
+      'if [ "${base_ref}" != "develop" ]; then',
+      'if false; then',
+      { pr: pr({ base: { ref: 'staging' } }) },
+    ],
+    [
+      'exact base name',
+      'if [ "${base_ref}" != "develop" ]; then',
+      'if [ "${base_ref,,}" != "develop" ]; then',
+      { pr: pr({ base: { ref: 'Develop' } }) },
+    ],
   ];
 
   it.each(mutations)('the refusal tests catch a script without its %s', (_, original, replacement, c) => {

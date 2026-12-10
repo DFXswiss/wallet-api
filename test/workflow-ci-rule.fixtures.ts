@@ -54,13 +54,57 @@ export const HEAD_CHECK_STEP = {
     EVENT: '${{ github.event_name }}',
     DISPATCHED_HEAD: '${{ inputs.head }}',
     SHA: '${{ github.sha }}',
+    HEAD_REF: '${{ github.event.pull_request.head.ref }}',
+    BASE_REF: '${{ github.event.pull_request.base.ref }}',
+    HEAD_REPO: '${{ github.event.pull_request.head.repo.full_name }}',
+    REPO: '${{ github.repository }}',
   },
   run:
     'if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then\n' +
     '  echo "::error::The branch moved after the gate\'s check; post Review 1 for the new head."\n' +
     '  exit 1\n' +
+    'fi\n' +
+    'if [ "${EVENT}" = "pull_request" ]; then\n' +
+    '  pair="${HEAD_REF} -> ${BASE_REF}"\n' +
+    '  if [ "${HEAD_REPO}" != "${REPO}" ] || { [ "${pair}" != "develop -> staging" ] && [ "${pair}" != "staging -> main" ]; }; then\n' +
+    '    echo "::error::Only a release pull request (develop -> staging or staging -> main, head in ${REPO}) runs here."\n' +
+    '    exit 1\n' +
+    '  fi\n' +
     'fi\n',
 };
+
+/**
+ * The pinned shape of every light job besides its steps' conditions: the exact keys a job may have, its runs-on, its
+ * env (a BASH_ENV or a PATH here would run code before the head check) and the actions it uses, in order. No needs, no
+ * container, no services, no strategy, no defaults, no continue-on-error.
+ */
+export const LIGHT_JOB_KEYS = ['name', 'if', 'runs-on', 'timeout-minutes', 'env', 'steps'];
+export const LIGHT_ACTIONS = [
+  'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
+  'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce',
+];
+export const LIGHT_JOB_PINS: Record<string, { 'runs-on': string; env: Record<string, string> | undefined }> = {
+  format: { 'runs-on': 'ubuntu-latest', env: undefined },
+  lint: { 'runs-on': 'ubuntu-latest', env: undefined },
+  build: { 'runs-on': 'ubuntu-latest', env: undefined },
+  test: {
+    'runs-on': 'ubuntu-latest',
+    env: { ENVIRONMENT: 'loc', WALLET_SESSION_SECRET: 'wallet-api-ci-test-secret-32-characters' },
+  },
+};
+
+/**
+ * Whether the raw value of a condition is read by GitHub as one expression: no `${{` at all, or exactly one `${{ }}`
+ * around the whole value with no `${{` or `}}` inside. Any other raw value GitHub splits into a format(...) of its
+ * parts, which is a non-empty string and so always true.
+ */
+export function rawConditionAllowed(condition: unknown): boolean {
+  if (condition === undefined || typeof condition === 'boolean' || typeof condition === 'number') return true;
+  const text = String(condition).trim();
+  if (!text.includes('${{') && !text.includes('}}')) return true;
+  const wrapped = /^\$\{\{([\s\S]*)\}\}$/.exec(text);
+  return wrapped !== null && !wrapped[1].includes('${{') && !wrapped[1].includes('}}');
+}
 
 /** The job of ci-after-review-1.yml: a person's dispatch, or a Review 1 comment on a pull request by a trusted author. */
 export const GATE_JOB_IF =
@@ -82,9 +126,14 @@ export const GUARD_TEMPLATE_IDLE =
 export const GUARD_COMMENT =
   `github.event.issue.pull_request && (contains(github.event.comment.body, '${REVIEW_MARKER}') || ` +
   `contains(github.event.comment.body, '${REPORT_MARKER}')) && (${trustedAuthor})`;
-/** A completed run the guard does not follow: neither a dispatched light run nor a release pull request's run. */
+/**
+ * A completed run the guard does not follow: neither a dispatched light run nor a pull_request run of a release head
+ * (develop or staging of this repository). Cancelled and skipped runs are set aside by the template part.
+ */
 export const GUARD_RUN_SET_ASIDE =
-  "github.event.workflow_run.event != 'workflow_dispatch' && github.event.workflow_run.event != 'pull_request'";
+  "!(github.event.workflow_run.event == 'workflow_dispatch' || (github.event.workflow_run.event == 'pull_request' && " +
+  'github.event.workflow_run.head_repository.full_name == github.repository && ' +
+  "(github.event.workflow_run.head_branch == 'develop' || github.event.workflow_run.head_branch == 'staging')))";
 export const GUARD_RULE_IDLE =
   `(github.event_name == 'issue_comment' && !(${GUARD_COMMENT})) || ` +
   `(github.event_name == 'workflow_run' && ${GUARD_RUN_SET_ASIDE})`;
@@ -101,17 +150,15 @@ export const STATUS_GROUP =
 export const LIGHT_GROUP =
   "light-wallet-api-ci-${{ github.event_name == 'pull_request' && " +
   "format('release-pr:{0}', github.event.pull_request.number) || github.ref_name }}";
-// The key of a canceller run: the pushed branch; for a closed pull request its head branch, `fork:<number>` for a
-// fork's and `release-pr:<number>` for one whose head is a long-lived branch (a colon no branch name can hold).
-// A closed pull request into staging or main, or with a long-lived head, is keyed by its number first (the group of its
-// own pull_request runs), before the fork key, so a fork's pull request into staging or main cancels its own runs too.
+// The key of a canceller run: the pushed branch; for a closed pull request its head branch only when the gate could have
+// dispatched for it (head in this repository, base develop, head no long-lived branch); every other closed pull request
+// (a release pull request, a fork's, one with a long-lived head or another base) is keyed by its number,
+// `release-pr:<number>`, the group of its own pull_request runs (a colon no branch name can hold).
 export const CANCEL_KEY =
   "${{ github.event_name != 'pull_request' && github.ref_name || " +
-  '((contains(fromJSON(\'["staging","main"]\'), github.base_ref) || ' +
-  'contains(fromJSON(\'["develop","staging","main"]\'), github.head_ref)) && ' +
-  "format('release-pr:{0}', github.event.pull_request.number)) || " +
-  '(github.event.pull_request.head.repo.full_name != github.repository && ' +
-  "format('fork:{0}', github.event.pull_request.number)) || github.head_ref }}";
+  "(github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'develop' && " +
+  '!contains(fromJSON(\'["develop","staging","main"]\'), github.head_ref) && github.head_ref) || ' +
+  "format('release-pr:{0}', github.event.pull_request.number) }}";
 export const LIGHT_CANCEL_GROUP = `light-wallet-api-ci-${CANCEL_KEY}`;
 export const HEAVY_GROUP = 'heavy-wallet-api-heavy-${{ github.ref_name }}';
 export const HEAVY_CANCEL_GROUP = `heavy-wallet-api-heavy-${CANCEL_KEY}`;
@@ -569,7 +616,13 @@ export function commentContext(comment: CommentShape): Record<string, Value> {
   };
 }
 
-export function workflowRunContext(run: { event: string; conclusion: string; branch?: string; pr?: number }) {
+export function workflowRunContext(run: {
+  event: string;
+  conclusion: string;
+  branch?: string;
+  pr?: number;
+  headRepo?: string;
+}) {
   return {
     github: {
       event_name: 'workflow_run',
@@ -584,7 +637,7 @@ export function workflowRunContext(run: { event: string; conclusion: string; bra
           event: run.event,
           conclusion: run.conclusion,
           head_branch: run.branch ?? 'feature',
-          head_repository: { full_name: REPO },
+          head_repository: { full_name: run.headRepo ?? REPO },
           pull_requests: run.pr === undefined ? [] : [{ number: run.pr }],
         },
       },
