@@ -299,7 +299,7 @@ anything), or whose author is the platform's GitHub App, `dfx-agent[bot]` with `
 login (the A38 guard counts only the pull request author's review comments, so a pull request the App `dfx-agent`
 opened gets its Review 1 from that App; an App is no collaborator and needs no permission check). The association is
 never accepted for a bot: GitHub gives an App or bot account the association `CONTRIBUTOR` once one of its commits is
-on the default branch (`dfx-agent[bot]` and `github-actions[bot]` comment with `CONTRIBUTOR`), so every condition
+on the default branch (until then it shows `NONE`; a condition must hold for either), so every condition
 checks `user.type` first, and any other bot is refused whatever its association (`github-actions[bot]`,
 `renovate[bot]`, `dependabot[bot]`, ...). A login no App holds is never listed, because anyone could register it later. The
 comment holds `<!-- A38-REVIEW:v1 -->`, a first-run title line

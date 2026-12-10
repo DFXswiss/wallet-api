@@ -1511,7 +1511,21 @@ describe('CI start rule', () => {
       'The association is never accepted for a bot: GitHub gives an App or bot account the association `CONTRIBUTOR` ' +
         'once one of its commits is on the default branch',
     );
-    expect(prose).toContain('so every condition checks `user.type` first');
+    expect(prose).toContain(
+      'once one of its commits is on the default branch (until then it shows `NONE`; a condition must hold for either), ' +
+        'so every condition checks `user.type` first',
+    );
+    // no claim about the association the bots of this repository show (unverified wording refused)
+    const oldClaim = /`?(?:dfx-agent|github-actions)\[bot\]`? (?:and [^.]*)?comment with `?CONTRIBUTOR/;
+    expect(
+      oldClaim.test('(`dfx-agent[bot]` and `github-actions[bot]` comment with `CONTRIBUTOR`), so every condition'),
+    ).toBe(true);
+    for (const text of [
+      contributing,
+      ...workflowFiles().map((file) => readFileSync(join(workflowDir, file), 'utf8')),
+    ]) {
+      expect(oldClaim.test(text.replace(/\s+/g, ' ').replace(/ ?# /g, ' '))).toBe(false);
+    }
     expect(contributing).not.toMatch(/App has the association `NONE`/);
     expect(prose).toContain('A comment of the platform App is accepted without that lookup.');
     for (const retired of RETIRED_APP_LOGINS) expect(contributing).not.toContain(retired);
