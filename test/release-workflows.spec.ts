@@ -504,6 +504,9 @@ describe('release workflows', () => {
     expect(checkouts).toHaveLength(1);
     expect(checkouts[0].with).toEqual({ 'fetch-depth': 0, 'persist-credentials': false });
     expect(status.match(/actions\/checkout@/g)).toHaveLength(1);
+    for (const removed of ['staging-from-main.yml', 'main-from-develop.yml', 'main-pr-status.yml']) {
+      expect(workflowFiles()).not.toContain(removed);
+    }
   });
 
   // Two merge bases between a release head and its base make GitHub report a false conflict (DFXswiss/app#1854):
@@ -531,8 +534,5 @@ describe('release workflows', () => {
     expect(check).toBeLessThan(run.indexOf('gh pr create'));
     expect(run).toContain('failed="${failed} ${head}->${base}"');
     expect(run.slice(run.lastIndexOf('done'))).toContain('exit 1');
-    for (const removed of ['staging-from-main.yml', 'main-from-develop.yml', 'main-pr-status.yml']) {
-      expect(workflowFiles()).not.toContain(removed);
-    }
   });
 });
