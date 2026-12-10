@@ -218,8 +218,9 @@ with 400 `SlotKindNotSupported`.
 - `dfxHistory`: the DFX account link and the merged history (`/v1/wallet/dfx-link`, `/v1/wallet/history`) and their
   sync jobs (section "DFX history").
 - `fiatBalances`: `GET /v1/wallet/fiat` and the fiat balance job `dfx.fiat-balances` (section "Fiat balances"; it runs
-  only while `dfxHistory` is on as well). Switching it on in `stg` or `prd` needs the regulatory and contractual check
-  of customer fiat balances first.
+  only while `dfxHistory` is on as well), and, with `dfxHistory` and `portfolioHistory`, the fiat balances as assets of
+  the portfolio with the fiat rate job `dfx.fiat-rates` (section "Portfolio"). Switching it on in `stg` or `prd` needs
+  the regulatory and contractual check of customer fiat balances first.
   It also decides whether the merged history, its receipts, and its CoinTracking export contain the movements of the
   fiat balances (section "DFX history"; only while `dfxHistory` is on as well).
 - `hardwareWallets`: `bip32Derivation: true` of `POST /v1/wallet/bitcoin/:blockchain/prepare` (section "Hardware
@@ -1388,11 +1389,32 @@ and no wallet of section "Wallets" of the account holds the address; a fixed wal
 wallet holds it), each address once. A transaction
 between two of these addresses counts once, with its fee. The descriptors of the account's DFX Ultra accounts (section
 "DFX Ultra") count like every other descriptor, although the Bitcoin routes leave them out. Each asset of each source
-is one holding (`assetId`, the key of the asset registry, and `source`, `chain` today; the fiat balances are prepared as
-the source `fiat`, section "Fiat balances", but not taken in yet); a further asset or source adds holdings, never a
-second count of the same wallet. Only the blockchains the sync service of the environment syncs are valued
-(`SYNC_BITCOIN_BLOCKCHAINS`, docs/sync-service.md; on `prd` only `Bitcoin`): the balance of a wallet on another
-blockchain is never known there, so it is not part of the portfolio and the answer has no asset for it.
+is one holding (`assetId`, the key of the asset registry, and `source`, `chain`, or `fiat` for the EUR and CHF balances
+of the linked DFX account, below); a further asset or source adds holdings, never a second count of the same wallet.
+Only the blockchains the sync service of the environment syncs are valued (`SYNC_BITCOIN_BLOCKCHAINS`,
+docs/sync-service.md; on `prd` only `Bitcoin`): the balance of a wallet on another blockchain is never known there, so
+it is not part of the portfolio and the answer has no asset for it.
+
+The fiat balances of the linked DFX account (section "Fiat balances") are part of the portfolio while the features
+`fiatBalances` and `dfxHistory` are on (with `portfolioHistory`; on in `dev`, off in `stg`, `prd`, and `loc`): the
+assets `fiat:EUR` and `fiat:CHF` with the source `fiat`, a balance in cents (`decimals` 2), and no `testValue`. The
+account's `active` DFX link is then one of its wallets: linking adds it (the answer is `syncing` until the sync service
+has computed it), an unlink or a refused credential removes it with its assets, and an account with a link and no chain
+wallet has a portfolio of its fiat balances. The value of a fiat balance is `available + reserved` of `GET
+/v1/wallet/fiat`; `pending` (sale proceeds not credited yet) is not counted. Its history counts each movement of the
+balance at its time with what it moved of `available + reserved`, so a transfer between fiat and crypto counts once on
+each side and never twice: a buy from the balance leaves the fiat balance when it settles and arrives as an on-chain
+transaction; a sale leaves the chain and arrives as credited sale proceeds; a reservation and its release move nothing.
+The movements the DFX API keeps do not always reach back to the first deposit: the difference to the current balance
+counts from the oldest stored movement, or, without movements, from the earlier of the balance's source time (`updated`
+of the DFX API) and the time of the link, a time that does not move while the amounts stay, whether the DFX API moves
+`updated` with each answer or only with a change; so a fiat sync that changes nothing changes neither the history nor
+the stored values. A fiat balance is valued in CHF, EUR, and USD at rates derived from the stored BTC prices (BTC in
+the currency divided by BTC in EUR or CHF; job `dfx.fiat-rates`, docs/sync-service.md "Fiat balances"), so a total in
+EUR counts EUR 1.00 as 1.00. Its state follows
+the fiat sync: `syncing` before the first sync of the linked account (its balance is not known, never 0), `stale` once
+the last sync is older than five minutes (then `syncedAt` is no later than that sync), else `synced`. While either
+switch is off, the link is no wallet of the portfolio and nothing of this paragraph applies.
 
 ### `GET portfolio`
 
@@ -1474,7 +1496,8 @@ blockchain is never known there, so it is not part of the portfolio and the answ
   kept current as usual. Never a confirmed 0.
 - `stale`: the data is known, but the sync service is behind: it has not looked at the account within 2 minutes, the
   chain tip was not confirmed within the last minute or the index is more than 2 blocks behind its node, a confirmed
-  transaction has no block time yet, or a wallet computed before is being synced again (after a reorg, an address
+  transaction has no block time yet, the last sync of the fiat balances (assets of the source `fiat`) is older than
+  five minutes, or a wallet computed before is being synced again (after a reorg, an address
   read again or paused after errors, a descriptor scanned again after its gap grew; then every computed asset of the
   account is `stale`, since none is computed again until that wallet is synced; an asset still in its initial
   synchronization stays `syncing`). The routes answer the last computed values and
@@ -1485,8 +1508,9 @@ The answer is `syncing` when any asset syncs, else `stale` when any asset is sta
 time, else `synced`. `syncedAt` is when the sync service last found the stored portfolio current, `null` before its
 first computation of the account: the time it last looked at the account, or, while any stored asset is `stale`, the
 time it computed the stored values, or, when a chain tip was behind at that computation, the time the sync service
-last confirmed that tip (a re-sync moves neither the values nor `syncedAt`, also while a wallet added or removed
-meanwhile is not computed yet).
+last confirmed that tip, and when the fiat balances were stale then, the time of their last sync, whichever is
+earliest (a re-sync moves neither the values nor `syncedAt`, also while a wallet added or removed meanwhile is not
+computed yet).
 
 - **A new wallet.** Registering a descriptor or asking for an address writes only the request rows, as before; the
   routes never wait for the sync. The sync service syncs the addresses (their order on probation, docs/sync-service.md),
@@ -1701,17 +1725,11 @@ failure come from `fiat_sync_state` only (`FiatStore.syncState`; no route answer
 
 ### For the portfolio and the history
 
-The pre-computed portfolio (section "Portfolio") does not take the fiat balances in yet; this section describes the
-inputs prepared for it, which nothing calls until a later pull request connects them. For the portfolio, the fiat
-balances
-are holdings with the source `fiat` and the assets `fiat:EUR` and `fiat:CHF` (`fiatHoldings`,
-`src/sync/dfx/fiat-portfolio-source.ts`), for the current and the historic total value: the value is
-`available + reserved`, `pending` is not counted, and every movement counts with what it moved of
-`available + reserved`. A transfer between fiat and crypto therefore counts once on each side: a buy from the balance
-leaves the fiat balance when it settles and arrives as an on-chain transaction; a sale leaves the chain and arrives as
-credited sale proceeds. Their values in CHF, EUR, and USD use the rates derived from the stored BTC prices (price
-assets `eur` and `chf`, job `dfx.fiat-rates`, docs/sync-service.md "Fiat balances"), which is scheduled together with
-these holdings.
+The pre-computed portfolio (section "Portfolio") takes the fiat balances in, for the current and the historic total
+value, while the features `fiatBalances` and `dfxHistory` are on: the holdings with the source `fiat` and the assets
+`fiat:EUR` and `fiat:CHF` (`fiatHoldings`, `src/sync/dfx/fiat-portfolio-source.ts`), valued at the rates derived from
+the stored BTC prices (price assets `eur` and `chf`, job `dfx.fiat-rates`, which the portfolio module schedules with
+these holdings, docs/sync-service.md "Fiat balances"); the rules are in section "Portfolio".
 
 The merged DFX history (section "DFX history") shows the movements as business transactions while `fiatBalances` and
 `dfxHistory` are both on: a deposit to the balance, a buy from it, a sale into it, and a payout are each an entry

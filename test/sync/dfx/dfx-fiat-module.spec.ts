@@ -62,7 +62,7 @@ describe('fiat balance module of the sync service', () => {
     const module = await dfxFiatModule({ enabled: () => true, fetch: async () => Promise.reject(new Error('down')) })(
       ctx,
     );
-    // `dfx.fiat-rates` is not scheduled until the portfolio takes fiat holdings in.
+    // `dfx.fiat-rates` is scheduled by the portfolio module (src/sync/portfolio/portfolio.module.ts), not here.
     expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([[FIAT_BALANCES_JOB, 60_000]]);
     const keyId = CredentialBox.fromEncoded(keys.privateKey, 'KEY').keyId;
     const recipient = parseX25519PublicKey(keys.publicKey, 'KEY');

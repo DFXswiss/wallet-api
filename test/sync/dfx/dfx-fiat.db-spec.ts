@@ -474,8 +474,13 @@ describe('fiat balances in the database', () => {
         data: { balance: 0n, ledger: [], complete: true },
       },
     ]);
-    // Five minutes later without a sync the holdings are not complete.
-    expect((await fiatHoldings(db, A, now.getTime() + 300_001))[0].data?.complete).toBe(false);
+    // Five minutes later without a sync the holdings are not complete, and known current up to that sync.
+    expect((await fiatHoldings(db, A, now.getTime() + 300_000))[0].data).not.toHaveProperty('currentAt');
+    expect((await fiatHoldings(db, A, now.getTime() + 300_001))[0].data).toMatchObject({
+      balance: 12_000n,
+      complete: false,
+      currentAt: now.getTime(),
+    });
   });
 
   it('opens the ledger with what the stored movements do not explain', async () => {
