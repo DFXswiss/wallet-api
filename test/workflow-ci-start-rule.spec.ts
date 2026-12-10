@@ -23,6 +23,7 @@ import {
   closedContext,
   PLATFORM_APPS,
   RETIRED_APP_LOGINS,
+  BOT_ASSOCIATION_CASES,
   laterStepConditionAllowed,
   LIGHT_ACTIONS,
   RELEASE_CHECK_STEP,
@@ -199,6 +200,26 @@ export const DRAFT_ORDER_RULE =
   'On a draft, set the label `ci` first and then post the Review 1 comment. In the reverse order nothing starts: a ' +
   'person then starts the gate by hand (`gh workflow run ci-after-review-1.yml -f pr=<n>`) or posts the Review 1 ' +
   'comment again.';
+
+// The rule sentences of the items of the CI start rule in CONTRIBUTING.md, word for word (whitespace made one space).
+export const CI_RULE_SENTENCES = [
+  'On a pull request no run that takes a runner starts before a Review 1 comment for its current head exists',
+  'The label `ci` does not lift this, and a new commit voids it until a Review 1 comment names the new head.',
+  'Draft or not, once the Review 1 comment for the head exists only the light checks start automatically; a draft ' +
+    'also needs the label `ci`.',
+  'Heavy suites never start automatically (no push, pull request, comment, label, ready for review, `workflow_run`, ' +
+    'schedule, A38 guard or CI controller).',
+  "They start only by hand, by a person or on a person's explicit order.",
+  'A newer commit cancels everything of the older one at once (light runs and heavy runs of its branch).',
+  'The only exception: the release pull requests that `auto-release-pr.yaml` opens (`develop` -> `staging` and ' +
+    '`staging` -> `main`, head branch in this repository, opened by `github-actions[bot]`).',
+  'so they keep their light checks automatically, draft or not, and the signals of their status (below).',
+];
+
+/** The pinned rule sentences that the prose of the CI start rule section no longer holds. */
+export function missingRuleSentences(prose: string): string[] {
+  return CI_RULE_SENTENCES.filter((sentence) => !prose.includes(sentence));
+}
 
 // The concurrency group of a control signal on a pull request, and of a push-only control workflow.
 export const PR_GROUP = '${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}';
@@ -768,17 +789,17 @@ export function workflowHash(workflow: unknown): string {
 // The stable control workflows, pinned as whole files: any change of their content (a trigger, a permission, a
 // condition, a line of a script) fails here and is made on purpose, with a new hash, in the same reviewed change.
 export const STABLE_CONTROL_HASHES: Record<string, string> = {
-  'ci-after-review-1.yml': '8894c16b144c584207ee1fb7489e8d9c8b446dfb34e4a71268b197ed942efa36',
+  'ci-after-review-1.yml': '7e794bb5f6191c2a4a05ca522152c70c278527d9982a22dd97a69a56535bcb9f',
   'cancel-light-wallet-api-ci.yml': 'd7e2f8b92482c1deb6394fa2975e4908313b87c81473eee40d3ac6945c31e515',
   'cancel-heavy-wallet-api-heavy.yml': '1bd9a4c99d0e779e6af4a156c1a4fea2ced20a19d63dd5cdd48bd43a4b51a5f0',
-  'a38-guard.yml': 'e062461fafb894a4b2da9596afd4bacbf771c6ed1ca99036c3d63a762f51b891',
+  'a38-guard.yml': '9cf3b6ec3d5cbf2c3759fbc136add42ea9141b2936c10d0332da64a4149032e7',
   'a38-pr-event.yml': 'fbfa30d6f305c1f2eebd51eeea7d255197225dd208e1a27241d3440b44c66937',
   'release-source-branch.yml': '749ea36e675907d88f4f1319656eeb436b4c1464e052dffca0c2780592b3fe8a',
   'release-pr-author.yml': 'bc7fa295979c51e0d1639df634024b7a107989580a0eaddb334efee4cef150b6',
   'release-pr-status.yml': '633bc0a735904f021d7d923fe700d003074d03be7aabb4bef7f22bef925d09ac',
 };
 // The gate's script alone, pinned exactly (also covered by the hash of its file).
-export const GATE_SCRIPT_SHA256 = '810012c43672aedc3ccf4d4b179d59d96681e0db6383d62209300b0ffb7c10a0';
+export const GATE_SCRIPT_SHA256 = '16160a39bbd2442b5917ca7c3003b68a240ee17940eca35cd6d8721f1804b27c';
 
 const lightWorkflow = (): Mapping => ({
   on: {
@@ -1485,6 +1506,13 @@ describe('CI start rule', () => {
     // the platform App: exactly its one current login, no other bot, no retired login
     expect(prose).toContain('`dfx-agent[bot]` with `user.type` `Bot`, its only current login');
     expect(prose).toContain('any other bot is refused');
+    // a bot's association is never accepted
+    expect(prose).toContain(
+      'The association is never accepted for a bot: GitHub gives an App or bot account the association `CONTRIBUTOR` ' +
+        'once one of its commits is on the default branch',
+    );
+    expect(prose).toContain('so every condition checks `user.type` first');
+    expect(contributing).not.toMatch(/App has the association `NONE`/);
     expect(prose).toContain('A comment of the platform App is accepted without that lookup.');
     for (const retired of RETIRED_APP_LOGINS) expect(contributing).not.toContain(retired);
     // the compact JSON of the Review 1 comment
@@ -1506,6 +1534,28 @@ describe('CI start rule', () => {
         'such a workflow carries the head check.',
     );
     expect(prose).not.toMatch(/dispatches it without inputs/);
+  });
+
+  it('pins the rule sentences of the CI start rule items word for word, and catches a change of each', () => {
+    const contributing = readFileSync(join(__dirname, '..', 'CONTRIBUTING.md'), 'utf8');
+    const prose = contributing
+      .slice(contributing.indexOf('## CI start rule'), contributing.indexOf('## Development and release workflow'))
+      .replace(/\s+/g, ' ');
+    expect(missingRuleSentences(prose)).toEqual([]);
+    for (const sentence of CI_RULE_SENTENCES) {
+      // one word of the sentence changed (its first word, then a "not" or "only" dropped where it has one)
+      const variants = [
+        sentence.replace(/^\S+/, 'Changed'),
+        sentence.replace(/\b(?:not|never|only|also|everything|exception)\b/, ''),
+      ].filter((variant) => variant !== sentence);
+      expect(variants.length).toBeGreaterThan(0);
+      for (const variant of variants) {
+        expect({ sentence, missing: missingRuleSentences(prose.replace(sentence, variant)) }).toEqual({
+          sentence,
+          missing: [sentence],
+        });
+      }
+    }
   });
 
   it('requires only light checks', () => {
@@ -2121,9 +2171,12 @@ describe('CI start rule: what the conditions do', () => {
     for (const association of ['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR']) {
       expect(evaluate(GATE_JOB_IF, commentContext({ body, association }))).toBe(true);
     }
-    // the platform's GitHub Apps, association NONE, user.type Bot
+    // the platform's GitHub App, user.type Bot, whatever association GitHub shows for it (NONE, or CONTRIBUTOR once one
+    // of its commits is on the default branch)
     for (const login of PLATFORM_APPS) {
-      expect(evaluate(GATE_JOB_IF, commentContext({ body, association: 'NONE', userType: 'Bot', login }))).toBe(true);
+      for (const association of ['NONE', 'CONTRIBUTOR', 'MEMBER']) {
+        expect(evaluate(GATE_JOB_IF, commentContext({ body, association, userType: 'Bot', login }))).toBe(true);
+      }
     }
     // every first-run title the A38 guard counts: the platform's review session and a local review run's reviewer
     for (const title of [
@@ -2143,10 +2196,10 @@ describe('CI start rule: what the conditions do', () => {
         "(contains(github.event.comment.body, 'First review with ') || " +
         "contains(github.event.comment.body, 'Erster Review mit ')) && " +
         'contains(github.event.comment.body, \'"defects":0\') && ' +
-        "(github.event.comment.author_association == 'OWNER' || " +
+        "((github.event.comment.user.type != 'Bot' && (github.event.comment.author_association == 'OWNER' || " +
         "github.event.comment.author_association == 'MEMBER' || " +
         "github.event.comment.author_association == 'COLLABORATOR' || " +
-        "github.event.comment.author_association == 'CONTRIBUTOR' || " +
+        "github.event.comment.author_association == 'CONTRIBUTOR')) || " +
         "(github.event.comment.user.type == 'Bot' && github.event.comment.user.login == 'dfx-agent[bot]')))",
     );
     expect(evaluate(GATE_JOB_IF, dispatchContext('develop', { pr: '7' }))).toBe(true);
@@ -2172,12 +2225,54 @@ describe('CI start rule: what the conditions do', () => {
       ['spaced JSON', { body: body.replace('"defects":0', '"defects": 0') }],
       ['plain comment', { body: 'please run CI' }],
       ['the label ci named', { body: 'label ci set' }],
+      // a bot with the association GitHub gives it once one of its commits is on the default branch
+      ...BOT_ASSOCIATION_CASES.map(
+        ([login, association]) =>
+          [`${login} as ${association}`, { body, association, userType: 'Bot', login }] as [
+            string,
+            Parameters<typeof commentContext>[0],
+          ],
+      ),
     ];
     for (const [why, comment] of refused) {
       // GitHub skips a job whose condition is falsy (false or null)
       expect({ why, runs: Boolean(evaluate(GATE_JOB_IF, commentContext(comment))) }).toEqual({ why, runs: false });
     }
     expect(evaluate(GATE_JOB_IF, pushContext('feature'))).toBe(false);
+  });
+
+  it('admits no bot by its association in the gate and guard conditions, and catches a dropped type check', () => {
+    const body = reviewOneBody(sha);
+    const report = 'EN:\nA38 report\n<!-- DFX-LOCAL-CI:v1 -->\n{}';
+    const typeCheck = "github.event.comment.user.type != 'Bot' && ";
+    for (const [name, condition] of [
+      ['gate', GATE_JOB_IF],
+      ['guard', GUARD_JOB_IF],
+    ]) {
+      expect(condition).toContain(typeCheck);
+      const mutated = condition.split(typeCheck).join('');
+      for (const [login, association] of BOT_ASSOCIATION_CASES) {
+        for (const text of name === 'guard' ? [body, report] : [body]) {
+          const context = commentContext({ body: text, association, userType: 'Bot', login });
+          const real = Boolean(evaluate(condition, context));
+          const weak = Boolean(evaluate(mutated, context));
+          expect({ name, login, association, real, weak }).toEqual({
+            name,
+            login,
+            association,
+            real: false,
+            weak: true,
+          });
+        }
+      }
+    }
+    // the guard's concurrency group sets such a run aside as well
+    const guardGroup = String((readWorkflow('a38-guard.yml').concurrency as Mapping).group);
+    for (const [login, association] of BOT_ASSOCIATION_CASES) {
+      expect(interpolate(guardGroup, commentContext({ body, association, userType: 'Bot', login }))).toBe(
+        'a38-pr-guard-idle-99',
+      );
+    }
   });
 
   it('runs the guard only for its marker comments, dispatched light runs, release runs and its sweep', () => {
@@ -2199,6 +2294,17 @@ describe('CI start rule: what the conditions do', () => {
     ]) {
       const comment = { body: reviewOneBody(sha), association: 'NONE', userType, login };
       expect({ comment, runs: runs(commentContext(comment)) }).toEqual({ comment, runs: false });
+    }
+    // a bot with CONTRIBUTOR or MEMBER (GitHub gives it once one of its commits is on the default branch)
+    for (const [login, association] of BOT_ASSOCIATION_CASES) {
+      for (const text of [reviewOneBody(sha), report]) {
+        const comment = { body: text, association, userType: 'Bot', login };
+        expect({ login, association, runs: runs(commentContext(comment)) }).toEqual({
+          login,
+          association,
+          runs: false,
+        });
+      }
     }
     expect(runs(commentContext({ body: reviewOneBody(sha, 1, 'Second review with Review session 1') }))).toBe(true);
     for (const comment of [
@@ -2741,6 +2847,49 @@ describeScript('CI start rule: the gate script', () => {
     }
   });
 
+  it('refuses a bot by its association in the comment filter, and catches a filter without the type check', () => {
+    const typeCheck = '.user.type != "Bot" and ';
+    expect(script).toContain(typeCheck);
+    const mutated = script.replace(typeCheck, '');
+    const refusedByFilter = 'No Review 1 comment with zero defects names the head';
+    for (const [login, association] of BOT_ASSOCIATION_CASES) {
+      const bot = comment({ author_association: association, user: { login, type: 'Bot' } });
+      // a write permission on record must not help a bot either
+      const permissions = { [login]: { permission: 'write' } };
+      for (const c of [
+        { comment: bot, permissions },
+        { event: 'workflow_dispatch' as const, comments: [[bot]], permissions },
+      ]) {
+        const real = run(c);
+        expect({
+          login,
+          association,
+          dispatched: real.dispatched,
+          filtered: real.output.includes(refusedByFilter),
+        }).toEqual({
+          login,
+          association,
+          dispatched: [],
+          filtered: true,
+        });
+        // without the type check the bot passes the filter (and only the login check of the permission loop holds)
+        const weak = run(c, mutated);
+        expect({ login, association, filtered: weak.output.includes(refusedByFilter) }).toEqual({
+          login,
+          association,
+          filtered: false,
+        });
+      }
+    }
+    // a person with the same associations still passes
+    for (const association of ['CONTRIBUTOR', 'MEMBER']) {
+      expect(
+        run({ comment: comment({ author_association: association, user: { login: 'reviewer', type: 'User' } }) })
+          .dispatched,
+      ).toEqual([DISPATCH]);
+    }
+  });
+
   // Each mutation alone weakens the platform App rule; the case named with it then ends otherwise. A mutation may
   // change several places at once (re-adding the retired login in both places of the script).
   const appMutations: [string, [string, string][], Case][] = [
@@ -2760,8 +2909,13 @@ describeScript('CI start rule: the gate script', () => {
       { comment: app('dfx-agent[bot]'), permissions: {} },
     ],
     [
+      // with the filter's type check no other bot reaches the loop, so this needs that check dropped as well; the
+      // narrow exemption then still holds the bot off (it fails the login check)
       'any [bot] login exempt',
-      [['"dfx-agent[bot]") allowed=', '*\\[bot\\]) allowed=']],
+      [
+        ['"dfx-agent[bot]") allowed=', '*\\[bot\\]) allowed='],
+        ['.user.type != "Bot" and ', ''],
+      ],
       {
         comment: comment({ author_association: 'COLLABORATOR', user: { login: 'renovate[bot]', type: 'Bot' } }),
         permissions: {},

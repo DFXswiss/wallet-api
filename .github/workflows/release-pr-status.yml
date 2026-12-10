@@ -23,7 +23,9 @@
 # is judged, and one failure fails the status of that SHA (fail closed).
 # A status is posted only when its state or description changes, so the sweep stays below GitHub's limit of statuses
 # per commit and name. Do not add a YAML conditional that skips a status (the job condition below only sets aside the
-# completion of a signal run that did not run its job; the sweep still judges every pull request).
+# completion of a signal run that did not succeed: one that did not run its job, or one that failed in its exact first
+# step "Check the release pull request", such as a case variant of a release branch; the sweep still judges every pull
+# request).
 
 name: Release pull request status
 

@@ -19,14 +19,26 @@ export const ZERO_DEFECTS = '"defects":0';
 export const RELEASE_STATUS_NAMES = ['Release source branch', 'Release PR from the bot'];
 
 // The platform's GitHub App (its login as GitHub shows it; the App `dfx-agent` of DFXswiss/agent): it posts the Review 1
-// of the pull requests it opens, is no collaborator and has the association NONE. Only its current login: the earlier
+// of the pull requests it opens, is no collaborator, and its association (NONE, or CONTRIBUTOR once one of its commits is on the default branch) is no
+// proof of anything. Only its current login: the earlier
 // `dfx-agent-ci[bot]` no longer exists, and a login no App holds could be registered by anyone.
 export const PLATFORM_APPS = ['dfx-agent[bot]'];
 export const RETIRED_APP_LOGINS = ['dfx-agent-ci[bot]'];
+// Bots with the associations GitHub gives them (CONTRIBUTOR once one of their commits is on the default branch; MEMBER
+// as well): none of them may start the gate or the guard.
+export const BOT_ASSOCIATION_CASES: [string, string][] = [
+  'github-actions[bot]',
+  'renovate[bot]',
+  'dependabot[bot]',
+].flatMap((login) => ['CONTRIBUTOR', 'MEMBER'].map((association) => [login, association] as [string, string]));
 
+// A person (user.type not Bot) with a listed association, or exactly the platform App. GitHub gives an App or bot
+// account the association CONTRIBUTOR (or MEMBER) once one of its commits is on the default branch, so the association
+// alone never admits a bot.
 const trustedAuthor =
+  "(github.event.comment.user.type != 'Bot' && (" +
   TRUSTED_ASSOCIATIONS.map((a) => `github.event.comment.author_association == '${a}'`).join(' || ') +
-  " || (github.event.comment.user.type == 'Bot' && github.event.comment.user.login == 'dfx-agent[bot]')";
+  ")) || (github.event.comment.user.type == 'Bot' && github.event.comment.user.login == 'dfx-agent[bot]')";
 
 /** A release pull request of auto-release-pr.yaml: develop -> staging or staging -> main, head here, opened by the bot. */
 export const RELEASE_PR_IF =

@@ -291,14 +291,18 @@ The owner's rule, binding for every workflow of this repository: **No CI before 
    they get no review comments (section "Merging"), so they keep their light checks automatically, draft or not, and
    the signals of their status (below).
 
-A Review 1 comment for the head is an issue comment on the pull request whose author is `OWNER`, `MEMBER`,
-`COLLABORATOR` or `CONTRIBUTOR` (GitHub's `author_association`; an organization member with a private membership shows
-as `CONTRIBUTOR`) and has write, maintain or admin permission on this repository (the gate reads it through
-`GET /repos/{repo}/collaborators/{login}/permission` before it dispatches anything), or whose author is the
-platform's GitHub App, `dfx-agent[bot]` with `user.type` `Bot`, its only current login (the A38 guard counts only the
-pull request author's review comments, so a pull request the App `dfx-agent` opened gets its Review 1 from that App; an
-App has the association `NONE`, is no collaborator, and needs no permission check; any other bot is refused, and a
-login no App holds is never listed, because anyone could register it later), that holds `<!-- A38-REVIEW:v1 -->`, a first-run title line
+A Review 1 comment for the head is an issue comment on the pull request whose author is a person (`user.type` not
+`Bot`) with the association `OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR` (GitHub's `author_association`; an
+organization member with a private membership shows as `CONTRIBUTOR`) and write, maintain or admin permission on this
+repository (the gate reads it through `GET /repos/{repo}/collaborators/{login}/permission` before it dispatches
+anything), or whose author is the platform's GitHub App, `dfx-agent[bot]` with `user.type` `Bot`, its only current
+login (the A38 guard counts only the pull request author's review comments, so a pull request the App `dfx-agent`
+opened gets its Review 1 from that App; an App is no collaborator and needs no permission check). The association is
+never accepted for a bot: GitHub gives an App or bot account the association `CONTRIBUTOR` once one of its commits is
+on the default branch (`dfx-agent[bot]` and `github-actions[bot]` comment with `CONTRIBUTOR`), so every condition
+checks `user.type` first, and any other bot is refused whatever its association (`github-actions[bot]`,
+`renovate[bot]`, `dependabot[bot]`, ...). A login no App holds is never listed, because anyone could register it later. The
+comment holds `<!-- A38-REVIEW:v1 -->`, a first-run title line
 `First review with <reviewer>` (or `Erster Review mit <reviewer>`), and in the JSON block between the markers `"head"`
 equal to the pull request's current 40-hex head and zero defects, written compactly as A38 writes its JSON:
 `"defects":0`, without a space. A spaced form such as `"defects": 0` does not start the gate (its job condition looks
@@ -313,8 +317,9 @@ runs is none.
 
 `.github/workflows/ci-after-review-1.yml` ("ci after review 1") runs on every new issue comment, but its only job runs
 only for a comment on a pull request that holds `<!-- A38-REVIEW:v1 -->`, `First review with ` or
-`Erster Review mit ` (any reviewer) and the text `"defects":0` (the compact JSON A38 writes), and whose author is
-`OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR`, or the platform App (`dfx-agent[bot]` with `user.type` `Bot`); for every other comment the job is skipped and takes no runner. It
+`Erster Review mit ` (any reviewer) and the text `"defects":0` (the compact JSON A38 writes), and whose author is a
+person (`user.type` not `Bot`) with the association `OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR`, or the
+platform App (`dfx-agent[bot]` with `user.type` `Bot`); for every other comment the job is skipped and takes no runner. It
 checks out nothing and runs no code of the pull request. With `gh api` it reads the pull request and the comment and
 checks that the comment has a first-run title line naming a reviewer, that its JSON names the current head with zero
 defects (and, when it lists lanes, exactly `conformity-a` with `logic-a`), that the pull request is open, that its head
@@ -434,9 +439,10 @@ dispatch runs the workflow file of the branch's new tip. Changes to workflow fil
 
 Two workflows run a job for comments, and only for A38 comments of the review process: the gate (above) for a
 Review 1 comment with `"defects":0`, and the guard (`a38-guard.yml`) for a comment that carries the Review marker
-`<!-- A38-REVIEW:v1 -->` or the local CI report marker `<!-- DFX-LOCAL-CI:v1 -->`, in both cases only by `OWNER`,
-`MEMBER`, `COLLABORATOR` or `CONTRIBUTOR` (a private organization member shows as `CONTRIBUTOR`) or by the platform App
-(`dfx-agent[bot]`, `user.type` `Bot`; no other bot), and only on a pull request. The association
+`<!-- A38-REVIEW:v1 -->` or the local CI report marker `<!-- DFX-LOCAL-CI:v1 -->`, in both cases only by a person
+(`user.type` not `Bot`) with the association `OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR` (a private
+organization member shows as `CONTRIBUTOR`) or by the platform App (`dfx-agent[bot]`, `user.type` `Bot`; no other bot,
+whatever its association), and only on a pull request. The association
 alone proves no write access (`CONTRIBUTOR` covers any earlier contributor too): the gate dispatches only after the
 API shows the author's `permission` as `admin`, `maintain` or `write` (the platform App without that lookup); the guard
 judges the evidence itself. These runs build and test nothing and run no code of the pull request: the gate (about
@@ -555,8 +561,9 @@ runs of `wallet-api-ci.yml` run the light jobs, draft or not (no label needed); 
 | `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml` (deploy) | nothing                                                                    | push to their branch, by hand                                                        |
 
 The guard consumes the comment markers `<!-- A38-REVIEW:v1 -->` (the Review comments) and `<!-- DFX-LOCAL-CI:v1 -->`
-(the local CI report) (docs/a38-guard.md of the pinned agent revision); a comment of another author than `OWNER`,
-`MEMBER`, `COLLABORATOR` or `CONTRIBUTOR` (a first-time contributor, for example) reaches it through the sweep. Its own comments stay set aside
+(the local CI report) (docs/a38-guard.md of the pinned agent revision); a comment of another author than a person
+with `OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR` or the platform App (a first-time contributor or another bot,
+for example) reaches it through the sweep. Its own comments stay set aside
 as in the template. Unlike the template it follows the completed light runs (`Wallet API CI`), but only dispatched ones
 and successful `pull_request` runs whose head is `develop` or `staging` of this repository (a release pull request);
 every other completion is set aside. A cancelled or skipped run never starts the guard: a dispatched light run that a new commit or

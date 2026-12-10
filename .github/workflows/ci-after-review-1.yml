@@ -1,10 +1,12 @@
 # Gate of the CI start rule (CONTRIBUTING.md): no CI before Review 1. It starts the light checks of a pull request once
 # a Review 1 comment names the pull request's current head:
-# - an issue comment on a pull request by OWNER, MEMBER, COLLABORATOR or CONTRIBUTOR (author_association; an
-#   organization member with a private membership shows as CONTRIBUTOR) whose author has write, maintain or admin
-#   permission on this repository (checked through the API before anything is dispatched), or by the platform's GitHub
-#   App, `dfx-agent[bot]` with user.type Bot, its only current login (it posts the Review 1 of the pull requests it
-#   opens; an App is no collaborator and has no permission to check; any other bot is refused), and that holds
+# - an issue comment on a pull request by a person (user.type not Bot) with OWNER, MEMBER, COLLABORATOR or
+#   CONTRIBUTOR (author_association; an organization member with a private membership shows as CONTRIBUTOR) who has
+#   write, maintain or admin permission on this repository (checked through the API before anything is dispatched), or
+#   by the platform's GitHub App, `dfx-agent[bot]` with user.type Bot, its only current login (it posts the Review 1 of
+#   the pull requests it opens; an App is no collaborator and has no permission to check). A bot's association is never
+#   accepted: GitHub gives an App or bot account CONTRIBUTOR once one of its commits is on the default branch, so any
+#   other bot is refused whatever its association. The comment holds
 #   `<!-- A38-REVIEW:v1 -->` and a first-run title `First review with <reviewer>` (or `Erster Review mit <reviewer>`),
 #   any reviewer: a platform review session (`Review session <ID>`) or a local review run (the model it names), every
 #   Review 1 comment the A38 guard counts; whose JSON block names the current head (`"head"`) with `"defects": 0`, and
@@ -52,7 +54,7 @@ permissions:
 jobs:
   gate:
     name: Start light checks after Review 1
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '<!-- A38-REVIEW:v1 -->') && (contains(github.event.comment.body, 'First review with ') || contains(github.event.comment.body, 'Erster Review mit ')) && contains(github.event.comment.body, '"defects":0') && (github.event.comment.author_association == 'OWNER' || github.event.comment.author_association == 'MEMBER' || github.event.comment.author_association == 'COLLABORATOR' || github.event.comment.author_association == 'CONTRIBUTOR' || (github.event.comment.user.type == 'Bot' && github.event.comment.user.login == 'dfx-agent[bot]')))
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '<!-- A38-REVIEW:v1 -->') && (contains(github.event.comment.body, 'First review with ') || contains(github.event.comment.body, 'Erster Review mit ')) && contains(github.event.comment.body, '"defects":0') && ((github.event.comment.user.type != 'Bot' && (github.event.comment.author_association == 'OWNER' || github.event.comment.author_association == 'MEMBER' || github.event.comment.author_association == 'COLLABORATOR' || github.event.comment.author_association == 'CONTRIBUTOR')) || (github.event.comment.user.type == 'Bot' && github.event.comment.user.login == 'dfx-agent[bot]')))
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -117,7 +119,7 @@ jobs:
             def first_run: if (.lanes | type) == "array" and (.lanes | length) > 0
               then ([.lanes[] | .id?] | sort) == ["conformity-a", "logic-a"] else true end;
             def review1($head):
-              ((.author_association | IN("OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"))
+              ((.user.type != "Bot" and (.author_association | IN("OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR")))
                 or (.user.type == "Bot" and .user.login == "dfx-agent[bot]"))
               and ((.body // "") | test("(^|\n)[ \t]*(First review with|Erster Review mit) [^ \t\n]"))
               and (block | type == "object" and .head == $head and .defects == 0 and first_run);'
