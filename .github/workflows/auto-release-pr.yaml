@@ -5,8 +5,9 @@ name: Auto Release PR
 #   staging -> main
 # Every push to develop or staging and every manual dispatch checks both pairs, so a waiting run that a newer one
 # replaced in the concurrency group loses nothing. Release pull requests come only from this workflow, as
-# github-actions[bot]; a pull request of a pair opened by anyone else is closed. An AI agent may merge
-# develop -> staging under the conditions in CONTRIBUTING.md; only a person merges staging -> main.
+# github-actions[bot]; a pull request of a pair opened by anyone else is closed, and so is every pull request of this
+# repository from develop or staging into staging or main that is no pair (develop -> main), whoever opened it.
+# An AI agent may merge develop -> staging under the conditions in CONTRIBUTING.md; only a person merges staging -> main.
 on:
   push:
     branches: [develop, staging]
@@ -40,6 +41,21 @@ jobs:
         run: |
           set -euo pipefail
           bot='github-actions[bot]'
+          # A pull request of this repository from a release branch into a release base that is no pair (develop ->
+          # main) shares the head SHA of a release pull request and fails its commit status "Release source branch":
+          # it is closed, whoever opened it.
+          for head in develop staging; do
+            for base in staging main; do
+              [ "${head}" != "${base}" ] || continue
+              case " ${PAIRS} " in *" ${head}:${base} "*) continue ;; esac
+              stray_note="Closed: ${head} -> ${base} is no release pair; the release pull requests are ${PAIRS// /, } (CONTRIBUTING.md, \"Branch flow and deployments\")."
+              stray_prs=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=${base}&head=${GITHUB_REPOSITORY_OWNER}:${head}&per_page=100" --jq '.[] | select(.head.repo.full_name == "'"${GITHUB_REPOSITORY}"'") | .number')
+              for number in ${stray_prs}; do
+                echo "Closing #${number}: ${head} -> ${base} is no release pair."
+                gh pr close "${number}" --repo "${GITHUB_REPOSITORY}" --comment "${stray_note}"
+              done
+            done
+          done
           for pair in $PAIRS; do
             head="${pair%%:*}"
             base="${pair##*:}"

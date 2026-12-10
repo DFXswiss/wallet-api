@@ -78,7 +78,10 @@ The repository starts with `main` only. On a push to `main`, the `ensure-branche
 
 The release pull requests `develop` -> `staging` and `staging` -> `main` are opened only by the Auto Release PR workflow,
 as `github-actions[bot]`. A person does not open them. On the next push to `develop` or `staging`, the workflow closes a
-pull request of either pair that anyone else opened and opens its own. The status "Release PR from the bot" fails any
+pull request of either pair that anyone else opened and opens its own. It also closes, with a comment and whoever
+opened it, every pull request of this repository from `develop` or `staging` into `staging` or `main` that is no pair
+(`develop` -> `main`), because it shares the head SHA of a release pull request and fails its "Release source branch"
+status. The status "Release PR from the bot" fails any
 other author, and the status "Release source branch" fails a pull request into `staging` whose head is not this
 repository's `develop` and one into `main` whose head is not this repository's `staging`.
 
