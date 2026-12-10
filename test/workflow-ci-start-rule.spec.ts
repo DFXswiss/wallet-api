@@ -39,10 +39,15 @@ export const SERIALIZED_CONTROL = ['a38-guard.yml', 'release-pr-status.yml', 'au
 export const MANUAL_TRIGGERS = ['workflow_dispatch', 'workflow_call'];
 export const PR_TRIGGERS = ['pull_request', 'pull_request_target'];
 export const PR_TYPES = ['opened', 'synchronize', 'reopened', 'ready_for_review', 'labeled'];
+// The gate of every job of a light pull request workflow. A `labeled` event re-runs the light checks of a pull request
+// that is not a draft or carries `ci` and never skips them there: GitHub's required checks read only the newest check
+// suite of a workflow, and a skipped job reports success, so a skipped newer run would hide a red one. A skipped run
+// arises only on a draft without `ci`, which cannot be merged; ready_for_review starts a new real run.
 export const GATE =
-  "github.event_name != 'pull_request' || ((!github.event.pull_request.draft || " +
-  "contains(github.event.pull_request.labels.*.name, 'ci')) && (github.event.action != 'labeled' || " +
-  "github.event.label.name == 'ci'))";
+  "github.event_name != 'pull_request' || !github.event.pull_request.draft || " +
+  "contains(github.event.pull_request.labels.*.name, 'ci')";
+// The concurrency group of a light pull request workflow: one per pull request or pushed ref, never per run.
+export const PR_GROUP = '${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}';
 
 const workflowDir = join(__dirname, '..', '.github', 'workflows');
 
@@ -157,6 +162,9 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
     if (!group.includes('github.ref')) problems.push('d) concurrency group is not keyed by github.ref');
     if (prTriggered && !group.includes('github.event.pull_request.number')) {
       problems.push('d) concurrency group is not keyed by github.event.pull_request.number');
+    } else if (prTriggered && !control && group.includes('github.ref') && group !== PR_GROUP) {
+      // a group of its own per event or run (such as a -label-<run_id> suffix) cancels nothing
+      problems.push(`d) concurrency group is not exactly ${PR_GROUP}`);
     }
   }
 
@@ -177,10 +185,7 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
 
 const lightWorkflow = (): Mapping => ({
   on: { pull_request: { types: [...PR_TYPES] }, push: { branches: ['develop'] }, workflow_dispatch: null },
-  concurrency: {
-    group: '${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}',
-    'cancel-in-progress': true,
-  },
+  concurrency: { group: PR_GROUP, 'cancel-in-progress': true },
   jobs: { lint: { if: GATE, 'runs-on': 'ubuntu-latest', steps: [{ run: 'npm run lint' }] } },
 });
 
@@ -270,6 +275,13 @@ describe('CI start rule', () => {
       'c) pull_request type unlabeled is not allowed',
       'c) job lint lacks the draft/label gate',
     ]);
+    // the earlier gate skipped every job on a `labeled` event for another label; that skipped, newer run hid a red one
+    const skipsOnLabel = lightWorkflow();
+    (skipsOnLabel.jobs as Record<string, Mapping>).lint.if =
+      "github.event_name != 'pull_request' || ((!github.event.pull_request.draft || " +
+      "contains(github.event.pull_request.labels.*.name, 'ci')) && (github.event.action != 'labeled' || " +
+      "github.event.label.name == 'ci'))";
+    expect(startRuleProblems('wallet-api-ci.yml', skipsOnLabel)).toEqual(['c) job lint lacks the draft/label gate']);
     const implicit = lightWorkflow();
     (implicit.on as Mapping).pull_request = null;
     expect(startRuleProblems('wallet-api-ci.yml', implicit)).toEqual([
@@ -287,6 +299,12 @@ describe('CI start rule', () => {
       'd) concurrency lacks cancel-in-progress: true',
       'd) concurrency group is not keyed by github.ref',
       'd) concurrency group is not keyed by github.event.pull_request.number',
+    ]);
+    const perLabel = lightWorkflow();
+    (perLabel.concurrency as Mapping).group =
+      `${PR_GROUP}\${{ github.event.action == 'labeled' && format('-label-{0}', github.run_id) || '' }}`;
+    expect(startRuleProblems('wallet-api-ci.yml', perLabel)).toEqual([
+      `d) concurrency group is not exactly ${PR_GROUP}`,
     ]);
     const none = lightWorkflow();
     delete none.concurrency;

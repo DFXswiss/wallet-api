@@ -258,14 +258,21 @@ The owner's decision of 2026-12-10, binding for every workflow of this repositor
    guard or platform CI controller). They start only by hand, by a person or on a person's explicit order. No suite is
    deleted; each stays runnable by hand.
 5. A newer commit cancels the CI run of the older one at once: `wallet-api-ci.yml` has one concurrency group per pull
-   request or pushed branch with `cancel-in-progress: true`. A `labeled` event for a label other than `ci` gets a group
-   of its own and cancels nothing. The deploy workflows keep their non-cancelling serialization.
+   request or pushed branch with `cancel-in-progress: true`. The deploy workflows keep their non-cancelling
+   serialization.
 
 Light checks (`.github/workflows/wallet-api-ci.yml`, on `pull_request` with the types `opened`, `synchronize`,
 `reopened`, `ready_for_review` and `labeled`, on every push to `develop`, `staging` and `main`, and by hand): Format,
 Lint, Build and Test. They need no service, database, browser or Docker build and take well under a minute each
 (Format 27 s, Lint 32 s, Build 24 s, Test 53 s on average over the runs of 2026-12-10). Every job carries the gate of
-points 1 to 3; GitHub compares label names without case, so `CI` is the label `ci` as well.
+points 1 to 3: on a pull request it runs only when the pull request is not a draft or carries the label `ci`. GitHub
+compares label names without case, so `CI` is the label `ci` as well.
+
+Every `labeled` event, whatever the label, re-runs the light checks of a pull request that is not a draft or carries
+`ci`; it never skips them there. This matters because GitHub's required checks read only the newest check suite of a
+workflow on a commit, and a job skipped by its `if:` reports success: a skipped newer run would hide a red one. A
+skipped run arises only on a draft without `ci`, which cannot be merged, and leaving draft (`ready_for_review`) starts a
+new real run that becomes the newest suite.
 
 Heavy suites (`.github/workflows/wallet-api-heavy.yml`, `workflow_dispatch` only): Architecture, Sync tests and Spark
 tests, each with a Postgres service. Start them for a branch with
