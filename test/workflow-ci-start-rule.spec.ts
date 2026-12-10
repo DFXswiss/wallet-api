@@ -115,6 +115,26 @@ export function labelNames(condition: string): string[] {
 
 const DOCKER_ACTION = /^docker\//;
 const DOCKER_RUN = /\bdocker(?:-compose|\s+(?:build|buildx|compose|run))\b/;
+// A Docker build or a container run, also in a deploy job that only retags images.
+const DOCKER_BUILD = /\bdocker(?:-compose|\s+(?:build|compose|run)|\s+buildx\s+(?:build|bake))\b/;
+const DOCKER_BUILD_ACTION = /^docker\/(?:build-push-action|bake-action)@/;
+// The heavy suites and every way to start a workflow from a job.
+const HEAVY_COMMAND =
+  /\bnpm\s+run\s+(?:check:architecture|test:sync|test:spark)\b|\bjest\s+-c\s+jest\.(?:architecture|sync|spark)\./;
+const WORKFLOW_START =
+  /\bgh\s+workflow\s+run\b|\bgh\s+run\s+rerun\b|\/actions\/workflows\/[^\s"']*\/dispatches\b|\bgh\s+api\b[^\n]*\/actions\/runs\/[^\s"']*\/rerun/;
+const HEAVY_WORKFLOW_USE = /wallet-api-heavy\.ya?ml/;
+// The tools of a build or a test, which a control job never calls.
+const BUILD_TOOL = /(?:^|[\s;&|(`])(?:npm|npx|node|yarn|pnpm|make|docker)(?=\s|$)/m;
+const BUILD_ACTION = /^(?:actions\/setup-node|docker\/)/;
+// Docker in deploy jobs: build-and-push builds and pushes the image; promote only retags it (`docker buildx
+// imagetools`) and builds nothing.
+export const DOCKER_JOBS: Record<string, Record<string, 'build' | 'retag'>> = {
+  'wallet-api-dev.yml': { 'build-and-push': 'build', promote: 'retag' },
+  'wallet-api-stg.yml': { 'build-and-push': 'build', promote: 'retag' },
+  'wallet-api-prd.yml': { 'build-and-push': 'build', promote: 'retag' },
+};
+export const REF_GROUP = '${{ github.workflow }}-${{ github.ref }}';
 
 /** The reasons why a workflow breaks the CI start rule; empty when it keeps it. */
 export function startRuleProblems(file: string, workflow: Mapping): string[] {
@@ -178,12 +198,42 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
     if (!isMapping(concurrency) || concurrency['cancel-in-progress'] !== true) {
       problems.push('d) concurrency lacks cancel-in-progress: true');
     }
-    if (!group.includes('github.ref')) problems.push('d) concurrency group is not keyed by github.ref');
-    if (prTriggered && !group.includes('github.event.pull_request.number')) {
-      problems.push('d) concurrency group is not keyed by github.event.pull_request.number');
-    } else if (prTriggered && !control && group.includes('github.ref') && group !== PR_GROUP) {
-      // a group of its own per event or run (such as a -label-<run_id> suffix) cancels nothing
-      problems.push(`d) concurrency group is not exactly ${PR_GROUP}`);
+    // one group per pull request or ref, never per commit, event or run: such a group cancels nothing
+    const expected = prTriggered ? PR_GROUP : REF_GROUP;
+    if (group !== expected) problems.push(`d) concurrency group is not exactly ${expected}`);
+  }
+
+  // h) rule 4 for every job that starts automatically: no service, container or heavy suite, no start of another
+  // workflow, and Docker only in the deploy jobs (build-and-push builds, promote only retags).
+  if (automatic.length > 0) {
+    for (const [id, job] of jobs) {
+      const light = (LIGHT[file] ?? []).includes(id);
+      if (!light && job.services !== undefined) problems.push(`h) job ${id} has services`);
+      if (!light && job.container !== undefined) problems.push(`h) job ${id} has a container`);
+      if (HEAVY_WORKFLOW_USE.test(String(job.uses ?? ''))) problems.push(`h) job ${id} calls the heavy workflow`);
+      const docker = DOCKER_JOBS[file]?.[id];
+      const steps = Array.isArray(job.steps) ? (job.steps as Mapping[]) : [];
+      for (const step of steps) {
+        const run = String(step.run ?? '');
+        const uses = String(step.uses ?? '');
+        if (HEAVY_COMMAND.test(run)) problems.push(`h) job ${id} runs a heavy suite`);
+        if (WORKFLOW_START.test(run) || HEAVY_WORKFLOW_USE.test(uses)) problems.push(`h) job ${id} starts a workflow`);
+        if (light || docker === 'build') continue;
+        const dockerStep = DOCKER_ACTION.test(uses) || DOCKER_RUN.test(run);
+        const dockerBuild = DOCKER_BUILD_ACTION.test(uses) || DOCKER_BUILD.test(run);
+        if (docker === 'retag' ? dockerBuild : dockerStep) problems.push(`h) job ${id} builds or runs Docker`);
+      }
+    }
+  }
+
+  // i) a control job does control work only: no build or test tool.
+  for (const [id, job] of jobs) {
+    if (!(CONTROL[file] ?? []).includes(id)) continue;
+    const steps = Array.isArray(job.steps) ? (job.steps as Mapping[]) : [];
+    for (const step of steps) {
+      const tool = BUILD_TOOL.exec(String(step.run ?? ''));
+      if (tool) problems.push(`i) control job ${id} runs ${tool[0].trim().replace(/^[;&|(`]/, '')}`);
+      if (BUILD_ACTION.test(String(step.uses ?? ''))) problems.push(`i) control job ${id} uses ${String(step.uses)}`);
     }
   }
 
@@ -205,6 +255,8 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
     for (const name of names) {
       if (!LIGHT_TRIGGERS.includes(name)) problems.push(`f) light workflow starts on ${name}`);
     }
+    if (!names.includes('workflow_dispatch')) problems.push('f) light workflow lacks workflow_dispatch');
+    if (!names.includes('push')) problems.push('f) light workflow lacks push to the long-lived branches');
     if (names.includes('push')) {
       const push = triggers.push;
       const branches = isMapping(push) ? push.branches : undefined;
@@ -369,8 +421,22 @@ describe('CI start rule', () => {
     };
     expect(startRuleProblems('wallet-api-ci.yml', perSha)).toEqual([
       'd) concurrency lacks cancel-in-progress: true',
-      'd) concurrency group is not keyed by github.ref',
-      'd) concurrency group is not keyed by github.event.pull_request.number',
+      `d) concurrency group is not exactly ${PR_GROUP}`,
+    ]);
+    // a control signal or a push-only workflow needs the exact group as well
+    const signal = {
+      on: { pull_request: { types: ['opened'] } },
+      concurrency: { group: `${PR_GROUP}-\${{ github.run_id }}`, 'cancel-in-progress': true },
+      jobs: { event: { 'runs-on': 'ubuntu-latest', steps: [{ run: 'echo signal' }] } },
+    };
+    expect(startRuleProblems('a38-pr-event.yml', signal)).toEqual([`d) concurrency group is not exactly ${PR_GROUP}`]);
+    const perCommit = {
+      on: { push: { branches: ['main'] } },
+      concurrency: { group: `${REF_GROUP}-\${{ github.sha }}`, 'cancel-in-progress': true },
+      jobs: { ensure: { 'runs-on': 'ubuntu-latest', steps: [] } },
+    };
+    expect(startRuleProblems('ensure-branches.yml', perCommit)).toEqual([
+      `d) concurrency group is not exactly ${REF_GROUP}`,
     ]);
     const perLabel = lightWorkflow();
     (perLabel.concurrency as Mapping).group =
@@ -380,7 +446,7 @@ describe('CI start rule', () => {
     ]);
     const none = lightWorkflow();
     delete none.concurrency;
-    expect(startRuleProblems('wallet-api-ci.yml', none)).toHaveLength(3);
+    expect(startRuleProblems('wallet-api-ci.yml', none)).toHaveLength(2);
     // a control workflow on push needs it as well, unless it is serialized by design
     const ensure = { on: { push: { branches: ['main'] } }, jobs: { ensure: {} } };
     expect(startRuleProblems('ensure-branches.yml', ensure)).toHaveLength(2);
@@ -426,6 +492,71 @@ describe('CI start rule', () => {
     );
   });
 
+  it('f) requires workflow_dispatch and push in a light workflow', () => {
+    const noDispatch = lightWorkflow();
+    delete (noDispatch.on as Mapping).workflow_dispatch;
+    expect(startRuleProblems('wallet-api-ci.yml', noDispatch)).toEqual(['f) light workflow lacks workflow_dispatch']);
+    const noPush = lightWorkflow();
+    delete (noPush.on as Mapping).push;
+    expect(startRuleProblems('wallet-api-ci.yml', noPush)).toEqual([
+      'f) light workflow lacks push to the long-lived branches',
+    ]);
+  });
+
+  it('h) refuses heavy work in any job that starts automatically', () => {
+    const signal = readWorkflow('a38-pr-event.yml');
+    const event = (signal.jobs as Record<string, Mapping>).event;
+    event.services = { postgres: { image: 'postgres:16' } };
+    event.container = 'node:24';
+    event.steps = [{ run: 'npm ci && npm run test:sync' }];
+    expect(startRuleProblems('a38-pr-event.yml', signal)).toEqual([
+      'h) job event has services',
+      'h) job event has a container',
+      'h) job event runs a heavy suite',
+      'i) control job event runs npm',
+    ]);
+    const source = readWorkflow('release-source-branch.yml');
+    (source.jobs as Record<string, Mapping>).signal.steps = [
+      { run: 'gh workflow run wallet-api-heavy.yml --ref "$GITHUB_HEAD_REF"' },
+      { run: 'gh api -X POST repos/o/r/actions/workflows/wallet-api-heavy.yml/dispatches -f ref=develop' },
+      { run: 'gh run rerun 1' },
+      { uses: './.github/workflows/wallet-api-heavy.yml' },
+    ];
+    expect(startRuleProblems('release-source-branch.yml', source)).toEqual(
+      Array(4).fill('h) job signal starts a workflow'),
+    );
+    const deploy = readWorkflow('wallet-api-dev.yml');
+    const jobs = deploy.jobs as Record<string, Mapping>;
+    jobs['build-and-push'].services = { postgres: { image: 'postgres:16' } };
+    (jobs.promote.steps as Mapping[]).push({ run: 'docker build -t x .' }, { uses: 'docker/build-push-action@0' });
+    expect(startRuleProblems('wallet-api-dev.yml', deploy)).toEqual([
+      'h) job build-and-push has services',
+      'h) job promote builds or runs Docker',
+      'h) job promote builds or runs Docker',
+    ]);
+    const light = lightWorkflow();
+    (light.jobs as Record<string, Mapping>).lint.steps = [{ run: 'npm test && npm run test:spark' }];
+    expect(startRuleProblems('wallet-api-ci.yml', light)).toEqual(['h) job lint runs a heavy suite']);
+    const called = {
+      on: { push: { branches: ['main'] } },
+      jobs: { ensure: { uses: './.github/workflows/wallet-api-heavy.yml' } },
+    };
+    expect(startRuleProblems('ensure-branches.yml', called)).toContain('h) job ensure calls the heavy workflow');
+  });
+
+  it('i) refuses build and test tools in a control job', () => {
+    for (const run of ['npm ci && npm test', 'node script.js', 'yarn build', 'pnpm i', 'make test', 'npx jest']) {
+      const signal = readWorkflow('a38-pr-event.yml');
+      (signal.jobs as Record<string, Mapping>).event.steps = [{ run: `echo x\n${run}` }];
+      expect(startRuleProblems('a38-pr-event.yml', signal)).toEqual([`i) control job event runs ${run.split(' ')[0]}`]);
+    }
+    const setup = readWorkflow('auto-release-pr.yaml');
+    (setup.jobs as Record<string, Mapping>)['create-release-pr'].steps = [{ uses: 'actions/setup-node@0' }];
+    expect(startRuleProblems('auto-release-pr.yaml', setup)).toEqual([
+      'i) control job create-release-pr uses actions/setup-node@0',
+    ]);
+  });
+
   it('g) refuses a deploy or serialized control workflow that cancels or changes its group', () => {
     const deploy = readWorkflow('wallet-api-prd.yml');
     const promote = (deploy.jobs as Record<string, Mapping>).promote;
@@ -460,7 +591,7 @@ describe('CI start rule', () => {
     ]);
     const full = lightWorkflow();
     (full.jobs as Record<string, Mapping>).lint.steps = [
-      { if: "contains(github.event.pull_request.labels.*.name, 'ci:full')", run: 'npm run test:sync' },
+      { if: "contains(github.event.pull_request.labels.*.name, 'ci:full')", run: 'npm run lint -- --max-warnings 0' },
     ];
     expect(startRuleProblems('wallet-api-ci.yml', full)).toEqual([
       'e) job lint reacts to the label ci:full; only ci exists',

@@ -311,11 +311,19 @@ head is built, and the promote job is serialized per tag with `cancel-in-progres
 `test/workflow-ci-start-rule.spec.ts` (part of `npm test`, so of the light check Test) reads every workflow and fails
 when a job outside its light, control or deploy lists can start automatically; when a light workflow has a trigger
 other than `pull_request`, `push` to listed branches among `develop`, `staging` and `main`, `workflow_dispatch` or
-`workflow_call`; when a light job has a service, a container or a Docker step; when a job of a pull request workflow
-lacks the gate or its `pull_request` types are not exactly `opened`, `synchronize`, `reopened`, `ready_for_review` and
-`labeled`; when a push or pull request workflow lacks the cancelling concurrency; when a deploy or serialized control
-workflow loses its non-cancelling concurrency (`cancel-in-progress: false` and today's group names); when a workflow
-other than a control workflow uses `schedule` or `workflow_run`; or when a condition reacts to a label other than `ci`.
+`workflow_call`, or lacks `push` or `workflow_dispatch`; when a light job has a service, a container or a Docker step;
+when any job that starts automatically (light, control or deploy) has a service or a container, runs a heavy suite
+(`npm run check:architecture`, `npm run test:sync`, `npm run test:spark`), starts a workflow (`gh workflow run`, a
+workflow dispatch or re-run through the API, `gh run rerun`, a call of `wallet-api-heavy.yml`) or uses Docker outside
+the deploy jobs (`build-and-push` builds the image, `promote` only retags it); when a control job runs a build or test
+tool (`npm`, `npx`, `node`, `yarn`, `pnpm`, `make`, `docker`) or `actions/setup-node`; when a job of a pull request
+workflow lacks the gate or its `pull_request` types are not exactly `opened`, `synchronize`, `reopened`,
+`ready_for_review` and `labeled`; when a push or pull request workflow other than a deploy or serialized control
+workflow lacks `cancel-in-progress: true` or its group is not exactly
+`${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}` (with a pull request trigger) or
+`${{ github.workflow }}-${{ github.ref }}` (push only); when a deploy or serialized control workflow loses its
+non-cancelling concurrency (`cancel-in-progress: false` and today's group names); when a workflow other than a control
+workflow uses `schedule` or `workflow_run`; or when a condition reacts to a label other than `ci`.
 
 ## Development and release workflow
 
