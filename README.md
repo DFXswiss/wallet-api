@@ -1764,7 +1764,12 @@ checks run in this order: session (401), the plaintext-secret check (400 `Plaint
 403 `WalletFamilyDisabled` while the `bitcoin` family is off and 404 `EsploraNotConfigured` for an unknown
 `blockchain`. Deletes are `POST` routes, because CORS allows no `DELETE`.
 
-- `GET /v1/wallet/wallets`: `{ items: [Wallet] }`, the passkey wallet first, then the others by creation time. A
+- `GET /v1/wallet/wallets?kind=&blockchain=`: `{ items: [Wallet] }`, the passkey wallet first, then the others by
+  creation time. Both query parameters are optional, and an empty one is no filter: `kind` (`passkey`, `seed`,
+  `private-key`, `xpub`, `address`) keeps the wallets of that kind, `blockchain` those whose `blockchains` hold it (a
+  wallet without a descriptor or an address yet, such as a new passkey wallet, holds none). Another `kind` or a repeated
+  parameter answers 400 `WalletFilterInvalid`; `blockchain` is checked as on the create routes (403
+  `WalletFamilyDisabled`, 404 `EsploraNotConfigured`). The `xpub` wallets are topped up whatever the filter. A
   `Wallet` is `{ id, kind, createdAt, blockchains, watchOnly, spendableScriptTypes, readOnlyReason, syncState,
 descriptor, descriptors: [{ descriptorId, blockchain, descriptor, scriptType, scannedAt }], addresses: [{ blockchain,
 address, scriptType, descriptor, chain, index, syncing }], secret }`.
@@ -1797,7 +1802,13 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
   `00000000` and the account number of the key, whose child number must then be hardened. 201 with the `Wallet` and at
   least its first 20 addresses of each chain, more when the account already sees a used address of the key in another
   wallet (20 unused after it); an address another wallet of the account holds stays with that wallet and is added to the
-  `xpub` wallet by the next top-up after that wallet is deleted.
+  `xpub` wallet by the next top-up after that wallet is deleted. When the key is an `xpub` wallet of this account on
+  that blockchain with the same account descriptor already, the answer is 200 with that `Wallet` and nothing is stored
+  (also when the account is at its limit of wallets), so a device can register its account again and check its
+  addresses on the device. The key with another descriptor (another origin or script type), and a key of the passkey
+  wallet or an imported seed of the account, still answer 409 `DescriptorRegisteredInAccount` without data. Only the
+  wallets of the calling account are read: another account's `xpub` wallet of the same key is neither found nor told,
+  and the key is added for the caller as a wallet of its own.
 - `POST /v1/wallet/wallets/private-key`: `{ id, payload, slots, blockchain, publicKey }`. `id`, `payload`, and `slots`
   follow `POST /v1/wallet/imported-seeds` (the associated data binds the purpose `private-key`); `publicKey` is the
   public key of the private key in hex, 33 bytes compressed or 65 bytes uncompressed. 201 with the `Wallet`.
@@ -1844,7 +1855,7 @@ the slots and sizes of the imported seeds.
 Errors:
 
 - 400 `PlaintextSecretRefused`: a string of the body (keys and values at any depth, the ciphertexts and slots
-  included) or of the path is or contains a WIF key or a private extended key (`xprv`, `tprv`, `zprv`, ... of any
+  included), of the path, or of the query is or contains a WIF key or a private extended key (`xprv`, `tprv`, `zprv`, ... of any
   version, also with an origin or inside a descriptor), holds a mnemonic (12 or more words of letters in a row, whatever
   separates them, also numbered, with a label, or spread over the entries of a list or of an object with index keys; a
   word is in lower case, capitalised, or in capitals, or of a script without case), or is 32 bytes (a private key) or
@@ -1853,13 +1864,13 @@ Errors:
   base58 decodes. Nothing of the request is stored. The password wallet uses the same detector (section "Password
   wallet").
 - 400 `BadRequest`: a field of the wrong JSON type (including `null`).
-- 400 `AddressInvalid`, 400 `ExtendedKeyInvalid`, 400 `PublicKeyInvalid`.
+- 400 `AddressInvalid`, 400 `ExtendedKeyInvalid`, 400 `PublicKeyInvalid`, 400 `WalletFilterInvalid`.
 - 400 `EncryptedSecretInvalid`, 400 `SlotKindNotSupported`, 400 `CredentialNotOwned`: as for the imported seeds.
 - 403 `WalletFeatureDisabled`, 403 `WalletFamilyDisabled`; 404 `EsploraNotConfigured`.
 - 404 `WalletNotFound`: no wallet of this account with that id (also another account's id). 404 `SlotNotFound`.
 - 409 `TooManyWallets`, 409 `TooManyAddresses` (as for `POST account`), 409 `AddressInOtherWallet`, 409
-  `DescriptorRegisteredInAccount` (the key is the passkey wallet, an imported seed, or another `xpub` wallet of the
-  account on that blockchain already), 409 `EncryptedSecretIdTaken`, 409 `SlotExists`, 409 `TooManySlots`, 409
+  `DescriptorRegisteredInAccount` (the key is the passkey wallet, an imported seed, or an `xpub` wallet with another
+  account descriptor of the account on that blockchain already; the same descriptor answers 200 with that wallet), 409 `EncryptedSecretIdTaken`, 409 `SlotExists`, 409 `TooManySlots`, 409
   `LastSlot`, 409 `WalletPaymentPending`, 409 `PasskeyWalletNotRemovable`.
 - 429 `WalletsRateLimited`.
 

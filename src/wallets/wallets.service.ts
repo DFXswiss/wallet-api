@@ -23,14 +23,7 @@ import {
   StoredSlot,
 } from '../encrypted-secret/encrypted-secret.store';
 import { FixedAddress, parseExtendedKey, publicKeyAddresses } from './wallet-keys';
-import {
-  StoredWalletKind,
-  WalletAddressRow,
-  WalletDescriptorRow,
-  WalletRefusal,
-  WalletRow,
-  WalletsStore,
-} from './wallets.store';
+import { WalletAddressRow, WalletDescriptorRow, WalletRefusal, WalletRow, WalletsStore } from './wallets.store';
 
 /** Watch-only wallets (`xpub` and `address`) one wallet account may hold, over all blockchains. */
 export const MAX_WATCH_WALLETS_PER_ACCOUNT = 20;
@@ -42,7 +35,13 @@ export const MAX_EXTENDED_KEY_LENGTH = 200;
 /** The id of the passkey wallet in the wallet list and the wallet routes. */
 export const PASSKEY_WALLET_ID = 'passkey';
 
-export type WalletKind = 'passkey' | 'seed' | StoredWalletKind;
+/** Every kind of the wallet list, in the order of README.md, "Wallets". */
+export const WALLET_KINDS = ['passkey', 'seed', 'private-key', 'xpub', 'address'] as const;
+export type WalletKind = (typeof WALLET_KINDS)[number];
+/** The query parameters of `GET /v1/wallet/wallets` as they arrive, checked by `WalletsService.list`. */
+export type WalletListQuery = { kind?: unknown; blockchain?: unknown };
+/** The checked filter of the wallet list; an absent field is no filter. */
+type WalletFilter = { kind?: WalletKind; blockchain?: string };
 export type WalletSyncState = 'none' | 'syncing' | 'synced' | 'error';
 /** Why a wallet, or some of its coins, cannot be spent with this service. */
 export type ReadOnlyReason = 'WatchOnly' | 'ScriptTypeNotSpendable';
@@ -193,11 +192,58 @@ export class WalletsService {
   }
 
   /**
-   * Every wallet of the account: the passkey wallet first, then the others, oldest first. The `xpub` wallets are topped
-   * up to their gap limit first (`WalletsStore.topUpXpubWallets`); one the account's cap of requested addresses stops
-   * is answered with `syncState` `error`.
+   * The filter of the wallet list from the query (`kind`, `blockchain`), each optional. An absent or empty value is no
+   * filter. `kind` is one of `WALLET_KINDS`, else 400 `WalletFilterInvalid`; `blockchain` is a network of this
+   * environment as on the create routes (403 `WalletFamilyDisabled` while the family is off, 404 `EsploraNotConfigured`
+   * for an unknown one). A repeated parameter (a list) answers 400 `WalletFilterInvalid`.
    */
-  async list(walletAccountId: string): Promise<{ items: WalletView[] }> {
+  private filter({ kind, blockchain }: WalletListQuery): WalletFilter {
+    const text = (value: unknown): string | undefined => {
+      if (value === undefined || value === '') {
+        return undefined;
+      }
+      if (typeof value !== 'string') {
+        throw walletError(400, 'WalletFilterInvalid');
+      }
+      return value;
+    };
+    const filter: WalletFilter = {};
+    const wantedKind = text(kind);
+    if (wantedKind !== undefined) {
+      if (!(WALLET_KINDS as readonly string[]).includes(wantedKind)) {
+        throw walletError(400, 'WalletFilterInvalid');
+      }
+      filter.kind = wantedKind as WalletKind;
+    }
+    const wantedBlockchain = text(blockchain);
+    if (wantedBlockchain !== undefined) {
+      filter.blockchain = this.network(wantedBlockchain).blockchain;
+    }
+    return filter;
+  }
+
+  /**
+   * Every wallet of the account: the passkey wallet first, then the others, oldest first; with a filter only the
+   * wallets of that `kind` and those whose `blockchains` hold that `blockchain` (a wallet without a descriptor or an
+   * address yet, such as a new passkey wallet, holds none). The `xpub` wallets are topped up to their gap limit first
+   * (`WalletsStore.topUpXpubWallets`), whatever the filter; one the account's cap of requested addresses stops is
+   * answered with `syncState` `error`.
+   */
+  async list(walletAccountId: string, query: WalletListQuery = {}): Promise<{ items: WalletView[] }> {
+    // Checked before the top-up, so a wrong filter writes nothing.
+    const filter = this.filter(query);
+    const { items } = await this.all(walletAccountId);
+    return {
+      items: items.filter(
+        (item) =>
+          (filter.kind === undefined || item.kind === filter.kind) &&
+          (filter.blockchain === undefined || item.blockchains.includes(filter.blockchain)),
+      ),
+    };
+  }
+
+  /** Every wallet of the account, unfiltered (`list`). */
+  private async all(walletAccountId: string): Promise<{ items: WalletView[] }> {
     const stopped = await this.store.topUpXpubWallets(walletAccountId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
     const [createdAt, rows, descriptors, addresses, seeds, keys] = await Promise.all([
       this.store.accountCreatedAt(walletAccountId),
@@ -272,7 +318,7 @@ export class WalletsService {
 
   /** The view of one wallet of the account, right after it was stored. */
   private async one(walletAccountId: string, id: string): Promise<WalletView> {
-    const { items } = await this.list(walletAccountId);
+    const { items } = await this.all(walletAccountId);
     return items.find((item) => item.id === id) as WalletView;
   }
 
@@ -313,19 +359,22 @@ export class WalletsService {
 
   /**
    * Adds an `xpub` wallet from an account's extended public key (`parseExtendedKey`), with at least the first 20
-   * addresses of each chain (more when the account already sees a used address of the key, `topUpXpubWallet`). 400 `ExtendedKeyInvalid`, 409 `TooManyWallets`, 409 `DescriptorRegisteredInAccount`, 409
-   * `TooManyAddresses`.
+   * addresses of each chain (more when the account already sees a used address of the key, `topUpXpubWallet`); `created`
+   * true. For a key that is an `xpub` wallet of the account on the blockchain with the same account descriptor already,
+   * it answers that wallet with `created` false and stores nothing. 400 `ExtendedKeyInvalid`, 409 `TooManyWallets`, 409
+   * `DescriptorRegisteredInAccount` (the passkey wallet, an imported seed, or an `xpub` wallet with another descriptor),
+   * 409 `TooManyAddresses`.
    */
   async createXpubWallet(
     walletAccountId: string,
     body: { blockchain: string; extendedKey: string; scriptType?: string },
-  ) {
+  ): Promise<{ wallet: WalletView; created: boolean }> {
     const network = this.network(body.blockchain);
     if (body.extendedKey.length > MAX_EXTENDED_KEY_LENGTH) {
       throw walletError(400, 'ExtendedKeyInvalid');
     }
     const { descriptor, parsed } = parseExtendedKey(network, body.extendedKey, body.scriptType);
-    const id = await this.store.createXpubWallet(
+    const stored = await this.store.createXpubWallet(
       walletAccountId,
       network.blockchain,
       descriptor,
@@ -333,7 +382,10 @@ export class WalletsService {
       MAX_WATCH_WALLETS_PER_ACCOUNT,
       MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
     );
-    return isRefusal(id) ? refused(id) : this.one(walletAccountId, id);
+    if (typeof stored === 'string') {
+      refused(stored);
+    }
+    return { wallet: await this.one(walletAccountId, stored.id), created: stored.created };
   }
 
   /**
