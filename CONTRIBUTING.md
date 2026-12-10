@@ -277,16 +277,19 @@ skipped run arises only on a draft without `ci`. It stays the newest light run o
 leaves draft by hand (below), so it can be the deciding check of a pull request that is about to be merged; GitHub then
 counts it as passing.
 
-`ready_for_review` is no trigger of the light checks. The A38 guard sets Ready with its own token; a light run started
-by that event made the guard's next pass see the newest required run queued or in progress and put the pull request
-back into draft (no write hold for Triage or fork authors), then set Ready again once it was green, without end. So
-leaving draft starts nothing: a draft gets its light checks from the label `ci`, and the guard's Ready stays.
+`ready_for_review` is no trigger of the light checks. The shared CI start rule of the five repositories leaves it out:
+leaving draft must not start CI, and the light checks of a draft come from the label `ci`. Where a guard acts with an
+App token, a run started by its Ready would let its next pass see the newest required run queued or in progress and
+return Triage or fork pull requests to draft (no write hold for them), then set Ready again once it was green, without
+end. In this repository the guard (`a38-guard.yml`) acts with `GITHUB_TOKEN`, and GitHub starts no workflow run for an
+event that `GITHUB_TOKEN` caused, so here its Ready starts no run either way.
 
 A person who marks a draft without `ci` ready for review gets no run: the newest light run of the head is still the
 skipped draft run. What happens next depends on the A38 guard's write hold:
 
 - When the author has no write access (Triage or a fork) and no write collaborator marked it Ready, the guard accepts
-  only `success`, so it returns the pull request to draft until `ci` is set or a commit is pushed.
+  only `success`, so it returns the pull request to draft; there only the label `ci` starts a real run (a commit pushed
+  to the draft gives another skipped run).
 - When the author has write access, or a write collaborator marked the pull request Ready, the guard holds Ready even
   on checks that are not green; only a conflict or a review problem sends it back. The pull request then stays Ready on
   the skipped run, which GitHub counts as passing.
@@ -310,8 +313,9 @@ Release pull requests are opened as drafts by `auto-release-pr.yaml` as `github-
 `pull_request` runs and holds them for approval ("Action required", for example the runs of #125). Once a run is
 approved, the light jobs run when the release pull request is not a draft or carries `ci`; otherwise they are skipped.
 While they are skipped, the light checks of the head come from the push run of the head branch (`develop` or
-`staging`), whose head is the same commit. A release pull request that is still a draft gets its real run from the label
-`ci` or from a new push to its head branch, never from ready for review, which starts nothing. A release pull request
+`staging`), whose head is the same commit. A release pull request that is still a draft gets a real `pull_request` run
+only from the label `ci`, never from ready for review, which starts nothing; a new push to its head branch gives a real
+push run of that branch, but its `pull_request` run on the draft is skipped again. A release pull request
 gets the label `ci` instead of being marked ready for review to start its checks: marked ready without `ci`, it would
 keep the skipped draft run as its newest light check. The run that `ci` starts is the newest suite of the head, so the
 release pull request is merged only once it is green.

@@ -24,7 +24,8 @@ Check every pull request for each of these points; each one that is not met is a
    of `test/architecture/no-outbound-clients.spec.ts` needs the same review as a change of the rule.
 5. The light checks of CONTRIBUTING.md passed on the head of the pull request. A light check skipped on a draft without
    the label `ci` is the expected skip of the CI start rule and no evidence that it passed; ready for review starts no
-   run, so the light checks of a draft come only from the label `ci` or a push. A pull request held Ready (the A38
+   run, so the light checks of a draft come only from the label `ci` (a commit pushed to a draft without `ci` gives
+   another skipped run). A pull request held Ready (the A38
    guard's write hold) whose newest light checks are skipped must not be merged: it first gets the label `ci` or a new
    commit and a real `success` run. `npm run check:architecture` and
    `npm run test:sync` ("Architecture" and "Sync tests" of `.github/workflows/wallet-api-heavy.yml`) are heavy suites

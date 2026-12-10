@@ -54,9 +54,10 @@ export const MANUAL_TRIGGERS = ['workflow_dispatch', 'workflow_call'];
 export const LIGHT_TRIGGERS = ['pull_request', 'push', 'workflow_dispatch', 'workflow_call'];
 export const LONG_LIVED_BRANCHES = ['develop', 'staging', 'main'];
 export const PR_TRIGGERS = ['pull_request', 'pull_request_target'];
-// The pull_request types of a light workflow. No ready_for_review: the A38 guard sets Ready with its App token, a run
-// started by that event left the newest required run queued, and the guard put the pull request back into draft, in an
-// endless loop. A draft gets its light checks from the label `ci`; leaving draft starts nothing.
+// The pull_request types of a light workflow. No ready_for_review, by the shared CI start rule of the five repositories:
+// leaving draft starts no CI, and a draft gets its light checks from the label `ci`. Where a guard sets Ready with an App
+// token, a run started by that event would make it return Triage or fork pull requests to draft without end; the guard
+// of this repository uses GITHUB_TOKEN, whose Ready starts no workflow run.
 export const PR_TYPES = ['opened', 'synchronize', 'reopened', 'labeled'];
 // The gate of every job of a light pull request workflow. A `labeled` event re-runs the light checks of a pull request
 // that is not a draft or carries `ci` and never skips them there: GitHub's required checks read only the newest check

@@ -9,8 +9,9 @@ name: Wallet API CI
 
 on:
   pull_request:
-    # No ready_for_review: the A38 guard sets Ready itself, and a run started by that event made the guard see a queued
-    # required run and put the pull request back into draft, again and again. A draft gets its run from the label `ci`.
+    # No ready_for_review (the shared CI start rule): leaving draft starts no CI; a draft gets its run from the label
+    # `ci`. Where a guard sets Ready with an App token, such a run would send Triage/fork pull requests back to draft
+    # without end; the guard here uses GITHUB_TOKEN, whose Ready starts no run (CONTRIBUTING.md, "CI start rule").
     types: [opened, synchronize, reopened, labeled]
   push:
     branches:
