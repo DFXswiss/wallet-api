@@ -2103,12 +2103,13 @@ no-store`.
   so they are not exported (nothing left the balance). EUR values: an amount in EUR at its face value, an amount in
   CHF at the stored value of one CHF in EUR at the entry's time (`dfx.fiat-rates`, as for the receipt), BTC at the
   stored EUR price at the entry's time, else empty; a trade against EUR or CHF has the EUR value of its fiat side on
-  both sides once that side has one (the amount DFX booked defines the trade's value), else each side its own. `withoutDfxExport` leaves out the buys, sells, swaps, and referral
-  rewards that the CoinTracking export of the DFX account already holds, the buys from and sales into the fiat balance
-  with them (that export's trade moves their fiat side), and keeps the deposits to and the payouts from the fiat
-  balance, bank transfers that export does not hold, so the two exports together count nothing twice. The file holds
-  amounts, symbols, times, transaction ids, and the DFX reference only; a field a spreadsheet would read as a formula is
-  prefixed with an apostrophe. 400 `ScopeInvalid` for any other `scope`.
+  both sides once that side has one (the amount DFX booked defines the trade's value), else each side its own.
+  `withoutDfxExport` leaves out the buys, sells, swaps, and referral rewards that the CoinTracking export of the DFX
+  account already holds, the buys from and sales into the fiat balance with them (that export's trade moves their fiat
+  side), and keeps the deposits to and the payouts from the fiat balance, bank transfers that export does not hold, so
+  the two exports together count nothing twice. The file holds amounts, symbols, times, transaction ids, and the DFX
+  reference only; a field a spreadsheet would read as a formula is prefixed with an apostrophe. 400 `ScopeInvalid` for
+  any other `scope`.
 
 ## Password wallet
 

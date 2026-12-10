@@ -81,9 +81,9 @@ export type BusinessReceiptRows = {
 /**
  * The reads of the business receipts and the CoinTracking export: the merged history the sync service stored
  * (`wallet_history_entry`), the stored BTC prices (`price_tick` first, then `price_point`), the stored rates of EUR and
- * CHF that `dfx.fiat-rates` derives from them (`price_point` of the assets `eur` and `chf`), and for a chain transaction
- * the descriptor or the wallet of `account_wallet` that holds it. Only reads, on one read-only snapshot each; nothing
- * else is reached.
+ * CHF that `dfx.fiat-rates` derives from them (`price_point` of the assets `eur` and `chf`), and for a chain
+ * transaction the descriptor or the wallet of `account_wallet` that holds it. Only reads, on one read-only snapshot
+ * each; nothing else is reached.
  */
 @Injectable()
 export class BusinessReceiptStore {
