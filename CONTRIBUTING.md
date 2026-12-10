@@ -292,7 +292,10 @@ The owner's rule, binding for every workflow of this repository: **No CI before 
 A Review 1 comment for the head is an issue comment on the pull request whose author is `OWNER`, `MEMBER` or
 `COLLABORATOR` (GitHub's `author_association`), that holds `<!-- A38-REVIEW:v1 -->`, a first-run title line
 `First review with <reviewer>` (or `Erster Review mit <reviewer>`), and in the JSON block between the markers `"head"`
-equal to the pull request's current 40-hex head and `"defects": 0`. Any reviewer counts, as for the A38 guard: a
+equal to the pull request's current 40-hex head and zero defects, written compactly as A38 writes its JSON:
+`"defects":0`, without a space. A spaced form such as `"defects": 0` does not start the gate (its job condition looks
+for the compact text); post the comment again in the compact form, or a person starts the gate by hand, which parses
+the JSON. Any reviewer counts, as for the A38 guard: a
 platform review session titles it `First review with Review session <ID>`, a local review run
 `First review with <model>`. When the JSON block lists its lanes, they are exactly the first run (`conformity-a` with
 `logic-a`). A second-run comment (`Second review with ...`, lanes `conformity-b` with `logic-b`) or a comment with both
@@ -316,7 +319,9 @@ gh workflow run wallet-api-ci.yml --ref <head branch> -f pr=<number> -f head=<he
 
 A light job of a dispatched run runs only while `head` is still the head of the branch (`inputs.head == github.sha`):
 a commit pushed between the gate's check and the dispatch skips it. GitHub runs `issue_comment` workflows only from the
-default branch (`main`), so a change of the gate takes effect once it is released to `main`.
+default branch (`main`), so a change of the gate takes effect once it is released to `main`. The gate has no
+concurrency group: a comment run whose job is skipped must never replace or cancel a real gate run in a shared group,
+and two real runs for the same head only dispatch the light checks twice (the second cancels the first).
 
 ### How CI starts
 
@@ -393,13 +398,17 @@ Before Review 1 no CI runs on a pull request; only the review-process runs on tr
 runs then is no pull request run: the pushes to `develop`,
 `staging` and `main` (light checks, deploys, release automation; light checks about 1 minute, a deploy within 9
 minutes, the release automation within 8), the guard's sweep at minutes 17 and 47 (up to 45 minutes) and the status
-sweep every 10 minutes (up to 3 minutes). A push to any other branch starts the two cancellers, whose jobs are skipped
-and take no runner.
+sweep every 10 minutes (up to 3 minutes). A push to any other branch, and the close of a pull request, starts the two
+cancellers, whose jobs are skipped and take no runner.
 
 Cancellers: `cancel-light-wallet-api-ci.yml` and `cancel-heavy-wallet-api-heavy.yml` run on every push to a branch other
-than `develop`, `staging` and `main`. Each joins the concurrency group of its workflow for that branch
-(`light-wallet-api-ci-<branch>`, `heavy-wallet-api-heavy-<branch>`) with `cancel-in-progress: true`, so GitHub cancels
-the run of the older commit at once; their only job is skipped by `if: false` and takes no runner. Their job names are
+than `develop`, `staging` and `main`, and on every closed pull request (`pull_request` with the type `closed`). Each
+joins the concurrency group of its workflow for that branch (`light-wallet-api-ci-<branch>`,
+`heavy-wallet-api-heavy-<branch>`) with `cancel-in-progress: true`, so GitHub cancels the run of the older commit, or
+every light and heavy run of a closed pull request's head branch, at once. A closed release pull request (head
+`develop`, `staging` or `main`) is keyed `release-pr:<number>`, which cancels its own light run and never a push run of
+a long-lived branch; a closed pull request from a fork is keyed `fork:<number>`, which matches no group here (no branch
+name can hold the colon). Their only job is skipped by `if: false` and takes no runner. Their job names are
 no required check names: a skipped job reports success, and under a required name it would count as a passed check.
 
 A skipped light check is never green, although GitHub reports a skipped job as success and counts it as passing for a
@@ -447,7 +456,7 @@ runs of `wallet-api-ci.yml` run the light jobs, draft or not (no label needed); 
 | ------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | `wallet-api-ci.yml` (light)                                               | nothing                                                                     | gate or person (dispatch), push to `develop`/`staging`/`main`, release pull requests |
 | `ci-after-review-1.yml` (gate)                                            | job skipped for every comment but a Review 1 comment                        | issue comment, by hand                                                               |
-| `cancel-light-wallet-api-ci.yml`, `cancel-heavy-wallet-api-heavy.yml`     | no runner (job skipped)                                                     | push to other branches                                                               |
+| `cancel-light-wallet-api-ci.yml`, `cancel-heavy-wallet-api-heavy.yml`     | no runner (job skipped)                                                     | push to other branches, closed pull request                                          |
 | `wallet-api-heavy.yml` (heavy)                                            | nothing                                                                     | by hand only                                                                         |
 | `a38-pr-event.yml`                                                        | nothing (release pull requests only)                                        | pull request into `staging`/`main`                                                   |
 | `a38-guard.yml`                                                           | job skipped but for a Review or local CI report comment of a trusted author | comments, dispatched light runs, release runs, sweep, by hand                        |
@@ -485,9 +494,11 @@ when:
   to exactly `develop`, `staging` and `main`, and `workflow_dispatch` with the required string inputs `pr` and `head`,
   or its concurrency group is not exactly the pinned group (`LIGHT_GROUP` of `test/workflow-ci-rule.fixtures.ts`: the
   branch, a release pull request by its number) with `cancel-in-progress: true`;
-- a canceller does not run only on pushes outside `develop`, `staging` and `main`, has another group than its workflow
-  for the branch (the test evaluates both groups for several branch names), lacks `cancel-in-progress: true`, has a
-  permission, or a job that is not skipped; or a light or heavy workflow has no canceller;
+- a canceller does not run exactly on pushes outside `develop`, `staging` and `main` and on closed pull requests, has
+  another group than its workflow for the branch (the test evaluates both groups for several branch names, for a closed
+  pull request of a branch, of a release and of a fork), lacks `cancel-in-progress: true`, has a permission, or a job
+  that is not skipped; or a light or heavy workflow has no canceller;
+- the gate has a concurrency group;
 - a job outside the light workflow carries a required check name (Format, Lint, Build, Test, in any case), or a job of
   any workflow carries a required release status name (`Release source branch`, `Release PR from the bot`);
 - the trigger set of a workflow differs from its pin: every workflow's triggers are pinned completely (names, branches,

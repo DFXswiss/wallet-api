@@ -18,6 +18,7 @@ import {
   LONG_LIVED_BRANCHES,
   pullRequestContext,
   pushContext,
+  closedContext,
   RELEASE_PR_IF,
   RELEASE_STATUS_NAMES,
   REPO,
@@ -125,6 +126,9 @@ export const PR_EVENT_TRIGGERS: Record<string, string[]> = {
   'ci-after-review-1.yml': ['issue_comment'],
   'a38-guard.yml': ['issue_comment', 'workflow_run'],
   'release-pr-status.yml': ['workflow_run'],
+  // a closed pull request, for the runner-free cancellers (their only job is skipped)
+  'cancel-light-wallet-api-ci.yml': ['pull_request'],
+  'cancel-heavy-wallet-api-heavy.yml': ['pull_request'],
 };
 // The exact condition of every job of a workflow with a pull request event: the gate, the guard's marker condition,
 // release pull requests only, or the light job condition. A job may instead be skipped (`if: false`).
@@ -488,7 +492,13 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
       problems.push(`j) ${name} is no allowed trigger here; it would start a run before Review 1`);
     }
   }
-  if (names.includes('pull_request')) {
+  if (names.includes('pull_request') && CANCELLERS[file]) {
+    // a canceller follows the close of every pull request, nothing else
+    const config = triggers.pull_request;
+    if (!isMapping(config) || !sameList(Object.keys(config), ['types']) || !sameList(config.types, ['closed'])) {
+      problems.push('j) a canceller follows pull_request only with the type closed');
+    }
+  } else if (names.includes('pull_request')) {
     const config = triggers.pull_request;
     if (!isMapping(config) || !sameList(config.branches, RELEASE_BASES)) {
       problems.push(`j) pull_request does not name exactly the branches ${RELEASE_BASES.join(', ')}`);
@@ -516,7 +526,9 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
   // k) a canceller: only push to the branches other than the long-lived ones, the exact group of its target workflow
   // with cancel-in-progress, no permission, and only skipped jobs.
   if (canceller) {
-    if (!sameList(names, ['push'])) problems.push('k) canceller starts on something else than push');
+    if (!sameList([...names].sort(), ['pull_request', 'push'])) {
+      problems.push('k) canceller starts on something else than push and a closed pull request');
+    }
     const push = triggers.push;
     if (
       !isMapping(push) ||
@@ -614,8 +626,8 @@ export const TRIGGER_PINS: Record<string, Mapping> = {
     issue_comment: { types: ['created'] },
     workflow_dispatch: { inputs: { pr: { required: true, type: 'string' } } },
   },
-  'cancel-light-wallet-api-ci.yml': { push: { 'branches-ignore': LONG_LIVED } },
-  'cancel-heavy-wallet-api-heavy.yml': { push: { 'branches-ignore': LONG_LIVED } },
+  'cancel-light-wallet-api-ci.yml': { push: { 'branches-ignore': LONG_LIVED }, pull_request: { types: ['closed'] } },
+  'cancel-heavy-wallet-api-heavy.yml': { push: { 'branches-ignore': LONG_LIVED }, pull_request: { types: ['closed'] } },
   'wallet-api-heavy.yml': { workflow_dispatch: null },
   'a38-pr-event.yml': {
     pull_request: { ...PR_BASES, types: ['opened', 'reopened', 'synchronize', 'edited', 'ready_for_review'] },
@@ -707,6 +719,13 @@ describe('CI start rule', () => {
 
   it.each(workflowFiles())('%s keeps its pinned trigger set', (file) => {
     expect(triggerProblems(file, readWorkflow(file))).toEqual([]);
+  });
+
+  it('gives the gate no concurrency group', () => {
+    // a set-aside comment run (job skipped) in a shared group would replace a waiting real gate run
+    const gate = readWorkflow(GATE_FILE);
+    expect('concurrency' in gate).toBe(false);
+    for (const [, job] of jobsOf(gate)) expect('concurrency' in job).toBe(false);
   });
 
   it('pins the trigger set of exactly the workflows there are', () => {
@@ -813,6 +832,14 @@ describe('CI start rule', () => {
     expect(prose).toContain('There is no window in which such a pull request passes.');
     // old branches: what can be skipped and the remedy
     expect(prose).toContain('The remedy for every old branch is to merge `develop` into it');
+    // the compact JSON of the Review 1 comment
+    expect(prose).toContain(
+      'written compactly as A38 writes its JSON: `"defects":0`, without a space. A spaced form such as `"defects": 0` ' +
+        'does not start the gate',
+    );
+    // cancellers also on a closed pull request; the gate without a concurrency group
+    expect(prose).toContain('and on every closed pull request (`pull_request` with the type `closed`)');
+    expect(prose).toContain('The gate has no concurrency group');
     // the whole document: the A38 signal runs only for the release pull requests
     const all = contributing.replace(/\s+/g, ' ');
     expect(all).toContain('`a38-pr-event.yml` runs without permissions only for the release pull requests');
@@ -1195,7 +1222,11 @@ describe('CI start rule', () => {
     ]);
     const running = readWorkflow(file);
     delete (running.jobs as Record<string, Mapping>).cancel.if;
-    expect(startRuleProblems(file, running)).toEqual(['k) canceller job cancel is not skipped']);
+    // on a closed pull request a running job would take a runner as well
+    expect(startRuleProblems(file, running)).toEqual([
+      'j) job cancel can take a runner on pull_request before Review 1',
+      'k) canceller job cancel is not skipped',
+    ]);
     const everyBranch = readWorkflow(file);
     (everyBranch.on as Mapping).push = { 'branches-ignore': ['develop', 'main'] };
     expect(startRuleProblems(file, everyBranch)).toEqual([
@@ -1232,6 +1263,48 @@ describe('CI start rule', () => {
       expect(interpolate(LIGHT_GROUP, dispatchContext(branch, { pr: '5', head: 'a'.repeat(40) }))).not.toBe(release);
     }
     expect(interpolate(LIGHT_GROUP, pushContext('develop'))).toBe('light-wallet-api-ci-develop');
+  });
+
+  it('k) cancels the light and heavy runs of a pull request when it closes, and nothing else', () => {
+    const dispatched = (group: string, branch: string) =>
+      interpolate(group, dispatchContext(branch, { pr: '9', head: 'a'.repeat(40) }));
+    for (const [file, { group, targetGroup }] of Object.entries(CANCELLERS)) {
+      // a same-repo branch: the group of its dispatched light or heavy run
+      for (const branch of ['feature', 'fix/a.b']) {
+        expect({ file, branch, closed: interpolate(group, closedContext({ number: 9, head: branch })) }).toEqual({
+          file,
+          branch,
+          closed: dispatched(targetGroup, branch),
+        });
+      }
+      // a release pull request (head develop, staging or main): never the group of a long-lived branch's push run
+      for (const head of ['develop', 'staging', 'main']) {
+        const closed = interpolate(group, closedContext({ number: 9, head }));
+        expect(closed.endsWith('release-pr:9')).toBe(true);
+        expect(closed).not.toBe(interpolate(targetGroup, pushContext(head)));
+      }
+      // a fork's pull request: no group of this repository, also for a branch name that exists here
+      for (const headRepo of ['someone/wallet-api', null]) {
+        const closed = interpolate(group, closedContext({ number: 9, head: 'feature', headRepo }));
+        expect(closed.endsWith('fork:9')).toBe(true);
+        expect(closed).not.toBe(dispatched(targetGroup, 'feature'));
+      }
+    }
+    // the release pull request's own light run is cancelled by its close
+    expect(interpolate(LIGHT_CANCEL_GROUP, closedContext({ number: 5, head: 'develop' }))).toBe(
+      interpolate(LIGHT_GROUP, pullRequestContext({ number: 5 })),
+    );
+    for (const [file] of Object.entries(CANCELLERS)) {
+      expect(triggersOf(readWorkflow(file)).pull_request).toEqual({ types: ['closed'] });
+      const wider = readWorkflow(file);
+      (wider.on as Mapping).pull_request = { types: ['closed', 'opened'] };
+      expect(startRuleProblems(file, wider)).toEqual(['j) a canceller follows pull_request only with the type closed']);
+      const gone = readWorkflow(file);
+      delete (gone.on as Mapping).pull_request;
+      expect(startRuleProblems(file, gone)).toEqual([
+        'k) canceller starts on something else than push and a closed pull request',
+      ]);
+    }
   });
 
   it('l) refuses a required check name outside the light workflow', () => {
@@ -1335,6 +1408,8 @@ describe('CI start rule: what the conditions do', () => {
       ['a review with defects', { body: reviewOneBody(sha, 2) }],
       ['defects as a string', { body: body.replace('"defects":0', '"defects":"0"') }],
       ['no defects field', { body: body.replace('"defects":0,', '') }],
+      // the gate needs the compact JSON A38 writes; a spaced form does not start it
+      ['spaced JSON', { body: body.replace('"defects":0', '"defects": 0') }],
       ['plain comment', { body: 'please run CI' }],
       ['the label ci named', { body: 'label ci set' }],
     ];
@@ -1638,6 +1713,9 @@ describeScript('CI start rule: the gate script', () => {
     // no checkout, no action, no code of the pull request
     expect(stepsOf((gate.jobs as Record<string, Mapping>).gate).every((s) => s.uses === undefined)).toBe(true);
     expect(gate.name).toBe('ci after review 1');
+    // no concurrency group: a set-aside comment run must never replace or cancel a real gate run
+    expect(gate.concurrency).toBeUndefined();
+    expect((gate.jobs as Record<string, Mapping>).gate.concurrency).toBeUndefined();
   });
 
   it('dispatches the light checks for a Review 1 comment that names the head', () => {

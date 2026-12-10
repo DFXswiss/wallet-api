@@ -1,7 +1,11 @@
-# Canceller of the CI start rule (CONTRIBUTING.md): a newer commit cancels a heavy suite started by hand for the older
-# one at once. Every push to a branch other than develop, staging and main starts a run of this workflow in the
-# concurrency group of wallet-api-heavy.yml for that branch, with cancel-in-progress. Its only job is skipped by its
-# condition and takes no runner. The job name is no required check name.
+# Canceller of the CI start rule (CONTRIBUTING.md): a newer commit, or the close of the pull request, cancels a heavy
+# suite started by hand for a branch at once. Every push to a branch other than develop, staging and main, and every
+# closed pull request, starts a run of this workflow in the concurrency group of wallet-api-heavy.yml for that branch,
+# with cancel-in-progress. The group of a closed pull request is its head branch; a release pull request (head
+# develop, staging or main) is keyed `release-pr:<number>` and a fork's pull request `fork:<number>`, which match no
+# heavy group (no branch name can hold the colon), so their close never cancels a heavy run of a long-lived branch or
+# of a same-named branch here. Its only job is skipped by its condition and takes no runner. The job name is no
+# required check name.
 # test/workflow-ci-start-rule.spec.ts pins the group to the one of wallet-api-heavy.yml and the job to be skipped.
 
 name: cancel heavy suites on push
@@ -12,11 +16,13 @@ on:
       - develop
       - staging
       - main
+  pull_request:
+    types: [closed]
 
 permissions: {}
 
 concurrency:
-  group: heavy-wallet-api-heavy-${{ github.ref_name }}
+  group: heavy-wallet-api-heavy-${{ github.event_name != 'pull_request' && github.ref_name || (github.event.pull_request.head.repo.full_name != github.repository && format('fork:{0}', github.event.pull_request.number)) || (contains(fromJSON('["develop","staging","main"]'), github.head_ref) && format('release-pr:{0}', github.event.pull_request.number)) || github.head_ref }}
   cancel-in-progress: true
 
 jobs:
