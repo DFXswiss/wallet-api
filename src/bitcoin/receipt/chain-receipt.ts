@@ -24,7 +24,10 @@ export type ChainReceiptInput = {
   /** Coins of a test network have no market value: no fiat value is stated. */
   testNetwork: boolean;
   walletAccountId: string;
-  /** The wallet of the account the receipt is of: null for the passkey wallet, else the id of an imported seed. */
+  /**
+   * The wallet of the account the receipt is of: null for the passkey wallet, else the id of an imported seed or of a
+   * wallet of README "Wallets".
+   */
   importId: string | null;
   txid: string;
   transaction: ReceiptTransactionRow;
@@ -44,7 +47,8 @@ export function bitcoinAsset(blockchain: string): ReceiptAsset {
 /**
  * A reference of the wallet for the receipt that does not show its id: the first 16 hex digits of the SHA-256 of the
  * id (after LedgerReport, which prints a hash instead of the address). The id is the wallet account id for the passkey
- * wallet and `<wallet account id>:<import id>` for an imported seed, so each wallet of an account has its own.
+ * wallet and `<wallet account id>:<import id>` for an imported seed or a wallet of README "Wallets", so each wallet of
+ * an account has its own.
  */
 export function walletReference(walletId: string): string {
   return createHash('sha256').update(walletId).digest('hex').slice(0, 16);

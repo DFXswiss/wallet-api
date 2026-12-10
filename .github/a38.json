@@ -109,19 +109,19 @@
   ],
   "exclusions": [
     {
-      "workflow": ".github/workflows/wallet-api-ci.yml",
+      "workflow": ".github/workflows/wallet-api-heavy.yml",
       "job": "architecture",
-      "reason": "Runs npm run check:architecture against a Postgres service container that the job starts. It needs that database, so it runs only on GitHub-hosted runners and is required as the GitHub check Architecture."
+      "reason": "Heavy suite of the CI start rule: runs npm run check:architecture against a Postgres service container that the job starts. It starts only by hand (workflow_dispatch) and is no required check."
     },
     {
-      "workflow": ".github/workflows/wallet-api-ci.yml",
+      "workflow": ".github/workflows/wallet-api-heavy.yml",
       "job": "sync",
-      "reason": "Runs npm run test:sync against a Postgres service container that the job starts. It needs that database, so it runs only on GitHub-hosted runners and is required as the GitHub check Sync tests."
+      "reason": "Heavy suite of the CI start rule: runs npm run test:sync against a Postgres service container that the job starts. It starts only by hand (workflow_dispatch) and is no required check."
     },
     {
-      "workflow": ".github/workflows/wallet-api-ci.yml",
+      "workflow": ".github/workflows/wallet-api-heavy.yml",
       "job": "spark",
-      "reason": "Runs npm run test:spark against a Postgres service container that the job starts. It needs that database, so it runs only on GitHub-hosted runners and is required as the GitHub check Spark tests."
+      "reason": "Heavy suite of the CI start rule: runs npm run test:spark against a Postgres service container that the job starts. It starts only by hand (workflow_dispatch) and is no required check."
     },
     {
       "workflow": ".github/workflows/a38-guard.yml",
@@ -136,22 +136,22 @@
     {
       "workflow": ".github/workflows/ensure-branches.yml",
       "job": "ensure",
-      "reason": "Creates the develop ref when it is absent. It is housekeeping, not an author test."
+      "reason": "Creates the develop and staging refs when they are absent. It is housekeeping, not an author test."
     },
     {
       "workflow": ".github/workflows/auto-release-pr.yaml",
       "job": "create-release-pr",
-      "reason": "Opens a draft pull request from develop to main. It is not an author test."
+      "reason": "Opens the draft release pull requests from develop to staging and from staging to main. It is not an author test."
     },
     {
       "workflow": ".github/workflows/release-pr-author.yml",
       "job": "signal",
-      "reason": "Signals a pull request event into main so that Main pull request status judges its author. It is not an author test."
+      "reason": "Signals a pull request event into staging or main so that Release pull request status judges its author. It is not an author test."
     },
     {
-      "workflow": ".github/workflows/main-pr-status.yml",
+      "workflow": ".github/workflows/release-pr-status.yml",
       "job": "status",
-      "reason": "Posts the statuses Release PR from the bot and Main only from develop on the head of a pull request into main. It is not an author test."
+      "reason": "Posts the statuses Release PR from the bot and Release source branch on the head of a pull request into staging or main. It is not an author test."
     },
     {
       "workflow": ".github/workflows/wallet-api-dev.yml",
@@ -184,14 +184,9 @@
       "reason": "Points the latest tag at the image of the current main head in the environment production. It is not an author test."
     },
     {
-      "workflow": ".github/workflows/main-from-develop.yml",
+      "workflow": ".github/workflows/release-source-branch.yml",
       "job": "signal",
-      "reason": "Signals a pull request event into main so that Main pull request status judges its source branch. It is not an author test."
-    },
-    {
-      "workflow": ".github/workflows/staging-from-main.yml",
-      "job": "fast-forward",
-      "reason": "Fast-forwards staging to every new main head and starts the STG build. It is housekeeping, not an author test."
+      "reason": "Signals a pull request event into staging or main so that Release pull request status judges its source branch. It is not an author test."
     }
   ]
 }

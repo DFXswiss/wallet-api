@@ -2,8 +2,7 @@ import { readdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { parse } from 'yaml';
 
-// The release secrets (Docker Hub, dispatch) and the identity token of the image publish endpoint are protected by
-// GitHub environments, not by the branch check inside a workflow file that a branch can edit
+// The release secrets (Docker Hub, dispatch) and any identity token are protected by GitHub environments, not by the branch check inside a workflow file that a branch can edit
 // (docs/release-image.md, "GitHub settings of the release workflows").
 //
 // Each workflow is parsed as YAML (the `yaml` package, YAML 1.2 as GitHub reads it; anchors, aliases and merge keys
@@ -133,6 +132,7 @@ function environmentOf(job: Job): string | undefined {
   return typeof name === 'string' && knownEnvironments.includes(name) ? name : undefined;
 }
 
+// Every job that reads a secret runs in an environment; there is no exemption.
 function unprotectedJobs(file: string, text: string): string[] {
   return jobsOf(text)
     .filter((job) => usesSecrets(job) && !environmentOf(job))
@@ -449,5 +449,89 @@ describe('release workflows', () => {
     expect(first.name).toBe('Check publish branch');
     expect(first.env).toEqual({ REF: '${{ github.ref }}' });
     expect(first.run).toContain(`if [ "\${REF}" != "refs/heads/${branch}" ]; then`);
+  });
+
+  // The release path develop -> staging -> main (CONTRIBUTING.md, "Branch flow and deployments").
+  it('opens the release pull requests develop -> staging and staging -> main', () => {
+    const workflow = parseWorkflow(readWorkflow('auto-release-pr.yaml'));
+    expect((workflow.on as Mapping).push).toEqual({ branches: ['develop', 'staging'] });
+    const [job] = jobsOf(readWorkflow('auto-release-pr.yaml'));
+    const create = (job.body.steps as Mapping[]).find((step) => step.name === 'Create draft release PRs when needed');
+    expect((create?.env as Mapping).PAIRS).toBe('develop:staging staging:main');
+  });
+
+  // A same-repo pull request develop -> main shares the head SHA of the release pull request develop -> staging and
+  // fails its status "Release source branch"; the workflow closes it, whoever opened it.
+  it('closes every same-repo pull request between release branches that is no release pair', () => {
+    const [job] = jobsOf(readWorkflow('auto-release-pr.yaml'));
+    const create = (job.body.steps as Mapping[]).find((step) => step.name === 'Create draft release PRs when needed');
+    const run = create?.run as string;
+    expect(run).toContain('for head in develop staging; do');
+    expect(run).toContain('for base in staging main; do');
+    expect(run).toContain('case " ${PAIRS} " in *" ${head}:${base} "*) continue ;; esac');
+    expect(run).toContain('select(.head.repo.full_name == "\'"${GITHUB_REPOSITORY}"\'")');
+    expect(run).toContain('gh pr close "${number}" --repo "${GITHUB_REPOSITORY}" --comment "${stray_note}"');
+    // Closed regardless of the author, and before any release pull request is looked up or opened.
+    const stray = run.slice(0, run.indexOf('for pair in $PAIRS; do'));
+    expect(stray).toContain('stray_prs=');
+    expect(stray).not.toContain('author');
+  });
+
+  it('gates pull requests into staging and main by their source branch and author', () => {
+    for (const file of ['release-source-branch.yml', 'release-pr-author.yml']) {
+      const on = parseWorkflow(readWorkflow(file)).on as Mapping;
+      expect({ file, branches: (on.pull_request as Mapping).branches }).toEqual({
+        file,
+        branches: ['staging', 'main'],
+      });
+    }
+    const status = readWorkflow('release-pr-status.yml');
+    expect((parseWorkflow(status).on as Mapping).workflow_run).toEqual({
+      workflows: ['Release PR author', 'Release source branch', 'a38 pr event'],
+      types: ['completed'],
+    });
+    expect(status).toContain('for pair in staging:develop main:staging; do');
+    expect(status).toContain('"Release source branch"');
+    expect(status).toContain('"Release PR from the bot"');
+    expect(status).toContain('compare/main...${sha}');
+    expect(status).toContain('compare/develop...${sha}');
+    // The only checkout is the default branch (no ref, so never a ref of a pull request), without credentials.
+    const [statusJob] = jobsOf(status);
+    const checkouts = (statusJob.body.steps as Mapping[]).filter((step) =>
+      String(step.uses ?? '').startsWith('actions/checkout@'),
+    );
+    expect(checkouts).toHaveLength(1);
+    expect(checkouts[0].with).toEqual({ 'fetch-depth': 0, 'persist-credentials': false });
+    expect(status.match(/actions\/checkout@/g)).toHaveLength(1);
+    for (const removed of ['staging-from-main.yml', 'main-from-develop.yml', 'main-pr-status.yml']) {
+      expect(workflowFiles()).not.toContain(removed);
+    }
+  });
+
+  // Two merge bases between a release head and its base make GitHub report a false conflict (DFXswiss/app#1854):
+  // the status and the release automation both run scripts/release-ancestry.sh and fail when it fails.
+  it('runs the release ancestry check in the status and before a release pull request', () => {
+    const status = readWorkflow('release-pr-status.yml');
+    expect(parseWorkflow(status).permissions).toEqual({
+      contents: 'read',
+      'pull-requests': 'read',
+      statuses: 'write',
+    });
+    expect(status).toContain(
+      'bash scripts/release-ancestry.sh "${base}" "origin/${base}" "${sha}" </dev/null || ancestry=failure',
+    );
+    expect(status).toContain('source_state[${sha}]=failure');
+    const [job] = jobsOf(readWorkflow('auto-release-pr.yaml'));
+    const create = (job.body.steps as Mapping[]).find((step) => step.name === 'Create draft release PRs when needed');
+    const run = create?.run as string;
+    const check = run.indexOf(
+      'if ! bash scripts/release-ancestry.sh "${base}" "origin/${base}" "origin/${head}"; then',
+    );
+    expect(check).toBeGreaterThan(-1);
+    // before the open release pull request is skipped and before a new one is created
+    expect(check).toBeLessThan(run.indexOf('is already open; skipping.'));
+    expect(check).toBeLessThan(run.indexOf('gh pr create'));
+    expect(run).toContain('failed="${failed} ${head}->${base}"');
+    expect(run.slice(run.lastIndexOf('done'))).toContain('exit 1');
   });
 });

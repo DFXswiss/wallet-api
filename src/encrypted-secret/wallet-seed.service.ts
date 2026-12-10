@@ -12,6 +12,7 @@ import {
   parseSlots,
 } from './encrypted-secret.format';
 import { EncryptedSecretStore, SecretRefusal, StoredSecret, StoredSlot } from './encrypted-secret.store';
+import { MAX_PRIVATE_KEY_WALLETS_PER_ACCOUNT } from '../wallets/wallets.service';
 import { MAX_IMPORTED_SEEDS_PER_ACCOUNT } from './imported-seed.service';
 
 const PURPOSE = 'wallet-seed';
@@ -39,8 +40,11 @@ function passphraseSlot(slot: ParsedSlot): ParsedSlot {
   return slot;
 }
 
-/** The wallet seed and every import of an account: the most secrets with a passphrase slot. */
-export const MAX_PASSWORD_CHANGE_SLOTS = MAX_IMPORTED_SEEDS_PER_ACCOUNT + 1;
+/**
+ * The wallet seed, every import, and every private-key wallet of an account (README, "Wallets"): the most secrets with
+ * a passphrase slot.
+ */
+export const MAX_PASSWORD_CHANGE_SLOTS = MAX_IMPORTED_SEEDS_PER_ACCOUNT + MAX_PRIVATE_KEY_WALLETS_PER_ACCOUNT + 1;
 
 /**
  * `slots` of a password change: 1 to {@link MAX_PASSWORD_CHANGE_SLOTS} entries `{ secretId, slot }` with distinct
@@ -75,7 +79,8 @@ export type WalletSeedState = { seedProtection: SeedProtection; walletSeed: Stor
  *
  * One wallet seed per account, and only for an account registered with seed protection `password`. Its payload is
  * never replaced: a password change replaces the passphrase slots only (the same data keys, wrapped anew), of the wallet
- * seed and of every import that has one, in one request, so no secret stays under the old password. This service
+ * seed and of every import and private-key wallet that has one, in one request, so no secret stays under the old
+ * password. This service
  * cannot check that a new slot wraps the same data key, and a wrong one would leave the seed unopenable, so a password
  * change needs a fresh step-up assertion of a passkey of the account in the same session, not only the session token.
  */
@@ -122,7 +127,8 @@ export class WalletSeedService {
 
   /**
    * `{ slots: [{ secretId, slot }], challengeId, response }`: one new passphrase slot for every secret of the account
-   * that has one (the wallet seed and the imports). The slots are checked first, so a malformed one never uses up the
+   * that has one (the wallet seed, the imports, and the private-key wallets). The slots are checked first, so a
+   * malformed one never uses up the
    * assertion; then the step-up assertion is checked and used; then all slots are replaced in one transaction, or none
    * when the request does not name exactly those secrets (409 `PassphraseSlotsMismatch`).
    */

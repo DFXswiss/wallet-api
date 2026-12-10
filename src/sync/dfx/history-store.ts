@@ -1,6 +1,8 @@
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
 import { accountAddressesSql } from '../../bitcoin/chain/account-addresses';
-import { requestExpired } from '../../bitcoin/chain/address-request';
+import { requestLapsed } from '../../bitcoin/chain/address-request';
+import type { StoredFiatMovement } from '../../fiat/fiat-history';
+import { FiatCurrency, FiatMovementType, toCents } from '../../fiat/fiat-model';
 import type { Queryable } from '../database';
 import type { TransactionalDb } from '../prices/price-writer';
 import type { DfxRow } from './dfx-parser';
@@ -57,6 +59,16 @@ type DfxTransactionRow = {
   created_at: Date;
 };
 
+type FiatMovementRow = {
+  id: string;
+  type: FiatMovementType;
+  currency: FiatCurrency;
+  amount: string;
+  order_id: string | null;
+  transaction_uid: string | null;
+  created: Date;
+};
+
 /** A numeric of Postgres as a plain decimal string (Postgres may answer trailing zeros: `0.10000000`). */
 export function plainDecimal(value: string | null): string | null {
   if (value === null) {
@@ -70,12 +82,12 @@ const REQUEST_WINDOWS = [REQUESTED_ADDRESSES_WINDOW_DAYS, REQUESTED_ACTIVE_ADDRE
 
 /**
  * The accounts with a history: a registered descriptor, a current request of an address (a wallet without a descriptor,
- * the expiry rule of `currentRequestedAddressesSql`), or a DFX link; `$4` and `$5` are the windows of a request. An
+ * the lapse rule of `currentRequestedAddressesSql`), or a DFX link; `$4` and `$5` are the windows of a request. An
  * account with stored entries stays one until a match leaves it without entries, so the entries of an account that lost
  * every source (its last request expired, without a descriptor or a link) are rebuilt as well and do not stay.
  */
 const ACCOUNTS = `SELECT DISTINCT "wallet_account_id" AS "id" FROM "btc_wallet_descriptor" WHERE "wallet_account_id" IS NOT NULL
-  UNION SELECT r."wallet_account_id" FROM "btc_address_request" r WHERE NOT ${requestExpired('r', '$4', '$5')}
+  UNION SELECT r."wallet_account_id" FROM "btc_address_request" r WHERE NOT ${requestLapsed('r', '$4', '$5')}
   UNION SELECT "wallet_account_id" FROM "dfx_link"
   UNION SELECT "wallet_account_id" FROM "wallet_history_entry"`;
 
@@ -84,18 +96,28 @@ const ACCOUNTS = `SELECT DISTINCT "wallet_account_id" AS "id" FROM "btc_wallet_d
  * DFX rows) and writes (`wallet_history_entry`, `wallet_history_state`). The chain transactions of an account are those
  * of its addresses ({@link accountAddressesSql}, the address set the portfolio values): the addresses of its registered
  * descriptors that no other account owns (`btc_address_owner`, the rule of the Bitcoin routes) and the addresses it
- * asked for that have not expired, once the sync service synced them after its first request (the rule of `account`),
+ * asked for whose request has not lapsed (`requestLapsed`: the fixed address a wallet of the account holds never lapses),
+ * once the sync service synced them after its first request (the rule of `account`),
  * so a wallet without a descriptor has a history as well. They are summed per
  * transaction, so a transfer between two of its addresses is one transaction.
  */
 export class HistoryStore {
-  constructor(private readonly db: TransactionalDb) {}
+  /**
+   * `fiatBalances`: the features `fiatBalances` and `dfxHistory` are on (src/sync/dfx/dfx-fiat-config.ts), so a match
+   * takes the movements of the fiat balances in; while it is false the history is made of chain transactions and DFX
+   * rows only, and `fiat_balance_movement` is not read.
+   */
+  constructor(
+    private readonly db: TransactionalDb,
+    private readonly options: { fiatBalances: boolean } = { fiatBalances: false },
+  ) {}
 
   /**
-   * Accounts with a history ({@link ACCOUNTS}) whose history is due: never matched, its DFX rows changed (the DFX store
-   * marks the state `due`), the last match older than {@link REMATCH_AFTER_MINUTES}, or a chain transaction of its
-   * addresses or its link (a link or unlink of wallet-api, an end by the link job) written after the last match. The
-   * sync of an address writes its chain transactions again, so an address that becomes visible to the account
+   * Accounts with a history ({@link ACCOUNTS}) whose history is due: never matched, its DFX rows or the movements of
+   * its fiat balances changed (the DFX store and the fiat balance store mark the state `due`), the last match older
+   * than {@link REMATCH_AFTER_MINUTES}, or a chain transaction of its addresses or its link (a link or unlink of
+   * wallet-api, an end by the link job) written after the last match. The sync of an address writes its chain
+   * transactions again, so an address that becomes visible to the account
    * ({@link accountAddressesSql}) with its first sync after the request makes the account due as well. A write that started shortly before the last match and committed after its snapshot
    * has an older time stamp: it makes the account due once more after {@link COMMIT_MARGIN_SECONDS}. Accounts due for a
    * change (never matched, `due`, a written chain transaction or link) come before the periodic rematches, so a backlog
@@ -136,28 +158,59 @@ export class HistoryStore {
 
   /**
    * Matches one account on one snapshot of the database and stores the result (see {@link replace}); `match` computes
-   * the entries from what was read.
+   * the entries from what was read: the chain transactions, the DFX rows, and, while the fiat balances are on
+   * (`fiatBalances`), the movements of the fiat balances of the active link, all in that one snapshot.
    *
-   * The account's link row is locked `FOR SHARE` first: every change of its DFX rows (a sync, an unlink, a refusal)
-   * and every unlink or relink of wallet-api locks that row as well. A change that comes during the match waits for
-   * it and then makes the account due again; one that committed after the match's snapshot was taken fails the lock
-   * with a serialization failure ({@link SERIALIZATION_FAILURE}), nothing is written, and the account stays due. An
-   * account without a link row at the snapshot has nothing to lock: a first link and its first sync that commit during
-   * the match mark the state row `due`, and the match's own write of that row then fails the same way. So stored
-   * entries never stay built from DFX rows that were replaced or deleted.
+   * The account's link row is locked `FOR SHARE` first: every change of its DFX rows (a sync, an unlink, a refusal),
+   * every store of its fiat balances (`dfx.fiat-balances`, src/sync/dfx/dfx-fiat-store.ts), and every unlink or relink
+   * of wallet-api locks that row as well (`FOR UPDATE`, always before the state row, so the two never wait for each
+   * other in the opposite order). A change that comes during the match waits for it and then makes the account due
+   * again; one that committed after the match's snapshot was taken fails the lock with a serialization failure
+   * ({@link SERIALIZATION_FAILURE}) when it wrote the link row, else the match's own write of the state row, which
+   * every such change marks `due` (creating the row for an account never matched), fails the same way: nothing is
+   * written, and the account stays due. An account without a link row at the snapshot has nothing to lock: a first
+   * link and its first sync that commit during the match mark the state row `due` in the same way. So stored entries
+   * never stay built from DFX rows or fiat movements that were replaced or deleted.
    */
   rematch(
     walletAccountId: string,
-    match: (chain: ChainTx[], dfx: DfxRow[]) => { entries: MatchedEntry[]; fingerprint: string },
+    match: (
+      chain: ChainTx[],
+      dfx: DfxRow[],
+      fiat: StoredFiatMovement[],
+    ) => { entries: MatchedEntry[]; fingerprint: string },
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
       await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
       await tx.query(`SELECT 1 FROM "dfx_link" WHERE "wallet_account_id" = $1 FOR SHARE`, [walletAccountId]);
       const chain = await this.chainTransactions(tx, walletAccountId);
       const dfx = await this.dfxRows(tx, walletAccountId);
-      const result = match(chain, dfx);
+      const fiat = this.options.fiatBalances ? await this.fiatMovements(tx, walletAccountId) : [];
+      const result = match(chain, dfx, fiat);
       return this.replace(tx, walletAccountId, result.entries, result.fingerprint);
     });
+  }
+
+  /** The movements of the account's fiat balances while its link is active, oldest first; none otherwise. */
+  private async fiatMovements(tx: Queryable, walletAccountId: string): Promise<StoredFiatMovement[]> {
+    const rows = await tx.query<FiatMovementRow>(
+      `SELECT m."id", m."type", m."currency", m."amount"::text AS "amount", m."order_id", m."transaction_uid",
+         m."created"
+       FROM "fiat_balance_movement" m
+       JOIN "dfx_link" l ON l."wallet_account_id" = m."wallet_account_id" AND l."state" = 'active'
+       WHERE m."wallet_account_id" = $1
+       ORDER BY m."created", m."id"`,
+      [walletAccountId],
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      type: row.type,
+      currency: row.currency,
+      amount: toCents(row.amount) as bigint,
+      orderId: row.order_id,
+      transactionUid: row.transaction_uid,
+      created: new Date(row.created),
+    }));
   }
 
   private async chainTransactions(tx: Queryable, walletAccountId: string): Promise<ChainTx[]> {

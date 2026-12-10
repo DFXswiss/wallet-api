@@ -213,6 +213,16 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
     connection.start();
     await until(() => connection.connected);
   };
+  /**
+   * Waits until the connection is back after `mock.dropAll()` and has resubscribed every wanted scripthash. A refused
+   * resubscription triggers a run at once (`onSubscribeFailed`), while the ones after it are still open: a run started
+   * then is held (`WaitForResubscription`), and a scripthash not answered yet is not subscribed.
+   */
+  const reconnected = () =>
+    until(
+      () =>
+        mock.connections === 2 && connection.connected && !connection.resubscribing && triggers.includes('addresses'),
+    );
 
   const addDescriptor = async (descriptor = account.descriptor) =>
     (
@@ -763,7 +773,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       };
       triggers = [];
       mock.dropAll();
-      await until(() => mock.connections === 2 && connection.connected && triggers.includes('addresses'));
+      await reconnected();
       expect(connection.isSubscribed(hashOf(0, 1))).toBe(true);
       // Back on probation without a failure counted, read alone, and its subscription alone refused: now it is booked.
       const reads = () =>
@@ -1227,7 +1237,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       delete mock.handlers['blockchain.transaction.id_from_pos'];
       triggers = [];
       mock.dropAll();
-      await until(() => mock.connections === 2 && connection.connected && triggers.includes('addresses'));
+      await reconnected();
       await sync.syncAddresses();
       expect(await watched(address)).toMatchObject({ status: 'synced', failed_attempts: 0 });
       expect(log.messages('warn')).toContain('Electrum subscriptions failed at the server');
@@ -1258,7 +1268,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       delete mock.handlers['blockchain.transaction.id_from_pos'];
       triggers = [];
       mock.dropAll();
-      await until(() => mock.connections === 2 && connection.connected && triggers.includes('addresses'));
+      await reconnected();
       // An account asks for the address while it stays confirmed but unsubscribed (nothing booked on it).
       await source.query(
         `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address") VALUES ('BitcoinRegtest', $1, $2)`,
@@ -1312,7 +1322,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       };
       triggers = [];
       mock.dropAll();
-      await until(() => mock.connections === 2 && connection.connected && triggers.includes('addresses'));
+      await reconnected();
       await sync.syncAddresses();
       // Each was read alone and refused alone: booked once, so they are not retried every run.
       for (const address of addresses) {

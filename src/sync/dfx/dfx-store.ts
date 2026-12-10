@@ -25,12 +25,16 @@ const toLink = (row: LinkRow): DueLink => ({
   updatedAt: row.updated_at,
 });
 
+/** The fiat balance rows of a link (migration FiatBalance1799100000000), deleted when the link ends. */
+const FIAT_TABLES = ['fiat_balance_movement', 'fiat_balance', 'fiat_sync_state'] as const;
+
 /**
  * Marks the account's history as due: a write that changes its DFX rows sets `due` of its `wallet_history_state` (and
  * creates the row when the account was never matched). A match whose snapshot was taken before this write cannot store
- * its result over the mark: its own write of that row fails with a serialization failure (history-store.ts).
+ * its result over the mark: its own write of that row fails with a serialization failure (history-store.ts). The fiat
+ * balance store marks it the same way when it stores new or changed movements (dfx-fiat-store.ts).
  */
-const MARK_DUE = `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint", "due")
+export const MARK_DUE = `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint", "due")
   VALUES ($1, NULL, '', true) ON CONFLICT ("wallet_account_id") DO UPDATE SET "due" = true`;
 
 /**
@@ -71,7 +75,8 @@ export class DfxStore {
   }
 
   /**
-   * Deletes the credential and the account's DFX rows: `revoked` after an unlink, `refused` when the DFX API refused the
+   * Deletes the credential and the account's DFX rows, among them the fiat balances synced with the credential
+   * (`fiat_*`, src/sync/dfx/dfx-fiat-store.ts): `revoked` after an unlink, `refused` when the DFX API refused the
    * credential or it does not open. False when the link changed meanwhile.
    */
   end(link: DueLink, from: 'active' | 'revoking', end: LinkEnd, error: string | null): Promise<boolean> {
@@ -86,6 +91,9 @@ export class DfxStore {
         [link.walletAccountId, end, error],
       );
       await tx.query(`DELETE FROM "dfx_transaction" WHERE "wallet_account_id" = $1`, [link.walletAccountId]);
+      for (const table of FIAT_TABLES) {
+        await tx.query(`DELETE FROM "${table}" WHERE "wallet_account_id" = $1`, [link.walletAccountId]);
+      }
       await tx.query(MARK_DUE, [link.walletAccountId]);
       return true;
     });

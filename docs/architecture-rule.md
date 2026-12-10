@@ -18,9 +18,13 @@ The rule, as it applies here (German wording binding, English translation below)
 
 1. Die Passkey-Wallet (App und packages/wallet) spricht ausschliesslich mit wallet-api. Es gibt keinen direkten Aufruf
    eines anderen Dienstes aus dem Client: kein Esplora, kein mempool.space, kein CoinGecko, kein RPC. Einzige Ausnahme
-   (Owner-Entscheid vom 2026-12-01): der DFX-Login (`passkey-dfx-account.ts` der App) und die bestehenden Kauf- und
-   Verkaufsflüsse der App dürfen die DFX API nutzen; mit diesem Login darf die App zudem den lesenden DFX-Verlaufszugang
-   anlegen und an wallet-api übergeben (Owner-Auftrag vom 2026-12-08); Wallet-Daten kommen nie von dort (siehe
+   (Owner-Entscheide vom 2026-12-01 und vom 2026-12-08): der DFX-Login (`passkey-dfx-account.ts` der App), die
+   bestehenden Kauf- und Verkaufsflüsse der App und das Erteilen von Bankaufträgen aus der Wallet (Einzahlungsanweisung,
+   Kauf aus dem Guthaben, Verkauf ins Guthaben, Auszahlung, genau über `GET /v1/fiat-balance/deposit`,
+   `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell` und `POST /v1/fiat-balance/payout`) dürfen die DFX API
+   direkt über die bestehende DFX-Anmeldung nutzen; mit diesem Login darf die App zudem den lesenden DFX-Verlaufszugang
+   anlegen und an wallet-api übergeben (Owner-Auftrag vom 2026-12-08); Wallet-Daten (auch Guthaben, Verlauf und der
+   Stand eines Auftrags) gelangen nie über die DFX API in die Wallet, sie kommen nur von wallet-api (siehe
    „Exceptions“).
 2. Jeder Endpunkt von wallet-api liest und schreibt ausschliesslich die interne Datenbank von wallet-api. Kein Endpunkt
    greift während einer Anfrage auf einen externen Dienst oder ein anderes Programm zu: kein HTTP, kein RPC, kein
@@ -32,10 +36,14 @@ The rule, as it applies here (German wording binding, English translation below)
 In English:
 
 1. The passkey wallet (the app and packages/wallet) talks to wallet-api only. The client calls no other service
-   directly: no Esplora, no mempool.space, no CoinGecko, no RPC. The one exception (owner decision of 2026-12-01): the
-   DFX login (`passkey-dfx-account.ts` of the app) and the app's existing buy and sell flows may use the DFX API; with
-   that login the app may also create the read-only DFX history credential and hand it to wallet-api (owner's order of
-   2026-12-08); wallet data never comes from there (see "Exceptions").
+   directly: no Esplora, no mempool.space, no CoinGecko, no RPC. The one exception (owner decisions of 2026-12-01 and
+   2026-12-08): the DFX login (`passkey-dfx-account.ts` of the app), the app's existing buy and sell flows, and placing
+   banking orders from the wallet (deposit instructions, buy from the balance, sell into the balance, payout, through
+   exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell`, and
+   `POST /v1/fiat-balance/payout`) may use the DFX API directly through the existing DFX login; with that login the app
+   may also create the read-only DFX history credential and hand it to wallet-api (owner's order of 2026-12-08); wallet
+   data (balances, history, and the state of an order included) never reaches the wallet through the DFX API, it comes
+   only from wallet-api (see "Exceptions").
 2. Every endpoint of wallet-api reads and writes only the internal database of wallet-api. No endpoint reaches an
    external service or another program while it answers a request: no HTTP, no RPC, no websocket, no forwarding.
 3. Only a separate sync service reaches external providers and other programs. It synchronises the internal database
@@ -73,20 +81,28 @@ In English:
 
 ## Exceptions
 
-There is exactly one exception, the DFX login, decided by the owner on 2026-12-01 and narrowly drawn, with its one
-extension of 2026-12-08:
+There is exactly one exception, the DFX login, decided by the owner on 2026-12-01 and narrowly drawn, with its
+extensions of 2026-12-08:
 
-- **DFX login for buy and sell (app).** The DFX API is DFX's own core service, not a wallet data source. The app may
-  sign in to it with the wallet key (`src/components/home/wallet/passkey-dfx-account.ts` in DFXswiss/app) and run its
-  existing buy and sell flows against it. Nothing else: wallet data (balances, history, prices, fees, the blocklist,
-  addresses, transactions) never comes through the DFX API, only from wallet-api. Code of `@dfx.swiss/wallet` that
-  reads wallet data through a DFX API client (`WalletDataApi`, `ChainApi`, `DfxApiClient`) stays a violation.
+- **DFX login for buy, sell, and banking orders (app).** The DFX API is DFX's own core service, not a wallet data
+  source. The app may sign in to it with the wallet key (`src/components/home/wallet/passkey-dfx-account.ts` in
+  DFXswiss/app) and, through that login, run its existing buy and sell flows and place the banking orders of the fiat
+  balance against it: deposit instructions, a buy from the balance, a sale into the balance, and a payout
+  (exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell`, and
+  `POST /v1/fiat-balance/payout` of the DFX API; reading a balance, a history, or an order there is not covered). The
+  extension to banking orders is the owner's instruction of 2026-12-08 that
+  the function is completed in full. Nothing else: wallet data (balances,
+  the fiat balances and their history included, history, prices, fees, the blocklist, addresses, transactions) never
+  reaches the wallet through the DFX API, only from wallet-api, which the sync service fills (the fiat balances with the
+  read-only credential of the account's DFX link, `dfx_link`, below). An order placed this way shows in the wallet only
+  once the sync service has read its movements into wallet-api's database. Code of `@dfx.swiss/wallet` that reads
+  wallet data through a DFX API client (`WalletDataApi`, `ChainApi`, `DfxApiClient`) stays a violation.
 - **DFX history credential (app, owner's order of 2026-12-08).** With the same DFX login the app may create a
   read-only, revocable history credential of the user's DFX account at the DFX API and hand it to wallet-api
   (`PUT /v1/wallet/dfx-link`). That is all it does with it: the business transactions of the DFX account (buys, sells,
-  swaps, rewards, unassigned deposits) are read only by the sync service, with that credential, into the database of
-  wallet-api, and the wallet shows them only from wallet-api (README.md, "DFX history"). The app never reads the DFX
-  history itself for the wallet's history.
+  swaps, rewards, unassigned deposits) and its fiat balances with their movements are read only by the sync service,
+  with that credential, into the database of wallet-api, and the wallet shows them only from wallet-api (README.md,
+  "DFX history" and "Fiat balances"). The app never reads the DFX history or the fiat balances itself for the wallet.
 
 There is **no exception for Spark** (owner decision of 2026-12-01). Spark is merged (DFXswiss/packages#275, the Breez
 SDK on the device) and **switched off by configuration** in every environment (the `spark` wallet family is `false`).
@@ -117,16 +133,17 @@ when it follows this rule. Any sentence elsewhere that keeps Spark steps on the 
 | Every endpoint with the outbound network blocked | `test/architecture/endpoints-offline.spec.ts`                 | An endpoint that connects anywhere but the database's host:port and the test server's own port (other ports on localhost included), resolves a name, sends UDP, or starts a program; a case whose answer is not its expected status and error code; a route (also `@All()`) without a test case, or a case for a route that does not exist |
 | No network client outside the sync service       | `test/architecture/no-outbound-clients.spec.ts`               | A network or process module (`child_process`, `worker_threads`, `cluster`, `@nestjs/microservices`, ...), a package or Node.js module that is not on the allow list, or a network global outside `src/sync/`; a client package used (imported, re-exported, or loaded) outside its directory; an import of the sync service                |
 | Known violations, shrinking only                 | `test/architecture/known-violations.ts`                       | A violation that is not listed; a listed violation that is gone                                                                                                                                                                                                                                                                            |
-| Required before every merge                      | `npm run check:architecture`, check "Architecture" in CI      | Any check above                                                                                                                                                                                                                                                                                                                            |
+| Heavy suite, started by hand                     | `npm run check:architecture`, `wallet-api-heavy.yml`          | Any check above                                                                                                                                                                                                                                                                                                                            |
 | `@dfx.swiss/wallet` calls no other service       | DFXswiss/packages, `packages/wallet/src/__tests__/`           | `fetch`, sockets, network modules, Breez or WalletConnect SDKs, DFX API clients other than `WalletApi`; with its own list of known violations                                                                                                                                                                                              |
 | `WalletApi` addresses only `<api>/v1/wallet/`    | DFXswiss/packages, `packages/core/src/__tests__/`             | A `WalletApi` call or a `WalletApiUrl` entry outside `wallet/`                                                                                                                                                                                                                                                                             |
 | The app's wallet calls no other service          | DFXswiss/app, `src/__tests__/passkey-wallet-api-only.test.ts` | The same as for `@dfx.swiss/wallet`, and a `WalletApi` of the app that leaves `<api>/v1/wallet/`                                                                                                                                                                                                                                           |
 | Review                                           | [REVIEW.md](../REVIEW.md)                                     | Any deviation is a defect                                                                                                                                                                                                                                                                                                                  |
 
-Run the checks of this repository with `npm run check:architecture`. Every pull request runs it in GitHub Actions on a
-GitHub-hosted runner, as the check "Architecture" of `.github/workflows/wallet-api-ci.yml` with a Postgres service of
-its own. The script is a required check before every merge; from step 9 of the migration plan on it is part of
-`npm test`. The endpoint test needs a Postgres database that it wipes, named by
+Run the checks of this repository with `npm run check:architecture`. It is a heavy suite of the CI start rule
+(CONTRIBUTING.md, "CI start rule"): no pull request or push starts it; it runs by hand in GitHub Actions on a
+GitHub-hosted runner, as the job "Architecture" of `.github/workflows/wallet-api-heavy.yml` with a Postgres service of
+its own (`gh workflow run wallet-api-heavy.yml --ref <branch>`), and it is no required check. From step 9 of the
+migration plan on it is part of `npm test`. The endpoint test needs a Postgres database that it wipes, named by
 `ARCHITECTURE_TEST_DATABASE_URL`, for example:
 
 ```bash

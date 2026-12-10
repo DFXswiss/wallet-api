@@ -26,6 +26,8 @@ const EXPIRED_ADDRESS = 'bcrt1qaccountc0000000000000000000000000001';
 const D = '00000000-0000-4000-8000-00000000000d';
 /** Account E: a DFX Ultra account only (a `wsh(sortedmulti(...))` descriptor), without a DFX link. */
 const E = '00000000-0000-4000-8000-00000000000e';
+/** Account F: an address wallet that holds a fixed address, without a DFX link. */
+const F = '00000000-0000-4000-8000-00000000000f';
 
 /** A connection string that logs in as the test user and acts as `role` (the role of wallet-api or the sync). */
 function roleUrl(role: string): string {
@@ -795,6 +797,43 @@ describe('DFX history on the database', () => {
       [D],
     );
     expect(await history.dueAccounts(10)).not.toContain(D);
+  });
+
+  it('keeps an address a wallet holds in the history after its request is older than the windows', async () => {
+    const history = new HistoryStore(sync);
+    await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [F]);
+    // an address wallet of F holds the fixed address; F asked for it long ago, and the sync service synced it since
+    const old = `now() - interval '400 days'`;
+    await source.query(
+      `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+         "last_requested_at")
+       VALUES ('Bitcoin', $1, $2, ${old}, ${old})`,
+      [F, FIXED_ADDRESS],
+    );
+    await source.query(`UPDATE "btc_watched_address" SET "synced_at" = now() WHERE "address" = $1`, [FIXED_ADDRESS]);
+    const [wallet] = await source.query(
+      `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain") VALUES ($1, 'address', 'Bitcoin')
+       RETURNING "id"`,
+      [F],
+    );
+    await source.query(
+      `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address", "script_type")
+       VALUES ($1, $2, 'Bitcoin', $3, 'wpkh')`,
+      [wallet.id, F, FIXED_ADDRESS],
+    );
+    expect(await history.dueAccounts(10)).toContain(F);
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
+    expect((await service.page(F, undefined, undefined)).entries.map((entry) => entry.id)).toContain(
+      `c-Bitcoin-${TXID(9)}`,
+    );
+    // once no wallet holds it, the old request has lapsed and the stored entries are rebuilt without it
+    await source.query(`DELETE FROM "account_wallet" WHERE "id" = $1`, [wallet.id]);
+    await source.query(
+      `UPDATE "wallet_history_state" SET "matched_at" = now() - interval '11 minutes' WHERE "wallet_account_id" = $1`,
+      [F],
+    );
+    await matchJob(history, new MemoryLogger(), jest.fn()).run();
+    expect((await service.page(F, undefined, undefined)).entries).toEqual([]);
   });
 
   it('puts accounts due for a change before periodic rematches, and lets a dropped transaction leave the history', async () => {

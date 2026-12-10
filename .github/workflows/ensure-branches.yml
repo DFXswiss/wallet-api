@@ -8,6 +8,12 @@ on:
 permissions:
   contents: write
 
+# A control workflow of the CI start rule (CONTRIBUTING.md). A newer push to main cancels the run of the older one;
+# the newer run does the same idempotent work.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   ensure:
     runs-on: ubuntu-latest
@@ -19,7 +25,7 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           SOURCE_SHA: ${{ github.sha }}
         run: |
-          for branch in develop; do
+          for branch in develop staging; do
             if gh api "repos/${REPOSITORY}/git/ref/heads/${branch}" >/dev/null 2>&1; then
               echo "${branch} already exists"
               continue
