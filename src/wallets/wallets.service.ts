@@ -361,7 +361,8 @@ export class WalletsService {
    * Adds an `xpub` wallet from an account's extended public key (`parseExtendedKey`), with at least the first 20
    * addresses of each chain (more when the account already sees a used address of the key, `topUpXpubWallet`); `created`
    * true. For a key that is an `xpub` wallet of the account on the blockchain with the same account descriptor already,
-   * it answers that wallet with `created` false and stores nothing. 400 `ExtendedKeyInvalid`, 409 `TooManyWallets`, 409
+   * it answers that wallet with `created` false and adds no wallet (the answer is read like the list, which tops up the
+   * account's `xpub` wallets). 400 `ExtendedKeyInvalid`, 409 `TooManyWallets`, 409
    * `DescriptorRegisteredInAccount` (the passkey wallet, an imported seed, or an `xpub` wallet with another descriptor),
    * 409 `TooManyAddresses`.
    */

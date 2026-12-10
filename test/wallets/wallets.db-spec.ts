@@ -600,7 +600,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         requests: (await owner.query(`SELECT count(*)::int AS "n" FROM "btc_address_request"`))[0].n,
       });
 
-      it('answers the existing xpub wallet of the account with created false and stores nothing', async () => {
+      it('answers the existing xpub wallet of the account with created false and adds no wallet', async () => {
         const first = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
         expect(first.created).toBe(true);
         const before = await rows();

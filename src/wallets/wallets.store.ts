@@ -295,7 +295,7 @@ export class WalletsStore {
    * Adds an `xpub` wallet: its account descriptor and the first addresses of each chain (`topUpXpubWallet`). It
    * registers no descriptor of `btc_wallet_descriptor`, so the key stays free for every other account and its holder.
    * A key that is an `xpub` wallet of this account on this blockchain with the same account descriptor already answers
-   * that wallet's id with `created` false and writes nothing, so a device can register its account again and check its
+   * that wallet's id with `created` false and this method writes nothing, so a device can register its account again and check its
    * addresses. A key that is another wallet of this account already, on this blockchain (the passkey wallet, an imported
    * seed, or an `xpub` wallet with another descriptor), answers `registered-in-account`; another account's use of the
    * key is neither checked nor told, so neither answer can name another account's wallet.
