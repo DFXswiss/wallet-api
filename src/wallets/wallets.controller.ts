@@ -1,5 +1,12 @@
-import { Body, Controller, Get, HttpCode, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
-import { ApiBearerAuth, ApiCreatedResponse, ApiNoContentResponse, ApiOkResponse, ApiTags } from '@nestjs/swagger';
+import { Body, Controller, Get, HttpCode, Param, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
+import {
+  ApiBearerAuth,
+  ApiCreatedResponse,
+  ApiNoContentResponse,
+  ApiOkResponse,
+  ApiQuery,
+  ApiTags,
+} from '@nestjs/swagger';
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { walletError } from '../common/wallet-error';
@@ -14,7 +21,7 @@ import {
   XpubWalletRequestDto,
 } from './wallets.dto';
 import { WalletsLimiter } from './wallets-limiter';
-import { WalletsService } from './wallets.service';
+import { WALLET_KINDS, WalletsService } from './wallets.service';
 
 /**
  * `/v1/wallet/wallets` (README, "Wallets"). Order: WalletFeatureGuard (403 `WalletFeatureDisabled` while
@@ -44,9 +51,21 @@ export class WalletsController {
   }
 
   @Get()
+  @ApiQuery({ name: 'kind', required: false, enum: WALLET_KINDS, description: 'Only the wallets of this kind.' })
+  @ApiQuery({
+    name: 'blockchain',
+    required: false,
+    type: String,
+    description: 'Only the wallets whose blockchains hold this one (a Bitcoin network of this environment).',
+  })
   @ApiOkResponse({ type: WalletListDto })
-  list(@Req() request: AuthenticatedRequest, @Res({ passthrough: true }) response: Response) {
-    return this.wallets.list(this.budget('read', request, response));
+  list(
+    @Req() request: AuthenticatedRequest,
+    @Query('kind') kind: unknown,
+    @Query('blockchain') blockchain: unknown,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    return this.wallets.list(this.budget('read', request, response), { kind, blockchain });
   }
 
   @Post('addresses')
@@ -60,15 +79,24 @@ export class WalletsController {
     return this.wallets.createAddressWallet(this.budget('write', request, response), dto);
   }
 
+  /** 201 with the new wallet; 200 with the account's existing `xpub` wallet of the same key and descriptor. */
   @Post('xpub')
   @HttpCode(201)
-  @ApiCreatedResponse({ type: WalletDto })
-  createXpubWallet(
+  @ApiCreatedResponse({ type: WalletDto, description: 'The new xpub wallet.' })
+  @ApiOkResponse({
+    type: WalletDto,
+    description: 'The xpub wallet of this account with the same key and descriptor, which exists already.',
+  })
+  async createXpubWallet(
     @Req() request: AuthenticatedRequest,
     @Body() dto: XpubWalletRequestDto,
     @Res({ passthrough: true }) response: Response,
   ) {
-    return this.wallets.createXpubWallet(this.budget('write', request, response), dto);
+    const { wallet, created } = await this.wallets.createXpubWallet(this.budget('write', request, response), dto);
+    if (!created) {
+      response.status(200);
+    }
+    return wallet;
   }
 
   @Post('private-key')

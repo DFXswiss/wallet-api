@@ -34,7 +34,10 @@ describe('wallet routes', () => {
   const service = {
     list: async (...args: unknown[]) => (calls.push(['list', ...args]), { items: [] }),
     createAddressWallet: async (...args: unknown[]) => (calls.push(['address', ...args]), { id: 'a' }),
-    createXpubWallet: async (...args: unknown[]) => (calls.push(['xpub', ...args]), { id: 'x' }),
+    createXpubWallet: async (...args: unknown[]) => (
+      calls.push(['xpub', ...args]),
+      { wallet: { id: 'x' }, created: true }
+    ),
     createPrivateKeyWallet: async (...args: unknown[]) => (calls.push(['key', ...args]), { id: 'k' }),
     addSlot: async (...args: unknown[]) => (calls.push(['addSlot', ...args]), { id: 's' }),
     removeSlot: async (...args: unknown[]) => void calls.push(['removeSlot', ...args]),
@@ -42,26 +45,35 @@ describe('wallet routes', () => {
   } as unknown as WalletsService;
   const request = { walletAccountId: ACCOUNT } as AuthenticatedRequest;
   const headers: Record<string, string> = {};
-  const response = { setHeader: (name: string, value: string) => (headers[name] = value) } as never;
+  const statuses: number[] = [];
+  const response = {
+    setHeader: (name: string, value: string) => (headers[name] = value),
+    status: (code: number) => statuses.push(code),
+  } as never;
 
   beforeEach(() => {
     calls.length = 0;
+    statuses.length = 0;
     for (const key of Object.keys(headers)) {
       delete headers[key];
     }
   });
 
-  it('passes the session account, the path, and the body to the service', async () => {
+  it('passes the session account, the path, the query, and the body to the service', async () => {
     const controller = new WalletsController(service, new WalletsLimiter());
-    await controller.list(request, response);
+    await controller.list(request, undefined, undefined, response);
+    await controller.list(request, 'xpub', 'Bitcoin', response);
     await controller.createAddressWallet(request, { blockchain: 'b' } as never, response);
-    await controller.createXpubWallet(request, { blockchain: 'b' } as never, response);
+    expect(await controller.createXpubWallet(request, { blockchain: 'b' } as never, response)).toEqual({ id: 'x' });
+    // A new wallet keeps the 201 of the route.
+    expect(statuses).toEqual([]);
     await controller.createPrivateKeyWallet(request, { id: 'i' } as never, response);
     await controller.addSlot(request, 'i', { id: 's' } as never, response);
     await controller.removeSlot(request, 'i', 's', response);
     await controller.remove(request, 'i', response);
     expect(calls).toEqual([
-      ['list', ACCOUNT],
+      ['list', ACCOUNT, { kind: undefined, blockchain: undefined }],
+      ['list', ACCOUNT, { kind: 'xpub', blockchain: 'Bitcoin' }],
       ['address', ACCOUNT, { blockchain: 'b' }],
       ['xpub', ACCOUNT, { blockchain: 'b' }],
       ['key', ACCOUNT, { id: 'i' }],
@@ -83,13 +95,13 @@ describe('wallet routes', () => {
       expect(headers['Retry-After']).toBe(String((WALLETS_WINDOW_MS - 60_000) / 1000));
       // Reads have a budget of their own.
       for (let n = 0; n < WALLETS_READS_PER_HOUR; n++) {
-        await controller.list(request, response);
+        await controller.list(request, undefined, undefined, response);
       }
-      expect(await failure(Promise.resolve().then(() => controller.list(request, response)))).toBe(
-        '429 WalletsRateLimited',
-      );
+      expect(
+        await failure(Promise.resolve().then(() => controller.list(request, undefined, undefined, response))),
+      ).toBe('429 WalletsRateLimited');
       // Another account is not affected.
-      await controller.list({ walletAccountId: 'other' } as AuthenticatedRequest, response);
+      await controller.list({ walletAccountId: 'other' } as AuthenticatedRequest, undefined, undefined, response);
     } finally {
       jest.useRealTimers();
     }
@@ -106,7 +118,7 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
   const service = {
     list: jest.fn(async () => ({ items: [] })),
     createAddressWallet: jest.fn(async () => ({ id: 'a' })),
-    createXpubWallet: jest.fn(async () => ({ id: 'x' })),
+    createXpubWallet: jest.fn(async () => ({ wallet: { id: 'x' }, created: true })),
     createPrivateKeyWallet: jest.fn(async () => ({ id: 'k' })),
     addSlot: jest.fn(async () => ({ id: 's' })),
     removeSlot: jest.fn(async () => undefined),
@@ -207,6 +219,44 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
       expect(Object.values(service).filter((route) => route.mock.calls.length > 0)).toHaveLength(1);
     },
   );
+
+  it('answers 201 for a new xpub wallet and 200 with the body for the existing one', async () => {
+    await start(true);
+    const post = () =>
+      fetch(`${baseUrl}/v1/wallet/wallets/xpub`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer good-token' },
+        body: JSON.stringify({ blockchain: 'Bitcoin', extendedKey: 'xpub' }),
+      });
+    const created = await post();
+    expect(created.status).toBe(201);
+    expect(await created.json()).toEqual({ id: 'x' });
+    service.createXpubWallet.mockResolvedValueOnce({ wallet: { id: 'e' }, created: false });
+    const existing = await post();
+    expect(existing.status).toBe(200);
+    expect(await existing.json()).toEqual({ id: 'e' });
+  });
+
+  it('passes kind and blockchain of the query to the list, as they arrive', async () => {
+    await start(true);
+    expect((await call('GET', '?kind=xpub&blockchain=Bitcoin', undefined, true)).status).toBe(200);
+    expect((await call('GET', '?kind=xpub&kind=address', undefined, true)).status).toBe(200);
+    expect(service.list.mock.calls).toEqual([
+      [ACCOUNT, { kind: 'xpub', blockchain: 'Bitcoin' }],
+      [ACCOUNT, { kind: ['xpub', 'address'], blockchain: undefined }],
+    ]);
+  });
+
+  it.each([
+    ['a mnemonic', `kind=${encodeURIComponent(MNEMONIC)}`],
+    ['a WIF key', `blockchain=${WIF_MAIN}`],
+    ['an xprv', `kind=${accountKey('x', "m/84'/0'/0'").privateExtendedKey}`],
+    ['a parameter named like a secret', 'seed=x'],
+  ])('refuses %s in the query with 400 PlaintextSecretRefused before the list', async (_case, query) => {
+    await start(true);
+    expect(await call('GET', `?${query}`, undefined, true)).toEqual({ status: 400, code: 'PlaintextSecretRefused' });
+    expect(service.list).not.toHaveBeenCalled();
+  });
 });
 
 describe('PlaintextSecretGuard over HTTP', () => {
