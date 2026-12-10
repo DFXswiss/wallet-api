@@ -115,11 +115,11 @@ slow job faster instead of raising its `timeout-minutes`.
   encrypted secrets (imported seeds and the wallet seed of the password wallet, with the passkey step-up of a password
   change and the migration `1798810000000-PasswordWallet`), of the asset registry with the feature switches
   (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the pre-computed portfolio (its sync job,
-  its routes, and the migration `1798800000000-PortfolioHistory`), of the DFX history (its sync jobs, its routes, and
-  the migration `1798950000000-DfxHistory`) with its business receipts and CoinTracking export, of the wallets of an
-  account (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat
-  balances (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), among them the grants of the two
-  database roles, and 100 % coverage of their modules.
+  its routes, and the migrations `1798800000000-PortfolioHistory` and `1799120000000-PortfolioFiatHolding`), of the
+  DFX history (its sync jobs, its routes, and the migration `1798950000000-DfxHistory`) with its business receipts and
+  CoinTracking export, of the wallets of an account (routes, the shared plaintext detector, and the migration
+  `1799010000000-WalletManagement`), and of the fiat balances (their sync jobs, the route, and the migration
+  `1799100000000-FiatBalance`), among them the grants of the two database roles, and 100 % coverage of their modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
 
@@ -387,7 +387,9 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    on, `src/sync/spark/spark-config.ts`), for `evm` (there is no EVM sync), and for `fiatBalances`
    (`GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` before the session check; the fiat balance job
    (`dfx.fiat-balances`) exists only while it and `dfxHistory` are on, `src/sync/dfx/dfx-fiat-config.ts`, and logs
-   nothing while it is off; `test/fiat/fiat-http.spec.ts`, `test/sync/dfx/dfx-fiat-module.spec.ts`); the family switch
+   nothing while it is off; `test/fiat/fiat-http.spec.ts`, `test/sync/dfx/dfx-fiat-module.spec.ts`; the fiat holdings
+   of the portfolio and the job `dfx.fiat-rates` exist only while it, `dfxHistory`, and `portfolioHistory` are on,
+   `test/portfolio/portfolio-sync.db-spec.ts`, `test/portfolio/portfolio-http.db-spec.ts`); the family switch
    is tested in both positions for routes of all three families (`test/wallet-families.spec.ts`,
    `test/bitcoin-family-guard.spec.ts`, `test/addresses-family-guard.spec.ts`, `test/spark/spark-http.spec.ts`).
    Deviation: the Bitcoin sync jobs start from `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and

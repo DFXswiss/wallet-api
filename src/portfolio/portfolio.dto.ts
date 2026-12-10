@@ -6,16 +6,26 @@ const STATE_DESCRIPTION =
   '`stale` while the sync service is behind (the values are of the last synced state).';
 
 export class PortfolioAssetDto {
-  @ApiProperty({ description: 'Key of the asset registry, `<network id>:<symbol>`, for example `Bitcoin:BTC`.' })
+  @ApiProperty({
+    description:
+      'Key of the asset registry, `<network id>:<symbol>`, for example `Bitcoin:BTC`; `fiat:EUR` or `fiat:CHF` for ' +
+      'a fiat balance of the linked DFX account.',
+  })
   assetId: string;
 
-  @ApiProperty({ description: 'Where the balance comes from: `chain` (the wallets synced from the chain).' })
+  @ApiProperty({
+    description:
+      'Where the balance comes from: `chain` (the wallets synced from the chain) or `fiat` (the EUR and CHF ' +
+      'balances of the linked DFX account, while the fiat balances are part of the portfolio).',
+  })
   source: string;
 
   @ApiProperty({
     type: String,
     nullable: true,
-    description: 'Balance in the smallest unit of the asset (sats for BTC) as a decimal string; null while syncing.',
+    description:
+      'Balance in the smallest unit of the asset (sats for BTC, cents for a fiat balance) as a decimal string; null ' +
+      'while syncing.',
   })
   balance: string | null;
 
@@ -46,7 +56,8 @@ class PortfolioHeaderDto {
     description:
       'When the sync service last found the stored portfolio current (ISO): its last look at the account, or, while ' +
       'a stored asset is stale, the computation of the stored values (or, when a chain tip was behind then, its last ' +
-      'confirmation); null before it first computed the account.',
+      'confirmation, and when a fiat balance was stale then, its last sync, whichever is earlier); null before it ' +
+      'first computed the account.',
   })
   syncedAt: string | null;
 

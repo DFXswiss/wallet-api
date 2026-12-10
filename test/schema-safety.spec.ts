@@ -27,6 +27,7 @@ const migrations = [
   'src/migrations/1799010000000-WalletManagement.ts',
   'src/migrations/1799100000000-FiatBalance.ts',
   'src/migrations/1799110000000-PriceTick.ts',
+  'src/migrations/1799120000000-PortfolioFiatHolding.ts',
 ];
 const files = [
   ...migrations,

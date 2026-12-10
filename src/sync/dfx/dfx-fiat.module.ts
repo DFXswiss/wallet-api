@@ -13,10 +13,10 @@ export type DfxFiatModuleDependencies = {
 /**
  * The fiat balance part of the sync service (docs/sync-service.md, "Fiat balances"): the balances and movements of
  * every active DFX link, read with the link's credential. The job `dfx.fiat-rates` (`fiatRateJob`) is not scheduled
- * here: its rows would change the price key of the portfolio job without any holding using them, so it is scheduled
- * together with the portfolio's fiat holdings. While the feature `fiatBalances` or `dfxHistory` is off it has no jobs, reads no variable, and logs
- * nothing; while both are on without `SYNC_DFX_API_URL` and `SYNC_DFX_CREDENTIAL_KEY` it has no jobs and warns, and
- * the route answers `notSynced`.
+ * here: its rows change the price key of the portfolio job, so the portfolio module schedules it together with the
+ * portfolio's fiat holdings (src/sync/portfolio/portfolio.module.ts). While the feature `fiatBalances` or `dfxHistory`
+ * is off it has no jobs, reads no variable, and logs nothing; while both are on without `SYNC_DFX_API_URL` and
+ * `SYNC_DFX_CREDENTIAL_KEY` it has no jobs and warns, and the route answers `notSynced`.
  */
 export function dfxFiatModule(deps: DfxFiatModuleDependencies = {}): SyncModuleFactory {
   return ({ env, config, db, log, trigger }) => {

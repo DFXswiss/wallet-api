@@ -1,6 +1,7 @@
 // The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
 // the stored current prices (migration `1799110000000-PriceTick`), of sending through the database, of the central
-// asset registry, of the pre-computed portfolio (sync job, routes, migration `1798800000000-PortfolioHistory`), of the
+// asset registry, of the pre-computed portfolio (sync job, routes, migrations `1798800000000-PortfolioHistory` and
+// `1799120000000-PortfolioFiatHolding`), of the
 // DFX history (migration `1798950000000-DfxHistory`) and its business receipts and CoinTracking export, of the wallets
 // of an account (routes, migration `1799010000000-WalletManagement`), of the fiat balances (endpoint side in
 // test/fiat/, sync side in test/sync/dfx/, migration `1799100000000-FiatBalance`), and of the feature switches and
@@ -107,6 +108,8 @@ module.exports = {
     // The pre-computed portfolio (endpoint side; the sync job is under src/sync/).
     'src/portfolio/**/*.ts',
     'src/migrations/1798800000000-PortfolioHistory.ts',
+    // The fiat balances as holdings of the portfolio.
+    'src/migrations/1799120000000-PortfolioFiatHolding.ts',
     // The business receipts of the merged history (from the database).
     'src/business-receipts/**/*.ts',
     // The wallets of an account (endpoint side).
