@@ -457,9 +457,9 @@ Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes
 - `portfolio_total_point`, per account, `resolution`, and `time`: the total value per currency at the same times; null
   where a holding's value is not known.
 
-`asset_id` is the text key of the asset registry (`<network id>:<symbol>`, for example `Bitcoin:BTC`), without a
-foreign key; `source` is a short name (`chain` today). A further asset or a later source such as `fiat` adds rows, no
-columns, and each holding is one asset of one source, so nothing is counted twice. Each value is a column per currency
+`asset_id` is the text key of the asset registry (`<network id>:<symbol>`, for example `Bitcoin:BTC`), or `fiat:EUR`
+and `fiat:CHF` of the source `fiat` (migration `1799120000000-PortfolioFiatHolding`), without a foreign key; `source` is a short name (`chain`, `fiat`). A further asset
+or source adds rows, no columns, and each holding is one asset of one source, so nothing is counted twice. Each value is a column per currency
 (`value_chf`, `value_eur`, `value_usd`). A value that is not known is null, never 0.
 
 **Sources.** `chain` (`bitcoin-portfolio-source.ts`): per Bitcoin blockchain on which the account registered a
@@ -472,6 +472,15 @@ its history is the net change per confirmed transaction of these addresses toget
 them counts once, with its fee) at its block time. Test networks are valued with the BTC price and flagged
 (`test_value`), as in `balance-history`. Only the blockchains of `SYNC_BITCOIN_BLOCKCHAINS` (section "Bitcoin") are
 read: a wallet on another blockchain is never synced by this sync service, so it has no holding.
+
+`fiat` (`src/sync/dfx/fiat-portfolio-source.ts`, section "Fiat balances"), only while the features `fiatBalances` and
+`dfxHistory` are on as well (`fiat` of the job's configuration): the holdings `fiat:EUR` and `fiat:CHF` of the
+account's `active` DFX link, valued at the rates of `dfx.fiat-rates`, which the module then schedules next to the
+portfolio job. The link is then a wallet of the account (`walletPartsSql`, with its `linked_at`), and the key of the
+account's inputs also holds each fiat balance, each movement, and whether the last fiat sync is within five minutes of
+the run, not the time of each fiat sync: a fiat sync that changes nothing makes no account due, one that turns the
+balances stale or current again does. A fiat holding is `syncing` before the first fiat sync, `stale` (and the
+account's `synced_at` no later than the last fiat sync) once that sync is older than five minutes.
 
 **A run.**
 
@@ -693,19 +702,21 @@ warns once, and the route then answers `notSynced` for every linked account.
 - **End of a link.** When `dfx.links` ends a link (`revoked` after an unlink, `refused`), it deletes the account's
   `fiat_*` rows with the credential in the same transaction, so a later link, possibly of another DFX account, starts
   empty. Deleting the wallet account deletes them as well (`ON DELETE CASCADE` over `dfx_link`).
-- **`dfx.fiat-rates`** (`fiatRateJob`, prepared, not scheduled yet): the value of one EUR and one CHF in `chf`,
-  `eur`, and `usd`, derived from the stored BTC prices (BTC in the currency divided by BTC in EUR or CHF), written as
-  `price_quote` and `price_point` rows of the assets `eur` and `chf`. No further source is asked. A derived quote
-  carries the older `source_time` and `synced_at` of its two BTC quotes, and every point of a derived series the oldest
-  `synced_at` of its two BTC series, so a rate never looks fresher than the BTC prices it comes from; a series is
-  written again when its points or that time change. They are there for the pre-computed portfolio, which does not
-  value fiat holdings yet. The portfolio job keys on every stored price series, so these rows would make it compute
-  every account again without any holding using them; the job is therefore scheduled together with the portfolio's
-  fiat holdings, in a later pull request.
+- **`dfx.fiat-rates`** (`fiatRateJob`, every 60 s): the value of one EUR and one CHF in `chf`, `eur`, and `usd`,
+  derived from the stored BTC prices (BTC in the currency divided by BTC in EUR or CHF), written as `price_quote` and
+  `price_point` rows of the assets `eur` and `chf`. No further source is asked. A derived quote carries the older
+  `source_time` and `synced_at` of its two BTC quotes, and every point of a derived series the oldest `synced_at` of its
+  two BTC series, so a rate never looks fresher than the BTC prices it comes from; a series is written again when its
+  points or that time change. They value the fiat holdings of the pre-computed portfolio. The portfolio job keys on
+  every stored price series, so these rows would make it compute every account again without any holding using them;
+  the portfolio module (`src/sync/portfolio/portfolio.module.ts`) therefore schedules this job, and only while the fiat
+  balances are part of the portfolio (`portfolioHistory`, `fiatBalances`, and `dfxHistory` on; section "Portfolio").
 - **Portfolio source.** `fiatHoldings` (`src/sync/dfx/fiat-portfolio-source.ts`) gives the holdings `fiat:EUR` and
   `fiat:CHF` (source `fiat`, cents) with their ledger: value `available + reserved`, `pending` never counted, each
   movement with what it moved of `available + reserved`, and an opening entry for what the stored movements do not
-  explain. It is the input for the pre-computed portfolio; the portfolio job does not call it yet.
+  explain; none without an `active` link, unknown (`syncing`) before the first sync, not complete (`stale`, known
+  current up to the last sync) once the last sync is older than five minutes. The portfolio job takes it in while the
+  fiat balances are part of the portfolio (section "Portfolio").
 
 | Variable                         | Required     | Meaning                                                                       |
 | -------------------------------- | ------------ | ----------------------------------------------------------------------------- |

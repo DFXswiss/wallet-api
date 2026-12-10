@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
+import { WalletFeatures } from '../config/wallet-features';
 import { priceFreshness } from '../prices/price-freshness';
 import { parseCurrency, parsePeriod } from '../prices/price-history';
 import { PERIOD_FRESH_MS, QUOTE_FRESH_MS } from '../prices/price-periods';
@@ -15,7 +16,10 @@ import { PortfolioAccountRow, PortfolioHoldingRow, PortfolioStore } from './port
 export type PortfolioAsset = {
   /** The key of the asset registry, `<network id>:<symbol>`. */
   assetId: string;
-  /** Where the balance comes from: `chain` (the wallets synced from the chain). */
+  /**
+   * Where the balance comes from: `chain` (the wallets synced from the chain) or `fiat` (the EUR and CHF balances of
+   * the linked DFX account, assets `fiat:EUR` and `fiat:CHF`, while the fiat balances are part of the portfolio).
+   */
   source: string;
   /** In the asset's smallest unit (satoshis for BTC), a decimal string; null while not known. */
   balance: string | null;
@@ -72,7 +76,18 @@ type Stored = {
  */
 @Injectable()
 export class PortfolioService {
-  constructor(private readonly store: PortfolioStore) {}
+  constructor(
+    private readonly store: PortfolioStore,
+    private readonly features: WalletFeatures,
+  ) {}
+
+  /**
+   * Whether the fiat balances of the linked DFX account are part of the portfolio: while the features `fiatBalances`
+   * and `dfxHistory` are on, as the sync service reads them (src/sync/portfolio/portfolio.module.ts).
+   */
+  private fiat(): boolean {
+    return this.features.isEnabled('fiatBalances') && this.features.isEnabled('dfxHistory');
+  }
 
   /** 400 `CurrencyInvalid`; 503 `PricesNotSynced` while the current price of the currency is not stored. */
   async portfolio(walletAccountId: string, rawCurrency: unknown, now: number = Date.now()): Promise<PortfolioView> {
@@ -156,7 +171,7 @@ export class PortfolioService {
     currency: PortfolioCurrency,
     now: number,
   ): Promise<Stored> {
-    const walletsKey = await store.walletsKey(walletAccountId);
+    const walletsKey = await store.walletsKey(walletAccountId, this.fiat());
     const account = await store.account(walletAccountId, currency);
     if (!account) {
       const empty = walletsKey === EMPTY_WALLETS_KEY;

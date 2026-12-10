@@ -5,12 +5,13 @@ import { SessionAccountService } from '../../src/auth/session-account.service';
 import { SessionGuard } from '../../src/auth/session.guard';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
-import { WalletFeatures } from '../../src/config/wallet-features';
+import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { PortfolioLimiter, PORTFOLIO_REQUESTS_PER_WINDOW } from '../../src/portfolio/portfolio-limiter';
 import { PortfolioController } from '../../src/portfolio/portfolio.controller';
 import { PortfolioService } from '../../src/portfolio/portfolio.service';
 import { PortfolioStore } from '../../src/portfolio/portfolio.store';
 import { SyncDatabase } from '../../src/sync/database';
+import { fiatRateJob } from '../../src/sync/dfx/dfx-fiat-jobs';
 import { bitcoinHoldings } from '../../src/sync/portfolio/bitcoin-portfolio-source';
 import { portfolioJob } from '../../src/sync/portfolio/portfolio.module';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
@@ -34,7 +35,7 @@ describe('portfolio routes over HTTP', () => {
   let baseUrl: string;
   let work: jest.SpyInstance;
 
-  async function start(portfolioHistory: boolean) {
+  async function start(portfolioHistory: boolean, switches: Partial<Record<WalletFeature, boolean>> = {}) {
     await app?.close();
     const moduleRef = await Test.createTestingModule({
       controllers: [PortfolioController],
@@ -46,7 +47,7 @@ describe('portfolio routes over HTTP', () => {
         SessionGuard,
         { provide: DataSource, useValue: source },
         // Every other feature on, so only the switch of the portfolio decides.
-        { provide: WalletFeatures, useValue: featuresWith({ portfolioHistory }) },
+        { provide: WalletFeatures, useValue: featuresWith({ portfolioHistory, ...switches }) },
         {
           provide: SessionAccountService,
           useValue: { requireAccountId: async (token: string) => token },
@@ -72,12 +73,15 @@ describe('portfolio routes over HTTP', () => {
     };
   }
 
-  /** One run of the portfolio job of the sync service, with its clock at `now` (Unix milliseconds). */
-  async function job(now: number) {
+  /**
+   * One run of the portfolio job of the sync service, with its clock at `now` (Unix milliseconds); `fiat`: the fiat
+   * balances are part of the portfolio.
+   */
+  async function job(now: number, fiat = false) {
     const log = new MemoryLogger();
     await portfolioJob(
       sync,
-      { intervalMs: 30_000, batch: 100, blockchains: [CHAIN] },
+      { intervalMs: 30_000, batch: 100, blockchains: [CHAIN], fiat },
       () => undefined,
       log,
       bitcoinHoldings,
@@ -208,6 +212,58 @@ describe('portfolio routes over HTTP', () => {
     expect(points[0].value).toBe(0);
     expect(points[points.length - 1].value).toBe(75_000);
     expect([...points].sort((x, y) => x.time - y.time)).toEqual(points);
+  });
+
+  it('answers the fiat balances of the linked DFX account as assets while fiatBalances and dfxHistory are on', async () => {
+    await prices();
+    await fiatRateJob(sync, 60_000).run();
+    await wallet(A, 'a1', 150_000_000);
+    await source.query(
+      `INSERT INTO "dfx_link" ("wallet_account_id", "state", "credential", "key_id")
+       VALUES ($1, 'active', decode(repeat('ab', 80), 'hex'), '0123456789abcdef')`,
+      [A],
+    );
+    await source.query(
+      `INSERT INTO "fiat_sync_state" ("wallet_account_id", "synced_at", "attempted_at") VALUES ($1, now(), now())`,
+      [A],
+    );
+    await source.query(
+      `INSERT INTO "fiat_balance" ("wallet_account_id", "currency", "available", "reserved", "pending",
+         "source_updated_at", "synced_at")
+       VALUES ($1, 'EUR', 80, 20, 7, now() - interval '3 days', now()), ($1, 'CHF', 0, 0, 0, now(), now())`,
+      [A],
+    );
+
+    // The link is a wallet of the account: until the sync service has computed it, nothing is answered as current.
+    await job(Date.now());
+    expect((await get('?currency=eur', A)).body).toMatchObject({ state: 'syncing', total: null });
+
+    await job(Date.now(), true);
+    expect((await get('?currency=eur', A)).body).toMatchObject({
+      state: 'synced',
+      // 1.5 BTC and EUR 100.00 (available and reserved; the pending 7.00 do not count).
+      total: 75_100,
+      assets: [
+        { assetId: 'BitcoinRegtest:BTC', source: 'chain', balance: '150000000', value: 75_000, state: 'synced' },
+        { assetId: 'fiat:CHF', source: 'fiat', balance: '0', value: 0, state: 'synced', testValue: false },
+        { assetId: 'fiat:EUR', source: 'fiat', balance: '10000', value: 100, state: 'synced', testValue: false },
+      ],
+    });
+    const points = (await get('/history?currency=eur&period=1w', A)).body.points as { value: number }[];
+    expect(points.at(-1)?.value).toBe(75_100);
+
+    // With either switch off the fiat balances are no part of the portfolio: the link is no wallet of it.
+    for (const off of [{ fiatBalances: false }, { dfxHistory: false }]) {
+      await start(true, off);
+      expect((await get('?currency=eur', A)).body).toMatchObject({ state: 'syncing', total: null });
+      await job(Date.now());
+      expect((await get('?currency=eur', A)).body).toMatchObject({
+        state: 'synced',
+        total: 75_000,
+        assets: [expect.objectContaining({ assetId: 'BitcoinRegtest:BTC' })],
+      });
+      await job(Date.now(), true);
+    }
   });
 
   it('answers an account without any wallet as an empty, synced portfolio', async () => {

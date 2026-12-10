@@ -2,7 +2,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Queryable, readSnapshot } from '../database/read-snapshot';
 import { PRICE_ASSET } from '../prices/price-periods';
-import { PortfolioCurrency, PortfolioPeriod, PortfolioState, WALLETS_KEY_SQL, valueColumn } from './portfolio-model';
+import { PortfolioCurrency, PortfolioPeriod, PortfolioState, valueColumn, walletsKeySql } from './portfolio-model';
 
 export type PortfolioAccountRow = {
   walletsKey: string;
@@ -32,7 +32,7 @@ const nullableNumber = (value: unknown): number | null => (value === null ? null
 
 /**
  * The reads of the portfolio routes. They read the `portfolio_*` tables that the sync service fills, the price tables
- * for the time of the prices, and the account's wallets (`WALLETS_KEY_SQL`); every read names the account of the
+ * for the time of the prices, and the account's wallets (`walletsKeySql`); every read names the account of the
  * session. Nothing here reaches anything but the database of wallet-api, and nothing here computes a series: the points
  * are answered as stored. Built on the DataSource, or on the query runner of a read snapshot (`snapshot`).
  */
@@ -45,9 +45,12 @@ export class PortfolioStore {
     return readSnapshot(this.db as DataSource, (db) => read(new PortfolioStore(db)));
   }
 
-  /** The md5 of the account's wallets as they are now; `EMPTY_WALLETS_KEY` without a wallet. */
-  async walletsKey(walletAccountId: string): Promise<string> {
-    const [row] = await this.db.query(WALLETS_KEY_SQL, [walletAccountId]);
+  /**
+   * The md5 of the account's wallets as they are now; `EMPTY_WALLETS_KEY` without a wallet. With `fiat` (the fiat
+   * balances are part of the portfolio) the account's `active` DFX link is one of them, as the sync service counts it.
+   */
+  async walletsKey(walletAccountId: string, fiat: boolean): Promise<string> {
+    const [row] = await this.db.query(walletsKeySql(fiat), [walletAccountId]);
     return row.key;
   }
 

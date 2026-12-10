@@ -4,6 +4,8 @@ import { readWalletFeatures } from '../../config/wallet-features';
 import { PORTFOLIO_STALE_AFTER_MS } from '../../portfolio/portfolio-model';
 import { syncedBitcoinBlockchains } from '../bitcoin/bitcoin-config';
 import { Env, integerVariable } from '../config';
+import { fiatRateJob } from '../dfx/dfx-fiat-jobs';
+import { fiatHoldings } from '../dfx/fiat-portfolio-source';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { TransactionalDb } from '../prices/price-writer';
@@ -23,20 +25,35 @@ export const PORTFOLIO_BATCH = 100;
  */
 export const PORTFOLIO_MAX_INTERVAL_SECONDS = PORTFOLIO_STALE_AFTER_MS / 4 / 1000;
 
-/** What the job needs: its interval, the accounts per run, and the blockchains the sync service syncs. */
-export type PortfolioJobConfig = { intervalMs: number; batch: number; blockchains: readonly string[] };
+/** The interval of the fiat rate job `dfx.fiat-rates` while the fiat balances are part of the portfolio. */
+export const FIAT_RATES_INTERVAL_MS = 60_000;
+
+/**
+ * What the job needs: its interval, the accounts per run, the blockchains the sync service syncs, and `fiat`: whether
+ * the fiat balances of the linked DFX account are holdings of the portfolio (absent: no).
+ */
+export type PortfolioJobConfig = { intervalMs: number; batch: number; blockchains: readonly string[]; fiat?: boolean };
 
 export type PortfolioSyncConfig = { enabled: false } | ({ enabled: true } & PortfolioJobConfig);
+
+/** Whether the fiat balances are part of the portfolio: while the features `fiatBalances` and `dfxHistory` are on. */
+const fiatOf = (environment: WalletEnvironment): boolean => {
+  const features = readWalletFeatures(environment);
+  return features.fiatBalances && features.dfxHistory;
+};
 
 /**
  * Reads the configuration of the portfolio job. It runs only while the feature `portfolioHistory` of the environment
  * is on (src/config/environments/<env>.ts); `SYNC_PORTFOLIO_INTERVAL_SECONDS` sets its interval (default and at most 30 s).
- * It values the blockchains the sync service syncs (`SYNC_BITCOIN_BLOCKCHAINS`).
+ * It values the blockchains the sync service syncs (`SYNC_BITCOIN_BLOCKCHAINS`), and the EUR and CHF balances of the
+ * linked DFX account while the features `fiatBalances` and `dfxHistory` are on as well (`fiat`), the same switches the
+ * fiat balance job runs with (src/sync/dfx/dfx-fiat-config.ts).
  */
 export function readPortfolioSyncConfig(
   env: Env,
   environment: WalletEnvironment,
   enabled: (environment: WalletEnvironment) => boolean = (name) => readWalletFeatures(name).portfolioHistory,
+  fiat: (environment: WalletEnvironment) => boolean = fiatOf,
 ): PortfolioSyncConfig {
   if (!enabled(environment)) {
     return { enabled: false };
@@ -44,10 +61,10 @@ export function readPortfolioSyncConfig(
   const intervalMs =
     integerVariable(env, 'SYNC_PORTFOLIO_INTERVAL_SECONDS', 30, 5, PORTFOLIO_MAX_INTERVAL_SECONDS) * 1000;
   const blockchains = syncedBitcoinBlockchains(env, environment);
-  return { enabled: true, intervalMs, batch: PORTFOLIO_BATCH, blockchains };
+  return { enabled: true, intervalMs, batch: PORTFOLIO_BATCH, blockchains, fiat: fiat(environment) };
 }
 
-/** What the job reads per account: the holdings of every source (Bitcoin on-chain today). */
+/** What the job reads per account of the chain: the Bitcoin on-chain holdings (the fiat ones come with `fiat`). */
 export type HoldingReader = (
   db: Parameters<typeof bitcoinHoldings>[0],
   walletAccountId: string,
@@ -74,7 +91,8 @@ export function portfolioJob(
   readHoldings: HoldingReader = bitcoinHoldings,
   now: () => number = Date.now,
 ): SyncJob {
-  const store = new PortfolioStore(db);
+  const fiat = config.fiat === true;
+  const store = new PortfolioStore(db, fiat);
   const blockchains = new Set(config.blockchains);
   // The current prices the stored current values were last revalued with; unknown after a start.
   let revalued: string | undefined;
@@ -93,7 +111,7 @@ export function portfolioJob(
         `step:${Math.floor(started / 1000 / 900)}`,
         `blockchains:${[...blockchains].sort().join(',')}`,
       ]);
-      const live = await store.accountKeys();
+      const live = await store.accountKeys(started);
       const stored = await store.storedAccounts();
       await store.remove(
         db,
@@ -111,14 +129,18 @@ export function portfolioJob(
       for (const account of due.slice(0, config.batch)) {
         await db.transaction(async (tx) => {
           await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
-          const keys = await store.accountKeysOf(tx, account);
+          // The fiat balances count as current or stale at the time of the run, as in its keys.
+          const keys = await store.accountKeysOf(tx, account, started);
           if (!keys) {
             await store.remove(tx, [account]);
             return;
           }
           const at = now();
           const inputsKey = sha256([globalKey, keys.inputsKey]);
-          const inputs = await readHoldings(tx, account, tips, blockchains);
+          const inputs: HoldingInput[] = await readHoldings(tx, account, tips, blockchains);
+          if (fiat) {
+            inputs.push(...(await fiatHoldings(tx, account, started)));
+          }
           // With the same wallets as stored, a holding computed before that syncs again (a reorg, an address back to
           // pending or in error, a descriptor scanned again after its gap grew) is no initial synchronization: its
           // stored portfolio stays until its wallets are synced again, and every synced holding of the account is marked
@@ -160,12 +182,26 @@ export function portfolioJob(
 
 /**
  * The portfolio part of the sync service: one job while the feature `portfolioHistory` is on, none while it is off
- * (the tables then stay as they are, and the routes answer 403).
+ * (the tables then stay as they are, and the routes answer 403). While the fiat balances are part of the portfolio
+ * (`fiat`), it also runs the fiat rate job `dfx.fiat-rates`, which derives the value of one EUR and one CHF from the
+ * stored BTC prices, so the fiat holdings are valued like any other asset; without fiat holdings its rows would only
+ * make every account due, so it does not run then.
  */
 export const portfolioModule: SyncModuleFactory = ({ env, config, db, log, trigger }) => {
   const portfolio = readPortfolioSyncConfig(env, config.environment);
   if (!portfolio.enabled) {
     return { jobs: [] };
   }
-  return { jobs: [portfolioJob(db, portfolio, () => trigger(PORTFOLIO_JOB), log)] };
+  return { jobs: portfolioJobs(db, portfolio, () => trigger(PORTFOLIO_JOB), log) };
 };
+
+/** The jobs of the module while the feature `portfolioHistory` is on: the portfolio job, and with `fiat` the rates. */
+export function portfolioJobs(
+  db: TransactionalDb,
+  config: PortfolioJobConfig,
+  trigger: () => void,
+  log: SyncLogger,
+): SyncJob[] {
+  const job = portfolioJob(db, config, trigger, log);
+  return config.fiat === true ? [job, fiatRateJob(db, FIAT_RATES_INTERVAL_MS)] : [job];
+}

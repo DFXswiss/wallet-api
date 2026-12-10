@@ -131,8 +131,8 @@ type PointRow = { currency: string; resolution: string; time: string; price: num
 /**
  * `dfx.fiat-rates`: the value of one EUR and one CHF in `chf`, `eur`, and `usd`, derived from the stored BTC prices
  * (BTC in the currency divided by BTC in EUR or CHF), as `price_quote` and `price_point` rows of the assets `eur` and
- * `chf`, so a reader of the price tables (the pre-computed portfolio, once it takes fiat holdings in) can value a fiat
- * holding like any other asset; no further source is asked. A rate whose BTC prices are missing is not written (the
+ * `chf`, so a reader of the price tables (the pre-computed portfolio, which schedules this job with its fiat holdings) can
+ * value a fiat holding like any other asset; no further source is asked. A rate whose BTC prices are missing is not written (the
  * holding's value in that currency stays unknown). A derived quote carries the older `source_time` and `synced_at` of
  * its two BTC quotes, and every point of a derived series the oldest `synced_at` of its two BTC series, so a rate never
  * looks fresher than the BTC prices it comes from (readers judge freshness by `synced_at`). A series is written again

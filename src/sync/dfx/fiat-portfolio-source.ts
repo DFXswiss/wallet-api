@@ -9,9 +9,10 @@ import {
 import type { Queryable } from '../database';
 
 /**
- * One holding as a source gives it to the pre-computed portfolio, which does not take fiat holdings in yet (nothing
- * calls this module until it does): balances in the smallest unit (cents here), the ledger of confirmed changes, and
- * `complete` false while the source is behind.
+ * One holding as a source gives it to the pre-computed portfolio (`portfolioJob` takes these in while the fiat
+ * balances are part of it): balances in the smallest unit (cents here), the ledger of confirmed changes, `complete`
+ * false while the source is behind, and then `currentAt`, the time of its last sync (Unix milliseconds), up to which
+ * the stored values are known current.
  */
 export type FiatHoldingInput = {
   assetId: string;
@@ -19,7 +20,12 @@ export type FiatHoldingInput = {
   decimals: number;
   testValue: boolean;
   priceAsset: string | null;
-  data: { balance: bigint; ledger: { time: number; amount: bigint }[]; complete: boolean } | null;
+  data: {
+    balance: bigint;
+    ledger: { time: number; amount: bigint }[];
+    complete: boolean;
+    currentAt?: number;
+  } | null;
 };
 
 /**
@@ -58,7 +64,8 @@ export async function fiatHoldings(db: Queryable, walletAccountId: string, now: 
      ORDER BY "created", "id"`,
     [walletAccountId],
   );
-  const complete = link.synced_at !== null && now - new Date(link.synced_at).getTime() <= FIAT_STALE_AFTER_MS;
+  const syncedAt = link.synced_at === null ? null : new Date(link.synced_at).getTime();
+  const complete = syncedAt !== null && now - syncedAt <= FIAT_STALE_AFTER_MS;
   return FIAT_CURRENCIES.map((currency): FiatHoldingInput => {
     const holding = {
       assetId: fiatAssetId(currency),
@@ -68,7 +75,7 @@ export async function fiatHoldings(db: Queryable, walletAccountId: string, now: 
       priceAsset: fiatPriceAsset(currency),
     };
     const balanceRow = balances.find((row) => row.currency === currency);
-    if (link.synced_at === null || !balanceRow) {
+    if (syncedAt === null || !balanceRow) {
       return { ...holding, data: null };
     }
     const balance = BigInt(balanceRow.value);
@@ -81,6 +88,9 @@ export async function fiatHoldings(db: Queryable, walletAccountId: string, now: 
         ledger.length > 0 ? ledger[0].time : Math.floor(new Date(balanceRow.source_updated_at).getTime() / 1000);
       ledger.unshift({ time, amount: opening });
     }
-    return { ...holding, data: { balance, ledger, complete } };
+    return {
+      ...holding,
+      data: complete ? { balance, ledger, complete } : { balance, ledger, complete, currentAt: syncedAt },
+    };
   });
 }
