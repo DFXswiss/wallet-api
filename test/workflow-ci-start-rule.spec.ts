@@ -218,6 +218,8 @@ export const CI_RULE_SENTENCES = [
   'The only exception: the release pull requests that `auto-release-pr.yaml` opens (`develop` -> `staging` and ' +
     '`staging` -> `main`, head branch in this repository, opened by `github-actions[bot]`).',
   'so they keep their light checks automatically, draft or not, and the signals of their status (below).',
+  // "What runs when"
+  'There is no `labeled` and no `ready_for_review` trigger: neither a label nor leaving draft starts CI.',
 ];
 
 /** The pinned rule sentences that the prose of the CI start rule section no longer holds. */
@@ -1659,7 +1661,21 @@ describe('CI start rule', () => {
         job: `${String(entry.workflow)}#${String(entry.job)}`,
         old: false,
       });
-      if (String(entry.workflow).includes('/cancel-')) expect(reason).toContain('on a closed pull request');
+      if (String(entry.workflow).includes('/cancel-')) {
+        // a closed pull request joins the group of its branch only when the gate could have dispatched for it; any
+        // other one is keyed by its number
+        expect(reason).toContain(
+          'on a closed pull request the gate could have dispatched for (head in this repository, base develop, head ' +
+            'no long-lived branch)',
+        );
+        expect(reason).toContain('any other closed pull request is keyed release-pr:<number>');
+      }
+      if (String(entry.workflow).endsWith('/cancel-heavy-wallet-api-heavy.yml')) {
+        expect(reason).toContain(
+          'any other closed pull request is keyed release-pr:<number>, which matches no heavy group, so its close ' +
+            'cancels no heavy run',
+        );
+      }
     }
     // every job of every workflow is classified exactly once by the A38 manifest (docs/a38-guard.md)
     const classified = [...(a38.jobs as Mapping[]), ...(a38.exclusions as Mapping[])]

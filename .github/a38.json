@@ -196,12 +196,12 @@
     {
       "workflow": ".github/workflows/cancel-light-wallet-api-ci.yml",
       "job": "cancel",
-      "reason": "Canceller of the CI start rule: on a push to a branch other than develop, staging and main, and on a closed pull request, its run joins the light checks' concurrency group of that branch (or of the pull request's number) and cancels the older run; its job is always skipped and takes no runner. It is not an author test."
+      "reason": "Canceller of the CI start rule: on a push to a branch other than develop, staging and main, and on a closed pull request the gate could have dispatched for (head in this repository, base develop, head no long-lived branch), its run joins the light checks' concurrency group of that branch and cancels the older run; any other closed pull request is keyed release-pr:<number>, the group of its own pull_request runs, so its close cancels those and no run of a branch; its job is always skipped and takes no runner. It is not an author test."
     },
     {
       "workflow": ".github/workflows/cancel-heavy-wallet-api-heavy.yml",
       "job": "cancel",
-      "reason": "Canceller of the CI start rule: on a push to any branch, and on a closed pull request, its run joins the heavy suites' concurrency group of that branch and cancels the older run started by hand; its job is always skipped and takes no runner. It is not an author test."
+      "reason": "Canceller of the CI start rule: on a push to any branch, and on a closed pull request the gate could have dispatched for (head in this repository, base develop, head no long-lived branch), its run joins the heavy suites' concurrency group of that branch and cancels the older run started by hand; any other closed pull request is keyed release-pr:<number>, which matches no heavy group, so its close cancels no heavy run; its job is always skipped and takes no runner. It is not an author test."
     }
   ]
 }
