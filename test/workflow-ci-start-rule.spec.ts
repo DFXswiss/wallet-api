@@ -1439,6 +1439,10 @@ describe('CI start rule', () => {
     expect(prose).toContain('are the exception of point 5: their own `pull_request` runs start the light checks only');
     // the canceller limits
     expect(prose).toContain('the close of a conflicted pull request cancels nothing');
+    expect(prose).toContain(
+      'A newer commit that leaves a release pull request conflicted starts no `pull_request` run, so the older run ends ' +
+        'by itself within its time limits; its check runs stay on the old head.',
+    );
     expect(prose).toContain('Skip-CI markers');
     expect(prose).toContain('must not be used');
     expect(prose).toContain('GitHub compares concurrency group names without letter case');
@@ -1589,7 +1593,7 @@ describe('CI start rule', () => {
     expect(withReady).toEqual(Object.keys(RELEASE_SIGNAL_JOBS).sort());
   });
 
-  it('m) and j) refuse a path filter on the light workflow, so a newer release commit always cancels the older run', () => {
+  it('m) and j) refuse a path filter on the light workflow, so every newer release commit that starts a pull_request run cancels the older run', () => {
     expect(triggerProblems('wallet-api-ci.yml', readWorkflow('wallet-api-ci.yml'))).toEqual([]);
     for (const [key, value] of [
       ['paths', ['src/**']],

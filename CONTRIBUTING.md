@@ -489,6 +489,9 @@ Limits of the cancellers:
 
 - GitHub starts no `pull_request` run for a pull request with a merge conflict, so the close of a conflicted pull
   request cancels nothing; its dispatched runs end by themselves within their time limits.
+- A newer commit that leaves a release pull request conflicted starts no `pull_request` run, so the older run ends by
+  itself within its time limits; its check runs stay on the old head. A canceller on the push of `develop` or `staging`
+  into the release group would race the new `pull_request` run, so there is none.
 - Skip-CI markers (`[skip ci]`, `[ci skip]`, `[no ci]`, `[skip actions]`, `[actions skip]` in a commit message) must
   not be used: they skip the cancellers of that push as well, and the run of the older commit goes on.
 - GitHub compares concurrency group names without letter case. So no two branches may differ only in letter case, and
