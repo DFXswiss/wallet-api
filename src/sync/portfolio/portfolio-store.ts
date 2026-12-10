@@ -308,7 +308,7 @@ export class PortfolioStore {
    * transaction rewrites the points from its block time on and a new price series only the points it moves.
    * `computed_at` is `time`, the time of the current points (Unix seconds), so `revalue` finds them; `checked_at` is
    * `now` and `synced_at` is `syncedAt`, the time up to which the computed values are known current (both Unix
-   * milliseconds; `syncedAt` is `now` unless a chain tip is behind).
+   * milliseconds; `syncedAt` is `now` unless a chain tip is behind or the fiat balances are stale).
    */
   async save(
     db: Queryable,

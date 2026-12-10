@@ -447,8 +447,9 @@ Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes
 - `portfolio_account`, one row per wallet account: the total value per currency, the md5 of the wallets it was
   computed from (`wallets_key`), the key of all its inputs (`inputs_key`), `computed_at` (the time of the current
   points), `checked_at` (the job's last look at the account), and `synced_at` (up to when the computed values are known
-  current: the time of the computation, or the last confirmation of a chain tip that was behind then; the routes answer
-  it as `syncedAt` while a holding is `stale`).
+  current: the time of the computation, or the last confirmation of a chain tip that was behind then, or the last sync
+  of fiat balances that were stale then, whichever is earliest; the routes answer it as `syncedAt` while a holding is
+  `stale`).
 - `portfolio_holding`, per account, `asset_id`, and `source`: `state`, the current `balance` (smallest unit,
   `numeric`; null exactly while `syncing`), `test_value`, the value per currency, and the `decimals` and `price_asset`
   that value it.

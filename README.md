@@ -1494,7 +1494,8 @@ switch is off, the link is no wallet of the portfolio and nothing of this paragr
   kept current as usual. Never a confirmed 0.
 - `stale`: the data is known, but the sync service is behind: it has not looked at the account within 2 minutes, the
   chain tip was not confirmed within the last minute or the index is more than 2 blocks behind its node, a confirmed
-  transaction has no block time yet, or a wallet computed before is being synced again (after a reorg, an address
+  transaction has no block time yet, the last sync of the fiat balances (assets of the source `fiat`) is older than
+  five minutes, or a wallet computed before is being synced again (after a reorg, an address
   read again or paused after errors, a descriptor scanned again after its gap grew; then every computed asset of the
   account is `stale`, since none is computed again until that wallet is synced; an asset still in its initial
   synchronization stays `syncing`). The routes answer the last computed values and
@@ -1505,8 +1506,9 @@ The answer is `syncing` when any asset syncs, else `stale` when any asset is sta
 time, else `synced`. `syncedAt` is when the sync service last found the stored portfolio current, `null` before its
 first computation of the account: the time it last looked at the account, or, while any stored asset is `stale`, the
 time it computed the stored values, or, when a chain tip was behind at that computation, the time the sync service
-last confirmed that tip (a re-sync moves neither the values nor `syncedAt`, also while a wallet added or removed
-meanwhile is not computed yet).
+last confirmed that tip, and when the fiat balances were stale then, the time of their last sync, whichever is
+earliest (a re-sync moves neither the values nor `syncedAt`, also while a wallet added or removed meanwhile is not
+computed yet).
 
 - **A new wallet.** Registering a descriptor or asking for an address writes only the request rows, as before; the
   routes never wait for the sync. The sync service syncs the addresses (their order on probation, docs/sync-service.md),

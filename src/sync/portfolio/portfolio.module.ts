@@ -160,7 +160,7 @@ export function portfolioJob(
           }
           const time = Math.floor(at / 1000);
           // The time up to which the computed values are known current: the computation, or the last confirmation of a
-          // chain tip that is behind.
+          // chain tip that is behind, or the last sync of fiat balances that are stale, whichever is earliest.
           const syncedAt = Math.min(at, ...inputs.map((input) => input.data?.currentAt ?? at));
           const portfolio = computePortfolio(inputs, prices, time);
           await store.save(tx, account, portfolio, { ...keys, inputsKey }, { time, now: at, syncedAt });
