@@ -181,6 +181,19 @@ its own code and writes no sign request. Today the device refuses every `signMes
 (`packages/wallet/src/spark/device/spark-sign-policy.ts:150-154` of `DFXswiss/packages`), and the proxy forwards every
 one without the identity-proof title (`src/sync/spark/sign-bridge.ts:327-333`, 427-441).
 
+**Every call that signs caller-chosen bytes.** `signMessage` is not the only way to these bytes: four more calls
+sign bytes the caller chooses with the identity key, ECDSA over SHA-256, the scheme the LNURL server verifies:
+`signAuthenticationChallenge` and the `userStatement` of `prepareStaticDepositClaim`, `startStaticDepositRefund` and
+`startWatchtowerExitRecovery` (`src/sync/spark/sign-bridge.ts:322-333`; [spark-spike.md](spark-spike.md), section 6.2).
+The device allows them under their jobs and today refuses only the proof title in them. So both the device and the
+proxy signer refuse, on each of these four calls, bytes that are an LNURL server message: bytes that start with
+`breez-lnurl:`, and bytes that are valid UTF-8 in one of the forms from before `v2` above (`<name>-<timestamp>`,
+`unregister:<name>-<timestamp>`, `<identity>-<timestamp>`, `transfer:<name>-<to identity>`). The proxy refuses them
+with its own code and writes no sign request; the device refuses them whatever the job. That the operator challenges
+and the deposit and exit statements of the allowed jobs never take one of these forms is not verified from source; the
+tests of L0 and L3 show that they still pass. Without this, a compromised sync service could pass a `transfer-from` or a `transfer:`
+from before `v2` as a session challenge and get a valid signature for it.
+
 **No confusion with the DFX login text or the identity proof.**
 
 - A DFX login text matches `^(\[[a-z]{1,16}\]_)?By_signing_this_message,_you_confirm_that_you_are_the_sole_owner_of_the_provided_(Blockchain|DeFiChain)_address`
@@ -444,8 +457,10 @@ renderable as a page.**
   could not: sign for a wallet, move funds a wallet holds or a transfer already made to it, reach wallet-api or the
   device (the sync service calls it, never the other way round), or make a device sign anything (it never sees a sign
   request).
-- **A compromised sync service** could ask the device to register another name or on another domain; the device
-  refuses (section 4). It could stop registering, as it can stop any Spark work today.
+- **A compromised sync service** could ask the device to register another name or on another domain, or pass an LNURL
+  message (a transfer, a register, a form from before `v2`) through `signAuthenticationChallenge` or a `userStatement`;
+  the device refuses both, because it refuses LNURL message forms on every call that signs caller-chosen bytes (section
+  4). It could stop registering, as it can stop any Spark work today.
 
 ## 11. Zap receipts and the payment webhook, later
 
@@ -487,7 +502,10 @@ L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 a
   request. Accepted when `npm run test:sync`
   shows that a `syncWallet` of the pinned SDK on regtest writes no sign request and makes no request to an LNURL
   server, and that the proxy refuses `metadata`, `recover`, `available`, `transfer-from`, `transfer-to`, `unregister`
-  and the forms from before `v2`.
+  and the forms from before `v2`; and, as bypass tests, that it refuses each of these messages and a `register` when
+  they come through `signAuthenticationChallenge` or the `userStatement` of `prepareStaticDepositClaim`,
+  `startStaticDepositRefund` and `startWatchtowerExitRecovery`, without a sign request, while an operator challenge
+  and a deposit statement still pass.
 - **L1.** Migration with `spark_lightning_address` and the job `address` in `spark_sign_request`;
   `GET /v1/wallet/spark/lightning-address`, database only, behind `families.spark` and the `walletFeatures` key
   `lightningAddress` (section 7, off in every environment file), added to the README's list of Spark routes. Accepted
@@ -502,8 +520,9 @@ L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 a
 - **L3.** `@dfx.swiss/wallet`: the rule of section 4 for the job `address`, the derivation with the same test vectors,
   the address in the wallet state; `@dfx.swiss/core`: `WalletApi` for the new route. Accepted when unit tests show
   that a register message is signed only with the device's own name, domain, description and a fresh timestamp, that
-  every other message of section 4, the forms from before `v2`, a DFX login text and the proof title are refused, and
-  that the shown address equals the derivation.
+  every other message of section 4, the forms from before `v2`, a DFX login text and the proof title are refused, that
+  every LNURL message form, the register included, is refused through `signAuthenticationChallenge` and each
+  `userStatement` call under every job (bypass tests), and that the shown address equals the derivation.
 - **L4.** Per environment:
   the LNURL server at the sync service's pin with its own database, allow-list, mainnet
   Breez API key and `--scheme https`; the internal route from the sync service's container (section 3); the edge
