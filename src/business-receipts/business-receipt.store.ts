@@ -12,12 +12,54 @@ import {
   StoredPrice,
   selectStoredPrice,
 } from '../receipts/receipt-price.store';
-import { FiatCurrency, fiatPriceAsset } from '../fiat/fiat-model';
+import { FIAT_CURRENCIES, FiatCurrency, fiatPriceAsset } from '../fiat/fiat-model';
 import { isBusinessKind, needsStoredPrice, storedFiatCodes, valuationTime } from './business-receipt';
 import type { ExportEntry } from './cointracking-export';
 
 /** The widest tolerance of a stored price: rows farther away than this are never read. */
 const MAX_TOLERANCE_SECONDS = Math.max(...Object.values(PRICE_TOLERANCE_SECONDS));
+
+/** SQL: the history entries `e` with their valuation time `v."at"`: when completed, else their time. */
+const COMPLETED_AT = `"wallet_history_entry" e
+  CROSS JOIN LATERAL (
+    SELECT COALESCE((e."detail" -> 'times' ->> 'completed')::timestamptz, e."time") AS "at") v`;
+
+/**
+ * SQL: per source the stored price of the asset `$2` in EUR nearest to `v."at"`: current prices (`price_tick`) within
+ * `$4` seconds, series points (`price_point`) within `$3` seconds; `selectStoredPrice` chooses among them.
+ */
+const NEAREST_EUR_POINTS = `(
+  SELECT DISTINCT ON ("source") "source", "time", "price", abs(extract(epoch FROM ("time" - v."at"))) AS "distance"
+  FROM (
+    SELECT 'tick' AS "source", "time", "price" FROM "price_tick"
+    WHERE "asset" = $2 AND "currency" = 'eur'
+      AND "time" BETWEEN v."at" - make_interval(secs => $4) AND v."at" + make_interval(secs => $4)
+    UNION ALL
+    SELECT "resolution" AS "source", "time", "price" FROM "price_point"
+    WHERE "asset" = $2 AND "currency" = 'eur'
+      AND "time" BETWEEN v."at" - make_interval(secs => $3) AND v."at" + make_interval(secs => $3)
+  ) AS "stored"
+  ORDER BY "source", abs(extract(epoch FROM ("time" - v."at"))), "time")`;
+
+/** One nearest point of an entry as the queries answer it; `source` is null for an entry without any. */
+type PointRow = {
+  id: string;
+  source: string | null;
+  price_time: Date | null;
+  price: number | string | null;
+  distance: number | string | null;
+};
+
+function addPoint(points: NearestPoint[], row: PointRow): void {
+  if (row.source !== null) {
+    points.push({
+      source: row.source,
+      time: new Date(row.price_time as Date),
+      price: Number(row.price),
+      distance: Number(row.distance),
+    });
+  }
+}
 
 export type BusinessReceiptRows = {
   entry: HistoryEntryDetail;
@@ -38,7 +80,8 @@ export type BusinessReceiptRows = {
 
 /**
  * The reads of the business receipts and the CoinTracking export: the merged history the sync service stored
- * (`wallet_history_entry`), the stored BTC prices (`price_tick` first, then `price_point`), and for a chain transaction
+ * (`wallet_history_entry`), the stored BTC prices (`price_tick` first, then `price_point`), the stored rates of EUR and
+ * CHF that `dfx.fiat-rates` derives from them (`price_point` of the assets `eur` and `chf`), and for a chain transaction
  * the descriptor or the wallet of `account_wallet` that holds it. Only reads, on one read-only snapshot each; nothing
  * else is reached.
  */
@@ -116,35 +159,13 @@ export class BusinessReceiptStore {
    */
   completed(walletAccountId: string): Promise<ExportEntry[]> {
     return readSnapshot(this.dataSource, async (db) => {
-      const rows: {
-        id: string;
-        entry: HistoryEntry;
-        detail: HistoryDetail;
-        source: string | null;
-        price_time: Date | null;
-        price: number | string | null;
-        distance: number | string | null;
-      }[] = await db.query(
+      const params = [walletAccountId, PRICE_ASSET, MAX_TOLERANCE_SECONDS, PRICE_TOLERANCE_SECONDS.tick];
+      const rows: (PointRow & { entry: HistoryEntry; detail: HistoryDetail })[] = await db.query(
         `SELECT e."id", e."entry", e."detail", p."source", p."time" AS "price_time", p."price", p."distance"
-         FROM "wallet_history_entry" e
-         CROSS JOIN LATERAL (
-           SELECT COALESCE((e."detail" -> 'times' ->> 'completed')::timestamptz, e."time") AS "at") v
-         LEFT JOIN LATERAL (
-           SELECT DISTINCT ON ("source") "source", "time", "price",
-             abs(extract(epoch FROM ("time" - v."at"))) AS "distance"
-           FROM (
-             SELECT 'tick' AS "source", "time", "price" FROM "price_tick"
-             WHERE "asset" = $2 AND "currency" = 'eur'
-               AND "time" BETWEEN v."at" - make_interval(secs => $4) AND v."at" + make_interval(secs => $4)
-             UNION ALL
-             SELECT "resolution" AS "source", "time", "price" FROM "price_point"
-             WHERE "asset" = $2 AND "currency" = 'eur'
-               AND "time" BETWEEN v."at" - make_interval(secs => $3) AND v."at" + make_interval(secs => $3)
-           ) AS "stored"
-           ORDER BY "source", abs(extract(epoch FROM ("time" - v."at"))), "time") p ON true
+         FROM ${COMPLETED_AT} LEFT JOIN LATERAL ${NEAREST_EUR_POINTS} p ON true
          WHERE e."wallet_account_id" = $1 AND e."state" = 'completed'
          ORDER BY e."time" DESC, e."id" DESC, p."source"`,
-        [walletAccountId, PRICE_ASSET, MAX_TOLERANCE_SECONDS, PRICE_TOLERANCE_SECONDS.tick],
+        params,
       );
       const entries = new Map<string, { entry: HistoryEntryDetail; points: NearestPoint[] }>();
       for (const row of rows) {
@@ -153,29 +174,46 @@ export class BusinessReceiptStore {
           item = { entry: { ...row.entry, ...row.detail }, points: [] };
           entries.set(row.id, item);
         }
-        if (row.source !== null) {
-          item.points.push({
-            source: row.source,
-            time: new Date(row.price_time as Date),
-            price: Number(row.price),
-            distance: Number(row.distance),
-          });
-        }
+        addPoint(item.points, row);
       }
-      const prices = new ReceiptPriceStore(db);
-      const exported: ExportEntry[] = [];
-      for (const { entry, points } of entries.values()) {
-        // An amount in another fiat currency than EUR (CHF) is valued with its stored rate in EUR at the same time.
-        const fiatEurPrices: Partial<Record<FiatCurrency, StoredPrice>> = {};
-        for (const code of storedFiatCodes(entry, 'eur')) {
-          const price = await prices.priceAt('eur', valuationTime(entry), fiatPriceAsset(code));
+      // An amount in another fiat currency than EUR (CHF) is valued with its stored rate in EUR at the same time: one
+      // read per such currency for every entry at once, and none while no entry has an amount in it.
+      const fiatEurPrices = new Map<string, Partial<Record<FiatCurrency, StoredPrice>>>();
+      for (const code of FIAT_CURRENCIES.filter((each) => each !== 'EUR')) {
+        const needing = [...entries.entries()].filter(([, { entry }]) => storedFiatCodes(entry, 'eur').includes(code));
+        if (needing.length === 0) {
+          continue;
+        }
+        const rateRows: PointRow[] = await db.query(
+          `SELECT e."id", p."source", p."time" AS "price_time", p."price", p."distance"
+           FROM ${COMPLETED_AT} JOIN LATERAL ${NEAREST_EUR_POINTS} p ON true
+           WHERE e."wallet_account_id" = $1 AND e."state" = 'completed' AND e."id" = ANY($5::text[])`,
+          [
+            walletAccountId,
+            fiatPriceAsset(code),
+            MAX_TOLERANCE_SECONDS,
+            PRICE_TOLERANCE_SECONDS.tick,
+            needing.map(([id]) => id),
+          ],
+        );
+        const points = new Map<string, NearestPoint[]>();
+        for (const row of rateRows) {
+          const list = points.get(row.id) ?? [];
+          addPoint(list, row);
+          points.set(row.id, list);
+        }
+        for (const [id] of needing) {
+          const price = selectStoredPrice(points.get(id) ?? []);
           if (price) {
-            fiatEurPrices[code] = price;
+            fiatEurPrices.set(id, { ...fiatEurPrices.get(id), [code]: price });
           }
         }
-        exported.push({ entry, eurPrice: selectStoredPrice(points), fiatEurPrices });
       }
-      return exported;
+      return [...entries.entries()].map(([id, { entry, points }]) => ({
+        entry,
+        eurPrice: selectStoredPrice(points),
+        fiatEurPrices: fiatEurPrices.get(id) ?? {},
+      }));
     });
   }
 }

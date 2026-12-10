@@ -284,6 +284,10 @@ describe('the business receipts from the database', () => {
     expect(entries[1].eurPrice).toBeNull();
     expect(entries[2].eurPrice).toBeNull();
     expect(await store.completed(OTHER)).toHaveLength(1);
+    // Without any amount in CHF no rate of CHF is read.
+    await source.query(`DELETE FROM "wallet_history_entry" WHERE "wallet_account_id" = $1`, [OTHER]);
+    await storeEntry(source, OTHER, SELL);
+    expect(await store.completed(OTHER)).toEqual([{ entry: SELL, eurPrice: null, fiatEurPrices: {} }]);
   });
 
   it('takes a stored EUR current price at most 2 minutes from an entry before the series', async () => {

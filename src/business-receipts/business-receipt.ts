@@ -178,11 +178,12 @@ function fiatMovementFields(movement: HistoryFiatMovement): ReceiptField[] {
 }
 
 /**
- * The receipt document of one DFX business transaction of the merged history, from its stored row and the stored BTC
- * price only. Every amount is the business transaction's as DFX reported it; the fees DFX charged are listed as
- * included in the amount paid, the wallet's own network fee as a debit on top. Only a completed or returned
- * transaction is valued: each asset with the rate of the DFX transaction against the receipt's currency where it has
- * one, else BTC with the stored price at its valuation time; an amount in the receipt's currency at its face value.
+ * The receipt document of one DFX business transaction of the merged history, from its stored row, the stored BTC
+ * price, and the stored rates of EUR and CHF only. Every amount is the business transaction's as DFX reported it; the
+ * fees DFX charged are listed as included in the amount paid, the wallet's own network fee as a debit on top. Only a
+ * completed or returned transaction is valued: each asset with the rate of the DFX transaction against the receipt's
+ * currency where it has one, else BTC with the stored price at its valuation time; an amount in EUR or CHF other than
+ * the receipt's currency with its stored rate at that time; an amount in the receipt's currency at its face value.
  */
 export function buildBusinessReceipt(input: BusinessReceiptInput): ReceiptDocument {
   const { entry, currency } = input;

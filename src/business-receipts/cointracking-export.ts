@@ -202,8 +202,9 @@ function outflow(entry: HistoryEntryDetail, input: Side): { sold: Side; network:
 /**
  * A buy, a sell, or a swap as a trade: what left the wallet (the amount paid, in which the fees DFX charged are
  * included, plus the wallet's own network fee in that unit) is sold, the output is bought, and the fees DFX charged
- * plus that network fee are named as the fee. A trade against EUR has the value of its EUR side on both sides;
- * otherwise each side has its own value.
+ * plus that network fee are named as the fee. A trade against a fiat currency has the EUR value of its fiat side on
+ * both sides (EUR at face value, CHF at its stored rate in EUR; the amount DFX booked defines the trade's value); a
+ * trade against CHF without a stored rate, and a trade without a fiat side, have each side's own value.
  */
 function trade(entry: HistoryEntryDetail, input: Side, output: Side, prices: Prices): CoinTrackingRow {
   const { sold, network } = outflow(entry, input);

@@ -53,8 +53,9 @@ export function selectStoredPrice(points: readonly NearestPoint[]): StoredPrice 
 }
 
 /**
- * Reads the BTC prices that the sync service keeps in `price_tick` and `price_point` for a receipt. Only reads; built
- * on the query runner of the receipt's read snapshot.
+ * Reads the prices that the sync service keeps in `price_tick` and `price_point` for a receipt: the BTC prices, and the
+ * rates of EUR and CHF that `dfx.fiat-rates` derives from them (assets `eur` and `chf`). Only reads; built on the query
+ * runner of the receipt's read snapshot.
  */
 export class ReceiptPriceStore {
   constructor(private readonly db: Queryable) {}

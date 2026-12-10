@@ -150,6 +150,33 @@ describe('the CoinTracking export of the history', () => {
     });
   });
 
+  it('values a trade against CHF with the stored rate of CHF in EUR on both sides, else each side on its own', () => {
+    const chfInEur = { price: 1.0625, time: new Date('2026-11-30T11:00:00Z'), source: '1d' as const };
+    const withRate = (entry: HistoryEntryDetail) =>
+      cointrackingRow({ entry, eurPrice: EUR_PRICE, fiatEurPrices: { CHF: chfInEur } }) as CoinTrackingRow;
+    // A buy paid with 100 CHF: the CHF side at 1.0625 EUR defines the value of both sides.
+    expect(pick(withRate(BUY), 'sellAsset', 'buyValueInEur', 'sellValueInEur')).toEqual({
+      sellAsset: 'CHF',
+      buyValueInEur: '106.25',
+      sellValueInEur: '106.25',
+    });
+    // A sell into CHF: 140 CHF received.
+    const sellChf: HistoryEntryDetail = {
+      ...SELL,
+      fiatLegs: SELL.fiatLegs.map((leg) => ({ ...leg, currency: 'CHF' })),
+    };
+    expect(pick(withRate(sellChf), 'buyAsset', 'buyValueInEur', 'sellValueInEur')).toEqual({
+      buyAsset: 'CHF',
+      buyValueInEur: '148.75',
+      sellValueInEur: '148.75',
+    });
+    // Without a stored rate the CHF side has no value and the BTC side keeps its own.
+    expect(pick(rowOf(sellChf), 'buyValueInEur', 'sellValueInEur')).toEqual({
+      buyValueInEur: '',
+      sellValueInEur: '140.35',
+    });
+  });
+
   it('books a sell to EUR with the network fee of the wallet in the amount sold and in the fee', () => {
     expect(pick(rowOf(SELL), 'type', 'sellAmount', 'sellAsset', 'fee', 'feeAsset', 'buyAmount', 'txid')).toEqual({
       type: 'Trade',
