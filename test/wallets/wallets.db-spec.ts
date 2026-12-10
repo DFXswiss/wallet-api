@@ -151,6 +151,65 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     expect(items).toEqual([{ ...passkeyOnly, createdAt: expect.any(String) }]);
   });
 
+  describe('the filter of the wallet list (kind, blockchain)', () => {
+    const MAINNET_ADDRESS = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
+    const ids = async (query: { kind?: unknown; blockchain?: unknown }) =>
+      (await service.list(ACCOUNT, query)).items.map((item) => item.id);
+
+    it('keeps the wallets of the kind and of the blockchain, and only the own account', async () => {
+      const onRegtest = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(40)] });
+      const onBitcoin = await service.createAddressWallet(ACCOUNT, {
+        blockchain: 'Bitcoin',
+        addresses: [MAINNET_ADDRESS],
+      });
+      const xpub = (
+        await service.createXpubWallet(ACCOUNT, {
+          blockchain: REGTEST,
+          extendedKey: `[${fingerprint()}/84h/1h/5h]${accountKey('t', "m/84'/1'/5'").publicExtendedKey}`,
+        })
+      ).wallet;
+      await service.createAddressWallet(OTHER, { blockchain: REGTEST, addresses: [wpkhOf(41)] });
+
+      expect(await ids({})).toEqual([PASSKEY_WALLET_ID, onRegtest.id, onBitcoin.id, xpub.id]);
+      expect(await ids({ kind: '', blockchain: '' })).toEqual(await ids({}));
+      expect(await ids({ kind: 'address' })).toEqual([onRegtest.id, onBitcoin.id]);
+      expect(await ids({ kind: 'xpub' })).toEqual([xpub.id]);
+      expect(await ids({ kind: 'passkey' })).toEqual([PASSKEY_WALLET_ID]);
+      expect(await ids({ kind: 'seed' })).toEqual([]);
+      // A passkey wallet without a descriptor holds no blockchain yet.
+      expect(await ids({ blockchain: REGTEST })).toEqual([onRegtest.id, xpub.id]);
+      expect(await ids({ blockchain: 'Bitcoin' })).toEqual([onBitcoin.id]);
+      expect(await ids({ kind: 'xpub', blockchain: REGTEST })).toEqual([xpub.id]);
+      expect(await ids({ kind: 'xpub', blockchain: 'Bitcoin' })).toEqual([]);
+      // The filtered entry is the same as in the whole list.
+      const [filtered] = (await service.list(ACCOUNT, { kind: 'xpub' })).items;
+      expect(filtered).toEqual((await service.list(ACCOUNT)).items.find((item) => item.id === xpub.id));
+      // Once its descriptor is registered, the passkey wallet holds the blockchain.
+      await chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84(6)}/<0;1>/*)`);
+      expect(await ids({ blockchain: REGTEST })).toEqual([PASSKEY_WALLET_ID, onRegtest.id, xpub.id]);
+    });
+
+    it.each([
+      ['an unknown kind', { kind: 'ledger' }, '400 WalletFilterInvalid'],
+      ['a kind in other case', { kind: 'XPUB' }, '400 WalletFilterInvalid'],
+      ['a repeated kind', { kind: ['xpub', 'address'] }, '400 WalletFilterInvalid'],
+      ['a kind object', { kind: { a: 'xpub' } }, '400 WalletFilterInvalid'],
+      ['a repeated blockchain', { blockchain: [REGTEST, REGTEST] }, '400 WalletFilterInvalid'],
+      ['an unknown blockchain', { blockchain: 'Nope' }, '404 EsploraNotConfigured'],
+    ])('refuses %s, before the xpub wallets are topped up', async (_case, query, answer) => {
+      await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      await owner.query(`DELETE FROM "account_wallet_address"`);
+      expect(await failure(service.list(ACCOUNT, query))).toBe(answer);
+      expect(await owner.query(`SELECT 1 FROM "account_wallet_address"`)).toEqual([]);
+    });
+
+    it('refuses a blockchain filter while the bitcoin family is off, and lists without one', async () => {
+      const off = new WalletsService(config, allFamiliesOff(), store, secrets, featuresWith({ passwordWallet: false }));
+      expect(await failure(off.list(ACCOUNT, { blockchain: REGTEST }))).toBe('403 WalletFamilyDisabled');
+      expect((await off.list(ACCOUNT, { kind: 'passkey' })).items.map((item) => item.id)).toEqual([PASSKEY_WALLET_ID]);
+    });
+  });
+
   describe('address wallets', () => {
     it('watches the addresses for the account and answers them syncing until the sync service synced them', async () => {
       const upper = wpkhOf(1).toUpperCase();
@@ -376,7 +435,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     };
 
     it('derives and watches the first addresses of each chain, apart from the passkey wallet', async () => {
-      const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      const wallet = (await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() })).wallet;
       expect(wallet).toMatchObject({
         kind: 'xpub',
         blockchains: [REGTEST],
@@ -411,7 +470,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     });
 
     it('keeps 20 unused addresses after the last used one on each chain', async () => {
-      const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      const wallet = (await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() })).wallet;
       await used(derived(0, 5), 'a5'.repeat(32));
       const listed = (await service.list(ACCOUNT)).items[1];
       expect(listed.addresses.filter((row) => row.chain === 0)).toHaveLength(26);
@@ -439,7 +498,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
          VALUES ($1, $2, $3, 1000, 0, 100)`,
         [REGTEST, derived(0, 5), 'e5'.repeat(32)],
       );
-      const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      const wallet = (await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() })).wallet;
       expect(wallet.addresses).toHaveLength(2 * XPUB_GAP_LIMIT);
       expect(wallet.addresses.every((row) => row.syncing)).toBe(true);
       // Once the sync service synced the address for this account, its transaction counts.
@@ -448,7 +507,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     });
 
     it('deletes an xpub wallet only between two top-ups', async () => {
-      const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      const wallet = (await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() })).wallet;
       const runner = api.createQueryRunner();
       await runner.startTransaction();
       let removed = false;
@@ -468,7 +527,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
 
     it('leaves an address another wallet of the account holds to that wallet, and takes it once that wallet is gone', async () => {
       const holder = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [derived(0, 0)] });
-      const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      const wallet = (await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() })).wallet;
       expect(wallet.addresses).toHaveLength(2 * XPUB_GAP_LIMIT - 1);
       expect(wallet.addresses.some((row) => row.address === derived(0, 0))).toBe(false);
       // The index below the highest one is derived again by the next top-up, so no coins of the key are missed.
@@ -482,7 +541,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       // Receive address 19 of the key is an address wallet of the account, with a transaction the account sees.
       await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [derived(0, 19)] });
       await used(derived(0, 19), 'f9'.repeat(32));
-      const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      const wallet = (await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() })).wallet;
       const receive = wallet.addresses.filter((row) => row.chain === 0);
       // Indexes 0 to 39 but 19, which stays with the address wallet: 20 unused ones after it.
       expect(receive).toHaveLength(39);
@@ -493,7 +552,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
 
     it('lets every account watch a key, tells nothing of others, and leaves the key free for its holder', async () => {
       await service.createXpubWallet(OTHER, { blockchain: REGTEST, extendedKey: tpub84() });
-      const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      const wallet = (await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() })).wallet;
       expect(wallet.kind).toBe('xpub');
       // The holder registers the same key for its passkey wallet afterwards, and its addresses stay its own.
       const holder = '00000000-0000-4000-8000-0000000000c3';
@@ -505,10 +564,10 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         derived(0, 0),
       ]);
       expect(await new BitcoinSendStore(api).foreignAddresses(REGTEST, holder, [derived(0, 0)])).toEqual([]);
-      // Within the account a key is one wallet: again as xpub, or the key of its passkey wallet.
-      expect(await failure(service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() }))).toBe(
-        '409 DescriptorRegisteredInAccount',
-      );
+      // Within the account a key is one wallet: again as xpub it answers that wallet, the key of its passkey wallet a
+      // refusal.
+      const again = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      expect(again).toEqual({ wallet: { ...wallet, syncState: expect.any(String) }, created: false });
       await chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84(1)}/<0;1>/*)`);
       expect(await failure(service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(1) }))).toBe(
         '409 DescriptorRegisteredInAccount',
@@ -523,8 +582,104 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       );
     });
 
+    describe('a key the account registers again (app hardware wallets: the address check on the device)', () => {
+      /** The body of a refusal, to show that it carries nothing but its code. */
+      const refusalBody = async (promise: Promise<unknown>) => {
+        try {
+          await promise;
+        } catch (error) {
+          return (error as { getResponse: () => unknown }).getResponse();
+        }
+        throw new Error('Expected a refusal');
+      };
+      const rows = async () => ({
+        wallets: (await owner.query(`SELECT "id" FROM "account_wallet" ORDER BY "id"`)).map(
+          (r: { id: string }) => r.id,
+        ),
+        addresses: (await owner.query(`SELECT count(*)::int AS "n" FROM "account_wallet_address"`))[0].n,
+        requests: (await owner.query(`SELECT count(*)::int AS "n" FROM "btc_address_request"`))[0].n,
+      });
+
+      it('answers the existing xpub wallet of the account with created false and adds no wallet', async () => {
+        const first = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+        expect(first.created).toBe(true);
+        const before = await rows();
+        const again = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+        expect(again).toEqual({ wallet: first.wallet, created: false });
+        // The key in another spelling of the same account descriptor (scriptType that agrees) is the same wallet.
+        const spelled = await service.createXpubWallet(ACCOUNT, {
+          blockchain: REGTEST,
+          extendedKey: tpub84(),
+          scriptType: 'wpkh',
+        });
+        expect(spelled).toEqual({ wallet: first.wallet, created: false });
+        expect(await rows()).toEqual(before);
+        // The answer is the account's wallet as the list shows it, also after a sync.
+        await syncPass();
+        const listed = (await service.list(ACCOUNT)).items.find((item) => item.id === first.wallet.id);
+        expect(
+          (await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() })).wallet,
+        ).toEqual(listed);
+      });
+
+      it('answers the existing wallet also when the account is at its limit of wallets', async () => {
+        const first = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+        for (let n = 1; n < MAX_WATCH_WALLETS_PER_ACCOUNT; n++) {
+          await owner.query(
+            `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain") VALUES ($1, 'address', $2)`,
+            [ACCOUNT, REGTEST],
+          );
+        }
+        expect(await failure(service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(1) }))).toBe(
+          '409 TooManyWallets',
+        );
+        const again = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+        expect(again).toMatchObject({ wallet: { id: first.wallet.id }, created: false });
+      });
+
+      it("never answers another account's wallet: the key is a new wallet of the caller, and each gets its own", async () => {
+        const others = await service.createXpubWallet(OTHER, { blockchain: REGTEST, extendedKey: tpub84() });
+        const mine = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+        expect(mine.created).toBe(true);
+        expect(mine.wallet.id).not.toBe(others.wallet.id);
+        // Again, each account gets its own wallet and never the other's.
+        const mineAgain = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+        const othersAgain = await service.createXpubWallet(OTHER, { blockchain: REGTEST, extendedKey: tpub84() });
+        expect(mineAgain).toMatchObject({ wallet: { id: mine.wallet.id }, created: false });
+        expect(othersAgain).toMatchObject({ wallet: { id: others.wallet.id }, created: false });
+        // A key only the other account holds is a new wallet of the caller (nothing of the other account is told).
+        await service.createXpubWallet(OTHER, { blockchain: REGTEST, extendedKey: tpub84(4) });
+        const fresh = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(4) });
+        expect(fresh.created).toBe(true);
+        expect((await service.list(OTHER)).items.map((item) => item.id)).not.toContain(fresh.wallet.id);
+      });
+
+      it('refuses the key with another descriptor, or as the passkey wallet, with 409 and no data', async () => {
+        await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+        // The key of account 1 is the passkey wallet's.
+        await chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84(1)}/<0;1>/*)`);
+        const before = await rows();
+        // The same key without its origin is another account descriptor (fingerprint 00000000).
+        const bare = accountKey('t', "m/84'/1'/0'").publicExtendedKey;
+        const refusals = [
+          await refusalBody(
+            service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: bare, scriptType: 'wpkh' }),
+          ),
+          await refusalBody(service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(1) })),
+        ];
+        for (const body of refusals) {
+          expect(body).toEqual({
+            statusCode: 409,
+            code: 'DescriptorRegisteredInAccount',
+            message: 'DescriptorRegisteredInAccount',
+          });
+        }
+        expect(await rows()).toEqual(before);
+      });
+    });
+
     it('answers a wallet the cap of requested addresses stops as incomplete, never as synced', async () => {
-      const wallet = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      const wallet = (await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() })).wallet;
       await syncPass();
       await used(derived(0, 3), 'd3'.repeat(32));
       // The account asked for 1000 other addresses within the window.
@@ -893,7 +1048,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(await failure(service.remove(ACCOUNT, 'nope'))).toBe('404 WalletNotFound');
       expect(await failure(service.remove(ACCOUNT, uuid('d', 99)))).toBe('404 WalletNotFound');
       const address = await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(7)] });
-      const xpub = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(7) });
+      const xpub = (await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(7) })).wallet;
       const key = await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(9, COMPRESSED_G));
       await secrets.create(
         ACCOUNT,
@@ -1118,7 +1273,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       const key = await service.createPrivateKeyWallet(ACCOUNT, privateKeyBody(11, COMPRESSED_G));
       const keyAddress = publicKeyAddresses(NETWORK, COMPRESSED_G)[0].address;
       await service.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(12)] });
-      const xpub = await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(8) });
+      const xpub = (await service.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(8) })).wallet;
       const plain = wpkhOf(14);
       expect(await send.spansWallets(REGTEST, ACCOUNT, [keyAddress])).toBe(false);
       expect(await send.spansWallets(REGTEST, ACCOUNT, [keyAddress, plain])).toBe(true);

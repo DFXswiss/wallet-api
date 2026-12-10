@@ -294,8 +294,11 @@ export class WalletsStore {
   /**
    * Adds an `xpub` wallet: its account descriptor and the first addresses of each chain (`topUpXpubWallet`). It
    * registers no descriptor of `btc_wallet_descriptor`, so the key stays free for every other account and its holder.
-   * A key that is a wallet of this account already, on this blockchain (the passkey wallet, an imported seed, or another
-   * `xpub` wallet), answers `registered-in-account`; another account's use of the key is neither checked nor told.
+   * A key that is an `xpub` wallet of this account on this blockchain with the same account descriptor already answers
+   * that wallet's id with `created` false and this method writes nothing, so a device can register its account again and check its
+   * addresses. A key that is another wallet of this account already, on this blockchain (the passkey wallet, an imported
+   * seed, or an `xpub` wallet with another descriptor), answers `registered-in-account`; another account's use of the
+   * key is neither checked nor told, so neither answer can name another account's wallet.
    */
   async createXpubWallet(
     walletAccountId: string,
@@ -304,7 +307,7 @@ export class WalletsStore {
     accountKey: string,
     maxWallets: number,
     cap: number,
-  ): Promise<string | WalletRefusal> {
+  ): Promise<{ id: string; created: boolean } | WalletRefusal> {
     return this.run(async (manager) => {
       // The lock of the account's descriptors of the blockchain first, as `ChainStore.registerDescriptor` takes it, so
       // a key is never registered and watched in parallel.
@@ -314,6 +317,16 @@ export class WalletsStore {
         walletAccountId,
       ]);
       await lockWallets(manager, walletAccountId);
+      // The account's own xpub wallet of exactly this key and descriptor: only rows of the caller's account are read.
+      const [own]: { id: string }[] = await manager.query(
+        `SELECT "id" FROM "account_wallet"
+         WHERE "wallet_account_id" = $1 AND "blockchain" = $2 AND "account_key" = $3 AND "kind" = 'xpub'
+           AND "descriptor" = $4`,
+        [walletAccountId, blockchain, accountKey, descriptor],
+      );
+      if (own) {
+        return { id: own.id, created: false };
+      }
       const known: unknown[] = await manager.query(
         `SELECT 1 FROM "btc_wallet_descriptor" WHERE "wallet_account_id" = $1 AND "blockchain" = $2 AND "account_key" = $3
          UNION ALL
@@ -332,7 +345,7 @@ export class WalletsStore {
         [walletAccountId, blockchain, descriptor, accountKey],
       );
       const added = await topUpXpubWallet(manager, walletAccountId, id, cap);
-      return added === 'too-many-addresses' ? added : id;
+      return added === 'too-many-addresses' ? added : { id, created: true };
     });
   }
 
@@ -368,11 +381,11 @@ export class WalletsStore {
   }
 
   /** Runs `work` in a transaction; a refusal it throws or answers rolls everything back and is answered. */
-  private async run(work: (manager: EntityManager) => Promise<string>): Promise<string | WalletRefusal> {
+  private async run<T>(work: (manager: EntityManager) => Promise<T | WalletRefusal>): Promise<T | WalletRefusal> {
     try {
       return await this.dataSource.transaction(async (manager) => {
         const result = await work(manager);
-        if (isRefusal(result)) {
+        if (typeof result === 'string' && isRefusal(result)) {
           throw new Refused(result);
         }
         return result;

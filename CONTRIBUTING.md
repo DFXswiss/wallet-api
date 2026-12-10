@@ -78,7 +78,10 @@ The repository starts with `main` only. On a push to `main`, the `ensure-branche
 
 The release pull requests `develop` -> `staging` and `staging` -> `main` are opened only by the Auto Release PR workflow,
 as `github-actions[bot]`. A person does not open them. On the next push to `develop` or `staging`, the workflow closes a
-pull request of either pair that anyone else opened and opens its own. The status "Release PR from the bot" fails any
+pull request of either pair that anyone else opened and opens its own. It also closes, with a comment and whoever
+opened it, every pull request of this repository from `develop` or `staging` into `staging` or `main` that is no pair
+(`develop` -> `main`), because it shares the head SHA of a release pull request and fails its "Release source branch"
+status. The status "Release PR from the bot" fails any
 other author, and the status "Release source branch" fails a pull request into `staging` whose head is not this
 repository's `develop` and one into `main` whose head is not this repository's `staging`.
 
@@ -108,14 +111,15 @@ slow job faster instead of raising its `timeout-minutes`.
   [docs/architecture-rule.md](docs/architecture-rule.md)).
 - `npm run test:sync` passes (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
-  database, of the price routes, of the encrypted secrets (imported seeds and the wallet seed of the password wallet,
-  with the passkey step-up of a password change and the migration `1798810000000-PasswordWallet`), of the asset
-  registry with the feature switches (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the
-  pre-computed portfolio (its sync job, its routes, and the migration `1798800000000-PortfolioHistory`), of the DFX
-  history (its sync jobs, its routes, and the migration `1798950000000-DfxHistory`) with its business receipts and
-  CoinTracking export, of the wallets of an account (routes, the shared plaintext detector, and the migration
-  `1799010000000-WalletManagement`), and of the fiat balances (their sync jobs, the route, and the migration
-  `1799100000000-FiatBalance`), among them the grants of the two database roles, and 100 % coverage of their modules.
+  database, of the price routes and the stored current prices (the migration `1799110000000-PriceTick`), of the
+  encrypted secrets (imported seeds and the wallet seed of the password wallet, with the passkey step-up of a password
+  change and the migration `1798810000000-PasswordWallet`), of the asset registry with the feature switches
+  (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the pre-computed portfolio (its sync job,
+  its routes, and the migration `1798800000000-PortfolioHistory`), of the DFX history (its sync jobs, its routes, and
+  the migration `1798950000000-DfxHistory`) with its business receipts and CoinTracking export, of the wallets of an
+  account (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat
+  balances (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), among them the grants of the two
+  database roles, and 100 % coverage of their modules.
 - `npm run test:spark` passes (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables
   and grants, and 100 % coverage of `src/spark/` and the Spark migration.
 

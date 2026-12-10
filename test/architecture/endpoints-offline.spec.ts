@@ -823,6 +823,23 @@ function cases(context: Context): Case[] {
       json: { blockchain: 'BitcoinRegtest', extendedKey: WATCH_ONLY_KEY, scriptType: 'wpkh' },
     },
     {
+      route: 'POST /v1/wallet/wallets/xpub',
+      label: 'add the same xpub wallet again: the existing one',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/wallets/xpub',
+      session: true,
+      json: { blockchain: 'BitcoinRegtest', extendedKey: WATCH_ONLY_KEY, scriptType: 'wpkh' },
+    },
+    {
+      route: 'GET /v1/wallet/wallets',
+      label: 'wallet list filtered by kind and blockchain',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/wallets?kind=xpub&blockchain=BitcoinRegtest',
+      session: true,
+    },
+    {
       route: 'POST /v1/wallet/wallets/private-key',
       label: 'add a private-key wallet',
       status: 400,

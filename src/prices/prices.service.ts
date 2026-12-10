@@ -7,9 +7,9 @@ import { PriceStore } from './price.store';
 export type PricesResponse = {
   /** Price of 1 BTC per currency (`chf`, `eur`, `usd`), as far as the sync service has it. */
   bitcoin: Record<string, number>;
-  /** The oldest time the price source gave for these prices, ISO 8601. */
+  /** The oldest of the currencies' source times (each at most the time of its sync), ISO 8601. */
   sourceTime: string;
-  /** When the sync service wrote the oldest of these prices, ISO 8601. */
+  /** The last successful sync of the oldest of these prices (also one that brought no newer price), ISO 8601. */
   syncedAt: string;
   ageSeconds: number;
   stale: boolean;

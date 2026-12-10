@@ -36,11 +36,14 @@ renderer below.
 - Each line is valued at the rate of its own asset: the main rate or one of the further rates (at most one per asset).
   A line whose asset has no rate is printed without a fiat value; the business receipt then adds a note saying so.
   The chain receipt has one asset and no further rates.
-- The price comes from the finest stored series that has one near the time of the transaction. A receipt of the same
-  transaction issued later can state another rate (and its time): while the step of the transaction is still current
-  (the current price takes the newest point's place until its step is over), after the sync service has filled a hole
-  near it, or once the finer points have rolled off (the finer series cover only the recent past; the sync service
-  drops the points of each series that are older than its period).
+- The price comes from the stored current prices (`price_tick`, every price the sync service fetched, kept for good)
+  when one is at most 2 minutes from the time of the transaction, otherwise from the finest stored series that has one
+  near that time. A receipt of the same transaction issued later can state another rate (and its time): while the stored
+  current prices of the 2 minutes after the transaction are not all in yet (a nearer one can still come), when it falls
+  back to a series while the step of the transaction is still current (the current price takes the newest point's place
+  until its step is over), after the sync service has filled a hole near it, or once the finer points have rolled off
+  (the finer series cover only the recent past; the sync service drops the points of each series that are older than its
+  period). The stored current prices exist from their migration on.
 - The chain receipt lists the recipients of an outgoing transaction and its network fee only when the wallet funded
   every input (what the wallet's addresses sent equals the outputs plus the fee). Otherwise (a transaction several
   wallets funded together) it lists what each wallet address sent and received, leaves out the recipients and the fee,

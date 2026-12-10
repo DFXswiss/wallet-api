@@ -74,7 +74,7 @@ export function sampleInput(overrides: Partial<ChainReceiptInput> = {}): ChainRe
     ],
     tipHeight: 870_005,
     currency: 'chf',
-    price: { price: 72_000.5, time: new Date('2026-11-30T14:00:00Z'), resolution: '1w' },
+    price: { price: 72_000.5, time: new Date('2026-11-30T14:00:00Z'), source: '1w' },
     issuedAt: ISSUED_AT,
     ...overrides,
   };
