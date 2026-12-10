@@ -414,10 +414,11 @@ Cancellers: `cancel-light-wallet-api-ci.yml` and `cancel-heavy-wallet-api-heavy.
 than `develop`, `staging` and `main`, and on every closed pull request (`pull_request` with the type `closed`). Each
 joins the concurrency group of its workflow for that branch (`light-wallet-api-ci-<branch>`,
 `heavy-wallet-api-heavy-<branch>`) with `cancel-in-progress: true`, so GitHub cancels the run of the older commit, or
-every light and heavy run of a closed pull request's head branch, at once. A closed release pull request (head
-`develop`, `staging` or `main`) is keyed `release-pr:<number>`, which cancels its own light run and never a push run of
-a long-lived branch; a closed pull request from a fork is keyed `fork:<number>`, which matches no group here (no branch
-name can hold the colon). Their only job is skipped by `if: false` and takes no runner. Their job names are
+every light and heavy run of a closed pull request's head branch, at once. A closed pull request into `staging` or
+`main` (a release pull request or any other, also from a fork), and one whose head is `develop`, `staging` or `main`,
+is keyed by its number, `release-pr:<number>`: that is the group of its own `pull_request` runs, so its close cancels
+them, and it never cancels a push run of a long-lived branch or a dispatch run of its head branch. Any other closed
+pull request from a fork is keyed `fork:<number>`, which matches no group here (no branch name can hold the colon). Their only job is skipped by `if: false` and takes no runner. Their job names are
 no required check names: a skipped job reports success, and under a required name it would count as a passed check.
 
 A skipped light check is never green, although GitHub reports a skipped job as success and counts it as passing for a

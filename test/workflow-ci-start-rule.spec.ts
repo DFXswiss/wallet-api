@@ -1342,9 +1342,34 @@ describe('CI start rule', () => {
       }
     }
     // the release pull request's own light run is cancelled by its close
-    expect(interpolate(LIGHT_CANCEL_GROUP, closedContext({ number: 5, head: 'develop' }))).toBe(
+    expect(interpolate(LIGHT_CANCEL_GROUP, closedContext({ number: 5, head: 'develop', base: 'staging' }))).toBe(
       interpolate(LIGHT_GROUP, pullRequestContext({ number: 5 })),
     );
+    // any pull request into staging or main (a release, a stray branch, a fork) cancels its own runs through its
+    // number group, and never the dispatch runs of its head branch or the push runs of a long-lived branch
+    for (const base of ['staging', 'main']) {
+      for (const [head, headRepo] of [
+        ['develop', REPO],
+        ['staging', REPO],
+        ['feature', REPO],
+        ['feature', 'someone/wallet-api'],
+        ['main', null],
+      ] as [string, string | null][]) {
+        const closed = interpolate(LIGHT_CANCEL_GROUP, closedContext({ number: 11, head, base, headRepo }));
+        const own = interpolate(LIGHT_GROUP, pullRequestContext({ number: 11, head, base, headRepo }));
+        expect({ base, head, headRepo, closed }).toEqual({ base, head, headRepo, closed: own });
+        expect(closed).not.toBe(dispatched(LIGHT_GROUP, head));
+        for (const branch of LONG_LIVED_BRANCHES)
+          expect(closed).not.toBe(interpolate(LIGHT_GROUP, pushContext(branch)));
+        const heavy = interpolate(HEAVY_CANCEL_GROUP, closedContext({ number: 11, head, base, headRepo }));
+        expect(heavy).toBe('heavy-wallet-api-heavy-release-pr:11');
+      }
+    }
+    // a pull request into develop whose head is a long-lived branch: its number, never that branch's push runs
+    for (const head of LONG_LIVED_BRANCHES) {
+      const closed = interpolate(LIGHT_CANCEL_GROUP, closedContext({ number: 12, head, base: 'develop' }));
+      expect(closed).toBe('light-wallet-api-ci-release-pr:12');
+    }
     for (const [file] of Object.entries(CANCELLERS)) {
       expect(triggersOf(readWorkflow(file)).pull_request).toEqual({ types: ['closed'] });
       const wider = readWorkflow(file);

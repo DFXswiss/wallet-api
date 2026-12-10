@@ -85,25 +85,28 @@ export const LIGHT_GROUP =
   "format('release-pr:{0}', github.event.pull_request.number) || github.ref_name }}";
 // The key of a canceller run: the pushed branch; for a closed pull request its head branch, `fork:<number>` for a
 // fork's and `release-pr:<number>` for one whose head is a long-lived branch (a colon no branch name can hold).
+// A closed pull request into staging or main, or with a long-lived head, is keyed by its number first (the group of its
+// own pull_request runs), before the fork key, so a fork's pull request into staging or main cancels its own runs too.
 export const CANCEL_KEY =
   "${{ github.event_name != 'pull_request' && github.ref_name || " +
+  '((contains(fromJSON(\'["staging","main"]\'), github.base_ref) || ' +
+  'contains(fromJSON(\'["develop","staging","main"]\'), github.head_ref)) && ' +
+  "format('release-pr:{0}', github.event.pull_request.number)) || " +
   '(github.event.pull_request.head.repo.full_name != github.repository && ' +
-  "format('fork:{0}', github.event.pull_request.number)) || " +
-  '(contains(fromJSON(\'["develop","staging","main"]\'), github.head_ref) && ' +
-  "format('release-pr:{0}', github.event.pull_request.number)) || github.head_ref }}";
+  "format('fork:{0}', github.event.pull_request.number)) || github.head_ref }}";
 export const LIGHT_CANCEL_GROUP = `light-wallet-api-ci-${CANCEL_KEY}`;
 export const HEAVY_GROUP = 'heavy-wallet-api-heavy-${{ github.ref_name }}';
 export const HEAVY_CANCEL_GROUP = `heavy-wallet-api-heavy-${CANCEL_KEY}`;
 
 /** The event of a closed pull request. */
-export function closedContext(pr: { number: number; head: string; headRepo?: string | null }) {
+export function closedContext(pr: { number: number; head: string; headRepo?: string | null; base?: string }) {
   return {
     github: {
       event_name: 'pull_request',
       ref: `refs/pull/${pr.number}/merge`,
       ref_name: `${pr.number}/merge`,
       head_ref: pr.head,
-      base_ref: 'develop',
+      base_ref: pr.base ?? 'develop',
       sha: 'c'.repeat(40),
       repository: REPO,
       event: {
@@ -112,7 +115,7 @@ export function closedContext(pr: { number: number; head: string; headRepo?: str
         pull_request: {
           number: pr.number,
           head: { ref: pr.head, repo: pr.headRepo === null ? null : { full_name: pr.headRepo ?? REPO } },
-          base: { ref: 'develop' },
+          base: { ref: pr.base ?? 'develop' },
         },
       },
     },

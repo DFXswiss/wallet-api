@@ -1,10 +1,11 @@
 # Canceller of the CI start rule (CONTRIBUTING.md): a newer commit, or the close of the pull request, cancels the light
 # checks of a branch at once. Every push to a branch other than develop, staging and main, and every closed pull request,
 # starts a run of this workflow in the concurrency group of wallet-api-ci.yml for that branch, with cancel-in-progress,
-# so GitHub cancels the light run there. The group of a closed pull request is its head branch; a release pull request
-# (head develop, staging or main) is keyed `release-pr:<number>` like its own light run, so its close never cancels a
-# push run of a long-lived branch; a fork's pull request is keyed `fork:<number>`, which matches no group here (no
-# branch name can hold the colon). Its only job is skipped by its condition and takes no runner. The job name is no
+# so GitHub cancels the light run there. A closed pull request into staging or main (a release pull request or any
+# other), or one whose head is develop, staging or main, is keyed `release-pr:<number>`, the group of its own
+# pull_request runs: its close cancels them and never a push run of a long-lived branch or a dispatch run of its head
+# branch. Any other closed pull request is keyed by its head branch, a fork's by `fork:<number>`, which matches no group
+# here (no branch name can hold the colon). Its only job is skipped by its condition and takes no runner. The job name is no
 # required check name: a skipped job reports success, and under a required name it would count as a passed check.
 # test/workflow-ci-start-rule.spec.ts pins the group to the one of wallet-api-ci.yml and the job to be skipped.
 
@@ -22,7 +23,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: light-wallet-api-ci-${{ github.event_name != 'pull_request' && github.ref_name || (github.event.pull_request.head.repo.full_name != github.repository && format('fork:{0}', github.event.pull_request.number)) || (contains(fromJSON('["develop","staging","main"]'), github.head_ref) && format('release-pr:{0}', github.event.pull_request.number)) || github.head_ref }}
+  group: light-wallet-api-ci-${{ github.event_name != 'pull_request' && github.ref_name || ((contains(fromJSON('["staging","main"]'), github.base_ref) || contains(fromJSON('["develop","staging","main"]'), github.head_ref)) && format('release-pr:{0}', github.event.pull_request.number)) || (github.event.pull_request.head.repo.full_name != github.repository && format('fork:{0}', github.event.pull_request.number)) || github.head_ref }}
   cancel-in-progress: true
 
 jobs:
