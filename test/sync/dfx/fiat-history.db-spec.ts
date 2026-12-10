@@ -187,6 +187,45 @@ describe('fiat balance movements in the merged history on the database', () => {
     });
   });
 
+  it('keeps a whole order in its DFX entry when only its settlement or its release names the uid', async () => {
+    const buy = (uid: string, date: string) => ({
+      uid,
+      type: 'Buy',
+      state: 'Completed',
+      inputAmount: 30,
+      inputAsset: 'EUR',
+      outputAmount: 0.0003,
+      outputAsset: 'BTC',
+      outputBlockchain: 'Bitcoin',
+      date,
+    });
+    const answer = {
+      transactions: [buy('B2', '2026-12-04T10:00:00.000Z'), buy('B3', '2026-12-05T10:00:00.000Z')],
+      unassigned: [],
+    };
+    await new DfxStore(db).saveHistory(await link(B), parseDfxHistory(answer).rows, new Date(Date.now() + 60_000));
+    await fiat().save(
+      await account(B),
+      balances(),
+      [
+        // o5: only the settlement names B2
+        mv('r5', 'BuyReserved', '2026-12-04T10:00:00Z', 5_000n, { orderId: 'o5' }),
+        mv('s5', 'BuySettled', '2026-12-04T11:00:00Z', -3_000n, { orderId: 'o5', transactionUid: 'B2' }),
+        mv('x5', 'BuyReservationReleased', '2026-12-04T12:00:00Z', 2_000n, { orderId: 'o5' }),
+        // o6: only the release names B3
+        mv('r6', 'BuyReserved', '2026-12-05T10:00:00Z', 4_000n, { orderId: 'o6' }),
+        mv('s6', 'BuySettled', '2026-12-05T11:00:00Z', -3_000n, { orderId: 'o6' }),
+        mv('x6', 'BuyReservationReleased', '2026-12-05T12:00:00Z', 1_000n, { orderId: 'o6', transactionUid: 'B3' }),
+      ],
+      new Date(),
+    );
+    await matchJob(new HistoryStore(db, { fiatBalances: true }), new MemoryLogger(), jest.fn()).run();
+    expect(await ids(B)).toEqual(['d-B3', 'd-B2', fiatEntryId('fiat:movement:bd')]);
+    expect((await read.entry(B, 'd-B2'))?.fiatMovements?.map((movement) => movement.id)).toEqual(['r5', 's5', 'x5']);
+    expect((await read.entry(B, 'd-B3'))?.fiatMovements?.map((movement) => movement.id)).toEqual(['r6', 's6', 'x6']);
+    expect((await read.entry(B, 'd-B2'))?.fiatLegs).toEqual([{ currency: 'EUR', amount: '30', direction: 'out' }]);
+  });
+
   it('builds the history as before while the fiat balances are off', async () => {
     await matchJob(new HistoryStore(db), new MemoryLogger(), jest.fn()).run();
     expect(await ids(A)).toEqual(['d-B1']);

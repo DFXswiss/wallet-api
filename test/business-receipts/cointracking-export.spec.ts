@@ -98,8 +98,14 @@ describe('the CoinTracking export of the history', () => {
       ['Withdrawal', 'CHF'],
       ['Deposit', 'EUR'],
     ]);
-    // a payout that is not completed is not exported
-    expect(cointrackingRows([{ entry: { ...FIAT_PAYOUT, state: 'processing' }, eurPrice: null }], 'all')).toEqual([]);
+    // not exported: a payout that is not completed, a returned payout, a released buy (nothing left the balance)
+    for (const entry of [
+      { ...FIAT_PAYOUT, state: 'processing' as const },
+      { ...FIAT_PAYOUT, state: 'returned' as const },
+      { ...FIAT_BUY, state: 'failed' as const },
+    ]) {
+      expect(cointrackingRows([{ entry, eurPrice: null }], 'all')).toEqual([]);
+    }
   });
 
   it('books a buy as a trade: the whole amount paid, the included fees for information, the value of its EUR side', () => {

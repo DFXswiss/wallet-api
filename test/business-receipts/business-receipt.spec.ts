@@ -191,6 +191,41 @@ describe('the receipt of a DFX business transaction', () => {
     expect(build(FIAT_PAYOUT, 'eur').valuation).toEqual({ state: 'missing', currency: 'eur', reason: 'noPriceAtTime' });
   });
 
+  it('shows a returned payout as paid out and returned, not as a bank payout of the whole amount', async () => {
+    const returned: HistoryEntryDetail = {
+      ...FIAT_PAYOUT,
+      state: 'returned',
+      fiatLegs: [
+        { currency: 'CHF', amount: '250.00', direction: 'out' },
+        { currency: 'CHF', amount: '250.00', direction: 'in' },
+      ],
+    };
+    const document = build(returned);
+    expect(document.status).toBe('status.returned');
+    expect(lines(document)).toEqual(['line.bankPayout -25000 fiat:CHF', 'line.chargeback +25000 fiat:CHF']);
+    const text = await drawnText(document);
+    expect(text).toContain('-250.00 CHF');
+    expect(text).toContain('+250.00 CHF');
+    expect(text).toContain('Returned');
+  });
+
+  it('shows a released buy from the fiat balance as paid and returned, without a value', async () => {
+    const released: HistoryEntryDetail = {
+      ...FIAT_BUY,
+      state: 'failed',
+      fiatLegs: [
+        { currency: 'EUR', amount: '50.00', direction: 'out' },
+        { currency: 'EUR', amount: '50.00', direction: 'in' },
+      ],
+      times: { ...FIAT_BUY.times, completed: null },
+    };
+    const document = build(released, 'eur');
+    expect(document.status).toBe('status.failed');
+    expect(lines(document)).toEqual(['line.paidToDfx -5000 fiat:EUR', 'line.chargeback +5000 fiat:EUR']);
+    expect(document.valuation).toEqual({ state: 'missing', currency: 'eur', reason: 'notCompleted' });
+    expect(await drawnText(document, 'de')).toContain('Zurückerstattet');
+  });
+
   it('renders a deposit, a buy from the fiat balance, and credited sale proceeds as business receipts', async () => {
     const deposit = build(FIAT_DEPOSIT, 'eur');
     expect(lines(deposit)).toEqual(['line.bankDeposit +8000 fiat:EUR']);

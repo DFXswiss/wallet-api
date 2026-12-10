@@ -1942,9 +1942,13 @@ Every other movement is an entry of its own, the movements of one order one entr
 payout to the user's bank account (`payout`: reserved, then sent or returned). Its id is `f-` and the base64url
 SHA-256 of its order (or of its single movement), so it stays the same while the order goes on; its state follows the
 latest movement (`processing` while reserved, `completed`, `failed` for a released buy, `returned` for a returned
-payout), so an open order appears with its status and is updated. Its only leg is the fiat leg (the settled amount once
-there is one, else the reserved amount), `in` for a deposit and sale proceeds, `out` for a buy and a payout; a buy's
-crypto arrives as a chain transaction of its own, a sale's crypto left as one. `dfxReference` is the DFX order id, else
+payout), so an open order appears with its status and is updated. Its legs are fiat legs only: one of the settled
+amount once there is one, else the reserved amount, `in` for a deposit and sale proceeds, `out` for a buy and a
+payout; a failed buy and a returned payout show, as every failed or returned business transaction, what was paid and
+what came back: the `out` leg and an `in` leg of the released or returned amount. A buy's crypto arrives as a chain
+transaction of its own, a sale's crypto left as one. The movements of one order (one DFX order id) belong together:
+when any of them names the uid of one of the account's DFX business transactions, as order id or as transaction uid,
+the whole order goes into that entry, never partly into an entry of its own. `dfxReference` is the DFX order id, else
 the transaction uid, else null. While either feature is off, the history is the same as without the fiat balances.
 
 Every wallet has this history, with or without a registered descriptor. The chain transactions are those of the
@@ -2044,7 +2048,8 @@ no-store`.
   `deposit`, `referral`, `payout`, among them the entries of the fiat balance: a deposit to it, a buy from it, sale
   proceeds credited to it, a bank payout from it) gets the receipt of that transaction: its status, type, times, and
   payment method; its amounts as DFX reported them from the wallet's point of view (what was paid to DFX, what came
-  from it, a chargeback, a bank payout), the fees DFX charged as included in the amount paid, and the wallet's own
+  from it, a chargeback, a bank payout, and as `Returned` what came back of a returned payout or of a released buy
+  from the fiat balance), the fees DFX charged as included in the amount paid, and the wallet's own
   network fee as a debit on top; the DFX reference, state, and reason (for an entry of the fiat balance its DFX
   order); each chain transaction with its network, id, direction, the wallet's amount, and block time
   (`Reported by DFX` for one the wallet does not sync); and each movement of the fiat balance of the entry
@@ -2066,7 +2071,8 @@ no-store`.
   `Withdrawal` of the payment plus its network fee, and a transfer between own addresses `Other Fee`. An entry of the
   fiat balance has its fiat leg only: a deposit to it and sale proceeds credited to it are a `Deposit` of the currency,
   a bank payout from it and a buy from it that the history shows without a DFX business transaction (its crypto arrives
-  as an entry of its own) a `Withdrawal` of the currency. EUR values: an amount in EUR at its face value, BTC at the
+  as an entry of its own) a `Withdrawal` of the currency; a returned payout and a released buy are not `completed`,
+  so they are not exported (nothing left the balance). EUR values: an amount in EUR at its face value, BTC at the
   stored EUR price at the entry's time, else empty. `withoutDfxExport` leaves out the buys, sells, swaps, and referral
   rewards that the CoinTracking export of the DFX account already holds, the buys from and sales into the fiat balance
   with them (that export's trade moves their fiat side), and keeps the deposits to and the payouts from the fiat

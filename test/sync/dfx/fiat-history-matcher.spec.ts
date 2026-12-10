@@ -129,7 +129,29 @@ describe('history matcher with the movements of the fiat balances', () => {
     expect([before.state, sent.state, returned.state]).toEqual(['processing', 'completed', 'returned']);
     expect(returned.detail.times.completed).toBe(T(9).toISOString());
     expect(returned.detail.fiatMovements?.map((movement) => movement.direction)).toEqual(['out', 'in']);
+    // a returned payout shows what came back, not only money leaving
+    expect(returned.entry.fiatLegs).toEqual([
+      { currency: 'EUR', amount: '100.00', direction: 'out' },
+      { currency: 'EUR', amount: '100.00', direction: 'in' },
+    ]);
+    expect(sent.entry.fiatLegs).toEqual([{ currency: 'EUR', amount: '100.00', direction: 'out' }]);
     expect(fingerprint([before])).not.toBe(fingerprint([sent]));
+  });
+
+  it.each([
+    ['the settling movement', 's1'],
+    ['the release', 'x1'],
+  ])('never splits an order into an entry of its own and the DFX entry when only %s names the uid', (_case, naming) => {
+    const buy = dfxRow({ uid: 'B1', kind: 'buy', state: 'Completed', inputAmount: '30', inputAsset: 'EUR' });
+    const movements = [
+      mv('r1', 'BuyReserved', 5_000n, T(2), { orderId: 'o1' }),
+      mv('s1', 'BuySettled', -3_000n, T(3), { orderId: 'o1' }),
+      mv('x1', 'BuyReservationReleased', 2_000n, T(4), { orderId: 'o1' }),
+    ].map((movement) => (movement.id === naming ? { ...movement, transactionUid: 'B1' } : movement));
+    const entries = matchHistory([], [buy], movements);
+    expect(entries.map((entry) => entry.id)).toEqual(['d-B1']);
+    expect(entries[0].entry.fiatLegs).toEqual([{ currency: 'EUR', amount: '30', direction: 'out' }]);
+    expect(entries[0].detail.fiatMovements?.map((movement) => movement.id)).toEqual(['r1', 's1', 'x1']);
   });
 
   it('keeps one merged entry for an order the history shows as a DFX business transaction, with its movements', () => {

@@ -782,12 +782,13 @@ again.
   "Fiat balances").
 - **Fiat balances.** While the features `fiatBalances` and `dfxHistory` are both on, a match also reads the movements
   of the account's fiat balances of its `active` link (`fiat_balance_movement`) in its snapshot, after the lock of the
-  link: a movement whose order id or transaction uid is the uid of one of the account's DFX rows is listed in the
-  detail of that DFX entry (`fiatMovements`), every other one becomes an entry of the fiat balance (`deposit`, `buy`,
-  `sell`, `payout`, id `f-<hash>`; README.md "DFX history"). Every writer takes the link row first and the state row
-  after it: the match `FOR SHARE`, the DFX link job and the fiat balance store `FOR UPDATE`, so they never wait for each
-  other in the opposite order. A fiat store that comes during a match waits for it and then marks the account due. While
-  either feature is off, the match does not read the movements and the history is the same as without them.
+  link: an order of which a movement names the uid of one of the account's DFX rows (as order id or transaction uid)
+  is listed as a whole in the detail of that DFX entry (`fiatMovements`), every other order or movement becomes an
+  entry of the fiat balance (`deposit`, `buy`, `sell`, `payout`, id `f-<hash>`; README.md "DFX history"). Every
+  writer takes the link row first and the state row after it: the match `FOR SHARE`, the DFX link job and the fiat
+  balance store `FOR UPDATE`, so they never wait for each other in the opposite order. A fiat store that comes during
+  a match waits for it and then marks the account due. While either feature is off, the match does not read the
+  movements and the history is the same as without them.
 - **Backlog.** A run matches at most 50 accounts (`MATCH_BATCH`). Accounts due for a change come before the periodic
   rematches, so a backlog of those never delays a change; with more accounts due than a run matches, the job runs
   again right after a run that matched at least one account instead of waiting for its interval. A run in which every

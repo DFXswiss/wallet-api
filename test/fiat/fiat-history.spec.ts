@@ -90,6 +90,52 @@ describe('fiat entries of the merged DFX history', () => {
       ['fiat:order:FiatPayout:pay-1', 'returned', '40.00'],
       ['fiat:order:FiatBuy:buy-1', 'completed', '30.00'],
     ]);
+    // a failed buy and a returned payout show what came back as well; a completed buy only what it bought
+    expect(entries.map((entry) => entry.fiatLegs.map((leg) => `${leg.direction} ${leg.amount}`))).toEqual([
+      ['out 60.00', 'in 60.00'],
+      ['out 40.00', 'in 40.00'],
+      ['out 30.00'],
+    ]);
+  });
+
+  it('shows a payout reserved and returned without being sent as paid out and returned', () => {
+    const [entry] = fiatHistoryEntries(
+      [
+        movement('pr', 'PayoutReserved', 1, { orderId: 'pay-1', amount: 10_000n }),
+        movement('pt', 'PayoutReturned', 2, { orderId: 'pay-1', amount: 10_000n }),
+      ],
+      new Set(),
+    );
+    expect(entry).toMatchObject({
+      kind: 'payout',
+      state: 'returned',
+      fiatLegs: [
+        { currency: 'EUR', amount: '100.00', direction: 'out' },
+        { currency: 'EUR', amount: '100.00', direction: 'in' },
+      ],
+    });
+  });
+
+  it.each([
+    ['the settling movement', 's'],
+    ['the release', 'x'],
+    ['the reservation', 'r'],
+  ])('merges a whole order into its DFX entry when only %s names the DFX uid', (_case, naming) => {
+    const movements = [
+      movement('r', 'BuyReserved', 1, { orderId: 'o1', amount: 5_000n }),
+      movement('s', 'BuySettled', 2, { orderId: 'o1', amount: -3_000n }),
+      movement('x', 'BuyReservationReleased', 3, { orderId: 'o1', amount: 2_000n }),
+      movement('d', 'DepositCredited', 4),
+    ].map((item) => (item.id === naming ? { ...item, transactionUid: 'B1' } : item));
+    const merged = new Set(['B1']);
+    // the order makes no entry of its own, not even a part of it
+    expect(fiatHistoryEntries(movements, merged).map((entry) => entry.id)).toEqual(['fiat:movement:d']);
+    expect(
+      [...fiatMovementsByReference(movements, merged)].map(([reference, list]) => [
+        reference,
+        list.map((item) => item.id),
+      ]),
+    ).toEqual([['B1', ['r', 's', 'x']]]);
   });
 
   it('answers the amount of a leg without its sign', () => {

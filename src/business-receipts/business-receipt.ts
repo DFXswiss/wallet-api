@@ -99,13 +99,12 @@ function legLabel(kind: BusinessKind, state: HistoryState, direction: 'in' | 'ou
   if (kind === 'referral') {
     return 'line.reward';
   }
-  if (kind === 'payout') {
-    return 'line.bankPayout';
-  }
   if (direction === 'out') {
-    return 'line.paidToDfx';
+    return kind === 'payout' ? 'line.bankPayout' : 'line.paidToDfx';
   }
-  return state === 'returned' ? 'line.chargeback' : 'line.receivedFromDfx';
+  // What came back: a chargeback, a returned payout, or the released reservation of a failed buy from the fiat
+  // balance (a payout has an `in` leg only when it was returned).
+  return state === 'returned' || state === 'failed' ? 'line.chargeback' : 'line.receivedFromDfx';
 }
 
 /**

@@ -545,9 +545,10 @@ function fiatEntry(fiat: FiatHistoryEntry, movements: ReadonlyMap<string, Stored
  * each named transaction is in the detail.
  *
  * `fiatMovements` are the movements of the fiat balances of the account's active DFX link (empty while the fiat
- * balances are off). A movement whose order id or transaction uid is the uid of one of the DFX rows belongs to that
- * business transaction: it adds no entry and no amount, and the DFX entry lists it in its detail (`fiatMovements`). The
- * other movements are entries of their own (`fiatHistoryEntries`): a deposit, a buy from the balance, a sale into the
+ * balances are off). An order (its movements with one order id) of which a movement names the uid of one of the DFX
+ * rows, as order id or transaction uid, belongs as a whole to that business transaction: it adds no entry and no
+ * amount, and the DFX entry lists its movements in its detail (`fiatMovements`). The other movements are entries of
+ * their own (`fiatHistoryEntries`): a deposit, a buy from the balance, a sale into the
  * balance, a payout, one per order. An entry without movements has no `fiatMovements` in its detail.
  */
 export function matchHistory(
