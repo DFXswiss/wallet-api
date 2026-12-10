@@ -9,7 +9,9 @@ name: Wallet API CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    # No ready_for_review: the A38 guard sets Ready itself, and a run started by that event made the guard see a queued
+    # required run and put the pull request back into draft, again and again. A draft gets its run from the label `ci`.
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches:
       - develop

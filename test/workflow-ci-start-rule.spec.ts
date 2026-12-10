@@ -54,11 +54,15 @@ export const MANUAL_TRIGGERS = ['workflow_dispatch', 'workflow_call'];
 export const LIGHT_TRIGGERS = ['pull_request', 'push', 'workflow_dispatch', 'workflow_call'];
 export const LONG_LIVED_BRANCHES = ['develop', 'staging', 'main'];
 export const PR_TRIGGERS = ['pull_request', 'pull_request_target'];
-export const PR_TYPES = ['opened', 'synchronize', 'reopened', 'ready_for_review', 'labeled'];
+// The pull_request types of a light workflow. No ready_for_review: the A38 guard sets Ready with its App token, a run
+// started by that event left the newest required run queued, and the guard put the pull request back into draft, in an
+// endless loop. A draft gets its light checks from the label `ci`; leaving draft starts nothing.
+export const PR_TYPES = ['opened', 'synchronize', 'reopened', 'labeled'];
 // The gate of every job of a light pull request workflow. A `labeled` event re-runs the light checks of a pull request
 // that is not a draft or carries `ci` and never skips them there: GitHub's required checks read only the newest check
 // suite of a workflow, and a skipped job reports success, so a skipped newer run would hide a red one. A skipped run
-// arises only on a draft without `ci`, which cannot be merged; ready_for_review starts a new real run.
+// arises only on a draft without `ci`, which cannot be merged; a guard that accepts only `success` never reads it as
+// green.
 export const GATE =
   "github.event_name != 'pull_request' || !github.event.pull_request.draft || " +
   "contains(github.event.pull_request.labels.*.name, 'ci')";
@@ -125,7 +129,7 @@ const SERVICE_RUN =
 const SERVICE_ACTION = /^(?:browser-actions\/|cypress-io\/)/;
 // The heavy suites: their npm scripts and their jest configurations, however jest is called.
 const HEAVY_COMMAND =
-  /\bnpm\s+run\s+(?:check:architecture|test:sync|test:spark)\b|\bjest\b[^\n]*?(?:-c|--config)(?:\s+|=)\S*jest\.(?:architecture|sync|spark|regtest)\.config/;
+  /\bnpm\s+run\s+(?:check:architecture|test:sync|test:spark|regtest:(?:up|down))\b|\bjest\b[^\n]*?(?:-c|--config)(?:\s+|=)\S*jest\.(?:architecture|sync|spark|regtest)\.config/;
 const WORKFLOW_START =
   /\bgh\s+workflow\s+run\b|\bgh\s+run\s+rerun\b|\/actions\/workflows\/[^\s"']*\/dispatches\b|\bgh\s+api\b[^\n]*\/actions\/runs\/[^\s"']*\/rerun/;
 const HEAVY_WORKFLOW_USE = /wallet-api-heavy\.ya?ml/;
@@ -478,12 +482,15 @@ describe('CI start rule', () => {
     ).toEqual([]);
   });
 
-  it('c) refuses pull_request types that lack labeled or ready_for_review', () => {
-    for (const missing of ['labeled', 'ready_for_review']) {
-      const workflow = lightWorkflow();
-      (triggersOf(workflow).pull_request as Mapping).types = PR_TYPES.filter((type) => type !== missing);
-      expect(startRuleProblems('wallet-api-ci.yml', workflow)).toEqual([`c) pull_request lacks the type ${missing}`]);
-    }
+  it('c) refuses pull_request types that lack labeled or add ready_for_review', () => {
+    const noLabel = lightWorkflow();
+    (triggersOf(noLabel).pull_request as Mapping).types = PR_TYPES.filter((type) => type !== 'labeled');
+    expect(startRuleProblems('wallet-api-ci.yml', noLabel)).toEqual(['c) pull_request lacks the type labeled']);
+    const ready = lightWorkflow();
+    (triggersOf(ready).pull_request as Mapping).types = [...PR_TYPES, 'ready_for_review'];
+    expect(startRuleProblems('wallet-api-ci.yml', ready)).toEqual([
+      'c) pull_request type ready_for_review is not allowed',
+    ]);
   });
 
   it('f) refuses triggers of a light workflow beyond pull_request, push to long-lived branches and dispatch', () => {
@@ -602,6 +609,8 @@ describe('CI start rule', () => {
       'npx jest --config=jest.architecture.config.js',
       'node node_modules/.bin/jest -c ./jest.regtest.config.js',
       'npm run test:sync:regtest',
+      'npm run regtest:up',
+      'npm run regtest:down',
     ];
     for (const run of heavyJest) {
       const workflow = lightWorkflow();
