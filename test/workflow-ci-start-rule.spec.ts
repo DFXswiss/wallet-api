@@ -1046,9 +1046,27 @@ describe('CI start rule: what the conditions do', () => {
     for (const association of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
       expect(evaluate(GATE_JOB_IF, commentContext({ body, association }))).toBe(true);
     }
-    expect(
-      evaluate(GATE_JOB_IF, commentContext({ body: reviewOneBody(sha, 0, 'Erster Review mit Review session 1') })),
-    ).toBe(true);
+    // every first-run title the A38 guard counts: the platform's review session and a local review run's reviewer
+    for (const title of [
+      'Erster Review mit Review session 1',
+      'First review with Grok 4.7',
+      'Erster Review mit Grok 4.7',
+      'First review with some-local-model',
+    ]) {
+      expect({ title, runs: evaluate(GATE_JOB_IF, commentContext({ body: reviewOneBody(sha, 0, title) })) }).toEqual({
+        title,
+        runs: true,
+      });
+    }
+    expect(GATE_JOB_IF).toBe(
+      "github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && " +
+        "github.event.issue.pull_request && contains(github.event.comment.body, '<!-- A38-REVIEW:v1 -->') && " +
+        "(contains(github.event.comment.body, 'First review with ') || " +
+        "contains(github.event.comment.body, 'Erster Review mit ')) && " +
+        "(github.event.comment.author_association == 'OWNER' || " +
+        "github.event.comment.author_association == 'MEMBER' || " +
+        "github.event.comment.author_association == 'COLLABORATOR'))",
+    );
     expect(evaluate(GATE_JOB_IF, dispatchContext('main', { pr: '7' }))).toBe(true);
     const refused: [string, Parameters<typeof commentContext>[0]][] = [
       ['contributor', { body, association: 'CONTRIBUTOR' }],
@@ -1057,6 +1075,7 @@ describe('CI start rule: what the conditions do', () => {
       ['an issue, not a pull request', { body, onPullRequest: false }],
       ['no marker', { body: body.replace('<!-- A38-REVIEW:v1 -->', '') }],
       ['second review', { body: reviewOneBody(sha, 0, 'Second review with Review session 1') }],
+      ['second review, German', { body: reviewOneBody(sha, 0, 'Zweiter Review mit Grok 4.7') }],
       ['plain comment', { body: 'please run CI' }],
       ['the label ci named', { body: 'label ci set' }],
     ];
@@ -1247,9 +1266,18 @@ describeScript('CI start rule: the gate script', () => {
     expect(result.calls).toContain(`gh api repos/${REPO}/issues/comments/5`);
   });
 
-  it('accepts the German title, any trusted association and the label ci in any case on a draft', () => {
-    const de = comment({ body: reviewOneBody(head, 0, 'Erster Review mit Review session 7') });
-    expect(run({ comment: de }).dispatched).toEqual([DISPATCH]);
+  it('accepts every first-run title the guard counts, any trusted association and the label ci in any case', () => {
+    for (const title of [
+      'Erster Review mit Review session 7',
+      'First review with Grok 4.7',
+      'Erster Review mit Grok 4.7',
+      'First review with local-model-x',
+    ]) {
+      const result = run({ comment: comment({ body: reviewOneBody(head, 0, title) }) });
+      expect({ title, dispatched: result.dispatched }).toEqual({ title, dispatched: [DISPATCH] });
+    }
+    // a block without lanes (schema a38-review/v1 style) is judged by head and defects alone
+    expect(run({ comment: comment({ body: reviewOneBody(head, 0, undefined, null) }) }).dispatched).toEqual([DISPATCH]);
     for (const association of ['OWNER', 'MEMBER']) {
       expect(run({ comment: comment({ author_association: association }) }).dispatched).toEqual([DISPATCH]);
     }
@@ -1280,6 +1308,20 @@ describeScript('CI start rule: the gate script', () => {
     ['a fork', { pr: pr({ head: { sha: head, ref: 'feature/x', repo: { full_name: 'someone/wallet-api' } } }) }],
     ['a deleted fork', { pr: pr({ head: { sha: head, ref: 'feature/x', repo: null } }) }],
     ['a draft without ci', { pr: pr({ draft: true, labels: [{ name: 'cix' }] }) }],
+    [
+      'second-run lanes under a first-run title',
+      { comment: comment({ body: reviewOneBody(head, 0, undefined, ['conformity-b', 'logic-b']) }) },
+    ],
+    [
+      'both runs in one comment',
+      {
+        comment: comment({
+          body: reviewOneBody(head, 0, undefined, ['conformity-a', 'logic-a', 'conformity-b', 'logic-b']),
+        }),
+      },
+    ],
+    ['one lane only', { comment: comment({ body: reviewOneBody(head, 0, undefined, ['conformity-a']) }) }],
+    ['a title without reviewer', { comment: comment({ body: reviewOneBody(head, 0, 'First review with ') }) }],
   ];
 
   it.each(refusals)('dispatches nothing for %s', (_, c) => {
@@ -1311,12 +1353,9 @@ describeScript('CI start rule: the gate script', () => {
     ['head check', '.head == $head and ', '', { comment: comment({ body: reviewOneBody('2'.repeat(40)) }) }],
     ['defects check', ' and .defects == 0', '', { comment: comment({ body: reviewOneBody(head, 1) }) }],
     ['association check', '(.author_association | IN("OWNER", "MEMBER", "COLLABORATOR"))', 'true', refusals[4][1]],
-    [
-      'title check',
-      '(First review with Review session|Erster Review mit Review session)',
-      '(First|Second) review',
-      refusals[5][1],
-    ],
+    ['title check', '(First review with|Erster Review mit)', '(First|Second) review', refusals[5][1]],
+    ['first-run lanes check', '([.lanes[] | .id?] | sort) == ["conformity-a", "logic-a"]', 'true', refusals[12][1]],
+    ['reviewer check', ' [^ \\t\\n]"))', ' ?"))', refusals[15][1]],
     ['state check', 'if [ "${state}" != "open" ]; then', 'if false; then', refusals[8][1]],
     ['fork check', 'if [ "${head_repo}" != "${REPO}" ]; then', 'if false; then', refusals[9][1]],
     ['draft check', 'if [ "${draft}" = "true" ] && [ "${has_ci}" != "true" ]; then', 'if false; then', refusals[11][1]],

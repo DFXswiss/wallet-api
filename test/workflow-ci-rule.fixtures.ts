@@ -7,7 +7,10 @@ export const LONG_LIVED_BRANCHES = ['develop', 'staging', 'main'];
 export const TRUSTED_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
 export const REVIEW_MARKER = '<!-- A38-REVIEW:v1 -->';
 export const REPORT_MARKER = '<!-- DFX-LOCAL-CI:v1 -->';
-export const FIRST_REVIEW_TITLES = ['First review with Review session', 'Erster Review mit Review session'];
+// The title prefixes of a first-run Review comment, any reviewer: `First review with Review session <ID>` from the
+// platform, `First review with <model>` from a local review run; every Review 1 comment the A38 guard counts.
+export const FIRST_REVIEW_TITLES = ['First review with ', 'Erster Review mit '];
+export const FIRST_RUN_LANES = ['conformity-a', 'logic-a'];
 
 const trustedAuthor = TRUSTED_ASSOCIATIONS.map((a) => `github.event.comment.author_association == '${a}'`).join(' || ');
 
@@ -451,8 +454,15 @@ export function scheduleContext(): Record<string, Value> {
 }
 
 /** A Review 1 comment body as A38 writes it (examples/a38-review-comments.md of DFXswiss/agent). */
-export function reviewOneBody(head: string, defects = 0, title = 'First review with Review session 0193'): string {
-  const json = JSON.stringify({ schema: 'a38-review/v2', head, passes: 1, defects, set_aside: 'none', lanes: [] });
+export function reviewOneBody(
+  head: string,
+  defects = 0,
+  title = 'First review with Review session 0193',
+  lanes: string[] | null = FIRST_RUN_LANES,
+): string {
+  const record: Record<string, unknown> = { schema: 'a38-review/v2', head, passes: 1, defects, set_aside: 'none' };
+  if (lanes !== null) record.lanes = lanes.map((id) => ({ id, result: 'pass', status: 'complete' }));
+  const json = JSON.stringify(record);
   return [
     'EN:',
     title,

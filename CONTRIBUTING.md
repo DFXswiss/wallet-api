@@ -284,18 +284,24 @@ The owner's rule of 2026-12-10, binding for every workflow of this repository: *
    the signals of their status (below).
 
 A Review 1 comment for the head is an issue comment on the pull request whose author is `OWNER`, `MEMBER` or
-`COLLABORATOR` (GitHub's `author_association`), that holds `<!-- A38-REVIEW:v1 -->`, the visible title
-`First review with Review session <ID>` (or `Erster Review mit Review session <ID>`), and in the JSON block between the
-markers `"head"` equal to the pull request's current 40-hex head and `"defects": 0`. A second-review comment is none.
+`COLLABORATOR` (GitHub's `author_association`), that holds `<!-- A38-REVIEW:v1 -->`, a first-run title line
+`First review with <reviewer>` (or `Erster Review mit <reviewer>`), and in the JSON block between the markers `"head"`
+equal to the pull request's current 40-hex head and `"defects": 0`. Any reviewer counts, as for the A38 guard: a
+platform review session titles it `First review with Review session <ID>`, a local review run
+`First review with <model>`. When the JSON block lists its lanes, they are exactly the first run (`conformity-a` with
+`logic-a`). A second-run comment (`Second review with ...`, lanes `conformity-b` with `logic-b`) or a comment with both
+runs is none.
 
 ### The gate
 
 `.github/workflows/ci-after-review-1.yml` ("ci after review 1") runs on every new issue comment, but its only job runs
-only for a comment on a pull request that holds `<!-- A38-REVIEW:v1 -->` and a first-review title and whose author is
-`OWNER`, `MEMBER` or `COLLABORATOR`; for every other comment the job is skipped and takes no runner. It checks out
-nothing and runs no code of the pull request. With `gh api` it reads the pull request and the comment and checks that
-the comment's JSON names the current head with zero defects, that the pull request is open, that its head branch is in
-this repository, and for a draft that it carries the label `ci` (any letter case). Then it dispatches every light
+only for a comment on a pull request that holds `<!-- A38-REVIEW:v1 -->` and `First review with ` or
+`Erster Review mit ` (any reviewer) and whose author is `OWNER`, `MEMBER` or `COLLABORATOR`; for every other comment the
+job is skipped and takes no runner. It checks out nothing and runs no code of the pull request. With `gh api` it reads
+the pull request and the comment and checks that the comment has a first-run title line naming a reviewer, that its
+JSON names the current head with zero defects (and, when it lists lanes, exactly `conformity-a` with `logic-a`), that
+the pull request is open, that its head branch is in this repository, and for a draft that it carries the label `ci`
+(any letter case). Then it dispatches every light
 workflow for the head branch:
 
 ```sh
@@ -442,9 +448,11 @@ when:
   `.github/pr-guard.json`.
 
 It also evaluates the pinned conditions with a small reader of GitHub expressions (`test/workflow-ci-rule.fixtures.ts`)
-for pushes, release and ordinary pull requests, forks, comments of every author association, stale dispatches and
-workflow completions, and runs the gate's script against recorded GitHub answers (head, defects, association, title,
-state, fork, draft and label), including a mutation of each of its checks.
+for pushes, release and ordinary pull requests, forks, comments of every author association, first-run titles of a
+review session and of a local review run, second-run titles, stale dispatches and workflow completions. It pins the
+gate's job condition word for word, and runs the gate's script against recorded GitHub answers (head, defects,
+association, title and reviewer, first-run lanes, state, fork, draft and label), including a mutation of each of its
+checks.
 
 ## Development and release workflow
 
