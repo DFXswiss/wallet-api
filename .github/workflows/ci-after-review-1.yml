@@ -13,7 +13,8 @@
 #   carries the label `ci` (any letter case).
 # Then it dispatches every light workflow for the head branch with the inputs pr and head; a light job fails in its
 # first step when that head is no longer the head of the branch. The job condition already requires the marker, a first-run title, the
-# text `"defects":0` and a trusted author; every other comment skips the job, which takes no runner. Such a run is part
+# text `"defects":0` and an author association or platform App of the list above (the write permission is checked in
+# the job); every other comment skips the job, which takes no runner. Such a run is part
 # of the review process: it builds and tests nothing.
 # A person may start it by hand for a pull request (workflow_dispatch with pr): it then looks for such a comment among
 # the comments of the pull request. On a draft the label `ci` comes first, then the Review 1 comment; in the reverse
@@ -129,7 +130,8 @@ jobs:
               echo "${permission}" >&2
               exit 1
             fi
-            role=$(jq -r '.role_name // .permission // ""' <<< "${permission}")
+            # Decided on `permission`, not `role_name`: a custom role based on write shows `write` there.
+            role=$(jq -r '.permission // ""' <<< "${permission}")
             case "${role}" in
               admin|maintain|write) allowed="${login}"; break ;;
             esac

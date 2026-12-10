@@ -593,6 +593,8 @@ function canonical(value: unknown): unknown {
 
 // The keys of the head check step, exactly: no if, continue-on-error, shell, timeout-minutes or working-directory.
 const HEAD_CHECK_KEYS = ['env', 'name', 'run'];
+// The status functions that run a step after a failed one: always(), failure(), cancelled() (also as !cancelled()).
+const STATUS_FUNCTION = /\b(?:always|failure|cancelled)\s*\(/i;
 
 /**
  * n) Fail closed on the race: the first step of every light job is exactly the head check (before any checkout, keys
@@ -616,6 +618,15 @@ export function headCheckProblems(file: string, workflow: Mapping): string[] {
     if (!same) problems.push(`n) job ${id} does not start with the head check`);
     if ('continue-on-error' in job) problems.push(`n) job ${id} continues on error`);
     if ('defaults' in job) problems.push(`n) job ${id} sets defaults`);
+    // no later step runs after the failed check: no status function that runs a step after a failure or a cancel
+    // (no light job has a cleanup step that would need one)
+    stepsOf(job)
+      .slice(1)
+      .forEach((step, index) => {
+        if (STATUS_FUNCTION.test(String(step.if ?? ''))) {
+          problems.push(`n) step ${index + 2} of job ${id} runs after a failure`);
+        }
+      });
   }
   return problems;
 }
@@ -793,6 +804,30 @@ describe('CI start rule', () => {
       });
     }
     expect(mutate((job) => (job.defaults = { run: { shell: 'true {0}' } }))).toEqual(['n) job test sets defaults']);
+    // a later step that runs after the failed check
+    for (const condition of [
+      'always()',
+      'failure()',
+      '!cancelled()',
+      '${{ always() }}',
+      'success() || failure()',
+      "ALWAYS() && github.event_name == 'workflow_dispatch'",
+      'cancelled ( )',
+    ]) {
+      expect({ condition, problems: mutate((_, steps) => (steps[3].if = condition)) }).toEqual({
+        condition,
+        problems: ['n) step 4 of job test runs after a failure'],
+      });
+    }
+    // a later step's ordinary condition stays allowed (none exists today)
+    expect(mutate((_, steps) => (steps[3].if = "github.event_name == 'push'"))).toEqual([]);
+    for (const [, job] of jobsOf(readWorkflow('wallet-api-ci.yml'))) {
+      expect(
+        stepsOf(job)
+          .slice(1)
+          .filter((step) => step.if !== undefined),
+      ).toEqual([]);
+    }
     const withDefaults = readWorkflow('wallet-api-ci.yml');
     withDefaults.defaults = { run: { shell: 'true {0}' } };
     expect(headCheckProblems('wallet-api-ci.yml', withDefaults)).toEqual(['n) the light workflow sets defaults']);
@@ -936,6 +971,12 @@ describe('CI start rule', () => {
     expect(prose).toContain('an organization member with a private membership shows as `CONTRIBUTOR`');
     expect(prose).toContain('`GET /repos/{repo}/collaborators/{login}/permission`');
     expect(prose).not.toMatch(/every job is skipped|the dispatch skips it/);
+    // CONTRIBUTOR comments are never called trusted; the write check is named, decided on `permission`
+    expect(contributing).not.toMatch(/\btrusted (?:A38 comments|author|Review)/);
+    expect(prose).toContain('The association alone proves no write access');
+    expect(prose).toContain('deciding on the `permission` field of the answer');
+    // no later step after the failed head check
+    expect(prose).toContain('No later step of a light job has `always()`, `failure()` or `cancelled()`');
     // the platform Apps: an explicit allowlist, no other bot
     expect(prose).toContain('`dfx-agent[bot]` or `dfx-agent-ci[bot]` with `user.type` `Bot`');
     expect(prose).toContain('any other bot is refused');
@@ -2004,7 +2045,18 @@ describeScript('CI start rule: the gate script', () => {
       { permission: 'admin', role_name: 'admin' },
       { permission: 'write' },
       { permission: 'admin' },
+      // a custom role based on write: decided on `permission`, whatever the role's name
+      { permission: 'write', role_name: 'deployer' },
     ];
+    // `role_name` alone decides nothing
+    for (const answer of [
+      { permission: 'read', role_name: 'maintain' },
+      { role_name: 'write' },
+      { permission: 'none' },
+    ]) {
+      const result = run({ permissions: { reviewer: answer } });
+      expect({ answer, dispatched: result.dispatched }).toEqual({ answer, dispatched: [] });
+    }
     for (const answer of accepted) {
       // a private organization member shows as CONTRIBUTOR
       const result = run({
@@ -2094,7 +2146,13 @@ describeScript('CI start rule: the gate script', () => {
   // Each mutation alone weakens the permission check; the case named with it then ends otherwise.
   const permissionMutations: [string, string, string, Case][] = [
     ['no permission check', 'admin|maintain|write) allowed=', '*) allowed=', refusals[16][1]],
-    ['triage accepted', 'admin|maintain|write)', 'admin|maintain|write|triage)', refusals[17][1]],
+    ['read accepted', 'admin|maintain|write)', 'admin|maintain|write|read)', refusals[17][1]],
+    [
+      'a decision on role_name',
+      `jq -r '.permission // ""'`,
+      `jq -r '.role_name // .permission // ""'`,
+      { permissions: { reviewer: { permission: 'write', role_name: 'deployer' } } },
+    ],
     ['lookup errors ignored', 'echo "${permission}" >&2', 'continue', { permissionError: 'HTTP 403' }],
     [
       'the association list without CONTRIBUTOR',

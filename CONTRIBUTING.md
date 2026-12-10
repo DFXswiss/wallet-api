@@ -174,8 +174,8 @@ runs from the default branch and never checks out or runs pull request code does
 works this way, within the CI start rule (section "CI start rule"): `a38-pr-event.yml` runs without permissions only
 for the release pull requests (into `staging` or `main`, its job only for `develop` -> `staging` and `staging` ->
 `main` from this repository, opened by `github-actions[bot]`), and `a38-guard.yml` follows its completion through
-`workflow_run`. An ordinary pull request has no signal run: it reaches the guard through trusted Review and local CI
-report comments (`issue_comment`), through the completion of its dispatched light run (`workflow_run` of
+`workflow_run`. An ordinary pull request has no signal run: it reaches the guard through Review and local CI report
+comments of the authors the section "CI start rule" lists (`issue_comment`), through the completion of its dispatched light run (`workflow_run` of
 `Wallet API CI`) and through the sweep at minutes 17 and 47. The guard finds the pull request by the run's head branch
 and head SHA.
 
@@ -317,7 +317,8 @@ checks out nothing and runs no code of the pull request. With `gh api` it reads 
 checks that the comment has a first-run title line naming a reviewer, that its JSON names the current head with zero
 defects (and, when it lists lanes, exactly `conformity-a` with `logic-a`), that the pull request is open, that its head
 branch is in this repository, and for a draft that it carries the label `ci` (any letter case). Then it checks the
-author's permission (`write`, `maintain` or `admin`; started by hand: of any author of such a comment): without it the
+author's permission, deciding on the `permission` field of the answer (`admin`, `maintain` or `write`; a custom role
+based on write shows `write` there, whatever its `role_name`; started by hand: of any author of such a comment): without it the
 gate logs a notice and stops; a lookup that fails otherwise than with "not found" fails the run. A comment of a platform
 App is accepted without that lookup. Then it dispatches
 every light workflow for the head branch:
@@ -333,7 +334,9 @@ skipped there, because a skipped required check counts as passed: the race fails
 runner, only in that race. The step has exactly the keys `name`, `env` and `run` (the comparison is in its script), so
 nothing can let it pass: no `if`, `continue-on-error` (also not as an expression), `shell`, `timeout-minutes` or
 `working-directory`; no light job has `continue-on-error`, and neither a light job nor the light workflow sets
-`defaults`, whose shell would replace the step's. GitHub runs `issue_comment` workflows only from the
+`defaults`, whose shell would replace the step's. No later step of a light job has `always()`, `failure()` or
+`cancelled()` (so also not `!cancelled()`) in its `if:`: after the failed check no step runs, and no light job has a
+cleanup step that would need to. GitHub runs `issue_comment` workflows only from the
 default branch (`develop`), so a change of the gate takes effect once it is merged into `develop`. The gate has no
 concurrency group: a comment run whose job is skipped must never replace or cancel a real gate run in a shared group,
 and two real runs for the same head only dispatch the light checks twice (the second cancels the first).
@@ -388,14 +391,16 @@ and two real runs for the same head only dispatch the light checks twice (the se
 
 ### Runs on comments are part of the review process
 
-Two workflows run a job for comments, and only for trusted A38 comments of the review process: the gate (above) for a
+Two workflows run a job for comments, and only for A38 comments of the review process: the gate (above) for a
 Review 1 comment with `"defects":0`, and the guard (`a38-guard.yml`) for a comment that carries the Review marker
 `<!-- A38-REVIEW:v1 -->` or the local CI report marker `<!-- DFX-LOCAL-CI:v1 -->`, in both cases only by `OWNER`,
 `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR` (a private organization member shows as `CONTRIBUTOR`) or by a platform App
-(`dfx-agent[bot]`, `dfx-agent-ci[bot]`, `user.type` `Bot`; no other bot), and only on a pull request. The gate dispatches only after it confirmed the author's write, maintain or admin permission; the guard judges
-the evidence itself. These runs build and test nothing and run no code of the pull
-request: the gate (about 10 s) checks the comment and starts the light checks, the guard (up to 4 minutes) reconciles
-the review and report state of the pull request. So a trusted local CI report or a Review comment posted before
+(`dfx-agent[bot]`, `dfx-agent-ci[bot]`, `user.type` `Bot`; no other bot), and only on a pull request. The association
+alone proves no write access (`CONTRIBUTOR` covers any earlier contributor too): the gate dispatches only after the
+API shows the author's `permission` as `admin`, `maintain` or `write` (a platform App without that lookup); the guard
+judges the evidence itself. These runs build and test nothing and run no code of the pull request: the gate (about
+10 s) checks the comment and starts the light checks, the guard (up to 4 minutes) reconciles the review and report
+state of the pull request. So a local CI report or a Review comment of such an author posted before
 Review 1 gives a guard run; that is part of the review, not CI. Every other comment (any other text, any other author,
 an issue) takes no runner.
 
@@ -411,7 +416,7 @@ no `ready_for_review` trigger: neither a label nor leaving draft starts CI. The 
 hold the colon, so the two never collide) with
 `cancel-in-progress: true`.
 
-Before Review 1 no CI runs on a pull request; only the review-process runs on trusted A38 comments above. What still
+Before Review 1 no CI runs on a pull request; only the review-process runs on the A38 comments above. What still
 runs then is no pull request run: the pushes to `develop`,
 `staging` and `main` (light checks, deploys, release automation; light checks about 1 minute, a deploy within 9
 minutes, the release automation within 8), the guard's sweep at minutes 17 and 47 (up to 45 minutes) and the status
@@ -471,18 +476,18 @@ runs of `wallet-api-ci.yml` run the light jobs, draft or not (no label needed); 
 
 ### Every workflow
 
-| Workflow                                                                  | On a pull request before Review 1                                           | Starts                                                                               |
-| ------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `wallet-api-ci.yml` (light)                                               | nothing                                                                     | gate or person (dispatch), push to `develop`/`staging`/`main`, release pull requests |
-| `ci-after-review-1.yml` (gate)                                            | job skipped for every comment but a Review 1 comment                        | issue comment, by hand                                                               |
-| `cancel-light-wallet-api-ci.yml`, `cancel-heavy-wallet-api-heavy.yml`     | no runner (job skipped)                                                     | push to other branches, closed pull request                                          |
-| `wallet-api-heavy.yml` (heavy)                                            | nothing                                                                     | by hand only                                                                         |
-| `a38-pr-event.yml`                                                        | nothing (release pull requests only)                                        | pull request into `staging`/`main`                                                   |
-| `a38-guard.yml`                                                           | job skipped but for a Review or local CI report comment of a trusted author | comments, dispatched light runs, release runs, sweep, by hand                        |
-| `release-source-branch.yml`, `release-pr-author.yml`                      | nothing (release pull requests only)                                        | pull request into `staging`/`main`                                                   |
-| `release-pr-status.yml`                                                   | job skipped for a signal that did not run                                   | signal completion, every 10 minutes, by hand                                         |
-| `auto-release-pr.yaml`, `ensure-branches.yml`                             | nothing                                                                     | push to `develop`/`staging`, `main`                                                  |
-| `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml` (deploy) | nothing                                                                     | push to their branch, by hand                                                        |
+| Workflow                                                                  | On a pull request before Review 1                                          | Starts                                                                               |
+| ------------------------------------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `wallet-api-ci.yml` (light)                                               | nothing                                                                    | gate or person (dispatch), push to `develop`/`staging`/`main`, release pull requests |
+| `ci-after-review-1.yml` (gate)                                            | job skipped for every comment but a Review 1 comment                       | issue comment, by hand                                                               |
+| `cancel-light-wallet-api-ci.yml`, `cancel-heavy-wallet-api-heavy.yml`     | no runner (job skipped)                                                    | push to other branches, closed pull request                                          |
+| `wallet-api-heavy.yml` (heavy)                                            | nothing                                                                    | by hand only                                                                         |
+| `a38-pr-event.yml`                                                        | nothing (release pull requests only)                                       | pull request into `staging`/`main`                                                   |
+| `a38-guard.yml`                                                           | job skipped but for a Review or local CI report comment of a listed author | comments, dispatched light runs, release runs, sweep, by hand                        |
+| `release-source-branch.yml`, `release-pr-author.yml`                      | nothing (release pull requests only)                                       | pull request into `staging`/`main`                                                   |
+| `release-pr-status.yml`                                                   | job skipped for a signal that did not run                                  | signal completion, every 10 minutes, by hand                                         |
+| `auto-release-pr.yaml`, `ensure-branches.yml`                             | nothing                                                                    | push to `develop`/`staging`, `main`                                                  |
+| `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml` (deploy) | nothing                                                                    | push to their branch, by hand                                                        |
 
 The guard consumes the comment markers `<!-- A38-REVIEW:v1 -->` (the Review comments) and `<!-- DFX-LOCAL-CI:v1 -->`
 (the local CI report) (docs/a38-guard.md of the pinned agent revision); a comment of another author than `OWNER`,
@@ -521,8 +526,9 @@ when:
 - a light job does not start with the step "Check the dispatched head" exactly as pinned (before any checkout, keys
   exactly `name`, `env` and `run`), a light job has `continue-on-error` in any form, or a light job or the light
   workflow sets `defaults`;
-- the gate's script dispatches without the write, maintain or admin permission of a Review 1 author, accepts
-  `triage`, or ignores a failed permission lookup;
+- the gate's script dispatches without the `permission` `admin`, `maintain` or `write` of a Review 1 author, decides
+  on `role_name` instead of `permission`, accepts `read`, or ignores a failed permission lookup;
+- a later step of a light job has `always()`, `failure()` or `cancelled()` in its `if:`;
 - a job outside the light workflow carries a required check name (Format, Lint, Build, Test, in any case), or a job of
   any workflow carries a required release status name (`Release source branch`, `Release PR from the bot`);
 - the trigger set of a workflow differs from its pin: every workflow's triggers are pinned completely (names, branches,
