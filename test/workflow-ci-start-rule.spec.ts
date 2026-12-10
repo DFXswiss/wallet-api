@@ -590,23 +590,31 @@ function canonical(value: unknown): unknown {
   );
 }
 
+// The keys of the head check step, exactly: no if, continue-on-error, shell, timeout-minutes or working-directory.
+const HEAD_CHECK_KEYS = ['env', 'name', 'run'];
+
 /**
- * n) Fail closed on the race: the first step of every light job is exactly the head check (before any checkout), and
- * neither the step nor the job may continue on error, so a dispatch whose head moved fails instead of ending skipped.
+ * n) Fail closed on the race: the first step of every light job is exactly the head check (before any checkout, keys
+ * exactly name, env and run, each exactly as pinned); no light job continues on error (in any form, also as an
+ * expression), and neither a light job nor the light workflow sets `defaults` (a default shell would replace the check's
+ * shell). So a dispatch whose head moved fails instead of ending skipped or passing.
  */
 export function headCheckProblems(file: string, workflow: Mapping): string[] {
+  if (!(file in LIGHT)) return [];
   const problems: string[] = [];
+  if ('defaults' in workflow) problems.push('n) the light workflow sets defaults');
   for (const [id, job] of jobsOf(workflow)) {
-    if (!(LIGHT[file] ?? []).includes(id)) continue;
+    if (!LIGHT[file].includes(id)) continue;
     const [first] = stepsOf(job);
     const same =
       isMapping(first) &&
-      sameList(Object.keys(first).sort(), ['if', 'name', 'run']) &&
+      sameList(Object.keys(first).sort(), HEAD_CHECK_KEYS) &&
       first.name === HEAD_CHECK_STEP.name &&
-      normalize(first.if) === normalize(HEAD_CHECK_STEP.if) &&
+      JSON.stringify(first.env) === JSON.stringify(HEAD_CHECK_STEP.env) &&
       first.run === HEAD_CHECK_STEP.run;
     if (!same) problems.push(`n) job ${id} does not start with the head check`);
-    if (job['continue-on-error'] !== undefined) problems.push(`n) job ${id} continues on error`);
+    if ('continue-on-error' in job) problems.push(`n) job ${id} continues on error`);
+    if ('defaults' in job) problems.push(`n) job ${id} sets defaults`);
   }
   return problems;
 }
@@ -754,14 +762,58 @@ describe('CI start rule', () => {
     const missing = ['n) job test does not start with the head check'];
     expect(mutate((_, steps) => steps.shift())).toEqual(missing);
     expect(mutate((_, steps) => steps.reverse())).toEqual(missing);
-    expect(
-      mutate((_, steps) => (steps[0].if = "github.event_name == 'workflow_dispatch' && inputs.head == github.sha")),
-    ).toEqual(missing);
     expect(mutate((_, steps) => (steps[0].run = 'echo moved\nexit 0\n'))).toEqual(missing);
-    expect(mutate((_, steps) => (steps[0]['continue-on-error'] = true))).toEqual(missing);
-    expect(mutate((job) => (job['continue-on-error'] = true))).toEqual(['n) job test continues on error']);
+    // every key that could let the step pass, also as an expression
+    for (const [key, value] of [
+      ['continue-on-error', true],
+      ['continue-on-error', '${{ true }}'],
+      ['continue-on-error', false],
+      ['shell', 'true {0}'],
+      ['timeout-minutes', 0],
+      ['working-directory', '/nonexistent'],
+      ['if', 'false'],
+      ['uses', 'actions/checkout@v4'],
+    ] as [string, unknown][]) {
+      expect({ key, value, problems: mutate((_, steps) => (steps[0][key] = value)) }).toEqual({
+        key,
+        value,
+        problems: missing,
+      });
+    }
+    // an env that makes the comparison always equal or never a dispatch
+    expect(mutate((_, steps) => ((steps[0].env as Mapping).DISPATCHED_HEAD = '${{ github.sha }}'))).toEqual(missing);
+    expect(mutate((_, steps) => ((steps[0].env as Mapping).EVENT = 'push'))).toEqual(missing);
+    expect(mutate((_, steps) => delete (steps[0].env as Mapping).SHA)).toEqual(missing);
+    // the job: continue-on-error in any form, defaults (a default shell)
+    for (const value of [true, false, '${{ true }}', "${{ github.event_name == 'workflow_dispatch' }}"]) {
+      expect({ value, problems: mutate((job) => (job['continue-on-error'] = value)) }).toEqual({
+        value,
+        problems: ['n) job test continues on error'],
+      });
+    }
+    expect(mutate((job) => (job.defaults = { run: { shell: 'true {0}' } }))).toEqual(['n) job test sets defaults']);
+    const withDefaults = readWorkflow('wallet-api-ci.yml');
+    withDefaults.defaults = { run: { shell: 'true {0}' } };
+    expect(headCheckProblems('wallet-api-ci.yml', withDefaults)).toEqual(['n) the light workflow sets defaults']);
     // the step never checks out: it is the first step and runs no action
     expect(HEAD_CHECK_STEP).not.toHaveProperty('uses');
+    expect(Object.keys(HEAD_CHECK_STEP).sort()).toEqual(HEAD_CHECK_KEYS);
+  });
+
+  it('n) the head check fails exactly a dispatch whose head moved (run by bash as on the runner)', () => {
+    const sha = 'a'.repeat(40);
+    const check = (env: Record<string, string>) =>
+      spawnSync('bash', ['-e', '-c', HEAD_CHECK_STEP.run], {
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH ?? '', ...env },
+      });
+    const moved = check({ EVENT: 'workflow_dispatch', DISPATCHED_HEAD: 'b'.repeat(40), SHA: sha });
+    expect(moved.status).toBe(1);
+    expect(moved.stdout).toContain("::error::The branch moved after the gate's check; post Review 1 for the new head.");
+    expect(check({ EVENT: 'workflow_dispatch', DISPATCHED_HEAD: '', SHA: sha }).status).toBe(1);
+    expect(check({ EVENT: 'workflow_dispatch', DISPATCHED_HEAD: sha, SHA: sha }).status).toBe(0);
+    for (const event of ['push', 'pull_request'])
+      expect(check({ EVENT: event, DISPATCHED_HEAD: '', SHA: sha }).status).toBe(0);
   });
 
   it('gives the gate no concurrency group', () => {
@@ -1415,8 +1467,17 @@ describe('CI start rule: what the conditions do', () => {
 
   it('runs the light jobs of every dispatch and fails them in the first step when the head moved', () => {
     // fail closed: the job runs (never skipped, a skipped required check counts as passed) and its first step fails
-    const fails = (inputs: Record<string, unknown>) =>
-      Boolean(evaluate(HEAD_CHECK_STEP.if, dispatchContext('feature', inputs, sha)));
+    // the step's env as GitHub fills it for an event, then its script run by bash as on the runner
+    const stepFails = (context: Record<string, unknown>) => {
+      const env = Object.fromEntries(
+        Object.entries(HEAD_CHECK_STEP.env).map(([key, value]) => [key, interpolate(value, context)]),
+      );
+      return (
+        spawnSync('bash', ['-e', '-c', HEAD_CHECK_STEP.run], { env: { PATH: process.env.PATH ?? '', ...env } })
+          .status !== 0
+      );
+    };
+    const fails = (inputs: Record<string, unknown>) => stepFails(dispatchContext('feature', inputs, sha));
     for (const inputs of [{ pr: '7', head: sha }, { pr: '7', head: 'b'.repeat(40) }, { pr: '7', head: '' }, {}]) {
       expect({ inputs, runs: evaluate(LIGHT_JOB_IF, dispatchContext('feature', inputs, sha)) }).toEqual({
         inputs,
@@ -1428,8 +1489,8 @@ describe('CI start rule: what the conditions do', () => {
     expect(fails({ pr: '7', head: '' })).toBe(true);
     expect(fails({})).toBe(true);
     // a push or a release pull request never fails there
-    expect(Boolean(evaluate(HEAD_CHECK_STEP.if, pushContext('develop')))).toBe(false);
-    expect(Boolean(evaluate(HEAD_CHECK_STEP.if, pullRequestContext({})))).toBe(false);
+    expect(stepFails(pushContext('develop'))).toBe(false);
+    expect(stepFails(pullRequestContext({}))).toBe(false);
   });
 
   it('runs the light jobs and signals of a pull request only for the release pull requests', () => {

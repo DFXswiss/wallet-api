@@ -4,7 +4,9 @@
 # gate ci-after-review-1.yml dispatches it once a Review 1 comment names the current head (workflow_dispatch with the
 # inputs pr and head). A commit pushed between the gate's check and the dispatch makes every job of the dispatched run
 # fail in its first step, before any checkout: a skipped required check would count as passed, so the race fails
-# closed (it costs a few seconds of a runner, only then). The only pull requests with a run of their own are
+# closed (it costs a few seconds of a runner, only then). That step has exactly the keys name, env and run, and no job
+# here continues on error or sets defaults (a shell or continue-on-error would let it pass). The only pull requests with
+# a run of their own are
 # the release pull requests of auto-release-pr.yaml (develop -> staging, staging -> main, head in this repository,
 # opened by github-actions[bot]), which get no review comments. Pushes to develop, staging and main run it as well.
 # Runs on GitHub-hosted runners only and reads no secret; the token is read-only. Keep every run under ten minutes.
@@ -56,10 +58,15 @@ jobs:
     steps:
       # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch.
       - name: Check the dispatched head
-        if: github.event_name == 'workflow_dispatch' && inputs.head != github.sha
+        env:
+          EVENT: ${{ github.event_name }}
+          DISPATCHED_HEAD: ${{ inputs.head }}
+          SHA: ${{ github.sha }}
         run: |
-          echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
-          exit 1
+          if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then
+            echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -79,10 +86,15 @@ jobs:
     steps:
       # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch.
       - name: Check the dispatched head
-        if: github.event_name == 'workflow_dispatch' && inputs.head != github.sha
+        env:
+          EVENT: ${{ github.event_name }}
+          DISPATCHED_HEAD: ${{ inputs.head }}
+          SHA: ${{ github.sha }}
         run: |
-          echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
-          exit 1
+          if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then
+            echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -102,10 +114,15 @@ jobs:
     steps:
       # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch.
       - name: Check the dispatched head
-        if: github.event_name == 'workflow_dispatch' && inputs.head != github.sha
+        env:
+          EVENT: ${{ github.event_name }}
+          DISPATCHED_HEAD: ${{ inputs.head }}
+          SHA: ${{ github.sha }}
         run: |
-          echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
-          exit 1
+          if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then
+            echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -129,10 +146,15 @@ jobs:
     steps:
       # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch.
       - name: Check the dispatched head
-        if: github.event_name == 'workflow_dispatch' && inputs.head != github.sha
+        env:
+          EVENT: ${{ github.event_name }}
+          DISPATCHED_HEAD: ${{ inputs.head }}
+          SHA: ${{ github.sha }}
         run: |
-          echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
-          exit 1
+          if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then
+            echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

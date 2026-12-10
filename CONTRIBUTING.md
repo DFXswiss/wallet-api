@@ -325,7 +325,10 @@ Every light job of a dispatched run starts with the step "Check the dispatched h
 is no longer the head of the branch (`inputs.head != github.sha`, a commit pushed between the gate's check and the
 dispatch), it fails with "The branch moved after the gate's check; post Review 1 for the new head." The job never ends
 skipped there, because a skipped required check counts as passed: the race fails closed. It costs a few seconds of a
-runner, only in that race. GitHub runs `issue_comment` workflows only from the
+runner, only in that race. The step has exactly the keys `name`, `env` and `run` (the comparison is in its script), so
+nothing can let it pass: no `if`, `continue-on-error` (also not as an expression), `shell`, `timeout-minutes` or
+`working-directory`; no light job has `continue-on-error`, and neither a light job nor the light workflow sets
+`defaults`, whose shell would replace the step's. GitHub runs `issue_comment` workflows only from the
 default branch (`develop`), so a change of the gate takes effect once it is merged into `develop`. The gate has no
 concurrency group: a comment run whose job is skipped must never replace or cancel a real gate run in a shared group,
 and two real runs for the same head only dispatch the light checks twice (the second cancels the first).
@@ -510,8 +513,9 @@ when:
   pull request of a branch, of a release and of a fork), lacks `cancel-in-progress: true`, has a permission, or a job
   that is not skipped; or a light or heavy workflow has no canceller;
 - the gate has a concurrency group;
-- a light job does not start with the step "Check the dispatched head" exactly as pinned (before any checkout), or the
-  step or the job continues on error;
+- a light job does not start with the step "Check the dispatched head" exactly as pinned (before any checkout, keys
+  exactly `name`, `env` and `run`), a light job has `continue-on-error` in any form, or a light job or the light
+  workflow sets `defaults`;
 - the gate's script dispatches without the write, maintain or admin permission of a Review 1 author, accepts
   `triage`, or ignores a failed permission lookup;
 - a job outside the light workflow carries a required check name (Format, Lint, Build, Test, in any case), or a job of

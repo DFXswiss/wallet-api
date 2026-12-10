@@ -38,10 +38,20 @@ export const LIGHT_JOB_IF =
  * The first step of every light job: a dispatch whose head is no longer the head of the branch fails here, before any
  * checkout (fail closed: a skipped required check would count as passed).
  */
+// Its keys are exactly name, env and run: no if, continue-on-error, shell, timeout-minutes or working-directory, any of
+// which could let it pass.
 export const HEAD_CHECK_STEP = {
   name: 'Check the dispatched head',
-  if: "github.event_name == 'workflow_dispatch' && inputs.head != github.sha",
-  run: 'echo "::error::The branch moved after the gate\'s check; post Review 1 for the new head."\n' + 'exit 1\n',
+  env: {
+    EVENT: '${{ github.event_name }}',
+    DISPATCHED_HEAD: '${{ inputs.head }}',
+    SHA: '${{ github.sha }}',
+  },
+  run:
+    'if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then\n' +
+    '  echo "::error::The branch moved after the gate\'s check; post Review 1 for the new head."\n' +
+    '  exit 1\n' +
+    'fi\n',
 };
 
 /** The job of ci-after-review-1.yml: a person's dispatch, or a Review 1 comment on a pull request by a trusted author. */
