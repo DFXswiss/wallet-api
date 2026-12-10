@@ -61,8 +61,8 @@ export const PR_TYPES = ['opened', 'synchronize', 'reopened', 'labeled'];
 // The gate of every job of a light pull request workflow. A `labeled` event re-runs the light checks of a pull request
 // that is not a draft or carries `ci` and never skips them there: GitHub's required checks read only the newest check
 // suite of a workflow, and a skipped job reports success, so a skipped newer run would hide a red one. A skipped run
-// arises only on a draft without `ci`, which cannot be merged; a guard that accepts only `success` never reads it as
-// green.
+// arises only on a draft without `ci`; a draft marked Ready by hand keeps it as its newest light run until `ci` or a
+// push starts a real one, and it is not merged before (CONTRIBUTING.md, "CI start rule").
 export const GATE =
   "github.event_name != 'pull_request' || !github.event.pull_request.draft || " +
   "contains(github.event.pull_request.labels.*.name, 'ci')";

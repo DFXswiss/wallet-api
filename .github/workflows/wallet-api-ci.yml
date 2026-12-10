@@ -25,7 +25,8 @@ permissions:
 concurrency:
   # One group per pull request (or pushed ref): a newer commit cancels the run of the older one at once.
   # A `labeled` event re-runs the light checks of a pull request that is not a draft or carries `ci`; it never skips
-  # them there, so no skipped run can hide a red one on a pull request that can be merged.
+  # them there, so a labeled event never makes a skipped run hide a red one. A skipped run arises only on a draft
+  # without `ci`; one marked Ready by hand keeps it until `ci` or a push starts a real run (CONTRIBUTING.md).
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 

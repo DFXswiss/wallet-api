@@ -273,15 +273,27 @@ compares label names without case, so `CI` is the label `ci` as well.
 Every `labeled` event, whatever the label, re-runs the light checks of a pull request that is not a draft or carries
 `ci`; it never skips them there. This matters because GitHub's required checks read only the newest check suite of a
 workflow on a commit, and a job skipped by its `if:` reports success: a skipped newer run would hide a red one. A
-skipped run arises only on a draft without `ci`, which cannot be merged.
+skipped run arises only on a draft without `ci`. It stays the newest light run of that head when the pull request
+leaves draft by hand (below), so it can be the deciding check of a pull request that is about to be merged; GitHub then
+counts it as passing.
 
 `ready_for_review` is no trigger of the light checks. The A38 guard sets Ready with its own token; a light run started
 by that event made the guard's next pass see the newest required run queued or in progress and put the pull request
 back into draft (no write hold for Triage or fork authors), then set Ready again once it was green, without end. So
-leaving draft starts nothing: a draft gets its light checks from the label `ci`, and the guard's Ready stays. A person
-who marks a draft without `ci` ready for review gets no run: the newest run of the head is still the skipped draft run,
-which the guard never accepts (it accepts only `success`), so the pull request returns to draft until `ci` is set or a
-commit is pushed.
+leaving draft starts nothing: a draft gets its light checks from the label `ci`, and the guard's Ready stays.
+
+A person who marks a draft without `ci` ready for review gets no run: the newest light run of the head is still the
+skipped draft run. What happens next depends on the A38 guard's write hold:
+
+- When the author has no write access (Triage or a fork) and no write collaborator marked it Ready, the guard accepts
+  only `success`, so it returns the pull request to draft until `ci` is set or a commit is pushed.
+- When the author has write access, or a write collaborator marked the pull request Ready, the guard holds Ready even
+  on checks that are not green; only a conflict or a review problem sends it back. The pull request then stays Ready on
+  the skipped run, which GitHub counts as passing.
+
+Before such a pull request is merged, someone sets the label `ci` (or pushes a commit while it is not a draft), so that
+the head gets a real light run that ends in `success`. A pull request held Ready whose newest light checks are skipped
+is not merged.
 
 Heavy suites (`.github/workflows/wallet-api-heavy.yml`, `workflow_dispatch` only): Architecture, Sync tests and Spark
 tests, each with a Postgres service. Start them for a branch with
@@ -299,11 +311,15 @@ Release pull requests are opened as drafts by `auto-release-pr.yaml` as `github-
 approved, the light jobs run when the release pull request is not a draft or carries `ci`; otherwise they are skipped.
 While they are skipped, the light checks of the head come from the push run of the head branch (`develop` or
 `staging`), whose head is the same commit. A release pull request that is still a draft gets its real run from the label
-`ci` or from a new push to its head branch, never from ready for review, which starts nothing. That run is the newest
-suite of the head, so the release pull request is merged only once it is green.
+`ci` or from a new push to its head branch, never from ready for review, which starts nothing. A release pull request
+gets the label `ci` instead of being marked ready for review to start its checks: marked ready without `ci`, it would
+keep the skipped draft run as its newest light check. The run that `ci` starts is the newest suite of the head, so the
+release pull request is merged only once it is green.
 
 A light check that is skipped on a draft without `ci` is the expected skip of this rule. It is no evidence that the
-check passed: GitHub reports a skipped job as success, but no reviewer, agent or guard reads it as green.
+check passed, although GitHub reports a skipped job as success and counts it as passing for a required check. Read
+it never as green; a pull request whose newest light checks are skipped gets the label `ci` (or a new commit while it
+is not a draft) and a real `success` run before it is merged.
 
 On a pull request into `develop` the A38 guard needs green light checks. The order is: Review 1, then the label `ci`,
 then the light checks, then the guard, which sets Ready; Ready starts no run and stays.
@@ -371,7 +387,9 @@ An AI agent merges a pull request into `develop` itself once every condition of 
 head of that pull request:
 
 - every required check is green on that head (the checks of `wallet-api-ci.yml` listed above); a failed, cancelled,
-  skipped, or missing check is not green;
+  skipped, or missing check is not green. A pull request held Ready by the guard's write hold (section "CI start rule")
+  may still have the skipped draft run as its newest light checks; it gets the label `ci` (or a new commit) and a real
+  `success` run first;
 - the comments of both reviews ([REVIEW.md](REVIEW.md), A38) name exactly that head and report no finding;
 - the A38 report or its waiver covers that head where the guard requires one;
 - the A38 guard has taken the pull request out of draft;
@@ -385,7 +403,7 @@ excludes `staging`), so no review comments are written for it and the guard does
 conditions on its final head are:
 
 - it was opened by the release automation, and its head is `develop` of this repository;
-- every required check is green on that head;
+- every required check is green on that head, from a real run (a skipped light check is not green);
 - GitHub reports no conflict with the base;
 - the branch rule of `staging` is satisfied, a required approval included: while a rule requires one, the agent merges
   only after a person has given it.
@@ -393,7 +411,8 @@ conditions on its final head are:
 Before that, the agent sets the label `ci` on the draft release pull request, which starts its light checks (section
 "CI start rule"; a run held for approval needs a person's approval first). Once these light checks are green on the
 head and the conditions above are met, the agent marks the pull request ready for review, which starts no run, and
-merges it.
+merges it. It never marks a release pull request ready for review to get its checks: without `ci` it would stay on
+the skipped draft run.
 
 For both, it merges with one explicit merge of exactly that head, never with auto-merge, and then checks that the pull request is
 merged and its merge commit is on the base. A release pull request is merged with a merge commit, never squashed or
