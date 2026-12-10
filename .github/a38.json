@@ -196,12 +196,12 @@
     {
       "workflow": ".github/workflows/cancel-light-wallet-api-ci.yml",
       "job": "cancel",
-      "reason": "Canceller of the CI start rule: its run joins the light checks' concurrency group of a pushed branch and cancels the older run; its job is always skipped. It is not an author test."
+      "reason": "Canceller of the CI start rule: on a push to a branch other than develop, staging and main, and on a closed pull request, its run joins the light checks' concurrency group of that branch (or of the pull request's number) and cancels the older run; its job is always skipped and takes no runner. It is not an author test."
     },
     {
       "workflow": ".github/workflows/cancel-heavy-wallet-api-heavy.yml",
       "job": "cancel",
-      "reason": "Canceller of the CI start rule: its run joins the heavy suites' concurrency group of a pushed branch and cancels the older run; its job is always skipped. It is not an author test."
+      "reason": "Canceller of the CI start rule: on a push to any branch, and on a closed pull request, its run joins the heavy suites' concurrency group of that branch and cancels the older run started by hand; its job is always skipped and takes no runner. It is not an author test."
     }
   ]
 }

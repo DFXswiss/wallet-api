@@ -57,7 +57,10 @@ permissions:
 
 # Workflow-level concurrency, so waiting runs collapse before any job is created: one group per pull request, whatever
 # started the run; one run works and at most one waits, and GitHub replaces the waiting run by the newest one. A
-# completed run of a fork's pull request names no number; its head repository and branch key the group. A run with
+# completed run names in workflow_run.pull_requests the open pull requests of this repository whose head branch is its
+# head branch, whatever its event, so a dispatched light run of an open pull request joins that pull request's group.
+# Only a run that names none (a fork's pull request, or no open pull request) is keyed by its head repository and
+# branch, as a fallback. A run with
 # nothing to do gets a group of its own and its job is skipped (a skipped job takes no runner): the guard's own marker
 # comments, a cancelled or skipped CI run, a CI run of a push to the default branch that names no pull request, and the
 # runs the CI start rule sets aside (above).

@@ -1644,6 +1644,19 @@ describe('CI start rule', () => {
         light: true,
       });
     }
+    // the reasons state the CI start rule as it is: the cancellers also run on a closed pull request, and no reason
+    // names a start by label or on every pull request
+    for (const entry of a38.exclusions as Mapping[]) {
+      const reason = String(entry.reason);
+      expect({
+        job: `${String(entry.workflow)}#${String(entry.job)}`,
+        old: /label|every pull request/i.test(reason),
+      }).toEqual({
+        job: `${String(entry.workflow)}#${String(entry.job)}`,
+        old: false,
+      });
+      if (String(entry.workflow).includes('/cancel-')) expect(reason).toContain('on a closed pull request');
+    }
     // every job of every workflow is classified exactly once by the A38 manifest (docs/a38-guard.md)
     const classified = [...(a38.jobs as Mapping[]), ...(a38.exclusions as Mapping[])]
       .map((entry) => `${String(entry.workflow)}#${String(entry.job)}`)
@@ -1719,7 +1732,8 @@ describe('CI start rule', () => {
       'd) concurrency lacks cancel-in-progress: true',
       `d) concurrency group is not exactly ${LIGHT_GROUP}`,
     ]);
-    // the group of the earlier rule, per pull request: a dispatched run has no pull request number
+    // the group of the earlier rule, per pull request: the event of a dispatched run has no `pull_request`, so that
+    // group would hold no number and split a branch's dispatch runs from its cancellers
     const perPr = lightWorkflow();
     (perPr.concurrency as Mapping).group = PR_GROUP;
     expect(startRuleProblems('wallet-api-ci.yml', perPr)).toEqual([
@@ -2383,6 +2397,16 @@ describe('CI start rule: what the conditions do', () => {
       expect({ comment, runs: runs(commentContext(comment)) }).toEqual({ comment, runs: false });
       expect(group(commentContext(comment))).toBe('a38-pr-guard-idle-99');
     }
+    // the group of a completed run: GitHub names the open same-repo pull requests of its head branch in
+    // workflow_run.pull_requests whatever the event, so a dispatched light run of an open pull request joins that pull
+    // request's group; only a run that names none falls back to its head repository and branch
+    expect(group(workflowRunContext({ event: 'workflow_dispatch', conclusion: 'success', pr: 5 }))).toBe(
+      `a38-pr-guard-pr-${REPO}-5`,
+    );
+    expect(group(commentContext({ body: reviewOneBody(sha) }))).toBe(`a38-pr-guard-pr-${REPO}-12`);
+    expect(group(workflowRunContext({ event: 'workflow_dispatch', conclusion: 'success' }))).toBe(
+      `a38-pr-guard-pr-${REPO}-${REPO}:feature`,
+    );
     // a dispatched light run, also a failed one (the race: its first step failed, one guard job follows)
     for (const conclusion of ['success', 'failure'])
       expect(runs(workflowRunContext({ event: 'workflow_dispatch', conclusion }))).toBe(true);
