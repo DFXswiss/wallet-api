@@ -8,7 +8,9 @@
 # - the pull request is open, its head branch is in this repository (a fork's branch cannot be dispatched), and a draft
 #   carries the label `ci` (any letter case).
 # Then it dispatches every light workflow for the head branch with the inputs pr and head; a light job runs only while
-# that head is still the head of the branch. Every other comment skips the job, which takes no runner.
+# that head is still the head of the branch. The job condition already requires the marker, a first-run title, the
+# text `"defects":0` and a trusted author; every other comment skips the job, which takes no runner. Such a run is part
+# of the review process: it builds and tests nothing.
 # A person may start it by hand for a pull request (workflow_dispatch with pr): it then looks for such a comment among
 # the comments of the pull request. On a draft the label `ci` comes first, then the Review 1 comment; in the reverse
 # order nothing starts until a person starts this workflow by hand or the Review 1 comment is posted again
@@ -38,7 +40,7 @@ permissions:
 jobs:
   gate:
     name: Start light checks after Review 1
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '<!-- A38-REVIEW:v1 -->') && (contains(github.event.comment.body, 'First review with ') || contains(github.event.comment.body, 'Erster Review mit ')) && (github.event.comment.author_association == 'OWNER' || github.event.comment.author_association == 'MEMBER' || github.event.comment.author_association == 'COLLABORATOR'))
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '<!-- A38-REVIEW:v1 -->') && (contains(github.event.comment.body, 'First review with ') || contains(github.event.comment.body, 'Erster Review mit ')) && contains(github.event.comment.body, '"defects":0') && (github.event.comment.author_association == 'OWNER' || github.event.comment.author_association == 'MEMBER' || github.event.comment.author_association == 'COLLABORATOR'))
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:

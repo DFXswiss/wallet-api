@@ -264,7 +264,7 @@ full").
 
 ## CI start rule
 
-The owner's rule of 2026-12-10, binding for every workflow of this repository: **No CI before Review 1.**
+The owner's rule, binding for every workflow of this repository: **No CI before Review 1.**
 
 1. On a pull request no run that takes a runner starts before a Review 1 comment for its current head exists: no light
    check, no control or signal workflow (`a38 pr event`, `dfx pr guard`, `Release source branch`, `Release PR author`,
@@ -295,9 +295,9 @@ runs is none.
 ### The gate
 
 `.github/workflows/ci-after-review-1.yml` ("ci after review 1") runs on every new issue comment, but its only job runs
-only for a comment on a pull request that holds `<!-- A38-REVIEW:v1 -->` and `First review with ` or
-`Erster Review mit ` (any reviewer) and whose author is `OWNER`, `MEMBER` or `COLLABORATOR`; for every other comment the
-job is skipped and takes no runner. It checks out nothing and runs no code of the pull request. With `gh api` it reads
+only for a comment on a pull request that holds `<!-- A38-REVIEW:v1 -->`, `First review with ` or
+`Erster Review mit ` (any reviewer) and the text `"defects":0` (the compact JSON A38 writes), and whose author is
+`OWNER`, `MEMBER` or `COLLABORATOR`; for every other comment the job is skipped and takes no runner. It checks out nothing and runs no code of the pull request. With `gh api` it reads
 the pull request and the comment and checks that the comment has a first-run title line naming a reviewer, that its
 JSON names the current head with zero defects (and, when it lists lanes, exactly `conformity-a` with `logic-a`), that
 the pull request is open, that its head branch is in this repository, and for a draft that it carries the label `ci`
@@ -334,9 +334,18 @@ default branch (`main`), so a change of the gate takes effect once it is release
   logs a notice; the old workflow runs its jobs on every `workflow_dispatch`, without the head check. A workflow at the
   head without `workflow_dispatch`, or no such file there, is skipped with a notice. Any other error fails the gate's
   run.
+- Required checks on old branches: the light workflow of a branch created before this rule (its `workflow_dispatch`
+  has no inputs, and every job runs on any event but `pull_request`) runs all four required checks, Format, Lint, Build
+  and Test, on the gate's dispatch without inputs; none is skipped. Its `pull_request` trigger starts nothing any more:
+  GitHub reads a pull request's workflows from its merge commit, which carries the current light workflow (only
+  `staging` and `main`). What such a branch lacks is the head check of the dispatch and the cancellers (a newer commit
+  does not cancel the older run). Only if the light workflow at its head has no `workflow_dispatch` at all, or a branch
+  removed the file, would the required checks never arrive: the gate skips it with a notice. The remedy for every old
+  branch is to merge `develop` into it (it then carries the current workflows) and post the Review 1 comment for the new
+  head.
 
-- A person can start the light checks of a branch directly (for example for a fork's branch pushed to this repository,
-  or for this repository's own pull request that brings the gate, before it is on `main`):
+- A person can start the light checks of a branch of this repository directly (for example for this repository's own
+  pull request that brings the gate, before it is on `main`):
 
   ```sh
   gh workflow run wallet-api-ci.yml --ref <branch> -f pr=<number> -f head=$(git rev-parse origin/<branch>)
@@ -345,22 +354,36 @@ default branch (`main`), so a change of the gate takes effect once it is release
   With a `head` that is not the branch's head every job is skipped.
 
 - Pull requests from forks: a fork's branch cannot be dispatched in this repository, so the gate dispatches nothing for
-  them (its log says so). A person starts their CI, for example by pushing the reviewed head to a branch of this
-  repository and dispatching the light checks for it with the command above. A fork pull request into `develop` has no
-  run of its own.
+  them (its log says so), and a fork pull request into `develop` has no run of its own. Never push a fork's head to a
+  branch of this repository and dispatch it: its workflows and scripts would run with this repository's token and
+  secrets. Instead, a person with write access takes the change into a branch of this repository by a new commit, only
+  after a review confirmed that no `.github/` change and no workflow or script change of the fork is taken over
+  unreviewed; that branch's own pull request then follows this rule.
+
+### Runs on comments are part of the review process
+
+Two workflows run a job for comments, and only for trusted A38 comments of the review process: the gate (above) for a
+Review 1 comment with `"defects":0`, and the guard (`a38-guard.yml`) for a comment that carries the Review marker
+`<!-- A38-REVIEW:v1 -->` or the local CI report marker `<!-- DFX-LOCAL-CI:v1 -->`, in both cases only by `OWNER`,
+`MEMBER` or `COLLABORATOR` and only on a pull request. These runs build and test nothing and run no code of the pull
+request: the gate (about 10 s) checks the comment and starts the light checks, the guard (up to 4 minutes) reconciles
+the review and report state of the pull request. So a trusted local CI report or a Review comment posted before
+Review 1 gives a guard run; that is part of the review, not CI. Every other comment (any other text, any other author,
+an issue) takes no runner.
 
 ### What runs when
 
 Light checks (`.github/workflows/wallet-api-ci.yml`): Format, Lint, Build and Test, the required checks. They need no
 service, database, browser or Docker build and take well under a minute each (Format 27 s, Lint 32 s, Build 24 s, Test
-53 s on average over the runs of 2026-12-10). They start on `workflow_dispatch` (by the gate or a person, inputs `pr`
+53 s on average). They start on `workflow_dispatch` (by the gate or a person, inputs `pr`
 and `head`), on a push to `develop`, `staging` or `main`, and on `pull_request` into `staging` or `main` with the types
 `opened`, `synchronize` and `reopened`, where every job runs only for a release pull request. There is no `labeled` and
 no `ready_for_review` trigger: neither a label nor leaving draft starts CI. The concurrency group is
 `light-wallet-api-ci-<branch>` (a release pull request: `light-wallet-api-ci-release-pr-<number>`) with
 `cancel-in-progress: true`.
 
-Before Review 1 nothing runs on a pull request. What still runs then is no pull request run: the pushes to `develop`,
+Before Review 1 no CI runs on a pull request; only the review-process runs on trusted A38 comments above. What still
+runs then is no pull request run: the pushes to `develop`,
 `staging` and `main` (light checks, deploys, release automation; light checks about 1 minute, a deploy within 9
 minutes, the release automation within 8), the guard's sweep at minutes 17 and 47 (up to 45 minutes) and the status
 sweep every 10 minutes (up to 3 minutes). A push to any other branch starts the two cancellers, whose jobs are skipped
@@ -377,6 +400,15 @@ required check. It arises on a pull request into `staging` or `main` that is no 
 dispatched run whose `head` is no longer the head of the branch (the commit that moved the branch then shows skipped
 light checks until the gate dispatches a real run for it after its own Review 1). A pull request whose newest light
 checks are skipped gets a real `success` run before it is merged; the A38 guard requires `success` as well.
+
+A pull request into `staging` or `main` that is no release pull request cannot pass on skipped runs. Its light checks
+and its signal jobs are skipped, but the branch rules of `staging` and `main` require the commit statuses
+`Release source branch` and `Release PR from the bot`, which only `release-pr-status.yml` posts. No job of any workflow
+carries one of those two names (the signal jobs are `Release source branch signal` and `Release PR author signal`, the
+status job `Post release pull request statuses`; the test refuses a job with such a name), so no skipped check run can
+stand in for them: GitHub matches a required check by its name, and until the sweep (at most 10 minutes, plus up to 6
+minutes of waiting and running) posts the failing status, the required status is missing and blocks the merge as well.
+There is no window in which such a pull request passes.
 
 On a pull request into `develop` the order is: Review 1 (with the label `ci` set before it on a draft), the gate, the
 light checks, then the guard, which runs on the completion of the dispatched light run and sets Ready; Ready starts no
@@ -449,7 +481,12 @@ when:
 - a canceller does not run only on pushes outside `develop`, `staging` and `main`, has another group than its workflow
   for the branch (the test evaluates both groups for several branch names), lacks `cancel-in-progress: true`, has a
   permission, or a job that is not skipped; or a light or heavy workflow has no canceller;
-- a job outside the light workflow carries a required check name (Format, Lint, Build, Test, in any case);
+- a job outside the light workflow carries a required check name (Format, Lint, Build, Test, in any case), or a job of
+  any workflow carries a required release status name (`Release source branch`, `Release PR from the bot`);
+- the trigger set of a workflow differs from its pin: every workflow's triggers are pinned completely (names, branches,
+  types, inputs, schedules, the workflows a `workflow_run` follows), so any other trigger (`status`, `check_suite`,
+  `check_run`, `merge_group`, `repository_dispatch`, `pull_request_target`, ...), push branch or followed workflow
+  fails, and so does a workflow without a pin;
 - the gate starts any workflow but the light ones, or with other lines than its two pinned ones (the dispatch with `pr`
   and `head`, and the dispatch without inputs for a light workflow at the head that declares none);
 - this section no longer states the order for a draft (label `ci` first, then the Review 1 comment) word for word, or

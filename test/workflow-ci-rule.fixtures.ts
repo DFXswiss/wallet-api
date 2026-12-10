@@ -1,4 +1,4 @@
-// The conditions of the CI start rule "No CI before Review 1" (CONTRIBUTING.md, owner rule of 2026-12-10) and a small
+// The conditions of the CI start rule "No CI before Review 1" (CONTRIBUTING.md, owner rule) and a small
 // evaluator of GitHub Actions expressions, so the tests can check what a condition does for an event, not only how it
 // is written. Used by test/workflow-ci-start-rule.spec.ts and test/workflow-runners.spec.ts.
 
@@ -11,6 +11,10 @@ export const REPORT_MARKER = '<!-- DFX-LOCAL-CI:v1 -->';
 // platform, `First review with <model>` from a local review run; every Review 1 comment the A38 guard counts.
 export const FIRST_REVIEW_TITLES = ['First review with ', 'Erster Review mit '];
 export const FIRST_RUN_LANES = ['conformity-a', 'logic-a'];
+// The zero-defects field as A38 writes it in its compact JSON.
+export const ZERO_DEFECTS = '"defects":0';
+// The commit statuses the branch rules of staging and main require; release-pr-status.yml posts them.
+export const RELEASE_STATUS_NAMES = ['Release source branch', 'Release PR from the bot'];
 
 const trustedAuthor = TRUSTED_ASSOCIATIONS.map((a) => `github.event.comment.author_association == '${a}'`).join(' || ');
 
@@ -33,6 +37,7 @@ export const GATE_JOB_IF =
   "github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && " +
   `github.event.issue.pull_request && contains(github.event.comment.body, '${REVIEW_MARKER}') && ` +
   `(${FIRST_REVIEW_TITLES.map((t) => `contains(github.event.comment.body, '${t}')`).join(' || ')}) && ` +
+  `contains(github.event.comment.body, '${ZERO_DEFECTS}') && ` +
   `(${trustedAuthor}))`;
 
 // The A38 guard: the idle runs of the template of DFXswiss/agent, then the runs the CI start rule sets aside.

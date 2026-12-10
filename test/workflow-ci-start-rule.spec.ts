@@ -19,6 +19,7 @@ import {
   pullRequestContext,
   pushContext,
   RELEASE_PR_IF,
+  RELEASE_STATUS_NAMES,
   REPO,
   REQUIRED_CHECK_NAMES,
   reviewOneBody,
@@ -28,7 +29,7 @@ import {
   workflowRunContext,
 } from './workflow-ci-rule.fixtures';
 
-// The CI start rule of CONTRIBUTING.md (owner rule of 2026-12-10, "No CI before Review 1"):
+// The CI start rule of CONTRIBUTING.md (owner rule "No CI before Review 1"):
 // 1. on a pull request no run that takes a runner starts before a Review 1 comment names its current head; the label
 //    `ci` does not lift this, and a new commit voids it until a Review 1 comment names the new head;
 // 2. the gate ci-after-review-1.yml then dispatches only the light checks (a draft also needs the label `ci`);
@@ -553,9 +554,103 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
       if (required.includes(name.toLowerCase())) problems.push(`l) job ${id} carries the required check name ${name}`);
     }
   }
+  // no job of any workflow carries the name of a required release status: a skipped job of that name would stand in for
+  // the status that release-pr-status.yml posts (failing) on a pull request into staging or main that is no release
+  const statuses = RELEASE_STATUS_NAMES.map((name) => name.toLowerCase());
+  for (const [id, job] of jobs) {
+    const name = String(job.name ?? id);
+    if (statuses.includes(name.toLowerCase())) problems.push(`l) job ${id} carries the required status name ${name}`);
+  }
 
   return problems;
 }
+
+/** A trigger configuration with sorted keys and without the `description` of its inputs (text, not behaviour). */
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (!isMapping(value)) return value ?? null;
+  return Object.fromEntries(
+    Object.keys(value)
+      .filter((key) => key !== 'description')
+      .sort()
+      .map((key) => [key, canonical(value[key])]),
+  );
+}
+
+/**
+ * m) The complete trigger set of every workflow is pinned: trigger names, branches, types, inputs (without their
+ * descriptions), schedules and the workflows a workflow_run follows. Any other trigger (status, check_suite, check_run,
+ * merge_group, repository_dispatch, pull_request_target, ...), any other branch and any other followed workflow fails.
+ */
+export function triggerProblems(file: string, workflow: Mapping): string[] {
+  const pin = TRIGGER_PINS[file];
+  if (pin === undefined) return [`m) ${file} has no pinned trigger set`];
+  const triggers = triggersOf(workflow);
+  const problems: string[] = [];
+  for (const name of Object.keys(triggers)) {
+    if (!(name in pin)) problems.push(`m) ${name} is no pinned trigger of ${file}`);
+  }
+  for (const name of Object.keys(pin)) {
+    if (!(name in triggers)) problems.push(`m) ${file} lacks its pinned trigger ${name}`);
+    else if (JSON.stringify(canonical(triggers[name])) !== JSON.stringify(canonical(pin[name]))) {
+      problems.push(`m) trigger ${name} of ${file} differs from its pin`);
+    }
+  }
+  return problems;
+}
+
+const PR_BASES = { branches: ['staging', 'main'] };
+const LONG_LIVED = ['develop', 'staging', 'main'];
+// The complete trigger set of every workflow of this repository.
+export const TRIGGER_PINS: Record<string, Mapping> = {
+  'wallet-api-ci.yml': {
+    pull_request: { ...PR_BASES, types: ['opened', 'synchronize', 'reopened'] },
+    push: { branches: LONG_LIVED },
+    workflow_dispatch: {
+      inputs: { pr: { required: true, type: 'string' }, head: { required: true, type: 'string' } },
+    },
+  },
+  'ci-after-review-1.yml': {
+    issue_comment: { types: ['created'] },
+    workflow_dispatch: { inputs: { pr: { required: true, type: 'string' } } },
+  },
+  'cancel-light-wallet-api-ci.yml': { push: { 'branches-ignore': LONG_LIVED } },
+  'cancel-heavy-wallet-api-heavy.yml': { push: { 'branches-ignore': LONG_LIVED } },
+  'wallet-api-heavy.yml': { workflow_dispatch: null },
+  'a38-pr-event.yml': {
+    pull_request: { ...PR_BASES, types: ['opened', 'reopened', 'synchronize', 'edited', 'ready_for_review'] },
+  },
+  'a38-guard.yml': {
+    issue_comment: { types: ['created', 'edited', 'deleted'] },
+    schedule: [{ cron: '17,47 * * * *' }],
+    workflow_dispatch: {
+      inputs: {
+        pr: { required: false, type: 'string' },
+        all_open: { required: false, type: 'boolean', default: false },
+      },
+    },
+    workflow_run: { workflows: ['a38 pr event', 'Wallet API CI'], types: ['completed'] },
+  },
+  'release-source-branch.yml': {
+    pull_request: {
+      ...PR_BASES,
+      types: ['opened', 'synchronize', 'reopened', 'ready_for_review', 'edited', 'labeled', 'unlabeled'],
+    },
+  },
+  'release-pr-author.yml': {
+    pull_request: { ...PR_BASES, types: ['opened', 'synchronize', 'reopened', 'ready_for_review', 'edited'] },
+  },
+  'release-pr-status.yml': {
+    workflow_run: { workflows: ['Release PR author', 'Release source branch', 'a38 pr event'], types: ['completed'] },
+    schedule: [{ cron: '*/10 * * * *' }],
+    workflow_dispatch: null,
+  },
+  'auto-release-pr.yaml': { push: { branches: ['develop', 'staging'] }, workflow_dispatch: null },
+  'ensure-branches.yml': { push: { branches: ['main'] } },
+  'wallet-api-dev.yml': { push: { branches: ['develop'] }, workflow_dispatch: null },
+  'wallet-api-stg.yml': { push: { branches: ['staging'] }, workflow_dispatch: null },
+  'wallet-api-prd.yml': { push: { branches: ['main'] }, workflow_dispatch: null },
+};
 
 const lightWorkflow = (): Mapping => ({
   on: {
@@ -610,6 +705,86 @@ describe('CI start rule', () => {
     expect(startRuleProblems(file, readWorkflow(file))).toEqual([]);
   });
 
+  it.each(workflowFiles())('%s keeps its pinned trigger set', (file) => {
+    expect(triggerProblems(file, readWorkflow(file))).toEqual([]);
+  });
+
+  it('pins the trigger set of exactly the workflows there are', () => {
+    expect(Object.keys(TRIGGER_PINS).sort()).toEqual(workflowFiles());
+  });
+
+  it('m) refuses every trigger and branch that is not pinned', () => {
+    const add = (file: string, name: string, config: unknown) => {
+      const workflow = readWorkflow(file);
+      (workflow.on as Mapping)[name] = config;
+      return triggerProblems(file, workflow);
+    };
+    for (const [file, name, config] of [
+      ['wallet-api-ci.yml', 'status', null],
+      ['a38-guard.yml', 'check_suite', { types: ['completed'] }],
+      ['release-pr-status.yml', 'check_run', { types: ['completed'] }],
+      ['wallet-api-ci.yml', 'merge_group', null],
+      ['ensure-branches.yml', 'repository_dispatch', null],
+      ['wallet-api-heavy.yml', 'pull_request_target', null],
+    ] as [string, string, unknown][]) {
+      expect(add(file, name, config)).toEqual([`m) ${name} is no pinned trigger of ${file}`]);
+    }
+    const changed: [string, (on: Mapping) => void, string][] = [
+      ['auto-release-pr.yaml', (on) => ((on.push as Mapping).branches = ['develop', 'staging', 'feature/*']), 'push'],
+      ['ensure-branches.yml', (on) => ((on.push as Mapping).branches = ['main', 'develop']), 'push'],
+      ['wallet-api-prd.yml', (on) => ((on.push as Mapping).branches = ['staging']), 'push'],
+      [
+        'release-pr-status.yml',
+        (on) => ((on.workflow_run as Mapping).workflows as string[]).push('Wallet API CI'),
+        'workflow_run',
+      ],
+      [
+        'a38-guard.yml',
+        (on) => ((on.workflow_run as Mapping).workflows = ['a38 pr event', 'dfx pr guard']),
+        'workflow_run',
+      ],
+      ['a38-guard.yml', (on) => ((on.schedule as Mapping[])[0].cron = '* * * * *'), 'schedule'],
+      ['ci-after-review-1.yml', (on) => ((on.issue_comment as Mapping).types = ['created', 'edited']), 'issue_comment'],
+      ['a38-pr-event.yml', (on) => delete (on.pull_request as Mapping).branches, 'pull_request'],
+    ];
+    for (const [file, change, name] of changed) {
+      const workflow = readWorkflow(file);
+      change(workflow.on as Mapping);
+      expect({ file, problems: triggerProblems(file, workflow) }).toEqual({
+        file,
+        problems: [`m) trigger ${name} of ${file} differs from its pin`],
+      });
+    }
+    const dropped = readWorkflow('wallet-api-ci.yml');
+    delete (dropped.on as Mapping).push;
+    expect(triggerProblems('wallet-api-ci.yml', dropped)).toEqual([
+      'm) wallet-api-ci.yml lacks its pinned trigger push',
+    ]);
+    expect(triggerProblems('codeql.yml', { on: { push: null } })).toEqual(['m) codeql.yml has no pinned trigger set']);
+    // descriptions and key order are text, not behaviour
+    const reordered = readWorkflow('wallet-api-ci.yml');
+    const inputs = ((reordered.on as Mapping).workflow_dispatch as Mapping).inputs as Mapping;
+    ((reordered.on as Mapping).workflow_dispatch as Mapping).inputs = {
+      head: inputs.head,
+      pr: { ...(inputs.pr as Mapping), description: 'x' },
+    };
+    expect(triggerProblems('wallet-api-ci.yml', reordered)).toEqual([]);
+  });
+
+  it('l) refuses a job named like a required release status in any workflow', () => {
+    for (const [file, id] of [
+      ['release-source-branch.yml', 'signal'],
+      ['release-pr-author.yml', 'signal'],
+      ['release-pr-status.yml', 'status'],
+    ]) {
+      for (const name of [...RELEASE_STATUS_NAMES, 'release source branch']) {
+        const workflow = readWorkflow(file);
+        (workflow.jobs as Record<string, Mapping>)[id].name = name;
+        expect(startRuleProblems(file, workflow)).toEqual([`l) job ${id} carries the required status name ${name}`]);
+      }
+    }
+  });
+
   it('starts the heavy suites only by hand', () => {
     const heavy = readWorkflow(HEAVY_FILE);
     expect(Object.keys(triggersOf(heavy))).toEqual(['workflow_dispatch']);
@@ -626,6 +801,18 @@ describe('CI start rule', () => {
     // prettier wraps the prose: compare with every run of whitespace made one space
     const prose = section.replace(/\s+/g, ' ');
     expect(prose).toContain(DRAFT_ORDER_RULE);
+    // fork pull requests: never run a fork's workflows here
+    expect(prose).toContain(
+      "Never push a fork's head to a branch of this repository and dispatch it: its workflows and scripts would run " +
+        "with this repository's token and secrets.",
+    );
+    expect(prose).not.toMatch(/pushing the reviewed head|fork's branch pushed to this repository/);
+    // the comment runs are review-process runs of trusted A38 comments
+    expect(prose).toContain('### Runs on comments are part of the review process');
+    // a non-release pull request into staging or main has no window to pass on skipped runs
+    expect(prose).toContain('There is no window in which such a pull request passes.');
+    // old branches: what can be skipped and the remedy
+    expect(prose).toContain('The remedy for every old branch is to merge `develop` into it');
     expect(prose).toContain(
       'It dispatches with `-f pr -f head` only when that workflow declares both inputs. A branch created before this ' +
         'rule carries the old light workflow, whose `workflow_dispatch` has no inputs (GitHub would refuse them with ' +
@@ -1118,6 +1305,7 @@ describe('CI start rule: what the conditions do', () => {
         "github.event.issue.pull_request && contains(github.event.comment.body, '<!-- A38-REVIEW:v1 -->') && " +
         "(contains(github.event.comment.body, 'First review with ') || " +
         "contains(github.event.comment.body, 'Erster Review mit ')) && " +
+        'contains(github.event.comment.body, \'"defects":0\') && ' +
         "(github.event.comment.author_association == 'OWNER' || " +
         "github.event.comment.author_association == 'MEMBER' || " +
         "github.event.comment.author_association == 'COLLABORATOR'))",
@@ -1131,6 +1319,9 @@ describe('CI start rule: what the conditions do', () => {
       ['no marker', { body: body.replace('<!-- A38-REVIEW:v1 -->', '') }],
       ['second review', { body: reviewOneBody(sha, 0, 'Second review with Review session 1') }],
       ['second review, German', { body: reviewOneBody(sha, 0, 'Zweiter Review mit Grok 4.7') }],
+      ['a review with defects', { body: reviewOneBody(sha, 2) }],
+      ['defects as a string', { body: body.replace('"defects":0', '"defects":"0"') }],
+      ['no defects field', { body: body.replace('"defects":0,', '') }],
       ['plain comment', { body: 'please run CI' }],
       ['the label ci named', { body: 'label ci set' }],
     ];
