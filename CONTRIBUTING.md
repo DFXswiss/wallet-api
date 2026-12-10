@@ -285,7 +285,10 @@ The owner's rule, binding for every workflow of this repository: **No CI before 
    schedule, A38 guard or CI controller). They start only by hand, by a person or on a person's explicit order. No suite
    is deleted; each stays runnable by hand.
 4. A newer commit cancels everything of the older one at once (light runs and heavy runs of its branch). The deploy
-   workflows keep their non-cancelling serialization.
+   workflows keep their non-cancelling serialization. This does not hold in the cases that section "Limits of the
+   cancellers" lists: the close of a conflicted pull request, a newer commit that leaves a release pull request
+   conflicted, a skip instruction (the `[skip ci]` markers or the trailer `skip-checks: true`) in a push or in the head
+   commit of a pull request, and a branch created before this rule until `develop` is merged into it once.
 5. The only exception: the release pull requests that `auto-release-pr.yaml` opens (`develop` -> `staging` and
    `staging` -> `main`, head branch in this repository, opened by `github-actions[bot]`). By the rule of this repository
    they get no review comments (section "Merging"), so they keep their light checks automatically, draft or not, and
