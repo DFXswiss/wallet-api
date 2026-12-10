@@ -13,6 +13,10 @@ import type { StoredPrice } from '../../src/receipts/receipt-price.store';
 import {
   BUY,
   DEPOSIT,
+  FIAT_BUY,
+  FIAT_DEPOSIT,
+  FIAT_PAYOUT,
+  FIAT_SALE,
   PAYIN_TXID,
   PAYOUT_TXID,
   PENDING,
@@ -39,6 +43,63 @@ describe('the CoinTracking export of the history', () => {
     for (const raw of ['', 'ALL', ['all'], 1]) {
       expect(() => parseScope(raw)).toThrow('ScopeInvalid');
     }
+  });
+
+  it('books the entries of the fiat balance as deposits and withdrawals of the currency', () => {
+    const columns = ['type', 'buyAmount', 'buyAsset', 'sellAmount', 'sellAsset', 'fee', 'comment', 'txid'] as const;
+    const deposit = rowOf(FIAT_DEPOSIT);
+    expect(pick(deposit, ...columns)).toEqual({
+      type: 'Deposit',
+      buyAmount: '80',
+      buyAsset: 'EUR',
+      sellAmount: '',
+      sellAsset: '',
+      fee: '',
+      comment: '',
+      txid: '',
+    });
+    expect(deposit.buyValueInEur).toBe('80.00');
+    expect(pick(rowOf(FIAT_SALE), 'type', 'buyAmount', 'buyAsset', 'comment')).toEqual({
+      type: 'Deposit',
+      buyAmount: '45.5',
+      buyAsset: 'EUR',
+      comment: 'DFX S9',
+    });
+    const payout = rowOf(FIAT_PAYOUT);
+    expect(pick(payout, 'type', 'sellAmount', 'sellAsset', 'fee', 'comment', 'date', 'sellValueInEur')).toEqual({
+      type: 'Withdrawal',
+      sellAmount: '250',
+      sellAsset: 'CHF',
+      fee: '',
+      comment: 'DFX PO1',
+      date: '2026-12-02T09:00:00.000Z',
+      // CHF has no EUR value of its own
+      sellValueInEur: '',
+    });
+    // a buy from the balance without a DFX business transaction: the fiat leaves the balance, the crypto arrives as a
+    // chain entry of its own
+    expect(pick(rowOf(FIAT_BUY), 'type', 'sellAmount', 'sellAsset', 'buyAmount', 'sellValueInEur')).toEqual({
+      type: 'Withdrawal',
+      sellAmount: '30',
+      sellAsset: 'EUR',
+      buyAmount: '',
+      sellValueInEur: '30.00',
+    });
+    expect(cointrackingRow({ entry: { ...FIAT_PAYOUT, fiatLegs: [] }, eurPrice: null })).toBeNull();
+    // the DFX export holds the trades of a buy and a sale, not the bank transfers of the balance
+    const all = [FIAT_PAYOUT, FIAT_SALE, FIAT_BUY, FIAT_DEPOSIT].map((entry) => ({ entry, eurPrice: null }));
+    expect(cointrackingRows(all, 'all').map((row) => row.type)).toEqual([
+      'Withdrawal',
+      'Deposit',
+      'Withdrawal',
+      'Deposit',
+    ]);
+    expect(cointrackingRows(all, 'withoutDfxExport').map((row) => [row.type, row.sellAsset || row.buyAsset])).toEqual([
+      ['Withdrawal', 'CHF'],
+      ['Deposit', 'EUR'],
+    ]);
+    // a payout that is not completed is not exported
+    expect(cointrackingRows([{ entry: { ...FIAT_PAYOUT, state: 'processing' }, eurPrice: null }], 'all')).toEqual([]);
   });
 
   it('books a buy as a trade: the whole amount paid, the included fees for information, the value of its EUR side', () => {

@@ -1638,7 +1638,8 @@ The EUR and CHF balances of the DFX account a wallet linked, behind the feature 
 `stg` or `prd` needs the regulatory and contractual check of customer fiat balances first.
 
 While it is off, `GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` before the session check (as every
-switched-off feature), and the sync service has no fiat balance job (`dfx.fiat-balances`) and logs nothing about it.
+switched-off feature), the sync service has no fiat balance job (`dfx.fiat-balances`) and logs nothing about it, and
+the merged history (section "DFX history") shows no movement of the fiat balances.
 That job also needs the feature `dfxHistory`, which creates, unlinks, and ends the links it reads; while it is off it
 does not run either.
 
@@ -1698,9 +1699,9 @@ failure come from `fiat_sync_state` only (`FiatStore.syncState`; no route answer
 
 ### For the portfolio and the history
 
-The pre-computed portfolio (section "Portfolio") and the merged DFX history (section "DFX history") do not take the
-fiat balances in yet; this section describes the inputs prepared for them, which nothing calls until a later pull
-request connects them. For the portfolio, the fiat balances
+The pre-computed portfolio (section "Portfolio") does not take the fiat balances in yet; this section describes the
+inputs prepared for it, which nothing calls until a later pull request connects them. For the portfolio, the fiat
+balances
 are holdings with the source `fiat` and the assets `fiat:EUR` and `fiat:CHF` (`fiatHoldings`,
 `src/sync/dfx/fiat-portfolio-source.ts`), for the current and the historic total value: the value is
 `available + reserved`, `pending` is not counted, and every movement counts with what it moved of
@@ -1710,13 +1711,11 @@ credited sale proceeds. Their values in CHF, EUR, and USD use the rates derived 
 assets `eur` and `chf`, job `dfx.fiat-rates`, docs/sync-service.md "Fiat balances"), which is scheduled together with
 these holdings.
 
-For the merged DFX history, the movements become the entries `FiatDeposit`, `FiatBuy`, `FiatSell`, and `FiatPayout`
-(`fiatHistoryEntries`, `src/fiat/fiat-history.ts`): the movements of one order are one entry, and an order the history
-already shows as a DFX business transaction keeps that merged entry, with the movements in its detail. They do not fit
-`wallet_history_entry` yet: their ids (`fiat:<key>`, with characters outside `[A-Za-z0-9_-]`) and the kind `payout`,
-the extra fields `type` and `movementIds`, no detail (fees, rates, times, `dfx`), and `dfxReference` set to an order id.
-The change that connects them to the matching maps these, reads the movements in the match's snapshot of the active
-link, marks the history due on a fiat sync, and defines how a fiat order joins its DFX business transaction.
+The merged DFX history (section "DFX history") shows the movements as business transactions while `fiatBalances` and
+`dfxHistory` are both on: a deposit to the balance, a buy from it, a sale into it, and a payout are each an entry
+(`deposit`, `buy`, `sell`, `payout`; `fiatHistoryEntries`, `src/fiat/fiat-history.ts`, mapped by
+`src/sync/dfx/history-matcher.ts`), the movements of one order one entry. An order the history already shows as a DFX
+business transaction keeps that one merged entry, with its movements in the detail.
 
 ## Wallets
 
@@ -1909,8 +1908,9 @@ How it works, under the architecture rule:
    the EUR and CHF balances of the account (section "Fiat balances"), so the user links once.
 3. **Matching.** The sync service joins them with the wallet's chain transactions (`history.match`,
    `src/sync/dfx/history-matcher.ts`) and stores the result in `wallet_history_entry`. Matching runs whenever the DFX
-   rows of an account change, a chain transaction of its addresses is stored or its link changes after its last match
-   (once more a minute later for a write that committed during the match), and at least every 10 minutes.
+   rows of an account or the movements of its fiat balances change, a chain transaction of its addresses is stored or
+   its link changes after its last match (once more a minute later for a write that committed during the match), and
+   at least every 10 minutes.
 4. **Answers.** The routes answer the stored entries; they never ask the DFX API or a chain.
 
 Matching rules: a DFX business transaction names its chain transactions by network and transaction id: its pay-in
@@ -1931,6 +1931,21 @@ only the fee left the wallet; for a spend of which the wallet owns only some inp
 or a wallet that asked for some of its addresses only) its share of the fee is unknown, so the `send` shows the wallet's
 whole outflow and no fee, and one that gave the wallet back exactly what it put in is a `self` without a fee. A transaction dropped from the mempool is no longer the wallet's: the sync service deletes its
 address rows, so it leaves the history with the next match (at the latest after 10 minutes).
+
+Fiat balances (section "Fiat balances"), only while the features `fiatBalances` and `dfxHistory` are both on: the
+movements of the EUR and CHF balances of the linked DFX account (`fiat_balance_movement` of the `active` link, read in
+the same snapshot as the DFX rows) are business transactions as well. A movement whose order id or transaction uid is
+the uid of one of the account's DFX business transactions belongs to that transaction: it adds no entry and no amount,
+and the DFX entry lists it in its detail (`fiatMovements`), so a buy paid from the balance is one entry, counted once.
+Every other movement is an entry of its own, the movements of one order one entry: a deposit to the balance
+(`deposit`), a buy from it (`buy`: reserved, then settled or released), sale proceeds credited to it (`sell`), and a
+payout to the user's bank account (`payout`: reserved, then sent or returned). Its id is `f-` and the base64url
+SHA-256 of its order (or of its single movement), so it stays the same while the order goes on; its state follows the
+latest movement (`processing` while reserved, `completed`, `failed` for a released buy, `returned` for a returned
+payout), so an open order appears with its status and is updated. Its only leg is the fiat leg (the settled amount once
+there is one, else the reserved amount), `in` for a deposit and sale proceeds, `out` for a buy and a payout; a buy's
+crypto arrives as a chain transaction of its own, a sale's crypto left as one. `dfxReference` is the DFX order id, else
+the transaction uid, else null. While either feature is off, the history is the same as without the fiat balances.
 
 Every wallet has this history, with or without a registered descriptor. The chain transactions are those of the
 account's addresses, the same address set the portfolio values (`accountAddressesSql`,
@@ -1971,15 +1986,20 @@ user's DFX account gains) or `out`. Asset ids are `<network id>:<symbol>` (for e
   `nextCursor` is passed as `cursor` for the next page and is null on the last one; `matchedAt` is the last match of
   the account, null before the first. Each entry: `{ id, kind, state, time, legs: [{ assetId, amount, direction }],
 fiatLegs: [{ currency, amount, direction }], chainTxIds: [{ networkId, txId }], dfxReference }`. `kind` is `buy`,
-  `sell`, `swap`, `deposit` (an unassigned bank deposit), `send`, `receive`, `self`, or `referral`; `id` is
-  `d-<DFX uid>` or `c-<network id>-<txid>`; `dfxReference` is the DFX uid or null. 400 `HistoryLimitInvalid`, 400
-  `HistoryCursorInvalid`.
+  `sell`, `swap`, `deposit` (an unassigned bank deposit, or a deposit to the fiat balance), `send`, `receive`, `self`,
+  `referral`, or `payout` (a bank payout from the fiat balance); `id` is `d-<DFX uid>`, `c-<network id>-<txid>`, or
+  `f-<hash>` for an entry of the fiat balance; `dfxReference` is the DFX uid, for an entry of the fiat balance its DFX
+  order id or transaction uid, or null. 400 `HistoryLimitInvalid`, 400 `HistoryCursorInvalid`.
 - `GET /v1/wallet/history/:id`: the entry and its detail: `fees` (`[{ kind, amount, assetId? , currency? }]`, `kind`
   `network` for the wallet's own network fee, `dfx`, `payoutNetwork`, `bank`, `platform` for the fees DFX charged in
   the unit of the input), `rates` (`[{ from, to, rate, kind }]`, `exchange` and `final` with fees, units of `from` per
   unit of `to`), `paymentMethod` (`bank`, `instant`, `card`, `crypto`, or null), `times` (`created`, `updated`,
   `completed`), `chainTransactions` (`[{ networkId, txId, direction, assetId, amount, synced, confirmed, blockTime }]`),
-  and `dfx` (`{ uid, state, reason }` of DFX, or null). 404 `HistoryEntryNotFound`, also for another account's id.
+  `dfx` (`{ uid, state, reason }` of DFX, or null), and on an entry that has any, `fiatMovements`
+  (`[{ id, type, currency, amount, direction, time }]`, the movements of the fiat balance it is made of or that belong
+  to it, oldest first; `type` as the DFX API names it, `amount` positive with two places, `direction` `in` when it
+  adds to the available balance and `out` when it takes from it); an entry without movements has no such field. 404
+  `HistoryEntryNotFound`, also for another account's id.
 
 Each wallet account may send 20 link writes and 1200 reads per hour to one instance; the next one answers 429
 `DfxHistoryRateLimited` with `Retry-After`, before any database access.
@@ -1996,8 +2016,8 @@ Tables (other parts of the wallet, the fiat balance and the accounting, read the
   rows stay while the link is `active` or `revoking` and are deleted when the link ends (`revoked`, `refused`); a
   reader that shows the linked account's transactions joins `dfx_link` with `state = 'active'`, as the matching does.
 - `wallet_history_entry`: the merged entries (`entry` and `detail` as the routes answer them); `wallet_history_state`:
-  the last match per account (`matched_at` null before the first) and `due` once the DFX rows changed after it. Only
-  the sync service writes them.
+  the last match per account (`matched_at` null before the first) and `due` once the DFX rows or the movements of the
+  fiat balances changed after it. Only the sync service writes them.
 - `fiat_sync_state`, `fiat_balance`, `fiat_balance_movement` (section "Fiat balances"): the fiat balances read with the
   same credential. Only the sync service writes them; they are deleted with the DFX rows when the link ends, and their
   readers treat every state but `active` as not linked.
@@ -2021,14 +2041,17 @@ no-store`.
   as the chain receipt takes its `importId`), with the answers of that route
   (section "`GET transactions/:txid/receipt`") and under its switches: 403 `WalletFamilyDisabled` while the bitcoin
   family is off, 403 `WalletFeatureDisabled` while `chainReceipts` is off. A business transaction of DFX (`buy`, `sell`, `swap`,
-  `deposit`, `referral`) gets the receipt of that transaction: its status, type, times, and payment method; its amounts
-  as DFX reported them from the wallet's point of view (what was paid to DFX, what came from it, a chargeback), the fees
-  DFX charged as included in the amount paid, and the wallet's own network fee as a debit on top; the DFX reference,
-  state, and reason; and each chain transaction with its network, id, direction, the wallet's amount, and block time
-  (`Reported by DFX` for one the wallet does not sync). Only a `completed` or `returned` transaction gets fiat values,
-  each asset at its own rate: the rate of the DFX transaction between the asset and `currency` where it has one (taken
-  the way that matches the transaction's own amounts), else BTC at the stored price at the time it was completed (as for
-  the chain receipt), and an amount in `currency` at its face value. Each rate is stated as the chain receipt states
+  `deposit`, `referral`, `payout`, among them the entries of the fiat balance: a deposit to it, a buy from it, sale
+  proceeds credited to it, a bank payout from it) gets the receipt of that transaction: its status, type, times, and
+  payment method; its amounts as DFX reported them from the wallet's point of view (what was paid to DFX, what came
+  from it, a chargeback, a bank payout), the fees DFX charged as included in the amount paid, and the wallet's own
+  network fee as a debit on top; the DFX reference, state, and reason (for an entry of the fiat balance its DFX
+  order); each chain transaction with its network, id, direction, the wallet's amount, and block time
+  (`Reported by DFX` for one the wallet does not sync); and each movement of the fiat balance of the entry
+  (`fiatMovements`) with its type, direction, amount, and booking time. Only a `completed` or `returned` transaction
+  gets fiat values, each asset at its own rate: the rate of the DFX transaction between the asset and `currency` where
+  it has one (taken the way that matches the transaction's own amounts), else BTC at the stored price at the time it
+  was completed (as for the chain receipt), and an amount in `currency` at its face value. Each rate is stated as the chain receipt states
   its rate (six significant digits, at least cents), so an asset priced below one keeps its digits. An amount without
   such a rate is listed without a value, with a note; without any rate the receipt states no fiat value and says why.
   It never estimates one.
@@ -2040,9 +2063,14 @@ no-store`.
   fee column is information only. A buy, sell, or swap is a `Trade` (sold is the whole amount paid, in which the fees
   of DFX are included, plus the wallet's own network fee in that unit; the fees of DFX plus that network fee are named
   as the fee), a referral reward `Reward / Bonus`, an incoming payment or bank deposit `Deposit`, a sent payment
-  `Withdrawal` of the payment plus its network fee, and a transfer between own addresses `Other Fee`. EUR values: an amount in EUR at its face value, BTC at the stored EUR price at the
-  entry's time, else empty. `withoutDfxExport` leaves out the buys, sells, swaps, and referral rewards that the
-  CoinTracking export of the DFX account already holds, so the two exports together count nothing twice. The file holds
+  `Withdrawal` of the payment plus its network fee, and a transfer between own addresses `Other Fee`. An entry of the
+  fiat balance has its fiat leg only: a deposit to it and sale proceeds credited to it are a `Deposit` of the currency,
+  a bank payout from it and a buy from it that the history shows without a DFX business transaction (its crypto arrives
+  as an entry of its own) a `Withdrawal` of the currency. EUR values: an amount in EUR at its face value, BTC at the
+  stored EUR price at the entry's time, else empty. `withoutDfxExport` leaves out the buys, sells, swaps, and referral
+  rewards that the CoinTracking export of the DFX account already holds, the buys from and sales into the fiat balance
+  with them (that export's trade moves their fiat side), and keeps the deposits to and the payouts from the fiat
+  balance, bank transfers that export does not hold, so the two exports together count nothing twice. The file holds
   amounts, symbols, times, transaction ids, and the DFX reference only; a field a spreadsheet would read as a formula is
   prefixed with an apostrophe. 400 `ScopeInvalid` for any other `scope`.
 

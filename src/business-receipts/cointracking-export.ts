@@ -38,7 +38,13 @@ export const COINTRACKING_EXCHANGE = 'DFX Wallet';
 export const COINTRACKING_SCOPES = ['all', 'withoutDfxExport'] as const;
 export type CoinTrackingScope = (typeof COINTRACKING_SCOPES)[number];
 
-/** The kinds the CoinTracking export of the DFX account holds: buys, sells, swaps, and referral rewards. */
+/**
+ * The kinds the CoinTracking export of the DFX account holds: buys, sells, swaps, and referral rewards. The entries of
+ * the fiat balance of these kinds (a buy from the balance, sale proceeds credited to it) are left out with them: the
+ * trade of that export already moves the fiat side. A deposit to the balance and a `payout` from it are bank transfers
+ * that export does not hold as trades, so `withoutDfxExport` keeps them, and the two exports together count nothing
+ * twice.
+ */
 export const DFX_EXPORTED_KINDS: ReadonlySet<string> = new Set(['buy', 'sell', 'swap', 'referral']);
 
 /** Absent is `all`; otherwise exactly one of {@link COINTRACKING_SCOPES}, else 400 `ScopeInvalid`. */
@@ -200,7 +206,9 @@ function trade(entry: HistoryEntryDetail, input: Side, output: Side, eurPrice: S
 
 /**
  * The CoinTracking row of one completed entry, or null when it moved nothing of the wallet (for example a transfer
- * between its own addresses without a fee).
+ * between its own addresses without a fee). An entry of the fiat balance has a fiat leg only: a deposit and credited sale
+ * proceeds are a `Deposit` of the currency, a payout and a buy from the balance (whose crypto arrives as an entry of its
+ * own) a `Withdrawal` of it.
  */
 export function cointrackingRow({ entry, eurPrice }: ExportEntry): CoinTrackingRow | null {
   const input = sideOf(entry, 'out');
@@ -219,6 +227,9 @@ export function cointrackingRow({ entry, eurPrice }: ExportEntry): CoinTrackingR
       return output ? oneSided(entry, 'Deposit', 'buy', output, eurPrice) : null;
     case 'referral':
       return output ? oneSided(entry, 'Reward / Bonus', 'buy', output, eurPrice) : null;
+    case 'payout':
+      // A bank payout from the fiat balance of the linked DFX account: the currency leaves the balance.
+      return input ? oneSided(entry, 'Withdrawal', 'sell', input, eurPrice) : null;
     case 'deposit':
     case 'receive':
       return output ? oneSided(entry, 'Deposit', 'buy', output, eurPrice) : null;

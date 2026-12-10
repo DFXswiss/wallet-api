@@ -1,5 +1,12 @@
 import { walletReference } from '../bitcoin/receipt/chain-receipt';
-import type { HistoryEntryDetail, HistoryFee, HistoryKind, HistoryState } from '../dfx-history/history-entry';
+import type {
+  HistoryEntryDetail,
+  HistoryFee,
+  HistoryFiatMovement,
+  HistoryKind,
+  HistoryState,
+} from '../dfx-history/history-entry';
+import { isFiatMovementType } from '../fiat/fiat-model';
 import type {
   ReceiptAsset,
   ReceiptCurrency,
@@ -14,8 +21,12 @@ import type { StoredPrice } from '../receipts/receipt-price.store';
 import type { ReceiptTextKey } from '../receipts/receipt-texts';
 import { HistoryUnit, decimalUnits, unitAsset, unitKey } from './history-amounts';
 
-/** The kinds of the history that are business transactions of DFX; the others are chain transactions of the wallet. */
-export const BUSINESS_KINDS = ['buy', 'sell', 'swap', 'deposit', 'referral'] as const;
+/**
+ * The kinds of the history that are business transactions of DFX, among them the entries of the fiat balance of the
+ * linked DFX account (a deposit, a buy from it, a sale into it, a `payout`); the others are chain transactions of the
+ * wallet.
+ */
+export const BUSINESS_KINDS = ['buy', 'sell', 'swap', 'deposit', 'referral', 'payout'] as const;
 export type BusinessKind = (typeof BUSINESS_KINDS)[number];
 
 export function isBusinessKind(kind: HistoryKind): kind is BusinessKind {
@@ -88,6 +99,9 @@ function legLabel(kind: BusinessKind, state: HistoryState, direction: 'in' | 'ou
   if (kind === 'referral') {
     return 'line.reward';
   }
+  if (kind === 'payout') {
+    return 'line.bankPayout';
+  }
   if (direction === 'out') {
     return 'line.paidToDfx';
   }
@@ -120,6 +134,29 @@ export function dfxPrice(entry: HistoryEntryDetail, assetId: string, code: strin
     }
   }
   return null;
+}
+
+/**
+ * The fields of one movement of the fiat balance (`fiatMovements` of the detail): what it was (a type the receipt
+ * texts do not know is printed as it is), its direction, its amount, and when it was booked.
+ */
+function fiatMovementFields(movement: HistoryFiatMovement): ReceiptField[] {
+  const fields: ReceiptField[] = [
+    {
+      label: 'field.movementType',
+      value: isFiatMovementType(movement.type)
+        ? { kind: 'label', key: `fiatMovement.${movement.type}` }
+        : { kind: 'text', text: movement.type },
+    },
+    { label: 'field.direction', value: { kind: 'label', key: `direction.${movement.direction}` } },
+  ];
+  const asset = unitAsset({ currency: movement.currency }, [movement.amount]);
+  const units = decimalUnits(movement.amount, asset.decimals);
+  if (units !== null) {
+    fields.push({ label: 'field.amount', value: { kind: 'amount', amount: { asset, units } } });
+  }
+  fields.push({ label: 'field.bookedAt', value: { kind: 'time', time: new Date(movement.time) } });
+  return fields;
 }
 
 /**
@@ -273,6 +310,12 @@ export function buildBusinessReceipt(input: BusinessReceiptInput): ReceiptDocume
         value: { kind: 'text', text: entry.dfx.reason },
       });
     }
+  } else if (entry.fiatMovements && entry.dfxReference) {
+    // An entry of the fiat balance: the DFX order (or transaction) it belongs to.
+    dfxFields.push({
+      label: 'field.dfxReference',
+      value: { kind: 'text', text: entry.dfxReference, monospace: true },
+    });
   }
   dfxFields.push({
     label: 'field.updatedAt',
@@ -317,6 +360,9 @@ export function buildBusinessReceipt(input: BusinessReceiptInput): ReceiptDocume
       });
     }
     references.push({ title: 'section.chainTransaction', fields });
+  }
+  for (const movement of entry.fiatMovements ?? []) {
+    references.push({ title: 'section.fiatMovement', fields: fiatMovementFields(movement) });
   }
 
   return {

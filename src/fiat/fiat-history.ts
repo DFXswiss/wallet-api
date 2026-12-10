@@ -17,11 +17,9 @@ export type FiatEntryType = 'FiatDeposit' | 'FiatBuy' | 'FiatSell' | 'FiatPayout
 /**
  * One entry for the merged DFX history made of fiat balance movements: the list fields of the history's entry
  * (`HistoryEntry` of src/dfx-history/history-entry.ts), plus `type`, which names the fiat entry, and `movementIds`, the
- * movements it is made of. It does not fit `wallet_history_entry` as it is: its id `fiat:<key>` (the table takes
- * `<letter>-<id>` of `[A-Za-z0-9_-]`), the kind `payout`, the fields `type` and `movementIds`, no detail, and a
- * `dfxReference` that may be an order id (README.md, "Fiat balances"). The merged history
- * (src/sync/dfx/history-matcher.ts) does not take these entries in yet; the change that connects them maps these, and
- * nothing calls this module until then.
+ * movements it is made of. `id` is the group key `fiat:<key>`; the matching of the merged history
+ * (src/sync/dfx/history-matcher.ts) maps each entry to a row of `wallet_history_entry`: the id `f-<hash of the key>`,
+ * the detail with the movements (`fiatMovements`), and `dfxReference` as here, the order id or the transaction uid.
  */
 export type FiatHistoryEntry = {
   id: string;
@@ -69,7 +67,41 @@ const DIRECTION: Readonly<Record<FiatEntryType, 'in' | 'out'>> = {
   FiatPayout: 'out',
 };
 
+/** Whether a movement adds to (`in`) or takes from (`out`) the available balance. */
+const MOVEMENT_DIRECTION: Readonly<Record<FiatMovementType, 'in' | 'out'>> = {
+  DepositCredited: 'in',
+  BuyReserved: 'out',
+  BuyReservationReleased: 'in',
+  BuySettled: 'out',
+  SaleProceedsCredited: 'in',
+  PayoutReserved: 'out',
+  PayoutSent: 'out',
+  PayoutReturned: 'in',
+};
+
 const absolute = (value: bigint) => (value < 0n ? -value : value);
+
+/**
+ * A movement as the detail of a history entry shows it (`HistoryFiatMovement` of src/dfx-history/history-entry.ts): the
+ * amount it moved as a positive decimal with two places, and its direction by its type.
+ */
+export function fiatMovementView(movement: StoredFiatMovement): {
+  id: string;
+  type: FiatMovementType;
+  currency: FiatCurrency;
+  amount: string;
+  direction: 'in' | 'out';
+  time: string;
+} {
+  return {
+    id: movement.id,
+    type: movement.type,
+    currency: movement.currency,
+    amount: formatCents(absolute(movement.amount)),
+    direction: MOVEMENT_DIRECTION[movement.type],
+    time: movement.created.toISOString(),
+  };
+}
 
 /**
  * The fiat entries of the merged DFX history, newest first. The movements of one order (`orderId`) and type of entry

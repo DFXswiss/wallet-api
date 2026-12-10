@@ -10,7 +10,7 @@ import { freshSchema } from '../sync/support/database';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { allFeaturesOn } from '../wallet-features.fixtures';
-import { BUY, PENDING, RECEIVE, SELL, SEND } from './business-receipt.fixtures';
+import { BUY, FIAT_DEPOSIT, FIAT_PAYOUT, PENDING, RECEIVE, SELL, SEND } from './business-receipt.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-00000000e0d1';
 const OTHER = '00000000-0000-4000-8000-00000000e0d2';
@@ -326,5 +326,28 @@ describe('the business receipts from the database', () => {
     const csv = await service.cointracking(ACCOUNT, undefined, NOW);
     expect(csv.fileName).toBe('cointracking-dfx-wallet-all-2026-12-08.csv');
     expect(csv.csv.split('\r\n')[1]).toContain(',95.34,');
+  });
+
+  it('renders the receipt of a bank payout from the fiat balance and exports it as a withdrawal', async () => {
+    await storeEntry(source, ACCOUNT, FIAT_PAYOUT);
+    await storeEntry(source, ACCOUNT, FIAT_DEPOSIT);
+    expect(await store.read(ACCOUNT, FIAT_PAYOUT.id, 'chf')).toEqual({
+      entry: FIAT_PAYOUT,
+      storedPrice: null,
+      importId: null,
+    });
+    const config = { get: () => undefined } as unknown as ConfigService;
+    const service = new BusinessReceiptService(
+      store,
+      new BitcoinReceiptService(config, new BitcoinReceiptStore(source)),
+      allFeaturesOn(),
+      allFamiliesOn(),
+    );
+    const file = await service.receipt(ACCOUNT, FIAT_PAYOUT.id, { currency: 'chf', language: 'de' }, NOW);
+    expect(file.fileName).toBe(`receipt-${FIAT_PAYOUT.id}-de.pdf`);
+    expect(Buffer.from(file.pdf.slice(0, 5)).toString()).toBe('%PDF-');
+    const csv = (await service.cointracking(ACCOUNT, 'withoutDfxExport', NOW)).csv.split('\r\n');
+    expect(csv[1]).toMatch(/^Withdrawal,,,250,CHF,/);
+    expect(csv[2]).toMatch(/^Deposit,80,EUR,/);
   });
 });

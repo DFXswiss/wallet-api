@@ -16,7 +16,21 @@ import type { HistoryEntryDetail } from '../../src/dfx-history/history-entry';
 import { RECEIPT_LANGUAGES, ReceiptDocument } from '../../src/receipts/receipt-document';
 import { renderReceiptPdf } from '../../src/receipts/receipt-pdf';
 import type { StoredPrice } from '../../src/receipts/receipt-price.store';
-import { ACCOUNT, BUY, DEPOSIT, ISSUED_AT, PENDING, REFERRAL, RETURNED, SELL, SWAP } from './business-receipt.fixtures';
+import {
+  ACCOUNT,
+  BUY,
+  DEPOSIT,
+  FIAT_BUY,
+  FIAT_DEPOSIT,
+  FIAT_PAYOUT,
+  FIAT_SALE,
+  ISSUED_AT,
+  PENDING,
+  REFERRAL,
+  RETURNED,
+  SELL,
+  SWAP,
+} from './business-receipt.fixtures';
 
 const STORED: StoredPrice = { price: 71_500.25, time: new Date('2026-11-30T11:02:00Z'), source: '1w' };
 
@@ -129,6 +143,79 @@ describe('the receipt of a DFX business transaction', () => {
     expect(text).not.toContain('-100.00 EUR');
     // Without a stored price no amount of it has a value.
     expect(build(BUY, 'eur', null).valuation).toEqual({ state: 'missing', currency: 'eur', reason: 'noPriceAtTime' });
+  });
+
+  it('renders a bank payout from the fiat balance with its movements, in every language', async () => {
+    expect(isBusinessKind('payout')).toBe(true);
+    const document = build(FIAT_PAYOUT);
+    expect(document.status).toBe('status.completed');
+    expect(lines(document)).toEqual(['line.bankPayout -25000 fiat:CHF']);
+    expect(document.valuation).toMatchObject({
+      state: 'valued',
+      rate: { asset: { id: 'fiat:CHF' }, price: 1 },
+      source: 'valuation.source.faceValue',
+    });
+    expect(document.overview[1]).toEqual({
+      label: 'field.type',
+      value: { kind: 'label', key: 'type.business.payout' },
+    });
+    expect(document.overview.map((field) => field.label)).toContain('field.paymentMethod');
+    expect(document.references.map((section) => section.title)).toEqual([
+      'section.dfxTransaction',
+      'section.fiatMovement',
+      'section.fiatMovement',
+    ]);
+    // the DFX order it belongs to
+    expect(document.references[0].fields[0]).toEqual({
+      label: 'field.dfxReference',
+      value: { kind: 'text', text: 'PO1', monospace: true },
+    });
+    expect(document.references[2].fields).toEqual([
+      { label: 'field.movementType', value: { kind: 'label', key: 'fiatMovement.PayoutSent' } },
+      { label: 'field.direction', value: { kind: 'label', key: 'direction.out' } },
+      {
+        label: 'field.amount',
+        value: { kind: 'amount', amount: { asset: { id: 'fiat:CHF', symbol: 'CHF', decimals: 2 }, units: 25_000n } },
+      },
+      { label: 'field.bookedAt', value: { kind: 'time', time: new Date('2026-12-02T09:00:00.000Z') } },
+    ]);
+    const english = await drawnText(document);
+    expect(english).toContain('Bank payout from the DFX balance');
+    expect(english).toContain('Movement of the DFX balance');
+    expect(english).toContain('Payout sent');
+    expect(english).toContain('-250.00 CHF');
+    expect(await drawnText(document, 'de')).toContain('Bankauszahlung aus dem DFX-Guthaben');
+    expect(await drawnText(document, 'fr')).toContain('Versement bancaire depuis le solde DFX');
+    expect(await drawnText(document, 'it')).toContain('Bonifico in uscita dal saldo DFX');
+    // in another currency the receipt states no value: no rate between the two fiat currencies is stored for it
+    expect(build(FIAT_PAYOUT, 'eur').valuation).toEqual({ state: 'missing', currency: 'eur', reason: 'noPriceAtTime' });
+  });
+
+  it('renders a deposit, a buy from the fiat balance, and credited sale proceeds as business receipts', async () => {
+    const deposit = build(FIAT_DEPOSIT, 'eur');
+    expect(lines(deposit)).toEqual(['line.bankDeposit +8000 fiat:EUR']);
+    expect(deposit.overview[1].value).toEqual({ kind: 'label', key: 'type.business.deposit' });
+    // without an order: no DFX reference, the time of the last update only
+    expect(deposit.references[0].fields.map((field) => field.label)).toEqual(['field.updatedAt']);
+    expect(deposit.references[1].fields[0].value).toEqual({ kind: 'label', key: 'fiatMovement.DepositCredited' });
+    expect(lines(build(FIAT_BUY, 'eur'))).toEqual(['line.paidToDfx -3000 fiat:EUR']);
+    expect(lines(build(FIAT_SALE, 'eur'))).toEqual(['line.receivedFromDfx +4550 fiat:EUR']);
+    expect(build(FIAT_SALE, 'eur').valuation).toMatchObject({ state: 'valued', source: 'valuation.source.faceValue' });
+    // a movement type the texts do not know is printed as it is; a malformed amount is left out
+    const odd = build({
+      ...FIAT_DEPOSIT,
+      fiatMovements: [
+        { id: 'z1', type: 'SomethingNew', currency: 'EUR', amount: 'x', direction: 'in', time: FIAT_DEPOSIT.time },
+      ],
+    });
+    expect(odd.references[1].fields.map((field) => [field.label, field.value.kind])).toEqual([
+      ['field.movementType', 'text'],
+      ['field.direction', 'label'],
+      ['field.bookedAt', 'time'],
+    ]);
+    const text = await drawnText(odd, 'de');
+    expect(text).toContain('SomethingNew');
+    expect(text).toContain('Gebucht am');
   });
 
   it('reads a rate of DFX the way that matches the amounts, also when it is stated the other way round', () => {
