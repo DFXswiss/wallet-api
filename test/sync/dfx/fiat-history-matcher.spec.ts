@@ -138,6 +138,54 @@ describe('history matcher with the movements of the fiat balances', () => {
     expect(fingerprint([before])).not.toBe(fingerprint([sent]));
   });
 
+  it('shows what came back to the balance on a failed or returned DFX entry paid from it, never twice', () => {
+    const failed = dfxRow({ uid: 'B1', kind: 'buy', state: 'Failed', inputAmount: '50', inputAsset: 'EUR' });
+    const returned = dfxRow({
+      uid: 'B2',
+      kind: 'buy',
+      state: 'Returned',
+      inputAmount: '40',
+      inputAsset: 'EUR',
+      chargebackAmount: '40',
+      chargebackAsset: 'EUR',
+      createdAt: T(5),
+    });
+    const movements = [
+      mv('r1', 'BuyReserved', 5_000n, T(2), { orderId: 'B1' }),
+      mv('x1', 'BuyReservationReleased', 5_000n, T(3), { orderId: 'B1' }),
+      mv('r2', 'BuyReserved', 4_000n, T(5), { orderId: 'B2' }),
+      mv('x2', 'BuyReservationReleased', 4_000n, T(6), { orderId: 'B2' }),
+    ];
+    const entries = matchHistory([], [failed, returned], movements);
+    const byId = new Map(entries.map((entry) => [entry.id, entry]));
+    expect(byId.get('d-B1')?.entry.fiatLegs).toEqual([
+      { currency: 'EUR', amount: '50', direction: 'out' },
+      { currency: 'EUR', amount: '50.00', direction: 'in' },
+    ]);
+    // DFX reports the chargeback in EUR already: no second `in` leg
+    expect(byId.get('d-B2')?.entry.fiatLegs).toEqual([
+      { currency: 'EUR', amount: '40', direction: 'out' },
+      { currency: 'EUR', amount: '40', direction: 'in' },
+    ]);
+    // a completed DFX entry gets no such leg
+    const completed = matchHistory([], [{ ...failed, state: 'Completed' }], movements.slice(0, 2));
+    expect(completed[0].entry.fiatLegs).toEqual([{ currency: 'EUR', amount: '50', direction: 'out' }]);
+  });
+
+  it('gives a movement to the DFX entry it names, with one order id and two DFX uids', () => {
+    const sale = (uid: string, day: number) =>
+      dfxRow({ uid, kind: 'sell', state: 'Completed', outputAmount: '100', outputAsset: 'EUR', createdAt: T(day) });
+    const movements = [
+      mv('p1', 'SaleProceedsCredited', 10_000n, T(3), { orderId: 'o1', transactionUid: 'S1' }),
+      mv('p2', 'SaleProceedsCredited', 25_000n, T(4), { orderId: 'o1', transactionUid: 'S2' }),
+    ];
+    const entries = matchHistory([], [sale('S1', 2), sale('S2', 3)], movements);
+    expect(entries.map((entry) => [entry.id, entry.detail.fiatMovements?.map((movement) => movement.id)])).toEqual([
+      ['d-S2', ['p2']],
+      ['d-S1', ['p1']],
+    ]);
+  });
+
   it.each([
     ['the settling movement', 's1'],
     ['the release', 'x1'],

@@ -226,6 +226,28 @@ describe('the receipt of a DFX business transaction', () => {
     expect(await drawnText(document, 'de')).toContain('Zurückerstattet');
   });
 
+  it('labels what came back to the fiat balance of a failed DFX buy paid from it as returned', async () => {
+    const failed: HistoryEntryDetail = {
+      ...BUY,
+      state: 'failed',
+      legs: [],
+      fiatLegs: [
+        { currency: 'CHF', amount: '100', direction: 'out' },
+        { currency: 'CHF', amount: '100.00', direction: 'in' },
+      ],
+      times: { ...BUY.times, completed: null },
+      dfx: { uid: 'B1', state: 'Failed', reason: null },
+    };
+    const document = build(failed);
+    expect(lines(document)).toEqual([
+      'line.paidToDfx -10000 fiat:CHF',
+      'line.chargeback +10000 fiat:CHF',
+      'line.feeDfx 125 fiat:CHF',
+      'line.feePayoutNetwork 50 fiat:CHF',
+    ]);
+    expect(await drawnText(document)).toContain('Returned');
+  });
+
   it('renders a deposit, a buy from the fiat balance, and credited sale proceeds as business receipts', async () => {
     const deposit = build(FIAT_DEPOSIT, 'eur');
     expect(lines(deposit)).toEqual(['line.bankDeposit +8000 fiat:EUR']);

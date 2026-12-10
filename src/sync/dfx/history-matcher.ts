@@ -17,7 +17,9 @@ import {
   fiatHistoryEntries,
   fiatMovementView,
   fiatMovementsByReference,
+  returnedAmounts,
 } from '../../fiat/fiat-history';
+import { formatCents } from '../../fiat/fiat-model';
 import type { DfxRow } from './dfx-parser';
 
 /** One chain transaction of the wallet account, summed over the account's addresses on one network. */
@@ -537,6 +539,19 @@ function fiatEntry(fiat: FiatHistoryEntry, movements: ReadonlyMap<string, Stored
 }
 
 /**
+ * A failed or returned DFX business transaction paid from the fiat balance shows what came back to the balance: an
+ * `in` leg of the released or returned amount of its movements, per currency, unless the entry has an `in` leg of that
+ * currency already (a chargeback DFX reports), so nothing comes back twice.
+ */
+function addReturned(entry: MatchedEntry, movements: readonly StoredFiatMovement[]): void {
+  for (const [currency, amount] of returnedAmounts(movements)) {
+    if (!entry.entry.fiatLegs.some((leg) => leg.direction === 'in' && leg.currency === currency)) {
+      entry.entry.fiatLegs.push({ currency, amount: formatCents(amount), direction: 'in' });
+    }
+  }
+}
+
+/**
  * The merged history of one wallet account: one entry per DFX business transaction, carrying every chain transaction
  * of the wallet it names (its pay-in, its payout, its chargeback), and one entry per chain transaction that no DFX
  * business transaction names. A chain transaction is never counted twice: once a DFX transaction names it, it has no
@@ -547,7 +562,9 @@ function fiatEntry(fiat: FiatHistoryEntry, movements: ReadonlyMap<string, Stored
  * `fiatMovements` are the movements of the fiat balances of the account's active DFX link (empty while the fiat
  * balances are off). An order (its movements with one order id) of which a movement names the uid of one of the DFX
  * rows, as order id or transaction uid, belongs as a whole to that business transaction: it adds no entry and no
- * amount, and the DFX entry lists its movements in its detail (`fiatMovements`). The other movements are entries of
+ * amount, and the DFX entry lists its movements in its detail (`fiatMovements`); a movement that names a uid itself
+ * goes to that entry. A failed or returned DFX entry also shows what of its movements came back
+ * ({@link addReturned}). The other movements are entries of
  * their own (`fiatHistoryEntries`): a deposit, a buy from the balance, a sale into the
  * balance, a payout, one per order. An entry without movements has no `fiatMovements` in its detail.
  */
@@ -566,6 +583,9 @@ export function matchHistory(
     const movements = byReference.get(row.uid);
     if (movements !== undefined) {
       entry.detail.fiatMovements = movements.map(fiatMovementView);
+      if (entry.state === 'failed' || entry.state === 'returned') {
+        addReturned(entry, movements);
+      }
     }
     return entry;
   });

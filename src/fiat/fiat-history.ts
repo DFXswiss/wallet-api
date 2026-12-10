@@ -45,17 +45,26 @@ const ENTRY: Readonly<Record<FiatMovementType, { type: FiatEntryType; kind: Fiat
   PayoutReturned: { type: 'FiatPayout', kind: 'payout' },
 };
 
-/** The state a movement gives its entry; a later movement of the same order decides (`settled` over `reserved`). */
-const STATE: Readonly<Record<FiatMovementType, FiatHistoryEntry['state']>> = {
-  DepositCredited: 'completed',
-  BuyReserved: 'processing',
-  BuyReservationReleased: 'failed',
-  BuySettled: 'completed',
-  SaleProceedsCredited: 'completed',
-  PayoutReserved: 'processing',
-  PayoutSent: 'completed',
-  PayoutReturned: 'returned',
+/**
+ * The place of a movement in the life of its order, for movements of the same time (the DFX API guarantees no order of
+ * them): a credit or a reservation first, then the settlement or the sending, then the release or the return.
+ */
+const RANK: Readonly<Record<FiatMovementType, number>> = {
+  DepositCredited: 0,
+  SaleProceedsCredited: 0,
+  BuyReserved: 0,
+  PayoutReserved: 0,
+  BuySettled: 1,
+  PayoutSent: 1,
+  BuyReservationReleased: 2,
+  PayoutReturned: 2,
 };
+
+/** The movements that credit the balance: a deposit, sale proceeds. */
+const CREDITING: ReadonlySet<FiatMovementType> = new Set<FiatMovementType>(['DepositCredited', 'SaleProceedsCredited']);
+
+/** The movements that reserve money of the balance for an order: a buy, a payout. */
+const RESERVING: ReadonlySet<FiatMovementType> = new Set<FiatMovementType>(['BuyReserved', 'PayoutReserved']);
 
 /** The movements that move the money of an order out of the balance: a settled buy, a sent payout. */
 const SETTLING: ReadonlySet<FiatMovementType> = new Set<FiatMovementType>(['BuySettled', 'PayoutSent']);
@@ -114,14 +123,17 @@ export function fiatMovementView(movement: StoredFiatMovement): {
  * are one entry: a buy from the balance is reserved, then settled or released; a payout is reserved, then sent or
  * returned. A movement without an order is an entry of its own.
  *
- * The latest movement decides the state, except that a settled buy stays `completed` when the release of its unused
- * remainder follows. The `out` leg carries the settled amount once there is one (a partly settled buy shows what was
- * bought), else the reserved amount. A `failed` buy (its reservation released) and a `returned` payout also show what
- * came back to the balance: an `in` leg of the released or returned amount, so they never show only money leaving.
+ * The state comes from the types of the order's movements, whatever their times: a buy is `completed` once settled
+ * (also when the release of its unused remainder follows), else `failed` once released, else `processing`; a payout is
+ * `returned` once returned, else `completed` once sent, else `processing`; a deposit and sale proceeds are `completed`.
+ * Every leg is the sum of what its movements moved: a deposit and sale proceeds the sum of their credits (`in`); a buy
+ * and a payout the sum settled or sent once there is any (a partly settled buy shows what was bought), else the sum
+ * reserved (`out`). A `failed` buy and a `returned` payout also show what came back to the balance, as every failed or
+ * returned business transaction: an `in` leg of the sum released or returned ({@link returnedAmounts}).
  *
- * An order that the history already shows as a DFX business transaction keeps that merged entry: when any movement of
- * the order (same `orderId`) has an order id or transaction uid in `mergedReferences`, all its movements make no entry
- * here, and the history shows them in the detail of that entry ({@link fiatMovementsByReference}).
+ * An order that the history already shows as a DFX business transaction keeps that merged entry: when a movement of
+ * the order (same `orderId`) has an order id or transaction uid in `mergedReferences`, its movements make no entry
+ * here, and the history shows them in the detail of the DFX entries ({@link fiatMovementsByReference}).
  */
 export function fiatHistoryEntries(
   movements: readonly StoredFiatMovement[],
@@ -140,23 +152,19 @@ export function fiatHistoryEntries(
   return [...groups.entries()]
     .map(([key, group]): FiatHistoryEntry => {
       const first = group[0];
-      const last = group[group.length - 1];
       const { type, kind } = ENTRY[first.type];
-      const settled = group.filter((movement) => SETTLING.has(movement.type));
-      const state = settled.length > 0 && last.type === 'BuyReservationReleased' ? STATE.BuySettled : STATE[last.type];
+      const has = (movementType: FiatMovementType) => group.some((movement) => movement.type === movementType);
+      const state = entryState(type, has);
+      const settled = sumOf(group, SETTLING);
       const amount =
-        settled.length > 0
-          ? settled.reduce((sum, movement) => sum + absolute(movement.amount), 0n)
-          : absolute(first.amount);
-      const fiatLegs: FiatHistoryEntry['fiatLegs'] = [
-        { currency: first.currency, amount: formatCents(amount), direction: DIRECTION[type] },
-      ];
+        DIRECTION[type] === 'in' ? sumOf(group, CREDITING) : settled > 0n ? settled : sumOf(group, RESERVING);
+      const fiatLegs: FiatHistoryEntry['fiatLegs'] = [];
+      if (amount > 0n) {
+        fiatLegs.push({ currency: first.currency, amount: formatCents(amount), direction: DIRECTION[type] });
+      }
       if (state === 'failed' || state === 'returned') {
-        // The last movement is the release or the return (the state says so): what came back to the balance.
-        const back = group
-          .filter((movement) => RETURNING.has(movement.type))
-          .reduce((sum, movement) => sum + absolute(movement.amount), 0n);
-        fiatLegs.push({ currency: first.currency, amount: formatCents(back), direction: 'in' });
+        // What came back to the balance: the release or the return the state comes from.
+        fiatLegs.push({ currency: first.currency, amount: formatCents(sumOf(group, RETURNING)), direction: 'in' });
       }
       return {
         id: `fiat:${key}`,
@@ -193,8 +201,39 @@ export function fiatMovementsByReference(
   return byReference;
 }
 
+/**
+ * What came back to the balance in each currency: the sum of the released reservations and returned payouts among
+ * `movements`. The matching adds it as an `in` leg to a failed or returned DFX entry paid from the balance.
+ */
+export function returnedAmounts(movements: readonly StoredFiatMovement[]): Map<FiatCurrency, bigint> {
+  const back = new Map<FiatCurrency, bigint>();
+  for (const movement of movements.filter((item) => RETURNING.has(item.type))) {
+    back.set(movement.currency, (back.get(movement.currency) ?? 0n) + absolute(movement.amount));
+  }
+  return back;
+}
+
+function sumOf(group: readonly StoredFiatMovement[], types: ReadonlySet<FiatMovementType>): bigint {
+  return group
+    .filter((movement) => types.has(movement.type))
+    .reduce((sum, movement) => sum + absolute(movement.amount), 0n);
+}
+
+function entryState(type: FiatEntryType, has: (movementType: FiatMovementType) => boolean): FiatHistoryEntry['state'] {
+  if (type === 'FiatBuy') {
+    return has('BuySettled') ? 'completed' : has('BuyReservationReleased') ? 'failed' : 'processing';
+  }
+  if (type === 'FiatPayout') {
+    return has('PayoutReturned') ? 'returned' : has('PayoutSent') ? 'completed' : 'processing';
+  }
+  return 'completed';
+}
+
+/** Oldest first; movements of the same time in the order of their life ({@link RANK}), then by id. */
 const byTime = (movements: readonly StoredFiatMovement[]) =>
-  [...movements].sort((a, b) => a.created.getTime() - b.created.getTime());
+  [...movements].sort(
+    (a, b) => a.created.getTime() - b.created.getTime() || RANK[a.type] - RANK[b.type] || a.id.localeCompare(b.id),
+  );
 
 /** The DFX uid a uid set holds of a movement: its order id first, then its transaction uid. */
 function ownReference(movement: StoredFiatMovement, mergedReferences: ReadonlySet<string>): string | undefined {
@@ -204,9 +243,9 @@ function ownReference(movement: StoredFiatMovement, mergedReferences: ReadonlySe
 }
 
 /**
- * The DFX uid each movement belongs to, decided per order: a movement of an order (`orderId`) takes the uid that the
- * oldest movement of that order naming one names, so one order is never split into a merged and an own entry; a
- * movement without an order takes its own.
+ * The DFX uid each movement belongs to: the uid it names itself, as order id or transaction uid; a movement of an order
+ * (`orderId`) that names none follows the oldest movement of its order that names one, so an order is never split into
+ * a merged and an own entry, and a movement never goes to another DFX entry than the one it names.
  */
 function mergedReference(
   movements: readonly StoredFiatMovement[],
@@ -220,5 +259,5 @@ function mergedReference(
     }
   }
   return (movement) =>
-    movement.orderId === null ? ownReference(movement, mergedReferences) : byOrder.get(movement.orderId);
+    ownReference(movement, mergedReferences) ?? (movement.orderId === null ? undefined : byOrder.get(movement.orderId));
 }

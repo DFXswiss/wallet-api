@@ -388,7 +388,9 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    on, `src/sync/spark/spark-config.ts`), for `evm` (there is no EVM sync), and for `fiatBalances`
    (`GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` before the session check; the fiat balance job
    (`dfx.fiat-balances`) exists only while it and `dfxHistory` are on, `src/sync/dfx/dfx-fiat-config.ts`, and logs
-   nothing while it is off; `test/fiat/fiat-http.spec.ts`, `test/sync/dfx/dfx-fiat-module.spec.ts`); the family switch
+   nothing while it is off, and the matching of the merged history reads the movements only then;
+   `test/fiat/fiat-http.spec.ts`, `test/sync/dfx/dfx-fiat-module.spec.ts`, `test/sync/dfx/dfx-module.spec.ts`,
+   `test/sync/dfx/fiat-history.db-spec.ts`); the family switch
    is tested in both positions for routes of all three families (`test/wallet-families.spec.ts`,
    `test/bitcoin-family-guard.spec.ts`, `test/addresses-family-guard.spec.ts`, `test/spark/spark-http.spec.ts`).
    Deviation: the Bitcoin sync jobs start from `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and

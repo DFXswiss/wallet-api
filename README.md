@@ -220,6 +220,8 @@ with 400 `SlotKindNotSupported`.
 - `fiatBalances`: `GET /v1/wallet/fiat` and the fiat balance job `dfx.fiat-balances` (section "Fiat balances"; it runs
   only while `dfxHistory` is on as well). Switching it on in `stg` or `prd` needs the regulatory and contractual check
   of customer fiat balances first.
+  It also decides whether the merged history, its receipts, and its CoinTracking export contain the movements of the
+  fiat balances (section "DFX history"; only while `dfxHistory` is on as well).
 - `hardwareWallets`: `bip32Derivation: true` of `POST /v1/wallet/bitcoin/:blockchain/prepare` (section "Hardware
   wallets"). While it is off, `bip32Derivation: true` answers 403 `WalletFeatureDisabled` after the family check, the
   session check, the JSON type check, and the prepare budget (429 `PrepareRateLimited`), before every check of the
@@ -1934,22 +1936,27 @@ address rows, so it leaves the history with the next match (at the latest after 
 
 Fiat balances (section "Fiat balances"), only while the features `fiatBalances` and `dfxHistory` are both on: the
 movements of the EUR and CHF balances of the linked DFX account (`fiat_balance_movement` of the `active` link, read in
-the same snapshot as the DFX rows) are business transactions as well. A movement whose order id or transaction uid is
-the uid of one of the account's DFX business transactions belongs to that transaction: it adds no entry and no amount,
-and the DFX entry lists it in its detail (`fiatMovements`), so a buy paid from the balance is one entry, counted once.
+the same snapshot as the DFX rows) are business transactions as well. A movement that belongs to one of the account's
+DFX business transactions (rule below) adds no entry and no amount of its own, and the DFX entry lists it in its
+detail (`fiatMovements`), so a buy paid from the balance is one entry, counted once.
 Every other movement is an entry of its own, the movements of one order one entry: a deposit to the balance
 (`deposit`), a buy from it (`buy`: reserved, then settled or released), sale proceeds credited to it (`sell`), and a
 payout to the user's bank account (`payout`: reserved, then sent or returned). Its id is `f-` and the base64url
-SHA-256 of its order (or of its single movement), so it stays the same while the order goes on; its state follows the
-latest movement (`processing` while reserved, `completed`, `failed` for a released buy, `returned` for a returned
-payout), so an open order appears with its status and is updated. Its legs are fiat legs only: one of the settled
-amount once there is one, else the reserved amount, `in` for a deposit and sale proceeds, `out` for a buy and a
-payout; a failed buy and a returned payout show, as every failed or returned business transaction, what was paid and
-what came back: the `out` leg and an `in` leg of the released or returned amount. A buy's crypto arrives as a chain
-transaction of its own, a sale's crypto left as one. The movements of one order (one DFX order id) belong together:
-when any of them names the uid of one of the account's DFX business transactions, as order id or as transaction uid,
-the whole order goes into that entry, never partly into an entry of its own. `dfxReference` is the DFX order id, else
-the transaction uid, else null. While either feature is off, the history is the same as without the fiat balances.
+SHA-256 of its order (or of its single movement), so it stays the same while the order goes on. Its state comes from
+the types of its movements, whatever order the DFX API reports them in: a buy is `completed` once settled, else
+`failed` once released, else `processing`; a payout is `returned` once returned, else `completed` once sent, else
+`processing`; a deposit and sale proceeds are `completed`. So an open order appears with its status and is updated.
+Its legs are fiat legs only, each the sum of what its movements moved: for a deposit and sale proceeds the sum of their
+credits (`in`), for a buy and a payout the sum settled or sent once there is any, else the sum reserved (`out`). A
+failed buy and a returned payout show, as every failed or returned business transaction, what was paid and what came
+back: the `out` leg and an `in` leg of the sum released or returned. So does a failed or returned DFX business
+transaction paid from the balance: an `in` leg of what its movements returned, unless DFX reports a chargeback in that
+currency. A buy's crypto arrives as a chain transaction of its own, a sale's crypto left as one. A movement that names
+the uid of a DFX business transaction (as order id or transaction uid) goes to that one; the other movements of its
+order (one DFX order id) follow the oldest movement of the order that names one, so an order never goes partly into
+an entry of its own. Movements of the same time are taken in the order of their life (reserved or credited, then
+settled or sent, then released or returned). `dfxReference` is the DFX order id, else the transaction uid, else null.
+While either feature is off, the history is the same as without the fiat balances.
 
 Every wallet has this history, with or without a registered descriptor. The chain transactions are those of the
 account's addresses, the same address set the portfolio values (`accountAddressesSql`,
