@@ -385,9 +385,11 @@ and two real runs for the same head only dispatch the light checks twice (the se
   dispatches nothing for it and logs the remedy, "Take develop into the branch once, then post Review 1 for the new
   head." The same holds for a workflow at the head without `workflow_dispatch`, or no such file there. Any other error
   fails the gate's run.
-- Required checks on old branches: until the remedy, such a branch gets no light run, so its required checks never
-  arrive and it is not merged. The remedy for every old branch is to merge `develop` into it once (it then carries the
-  current workflows) and post the Review 1 comment for the new head.
+- Required checks on old branches: until the remedy, the gate dispatches no light run for such a branch. Check runs
+  belong to the commit, not to the pull request, so a check run of the same commit from another run may still show on
+  it; only a run dispatched by the gate or started by a person for that head counts. The remedy for every old branch is
+  to merge `develop` into it once (it then carries the current workflows) and post the Review 1 comment for the new
+  head.
 
 - A person can start the light checks of a branch of this repository directly (for example for this repository's own
   pull request that brings the gate, before it is merged into `develop`):
@@ -508,7 +510,18 @@ run and stays.
 
 The guard (`a38-guard.yml`) acts with `GITHUB_TOKEN`; GitHub starts no workflow run for an event that `GITHUB_TOKEN`
 caused, so its Ready starts no run. A pull request held Ready by the guard's write hold without a real light run of its
-head (no Review 1 for that head yet) is not merged.
+head (no Review 1 for that head yet) is not merged. Check runs belong to the commit, not to the pull request: for an
+ordinary pull request only a run dispatched by the gate or started by a person for that head counts, never a check run
+of the same commit from another run.
+
+Case variants of the release branches: GitHub's expressions compare without letter case, so the job conditions of the
+release-only jobs (the light jobs on `pull_request`, `a38-pr-event.yml`, `release-pr-author.yml`,
+`release-source-branch.yml`) also match a same-repo head such as `Develop` into `staging`. Each of these jobs therefore
+starts with a step that compares head, base and head repository exactly in bash ("Check the dispatched head" in the
+light jobs, "Check the release pull request" in the signal jobs) and fails for anything but `develop` -> `staging` or
+`staging` -> `main` of this repository, before any checkout. Such a run ends failed, and the guard and
+`release-pr-status.yml` follow only successful `pull_request` runs, so it starts neither. A case-variant head costs
+only the seconds of the failing first steps.
 
 Heavy suites (`.github/workflows/wallet-api-heavy.yml`, `workflow_dispatch` only): Architecture, Sync tests and Spark
 tests, each with a Postgres service. Start them for a branch with
@@ -545,8 +558,8 @@ The guard consumes the comment markers `<!-- A38-REVIEW:v1 -->` (the Review comm
 (the local CI report) (docs/a38-guard.md of the pinned agent revision); a comment of another author than `OWNER`,
 `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR` (a first-time contributor, for example) reaches it through the sweep. Its own comments stay set aside
 as in the template. Unlike the template it follows the completed light runs (`Wallet API CI`), but only dispatched ones
-and `pull_request` runs whose head is `develop` or `staging` of this repository (a release pull request); every other
-completion is set aside. A cancelled or skipped run never starts the guard: a dispatched light run that a new commit or
+and successful `pull_request` runs whose head is `develop` or `staging` of this repository (a release pull request);
+every other completion is set aside. A cancelled or skipped run never starts the guard: a dispatched light run that a new commit or
 the close of the pull request cancelled (while the new head has no Review 1 yet) has the conclusion `cancelled`, and
 the guard's condition (`github.event.workflow_run.conclusion == 'cancelled'` among the runs it sets aside, the same in
 its concurrency group) skips its job, which takes no runner. The race of the head check costs one guard job: the failed

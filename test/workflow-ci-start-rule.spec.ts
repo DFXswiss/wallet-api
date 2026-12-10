@@ -25,6 +25,8 @@ import {
   RETIRED_APP_LOGINS,
   laterStepConditionAllowed,
   LIGHT_ACTIONS,
+  RELEASE_CHECK_STEP,
+  RELEASE_SIGNAL_JOBS,
   LIGHT_JOB_KEYS,
   LIGHT_JOB_PINS,
   rawConditionAllowed,
@@ -769,10 +771,10 @@ export const STABLE_CONTROL_HASHES: Record<string, string> = {
   'ci-after-review-1.yml': '8894c16b144c584207ee1fb7489e8d9c8b446dfb34e4a71268b197ed942efa36',
   'cancel-light-wallet-api-ci.yml': 'd7e2f8b92482c1deb6394fa2975e4908313b87c81473eee40d3ac6945c31e515',
   'cancel-heavy-wallet-api-heavy.yml': '1bd9a4c99d0e779e6af4a156c1a4fea2ced20a19d63dd5cdd48bd43a4b51a5f0',
-  'a38-guard.yml': 'b31c32453f62e605de2c7cae7b65a632a4c01638459ce09cedb20a636ee91407',
-  'a38-pr-event.yml': 'ea709cb4c6843219c4c6de2146dd8207bfe27609923839635d01a90b884f2e08',
-  'release-source-branch.yml': 'c1682071850856b5dff89184fcf04b59b2caf07ddfcdc76fcd1cee5ec256a493',
-  'release-pr-author.yml': '6632f8c8694c8f5a0377f4b9d055f1d505a8080adeffaad75b6e852357517a2b',
+  'a38-guard.yml': 'e062461fafb894a4b2da9596afd4bacbf771c6ed1ca99036c3d63a762f51b891',
+  'a38-pr-event.yml': 'fbfa30d6f305c1f2eebd51eeea7d255197225dd208e1a27241d3440b44c66937',
+  'release-source-branch.yml': '749ea36e675907d88f4f1319656eeb436b4c1464e052dffca0c2780592b3fe8a',
+  'release-pr-author.yml': 'bc7fa295979c51e0d1639df634024b7a107989580a0eaddb334efee4cef150b6',
   'release-pr-status.yml': '633bc0a735904f021d7d923fe700d003074d03be7aabb4bef7f22bef925d09ac',
 };
 // The gate's script alone, pinned exactly (also covered by the hash of its file).
@@ -1088,6 +1090,84 @@ describe('CI start rule', () => {
     }
   });
 
+  it('starts every release-only signal job with the exact release check, before anything else', () => {
+    for (const [file, id] of Object.entries(RELEASE_SIGNAL_JOBS)) {
+      const job = (readWorkflow(file).jobs as Record<string, Mapping>)[id];
+      const [first] = stepsOf(job);
+      expect({ file, first }).toEqual({ file, first: RELEASE_CHECK_STEP });
+      // no checkout or other action anywhere in the job, no way around the failed step
+      expect({ file, uses: stepsOf(job).filter((step) => step.uses !== undefined) }).toEqual({ file, uses: [] });
+      for (const key of ['continue-on-error', 'defaults', 'container', 'services', 'needs']) {
+        expect({ file, key, present: key in job }).toEqual({ file, key, present: false });
+      }
+      expect({ file, ifs: stepsOf(job).filter((step) => step.if !== undefined) }).toEqual({ file, ifs: [] });
+      expect({ file, env: 'env' in readWorkflow(file) }).toEqual({ file, env: false });
+    }
+    // every job that runs only for the release pull requests (RELEASE_PR_IF) and is no light job is listed
+    for (const [file, jobs] of Object.entries(PR_JOB_IF)) {
+      for (const [id, condition] of Object.entries(jobs)) {
+        if (condition !== RELEASE_PR_IF) continue;
+        expect({ file, id, listed: RELEASE_SIGNAL_JOBS[file] === id }).toEqual({ file, id, listed: true });
+      }
+    }
+  });
+
+  it('the release check fails a case variant, a fork and every other pair (run by bash), and catches its mutations', () => {
+    const status = (run: string, headRef: string, baseRef: string, headRepo = REPO) =>
+      spawnSync('bash', ['-e', '-c', run], {
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH ?? '', HEAD_REF: headRef, BASE_REF: baseRef, HEAD_REPO: headRepo, REPO },
+      }).status;
+    const run = RELEASE_CHECK_STEP.run;
+    expect(status(run, 'develop', 'staging')).toBe(0);
+    expect(status(run, 'staging', 'main')).toBe(0);
+    for (const [headRef, baseRef, headRepo] of [
+      ['Develop', 'staging', REPO],
+      ['DEVELOP', 'staging', REPO],
+      ['develop', 'Staging', REPO],
+      ['Staging', 'main', REPO],
+      ['staging', 'MAIN', REPO],
+      ['develop', 'main', REPO],
+      ['feature', 'staging', REPO],
+      ['develop', 'staging', 'someone/wallet-api'],
+      ['develop', 'staging', REPO.toUpperCase()],
+      ['', '', ''],
+    ]) {
+      expect({ headRef, baseRef, headRepo, status: status(run, headRef, baseRef, headRepo) }).toEqual({
+        headRef,
+        baseRef,
+        headRepo,
+        status: 1,
+      });
+    }
+    const mutations: [string, string, string, [string, string, string?]][] = [
+      ['no repository check', '[ "${HEAD_REPO}" != "${REPO}" ] || ', '', ['develop', 'staging', 'x/y']],
+      [
+        'no pair check',
+        '{ [ "${pair}" != "develop -> staging" ] && [ "${pair}" != "staging -> main" ]; }',
+        'false',
+        ['feature', 'staging'],
+      ],
+      [
+        'a case-insensitive pair',
+        'pair="${HEAD_REF} -> ${BASE_REF}"',
+        'pair="$(echo "${HEAD_REF} -> ${BASE_REF}" | tr A-Z a-z)"',
+        ['Develop', 'staging'],
+      ],
+      ['no failure', '  exit 1\n', '  exit 0\n', ['Develop', 'staging']],
+    ];
+    for (const [why, original, replacement, [headRef, baseRef, headRepo]] of mutations) {
+      expect(run).toContain(original);
+      expect({
+        why,
+        real: status(run, headRef, baseRef, headRepo),
+        mutated: status(run.replace(original, replacement), headRef, baseRef, headRepo),
+      }).toEqual({ why, real: 1, mutated: 0 });
+    }
+    // the job condition alone would run the job for a case variant: this is why the step is needed
+    expect(evaluate(RELEASE_PR_IF, pullRequestContext({ head: 'Develop', base: 'staging' }))).toBe(true);
+  });
+
   it('gives the gate no concurrency group', () => {
     // a set-aside comment run (job skipped) in a shared group would replace a waiting real gate run
     const gate = readWorkflow(GATE_FILE);
@@ -1155,6 +1235,12 @@ describe('CI start rule', () => {
         "(github.event.workflow_run.head_branch == 'develop' || github.event.workflow_run.head_branch == 'staging')",
         'true',
         { event: 'pull_request', conclusion: 'success', pr: 5, branch: 'feature' },
+      ],
+      [
+        'no success requirement for a pull_request run',
+        "github.event.workflow_run.conclusion == 'success' && ",
+        '',
+        { event: 'pull_request', conclusion: 'failure', pr: 5, branch: 'Develop' },
       ],
       [
         'no cancelled check',
@@ -1378,8 +1464,18 @@ describe('CI start rule', () => {
         'pull request cancelled',
     );
     expect(prose).toContain(
-      'only dispatched ones and `pull_request` runs whose head is `develop` or `staging` of this repository',
+      'only dispatched ones and successful `pull_request` runs whose head is `develop` or `staging` of this repository',
     );
+    // case variants of the release branches, and which runs count for the merge
+    expect(prose).toContain('A case-variant head costs only the seconds of the failing first steps.');
+    expect(prose).toContain(
+      'the guard and `release-pr-status.yml` follow only successful `pull_request` runs, so it starts neither.',
+    );
+    expect(prose).toContain(
+      'Check runs belong to the commit, not to the pull request: for an ordinary pull request only a run dispatched by ' +
+        'the gate or started by a person for that head counts',
+    );
+    expect(prose).not.toMatch(/required checks never arrive|cannot be merged/);
     expect(prose).toContain('The race of the head check costs one guard job');
     // an inner `${{` or `}}` is refused
     expect(prose).toContain(
@@ -2121,6 +2217,13 @@ describe('CI start rule: what the conditions do', () => {
     // a pull_request run only of a release head of this repository
     for (const branch of ['develop', 'staging']) {
       expect(runs(workflowRunContext({ event: 'pull_request', conclusion: 'success', pr: 5, branch }))).toBe(true);
+    }
+    // a case variant such as `Develop` matches the branch comparison (no letter case), but its signal and light runs
+    // fail in their first step: a failed pull_request run never starts the guard
+    for (const branch of ['Develop', 'STAGING', 'develop']) {
+      const failed = workflowRunContext({ event: 'pull_request', conclusion: 'failure', pr: 5, branch });
+      expect({ branch, runs: runs(failed) }).toEqual({ branch, runs: false });
+      expect(group(failed)).toBe('a38-pr-guard-idle-98');
     }
     for (const [branch, headRepo] of [
       ['feature', REPO],

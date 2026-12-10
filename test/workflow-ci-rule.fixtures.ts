@@ -74,6 +74,35 @@ export const HEAD_CHECK_STEP = {
 };
 
 /**
+ * The first step of every release-only signal job (a38-pr-event.yml, release-pr-author.yml, release-source-branch.yml):
+ * the job condition compares the branch names without letter case, so a same-repo head `Develop` into staging would run
+ * the job; this step compares them exactly in bash and fails for anything but develop -> staging or staging -> main of
+ * this repository, before anything else (no checkout). The failed run never starts the guard or the status job, which
+ * follow only successful completions.
+ */
+export const RELEASE_CHECK_STEP = {
+  name: 'Check the release pull request',
+  env: {
+    HEAD_REF: '${{ github.event.pull_request.head.ref }}',
+    BASE_REF: '${{ github.event.pull_request.base.ref }}',
+    HEAD_REPO: '${{ github.event.pull_request.head.repo.full_name }}',
+    REPO: '${{ github.repository }}',
+  },
+  run:
+    'pair="${HEAD_REF} -> ${BASE_REF}"\n' +
+    'if [ "${HEAD_REPO}" != "${REPO}" ] || { [ "${pair}" != "develop -> staging" ] && [ "${pair}" != "staging -> main" ]; }; then\n' +
+    '  echo "::error::Only a release pull request (develop -> staging or staging -> main, head in ${REPO}) runs here."\n' +
+    '  exit 1\n' +
+    'fi\n',
+};
+// The release-only signal jobs that start with RELEASE_CHECK_STEP.
+export const RELEASE_SIGNAL_JOBS: Record<string, string> = {
+  'a38-pr-event.yml': 'event',
+  'release-pr-author.yml': 'signal',
+  'release-source-branch.yml': 'signal',
+};
+
+/**
  * The pinned shape of every light job besides its steps' conditions: the exact keys a job may have, its runs-on, its
  * env (a BASH_ENV or a PATH here would run code before the head check) and the actions it uses, in order. No needs, no
  * container, no services, no strategy, no defaults, no continue-on-error.
@@ -127,11 +156,14 @@ export const GUARD_COMMENT =
   `github.event.issue.pull_request && (contains(github.event.comment.body, '${REVIEW_MARKER}') || ` +
   `contains(github.event.comment.body, '${REPORT_MARKER}')) && (${trustedAuthor})`;
 /**
- * A completed run the guard does not follow: neither a dispatched light run nor a pull_request run of a release head
- * (develop or staging of this repository). Cancelled and skipped runs are set aside by the template part.
+ * A completed run the guard does not follow: neither a dispatched light run nor a successful pull_request run of a
+ * release head (develop or staging of this repository; the branch comparison has no letter case, so a case variant
+ * such as `Develop` is held off by its failed first step and the `success` requirement). Cancelled and skipped runs are
+ * set aside by the template part.
  */
 export const GUARD_RUN_SET_ASIDE =
   "!(github.event.workflow_run.event == 'workflow_dispatch' || (github.event.workflow_run.event == 'pull_request' && " +
+  "github.event.workflow_run.conclusion == 'success' && " +
   'github.event.workflow_run.head_repository.full_name == github.repository && ' +
   "(github.event.workflow_run.head_branch == 'develop' || github.event.workflow_run.head_branch == 'staging')))";
 export const GUARD_RULE_IDLE =
