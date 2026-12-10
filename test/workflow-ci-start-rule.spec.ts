@@ -113,20 +113,25 @@ export function labelNames(condition: string): string[] {
   return names;
 }
 
-const DOCKER_ACTION = /^docker\//;
+// A Docker action or a container image as a step (`uses: docker://postgres:16`).
+const DOCKER_ACTION = /^docker(?:\/|:\/\/)/;
 const DOCKER_RUN = /\bdocker(?:-compose|\s+(?:build|buildx|compose|run))\b/;
 // A Docker build or a container run, also in a deploy job that only retags images.
 const DOCKER_BUILD = /\bdocker(?:-compose|\s+(?:build|compose|run)|\s+buildx\s+(?:build|bake))\b/;
-const DOCKER_BUILD_ACTION = /^docker\/(?:build-push-action|bake-action)@/;
-// The heavy suites and every way to start a workflow from a job.
+const DOCKER_BUILD_ACTION = /^docker(?:\/(?:build-push-action|bake-action)@|:\/\/)/;
+// A browser or a started service.
+const SERVICE_RUN =
+  /\bplaywright\s+(?:install|test)\b|\bpuppeteer\b|\bcypress\b|\bsystemctl\s+start\b|\bservice\s+\S+\s+start\b|\bpg_ctl\b/;
+const SERVICE_ACTION = /^(?:browser-actions\/|cypress-io\/)/;
+// The heavy suites: their npm scripts and their jest configurations, however jest is called.
 const HEAVY_COMMAND =
-  /\bnpm\s+run\s+(?:check:architecture|test:sync|test:spark)\b|\bjest\s+-c\s+jest\.(?:architecture|sync|spark)\./;
+  /\bnpm\s+run\s+(?:check:architecture|test:sync|test:spark)\b|\bjest\b[^\n]*?(?:-c|--config)(?:\s+|=)\S*jest\.(?:architecture|sync|spark|regtest)\.config/;
 const WORKFLOW_START =
   /\bgh\s+workflow\s+run\b|\bgh\s+run\s+rerun\b|\/actions\/workflows\/[^\s"']*\/dispatches\b|\bgh\s+api\b[^\n]*\/actions\/runs\/[^\s"']*\/rerun/;
 const HEAVY_WORKFLOW_USE = /wallet-api-heavy\.ya?ml/;
 // The tools of a build or a test, which a control job never calls.
 const BUILD_TOOL = /(?:^|[\s;&|(`])(?:npm|npx|node|yarn|pnpm|make|docker)(?=\s|$)/m;
-const BUILD_ACTION = /^(?:actions\/setup-node|docker\/)/;
+const BUILD_ACTION = /^(?:actions\/setup-node|docker\/|docker:\/\/)/;
 // Docker in deploy jobs: build-and-push builds and pushes the image; promote only retags it (`docker buildx
 // imagetools`) and builds nothing.
 export const DOCKER_JOBS: Record<string, Record<string, 'build' | 'retag'>> = {
@@ -218,10 +223,15 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
         const uses = String(step.uses ?? '');
         if (HEAVY_COMMAND.test(run)) problems.push(`h) job ${id} runs a heavy suite`);
         if (WORKFLOW_START.test(run) || HEAVY_WORKFLOW_USE.test(uses)) problems.push(`h) job ${id} starts a workflow`);
+        if (SERVICE_RUN.test(run) || SERVICE_ACTION.test(uses))
+          problems.push(`h) job ${id} starts a browser or service`);
+        // Docker of a light job is rule b); build-and-push may build, promote may only retag.
         if (light || docker === 'build') continue;
         const dockerStep = DOCKER_ACTION.test(uses) || DOCKER_RUN.test(run);
         const dockerBuild = DOCKER_BUILD_ACTION.test(uses) || DOCKER_BUILD.test(run);
-        if (docker === 'retag' ? dockerBuild : dockerStep) problems.push(`h) job ${id} builds or runs Docker`);
+        const retagOnly = docker === 'retag';
+        const forbiddenDocker = (retagOnly && dockerBuild) || (!retagOnly && dockerStep);
+        if (forbiddenDocker) problems.push(`h) job ${id} builds or runs Docker`);
       }
     }
   }
@@ -260,12 +270,17 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
     if (names.includes('push')) {
       const push = triggers.push;
       const branches = isMapping(push) ? push.branches : undefined;
-      if (!Array.isArray(branches) || branches.length === 0) {
-        problems.push(`f) push lists no branches; list some of ${LONG_LIVED_BRANCHES.join(', ')}`);
+      const listed = Array.isArray(branches) ? branches.map(String) : [];
+      if (listed.length === 0) {
+        problems.push(`f) push lists no branches; list ${LONG_LIVED_BRANCHES.join(', ')}`);
       } else {
-        for (const branch of branches) {
-          if (!LONG_LIVED_BRANCHES.includes(String(branch)))
-            problems.push(`f) push names the branch ${String(branch)}`);
+        // exactly the long-lived branches: a missing one would leave its pushes (and the release pull requests whose
+        // head it is) without light checks
+        for (const branch of listed) {
+          if (!LONG_LIVED_BRANCHES.includes(branch)) problems.push(`f) push names the branch ${branch}`);
+        }
+        for (const branch of LONG_LIVED_BRANCHES) {
+          if (!listed.includes(branch)) problems.push(`f) push lacks the branch ${branch}`);
         }
       }
       for (const key of isMapping(push) ? Object.keys(push) : []) {
@@ -304,7 +319,11 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
 }
 
 const lightWorkflow = (): Mapping => ({
-  on: { pull_request: { types: [...PR_TYPES] }, push: { branches: ['develop'] }, workflow_dispatch: null },
+  on: {
+    pull_request: { types: [...PR_TYPES] },
+    push: { branches: [...LONG_LIVED_BRANCHES] },
+    workflow_dispatch: null,
+  },
   concurrency: { group: PR_GROUP, 'cancel-in-progress': true },
   jobs: { lint: { if: GATE, 'runs-on': 'ubuntu-latest', steps: [{ run: 'npm run lint' }] } },
 });
@@ -474,14 +493,21 @@ describe('CI start rule', () => {
     const anyBranch = lightWorkflow();
     (anyBranch.on as Mapping).push = null;
     expect(startRuleProblems('wallet-api-ci.yml', anyBranch)).toEqual([
-      'f) push lists no branches; list some of develop, staging, main',
+      'f) push lists no branches; list develop, staging, main',
     ]);
     const feature = lightWorkflow();
-    (feature.on as Mapping).push = { branches: ['develop', 'feature/*'], tags: ['v*'] };
+    (feature.on as Mapping).push = { branches: ['develop', 'staging', 'main', 'feature/*'], tags: ['v*'] };
     expect(startRuleProblems('wallet-api-ci.yml', feature)).toEqual([
       'f) push names the branch feature/*',
       'f) push has the filter tags',
     ]);
+    for (const only of ['main', 'develop']) {
+      const one = lightWorkflow();
+      (one.on as Mapping).push = { branches: [only] };
+      expect(startRuleProblems('wallet-api-ci.yml', one)).toEqual(
+        LONG_LIVED_BRANCHES.filter((branch) => branch !== only).map((branch) => `f) push lacks the branch ${branch}`),
+      );
+    }
     const target = lightWorkflow();
     const on = target.on as Mapping;
     on.pull_request_target = on.pull_request;
@@ -542,6 +568,53 @@ describe('CI start rule', () => {
       jobs: { ensure: { uses: './.github/workflows/wallet-api-heavy.yml' } },
     };
     expect(startRuleProblems('ensure-branches.yml', called)).toContain('h) job ensure calls the heavy workflow');
+  });
+
+  it('b) and h) refuse container images, browsers, services and heavy jest configurations in a light job', () => {
+    const image = lightWorkflow();
+    (image.jobs as Record<string, Mapping>).lint.steps = [{ uses: 'docker://postgres:16' }];
+    expect(startRuleProblems('wallet-api-ci.yml', image)).toEqual(['b) light job lint builds or runs Docker']);
+    const started = [
+      'sudo systemctl start postgresql',
+      'sudo service postgresql start',
+      'pg_ctl -D /tmp/db start',
+      'npx playwright install --with-deps',
+      'npx playwright test',
+      'node scripts/puppeteer-check.js',
+      'npx cypress run',
+    ];
+    for (const run of started) {
+      const workflow = lightWorkflow();
+      (workflow.jobs as Record<string, Mapping>).lint.steps = [{ run }];
+      expect({ run, problems: startRuleProblems('wallet-api-ci.yml', workflow) }).toEqual({
+        run,
+        problems: ['h) job lint starts a browser or service'],
+      });
+    }
+    for (const uses of ['browser-actions/setup-chrome@v1', 'cypress-io/github-action@v6']) {
+      const workflow = lightWorkflow();
+      (workflow.jobs as Record<string, Mapping>).lint.steps = [{ uses }];
+      expect(startRuleProblems('wallet-api-ci.yml', workflow)).toEqual(['h) job lint starts a browser or service']);
+    }
+    const heavyJest = [
+      'npx jest --config jest.sync.config.js',
+      'npx jest -c jest.spark.config.js --runInBand',
+      'npx jest --config=jest.architecture.config.js',
+      'node node_modules/.bin/jest -c ./jest.regtest.config.js',
+      'npm run test:sync:regtest',
+    ];
+    for (const run of heavyJest) {
+      const workflow = lightWorkflow();
+      (workflow.jobs as Record<string, Mapping>).lint.steps = [{ run }];
+      expect({ run, problems: startRuleProblems('wallet-api-ci.yml', workflow) }).toEqual({
+        run,
+        problems: ['h) job lint runs a heavy suite'],
+      });
+    }
+    // the light configuration of npm test stays allowed
+    const light = lightWorkflow();
+    (light.jobs as Record<string, Mapping>).lint.steps = [{ run: 'npx jest --config jest.config.js' }];
+    expect(startRuleProblems('wallet-api-ci.yml', light)).toEqual([]);
   });
 
   it('i) refuses build and test tools in a control job', () => {

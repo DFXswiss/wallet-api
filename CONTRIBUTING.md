@@ -310,10 +310,14 @@ head is built, and the promote job is serialized per tag with `cancel-in-progres
 
 `test/workflow-ci-start-rule.spec.ts` (part of `npm test`, so of the light check Test) reads every workflow and fails
 when a job outside its light, control or deploy lists can start automatically; when a light workflow has a trigger
-other than `pull_request`, `push` to listed branches among `develop`, `staging` and `main`, `workflow_dispatch` or
-`workflow_call`, or lacks `push` or `workflow_dispatch`; when a light job has a service, a container or a Docker step;
-when any job that starts automatically (light, control or deploy) has a service or a container, runs a heavy suite
-(`npm run check:architecture`, `npm run test:sync`, `npm run test:spark`), starts a workflow (`gh workflow run`, a
+other than `pull_request`, `push`, `workflow_dispatch` or `workflow_call`, lacks `push` or `workflow_dispatch`, or its
+`push` does not name exactly the branches `develop`, `staging` and `main` (all three, no other filter); when a light job
+has a service, a container or a Docker step (also `uses: docker://<image>`); when any job that starts automatically
+(light, control or deploy) has a service or a container, starts a browser or a service (`playwright install`,
+`playwright test`, puppeteer, cypress, `browser-actions/`, `systemctl start`, `service <name> start`, `pg_ctl`), runs a
+heavy suite (`npm run check:architecture`, `npm run test:sync`, `npm run test:spark`, or jest with
+`jest.architecture.config.js`, `jest.sync.config.js`, `jest.spark.config.js` or `jest.regtest.config.js`, also through
+`npx`), starts a workflow (`gh workflow run`, a
 workflow dispatch or re-run through the API, `gh run rerun`, a call of `wallet-api-heavy.yml`) or uses Docker outside
 the deploy jobs (`build-and-push` builds the image, `promote` only retags it); when a control job runs a build or test
 tool (`npm`, `npx`, `node`, `yarn`, `pnpm`, `make`, `docker`) or `actions/setup-node`; when a job of a pull request
