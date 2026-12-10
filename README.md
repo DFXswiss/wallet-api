@@ -219,8 +219,8 @@ with 400 `SlotKindNotSupported`.
   sync jobs (section "DFX history").
 - `fiatBalances`: `GET /v1/wallet/fiat` and the fiat balance job `dfx.fiat-balances` (section "Fiat balances"; it runs
   only while `dfxHistory` is on as well), and, with `dfxHistory` and `portfolioHistory`, the fiat balances as assets of
-  the portfolio with the fiat rate job `dfx.fiat-rates` (section "Portfolio"). Switching it on in `stg` or `prd` needs the regulatory and contractual check
-  of customer fiat balances first.
+  the portfolio with the fiat rate job `dfx.fiat-rates` (section "Portfolio"). Switching it on in `stg` or `prd` needs
+  the regulatory and contractual check of customer fiat balances first.
 - `hardwareWallets`: `bip32Derivation: true` of `POST /v1/wallet/bitcoin/:blockchain/prepare` (section "Hardware
   wallets"). While it is off, `bip32Derivation: true` answers 403 `WalletFeatureDisabled` after the family check, the
   session check, the JSON type check, and the prepare budget (429 `PrepareRateLimited`), before every check of the
@@ -1404,7 +1404,10 @@ balance at its time with what it moved of `available + reserved`, so a transfer 
 each side and never twice: a buy from the balance leaves the fiat balance when it settles and arrives as an on-chain
 transaction; a sale leaves the chain and arrives as credited sale proceeds; a reservation and its release move nothing.
 The movements the DFX API keeps do not always reach back to the first deposit: the difference to the current balance
-counts from the oldest stored movement (or from the time of the balance without movements). A fiat balance is valued in
+counts from the oldest stored movement, or, without movements, from the earlier of the balance's source time (`updated`
+of the DFX API) and the time of the link, a time that does not move while the amounts stay, whether the DFX API moves
+`updated` with each answer or only with a change; so a fiat sync that changes nothing changes neither the history nor
+the stored values. A fiat balance is valued in
 CHF, EUR, and USD at rates derived from the stored BTC prices (BTC in the currency divided by BTC in EUR or CHF; job
 `dfx.fiat-rates`, docs/sync-service.md "Fiat balances"), so a total in EUR counts EUR 1.00 as 1.00. Its state follows
 the fiat sync: `syncing` before the first sync of the linked account (its balance is not known, never 0), `stale` once

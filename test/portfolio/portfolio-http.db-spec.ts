@@ -214,7 +214,7 @@ describe('portfolio routes over HTTP', () => {
     expect([...points].sort((x, y) => x.time - y.time)).toEqual(points);
   });
 
-  it('answers the fiat balances of the linked DFX account as assets while fiatBalances and dfxHistory are on', async () => {
+  it('answers the fiat balances of the DFX link as assets while fiatBalances and dfxHistory are on', async () => {
     await prices();
     await fiatRateJob(sync, 60_000).run();
     await wallet(A, 'a1', 150_000_000);

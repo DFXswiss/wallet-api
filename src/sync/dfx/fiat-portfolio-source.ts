@@ -9,6 +9,16 @@ import {
 import type { Queryable } from '../database';
 
 /**
+ * SQL: since when the balance `alias` (a row of `fiat_balance`) is known, for the opening entry of a balance without
+ * movements: the earlier of its source time (`updated` of the DFX API) and the time of the link (`linkedAt`, SQL of a
+ * timestamptz). Not the source time alone: whether the DFX API moves it with every answer or only with a change of
+ * the balance, this time stays where it is while the amounts stay, so neither a sync that changes nothing moves the
+ * history nor does it make the account due (the portfolio's input key holds this time, src/sync/portfolio/).
+ */
+export const FIAT_KNOWN_SINCE_SQL = (alias: string, linkedAt: string): string =>
+  `least(${alias}."source_updated_at", ${linkedAt})`;
+
+/**
  * One holding as a source gives it to the pre-computed portfolio (`portfolioJob` takes these in while the fiat
  * balances are part of it): balances in the smallest unit (cents here), the ledger of confirmed changes, `complete`
  * false while the source is behind, and then `currentAt`, the time of its last sync (Unix milliseconds), up to which
@@ -38,13 +48,14 @@ export type FiatHoldingInput = {
  * `SaleProceedsCredited`.
  *
  * When the stored movements do not add up to the current balance (the DFX API keeps no older history), the difference
- * is an opening entry at the time of the oldest movement, or of the balance's source time without movements, so the
- * history never invents a jump at the current point. The holding is not known (`data` null) before the first sync, and
- * not complete while the last sync is older than {@link FIAT_STALE_AFTER_MS}.
+ * is an opening entry at the time of the oldest movement, or, without movements, at the time the balance is known
+ * since ({@link FIAT_KNOWN_SINCE_SQL}), so the history never invents a jump at the current point. The holding is not
+ * known (`data` null) before the first sync, and not complete while the last sync is older than
+ * {@link FIAT_STALE_AFTER_MS}.
  */
 export async function fiatHoldings(db: Queryable, walletAccountId: string, now: number): Promise<FiatHoldingInput[]> {
-  const [link] = await db.query<{ state: string; synced_at: Date | null }>(
-    `SELECT l."state", s."synced_at" FROM "dfx_link" l
+  const [link] = await db.query<{ state: string; synced_at: Date | null; linked_at: Date }>(
+    `SELECT l."state", s."synced_at", l."linked_at" FROM "dfx_link" l
      LEFT JOIN "fiat_sync_state" s ON s."wallet_account_id" = l."wallet_account_id"
      WHERE l."wallet_account_id" = $1`,
     [walletAccountId],
@@ -52,10 +63,11 @@ export async function fiatHoldings(db: Queryable, walletAccountId: string, now: 
   if (!link || link.state !== 'active') {
     return [];
   }
-  const balances = await db.query<{ currency: string; value: string; source_updated_at: Date }>(
-    `SELECT "currency", trunc(("available" + "reserved") * 100)::text AS "value", "source_updated_at"
-     FROM "fiat_balance" WHERE "wallet_account_id" = $1`,
-    [walletAccountId],
+  const balances = await db.query<{ currency: string; value: string; known_since: string }>(
+    `SELECT "currency", trunc(("available" + "reserved") * 100)::text AS "value",
+       floor(extract(epoch FROM ${FIAT_KNOWN_SINCE_SQL('b', '$2')}))::bigint::text AS "known_since"
+     FROM "fiat_balance" b WHERE b."wallet_account_id" = $1`,
+    [walletAccountId, link.linked_at],
   );
   const movements = await db.query<{ currency: string; time: string; amount: string }>(
     `SELECT "currency", extract(epoch FROM "created")::bigint::text AS "time",
@@ -84,8 +96,7 @@ export async function fiatHoldings(db: Queryable, walletAccountId: string, now: 
       .map((row) => ({ time: Number(row.time), amount: BigInt(row.amount) }));
     const opening = balance - ledger.reduce((sum, entry) => sum + entry.amount, 0n);
     if (opening !== 0n) {
-      const time =
-        ledger.length > 0 ? ledger[0].time : Math.floor(new Date(balanceRow.source_updated_at).getTime() / 1000);
+      const time = ledger.length > 0 ? ledger[0].time : Number(balanceRow.known_since);
       ledger.unshift({ time, amount: opening });
     }
     return {

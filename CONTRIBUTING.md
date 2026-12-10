@@ -112,8 +112,9 @@ slow job faster instead of raising its `timeout-minutes`.
   encrypted secrets (imported seeds and the wallet seed of the password wallet, with the passkey step-up of a password
   change and the migration `1798810000000-PasswordWallet`), of the asset registry with the feature switches
   (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the pre-computed portfolio (its sync job,
-  its routes, and the migrations `1798800000000-PortfolioHistory` and `1799120000000-PortfolioFiatHolding`), of the DFX history (its sync jobs, its routes, and
-  the migration `1798950000000-DfxHistory`) with its business receipts and CoinTracking export, of the wallets of an
+  its routes, and the migrations `1798800000000-PortfolioHistory` and `1799120000000-PortfolioFiatHolding`), of the
+  DFX history (its sync jobs, its routes, and the migration `1798950000000-DfxHistory`) with its business receipts and
+  CoinTracking export, of the wallets of an
   account (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat
   balances (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), among them the grants of the two
   database roles, and 100 % coverage of their modules.

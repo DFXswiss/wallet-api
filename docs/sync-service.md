@@ -458,9 +458,10 @@ Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes
   where a holding's value is not known.
 
 `asset_id` is the text key of the asset registry (`<network id>:<symbol>`, for example `Bitcoin:BTC`), or `fiat:EUR`
-and `fiat:CHF` of the source `fiat` (migration `1799120000000-PortfolioFiatHolding`), without a foreign key; `source` is a short name (`chain`, `fiat`). A further asset
-or source adds rows, no columns, and each holding is one asset of one source, so nothing is counted twice. Each value is a column per currency
-(`value_chf`, `value_eur`, `value_usd`). A value that is not known is null, never 0.
+and `fiat:CHF` of the source `fiat` (migration `1799120000000-PortfolioFiatHolding`), without a foreign key;
+`source` is a short name (`chain`, `fiat`). A further asset or source adds rows, no columns, and each holding is one
+asset of one source, so nothing is counted twice. Each value is a column per currency (`value_chf`, `value_eur`,
+`value_usd`). A value that is not known is null, never 0.
 
 **Sources.** `chain` (`bitcoin-portfolio-source.ts`): per Bitcoin blockchain on which the account registered a
 descriptor or asked for an address, one holding of BTC (`<blockchain>:BTC`) over the addresses of its descriptors
@@ -477,9 +478,10 @@ read: a wallet on another blockchain is never synced by this sync service, so it
 `dfxHistory` are on as well (`fiat` of the job's configuration): the holdings `fiat:EUR` and `fiat:CHF` of the
 account's `active` DFX link, valued at the rates of `dfx.fiat-rates`, which the module then schedules next to the
 portfolio job. The link is then a wallet of the account (`walletPartsSql`, with its `linked_at`), and the key of the
-account's inputs also holds each fiat balance, each movement, and whether the last fiat sync is within five minutes of
-the run, not the time of each fiat sync: a fiat sync that changes nothing makes no account due, one that turns the
-balances stale or current again does. A fiat holding is `syncing` before the first fiat sync, `stale` (and the
+account's inputs also holds each fiat balance (its amounts and since when it is known: the earlier of its source time
+and the link, `FIAT_KNOWN_SINCE_SQL`), each movement, and whether the last fiat sync is within five minutes of the run;
+neither the time of each fiat sync nor the source time of each answer: a fiat sync that changes nothing makes no
+account due, one that turns the balances stale or current again does. A fiat holding is `syncing` before the first fiat sync, `stale` (and the
 account's `synced_at` no later than the last fiat sync) once that sync is older than five minutes.
 
 **A run.**
@@ -714,7 +716,8 @@ warns once, and the route then answers `notSynced` for every linked account.
 - **Portfolio source.** `fiatHoldings` (`src/sync/dfx/fiat-portfolio-source.ts`) gives the holdings `fiat:EUR` and
   `fiat:CHF` (source `fiat`, cents) with their ledger: value `available + reserved`, `pending` never counted, each
   movement with what it moved of `available + reserved`, and an opening entry for what the stored movements do not
-  explain; none without an `active` link, unknown (`syncing`) before the first sync, not complete (`stale`, known
+  explain (at the oldest movement, or without movements at the earlier of the source time and the link); none without
+  an `active` link, unknown (`syncing`) before the first sync, not complete (`stale`, known
   current up to the last sync) once the last sync is older than five minutes. The portfolio job takes it in while the
   fiat balances are part of the portfolio (section "Portfolio").
 

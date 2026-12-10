@@ -2,7 +2,10 @@ import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { PORTFOLIO_STALE_AFTER_MS } from '../../src/portfolio/portfolio-model';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
+import { toCents } from '../../src/fiat/fiat-model';
 import { FIAT_RATES_JOB, fiatRateJob } from '../../src/sync/dfx/dfx-fiat-jobs';
+import type { FiatMovement } from '../../src/sync/dfx/dfx-fiat-parsers';
+import { DfxFiatStore } from '../../src/sync/dfx/dfx-fiat-store';
 import { SyncDatabase } from '../../src/sync/database';
 import { SyncMetrics } from '../../src/sync/metrics';
 import { bitcoinHoldings } from '../../src/sync/portfolio/bitcoin-portfolio-source';
@@ -758,59 +761,73 @@ describe('portfolio job (sync service)', () => {
       { wallet_account_id: A, inputs_key: '' },
       { wallet_account_id: B, inputs_key: 'k' },
     ]);
-    const fiat = `INSERT INTO "portfolio_holding" VALUES ('${A}', 'fiat:EUR', 'fiat', 'synced', 1, false, 1, 1, 1, 2, 'eur')`;
+    const fiat = `INSERT INTO "portfolio_holding"
+      VALUES ('${A}', 'fiat:EUR', 'fiat', 'synced', 1, false, 1, 1, 1, 2, 'eur')`;
     expect(await asRole(source, SYNC_ROLE, fiat)).toContain('check constraint');
     await source.runMigrations();
     expect(await asRole(source, SYNC_ROLE, fiat)).toBe('ok');
   });
 
   describe('with the fiat balances of the linked DFX account', () => {
-    /** An active DFX link of the account, as wallet-api stores it (the sealed credential is opaque here). */
-    const link = (account: string) =>
+    /**
+     * An active DFX link of the account, linked at `linkedAt` (Unix seconds), as wallet-api stores it (the sealed
+     * credential is opaque here: only the sync service opens it, and the fiat store only compares it).
+     */
+    const link = (account: string, linkedAt = NOW - 10 * DAY) =>
       source.query(
-        `INSERT INTO "dfx_link" ("wallet_account_id", "state", "credential", "key_id")
-         VALUES ($1, 'active', decode(repeat('ab', 80), 'hex'), '0123456789abcdef')`,
-        [account],
+        `INSERT INTO "dfx_link" ("wallet_account_id", "state", "credential", "key_id", "linked_at")
+         VALUES ($1, 'active', decode(repeat('ab', 80), 'hex'), '0123456789abcdef', to_timestamp($2))`,
+        [account, linkedAt],
       );
 
-    /** The fiat balance sync of the account at `syncedAt` (Unix seconds), as `dfx.fiat-balances` writes it. */
+    const cents = (amount: string) => toCents(amount) as bigint;
+
+    /**
+     * One sync of the account's fiat balances at `syncedAt` (Unix seconds), written by the store of `dfx.fiat-balances`
+     * (`DfxFiatStore.save`) as the job writes an answer of the DFX API: the balances `[available, reserved, pending]`,
+     * the answer's source time `updated` (Unix seconds), and the movements read in this sync.
+     */
     async function fiatSynced(
       account: string,
       syncedAt: number,
       eur: [string, string, string],
       chf: [string, string, string] = ['0.00', '0.00', '0.00'],
-      sourceTime = syncedAt,
+      movements: FiatMovement[] = [],
+      updated = syncedAt,
     ) {
-      await source.query(
-        `INSERT INTO "fiat_sync_state" ("wallet_account_id", "synced_at", "attempted_at")
-         VALUES ($1, to_timestamp($2), to_timestamp($2))
-         ON CONFLICT ("wallet_account_id") DO UPDATE SET "synced_at" = EXCLUDED."synced_at",
-           "attempted_at" = EXCLUDED."attempted_at"`,
-        [account, syncedAt],
+      const [row] = await source.query(`SELECT "credential", "key_id" FROM "dfx_link" WHERE "wallet_account_id" = $1`, [
+        account,
+      ]);
+      const amounts = ([available, reserved, pending]: [string, string, string]) => ({
+        available: cents(available),
+        reserved: cents(reserved),
+        pending: cents(pending),
+      });
+      const saved = await new DfxFiatStore(db).save(
+        { walletAccountId: account, credential: row.credential, keyId: row.key_id },
+        { balances: { EUR: amounts(eur), CHF: amounts(chf) }, updated: at(updated) },
+        movements,
+        at(syncedAt),
       );
-      for (const [currency, [available, reserved, pending]] of [
-        ['EUR', eur],
-        ['CHF', chf],
-      ] as const) {
-        await source.query(
-          `INSERT INTO "fiat_balance" ("wallet_account_id", "currency", "available", "reserved", "pending",
-             "source_updated_at", "synced_at")
-           VALUES ($1, $2, $3, $4, $5, to_timestamp($7), to_timestamp($6))
-           ON CONFLICT ("wallet_account_id", "currency") DO UPDATE SET "available" = EXCLUDED."available",
-             "reserved" = EXCLUDED."reserved", "pending" = EXCLUDED."pending", "synced_at" = EXCLUDED."synced_at"`,
-          [account, currency, available, reserved, pending, syncedAt, sourceTime],
-        );
-      }
+      expect(saved).toBe(true);
     }
 
-    /** A movement of the account's EUR balance at `time` (Unix seconds). */
-    const movement = (account: string, id: string, type: string, time: number, available: string, reserved: string) =>
-      source.query(
-        `INSERT INTO "fiat_balance_movement" ("wallet_account_id", "id", "type", "currency", "amount",
-           "available_delta", "reserved_delta", "created", "synced_at")
-         VALUES ($1, $2, $3, 'EUR', abs($4::numeric + $5::numeric), $4, $5, to_timestamp($6), to_timestamp($6))`,
-        [account, id, type, available, reserved, time],
-      );
+    /** A movement of an EUR balance at `time` (Unix seconds), as the DFX API reports it. */
+    const movement = (id: string, type: FiatMovement['type'], time: number, available: string, reserved: string) => {
+      const net = cents(available) + cents(reserved);
+      const moved = net === 0n ? cents(reserved) : net;
+      return {
+        id,
+        type,
+        currency: 'EUR',
+        amount: moved < 0n ? -moved : moved,
+        availableDelta: cents(available),
+        reservedDelta: cents(reserved),
+        orderId: null,
+        transactionUid: null,
+        created: at(time),
+      } as FiatMovement;
+    };
 
     /** BTC at 45'000 CHF, 50'000 EUR, and 55'000 USD, and the EUR and CHF rates the fiat rate job derives from it. */
     async function pricesWithRates() {
@@ -861,12 +878,13 @@ describe('portfolio job (sync service)', () => {
       await watched(`${account}-a1`, id, 100_000_000);
       await moved(`${account}-a1`, `${account}-tx1`, 100_000_000, 0, NOW - 2 * DAY);
       await link(account);
-      await movement(account, 'd1', 'DepositCredited', NOW - 3 * DAY, '150.00', '0.00');
-      // A reservation moves money between available and reserved and keeps the value; only the settled part leaves.
-      await movement(account, 'r1', 'BuyReserved', NOW - DAY - 3600, '-50.00', '50.00');
-      await movement(account, 's1', 'BuySettled', NOW - DAY, '0.00', '-30.00');
       // 100.00 available and 20.00 still reserved: 120.00; the pending sale proceeds of 5.00 are not counted.
-      await fiatSynced(account, syncedAt, ['100.00', '20.00', '5.00']);
+      await fiatSynced(account, syncedAt, ['100.00', '20.00', '5.00'], undefined, [
+        movement('d1', 'DepositCredited', NOW - 3 * DAY, '150.00', '0.00'),
+        // A reservation moves money between available and reserved and keeps the value; only the settled part leaves.
+        movement('r1', 'BuyReserved', NOW - DAY - 3600, '-50.00', '50.00'),
+        movement('s1', 'BuySettled', NOW - DAY, '0.00', '-30.00'),
+      ]);
     }
 
     beforeEach(pricesWithRates);
@@ -907,11 +925,13 @@ describe('portfolio job (sync service)', () => {
     /** The md5 of the account's wallets, its descriptors and, with `withLink`, its DFX link. */
     async function walletsKey(id: string, withLink: boolean): Promise<string> {
       const descriptors = await source.query(
-        `SELECT concat_ws(',', 'd', "blockchain", "id") AS "part" FROM "btc_wallet_descriptor" WHERE "wallet_account_id" = $1`,
+        `SELECT concat_ws(',', 'd', "blockchain", "id") AS "part" FROM "btc_wallet_descriptor"
+         WHERE "wallet_account_id" = $1`,
         [id],
       );
       const links = await source.query(
-        `SELECT concat_ws(',', 'f', extract(epoch FROM "linked_at")) AS "part" FROM "dfx_link" WHERE "wallet_account_id" = $1`,
+        `SELECT concat_ws(',', 'f', extract(epoch FROM "linked_at")) AS "part" FROM "dfx_link"
+         WHERE "wallet_account_id" = $1`,
         [id],
       );
       const parts = [...descriptors, ...(withLink ? links : [])].map((row: { part: string }) => row.part);
@@ -931,18 +951,45 @@ describe('portfolio job (sync service)', () => {
       expect(await points(A, '1w', 'fiat:EUR')).toEqual([]);
     });
 
+    /** The balance of the stored point of the holding and period at the first grid time after `time`. */
+    const balanceAfter = async (id: string, assetId: string, time: number) =>
+      (await points(id, '1w', assetId)).find((row: { time: string }) => Number(row.time) > time).balance;
+
     it('answers a linked account without a chain wallet', async () => {
-      await link(B);
-      // The CHF balance without movements, as of a day ago.
-      await fiatSynced(B, NOW - 60, ['0.00', '0.00', '0.00'], ['50.00', '0.00', '0.00'], NOW - DAY);
+      await link(B, NOW - 2 * DAY);
+      // The CHF balance without movements; the DFX API changed it five days ago, before the link.
+      await fiatSynced(B, NOW - 60, ['0.00', '0.00', '0.00'], ['50.00', '0.00', '0.00'], [], NOW - 5 * DAY);
       await runFiat();
       expect(await holdingValues(B)).toEqual([
         ['fiat:CHF', 'fiat', 'synced', '5000', 50, 55.56, 61.11],
         ['fiat:EUR', 'fiat', 'synced', '0', 0, 0, 0],
       ]);
       expect(await account(B)).toMatchObject({ total_chf: 50 });
-      // Without movements, the balance counts from the source time of the balance on.
-      expect((await points(B, '1w', 'fiat:CHF')).at(-2)).toMatchObject({ balance: '5000', value_chf: 50 });
+      // Without movements, the balance counts from its source time on, which is before the link.
+      expect(await balanceAfter(B, 'fiat:CHF', NOW - 6 * DAY)).toBe('0');
+      expect(await balanceAfter(B, 'fiat:CHF', NOW - 5 * DAY)).toBe('5000');
+    });
+
+    it('keeps the history and computes nothing when only the source time of an answer moves', async () => {
+      // A DFX API whose `updated` is the time of each answer: the balance without movements counts from the link on.
+      await link(B, NOW - 2 * DAY);
+      await fiatSynced(B, NOW - 60, ['0.00', '0.00', '0.00'], ['50.00', '0.00', '0.00']);
+      await runFiat();
+      expect(await balanceAfter(B, 'fiat:CHF', NOW - 3 * DAY)).toBe('0');
+      expect(await balanceAfter(B, 'fiat:CHF', NOW - 2 * DAY)).toBe('5000');
+      const before = await points(B, '1w', 'fiat:CHF');
+
+      // The next answer: the same amounts with a new source time. The account is only checked; no point moves.
+      await fiatSynced(B, NOW + 30, ['0.00', '0.00', '0.00'], ['50.00', '0.00', '0.00']);
+      const [stored] = await source.query(
+        `SELECT extract(epoch FROM "source_updated_at")::bigint AS "t" FROM "fiat_balance"
+         WHERE "wallet_account_id" = $1 AND "currency" = 'CHF'`,
+        [B],
+      );
+      expect(Number(stored.t)).toBe(NOW + 30);
+      await runFiat(NOW + 60);
+      expect(await account(B)).toMatchObject({ computed: String(NOW), checked: String(NOW + 60) });
+      expect(await points(B, '1w', 'fiat:CHF')).toEqual(before);
     });
 
     it('answers the fiat holdings syncing before the first fiat sync, never as 0', async () => {
@@ -962,7 +1009,7 @@ describe('portfolio job (sync service)', () => {
       expect(await account(A)).toMatchObject({ total_chf: 45_009, computed: String(NOW + 30) });
     });
 
-    it('marks the fiat holdings stale once their sync is older than five minutes, and computes nothing for a sync that changes nothing', async () => {
+    it('marks the fiat holdings stale after five minutes, and computes nothing for an unchanged sync', async () => {
       await walletWithFiat(A);
       await runFiat();
       const before = await totals(A, '1w');
@@ -991,8 +1038,9 @@ describe('portfolio job (sync service)', () => {
     it('recomputes the history when a movement arrives, and drops the fiat holdings when the link ends', async () => {
       await walletWithFiat(A);
       await runFiat();
-      await movement(A, 'p1', 'PayoutSent', NOW - DAY / 2, '-40.00', '0.00');
-      await fiatSynced(A, NOW, ['60.00', '20.00', '5.00']);
+      await fiatSynced(A, NOW, ['60.00', '20.00', '5.00'], undefined, [
+        movement('p1', 'PayoutSent', NOW - DAY / 2, '-40.00', '0.00'),
+      ]);
       await runFiat(NOW + 30);
       expect(await holdingValues(A)).toContainEqual(['fiat:EUR', 'fiat', 'synced', '8000', 72, 80, 88]);
       const week = await totals(A, '1w');
@@ -1000,7 +1048,8 @@ describe('portfolio job (sync service)', () => {
 
       // The link ends (revoked; the sync service deletes the fiat rows with the credential): no fiat holding is left.
       await source.query(
-        `UPDATE "dfx_link" SET "state" = 'revoked', "credential" = NULL, "key_id" = NULL WHERE "wallet_account_id" = $1`,
+        `UPDATE "dfx_link" SET "state" = 'revoked', "credential" = NULL, "key_id" = NULL
+         WHERE "wallet_account_id" = $1`,
         [A],
       );
       await runFiat(NOW + 60);

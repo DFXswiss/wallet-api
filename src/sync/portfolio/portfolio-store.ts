@@ -1,6 +1,7 @@
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
 import { requestLapsed } from '../../bitcoin/chain/address-request';
 import { FIAT_STALE_AFTER_MS } from '../../fiat/fiat-model';
+import { FIAT_KNOWN_SINCE_SQL } from '../dfx/fiat-portfolio-source';
 import {
   PORTFOLIO_CURRENCIES,
   PORTFOLIO_PERIODS,
@@ -35,10 +36,11 @@ export type StoredPrices = PortfolioPrices & { quoteRows: QuoteRow[] };
  * key as well. `$1` and `$2` are the windows of `requestExpired`.
  *
  * With `fiat` (the fiat balances are part of the portfolio), the `active` DFX link is a wallet (`walletPartsSql`), and
- * the key also holds what `fiatHoldings` reads of it: each balance (`available`, `reserved`, and its source time), each
- * movement, and whether the fiat balances were synced within `FIAT_STALE_AFTER_MS` before `now` (`nowParam`, Unix
- * milliseconds). Not the time of each fiat sync itself, so a sync that changes nothing makes no account due, but one
- * that turns the balances stale (or current again) does.
+ * the key also holds what `fiatHoldings` reads of it: each balance (`available`, `reserved`, and since when it is
+ * known, `FIAT_KNOWN_SINCE_SQL`), each movement, and whether the fiat balances were synced within
+ * `FIAT_STALE_AFTER_MS` before `now` (`nowParam`, Unix milliseconds). Neither the time of each fiat sync nor the source
+ * time of each answer, so a sync that changes nothing makes no account due, but one that turns the balances stale (or
+ * current again) does.
  */
 const accountKeysSql = (filter: string, fiat: boolean, nowParam: string) => `
   WITH "parts" AS (
@@ -47,7 +49,7 @@ const accountKeysSql = (filter: string, fiat: boolean, nowParam: string) => `
         ? `
     UNION ALL
     SELECT b."wallet_account_id", false, concat_ws(',', 'fb', b."currency", b."available", b."reserved",
-      extract(epoch FROM b."source_updated_at"))
+      floor(extract(epoch FROM ${FIAT_KNOWN_SINCE_SQL('b', 'l."linked_at"')})))
     FROM "fiat_balance" b JOIN "dfx_link" l ON l."wallet_account_id" = b."wallet_account_id" AND l."state" = 'active'
     WHERE b."wallet_account_id" ${filter}
     UNION ALL
