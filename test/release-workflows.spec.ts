@@ -2,8 +2,7 @@ import { readdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { parse } from 'yaml';
 
-// The release secrets (Docker Hub, dispatch) and the identity token of the image publish endpoint are protected by
-// GitHub environments, not by the branch check inside a workflow file that a branch can edit
+// The release secrets (Docker Hub, dispatch) and any identity token are protected by GitHub environments, not by the branch check inside a workflow file that a branch can edit
 // (docs/release-image.md, "GitHub settings of the release workflows").
 //
 // Each workflow is parsed as YAML (the `yaml` package, YAML 1.2 as GitHub reads it; anchors, aliases and merge keys
