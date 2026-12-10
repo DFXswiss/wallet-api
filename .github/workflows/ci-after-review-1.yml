@@ -10,7 +10,9 @@
 # Then it dispatches every light workflow for the head branch with the inputs pr and head; a light job runs only while
 # that head is still the head of the branch. Every other comment skips the job, which takes no runner.
 # A person may start it by hand for a pull request (workflow_dispatch with pr): it then looks for such a comment among
-# the comments of the pull request.
+# the comments of the pull request. On a draft the label `ci` comes first, then the Review 1 comment; in the reverse
+# order nothing starts until a person starts this workflow by hand or the Review 1 comment is posted again
+# (CONTRIBUTING.md; no label trigger and no schedule, which would take runners before Review 1).
 # It checks out nothing and runs no code of the pull request; it reads the pull request and the comment through the API.
 # GitHub runs issue_comment workflows only from the default branch (main): a change here takes effect once it is on main.
 # test/workflow-ci-start-rule.spec.ts pins the job condition and runs the script below against recorded answers.
@@ -100,7 +102,18 @@ jobs:
             echo "::notice::No Review 1 comment with zero defects names the head ${head_sha} of #${PR}; no CI."
             exit 0
           fi
+          # A branch created before the CI start rule carries the old light workflow, whose workflow_dispatch has no
+          # inputs: GitHub refuses the inputs with HTTP 422 "Unexpected inputs". Such a workflow runs its jobs on any
+          # workflow_dispatch, so it is dispatched once more without inputs. Every other error fails the run.
           for workflow in ${LIGHT_WORKFLOWS}; do
             echo "Dispatching ${workflow} for #${PR} at ${head_ref} ${head_sha}."
-            gh workflow run "${workflow}" --repo "${REPO}" --ref "${head_ref}" -f pr="${PR}" -f head="${head_sha}"
+            if ! out=$(gh workflow run "${workflow}" --repo "${REPO}" --ref "${head_ref}" -f pr="${PR}" -f head="${head_sha}" 2>&1); then
+              if [[ "${out}" == *"HTTP 422"* && "${out}" == *"Unexpected inputs"* ]]; then
+                echo "::notice::${workflow} on ${head_ref} has no inputs pr and head (a branch older than the CI start rule); dispatching it once more without inputs."
+                gh workflow run "${workflow}" --repo "${REPO}" --ref "${head_ref}"
+              else
+                echo "${out}" >&2
+                exit 1
+              fi
+            fi
           done

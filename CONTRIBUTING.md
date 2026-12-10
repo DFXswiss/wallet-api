@@ -315,14 +315,22 @@ default branch (`main`), so a change of the gate takes effect once it is release
 ### How CI starts
 
 - Post the Review 1 comment for the head. That is all for a pull request that is not a draft.
-- On a draft, set the label `ci` before posting Review 1. The label alone starts nothing; set after Review 1, it needs
-  the gate started by hand (below) or a new Review 1 comment.
-- A person can start the gate by hand for a pull request; it then looks for a Review 1 comment for the current head
-  among all comments of the pull request and dispatches the light checks only when it finds one:
+- On a draft, set the label `ci` first and then post the Review 1 comment. In the reverse order nothing starts: a
+  person then starts the gate by hand (`gh workflow run ci-after-review-1.yml -f pr=<n>`) or posts the Review 1
+  comment again. This order is the rule; there is no trigger on the label (a `labeled` trigger would take a runner
+  when the label comes before Review 1) and no schedule that looks for it (it would run all day).
+- A person can start the gate by hand for a pull request (it runs from the default branch); it then looks for a Review 1
+  comment for the current head among all comments of the pull request and dispatches the light checks only when it
+  finds one:
 
   ```sh
-  gh workflow run ci-after-review-1.yml --ref main -f pr=<number>
+  gh workflow run ci-after-review-1.yml -f pr=<n>
   ```
+
+- Branches created before this rule carry the old light workflow, whose `workflow_dispatch` has no inputs; GitHub
+  refuses the dispatch with `-f pr -f head` with HTTP 422 "Unexpected inputs". The gate then dispatches it once more
+  without inputs and logs a notice; the old workflow runs its jobs on every `workflow_dispatch`, without the head check.
+  Every other refusal fails the gate's run.
 
 - A person can start the light checks of a branch directly (for example for a fork's branch pushed to this repository,
   or for this repository's own pull request that brings the gate, before it is on `main`):
@@ -439,7 +447,10 @@ when:
   for the branch (the test evaluates both groups for several branch names), lacks `cancel-in-progress: true`, has a
   permission, or a job that is not skipped; or a light or heavy workflow has no canceller;
 - a job outside the light workflow carries a required check name (Format, Lint, Build, Test, in any case);
-- the gate starts any workflow but the light ones, or with another line than its pinned dispatch with `pr` and `head`;
+- the gate starts any workflow but the light ones, or with other lines than its two pinned ones (the dispatch with `pr`
+  and `head`, and the one fallback without inputs after HTTP 422 "Unexpected inputs");
+- this section no longer states the order for a draft (label `ci` first, then the Review 1 comment) word for word, or
+  no longer documents the fallback;
 - any job that starts automatically has a service or a container, starts a browser or a service, runs a heavy suite,
   starts a workflow (but the gate), uses Docker outside the deploy jobs, or a control job runs a build or test tool;
 - a deploy or serialized control workflow loses its non-cancelling concurrency, a workflow other than a control
