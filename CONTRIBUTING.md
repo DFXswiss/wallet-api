@@ -171,8 +171,13 @@ No workflow uses `pull_request_target`; `test/workflow-triggers.spec.ts` (part o
 of a pull request runs on `pull_request` with a read-only token and reads no secret. Work that needs a write permission
 or a secret is split: an unprivileged `pull_request` workflow only names the event, and a `workflow_run` workflow that
 runs from the default branch and never checks out or runs pull request code does the privileged part. The A38 guard
-works this way: `a38-pr-event.yml` runs on every pull request event without permissions, and `a38-guard.yml` follows
-its completion through `workflow_run` and finds the pull request by the run's head branch and head SHA.
+works this way, within the CI start rule (section "CI start rule"): `a38-pr-event.yml` runs without permissions only
+for the release pull requests (into `staging` or `main`, its job only for `develop` -> `staging` and `staging` ->
+`main` from this repository, opened by `github-actions[bot]`), and `a38-guard.yml` follows its completion through
+`workflow_run`. An ordinary pull request has no signal run: it reaches the guard through trusted Review and local CI
+report comments (`issue_comment`), through the completion of its dispatched light run (`workflow_run` of
+`Wallet API CI`) and through the sweep at minutes 17 and 47. The guard finds the pull request by the run's head branch
+and head SHA.
 
 The two gates of pull requests into `staging` and `main` are the commit statuses "Release PR from the bot" (the author
 is `github-actions[bot]`) and "Release source branch" (the head is `develop` of this repository for a pull request into
@@ -183,7 +188,8 @@ sweep reads this through the compare API). `release-pr-status.yml` posts them wi
 minutes, on `workflow_dispatch`, and, for speed, on `workflow_run` when a signal completes: `release-pr-author.yml`
 ("Release PR author", job "Release PR author signal"), `release-source-branch.yml` ("Release source branch", job
 "Release source branch signal") or `a38-pr-event.yml`. The signals run on `pull_request` without permissions and run
-nothing of the pull request. Every run reads all open pull requests into `staging` and `main` through the API (never
+nothing of the pull request; their jobs run only for the release pull requests (another pull request into `staging` or
+`main` gets its failing statuses from the sweep, section "CI start rule"). Every run reads all open pull requests into `staging` and `main` through the API (never
 `workflow_run.pull_requests` or artifacts) and posts both statuses on each head, `failure` for every pull request whose
 author is not the bot, whose head is not the expected branch of this repository, or, into `main`, whose `staging` head
 carries a non-merge commit on neither `main` nor `develop`, also when its signal run is missing.
@@ -379,7 +385,8 @@ service, database, browser or Docker build and take well under a minute each (Fo
 and `head`), on a push to `develop`, `staging` or `main`, and on `pull_request` into `staging` or `main` with the types
 `opened`, `synchronize` and `reopened`, where every job runs only for a release pull request. There is no `labeled` and
 no `ready_for_review` trigger: neither a label nor leaving draft starts CI. The concurrency group is
-`light-wallet-api-ci-<branch>` (a release pull request: `light-wallet-api-ci-release-pr-<number>`) with
+`light-wallet-api-ci-<branch>` (a release pull request: `light-wallet-api-ci-release-pr:<number>`; no branch name can
+hold the colon, so the two never collide) with
 `cancel-in-progress: true`.
 
 Before Review 1 no CI runs on a pull request; only the review-process runs on trusted A38 comments above. What still

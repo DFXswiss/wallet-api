@@ -70,7 +70,7 @@ export const STATUS_GROUP =
 /** The concurrency groups of the light and heavy workflows and of their cancellers. */
 export const LIGHT_GROUP =
   "light-wallet-api-ci-${{ github.event_name == 'pull_request' && " +
-  "format('release-pr-{0}', github.event.pull_request.number) || github.ref_name }}";
+  "format('release-pr:{0}', github.event.pull_request.number) || github.ref_name }}";
 export const LIGHT_CANCEL_GROUP = 'light-wallet-api-ci-${{ github.ref_name }}';
 export const HEAVY_GROUP = 'heavy-wallet-api-heavy-${{ github.ref_name }}';
 export const HEAVY_CANCEL_GROUP = 'heavy-wallet-api-heavy-${{ github.ref_name }}';

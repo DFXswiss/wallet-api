@@ -39,7 +39,9 @@ concurrency:
   # One group per branch (a release pull request: per pull request number). The canceller
   # cancel-light-wallet-api-ci.yml joins the group of a branch on every push to it, so a newer commit cancels the run
   # of the older one at once, without a runner.
-  group: light-wallet-api-ci-${{ github.event_name == 'pull_request' && format('release-pr-{0}', github.event.pull_request.number) || github.ref_name }}
+  # A release pull request's key `release-pr:<number>` holds a colon, which no branch name can (git check-ref-format),
+  # so it never shares a group with a branch.
+  group: light-wallet-api-ci-${{ github.event_name == 'pull_request' && format('release-pr:{0}', github.event.pull_request.number) || github.ref_name }}
   cancel-in-progress: true
 
 jobs:

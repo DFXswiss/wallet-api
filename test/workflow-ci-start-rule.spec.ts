@@ -813,6 +813,11 @@ describe('CI start rule', () => {
     expect(prose).toContain('There is no window in which such a pull request passes.');
     // old branches: what can be skipped and the remedy
     expect(prose).toContain('The remedy for every old branch is to merge `develop` into it');
+    // the whole document: the A38 signal runs only for the release pull requests
+    const all = contributing.replace(/\s+/g, ' ');
+    expect(all).toContain('`a38-pr-event.yml` runs without permissions only for the release pull requests');
+    expect(all).toContain('An ordinary pull request has no signal run');
+    expect(all).not.toMatch(/runs on every pull request event/);
     expect(prose).toContain(
       'It dispatches with `-f pr -f head` only when that workflow declares both inputs. A branch created before this ' +
         'rule carries the old light workflow, whose `workflow_dispatch` has no inputs (GitHub would refuse them with ' +
@@ -1216,8 +1221,16 @@ describe('CI start rule', () => {
         expect({ file, branch, pushed }).toEqual({ file, branch, pushed: dispatched });
       }
     }
-    // a release pull request's run has a group of its own, keyed by its number
-    expect(interpolate(LIGHT_GROUP, pullRequestContext({ number: 5 }))).toBe('light-wallet-api-ci-release-pr-5');
+    // a release pull request's run has a group of its own, keyed by its number with a colon, which no branch name can
+    // hold (git check-ref-format), so no branch's dispatch, push or canceller run ever shares it
+    const release = interpolate(LIGHT_GROUP, pullRequestContext({ number: 5 }));
+    expect(release).toBe('light-wallet-api-ci-release-pr:5');
+    const key = release.slice('light-wallet-api-ci-'.length);
+    expect(key).toContain(':');
+    for (const branch of ['release-pr-5', 'release-pr/5', 'release-pr5', 'develop']) {
+      expect(interpolate(LIGHT_CANCEL_GROUP, pushContext(branch))).not.toBe(release);
+      expect(interpolate(LIGHT_GROUP, dispatchContext(branch, { pr: '5', head: 'a'.repeat(40) }))).not.toBe(release);
+    }
     expect(interpolate(LIGHT_GROUP, pushContext('develop'))).toBe('light-wallet-api-ci-develop');
   });
 
