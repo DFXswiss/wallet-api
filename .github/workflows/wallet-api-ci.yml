@@ -1,27 +1,37 @@
-# Checks of every pull request and of every push to the long-lived branches.
+# The light checks of every pull request and of every push to the long-lived branches: Format, Lint, Build, Test.
+# None of them needs a service, a database, a browser or a Docker build. The heavy suites (Architecture, Sync tests,
+# Spark tests) are in wallet-api-heavy.yml and start only by hand (CONTRIBUTING.md, "CI start rule").
 # Runs on GitHub-hosted runners only. Pull requests from forks get no secret: no job here reads one, and the
 # token is read-only. Keep every run under ten minutes; make a slow job faster instead of raising timeout-minutes.
+# test/workflow-ci-start-rule.spec.ts (part of npm test) enforces the triggers, the job gate and the concurrency below.
 
 name: Wallet API CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
   push:
     branches:
       - develop
       - staging
       - main
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: wallet-api-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # One group per pull request (or pushed ref): a newer commit cancels the run of the older one at once.
+  # A `labeled` event for another label gets a group of its own, so it cancels nothing.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'ci' && format('-label-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
 
 jobs:
   format:
     name: Format
+    # CI start rule (CONTRIBUTING.md): on a pull request only when it is not a draft or carries the label `ci`;
+    # a `labeled` event only for the label `ci`.
+    if: github.event_name != 'pull_request' || ((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'ci')) && (github.event.action != 'labeled' || github.event.label.name == 'ci'))
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -37,6 +47,9 @@ jobs:
 
   lint:
     name: Lint
+    # CI start rule (CONTRIBUTING.md): on a pull request only when it is not a draft or carries the label `ci`;
+    # a `labeled` event only for the label `ci`.
+    if: github.event_name != 'pull_request' || ((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'ci')) && (github.event.action != 'labeled' || github.event.label.name == 'ci'))
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -52,6 +65,9 @@ jobs:
 
   build:
     name: Build
+    # CI start rule (CONTRIBUTING.md): on a pull request only when it is not a draft or carries the label `ci`;
+    # a `labeled` event only for the label `ci`.
+    if: github.event_name != 'pull_request' || ((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'ci')) && (github.event.action != 'labeled' || github.event.label.name == 'ci'))
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -65,8 +81,12 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run build
 
+  # npm test runs the *.spec.ts files only; the *.db-spec.ts database tests run in wallet-api-heavy.yml.
   test:
     name: Test
+    # CI start rule (CONTRIBUTING.md): on a pull request only when it is not a draft or carries the label `ci`;
+    # a `labeled` event only for the label `ci`.
+    if: github.event_name != 'pull_request' || ((!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'ci')) && (github.event.action != 'labeled' || github.event.label.name == 'ci'))
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:
@@ -82,103 +102,3 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm test
-
-  # The database checks of CONTRIBUTING.md. Each job has a Postgres server of its own that the tests wipe.
-  architecture:
-    name: Architecture
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: wallet
-          POSTGRES_PASSWORD: wallet
-          POSTGRES_DB: wallet_architecture
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U wallet"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
-    env:
-      ENVIRONMENT: loc
-      WALLET_SESSION_SECRET: wallet-api-ci-test-secret-32-characters
-      ARCHITECTURE_TEST_DATABASE_URL: postgres://wallet:wallet@127.0.0.1:5432/wallet_architecture
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24.24.0
-          cache: npm
-      - run: npm ci --no-audit --no-fund
-      - run: npm run check:architecture
-
-  sync:
-    name: Sync tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: wallet
-          POSTGRES_PASSWORD: wallet
-          POSTGRES_DB: wallet_sync_test
-        ports:
-          - 55432:5432
-        options: >-
-          --health-cmd "pg_isready -U wallet"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
-    env:
-      ENVIRONMENT: loc
-      WALLET_SESSION_SECRET: wallet-api-ci-test-secret-32-characters
-      SYNC_TEST_DATABASE_URL: postgres://wallet:wallet@127.0.0.1:55432/wallet_sync_test
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24.24.0
-          cache: npm
-      - run: npm ci --no-audit --no-fund
-      - run: npm run test:sync
-
-  spark:
-    name: Spark tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: wallet
-          POSTGRES_PASSWORD: wallet
-          POSTGRES_DB: wallet_sync_test
-        ports:
-          - 55432:5432
-        options: >-
-          --health-cmd "pg_isready -U wallet"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
-    env:
-      ENVIRONMENT: loc
-      WALLET_SESSION_SECRET: wallet-api-ci-test-secret-32-characters
-      SYNC_TEST_DATABASE_URL: postgres://wallet:wallet@127.0.0.1:55432/wallet_sync_test
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24.24.0
-          cache: npm
-      - run: npm ci --no-audit --no-fund
-      - run: npm run test:spark
