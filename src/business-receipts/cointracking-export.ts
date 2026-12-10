@@ -38,7 +38,13 @@ export const COINTRACKING_EXCHANGE = 'DFX Wallet';
 export const COINTRACKING_SCOPES = ['all', 'withoutDfxExport'] as const;
 export type CoinTrackingScope = (typeof COINTRACKING_SCOPES)[number];
 
-/** The kinds the CoinTracking export of the DFX account holds: buys, sells, swaps, and referral rewards. */
+/**
+ * The kinds the CoinTracking export of the DFX account holds: buys, sells, swaps, and referral rewards. The entries of
+ * the fiat balance of these kinds (a buy from the balance, sale proceeds credited to it) are left out with them: the
+ * trade of that export already moves the fiat side. A deposit to the balance and a `payout` from it are bank transfers
+ * that export does not hold as trades, so `withoutDfxExport` keeps them, and the two exports together count nothing
+ * twice.
+ */
 export const DFX_EXPORTED_KINDS: ReadonlySet<string> = new Set(['buy', 'sell', 'swap', 'referral']);
 
 /** Absent is `all`; otherwise exactly one of {@link COINTRACKING_SCOPES}, else 400 `ScopeInvalid`. */
@@ -52,8 +58,18 @@ export function parseScope(raw: unknown): CoinTrackingScope {
   return raw as CoinTrackingScope;
 }
 
-/** A completed entry of the history with the stored BTC price in EUR at its valuation time (null without one). */
-export type ExportEntry = { entry: HistoryEntryDetail; eurPrice: StoredPrice | null };
+/**
+ * A completed entry of the history with the stored BTC price in EUR at its valuation time (null without one), and the
+ * stored value of one unit of another fiat currency (CHF) in EUR at that time, by ISO code, where one is stored.
+ */
+export type ExportEntry = {
+  entry: HistoryEntryDetail;
+  eurPrice: StoredPrice | null;
+  fiatEurPrices?: Readonly<Partial<Record<string, StoredPrice>>>;
+};
+
+/** The stored prices an entry is valued in EUR with. */
+type Prices = Pick<ExportEntry, 'eurPrice' | 'fiatEurPrices'>;
 
 /** Amounts of the export are computed with this many fraction digits and printed without trailing zeros. */
 const SCALE = 18;
@@ -95,14 +111,22 @@ function centsText(cents: bigint): string {
   return `${digits.slice(0, -2)}.${digits.slice(-2)}`;
 }
 
-/** The value in EUR of a side, in cents: an amount in EUR at its face value, BTC at the stored price; else null. */
-function eurValue(side: Side, eurPrice: StoredPrice | null): bigint | null {
+/**
+ * The value in EUR of a side, in cents: an amount in EUR at its face value, another fiat currency (CHF) at its stored
+ * rate in EUR, BTC at the stored price; else null.
+ */
+function eurValue(side: Side, prices: Prices): bigint | null {
   if ('currency' in side.unit) {
-    return side.unit.currency === 'EUR' ? (side.units + 5n * 10n ** 15n) / 10n ** 16n : null;
+    if (side.unit.currency === 'EUR') {
+      return (side.units + 5n * 10n ** 15n) / 10n ** 16n;
+    }
+    const rate = prices.fiatEurPrices?.[side.unit.currency];
+    const asset = { id: unitKey(side.unit), symbol: side.unit.currency, decimals: SCALE };
+    return rate ? fiatCents({ asset, units: side.units }, rate.price) : null;
   }
-  if (side.unit.assetId === STORED_PRICE_ASSET_ID && eurPrice) {
+  if (side.unit.assetId === STORED_PRICE_ASSET_ID && prices.eurPrice) {
     const asset = { id: side.unit.assetId, symbol: 'BTC', decimals: SCALE };
-    return fiatCents({ asset, units: side.units }, eurPrice.price);
+    return fiatCents({ asset, units: side.units }, prices.eurPrice.price);
   }
   return null;
 }
@@ -150,10 +174,10 @@ function oneSided(
   type: string,
   side: 'buy' | 'sell',
   amount: Side,
-  eurPrice: StoredPrice | null,
+  prices: Prices,
   fee?: Side,
 ): CoinTrackingRow {
-  const value = eurValue(amount, eurPrice);
+  const value = eurValue(amount, prices);
   return row(entry, {
     type,
     [side]: amount,
@@ -178,14 +202,15 @@ function outflow(entry: HistoryEntryDetail, input: Side): { sold: Side; network:
 /**
  * A buy, a sell, or a swap as a trade: what left the wallet (the amount paid, in which the fees DFX charged are
  * included, plus the wallet's own network fee in that unit) is sold, the output is bought, and the fees DFX charged
- * plus that network fee are named as the fee. A trade against EUR has the value of its EUR side on both sides;
- * otherwise each side has its own value.
+ * plus that network fee are named as the fee. A trade against a fiat currency has the EUR value of its fiat side on
+ * both sides (EUR at face value, CHF at its stored rate in EUR; the amount DFX booked defines the trade's value); a
+ * trade against CHF without a stored rate, and a trade without a fiat side, have each side's own value.
  */
-function trade(entry: HistoryEntryDetail, input: Side, output: Side, eurPrice: StoredPrice | null): CoinTrackingRow {
+function trade(entry: HistoryEntryDetail, input: Side, output: Side, prices: Prices): CoinTrackingRow {
   const { sold, network } = outflow(entry, input);
   const fee = { unit: input.unit, units: feesIn(entry, input, isIncluded) + network.units };
-  const soldValue = eurValue(sold, eurPrice);
-  const boughtValue = eurValue(output, eurPrice);
+  const soldValue = eurValue(sold, prices);
+  const boughtValue = eurValue(output, prices);
   const eurSide = 'currency' in sold.unit ? soldValue : 'currency' in output.unit ? boughtValue : null;
   return row(entry, {
     type: 'Trade',
@@ -200,9 +225,13 @@ function trade(entry: HistoryEntryDetail, input: Side, output: Side, eurPrice: S
 
 /**
  * The CoinTracking row of one completed entry, or null when it moved nothing of the wallet (for example a transfer
- * between its own addresses without a fee).
+ * between its own addresses without a fee). An entry of the fiat balance has a fiat leg only: a deposit and credited
+ * sale proceeds are a `Deposit` of the currency, a payout and a buy from the balance (whose crypto arrives as an entry
+ * of its own) a `Withdrawal` of it.
  */
-export function cointrackingRow({ entry, eurPrice }: ExportEntry): CoinTrackingRow | null {
+export function cointrackingRow(item: ExportEntry): CoinTrackingRow | null {
+  const { entry } = item;
+  const prices: Prices = item;
   const input = sideOf(entry, 'out');
   const output = sideOf(entry, 'in');
   switch (entry.kind) {
@@ -210,24 +239,27 @@ export function cointrackingRow({ entry, eurPrice }: ExportEntry): CoinTrackingR
     case 'sell':
     case 'swap':
       if (input && output) {
-        return trade(entry, input, output, eurPrice);
+        return trade(entry, input, output, prices);
       }
       if (input) {
         const { sold, network } = outflow(entry, input);
-        return oneSided(entry, 'Withdrawal', 'sell', sold, eurPrice, network);
+        return oneSided(entry, 'Withdrawal', 'sell', sold, prices, network);
       }
-      return output ? oneSided(entry, 'Deposit', 'buy', output, eurPrice) : null;
+      return output ? oneSided(entry, 'Deposit', 'buy', output, prices) : null;
     case 'referral':
-      return output ? oneSided(entry, 'Reward / Bonus', 'buy', output, eurPrice) : null;
+      return output ? oneSided(entry, 'Reward / Bonus', 'buy', output, prices) : null;
+    case 'payout':
+      // A bank payout from the fiat balance of the linked DFX account: the currency leaves the balance.
+      return input ? oneSided(entry, 'Withdrawal', 'sell', input, prices) : null;
     case 'deposit':
     case 'receive':
-      return output ? oneSided(entry, 'Deposit', 'buy', output, eurPrice) : null;
+      return output ? oneSided(entry, 'Deposit', 'buy', output, prices) : null;
     case 'send': {
       if (!input) {
         return null;
       }
       const { sold, network } = outflow(entry, input);
-      return oneSided(entry, 'Withdrawal', 'sell', sold, eurPrice, network);
+      return oneSided(entry, 'Withdrawal', 'sell', sold, prices, network);
     }
     case 'self': {
       const fee = entry.fees.find((each) => each.kind === 'network' && each.assetId !== undefined);
@@ -240,7 +272,7 @@ export function cointrackingRow({ entry, eurPrice }: ExportEntry): CoinTrackingR
         sell: paid,
         txid: txidOf(entry, 'self'),
         buyValue: null,
-        sellValue: eurValue(paid, eurPrice),
+        sellValue: eurValue(paid, prices),
       });
     }
   }

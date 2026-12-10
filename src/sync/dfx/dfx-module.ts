@@ -5,6 +5,7 @@ import type { SyncModuleFactory } from '../sync-app';
 import type { CredentialBox } from './credential-box';
 import { DfxHistoryClient, DfxHttpError } from './dfx-client';
 import { readDfxSyncConfig } from './dfx-config';
+import { fiatBalancesEnabled } from './dfx-fiat-config';
 import { parseDfxHistory } from './dfx-parser';
 import { DfxStore, DueLink } from './dfx-store';
 import { dfxState, fingerprint, matchHistory } from './history-matcher';
@@ -153,8 +154,8 @@ export function matchJob(
       const due = await matches.dueAccounts(batch + 1);
       for (const account of due.slice(0, batch)) {
         try {
-          await matches.rematch(account, (chain, dfx) => {
-            const entries = matchHistory(chain, dfx);
+          await matches.rematch(account, (chain, dfx, fiat) => {
+            const entries = matchHistory(chain, dfx, fiat);
             return { entries, fingerprint: fingerprint(entries) };
           });
           matched += 1;
@@ -181,16 +182,21 @@ export function matchJob(
 
 /**
  * The DFX history part of the sync service. It has no jobs while the feature `dfxHistory` is off; while it is on, the
- * matching job runs, and the link job too when the DFX API and the credential key are configured.
+ * matching job runs, and the link job too when the DFX API and the credential key are configured. The matching takes
+ * the movements of the fiat balances in only while `fiatBalances` is on as well (`fiatOn`, the switch of the fiat
+ * balance part, src/sync/dfx/dfx-fiat-config.ts); otherwise the history is the same as without the fiat balances.
  */
 export const dfxModule =
-  (featureOn?: (environment: WalletEnvironment) => boolean): SyncModuleFactory =>
+  (
+    featureOn?: (environment: WalletEnvironment) => boolean,
+    fiatOn: (environment: WalletEnvironment) => boolean = fiatBalancesEnabled,
+  ): SyncModuleFactory =>
   ({ env, config, db, log, trigger }) => {
     const dfx = readDfxSyncConfig(env, config.environment, featureOn);
     if (!dfx.enabled) {
       return { jobs: [] };
     }
-    const jobs = [matchJob(new HistoryStore(db), log, trigger)];
+    const jobs = [matchJob(new HistoryStore(db, { fiatBalances: fiatOn(config.environment) }), log, trigger)];
     if (dfx.link === null) {
       log.warn('DFX link sync not configured: SYNC_DFX_API_URL and SYNC_DFX_CREDENTIAL_KEY are unset');
     } else {

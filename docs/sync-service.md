@@ -694,7 +694,10 @@ warns once, and the route then answers `notSynced` for every linked account.
   currency the movements created at or after one hour before the newest stored one (`HISTORY_OVERLAP_MS`, so a movement
   the DFX API shows only after a newer one is still read; one read again is stored once; pages of 100, the next page
   from the newest time of the page before, at most 20 pages per currency and run), stored in one transaction with
-  `fiat_sync_state.synced_at`.
+  `fiat_sync_state.synced_at`. When a movement is new or changed in what the merged history shows of it (type,
+  currency, amount, order id, transaction uid, time), the same transaction marks the account's history due
+  (`wallet_history_state.due`, created for an account never matched), after the lock of the link, the lock order of
+  `history.match` (section "DFX history" below); movements read again unchanged mark nothing.
   Like `dfx.links`, the store first locks the link while it is still `active` with the sealed credential that was read
   (`FOR UPDATE`), so nothing is stored for a link that was unlinked, refused, or linked again meanwhile. A failure for
   one account (`unauthorized`, `http-<status>`, `no-json`, `too-large`, `malformed`, `unreachable`, `history-stuck`, or
@@ -711,8 +714,10 @@ warns once, and the route then answers `notSynced` for every linked account.
   `price_point` rows of the assets `eur` and `chf`. No further source is asked. A derived quote carries the older
   `source_time` and `synced_at` of its two BTC quotes, and every point of a derived series the oldest `synced_at` of its
   two BTC series, so a rate never looks fresher than the BTC prices it comes from; a series is written again when its
-  points or that time change. They value the fiat holdings of the pre-computed portfolio. The portfolio job keys on
-  every stored price series, so these rows would make it compute every account again without any holding using them;
+  points or that time change. They value the fiat holdings of the pre-computed portfolio, and on the business receipts
+  and in the CoinTracking export an amount in EUR or CHF in the other currency (README.md, "Business receipts"). The
+  portfolio job keys on every stored price series, so these rows would make it compute every account again without any
+  holding using them;
   the portfolio module (`src/sync/portfolio/portfolio.module.ts`) therefore schedules this job, and only while the fiat
   balances are part of the portfolio (`portfolioHistory`, `fiatBalances`, and `dfxHistory` on; section "Portfolio").
 - **Portfolio source.** `fiatHoldings` (`src/sync/dfx/fiat-portfolio-source.ts`) gives the holdings `fiat:EUR` and
@@ -791,7 +796,17 @@ again.
   match's snapshot is older than the match: such a chain transaction or link makes the account due once more a minute
   after it was written (`COMMIT_MARGIN_SECONDS`). A change of the DFX rows during a match fails the match's write of
   the state row with a serialization failure, also for an account that had no link at the snapshot, and the account
-  stays due.
+  stays due. New or changed movements of the fiat balances mark the account due as well (`dfx.fiat-balances`, section
+  "Fiat balances").
+- **Fiat balances.** While the features `fiatBalances` and `dfxHistory` are both on, a match also reads the movements
+  of the account's fiat balances of its `active` link (`fiat_balance_movement`) in its snapshot, after the lock of the
+  link: a movement that names the uid of one of the account's DFX rows (as order id or transaction uid) is listed in
+  the detail of that DFX entry (`fiatMovements`), and the other movements of its order with it, every other order or
+  movement becomes an entry of the fiat balance (`deposit`, `buy`, `sell`, `payout`, id `f-<hash>`; README.md "DFX
+  history"). Every writer takes the link row first and the state row after it: the match `FOR SHARE`, the DFX link
+  job and the fiat balance store `FOR UPDATE`, so they never wait for each other in the opposite order. A fiat store
+  that comes during a match waits for it and then marks the account due. While either feature is off, the match does
+  not read the movements and the history is the same as without them.
 - **Backlog.** A run matches at most 50 accounts (`MATCH_BATCH`). Accounts due for a change come before the periodic
   rematches, so a backlog of those never delays a change; with more accounts due than a run matches, the job runs
   again right after a run that matched at least one account instead of waiting for its interval. A run in which every

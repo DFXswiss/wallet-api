@@ -11,6 +11,15 @@ import type {
   HistoryRate,
   HistoryState,
 } from '../../dfx-history/history-entry';
+import {
+  FiatHistoryEntry,
+  StoredFiatMovement,
+  fiatHistoryEntries,
+  fiatMovementView,
+  fiatMovementsByReference,
+  returnedAmounts,
+} from '../../fiat/fiat-history';
+import { formatCents } from '../../fiat/fiat-model';
 import type { DfxRow } from './dfx-parser';
 
 /** One chain transaction of the wallet account, summed over the account's addresses on one network. */
@@ -471,22 +480,123 @@ function chainEntry(tx: ChainTx): MatchedEntry {
 }
 
 /**
+ * The id of an entry of the fiat balance: `f-` and the SHA-256 of its group key (`fiat:<key>` of `fiatHistoryEntries`,
+ * which names the order or the single movement) in base64url, so it is the same in every match and fits the ids of
+ * `wallet_history_entry` (`<letter>-` and up to 200 of `[A-Za-z0-9_-]`).
+ */
+export function fiatEntryId(key: string): string {
+  return `f-${createHash('sha256').update(key).digest('base64url')}`;
+}
+
+const FIAT_PAYMENT_METHODS: Readonly<Record<FiatHistoryEntry['kind'], HistoryDetail['paymentMethod']>> = {
+  deposit: 'bank',
+  payout: 'bank',
+  buy: null,
+  sell: null,
+};
+
+/**
+ * The row of an entry of the fiat balance (`fiatHistoryEntries`): its legs are the fiat leg only (a buy's crypto
+ * arrives as a chain transaction of its own, a sale's crypto left as one), no fees or rates, the payment method `bank`
+ * for a deposit and a payout, its times from its first and last movement (completed with the last one once it is
+ * `completed` or `returned`), and its movements in the detail.
+ */
+function fiatEntry(fiat: FiatHistoryEntry, movements: ReadonlyMap<string, StoredFiatMovement>): MatchedEntry {
+  const own = fiat.movementIds.map((id) => movements.get(id) as StoredFiatMovement);
+  const created = own[0].created.toISOString();
+  const updated = own[own.length - 1].created.toISOString();
+  const id = fiatEntryId(fiat.id);
+  return {
+    id,
+    kind: fiat.kind,
+    state: fiat.state,
+    time: own[0].created,
+    dfxUid: null,
+    entry: {
+      id,
+      kind: fiat.kind,
+      state: fiat.state,
+      time: fiat.time,
+      legs: [],
+      fiatLegs: fiat.fiatLegs,
+      chainTxIds: [],
+      dfxReference: fiat.dfxReference,
+    },
+    detail: {
+      fees: [],
+      rates: [],
+      paymentMethod: FIAT_PAYMENT_METHODS[fiat.kind],
+      times: {
+        created,
+        updated,
+        completed: fiat.state === 'completed' || fiat.state === 'returned' ? updated : null,
+      },
+      chainTransactions: [],
+      dfx: null,
+      fiatMovements: own.map(fiatMovementView),
+    },
+  };
+}
+
+/**
+ * A failed or returned DFX business transaction paid from the fiat balance shows what came back to the balance: an
+ * `in` leg of the released or returned amount of its movements, per currency, unless the entry has an `in` leg of that
+ * currency already (a chargeback DFX reports), so nothing comes back twice.
+ */
+function addReturned(entry: MatchedEntry, movements: readonly StoredFiatMovement[]): void {
+  for (const [currency, amount] of returnedAmounts(movements)) {
+    if (!entry.entry.fiatLegs.some((leg) => leg.direction === 'in' && leg.currency === currency)) {
+      entry.entry.fiatLegs.push({ currency, amount: formatCents(amount), direction: 'in' });
+    }
+  }
+}
+
+/**
  * The merged history of one wallet account: one entry per DFX business transaction, carrying every chain transaction
  * of the wallet it names (its pay-in, its payout, its chargeback), and one entry per chain transaction that no DFX
  * business transaction names. A chain transaction is never counted twice: once a DFX transaction names it, it has no
  * entry of its own, and its amount counts in the DFX entry's legs only (several DFX transactions paid out in one chain
  * transaction each name it). The DFX amounts are the amounts of the business transaction; the wallet's chain amount of
  * each named transaction is in the detail.
+ *
+ * `fiatMovements` are the movements of the fiat balances of the account's active DFX link (empty while the fiat
+ * balances are off). An order (its movements with one order id) of which a movement names the uid of one of the DFX
+ * rows, as order id or transaction uid, belongs as a whole to that business transaction: it adds no entry and no
+ * amount, and the DFX entry lists its movements in its detail (`fiatMovements`); a movement that names a uid itself
+ * goes to that entry. A failed or returned DFX entry also shows what of its movements came back
+ * ({@link addReturned}). The other movements are entries of
+ * their own (`fiatHistoryEntries`): a deposit, a buy from the balance, a sale into the
+ * balance, a payout, one per order. An entry without movements has no `fiatMovements` in its detail.
  */
-export function matchHistory(chainTxs: readonly ChainTx[], dfxRows: readonly DfxRow[]): MatchedEntry[] {
+export function matchHistory(
+  chainTxs: readonly ChainTx[],
+  dfxRows: readonly DfxRow[],
+  fiatMovements: readonly StoredFiatMovement[] = [],
+): MatchedEntry[] {
   const chain = new Map(chainTxs.map((tx) => [chainKey(tx.networkId, tx.txId), tx]));
   const used = new Set<string>();
   const payouts = unnamedPayouts(chain, dfxRows);
-  const entries = dfxRows.map((row) => dfxEntry(row, chain, used, payouts.get(row.uid)));
+  const merged = new Set(dfxRows.map((row) => row.uid));
+  const byReference = fiatMovementsByReference(fiatMovements, merged);
+  const entries = dfxRows.map((row) => {
+    const entry = dfxEntry(row, chain, used, payouts.get(row.uid));
+    const movements = byReference.get(row.uid);
+    if (movements !== undefined) {
+      entry.detail.fiatMovements = movements.map(fiatMovementView);
+      if (entry.state === 'failed' || entry.state === 'returned') {
+        addReturned(entry, movements);
+      }
+    }
+    return entry;
+  });
   for (const [key, tx] of chain) {
     if (!used.has(key)) {
       entries.push(chainEntry(tx));
     }
+  }
+  const byId = new Map(fiatMovements.map((movement) => [movement.id, movement]));
+  for (const fiat of fiatHistoryEntries(fiatMovements, merged)) {
+    entries.push(fiatEntry(fiat, byId));
   }
   return entries.sort((a, b) => b.time.getTime() - a.time.getTime() || (a.id < b.id ? 1 : -1));
 }

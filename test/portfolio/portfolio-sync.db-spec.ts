@@ -747,9 +747,13 @@ describe('portfolio job (sync service)', () => {
          ($2, 'Bitcoin:BTC', 'chain', 'synced', 1, false, 1, 1, 1, 8, 'btc')`,
       [A, B],
     );
-    const [last] = await source.query(`SELECT "name" FROM "migrations" ORDER BY "id" DESC LIMIT 1`);
-    expect(last.name).toBe('PortfolioFiatHolding1799120000000');
-    await source.undoLastMigration();
+    // Undo the later migrations down to and with this one; runMigrations below applies them all again.
+    const applied = async (name: string) =>
+      (await source.query(`SELECT 1 FROM "migrations" WHERE "name" = $1`, [name])).length > 0;
+    expect(await applied('PortfolioFiatHolding1799120000000')).toBe(true);
+    while (await applied('PortfolioFiatHolding1799120000000')) {
+      await source.undoLastMigration();
+    }
     expect(await source.query(`SELECT "wallet_account_id", "asset_id" FROM "portfolio_holding"`)).toEqual([
       { wallet_account_id: B, asset_id: 'Bitcoin:BTC' },
     ]);

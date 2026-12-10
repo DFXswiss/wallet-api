@@ -1,3 +1,4 @@
+import type { StoredFiatMovement } from '../../../src/fiat/fiat-history';
 import { DfxHttpError } from '../../../src/sync/dfx/dfx-client';
 import {
   IDLE_SYNC_MS,
@@ -233,6 +234,37 @@ describe('history matching job', () => {
     expect(trigger).not.toHaveBeenCalled();
   });
 
+  it('passes the movements of the fiat balances to the matcher', async () => {
+    const results: MatchedEntry[][] = [];
+    const matches = {
+      dueAccounts: jest.fn(async () => ['a']),
+      rematch: jest.fn(
+        async (
+          _account: string,
+          match: (
+            chain: ChainTx[],
+            dfx: DfxRow[],
+            fiat: StoredFiatMovement[],
+          ) => { entries: MatchedEntry[]; fingerprint: string },
+        ) => {
+          const payout: StoredFiatMovement = {
+            id: 'q1',
+            type: 'PayoutReserved',
+            currency: 'CHF',
+            amount: 1_000n,
+            orderId: 'o1',
+            transactionUid: null,
+            created: new Date(NOW),
+          };
+          results.push(match([], [], [payout]).entries);
+          return true;
+        },
+      ),
+    };
+    await matchJob(matches, new MemoryLogger(), jest.fn()).run();
+    expect(results[0].map((entry) => [entry.kind, entry.state])).toEqual([['payout', 'processing']]);
+  });
+
   it('matches at most a batch per run and runs again right after a run that left accounts due', async () => {
     const log = new MemoryLogger();
     const matches = {
@@ -321,6 +353,28 @@ describe('DFX history module', () => {
     expect(log.messages('warn')).toEqual([
       'DFX link sync not configured: SYNC_DFX_API_URL and SYNC_DFX_CREDENTIAL_KEY are unset',
     ]);
+  });
+
+  it.each([
+    ['on', true],
+    ['off', false],
+  ])('reads the movements of the fiat balances in a match only while they are %s', async (_position, on) => {
+    const sql: string[] = [];
+    const db = {
+      query: async (text: string) => {
+        sql.push(text);
+        return text.includes('WITH "accounts"') ? [{ id: 'a' }] : [];
+      },
+      transaction: async <T>(work: (tx: unknown) => Promise<T>) => work(db),
+    };
+    const { context: ctx } = context({});
+    const module = await dfxModule(
+      () => true,
+      () => on,
+    )({ ...ctx, db: db as never });
+    await module.jobs[0].run();
+    expect(sql.some((text) => text.includes('"fiat_balance_movement"'))).toBe(on);
+    expect(sql.some((text) => text.includes('INSERT INTO "wallet_history_state"'))).toBe(true);
   });
 
   it('runs both jobs when configured, by the switch of the environment file', async () => {
