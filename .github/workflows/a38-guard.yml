@@ -5,8 +5,16 @@
 # The composite action is pinned to a reviewed full commit SHA of DFXswiss/agent; move the pin only through a
 # reviewed change. GitHub runs issue_comment, schedule and workflow_run only from the default branch (main): a change
 # here takes effect only once it is released to main.
-# No pull_request_target: GitHub restricts it on public repositories. Pull request events reach the guard through the
-# completion of a38-pr-event.yml (workflow_run), which runs on pull_request without any permission.
+# No pull_request_target: GitHub restricts it on public repositories. Pull request events of the release pull requests
+# reach the guard through the completion of a38-pr-event.yml (workflow_run), which runs on pull_request without any
+# permission.
+# CI start rule (CONTRIBUTING.md): no CI before Review 1. Deviating from the template, the runs below have nothing to do
+# as well (own concurrency group, skipped job, no runner): an issue comment that is not on a pull request, carries
+# neither the Review marker `<!-- A38-REVIEW:v1 -->` nor the local CI report marker `<!-- DFX-LOCAL-CI:v1 -->` (the
+# comment markers the guard consumes, docs/a38-guard.md of the pinned revision), or whose author is not OWNER, MEMBER or
+# COLLABORATOR; and a completed run that is neither a dispatched light run (after Review 1, by the gate
+# ci-after-review-1.yml or by a person) nor a run of a release pull request. The sweep stays; it is no pull request
+# event.
 
 name: dfx pr guard
 
@@ -27,10 +35,10 @@ on:
         type: boolean
         default: false
   workflow_run:
-    # Only the pull request event signal: a finished CI run starts no guard run (the owner's lean-CI rule of
-    # 2026-12-09), so the guard runs once per pull request event; the schedule above picks up a finished CI run
-    # within half an hour. Never include this guard workflow itself or the job loops.
-    workflows: ['a38 pr event']
+    # The release pull request signal and the light checks, which on an ordinary pull request run only after Review 1
+    # (dispatched by ci-after-review-1.yml): their completion lets the guard set Ready without waiting for the sweep.
+    # Never include this guard workflow itself or the job loops.
+    workflows: ['a38 pr event', 'Wallet API CI']
     types: [completed]
 
 permissions:
@@ -45,16 +53,16 @@ permissions:
 # started the run; one run works and at most one waits, and GitHub replaces the waiting run by the newest one. A
 # completed run of a fork's pull request names no number; its head repository and branch key the group. A run with
 # nothing to do gets a group of its own and its job is skipped (a skipped job takes no runner): the guard's own marker
-# comments (human User comments are never skipped), a cancelled or skipped CI run, and a CI run of a push to the default
-# branch that names no pull request.
+# comments, a cancelled or skipped CI run, a CI run of a push to the default branch that names no pull request, and the
+# runs the CI start rule sets aside (above).
 concurrency:
-  group: ${{ ((github.event_name == 'issue_comment' && github.event.comment.user.type == 'Bot' && contains(github.event.comment.body, '<!-- PR-GUARD:')) || (github.event_name == 'workflow_run' && (github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'skipped' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == github.event.repository.default_branch && !github.event.workflow_run.pull_requests[0])))) && format('a38-pr-guard-idle-{0}', github.run_id) || (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.all_open)) && format('a38-pr-guard-sweep-{0}', github.repository) || format('a38-pr-guard-pr-{0}-{1}', github.repository, github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.event.inputs.pr || (github.event.workflow_run.head_repository.full_name && format('{0}:{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch)) || github.run_id) }}
+  group: ${{ ((github.event_name == 'issue_comment' && github.event.comment.user.type == 'Bot' && contains(github.event.comment.body, '<!-- PR-GUARD:')) || (github.event_name == 'workflow_run' && (github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'skipped' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == github.event.repository.default_branch && !github.event.workflow_run.pull_requests[0]))) || (github.event_name == 'issue_comment' && !(github.event.issue.pull_request && (contains(github.event.comment.body, '<!-- A38-REVIEW:v1 -->') || contains(github.event.comment.body, '<!-- DFX-LOCAL-CI:v1 -->')) && (github.event.comment.author_association == 'OWNER' || github.event.comment.author_association == 'MEMBER' || github.event.comment.author_association == 'COLLABORATOR'))) || (github.event_name == 'workflow_run' && github.event.workflow_run.event != 'workflow_dispatch' && github.event.workflow_run.event != 'pull_request')) && format('a38-pr-guard-idle-{0}', github.run_id) || (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.all_open)) && format('a38-pr-guard-sweep-{0}', github.repository) || format('a38-pr-guard-pr-{0}-{1}', github.repository, github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.event.inputs.pr || (github.event.workflow_run.head_repository.full_name && format('{0}:{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch)) || github.run_id) }}
   cancel-in-progress: false
 
 jobs:
   guard:
     # The runs that the concurrency group above sets aside have nothing to do.
-    if: ${{ !((github.event_name == 'issue_comment' && github.event.comment.user.type == 'Bot' && contains(github.event.comment.body, '<!-- PR-GUARD:')) || (github.event_name == 'workflow_run' && (github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'skipped' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == github.event.repository.default_branch && !github.event.workflow_run.pull_requests[0])))) }}
+    if: ${{ !((github.event_name == 'issue_comment' && github.event.comment.user.type == 'Bot' && contains(github.event.comment.body, '<!-- PR-GUARD:')) || (github.event_name == 'workflow_run' && (github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'skipped' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == github.event.repository.default_branch && !github.event.workflow_run.pull_requests[0]))) || (github.event_name == 'issue_comment' && !(github.event.issue.pull_request && (contains(github.event.comment.body, '<!-- A38-REVIEW:v1 -->') || contains(github.event.comment.body, '<!-- DFX-LOCAL-CI:v1 -->')) && (github.event.comment.author_association == 'OWNER' || github.event.comment.author_association == 'MEMBER' || github.event.comment.author_association == 'COLLABORATOR'))) || (github.event_name == 'workflow_run' && github.event.workflow_run.event != 'workflow_dispatch' && github.event.workflow_run.event != 'pull_request')) }}
     runs-on: ubuntu-latest
     # An event run of a pull request may wait for the run of the same pull request before it (cancel-in-progress
     # false): wait and run together stay under ten minutes. The sweep is neither a pull request nor a push run.

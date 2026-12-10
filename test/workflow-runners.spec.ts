@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { parse } from 'yaml';
+import { GUARD_IDLE, GUARD_JOB_IF, GUARD_TEMPLATE_IDLE } from './workflow-ci-rule.fixtures';
 
 // The workflows run on GitHub-hosted runners only (CONTRIBUTING.md). A label no runner serves leaves the job queued
 // without an error, as `runs-on: [self-hosted, dfxci-bot]` did for the guard on `main` from 2026-11-18 on. So every
@@ -16,13 +17,10 @@ export const GITHUB_HOSTED_LABELS = [
 // The parts of the A38 guard that must stay those of the template in DFXswiss/agent (examples/a38-guard.yml and that
 // repository's own .github/workflows/a38-guard.yml, both at 861a62dd04984c5c73af543dca1bf14d5f20a585). Each repository
 // keeps a copy of the template; this pin makes a copy that drifts from it fail here instead of in production.
-const IDLE_RUN =
-  "(github.event_name == 'issue_comment' && github.event.comment.user.type == 'Bot' && " +
-  "contains(github.event.comment.body, '<!-- PR-GUARD:')) || (github.event_name == 'workflow_run' && " +
-  "(github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'skipped' || " +
-  "(github.event.workflow_run.event == 'push' && " +
-  'github.event.workflow_run.head_branch == github.event.repository.default_branch && ' +
-  '!github.event.workflow_run.pull_requests[0])))';
+// The one deviation is the CI start rule "No CI before Review 1" (CONTRIBUTING.md): the idle runs of the template
+// (GUARD_TEMPLATE_IDLE, unchanged) are followed by the runs the rule sets aside (test/workflow-ci-rule.fixtures.ts), in
+// the concurrency group and in the job condition alike.
+const IDLE_RUN = GUARD_IDLE;
 const SWEEP_RUN = "github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.all_open)";
 export const TEMPLATE_CONCURRENCY_GROUP =
   `\${{ (${IDLE_RUN}) && format('a38-pr-guard-idle-{0}', github.run_id) || (${SWEEP_RUN}) && ` +
@@ -30,7 +28,7 @@ export const TEMPLATE_CONCURRENCY_GROUP =
   'github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.event.inputs.pr || ' +
   "(github.event.workflow_run.head_repository.full_name && format('{0}:{1}', " +
   'github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch)) || github.run_id) }}';
-export const TEMPLATE_JOB_IF = `\${{ !(${IDLE_RUN}) }}`;
+export const TEMPLATE_JOB_IF = GUARD_JOB_IF;
 export const TEMPLATE_TIMEOUT = `\${{ (${SWEEP_RUN}) && 45 || 4 }}`;
 const TEMPLATE_WITH = {
   token: '${{ secrets.GITHUB_TOKEN }}',
@@ -122,13 +120,18 @@ describe('A38 guard follows the agent template', () => {
     expect(Object.keys(dispatch.inputs).sort()).toEqual(['all_open', 'pr']);
   });
 
-  it('follows only the pull request event signal, never the CI or itself', () => {
+  it('follows the release pull request signal and the light checks, never itself', () => {
     const listed = (guard.on?.workflow_run as { workflows: string[] }).workflows;
     const names = workflowFiles().map((name) => readWorkflow(name).name);
-    // the owner's lean-CI rule of 2026-12-09: a finished CI run starts no guard run; the schedule picks it up
-    expect(listed).toEqual(['a38 pr event']);
+    // CI start rule (CONTRIBUTING.md): the light checks of an ordinary pull request run only after Review 1, so their
+    // completion may start the guard; the job condition sets every other completion aside
+    expect(listed).toEqual(['a38 pr event', 'Wallet API CI']);
     expect(listed).not.toContain(guard.name);
     for (const name of listed) expect(names).toContain(name);
+  });
+
+  it('starts its idle runs with those of the template', () => {
+    expect(IDLE_RUN.startsWith(`${GUARD_TEMPLATE_IDLE} || `)).toBe(true);
   });
 
   it('keeps the concurrency, condition and time limit of the template', () => {

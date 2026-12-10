@@ -1,41 +1,53 @@
-# The light checks of every pull request and of every push to the long-lived branches: Format, Lint, Build, Test.
-# None of them needs a service, a database, a browser or a Docker build. The heavy suites (Architecture, Sync tests,
-# Spark tests) are in wallet-api-heavy.yml and start only by hand (CONTRIBUTING.md, "CI start rule").
-# Runs on GitHub-hosted runners only. Pull requests from forks get no secret: no job here reads one, and the
-# token is read-only. Keep every run under ten minutes; make a slow job faster instead of raising timeout-minutes.
+# The light checks: Format, Lint, Build, Test. None of them needs a service, a database, a browser or a Docker build.
+# The heavy suites (Architecture, Sync tests, Spark tests) are in wallet-api-heavy.yml and start only by hand.
+# CI start rule (CONTRIBUTING.md): no CI before Review 1. An ordinary pull request starts no run of this workflow; the
+# gate ci-after-review-1.yml dispatches it once a Review 1 comment names the current head (workflow_dispatch with the
+# inputs pr and head). A job of a dispatched run runs only while inputs.head is still the head of the branch, so a
+# commit pushed between the gate's check and the dispatch skips it. The only pull requests with a run of their own are
+# the release pull requests of auto-release-pr.yaml (develop -> staging, staging -> main, head in this repository,
+# opened by github-actions[bot]), which get no review comments. Pushes to develop, staging and main run it as well.
+# Runs on GitHub-hosted runners only and reads no secret; the token is read-only. Keep every run under ten minutes.
 # test/workflow-ci-start-rule.spec.ts (part of npm test) enforces the triggers, the job gate and the concurrency below.
 
 name: Wallet API CI
 
 on:
   pull_request:
-    # No ready_for_review (the shared CI start rule): leaving draft starts no CI; a draft gets its run from the label
-    # `ci`. Where a guard sets Ready with an App token, such a run would send Triage/fork pull requests back to draft
-    # without end; the guard here uses GITHUB_TOKEN, whose Ready starts no run (CONTRIBUTING.md, "CI start rule").
-    types: [opened, synchronize, reopened, labeled]
+    # Only the release pull requests: the job gate below checks the pair, the head repository and the author.
+    branches: [staging, main]
+    types: [opened, synchronize, reopened]
   push:
     branches:
       - develop
       - staging
       - main
   workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+        type: string
+      head:
+        description: Head commit SHA the run is for; the jobs are skipped when the branch moved on
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  # One group per pull request (or pushed ref): a newer commit cancels the run of the older one at once.
-  # A `labeled` event re-runs the light checks of a pull request that is not a draft or carries `ci`; it never skips
-  # them there, so a labeled event never makes a skipped run hide a red one. A skipped run arises only on a draft
-  # without `ci`; one marked Ready by hand keeps it until `ci` or a push starts a real run (CONTRIBUTING.md).
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # One group per branch (a release pull request: per pull request number). The canceller
+  # cancel-light-wallet-api-ci.yml joins the group of a branch on every push to it, so a newer commit cancels the run
+  # of the older one at once, without a runner.
+  group: light-wallet-api-ci-${{ github.event_name == 'pull_request' && format('release-pr-{0}', github.event.pull_request.number) || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
   format:
     name: Format
-    # CI start rule (CONTRIBUTING.md): on a pull request only when it is not a draft or carries the label `ci`.
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'ci')
+    # CI start rule (CONTRIBUTING.md): a push to develop, staging or main, a release pull request, or a dispatch for
+    # the current head.
+    if: (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))) || (github.event_name == 'workflow_dispatch' && inputs.head == github.sha)
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -51,8 +63,8 @@ jobs:
 
   lint:
     name: Lint
-    # CI start rule (CONTRIBUTING.md): on a pull request only when it is not a draft or carries the label `ci`.
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'ci')
+    # CI start rule (CONTRIBUTING.md): as the job format.
+    if: (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))) || (github.event_name == 'workflow_dispatch' && inputs.head == github.sha)
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -68,8 +80,8 @@ jobs:
 
   build:
     name: Build
-    # CI start rule (CONTRIBUTING.md): on a pull request only when it is not a draft or carries the label `ci`.
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'ci')
+    # CI start rule (CONTRIBUTING.md): as the job format.
+    if: (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))) || (github.event_name == 'workflow_dispatch' && inputs.head == github.sha)
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -86,8 +98,8 @@ jobs:
   # npm test runs the *.spec.ts files only; the *.db-spec.ts database tests run in wallet-api-heavy.yml.
   test:
     name: Test
-    # CI start rule (CONTRIBUTING.md): on a pull request only when it is not a draft or carries the label `ci`.
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'ci')
+    # CI start rule (CONTRIBUTING.md): as the job format.
+    if: (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))) || (github.event_name == 'workflow_dispatch' && inputs.head == github.sha)
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:

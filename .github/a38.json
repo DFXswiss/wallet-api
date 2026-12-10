@@ -187,6 +187,21 @@
       "workflow": ".github/workflows/release-source-branch.yml",
       "job": "signal",
       "reason": "Signals a pull request event into staging or main so that Release pull request status judges its source branch. It is not an author test."
+    },
+    {
+      "workflow": ".github/workflows/ci-after-review-1.yml",
+      "job": "gate",
+      "reason": "Gate of the CI start rule: dispatches the light checks once a Review 1 comment names the current head. It checks out nothing and is not an author test."
+    },
+    {
+      "workflow": ".github/workflows/cancel-light-wallet-api-ci.yml",
+      "job": "cancel",
+      "reason": "Canceller of the CI start rule: its run joins the light checks' concurrency group of a pushed branch and cancels the older run; its job is always skipped. It is not an author test."
+    },
+    {
+      "workflow": ".github/workflows/cancel-heavy-wallet-api-heavy.yml",
+      "job": "cancel",
+      "reason": "Canceller of the CI start rule: its run joins the heavy suites' concurrency group of a pushed branch and cancels the older run; its job is always skipped. It is not an author test."
     }
   ]
 }

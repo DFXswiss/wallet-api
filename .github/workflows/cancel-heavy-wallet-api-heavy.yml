@@ -1,0 +1,30 @@
+# Canceller of the CI start rule (CONTRIBUTING.md): a newer commit cancels a heavy suite started by hand for the older
+# one at once. Every push to a branch other than develop, staging and main starts a run of this workflow in the
+# concurrency group of wallet-api-heavy.yml for that branch, with cancel-in-progress. Its only job is skipped by its
+# condition and takes no runner. The job name is no required check name.
+# test/workflow-ci-start-rule.spec.ts pins the group to the one of wallet-api-heavy.yml and the job to be skipped.
+
+name: cancel heavy suites on push
+
+on:
+  push:
+    branches-ignore:
+      - develop
+      - staging
+      - main
+
+permissions: {}
+
+concurrency:
+  group: heavy-wallet-api-heavy-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  cancel:
+    name: cancel older heavy run
+    if: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Nothing to do; the concurrency group cancels the older run
+        run: echo "never runs"
