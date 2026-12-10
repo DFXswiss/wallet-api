@@ -10,7 +10,7 @@
 #   Review 1 comment the A38 guard counts; whose JSON block names the current head (`"head"`) with `"defects": 0`, and
 #   whose lanes, when the block lists them, are exactly the first run (`conformity-a` with `logic-a`);
 # - the pull request is open, its head branch is in this repository (a fork's branch cannot be dispatched), its base is
-#   develop (exactly), and a draft carries the label `ci` (any letter case).
+#   develop (exactly), its head branch is none of develop, staging and main, and a draft carries the label `ci` (any letter case).
 # Then it reads every light workflow at the head SHA and dispatches it for the head branch with the inputs pr and head
 # only when it declares both; otherwise (a branch older than the rule) it dispatches nothing and names the remedy: take
 # develop into the branch once, then Review 1 for the new head. A light job fails in its
@@ -95,6 +95,14 @@ jobs:
             echo "::notice::#${PR} targets ${base_ref:-no branch}, not develop; the gate starts nothing for it (CONTRIBUTING.md, \"CI start rule\")."
             exit 0
           fi
+          # A head that is a long-lived branch (a back-merge into develop): its close is keyed by number and would not
+          # cancel a dispatch run of that branch, so the gate starts nothing for it.
+          case "${head_ref}" in
+            develop|staging|main)
+              echo "::notice::#${PR} has the long-lived head ${head_ref}; the gate starts nothing for it (CONTRIBUTING.md, \"CI start rule\")."
+              exit 0
+              ;;
+          esac
           if [ "${draft}" = "true" ] && [ "${has_ci}" != "true" ]; then
             echo "::notice::#${PR} is a draft without the label ci; no CI. Set ci and start this workflow by hand, or post Review 1 again."
             exit 0

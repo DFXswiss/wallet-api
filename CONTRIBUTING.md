@@ -319,7 +319,9 @@ checks out nothing and runs no code of the pull request. With `gh api` it reads 
 checks that the comment has a first-run title line naming a reviewer, that its JSON names the current head with zero
 defects (and, when it lists lanes, exactly `conformity-a` with `logic-a`), that the pull request is open, that its head
 branch is in this repository, that its base is exactly `develop` (a release pull request runs its own light checks, any
-other base gets none), and for a draft that it carries the label `ci` (any letter case). Then it checks the
+other base gets none), that its head branch is none of `develop`, `staging` and `main` (a back-merge into `develop`:
+its close is keyed by its number and would not cancel a dispatch run of that branch, so the gate stops with a notice),
+and for a draft that it carries the label `ci` (any letter case). Then it checks the
 author's permission, deciding on the `permission` field of the answer (`admin`, `maintain` or `write`; a custom role
 based on write shows `write` there, whatever its `role_name`; started by hand: of any author of such a comment): without it the
 gate logs a notice and stops; a lookup that fails otherwise than with "not found" fails the run. A comment of the platform
@@ -418,6 +420,13 @@ GitHub reads a workflow from a different commit per event, and this decides whic
 - The cancellers run from the commit of their event: on a push, the pushed commit; on a closed pull request, the
   pull request's last merge commit.
 - A release pull request's own `pull_request` runs read its merge commit.
+
+### Limits of the rule for changes to workflow files
+
+A pull request's own changes to workflow files take effect before Review 1: a commit that adds or changes a workflow
+with a `push` or `pull_request` trigger can start a runner on its own push, before any review. The claim that a
+dispatch whose head moved fails in its first step holds only while the tip of the branch keeps that first step: a
+dispatch runs the workflow file of the branch's new tip. Changes to workflow files therefore need a person's review.
 
 ### Runs on comments are part of the review process
 
