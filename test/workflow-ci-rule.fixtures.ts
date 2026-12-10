@@ -18,7 +18,15 @@ export const ZERO_DEFECTS = '"defects":0';
 // The commit statuses the branch rules of staging and main require; release-pr-status.yml posts them.
 export const RELEASE_STATUS_NAMES = ['Release source branch', 'Release PR from the bot'];
 
-const trustedAuthor = TRUSTED_ASSOCIATIONS.map((a) => `github.event.comment.author_association == '${a}'`).join(' || ');
+// The platform's GitHub Apps (logins as GitHub shows them; the Apps `dfx-agent` and `dfx-agent-ci` of DFXswiss/agent):
+// they post the Review 1 of the pull requests they open, are no collaborator and have the association NONE.
+export const PLATFORM_APPS = ['dfx-agent[bot]', 'dfx-agent-ci[bot]'];
+
+const trustedAuthor =
+  TRUSTED_ASSOCIATIONS.map((a) => `github.event.comment.author_association == '${a}'`).join(' || ') +
+  " || (github.event.comment.user.type == 'Bot' && (" +
+  PLATFORM_APPS.map((login) => `github.event.comment.user.login == '${login}'`).join(' || ') +
+  '))';
 
 /** A release pull request of auto-release-pr.yaml: develop -> staging or staging -> main, head here, opened by the bot. */
 export const RELEASE_PR_IF =
@@ -464,6 +472,7 @@ export interface CommentShape {
   association?: string;
   onPullRequest?: boolean;
   userType?: string;
+  login?: string;
 }
 
 export function commentContext(comment: CommentShape): Record<string, Value> {
@@ -483,7 +492,7 @@ export function commentContext(comment: CommentShape): Record<string, Value> {
           id: 5,
           body: comment.body,
           author_association: comment.association ?? 'COLLABORATOR',
-          user: { type: comment.userType ?? 'User' },
+          user: { type: comment.userType ?? 'User', login: comment.login ?? 'reviewer' },
         },
       },
     },

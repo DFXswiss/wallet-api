@@ -20,6 +20,7 @@ import {
   pullRequestContext,
   pushContext,
   closedContext,
+  PLATFORM_APPS,
   RELEASE_PR_IF,
   RELEASE_STATUS_NAMES,
   REPO,
@@ -935,6 +936,10 @@ describe('CI start rule', () => {
     expect(prose).toContain('an organization member with a private membership shows as `CONTRIBUTOR`');
     expect(prose).toContain('`GET /repos/{repo}/collaborators/{login}/permission`');
     expect(prose).not.toMatch(/every job is skipped|the dispatch skips it/);
+    // the platform Apps: an explicit allowlist, no other bot
+    expect(prose).toContain('`dfx-agent[bot]` or `dfx-agent-ci[bot]` with `user.type` `Bot`');
+    expect(prose).toContain('any other bot is refused');
+    expect(prose).toContain('A comment of a platform App is accepted without that lookup.');
     // the compact JSON of the Review 1 comment
     expect(prose).toContain(
       'written compactly as A38 writes its JSON: `"defects":0`, without a space. A spaced form such as `"defects": 0` ' +
@@ -1524,6 +1529,10 @@ describe('CI start rule: what the conditions do', () => {
     for (const association of ['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR']) {
       expect(evaluate(GATE_JOB_IF, commentContext({ body, association }))).toBe(true);
     }
+    // the platform's GitHub Apps, association NONE, user.type Bot
+    for (const login of PLATFORM_APPS) {
+      expect(evaluate(GATE_JOB_IF, commentContext({ body, association: 'NONE', userType: 'Bot', login }))).toBe(true);
+    }
     // every first-run title the A38 guard counts: the platform's review session and a local review run's reviewer
     for (const title of [
       'Erster Review mit Review session 1',
@@ -1545,13 +1554,20 @@ describe('CI start rule: what the conditions do', () => {
         "(github.event.comment.author_association == 'OWNER' || " +
         "github.event.comment.author_association == 'MEMBER' || " +
         "github.event.comment.author_association == 'COLLABORATOR' || " +
-        "github.event.comment.author_association == 'CONTRIBUTOR'))",
+        "github.event.comment.author_association == 'CONTRIBUTOR' || " +
+        "(github.event.comment.user.type == 'Bot' && (github.event.comment.user.login == 'dfx-agent[bot]' || " +
+        "github.event.comment.user.login == 'dfx-agent-ci[bot]'))))",
     );
     expect(evaluate(GATE_JOB_IF, dispatchContext('develop', { pr: '7' }))).toBe(true);
     const refused: [string, Parameters<typeof commentContext>[0]][] = [
       ['first-time contributor', { body, association: 'FIRST_TIME_CONTRIBUTOR' }],
       ['first-timer', { body, association: 'FIRST_TIMER' }],
       ['mannequin', { body, association: 'MANNEQUIN' }],
+      // bots: only the platform Apps count
+      ['another bot', { body, association: 'NONE', userType: 'Bot', login: 'renovate[bot]' }],
+      ['the Actions bot', { body, association: 'NONE', userType: 'Bot', login: 'github-actions[bot]' }],
+      ['a platform App login as a User', { body, association: 'NONE', userType: 'User', login: 'dfx-agent[bot]' }],
+      ['a look-alike App', { body, association: 'NONE', userType: 'Bot', login: 'dfx-agent-ci-evil[bot]' }],
       ['no association', { body, association: 'NONE' }],
       ['an issue, not a pull request', { body, onPullRequest: false }],
       ['no marker', { body: body.replace('<!-- A38-REVIEW:v1 -->', '') }],
@@ -1580,6 +1596,18 @@ describe('CI start rule: what the conditions do', () => {
     expect(runs(commentContext({ body: reviewOneBody(sha) }))).toBe(true);
     expect(runs(commentContext({ body: report, association: 'OWNER' }))).toBe(true);
     expect(runs(commentContext({ body: report, association: 'CONTRIBUTOR' }))).toBe(true);
+    for (const login of PLATFORM_APPS) {
+      expect(runs(commentContext({ body: reviewOneBody(sha), association: 'NONE', userType: 'Bot', login }))).toBe(
+        true,
+      );
+    }
+    for (const [userType, login] of [
+      ['Bot', 'renovate[bot]'],
+      ['User', 'dfx-agent[bot]'],
+    ]) {
+      const comment = { body: reviewOneBody(sha), association: 'NONE', userType, login };
+      expect({ comment, runs: runs(commentContext(comment)) }).toEqual({ comment, runs: false });
+    }
     expect(runs(commentContext({ body: reviewOneBody(sha, 1, 'Second review with Review session 1') }))).toBe(true);
     for (const comment of [
       { body: 'thanks' },
@@ -2005,6 +2033,62 @@ describeScript('CI start rule: the gate script', () => {
       run({ event: 'workflow_dispatch', comments: [[reader]], permissions: { reader: { role_name: 'read' } } })
         .dispatched,
     ).toEqual([]);
+  });
+
+  const app = (login: string, type = 'Bot') => comment({ author_association: 'NONE', user: { login, type } });
+
+  it("dispatches for a platform App's Review 1 without a permission check, never for another bot", () => {
+    for (const login of PLATFORM_APPS) {
+      // an App is no collaborator: the permission lookup would answer 404, so it must not be asked
+      const result = run({ comment: app(login), permissions: {} });
+      expect({ login, dispatched: result.dispatched }).toEqual({ login, dispatched: [DISPATCH] });
+      expect(result.calls.some((call) => call.includes('/collaborators/'))).toBe(false);
+      // by hand as well
+      expect(run({ event: 'workflow_dispatch', comments: [[app(login)]], permissions: {} }).dispatched).toEqual([
+        DISPATCH,
+      ]);
+    }
+    for (const [login, type] of [
+      ['renovate[bot]', 'Bot'],
+      ['github-actions[bot]', 'Bot'],
+      ['dfx-agent-ci-evil[bot]', 'Bot'],
+      ['dfx-agent[bot]', 'User'],
+    ]) {
+      const result = run({ comment: app(login, type), permissions: {} });
+      expect({ login, type, dispatched: result.dispatched }).toEqual({ login, type, dispatched: [] });
+    }
+  });
+
+  // Each mutation alone weakens the platform App rule; the case named with it then ends otherwise.
+  const appMutations: [string, string, string, Case][] = [
+    [
+      'no App clause',
+      ' or (.user.type == "Bot" and (.user.login | IN("dfx-agent[bot]", "dfx-agent-ci[bot]")))',
+      '',
+      { comment: app('dfx-agent[bot]'), permissions: {} },
+    ],
+    ['no user.type check', '.user.type == "Bot" and ', '', { comment: app('dfx-agent[bot]', 'User'), permissions: {} }],
+    [
+      'the App through the permission check',
+      '"dfx-agent[bot]" | "dfx-agent-ci[bot]") allowed=',
+      '"no-such-app") allowed=',
+      { comment: app('dfx-agent-ci[bot]'), permissions: {} },
+    ],
+    [
+      'any [bot] login exempt',
+      '"dfx-agent[bot]" | "dfx-agent-ci[bot]") allowed=',
+      '*\\[bot\\]) allowed=',
+      {
+        comment: comment({ author_association: 'COLLABORATOR', user: { login: 'renovate[bot]', type: 'Bot' } }),
+        permissions: {},
+      },
+    ],
+  ];
+
+  it.each(appMutations)('the App tests catch %s', (_, original, replacement, c) => {
+    expect(script).toContain(original);
+    const outcome = (r: ReturnType<typeof run>) => ({ status: r.status, dispatched: r.dispatched });
+    expect(outcome(run(c, script.replace(original, replacement)))).not.toEqual(outcome(run(c)));
   });
 
   // Each mutation alone weakens the permission check; the case named with it then ends otherwise.
