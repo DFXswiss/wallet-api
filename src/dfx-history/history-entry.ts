@@ -3,8 +3,8 @@
  * service computes the entries (src/sync/dfx/history-matcher.ts) and stores them in `wallet_history_entry`; the routes
  * answer them as stored. Amounts are positive decimal strings; `direction` says whether the wallet (with the user's
  * DFX account) gains (`in`) or gives (`out`). Asset ids are `<network id>:<symbol>` (for example `Bitcoin:BTC`), fiat
- * currencies their ISO code. `payout` is a bank payout from the fiat balance of the linked DFX account (README.md, "Fiat
- * balances"); `deposit`, `buy`, and `sell` are also the kinds of the other movements of that balance.
+ * currencies their ISO code. `payout` is a bank payout from the fiat balance of the linked DFX account (README.md,
+ * "Fiat balances"); `deposit`, `buy`, and `sell` are also the kinds of the other movements of that balance.
  */
 export const HISTORY_KINDS = [
   'buy',
@@ -65,10 +65,10 @@ export type HistoryChainTransaction = ChainTxRef & {
 };
 
 /**
- * One movement of a fiat balance of the linked DFX account (`fiat_balance_movement`): its DFX id and type, the currency,
- * the amount it moved as a positive decimal string with two places, `in` when it adds to the available balance (a
- * deposit, sale proceeds, a released reservation, a returned payout) and `out` when it takes from it (a reservation, a
- * settled buy, a sent payout), and its time.
+ * One movement of a fiat balance of the linked DFX account (`fiat_balance_movement`): its DFX id and type, the
+ * currency, the amount it moved as a positive decimal string with two places, `in` when it adds to the available
+ * balance (a deposit, sale proceeds, a released reservation, a returned payout) and `out` when it takes from it (a
+ * reservation, a settled buy, a sent payout), and its time.
  */
 export type HistoryFiatMovement = {
   id: string;

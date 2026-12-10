@@ -134,7 +134,7 @@ describe('fiat balance movements in the merged history on the database', () => {
     ).toBe(true);
   });
 
-  it('shows the movements as entries, keeps the DFX buy as one entry with its movements, and only for the account', async () => {
+  it('shows the movements as entries and keeps a DFX buy as one entry with its movements', async () => {
     const history = new HistoryStore(db, { fiatBalances: true });
     await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect(await ids(A)).toEqual([PAYOUT, 'd-B1', DEPOSIT]);
@@ -251,7 +251,8 @@ describe('fiat balance movements in the merged history on the database', () => {
     const holder = source.createQueryRunner();
     await holder.startTransaction();
     await holder.query(
-      `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint") VALUES ($1, now(), 'held')`,
+      `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint")
+       VALUES ($1, now(), 'held')`,
       [C],
     );
     let seen = -1;

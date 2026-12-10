@@ -206,9 +206,9 @@ function trade(entry: HistoryEntryDetail, input: Side, output: Side, eurPrice: S
 
 /**
  * The CoinTracking row of one completed entry, or null when it moved nothing of the wallet (for example a transfer
- * between its own addresses without a fee). An entry of the fiat balance has a fiat leg only: a deposit and credited sale
- * proceeds are a `Deposit` of the currency, a payout and a buy from the balance (whose crypto arrives as an entry of its
- * own) a `Withdrawal` of it.
+ * between its own addresses without a fee). An entry of the fiat balance has a fiat leg only: a deposit and credited
+ * sale proceeds are a `Deposit` of the currency, a payout and a buy from the balance (whose crypto arrives as an entry
+ * of its own) a `Withdrawal` of it.
  */
 export function cointrackingRow({ entry, eurPrice }: ExportEntry): CoinTrackingRow | null {
   const input = sideOf(entry, 'out');

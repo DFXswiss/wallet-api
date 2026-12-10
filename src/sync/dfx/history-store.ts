@@ -113,10 +113,11 @@ export class HistoryStore {
   ) {}
 
   /**
-   * Accounts with a history ({@link ACCOUNTS}) whose history is due: never matched, its DFX rows or the movements of its
-   * fiat balances changed (the DFX store and the fiat balance store mark the state `due`), the last match older than {@link REMATCH_AFTER_MINUTES}, or a chain transaction of its
-   * addresses or its link (a link or unlink of wallet-api, an end by the link job) written after the last match. The
-   * sync of an address writes its chain transactions again, so an address that becomes visible to the account
+   * Accounts with a history ({@link ACCOUNTS}) whose history is due: never matched, its DFX rows or the movements of
+   * its fiat balances changed (the DFX store and the fiat balance store mark the state `due`), the last match older
+   * than {@link REMATCH_AFTER_MINUTES}, or a chain transaction of its addresses or its link (a link or unlink of
+   * wallet-api, an end by the link job) written after the last match. The sync of an address writes its chain
+   * transactions again, so an address that becomes visible to the account
    * ({@link accountAddressesSql}) with its first sync after the request makes the account due as well. A write that started shortly before the last match and committed after its snapshot
    * has an older time stamp: it makes the account due once more after {@link COMMIT_MARGIN_SECONDS}. Accounts due for a
    * change (never matched, `due`, a written chain transaction or link) come before the periodic rematches, so a backlog
@@ -165,11 +166,11 @@ export class HistoryStore {
    * of wallet-api locks that row as well (`FOR UPDATE`, always before the state row, so the two never wait for each
    * other in the opposite order). A change that comes during the match waits for it and then makes the account due
    * again; one that committed after the match's snapshot was taken fails the lock with a serialization failure
-   * ({@link SERIALIZATION_FAILURE}) when it wrote the link row, else the match's own write of the state row, which every
-   * such change marks `due` (creating the row for an account never matched), fails the same way: nothing is written,
-   * and the account stays due. An account without a link row at the snapshot has nothing to lock: a first link and its
-   * first sync that commit during the match mark the state row `due` in the same way. So stored entries never stay
-   * built from DFX rows or fiat movements that were replaced or deleted.
+   * ({@link SERIALIZATION_FAILURE}) when it wrote the link row, else the match's own write of the state row, which
+   * every such change marks `due` (creating the row for an account never matched), fails the same way: nothing is
+   * written, and the account stays due. An account without a link row at the snapshot has nothing to lock: a first
+   * link and its first sync that commit during the match mark the state row `due` in the same way. So stored entries
+   * never stay built from DFX rows or fiat movements that were replaced or deleted.
    */
   rematch(
     walletAccountId: string,

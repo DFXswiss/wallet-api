@@ -27,7 +27,7 @@ import { UltraMultisig1799000000000 } from '../migrations/1799000000000-UltraMul
 import { WalletManagement1799010000000 } from '../migrations/1799010000000-WalletManagement';
 import { FiatBalance1799100000000 } from '../migrations/1799100000000-FiatBalance';
 import { PriceTick1799110000000 } from '../migrations/1799110000000-PriceTick';
-import { HistoryPayoutKind1799120000000 } from '../migrations/1799120000000-HistoryPayoutKind';
+import { HistoryPayoutKind1799130000000 } from '../migrations/1799130000000-HistoryPayoutKind';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -60,5 +60,5 @@ export const WALLET_MIGRATIONS = [
   WalletManagement1799010000000,
   FiatBalance1799100000000,
   PriceTick1799110000000,
-  HistoryPayoutKind1799120000000,
+  HistoryPayoutKind1799130000000,
 ];

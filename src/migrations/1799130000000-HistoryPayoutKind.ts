@@ -18,8 +18,8 @@ const check = (kinds: readonly string[]) =>
  * Down removes the `payout` entries and marks their accounts due, so the next match of an older sync service builds
  * their history again without them, and then restores the check.
  */
-export class HistoryPayoutKind1799120000000 implements MigrationInterface {
-  name = 'HistoryPayoutKind1799120000000';
+export class HistoryPayoutKind1799130000000 implements MigrationInterface {
+  name = 'HistoryPayoutKind1799130000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`ALTER TABLE "wallet_history_entry" DROP CONSTRAINT "${KIND_CHECK}"`);

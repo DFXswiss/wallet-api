@@ -2051,10 +2051,10 @@ no-store`.
   (`fiatMovements`) with its type, direction, amount, and booking time. Only a `completed` or `returned` transaction
   gets fiat values, each asset at its own rate: the rate of the DFX transaction between the asset and `currency` where
   it has one (taken the way that matches the transaction's own amounts), else BTC at the stored price at the time it
-  was completed (as for the chain receipt), and an amount in `currency` at its face value. Each rate is stated as the chain receipt states
-  its rate (six significant digits, at least cents), so an asset priced below one keeps its digits. An amount without
-  such a rate is listed without a value, with a note; without any rate the receipt states no fiat value and says why.
-  It never estimates one.
+  was completed (as for the chain receipt), and an amount in `currency` at its face value. Each rate is stated as the
+  chain receipt states its rate (six significant digits, at least cents), so an asset priced below one keeps its
+  digits. An amount without such a rate is listed without a value, with a note; without any rate the receipt states
+  no fiat value and says why. It never estimates one.
 - `GET /v1/wallet/history/export/cointracking?scope=all|withoutDfxExport`: the completed entries as a CoinTracking CSV
   (`text/csv; charset=utf-8`, `attachment; filename="cointracking-dfx-wallet-<scope>-<UTC date>.csv"`), newest first,
   with the exchange `DFX Wallet` and the columns `type`, `buyAmount`, `buyAsset`, `sellAmount`, `sellAsset`, `fee`,
