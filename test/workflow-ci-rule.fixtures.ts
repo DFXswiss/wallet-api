@@ -18,15 +18,15 @@ export const ZERO_DEFECTS = '"defects":0';
 // The commit statuses the branch rules of staging and main require; release-pr-status.yml posts them.
 export const RELEASE_STATUS_NAMES = ['Release source branch', 'Release PR from the bot'];
 
-// The platform's GitHub Apps (logins as GitHub shows them; the Apps `dfx-agent` and `dfx-agent-ci` of DFXswiss/agent):
-// they post the Review 1 of the pull requests they open, are no collaborator and have the association NONE.
-export const PLATFORM_APPS = ['dfx-agent[bot]', 'dfx-agent-ci[bot]'];
+// The platform's GitHub App (its login as GitHub shows it; the App `dfx-agent` of DFXswiss/agent): it posts the Review 1
+// of the pull requests it opens, is no collaborator and has the association NONE. Only its current login: the earlier
+// `dfx-agent-ci[bot]` no longer exists, and a login no App holds could be registered by anyone.
+export const PLATFORM_APPS = ['dfx-agent[bot]'];
+export const RETIRED_APP_LOGINS = ['dfx-agent-ci[bot]'];
 
 const trustedAuthor =
   TRUSTED_ASSOCIATIONS.map((a) => `github.event.comment.author_association == '${a}'`).join(' || ') +
-  " || (github.event.comment.user.type == 'Bot' && (" +
-  PLATFORM_APPS.map((login) => `github.event.comment.user.login == '${login}'`).join(' || ') +
-  '))';
+  " || (github.event.comment.user.type == 'Bot' && github.event.comment.user.login == 'dfx-agent[bot]')";
 
 /** A release pull request of auto-release-pr.yaml: develop -> staging or staging -> main, head here, opened by the bot. */
 export const RELEASE_PR_IF =

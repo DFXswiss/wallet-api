@@ -21,6 +21,7 @@ import {
   pushContext,
   closedContext,
   PLATFORM_APPS,
+  RETIRED_APP_LOGINS,
   canRunAfterFailure,
   RELEASE_PR_IF,
   RELEASE_STATUS_NAMES,
@@ -1007,10 +1008,11 @@ describe('CI start rule', () => {
       "test reads every later step's `if:` as after a failed first step (`success()` false, `failure()` true, " +
         '`always()` true, `cancelled()` false, in any letter case, every other value unknown)',
     );
-    // the platform Apps: an explicit allowlist, no other bot
-    expect(prose).toContain('`dfx-agent[bot]` or `dfx-agent-ci[bot]` with `user.type` `Bot`');
+    // the platform App: exactly its one current login, no other bot, no retired login
+    expect(prose).toContain('`dfx-agent[bot]` with `user.type` `Bot`, its only current login');
     expect(prose).toContain('any other bot is refused');
-    expect(prose).toContain('A comment of a platform App is accepted without that lookup.');
+    expect(prose).toContain('A comment of the platform App is accepted without that lookup.');
+    for (const retired of RETIRED_APP_LOGINS) expect(contributing).not.toContain(retired);
     // the compact JSON of the Review 1 comment
     expect(prose).toContain(
       'written compactly as A38 writes its JSON: `"defects":0`, without a space. A spaced form such as `"defects": 0` ' +
@@ -1626,15 +1628,15 @@ describe('CI start rule: what the conditions do', () => {
         "github.event.comment.author_association == 'MEMBER' || " +
         "github.event.comment.author_association == 'COLLABORATOR' || " +
         "github.event.comment.author_association == 'CONTRIBUTOR' || " +
-        "(github.event.comment.user.type == 'Bot' && (github.event.comment.user.login == 'dfx-agent[bot]' || " +
-        "github.event.comment.user.login == 'dfx-agent-ci[bot]'))))",
+        "(github.event.comment.user.type == 'Bot' && github.event.comment.user.login == 'dfx-agent[bot]')))",
     );
     expect(evaluate(GATE_JOB_IF, dispatchContext('develop', { pr: '7' }))).toBe(true);
     const refused: [string, Parameters<typeof commentContext>[0]][] = [
       ['first-time contributor', { body, association: 'FIRST_TIME_CONTRIBUTOR' }],
       ['first-timer', { body, association: 'FIRST_TIMER' }],
       ['mannequin', { body, association: 'MANNEQUIN' }],
-      // bots: only the platform Apps count
+      // bots: only the platform App counts; the retired login no App holds any more is refused
+      ['the retired App login', { body, association: 'NONE', userType: 'Bot', login: 'dfx-agent-ci[bot]' }],
       ['another bot', { body, association: 'NONE', userType: 'Bot', login: 'renovate[bot]' }],
       ['the Actions bot', { body, association: 'NONE', userType: 'Bot', login: 'github-actions[bot]' }],
       ['a platform App login as a User', { body, association: 'NONE', userType: 'User', login: 'dfx-agent[bot]' }],
@@ -2131,9 +2133,11 @@ describeScript('CI start rule: the gate script', () => {
       ]);
     }
     for (const [login, type] of [
+      // the retired login: no App holds it, anyone could register it
+      ...RETIRED_APP_LOGINS.map((retired) => [retired, 'Bot']),
       ['renovate[bot]', 'Bot'],
       ['github-actions[bot]', 'Bot'],
-      ['dfx-agent-ci-evil[bot]', 'Bot'],
+      ['dfx-agent-evil[bot]', 'Bot'],
       ['dfx-agent[bot]', 'User'],
     ]) {
       const result = run({ comment: app(login, type), permissions: {} });
@@ -2141,36 +2145,60 @@ describeScript('CI start rule: the gate script', () => {
     }
   });
 
-  // Each mutation alone weakens the platform App rule; the case named with it then ends otherwise.
-  const appMutations: [string, string, string, Case][] = [
+  // Each mutation alone weakens the platform App rule; the case named with it then ends otherwise. A mutation may
+  // change several places at once (re-adding the retired login in both places of the script).
+  const appMutations: [string, [string, string][], Case][] = [
     [
       'no App clause',
-      ' or (.user.type == "Bot" and (.user.login | IN("dfx-agent[bot]", "dfx-agent-ci[bot]")))',
-      '',
+      [[' or (.user.type == "Bot" and .user.login == "dfx-agent[bot]")', '']],
       { comment: app('dfx-agent[bot]'), permissions: {} },
     ],
-    ['no user.type check', '.user.type == "Bot" and ', '', { comment: app('dfx-agent[bot]', 'User'), permissions: {} }],
+    [
+      'no user.type check',
+      [['.user.type == "Bot" and ', '']],
+      { comment: app('dfx-agent[bot]', 'User'), permissions: {} },
+    ],
     [
       'the App through the permission check',
-      '"dfx-agent[bot]" | "dfx-agent-ci[bot]") allowed=',
-      '"no-such-app") allowed=',
-      { comment: app('dfx-agent-ci[bot]'), permissions: {} },
+      [['"dfx-agent[bot]") allowed=', '"no-such-app") allowed=']],
+      { comment: app('dfx-agent[bot]'), permissions: {} },
     ],
     [
       'any [bot] login exempt',
-      '"dfx-agent[bot]" | "dfx-agent-ci[bot]") allowed=',
-      '*\\[bot\\]) allowed=',
+      [['"dfx-agent[bot]") allowed=', '*\\[bot\\]) allowed=']],
       {
         comment: comment({ author_association: 'COLLABORATOR', user: { login: 'renovate[bot]', type: 'Bot' } }),
         permissions: {},
       },
     ],
+    [
+      'the retired login re-added',
+      [
+        ['.user.login == "dfx-agent[bot]"', '(.user.login | IN("dfx-agent[bot]", "dfx-agent-ci[bot]"))'],
+        ['"dfx-agent[bot]") allowed=', '"dfx-agent[bot]" | "dfx-agent-ci[bot]") allowed='],
+      ],
+      { comment: app('dfx-agent-ci[bot]'), permissions: {} },
+    ],
   ];
 
-  it.each(appMutations)('the App tests catch %s', (_, original, replacement, c) => {
-    expect(script).toContain(original);
+  it.each(appMutations)('the App tests catch %s', (_, replacements, c) => {
+    let mutated = script;
+    for (const [original, replacement] of replacements) {
+      expect(script).toContain(original);
+      mutated = mutated.replace(original, replacement);
+    }
     const outcome = (r: ReturnType<typeof run>) => ({ status: r.status, dispatched: r.dispatched });
-    expect(outcome(run(c, script.replace(original, replacement)))).not.toEqual(outcome(run(c)));
+    expect(outcome(run(c, mutated))).not.toEqual(outcome(run(c)));
+  });
+
+  it('lists no retired App login anywhere', () => {
+    const files = [...workflowFiles().map((file) => join(workflowDir, file)), join(__dirname, '..', 'CONTRIBUTING.md')];
+    for (const file of files) {
+      const text = readFileSync(file, 'utf8');
+      for (const retired of RETIRED_APP_LOGINS)
+        expect({ file, listed: text.includes(retired) }).toEqual({ file, listed: false });
+    }
+    expect(PLATFORM_APPS).toEqual(['dfx-agent[bot]']);
   });
 
   // Each mutation alone weakens the permission check; the case named with it then ends otherwise.

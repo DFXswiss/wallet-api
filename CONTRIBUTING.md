@@ -292,10 +292,11 @@ The owner's rule, binding for every workflow of this repository: **No CI before 
 A Review 1 comment for the head is an issue comment on the pull request whose author is `OWNER`, `MEMBER`,
 `COLLABORATOR` or `CONTRIBUTOR` (GitHub's `author_association`; an organization member with a private membership shows
 as `CONTRIBUTOR`) and has write, maintain or admin permission on this repository (the gate reads it through
-`GET /repos/{repo}/collaborators/{login}/permission` before it dispatches anything), or whose author is one of the
-platform's GitHub Apps, `dfx-agent[bot]` or `dfx-agent-ci[bot]` with `user.type` `Bot` (the A38 guard counts only the
+`GET /repos/{repo}/collaborators/{login}/permission` before it dispatches anything), or whose author is the
+platform's GitHub App, `dfx-agent[bot]` with `user.type` `Bot`, its only current login (the A38 guard counts only the
 pull request author's review comments, so a pull request the App `dfx-agent` opened gets its Review 1 from that App; an
-App has the association `NONE`, is no collaborator, and needs no permission check; any other bot is refused), that holds `<!-- A38-REVIEW:v1 -->`, a first-run title line
+App has the association `NONE`, is no collaborator, and needs no permission check; any other bot is refused, and a
+login no App holds is never listed, because anyone could register it later), that holds `<!-- A38-REVIEW:v1 -->`, a first-run title line
 `First review with <reviewer>` (or `Erster Review mit <reviewer>`), and in the JSON block between the markers `"head"`
 equal to the pull request's current 40-hex head and zero defects, written compactly as A38 writes its JSON:
 `"defects":0`, without a space. A spaced form such as `"defects": 0` does not start the gate (its job condition looks
@@ -311,15 +312,14 @@ runs is none.
 `.github/workflows/ci-after-review-1.yml` ("ci after review 1") runs on every new issue comment, but its only job runs
 only for a comment on a pull request that holds `<!-- A38-REVIEW:v1 -->`, `First review with ` or
 `Erster Review mit ` (any reviewer) and the text `"defects":0` (the compact JSON A38 writes), and whose author is
-`OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR`, or a platform App (`dfx-agent[bot]`, `dfx-agent-ci[bot]`, with
-`user.type` `Bot`); for every other comment the job is skipped and takes no runner. It
+`OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR`, or the platform App (`dfx-agent[bot]` with `user.type` `Bot`); for every other comment the job is skipped and takes no runner. It
 checks out nothing and runs no code of the pull request. With `gh api` it reads the pull request and the comment and
 checks that the comment has a first-run title line naming a reviewer, that its JSON names the current head with zero
 defects (and, when it lists lanes, exactly `conformity-a` with `logic-a`), that the pull request is open, that its head
 branch is in this repository, and for a draft that it carries the label `ci` (any letter case). Then it checks the
 author's permission, deciding on the `permission` field of the answer (`admin`, `maintain` or `write`; a custom role
 based on write shows `write` there, whatever its `role_name`; started by hand: of any author of such a comment): without it the
-gate logs a notice and stops; a lookup that fails otherwise than with "not found" fails the run. A comment of a platform
+gate logs a notice and stops; a lookup that fails otherwise than with "not found" fails the run. A comment of the platform
 App is accepted without that lookup. Then it dispatches
 every light workflow for the head branch:
 
@@ -397,10 +397,10 @@ and two real runs for the same head only dispatch the light checks twice (the se
 Two workflows run a job for comments, and only for A38 comments of the review process: the gate (above) for a
 Review 1 comment with `"defects":0`, and the guard (`a38-guard.yml`) for a comment that carries the Review marker
 `<!-- A38-REVIEW:v1 -->` or the local CI report marker `<!-- DFX-LOCAL-CI:v1 -->`, in both cases only by `OWNER`,
-`MEMBER`, `COLLABORATOR` or `CONTRIBUTOR` (a private organization member shows as `CONTRIBUTOR`) or by a platform App
-(`dfx-agent[bot]`, `dfx-agent-ci[bot]`, `user.type` `Bot`; no other bot), and only on a pull request. The association
+`MEMBER`, `COLLABORATOR` or `CONTRIBUTOR` (a private organization member shows as `CONTRIBUTOR`) or by the platform App
+(`dfx-agent[bot]`, `user.type` `Bot`; no other bot), and only on a pull request. The association
 alone proves no write access (`CONTRIBUTOR` covers any earlier contributor too): the gate dispatches only after the
-API shows the author's `permission` as `admin`, `maintain` or `write` (a platform App without that lookup); the guard
+API shows the author's `permission` as `admin`, `maintain` or `write` (the platform App without that lookup); the guard
 judges the evidence itself. These runs build and test nothing and run no code of the pull request: the gate (about
 10 s) checks the comment and starts the light checks, the guard (up to 4 minutes) reconciles the review and report
 state of the pull request. So a local CI report or a Review comment of such an author posted before
