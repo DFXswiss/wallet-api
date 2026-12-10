@@ -117,7 +117,7 @@ function tokenize(source: string): Token[] {
       if (['==', '!=', '<=', '>=', '&&', '||'].includes(two)) {
         tokens.push({ kind: 'op', text: two });
         i += 2;
-      } else if ('!<>().,[]'.includes(c)) {
+      } else if ('!<>().,[]*'.includes(c)) {
         tokens.push({ kind: 'op', text: c });
         i += 1;
       } else {
@@ -276,17 +276,31 @@ class Parser {
 
   private postfix(value: Value): Value {
     let current = value;
+    // after `.*` (an object filter) every further property applies to each item
+    let filtered = false;
     for (;;) {
       if (this.peek().text === '.') {
         this.take();
         const name = this.take();
+        if (name.text === '*') {
+          const items = Array.isArray(current)
+            ? current
+            : current !== null && typeof current === 'object'
+              ? Object.values(current as Record<string, Value>)
+              : [];
+          current = filtered ? (current as Value[]).flatMap((item) => (Array.isArray(item) ? item : [])) : items;
+          filtered = true;
+          continue;
+        }
         if (name.kind !== 'id') throw new Error(`expected a property name, got ${name.text}`);
-        current = property(current, name.text);
+        current = filtered
+          ? (current as Value[]).map((item) => property(item, name.text))
+          : property(current, name.text);
       } else if (this.peek().text === '[') {
         this.take();
         const key = this.or();
         this.take(']');
-        current = property(current, key);
+        current = filtered ? (current as Value[]).map((item) => property(item, key)) : property(current, key);
       } else {
         return current;
       }

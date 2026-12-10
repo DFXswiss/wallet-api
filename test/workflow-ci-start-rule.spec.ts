@@ -137,14 +137,42 @@ export const PR_JOB_IF: Record<string, Record<string, string>> = {
   'release-pr-status.yml': { status: STATUS_JOB_IF },
 };
 // The lines of the gate that start a workflow, in this order, and the workflows they may start: the light ones only.
-// The dispatch with the inputs pr and head, and the one fallback without inputs for an old light workflow (HTTP 422
-// "Unexpected inputs" on a branch older than the CI start rule).
+// The dispatch with the inputs pr and head, and the dispatch without inputs for an old light workflow (a branch older
+// than the CI start rule, whose workflow file at the head declares no inputs).
 export const GATE_DISPATCH =
   'gh workflow run "${workflow}" --repo "${REPO}" --ref "${head_ref}" -f pr="${PR}" -f head="${head_sha}"';
 export const GATE_DISPATCH_LINES = [
-  `if ! out=$(${GATE_DISPATCH} 2>&1); then`,
+  GATE_DISPATCH,
   'gh workflow run "${workflow}" --repo "${REPO}" --ref "${head_ref}"',
 ];
+// How the gate reads the light workflow at the head: raw, as data.
+export const GATE_READ =
+  'if ! definition=$(gh api -H "Accept: application/vnd.github.raw" ' +
+  '"repos/${REPO}/contents/.github/workflows/${workflow}?ref=${head_sha}" 2>&1); then';
+// The light workflow as develop had it before the CI start rule (12566e466b7936a630c5c6cbc6c74bd44be92ce3): its
+// triggers and the condition of each of its jobs.
+export const OLD_LIGHT_WORKFLOW = [
+  'name: Wallet API CI',
+  'on:',
+  '  pull_request:',
+  '    types: [opened, synchronize, reopened, labeled]',
+  '  push:',
+  '    branches:',
+  '      - develop',
+  '      - staging',
+  '      - main',
+  '  workflow_dispatch:',
+  'jobs:',
+  ...['format', 'lint', 'build', 'test'].flatMap((id) => [
+    `  ${id}:`,
+    "    if: github.event_name != 'pull_request' || !github.event.pull_request.draft || " +
+      "contains(github.event.pull_request.labels.*.name, 'ci')",
+    '    runs-on: ubuntu-latest',
+    '    steps:',
+    '      - run: npm ci',
+  ]),
+  '',
+].join('\n');
 // The rule of CONTRIBUTING.md for a draft (decision D1 of the five repositories), pinned word for word.
 export const DRAFT_ORDER_RULE =
   'On a draft, set the label `ci` first and then post the Review 1 comment. In the reverse order nothing starts: a ' +
@@ -599,8 +627,9 @@ describe('CI start rule', () => {
     const prose = section.replace(/\s+/g, ' ');
     expect(prose).toContain(DRAFT_ORDER_RULE);
     expect(prose).toContain(
-      'GitHub refuses the dispatch with `-f pr -f head` with HTTP 422 "Unexpected inputs". The gate then dispatches it ' +
-        'once more without inputs and logs a notice',
+      'It dispatches with `-f pr -f head` only when that workflow declares both inputs. A branch created before this ' +
+        'rule carries the old light workflow, whose `workflow_dispatch` has no inputs (GitHub would refuse them with ' +
+        'HTTP 422): the gate dispatches it without inputs and logs a notice',
     );
   });
 
@@ -1167,9 +1196,9 @@ describe('CI start rule: what the conditions do', () => {
   });
 });
 
-// The script of the gate, run against recorded GitHub answers through a stand-in `gh` (needs bash and jq, as the
+// The script of the gate, run against recorded GitHub answers through a stand-in `gh` (needs bash, jq and yq, as the
 // GitHub runner has them).
-const tools = ['bash', 'jq'].every((tool) => spawnSync(tool, ['--version']).status === 0);
+const tools = ['bash', 'jq', 'yq'].every((tool) => spawnSync(tool, ['--version']).status === 0);
 const describeScript = tools || process.env.CI ? describe : describe.skip;
 
 describeScript('CI start rule: the gate script', () => {
@@ -1178,27 +1207,28 @@ describeScript('CI start rule: the gate script', () => {
   const step = stepsOf((gate.jobs as Record<string, Mapping>).gate)[0];
   const script = String(step.run);
   const env = step.env as Mapping;
+  const currentLight = readFileSync(join(workflowDir, 'wallet-api-ci.yml'), 'utf8');
 
   const fakeGh = [
     '#!/usr/bin/env bash',
     'set -euo pipefail',
     'echo "gh $*" >> "${STUB_DIR}/calls"',
     'if [ "$1" = "api" ]; then',
-    '  shift',
-    '  if [ "$1" = "--paginate" ]; then shift; fi',
-    '  case "$1" in',
+    '  path=""',
+    '  for arg in "$@"; do case "${arg}" in repos/*) path="${arg}" ;; esac; done',
+    '  case "${path}" in',
     '    repos/*/pulls/*) cat "${STUB_DIR}/pr.json" ;;',
     '    repos/*/issues/comments/*) cat "${STUB_DIR}/comment.json" ;;',
     '    repos/*/issues/*/comments*) cat "${STUB_DIR}/comments.json" ;;',
-    '    *) echo "unexpected api $1" >&2; exit 2 ;;',
+    // the light workflow at the head, raw; a case may answer with an error or without the file
+    '    repos/*/contents/.github/workflows/*)',
+    '      if [ -n "${STUB_CONTENTS_ERROR}" ]; then echo "${STUB_CONTENTS_ERROR}" >&2; exit 1; fi',
+    '      if [ ! -f "${STUB_DIR}/workflow.yml" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi',
+    '      cat "${STUB_DIR}/workflow.yml" ;;',
+    '    *) echo "unexpected api $*" >&2; exit 2 ;;',
     '  esac',
     'elif [ "$1" = "workflow" ] && [ "$2" = "run" ]; then',
     '  shift 2',
-    // the answer of GitHub to a dispatch with inputs, when the case sets one (an old light workflow, a denial)
-    '  if [ -n "${STUB_DISPATCH_ERROR}" ] && [[ " $* " == *" -f "* ]]; then',
-    '    echo "${STUB_DISPATCH_ERROR}" >&2',
-    '    exit 1',
-    '  fi',
     '  echo "$*" >> "${STUB_DIR}/dispatched"',
     'else',
     '  echo "unexpected gh $*" >&2',
@@ -1212,7 +1242,9 @@ describeScript('CI start rule: the gate script', () => {
     comments?: Mapping[][];
     event?: 'issue_comment' | 'workflow_dispatch';
     prNumber?: string;
-    dispatchError?: string;
+    // the light workflow at the head (default: this repository's own); null: no such file at the head
+    workflowFile?: string | null;
+    contentsError?: string;
   }
 
   function pr(overrides: Mapping = {}): Mapping {
@@ -1243,13 +1275,14 @@ describeScript('CI start rule: the gate script', () => {
         join(dir, 'comments.json'),
         (c.comments ?? [[comment()]]).map((page) => JSON.stringify(page)).join('\n'),
       );
+      if (c.workflowFile !== null) writeFileSync(join(dir, 'workflow.yml'), c.workflowFile ?? currentLight);
       writeFileSync(join(dir, 'script.sh'), body);
       const result = spawnSync('bash', [join(dir, 'script.sh')], {
         encoding: 'utf8',
         env: {
           PATH: `${dir}:${process.env.PATH ?? ''}`,
           STUB_DIR: dir,
-          STUB_DISPATCH_ERROR: c.dispatchError ?? '',
+          STUB_CONTENTS_ERROR: c.contentsError ?? '',
           REPO,
           EVENT: c.event ?? 'issue_comment',
           PR: c.prNumber ?? '12',
@@ -1272,73 +1305,115 @@ describeScript('CI start rule: the gate script', () => {
 
   const DISPATCH = `wallet-api-ci.yml --repo ${REPO} --ref feature/x -f pr=12 -f head=${head}`;
   const DISPATCH_WITHOUT_INPUTS = `wallet-api-ci.yml --repo ${REPO} --ref feature/x`;
-  // gh's answer to inputs that the old light workflow (no inputs) does not declare
-  const OLD_WORKFLOW_422 =
-    'could not create workflow dispatch event: HTTP 422: Unexpected inputs provided: ["head" "pr"] ' +
-    '(https://api.github.com/repos/DFXswiss/wallet-api/actions/workflows/wallet-api-ci.yml/dispatches)';
-  const DENIED_403 = 'could not create workflow dispatch event: HTTP 403: Resource not accessible by integration';
-
-  it('dispatches an old light workflow once more without inputs when GitHub refuses the inputs', () => {
-    const result = run({ dispatchError: OLD_WORKFLOW_422 });
-    expect(result.status).toBe(0);
-    expect(result.dispatched).toEqual([DISPATCH_WITHOUT_INPUTS]);
-    expect(result.calls.filter((call) => call.startsWith('gh workflow run'))).toEqual([
-      `gh workflow run ${DISPATCH}`,
-      `gh workflow run ${DISPATCH_WITHOUT_INPUTS}`,
-    ]);
-    expect(result.output).toContain('::notice::wallet-api-ci.yml on feature/x has no inputs pr and head');
+  const READ_CALL = `gh api -H Accept: application/vnd.github.raw repos/${REPO}/contents/.github/workflows/wallet-api-ci.yml?ref=${head}`;
+  const DENIED_403 = 'gh: Resource not accessible by integration (HTTP 403)';
+  const outcome = (r: ReturnType<typeof run>) => ({
+    status: r.status,
+    dispatched: r.dispatched,
+    readHead: r.calls.includes(READ_CALL),
   });
 
-  it('fails without a second dispatch on any other refusal', () => {
-    for (const error of [DENIED_403, 'HTTP 422: Workflow does not have workflow_dispatch trigger']) {
-      const result = run({ dispatchError: error });
-      expect({ error, status: result.status, dispatched: result.dispatched }).toEqual({
-        error,
-        status: 1,
-        dispatched: [],
+  it('reads the light workflow at the head and dispatches it with the inputs it declares', () => {
+    const result = run({});
+    expect(outcome(result)).toEqual({ status: 0, dispatched: [DISPATCH], readHead: true });
+    expect(script).toContain(GATE_READ);
+  });
+
+  it('dispatches the light workflow of an older branch without inputs, with a notice', () => {
+    const plain = [
+      OLD_LIGHT_WORKFLOW,
+      'on: workflow_dispatch\njobs: {}\n',
+      'on: [push, workflow_dispatch]\njobs: {}\n',
+      // only one of the two inputs is no declaration of both
+      'on:\n  workflow_dispatch:\n    inputs:\n      pr:\n        type: string\njobs: {}\n',
+    ];
+    for (const workflowFile of plain) {
+      const result = run({ workflowFile });
+      expect({ workflowFile, ...outcome(result) }).toEqual({
+        workflowFile,
+        status: 0,
+        dispatched: [DISPATCH_WITHOUT_INPUTS],
+        readHead: true,
       });
-      expect(result.calls.filter((call) => call.startsWith('gh workflow run'))).toHaveLength(1);
-      expect(result.output).toContain(error);
+      expect(result.output).toContain(
+        '::notice::wallet-api-ci.yml at 1111111111111111111111111111111111111111 declares no inputs pr and head',
+      );
     }
   });
 
-  // Each mutation alone breaks the fallback; the case named with it then ends otherwise than the tests above require.
-  const condition = 'if [[ "${out}" == *"HTTP 422"* && "${out}" == *"Unexpected inputs"* ]]; then';
-  const fallbackMutations: [string, string, string, Case, { status: number; dispatched: string[] }][] = [
-    ['no fallback', condition, 'if false; then', { dispatchError: OLD_WORKFLOW_422 }, { status: 1, dispatched: [] }],
+  it('skips with a notice when the workflow at the head has no workflow_dispatch or does not exist', () => {
+    for (const workflowFile of ['on: [push]\njobs: {}\n', 'on:\n  pull_request:\njobs: {}\n', null]) {
+      const result = run({ workflowFile });
+      expect({ workflowFile, ...outcome(result) }).toEqual({ workflowFile, status: 0, dispatched: [], readHead: true });
+      expect(result.output).toContain('::notice::wallet-api-ci.yml');
+    }
+  });
+
+  it('fails without dispatching when the workflow cannot be read', () => {
+    const result = run({ contentsError: DENIED_403 });
+    expect(outcome(result)).toEqual({ status: 1, dispatched: [], readHead: true });
+    expect(result.output).toContain(DENIED_403);
+  });
+
+  it('the old light workflow runs its jobs on a dispatch without inputs', () => {
+    // decision D2: the jobs of the light workflow of develop before this rule run on every workflow_dispatch
+    const old = parse(OLD_LIGHT_WORKFLOW) as Mapping;
+    expect(triggersOf(old).workflow_dispatch).toBeNull();
+    for (const [id, job] of jobsOf(old)) {
+      expect({ id, runs: evaluate(job.if, dispatchContext('feature/x', {})) }).toEqual({ id, runs: true });
+    }
+  });
+
+  // Each mutation alone breaks how the gate reads the workflow; the case named with it then ends otherwise.
+  const decision = 'if $dispatch and $inputs then "inputs" elif $dispatch then "plain" else "none" end';
+  const readMutations: [string, string, string, Case][] = [
+    ['no inputs check', ' and has("head"))) as $inputs', ')) as $inputs', { workflowFile: plain1() }],
     [
-      'a fallback on any refusal',
-      condition,
+      'inputs always assumed',
+      decision,
+      'if $dispatch then "inputs" else "none" end',
+      { workflowFile: OLD_LIGHT_WORKFLOW },
+    ],
+    [
+      'no dispatch check',
+      decision,
+      'if $inputs then "inputs" else "plain" end',
+      { workflowFile: 'on: [push]\njobs: {}\n' },
+    ],
+    [
+      'a skip on any read error',
+      'if [[ "${definition}" == *"HTTP 404"* ]]; then',
       'if true; then',
-      { dispatchError: DENIED_403 },
-      { status: 0, dispatched: [DISPATCH_WITHOUT_INPUTS] },
+      { contentsError: DENIED_403 },
     ],
     [
-      'a fallback on any 422',
-      ' && "${out}" == *"Unexpected inputs"*',
-      '',
-      { dispatchError: 'HTTP 422: Workflow does not have workflow_dispatch trigger' },
-      { status: 0, dispatched: [DISPATCH_WITHOUT_INPUTS] },
+      'no skip for a missing file',
+      'if [[ "${definition}" == *"HTTP 404"* ]]; then',
+      'if false; then',
+      { workflowFile: null },
     ],
+    ['the branch tip instead of the head', '?ref=${head_sha}', '?ref=${head_ref}', {}],
     [
-      'a fallback that keeps the inputs',
+      'a plain dispatch with the inputs',
       `${GATE_DISPATCH_LINES[1]}\n`,
       `${GATE_DISPATCH}\n`,
-      { dispatchError: OLD_WORKFLOW_422 },
-      { status: 1, dispatched: [] },
+      { workflowFile: OLD_LIGHT_WORKFLOW },
     ],
   ];
 
-  it.each(fallbackMutations)('the fallback tests catch %s', (_, original, replacement, c, expected) => {
+  function plain1(): string {
+    return 'on:\n  workflow_dispatch:\n    inputs:\n      pr:\n        type: string\njobs: {}\n';
+  }
+
+  it.each(readMutations)('the read tests catch %s', (_, original, replacement, c) => {
     expect(script).toContain(original);
-    const mutated = run(c, script.replace(original, replacement));
-    expect({ status: mutated.status, dispatched: mutated.dispatched }).toEqual(expected);
-    const real = run(c);
-    expect({ status: real.status, dispatched: real.dispatched }).not.toEqual(expected);
+    const real = outcome(run(c));
+    const mutated = outcome(run(c, script.replace(original, replacement)));
+    expect(mutated).not.toEqual(real);
   });
 
   it('dispatches nothing at all for a refused comment, also on an old branch', () => {
-    const result = run({ dispatchError: OLD_WORKFLOW_422, comment: comment({ body: reviewOneBody(head, 1) }) });
+    const result = run({ workflowFile: OLD_LIGHT_WORKFLOW, comment: comment({ body: reviewOneBody(head, 1) }) });
     expect(result.calls.filter((call) => call.startsWith('gh workflow run'))).toEqual([]);
   });
 
@@ -1351,7 +1426,7 @@ describeScript('CI start rule: the gate script', () => {
       COMMENT_ID: '${{ github.event.comment.id }}',
       LIGHT_WORKFLOWS: Object.keys(LIGHT).join(' '),
     });
-    expect(gate.permissions).toEqual({ actions: 'write', issues: 'read', 'pull-requests': 'read' });
+    expect(gate.permissions).toEqual({ actions: 'write', contents: 'read', issues: 'read', 'pull-requests': 'read' });
     expect(Object.keys(triggersOf(gate))).toEqual(['issue_comment', 'workflow_dispatch']);
     expect(triggersOf(gate).issue_comment).toEqual({ types: ['created'] });
     const inputs = (triggersOf(gate).workflow_dispatch as Mapping).inputs as Mapping;

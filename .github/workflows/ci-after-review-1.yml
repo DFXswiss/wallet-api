@@ -31,6 +31,7 @@ on:
 
 permissions:
   actions: write
+  contents: read
   issues: read
   pull-requests: read
 
@@ -102,18 +103,39 @@ jobs:
             echo "::notice::No Review 1 comment with zero defects names the head ${head_sha} of #${PR}; no CI."
             exit 0
           fi
-          # A branch created before the CI start rule carries the old light workflow, whose workflow_dispatch has no
-          # inputs: GitHub refuses the inputs with HTTP 422 "Unexpected inputs". Such a workflow runs its jobs on any
-          # workflow_dispatch, so it is dispatched once more without inputs. Every other error fails the run.
+          # The light workflow as the head commit has it (read as data, never run): a branch created before the CI start
+          # rule carries the old one, whose workflow_dispatch has no inputs (GitHub would refuse pr and head with HTTP
+          # 422) and which runs its jobs on every workflow_dispatch. So: inputs pr and head declared -> dispatch with
+          # them; workflow_dispatch without them -> dispatch without inputs and a notice; no workflow_dispatch or no
+          # file at the head -> skip with a notice. Any other error fails the run.
           for workflow in ${LIGHT_WORKFLOWS}; do
-            echo "Dispatching ${workflow} for #${PR} at ${head_ref} ${head_sha}."
-            if ! out=$(gh workflow run "${workflow}" --repo "${REPO}" --ref "${head_ref}" -f pr="${PR}" -f head="${head_sha}" 2>&1); then
-              if [[ "${out}" == *"HTTP 422"* && "${out}" == *"Unexpected inputs"* ]]; then
-                echo "::notice::${workflow} on ${head_ref} has no inputs pr and head (a branch older than the CI start rule); dispatching it once more without inputs."
-                gh workflow run "${workflow}" --repo "${REPO}" --ref "${head_ref}"
-              else
-                echo "${out}" >&2
-                exit 1
+            if ! definition=$(gh api -H "Accept: application/vnd.github.raw" "repos/${REPO}/contents/.github/workflows/${workflow}?ref=${head_sha}" 2>&1); then
+              if [[ "${definition}" == *"HTTP 404"* ]]; then
+                echo "::notice::${workflow} does not exist at ${head_sha}; nothing to dispatch."
+                continue
               fi
+              echo "${definition}" >&2
+              exit 1
             fi
+            mode=$(yq -o=json '.' <<< "${definition}" | jq -r '
+              (.on // .true // null) as $on
+              | ($on | if type == "string" then . == "workflow_dispatch"
+                  elif type == "array" then any(.[]; . == "workflow_dispatch")
+                  elif type == "object" then has("workflow_dispatch") else false end) as $dispatch
+              | ($on | type == "object" and ((.workflow_dispatch // {}) | type == "object")
+                  and ((.workflow_dispatch.inputs // {}) | has("pr") and has("head"))) as $inputs
+              | if $dispatch and $inputs then "inputs" elif $dispatch then "plain" else "none" end')
+            echo "Dispatching ${workflow} for #${PR} at ${head_ref} ${head_sha} (${mode})."
+            case "${mode}" in
+              inputs)
+                gh workflow run "${workflow}" --repo "${REPO}" --ref "${head_ref}" -f pr="${PR}" -f head="${head_sha}"
+                ;;
+              plain)
+                echo "::notice::${workflow} at ${head_sha} declares no inputs pr and head (a branch older than the CI start rule); dispatching it without inputs."
+                gh workflow run "${workflow}" --repo "${REPO}" --ref "${head_ref}"
+                ;;
+              *)
+                echo "::notice::${workflow} at ${head_sha} has no workflow_dispatch; nothing to dispatch, a person starts its CI."
+                ;;
+            esac
           done

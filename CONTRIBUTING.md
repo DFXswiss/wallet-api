@@ -327,10 +327,13 @@ default branch (`main`), so a change of the gate takes effect once it is release
   gh workflow run ci-after-review-1.yml -f pr=<n>
   ```
 
-- Branches created before this rule carry the old light workflow, whose `workflow_dispatch` has no inputs; GitHub
-  refuses the dispatch with `-f pr -f head` with HTTP 422 "Unexpected inputs". The gate then dispatches it once more
-  without inputs and logs a notice; the old workflow runs its jobs on every `workflow_dispatch`, without the head check.
-  Every other refusal fails the gate's run.
+- Old branches: before it dispatches, the gate reads each light workflow as the head commit has it (as data, through
+  `gh api repos/<repo>/contents/.github/workflows/<file>?ref=<head SHA>`). It dispatches with `-f pr -f head` only
+  when that workflow declares both inputs. A branch created before this rule carries the old light workflow, whose
+  `workflow_dispatch` has no inputs (GitHub would refuse them with HTTP 422): the gate dispatches it without inputs and
+  logs a notice; the old workflow runs its jobs on every `workflow_dispatch`, without the head check. A workflow at the
+  head without `workflow_dispatch`, or no such file there, is skipped with a notice. Any other error fails the gate's
+  run.
 
 - A person can start the light checks of a branch directly (for example for a fork's branch pushed to this repository,
   or for this repository's own pull request that brings the gate, before it is on `main`):
@@ -448,9 +451,9 @@ when:
   permission, or a job that is not skipped; or a light or heavy workflow has no canceller;
 - a job outside the light workflow carries a required check name (Format, Lint, Build, Test, in any case);
 - the gate starts any workflow but the light ones, or with other lines than its two pinned ones (the dispatch with `pr`
-  and `head`, and the one fallback without inputs after HTTP 422 "Unexpected inputs");
+  and `head`, and the dispatch without inputs for a light workflow at the head that declares none);
 - this section no longer states the order for a draft (label `ci` first, then the Review 1 comment) word for word, or
-  no longer documents the fallback;
+  no longer documents how old branches are dispatched;
 - any job that starts automatically has a service or a container, starts a browser or a service, runs a heavy suite,
   starts a workflow (but the gate), uses Docker outside the deploy jobs, or a control job runs a build or test tool;
 - a deploy or serialized control workflow loses its non-cancelling concurrency, a workflow other than a control
