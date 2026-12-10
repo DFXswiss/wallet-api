@@ -286,8 +286,16 @@ or in GitHub under Actions -> "Wallet API heavy suites" -> Run workflow, choosin
 branch cancels the older run. Locally they run as `npm run check:architecture`, `npm run test:sync` and
 `npm run test:spark` against a Postgres database (docs/architecture-rule.md, docs/sync-service.md).
 
-Release pull requests are opened by `auto-release-pr.yaml` with the workflow token, which starts no `pull_request` run.
-Their head is the tip of `develop` or `staging`, so the push run of that branch gives the head its light checks.
+Release pull requests are opened as drafts by `auto-release-pr.yaml` as `github-actions[bot]`. GitHub creates their
+`pull_request` runs and holds them for approval ("Action required", for example the runs of #125). Once a run is
+approved, the light jobs run when the release pull request is not a draft or carries `ci`; otherwise they are skipped.
+While they are skipped, the light checks of the head come from the push run of the head branch (`develop` or
+`staging`), whose head is the same commit. Marking the release pull request ready for review (`ready_for_review`)
+starts a real run, which may again wait for approval; it is the newest suite of the head, so the release pull request is
+merged only once that run is green.
+
+A light check that is skipped on a draft without `ci` is the expected skip of this rule. It is no evidence that the
+check passed: GitHub reports a skipped job as success, but no reviewer, agent or guard reads it as green.
 
 On a pull request into `develop` the A38 guard needs green light checks. The order is: Review 1, then the label `ci`
 (or ready for review), then the light checks, then the guard.
@@ -301,10 +309,13 @@ Deploy workflows (`wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.ym
 head is built, and the promote job is serialized per tag with `cancel-in-progress: false`.
 
 `test/workflow-ci-start-rule.spec.ts` (part of `npm test`, so of the light check Test) reads every workflow and fails
-when a job outside its light, control or deploy lists can start automatically, when a light job has a service, a
-container or a Docker step, when a job of a pull request workflow lacks the gate or lists other `pull_request` types,
-when a push or pull request workflow lacks the cancelling concurrency, when a workflow other than a control workflow
-uses `schedule` or `workflow_run`, or when a condition reacts to a label other than `ci`.
+when a job outside its light, control or deploy lists can start automatically; when a light workflow has a trigger
+other than `pull_request`, `push` to listed branches among `develop`, `staging` and `main`, `workflow_dispatch` or
+`workflow_call`; when a light job has a service, a container or a Docker step; when a job of a pull request workflow
+lacks the gate or its `pull_request` types are not exactly `opened`, `synchronize`, `reopened`, `ready_for_review` and
+`labeled`; when a push or pull request workflow lacks the cancelling concurrency; when a deploy or serialized control
+workflow loses its non-cancelling concurrency (`cancel-in-progress: false` and today's group names); when a workflow
+other than a control workflow uses `schedule` or `workflow_run`; or when a condition reacts to a label other than `ci`.
 
 ## Development and release workflow
 
@@ -338,8 +349,8 @@ The binding development and release workflow of the DFX team rule set applies to
 An AI agent merges a pull request into `develop` itself once every condition of this repository is met on the final
 head of that pull request:
 
-- every required check is green on that head (the checks of `wallet-api-ci.yml` listed above); a failed, cancelled, or
-  missing check is not green;
+- every required check is green on that head (the checks of `wallet-api-ci.yml` listed above); a failed, cancelled,
+  skipped, or missing check is not green;
 - the comments of both reviews ([REVIEW.md](REVIEW.md), A38) name exactly that head and report no finding;
 - the A38 report or its waiver covers that head where the guard requires one;
 - the A38 guard has taken the pull request out of draft;
@@ -358,7 +369,9 @@ conditions on its final head are:
 - the branch rule of `staging` is satisfied, a required approval included: while a rule requires one, the agent merges
   only after a person has given it.
 
-Once they are met, the agent marks the pull request ready for review and merges it.
+Once they are met, the agent marks the pull request ready for review, waits until the light checks of the run this
+starts are green on the head (section "CI start rule"; a run held for approval needs a person's approval first), and
+merges it.
 
 For both, it merges with one explicit merge of exactly that head, never with auto-merge, and then checks that the pull request is
 merged and its merge commit is on the base. A release pull request is merged with a merge commit, never squashed or

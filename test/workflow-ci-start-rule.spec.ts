@@ -36,7 +36,23 @@ export const DEPLOY: Record<string, string[]> = {
 // Control workflows serialized by design: one run at a time, never cancelled (cancel-in-progress false).
 export const SERIALIZED_CONTROL = ['a38-guard.yml', 'release-pr-status.yml', 'auto-release-pr.yaml'];
 
+// The concurrency of the deploy and serialized control workflows as it is today, per scope (`workflow` or a job id):
+// never cancelled (cancel-in-progress false). A string is the exact group, `contains` a part of a longer expression.
+type GroupPin = string | { contains: string };
+export const NON_CANCELLING: Record<string, Record<string, GroupPin>> = {
+  'wallet-api-dev.yml': { promote: 'wallet-api-image-beta' },
+  'wallet-api-stg.yml': { promote: 'wallet-api-image-stg' },
+  'wallet-api-prd.yml': { promote: 'wallet-api-image-latest' },
+  // the template group of DFXswiss/agent, pinned in full by test/workflow-runners.spec.ts
+  'a38-guard.yml': { workflow: { contains: "format('a38-pr-guard-pr-{0}-{1}', github.repository" } },
+  'release-pr-status.yml': { workflow: 'release-pr-status' },
+  'auto-release-pr.yaml': { workflow: 'auto-release-pr' },
+};
+
 export const MANUAL_TRIGGERS = ['workflow_dispatch', 'workflow_call'];
+// The only triggers of a light workflow, and the branches its push may name.
+export const LIGHT_TRIGGERS = ['pull_request', 'push', 'workflow_dispatch', 'workflow_call'];
+export const LONG_LIVED_BRANCHES = ['develop', 'staging', 'main'];
 export const PR_TRIGGERS = ['pull_request', 'pull_request_target'];
 export const PR_TYPES = ['opened', 'synchronize', 'reopened', 'ready_for_review', 'labeled'];
 // The gate of every job of a light pull request workflow. A `labeled` event re-runs the light checks of a pull request
@@ -144,6 +160,9 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
         for (const type of types) {
           if (!PR_TYPES.includes(String(type))) problems.push(`c) ${name} type ${String(type)} is not allowed`);
         }
+        for (const type of PR_TYPES) {
+          if (!types.map(String).includes(type)) problems.push(`c) ${name} lacks the type ${type}`);
+        }
       }
     }
     for (const [id, job] of jobs) {
@@ -180,6 +199,55 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
     }
   }
 
+  // f) a light workflow starts only on pull_request (gated), push to listed long-lived branches, or by hand;
+  // pull_request_target exists only in a control workflow.
+  if (file in LIGHT) {
+    for (const name of names) {
+      if (!LIGHT_TRIGGERS.includes(name)) problems.push(`f) light workflow starts on ${name}`);
+    }
+    if (names.includes('push')) {
+      const push = triggers.push;
+      const branches = isMapping(push) ? push.branches : undefined;
+      if (!Array.isArray(branches) || branches.length === 0) {
+        problems.push(`f) push lists no branches; list some of ${LONG_LIVED_BRANCHES.join(', ')}`);
+      } else {
+        for (const branch of branches) {
+          if (!LONG_LIVED_BRANCHES.includes(String(branch)))
+            problems.push(`f) push names the branch ${String(branch)}`);
+        }
+      }
+      for (const key of isMapping(push) ? Object.keys(push) : []) {
+        if (key !== 'branches') problems.push(`f) push has the filter ${key}`);
+      }
+    }
+  } else if (names.includes('pull_request_target') && !control) {
+    problems.push('f) pull_request_target outside the control workflows');
+  }
+
+  // g) deploy and serialized control workflows keep today's non-cancelling concurrency.
+  const pins = NON_CANCELLING[file];
+  if (pins) {
+    const scopes: [string, unknown][] = [['workflow', workflow.concurrency]];
+    for (const [id, job] of jobs) scopes.push([id, job.concurrency]);
+    for (const [scope, concurrency] of scopes) {
+      const pin = pins[scope];
+      if (concurrency === undefined) {
+        if (pin !== undefined) problems.push(`g) ${scope} lost its concurrency`);
+        continue;
+      }
+      if (pin === undefined) {
+        problems.push(`g) ${scope} has a concurrency it does not have today`);
+        continue;
+      }
+      const group = isMapping(concurrency) ? String(concurrency.group ?? '') : String(concurrency);
+      const matches = typeof pin === 'string' ? group === pin : group.includes(pin.contains);
+      if (!matches) problems.push(`g) ${scope} concurrency group changed`);
+      if (!isMapping(concurrency) || concurrency['cancel-in-progress'] !== false) {
+        problems.push(`g) ${scope} concurrency lacks cancel-in-progress: false`);
+      }
+    }
+  }
+
   return problems;
 }
 
@@ -193,6 +261,10 @@ describe('CI start rule', () => {
   it('knows every workflow', () => {
     const known = [...Object.keys(LIGHT), ...Object.keys(CONTROL), ...Object.keys(DEPLOY), 'wallet-api-heavy.yml'];
     expect(workflowFiles()).toEqual([...known].sort());
+  });
+
+  it('pins the concurrency of every deploy and serialized control workflow', () => {
+    expect(Object.keys(NON_CANCELLING).sort()).toEqual([...Object.keys(DEPLOY), ...SERIALIZED_CONTROL].sort());
   });
 
   it('names only jobs that exist', () => {
@@ -313,8 +385,67 @@ describe('CI start rule', () => {
     const ensure = { on: { push: { branches: ['main'] } }, jobs: { ensure: {} } };
     expect(startRuleProblems('ensure-branches.yml', ensure)).toHaveLength(2);
     expect(
-      startRuleProblems('auto-release-pr.yaml', { on: { push: null }, jobs: { 'create-release-pr': {} } }),
+      startRuleProblems('auto-release-pr.yaml', {
+        on: { push: null },
+        concurrency: { group: 'auto-release-pr', 'cancel-in-progress': false },
+        jobs: { 'create-release-pr': {} },
+      }),
     ).toEqual([]);
+  });
+
+  it('c) refuses pull_request types that lack labeled or ready_for_review', () => {
+    for (const missing of ['labeled', 'ready_for_review']) {
+      const workflow = lightWorkflow();
+      (triggersOf(workflow).pull_request as Mapping).types = PR_TYPES.filter((type) => type !== missing);
+      expect(startRuleProblems('wallet-api-ci.yml', workflow)).toEqual([`c) pull_request lacks the type ${missing}`]);
+    }
+  });
+
+  it('f) refuses triggers of a light workflow beyond pull_request, push to long-lived branches and dispatch', () => {
+    const comment = lightWorkflow();
+    (comment.on as Mapping).issue_comment = { types: ['created'] };
+    expect(startRuleProblems('wallet-api-ci.yml', comment)).toEqual(['f) light workflow starts on issue_comment']);
+    const anyBranch = lightWorkflow();
+    (anyBranch.on as Mapping).push = null;
+    expect(startRuleProblems('wallet-api-ci.yml', anyBranch)).toEqual([
+      'f) push lists no branches; list some of develop, staging, main',
+    ]);
+    const feature = lightWorkflow();
+    (feature.on as Mapping).push = { branches: ['develop', 'feature/*'], tags: ['v*'] };
+    expect(startRuleProblems('wallet-api-ci.yml', feature)).toEqual([
+      'f) push names the branch feature/*',
+      'f) push has the filter tags',
+    ]);
+    const target = lightWorkflow();
+    const on = target.on as Mapping;
+    on.pull_request_target = on.pull_request;
+    delete on.pull_request;
+    expect(startRuleProblems('wallet-api-ci.yml', target)).toContain('f) light workflow starts on pull_request_target');
+    expect(startRuleProblems('other.yml', { on: { pull_request_target: { types: PR_TYPES } }, jobs: {} })).toContain(
+      'f) pull_request_target outside the control workflows',
+    );
+  });
+
+  it('g) refuses a deploy or serialized control workflow that cancels or changes its group', () => {
+    const deploy = readWorkflow('wallet-api-prd.yml');
+    const promote = (deploy.jobs as Record<string, Mapping>).promote;
+    promote.concurrency = { group: 'wallet-api-image-latest', 'cancel-in-progress': true };
+    expect(startRuleProblems('wallet-api-prd.yml', deploy)).toEqual([
+      'g) promote concurrency lacks cancel-in-progress: false',
+    ]);
+    const status = readWorkflow('release-pr-status.yml');
+    status.concurrency = { group: 'release-pr-status-${{ github.ref }}', 'cancel-in-progress': true };
+    expect(startRuleProblems('release-pr-status.yml', status)).toEqual([
+      'g) workflow concurrency group changed',
+      'g) workflow concurrency lacks cancel-in-progress: false',
+    ]);
+    const build = readWorkflow('wallet-api-dev.yml');
+    (build.jobs as Record<string, Mapping>)['build-and-push'].concurrency = { group: 'x', 'cancel-in-progress': true };
+    delete (build.jobs as Record<string, Mapping>).promote.concurrency;
+    expect(startRuleProblems('wallet-api-dev.yml', build)).toEqual([
+      'g) build-and-push has a concurrency it does not have today',
+      'g) promote lost its concurrency',
+    ]);
   });
 
   it('e) refuses schedule and workflow_run outside the control workflows and labels other than ci', () => {
@@ -324,6 +455,8 @@ describe('CI start rule', () => {
     expect(startRuleProblems('wallet-api-ci.yml', scheduled)).toEqual([
       'e) schedule outside the control workflows',
       'e) workflow_run outside the control workflows',
+      'f) light workflow starts on schedule',
+      'f) light workflow starts on workflow_run',
     ]);
     const full = lightWorkflow();
     (full.jobs as Record<string, Mapping>).lint.steps = [
