@@ -59,6 +59,16 @@ secret are stored this way:
   centrally) put it under the same rule and format as an imported seed; only its public key arrives in plaintext.
   Routes and format: README.md, section "Wallets".
 
+One key goes the other way: the reload secret of a session (feature `sessionReloadSecret`, README.md, "Reload
+secret"). This service makes it, stores it with the session and hands it out only while the session is live; the app
+encrypts the recovery words it keeps for a page reload under it as well as under a non-extractable key of the browser,
+so a copy of the browser profile cannot open them once the session has ended. The words, their ciphertext and the
+browser's key never reach this service, so it still cannot decrypt anything. This exception came with the pull request
+that adds the feature, by the owner's decision of 2026-12-11 on DFXswiss/app#1878 ("Finding 1: A ... wallet-api hands
+out a per-session secret only while the session is valid, and the stored words are also encrypted with it"). A pull
+request is incomplete when it lets the reload secret outlive the end of its session (sign-out, revocation) in the
+database, hands it out for a session that is not live, or lets that ciphertext reach this service.
+
 A pull request is incomplete when it lets a seed, a BIP-39 passphrase, a private key, a PRF output, a personal
 password, a key derived from one, a data key, or a key that wraps one reach this service in plaintext (in a request, a
 response, a log, the database, or a backup); when it adds code that could decrypt a stored ciphertext or wrapped key, or
@@ -123,7 +133,8 @@ The heavy suites need a Postgres database. They are no required check and start 
   DFX history (its sync jobs, its routes, and the migrations `1798950000000-DfxHistory` and
   `1799130000000-HistoryPayoutKind`) with its business receipts and CoinTracking export, of the wallets of an account
   (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat balances
-  (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), among them the grants of the two
+  (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
+  route and the migration `1799140000000-SessionReloadSecret`), among them the grants of the two
   database roles, and 100 % coverage of their modules.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
   grants, and 100 % coverage of `src/spark/` and the Spark migration.

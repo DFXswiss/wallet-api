@@ -52,6 +52,13 @@ class WalletFeaturesDto {
   })
   portfolioHistory: boolean;
 
+  @ApiProperty({
+    description:
+      'Per-session secret for keeping the passkey wallet over a page reload (POST /v1/wallet/session/reload-secret)',
+    example: false,
+  })
+  sessionReloadSecret: boolean;
+
   @ApiProperty({ description: 'DFX Ultra 2-of-3 multisig account (/v1/wallet/ultra/:blockchain/*)', example: false })
   ultra: boolean;
 
