@@ -850,10 +850,9 @@ describe('submit into the outbox', () => {
 
   it('refuses another transaction, payload, account, blockchain, and unknown ids', async () => {
     const { service, store, payment, transactionHex } = await prepared();
-    // Another payment of the account from other addresses: it does not replace the first one.
-    const elsewhere = p2wpkh(7, REGTEST_PARAMS);
-    store.fund(100_000, 'b', elsewhere);
-    const other = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000', addresses: [elsewhere] }));
+    // Another payment of the account from another address: it does not replace the first one (from RECEIVE).
+    store.fund(100_000, 'b', CHANGE);
+    const other = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000', addresses: [CHANGE] }));
     expect(
       await walletCodeAsync(() =>
         service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex: signedHex(other) }),
