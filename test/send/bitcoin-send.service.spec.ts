@@ -578,6 +578,34 @@ describe('prepare from the database', () => {
     expect(store.locks).toEqual([[REGTEST, ACCOUNT]]);
   });
 
+  it('does not count the prepare it replaces against the live limit, unlocked or under the lock', async () => {
+    const { service, store, funding } = funded();
+    for (let index = 0; index < MAX_LIVE_PREPARES - 1; index++) {
+      store.prepared.set(`row-${index}`, {
+        id: `row-${index}`,
+        walletAccountId: ACCOUNT,
+        blockchain: 'BitcoinTestnet4',
+        inputs: [],
+        submittedAt: null,
+        expiresAt: new Date(Date.now() + 60_000),
+      } as any);
+    }
+    // The 20th live prepare: the review the user went back from.
+    const reviewed = await service.prepare(ACCOUNT, REGTEST, prepareDto());
+    expect(await store.countLive(ACCOUNT)).toBe(MAX_LIVE_PREPARES);
+    const next = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '50000' }));
+    expect(next.inputs[0].txid).toBe(funding.txid);
+    expect(store.live(store.prepared.get(reviewed.prepareId) as never)).toBe(false);
+    // From other addresses nothing is replaced: the limit holds.
+    const elsewhere = p2wpkh(7, REGTEST_PARAMS);
+    store.fund(100_000, 'b', elsewhere);
+    store.locks.length = 0;
+    expect(
+      await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto({ addresses: [elsewhere] }))),
+    ).toEqual({ status: 429, code: 'PrepareRateLimited' });
+    expect(store.locks).toEqual([]);
+  });
+
   it('frees the inputs of an expired prepare and keeps those of a queued or broadcast transaction', async () => {
     const { service, store, funding } = funded();
     store.onQueue = () => undefined;

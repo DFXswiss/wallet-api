@@ -9,6 +9,7 @@ import {
   OutgoingRow,
   PreparedRecord,
   PreparedRow,
+  ReplacedBy,
   SpendableOutput,
   SpendTransaction,
   StoredFeeEstimates,
@@ -126,10 +127,24 @@ export class MemorySendStore {
     return row.expiresAt.getTime() > this.now();
   }
 
-  async countLive(walletAccountId: string): Promise<number> {
+  /** Like the SQL: with `except`, the prepares a new prepare of those addresses replaces are not counted. */
+  async countLive(walletAccountId: string, except?: ReplacedBy): Promise<number> {
     return [...this.prepared.values()].filter(
-      (row) => row.walletAccountId === walletAccountId && !row.submittedAt && this.live(row),
+      (row) =>
+        row.walletAccountId === walletAccountId &&
+        !row.submittedAt &&
+        this.live(row) &&
+        !(except && this.replaces(row, except.blockchain, except.addresses)),
     ).length;
+  }
+
+  /** Whether a new prepare of `addresses` on `blockchain` replaces the (live, unsubmitted) row. */
+  replaces(row: MemoryPrepared, blockchain: string, addresses: readonly string[]): boolean {
+    return (
+      row.blockchain === blockchain &&
+      row.multisigDescriptorId === undefined &&
+      row.inputs.some((input) => addresses.includes(input.address))
+    );
   }
 
   view(row: MemoryPrepared): PreparedRow {
@@ -352,11 +367,9 @@ class MemorySpendTransaction {
     for (const row of this.store.prepared.values()) {
       if (
         row.walletAccountId === walletAccountId &&
-        row.blockchain === this.blockchain &&
         !row.submittedAt &&
         this.store.live(row) &&
-        row.multisigDescriptorId === undefined &&
-        row.inputs.some((input) => addresses.includes(input.address))
+        this.store.replaces(row, this.blockchain, addresses)
       ) {
         row.expiresAt = new Date(this.store.now());
         released++;

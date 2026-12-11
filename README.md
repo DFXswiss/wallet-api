@@ -1146,8 +1146,8 @@ transactions.
 Each wallet account may send 10 prepares per minute (a sliding window, in each running instance, like
 `balance-history`); the next one answers 429 `PrepareRateLimited` before any database read. Every request that passes
 the session check and the JSON type check uses this budget, also one that then fails. An account that already has 20
-unexpired, unsubmitted prepared payments is refused with 429 `PrepareRateLimited` after the request checks, and again
-under the lock when the payment is stored.
+unexpired, unsubmitted prepared payments, not counting those this prepare replaces (above), is refused with 429
+`PrepareRateLimited` after the request checks, and again under the lock, after the release, when the payment is stored.
 
 `inputs[]` are `{ txid, vout, value, address }` in transaction order; the device signs input `i` with the key of
 `inputs[i].address`. `outputs[]` are `{ address, value, kind }` in transaction order, `kind` being `destination` or

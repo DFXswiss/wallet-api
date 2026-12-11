@@ -321,8 +321,10 @@ export class BitcoinSendService {
       throw walletError(422, 'DestinationIsOwnAddress');
     }
     const amount = parseAmount(dto.amount);
-    // A cheap, unlocked look first; the locked count below stays the binding check.
-    if ((await this.store.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
+    // A cheap, unlocked look first; the locked count below stays the binding check. It leaves out the prepares this
+    // one replaces, as the locked count runs after their release.
+    const replaced = { blockchain, addresses: wallet.map((decoded) => decoded.address) };
+    if ((await this.store.countLive(walletAccountId, replaced)) >= MAX_LIVE_PREPARES) {
       throw walletError(429, 'PrepareRateLimited');
     }
     const feeRate = await this.resolveFeeRate(network, dto);

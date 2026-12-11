@@ -320,6 +320,13 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       ),
     );
 
+    // The unlocked count of the early refusal leaves out what a prepare of the addresses replaces, as the release does.
+    expect(await store.countLive(ACCOUNT)).toBe(4);
+    expect(await store.countLive(ACCOUNT, { blockchain: REGTEST, addresses: [ADDRESS] })).toBe(3);
+    expect(await store.countLive(ACCOUNT, { blockchain: REGTEST, addresses: [CHANGE, CHANGE] })).toBe(3);
+    expect(await store.countLive(ACCOUNT, { blockchain: 'BitcoinTestnet4', addresses: [ADDRESS] })).toBe(3);
+    expect(await store.countLive(ACCOUNT, { blockchain: REGTEST, addresses: ['bcrt1qunknown'] })).toBe(4);
+
     // A refused prepare rolls its release back.
     const failure = new Error('refused');
     await expect(
