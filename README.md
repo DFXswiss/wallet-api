@@ -2226,8 +2226,9 @@ every later client run Argon2id in one JavaScript thread and must unlock what a 
 "Frozen derivations and formats"). Floor and ceilings are checked on every slot a route is sent, never on a stored one:
 a slot stored under the former ceiling is answered as stored, and the device moves it below 256 MiB with the next
 password change. When the ceiling fell, `passwordWallet` had never been on in `stg` or `prd` (so no passphrase slot
-exists there), and the app always sends the defaults of `@dfx.swiss/wallet` (64 MiB, 3 passes). Sizes as for imported seeds: `nonce` 12 bytes, `ciphertext` 32 to 4096 bytes, `wrappedKey` 48 bytes; ids
-lower-case UUIDs chosen by the device.
+exists there), and the app always sends the defaults of `@dfx.swiss/wallet` (64 MiB, 3 passes). Sizes as for imported
+seeds: `nonce` 12 bytes, `ciphertext` 32 to 4096 bytes, `wrappedKey` 48 bytes; ids lower-case UUIDs chosen by the
+device.
 
 Plaintext guard: the writes that take a key slot (`POST seed`, `POST seed/password`, and, while the feature is on,
 `POST imported-seeds` and `POST imported-seeds/:id/slots`) refuse a raw body with 400 `PlaintextSecretRefused` by the
