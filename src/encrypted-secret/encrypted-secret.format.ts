@@ -45,9 +45,9 @@ export const ALL_SLOT_KINDS: ReadonlySet<string> = new Set<SlotKind>(['passkey-p
  * of the second recommended option of RFC 9106 (section 4), but one lane instead of its four: the device computes
  * Argon2id in one JavaScript thread, where more lanes give no speed-up, and a fixed value keeps one parameter set (README,
  * "Password wallet"). The ceilings keep an unlock possible on a phone and in a browser extension, which run Argon2id in
- * one JavaScript thread: the memory ceiling is 256 MiB (it was 1 GiB until
- * CONTRIBUTING.md, section "Frozen derivations and formats", set it). It applies to the slots a route is sent; this
- * service never checks a stored slot again, so a slot stored under the former ceiling is still answered as stored.
+ * one JavaScript thread: the memory ceiling is 256 MiB (1 GiB until CONTRIBUTING.md, section "Frozen derivations and
+ * formats", lowered it). It applies to the slots a route is sent; this service never checks a stored slot again, so a
+ * slot stored under the former ceiling is still answered as stored.
  */
 export const KDF_NAME = 'argon2id';
 export const ARGON2_VERSION = 19;
