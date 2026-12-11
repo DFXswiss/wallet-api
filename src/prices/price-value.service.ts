@@ -1,10 +1,24 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { chainNetwork } from '../bitcoin/chain/chain-networks';
 import { walletError } from '../common/wallet-error';
 import { fiatValue, parseSats } from './fiat-value';
 import { parseCurrency } from './price-history';
 import { PriceFreshness, priceFreshness } from './price-freshness';
 import { PRICE_CURRENCIES, PriceCurrency, QUOTE_FRESH_MS } from './price-periods';
 import { PriceQuoteRow, PriceStore } from './price.store';
+
+/** The blockchain whose coins have a market value; every other Bitcoin network is a test network. */
+export const MAINNET_BLOCKCHAIN = 'Bitcoin';
+
+/**
+ * Whether values of coins of `blockchain` are test values: coins of a test network (`BitcoinTestnet4`,
+ * `BitcoinRegtest`) have no market value and are valued at the BTC mainnet price, as in `balance-history` and the
+ * portfolio.
+ */
+export function isTestValue(blockchain: string): boolean {
+  return blockchain !== MAINNET_BLOCKCHAIN;
+}
 
 export type BtcValueResponse = {
   /** The sats asked for, as given. */
@@ -16,6 +30,8 @@ export type BtcValueResponse = {
   sourceTime: string;
   /** True once the price is older than 60 seconds (as `GET /v1/wallet/prices`); it is still answered. */
   stale: boolean;
+  /** True for a test network named in `blockchain`: the value uses the BTC mainnet price. */
+  testValue: boolean;
 };
 
 export type BtcValueResult = { body: BtcValueResponse; freshness: PriceFreshness };
@@ -23,8 +39,15 @@ export type BtcValueResult = { body: BtcValueResponse; freshness: PriceFreshness
 /** The fiat values of a prepared payment in one currency: the amount reaching the destination and the fee. */
 export type PaymentFiatValue = { amount: string; fee: string };
 
-/** `fiat` of `POST prepare`: the currencies with a stored price, with the freshness of the oldest of them. */
-export type PaymentFiat = Partial<Record<PriceCurrency, PaymentFiatValue>> & { sourceTime: string; stale: boolean };
+/**
+ * `fiat` of `POST prepare`: the currencies with a stored price, with the freshness of the oldest of them, and whether
+ * the payment is on a test network.
+ */
+export type PaymentFiat = Partial<Record<PriceCurrency, PaymentFiatValue>> & {
+  sourceTime: string;
+  stale: boolean;
+  testValue: boolean;
+};
 
 /** A stored price that can value an amount: of a known currency, finite and positive. */
 function usable(quote: PriceQuoteRow): quote is PriceQuoteRow & { currency: PriceCurrency } {
@@ -40,15 +63,26 @@ function usable(quote: PriceQuoteRow): quote is PriceQuoteRow & { currency: Pric
  */
 @Injectable()
 export class PriceValueService {
-  constructor(private readonly store: PriceStore) {}
+  constructor(
+    private readonly store: PriceStore,
+    // The environment decides whether `BitcoinRegtest` is a known blockchain (chainNetwork); without it, it is not.
+    @Optional() private readonly config?: ConfigService,
+  ) {}
 
   /**
-   * `GET /v1/wallet/prices/btc/value`: checks `currency` (400 `CurrencyInvalid`), then `sats` (400 `SatsInvalid`),
-   * then reads the price; 503 `PricesNotSynced` while the currency has no stored price.
+   * `GET /v1/wallet/prices/btc/value`: checks `currency` (400 `CurrencyInvalid`), then `sats` (400 `SatsInvalid`), then
+   * the optional `blockchain` like the `:blockchain` of the Bitcoin routes (404 `EsploraNotConfigured`), then reads the
+   * price; 503 `PricesNotSynced` while the currency has no stored price.
    */
-  async btcValue(rawSats: unknown, rawCurrency: unknown, now: number = Date.now()): Promise<BtcValueResult> {
+  async btcValue(
+    rawSats: unknown,
+    rawCurrency: unknown,
+    rawBlockchain: unknown = undefined,
+    now: number = Date.now(),
+  ): Promise<BtcValueResult> {
     const currency = parseCurrency(rawCurrency);
     const sats = parseSats(rawSats);
+    const testValue = rawBlockchain === undefined ? false : isTestValue(this.blockchain(rawBlockchain));
     const quote = (await this.store.quotes()).filter(usable).find((row) => row.currency === currency);
     if (!quote) {
       throw walletError(503, 'PricesNotSynced');
@@ -61,17 +95,23 @@ export class PriceValueService {
         value: fiatValue(sats, quote.price),
         sourceTime: quote.sourceTime.toISOString(),
         stale: freshness.stale,
+        testValue,
       },
       freshness,
     };
   }
 
   /**
-   * The fiat values of a prepared payment (`fiat` of `POST prepare`): `amount` and `fee` in every currency with a
-   * stored price, `sourceTime` and `stale` of the oldest of them as `GET /v1/wallet/prices` names them. Undefined
-   * without a stored price.
+   * The fiat values of a prepared payment on `blockchain` (`fiat` of `POST prepare`): `amount` and `fee` in every
+   * currency with a stored price, `sourceTime` and `stale` of the oldest of them as `GET /v1/wallet/prices` names them,
+   * and `testValue` for a test network. Undefined without a stored price.
    */
-  async paymentFiat(amountSats: number, feeSats: number, now: number = Date.now()): Promise<PaymentFiat | undefined> {
+  async paymentFiat(
+    amountSats: number,
+    feeSats: number,
+    blockchain: string,
+    now: number = Date.now(),
+  ): Promise<PaymentFiat | undefined> {
     const quotes = (await this.store.quotes()).filter(usable);
     if (quotes.length === 0) {
       return undefined;
@@ -93,6 +133,15 @@ export class PriceValueService {
         QUOTE_FRESH_MS,
         now,
       ).stale,
+      testValue: isTestValue(blockchain),
     };
+  }
+
+  /** A known Bitcoin blockchain of this environment, as the `:blockchain` of the Bitcoin routes takes it. */
+  private blockchain(raw: unknown): string {
+    if (typeof raw !== 'string') {
+      throw walletError(404, 'EsploraNotConfigured');
+    }
+    return chainNetwork(this.config?.get<string>('ENVIRONMENT'), raw).blockchain;
   }
 }

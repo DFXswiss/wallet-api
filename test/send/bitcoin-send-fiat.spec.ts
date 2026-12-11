@@ -40,6 +40,8 @@ describe('fiat of prepare', () => {
       usd: { amount: '36.09', fee: '0.25' },
       sourceTime: expect.any(String),
       stale: false,
+      // A regtest payment: its coins are valued at the BTC mainnet price and marked (mainnet: test/price-value.spec.ts).
+      testValue: true,
     });
     expect(priceStore.quotes).toHaveBeenCalledTimes(1);
   });

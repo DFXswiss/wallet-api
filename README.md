@@ -420,8 +420,9 @@ Errors:
 
 ## BTC value
 
-`GET /v1/wallet/prices/btc/value?sats=<integer>&currency=chf|eur|usd` (feature `fiatValues`) answers the value of an
-amount of sats in one currency from `price_quote`, the same price as `GET /v1/wallet/prices`:
+`GET /v1/wallet/prices/btc/value?sats=<integer>&currency=chf|eur|usd[&blockchain=<blockchain>]` (feature
+`fiatValues`) answers the value of an amount of sats in one currency from `price_quote`, the same price as
+`GET /v1/wallet/prices`:
 
 ```json
 {
@@ -429,7 +430,8 @@ amount of sats in one currency from `price_quote`, the same price as `GET /v1/wa
   "currency": "chf",
   "value": "108.77",
   "sourceTime": "2026-12-01T10:00:00.000Z",
-  "stale": false
+  "stale": false,
+  "testValue": false
 }
 ```
 
@@ -439,10 +441,16 @@ divided by 100,000,000, so a value never shows a binary rounding error. `sourceT
 the currency, and `stale` is `true` once that price was synced more than 60 seconds ago; it is still answered. The
 passkey app shows it next to the amount a user types in.
 
+`blockchain` (optional) names the Bitcoin blockchain of the sats, as the `:blockchain` of the Bitcoin routes does.
+`testValue` is `true` for `BitcoinTestnet4` and `BitcoinRegtest`: their coins have no market value, and `value` uses
+the BTC mainnet price, as `balance-history` and the portfolio mark it. It is `false` for `Bitcoin` and without
+`blockchain`.
+
 The route needs no session, like `GET /v1/wallet/prices`: the answer is the same for every caller and tells nothing
 about an account. It reads one table of this service's database and reaches nothing else. It has no rate limit of its
 own: a fresh answer carries `Cache-Control: public, max-age=<seconds>` (what is left of the 60 seconds), so the CDN may
-keep it that long; a stale one carries `no-cache`, errors `no-store`.
+keep it that long; a stale one carries `no-cache`. Every error answer carries `no-store`, the 403 of the switched-off
+feature included, so no cache keeps a refusal past switching the feature on.
 
 Checks, in this order:
 
@@ -450,6 +458,8 @@ Checks, in this order:
 - 400 `CurrencyInvalid`: `currency` missing, repeated, or not exactly `chf`, `eur`, or `usd`.
 - 400 `SatsInvalid`: `sats` missing, repeated, or not an integer from 0 to 2,100,000,000,000,000 (21 million BTC)
   without leading zeros or signs (for example `""`, `"01"`, `"1.5"`, `"-1"`).
+- 404 `EsploraNotConfigured`: `blockchain` given but empty, repeated, unknown, or `BitcoinRegtest` on `prd` (the rule
+  of the `:blockchain` of the Bitcoin routes).
 - 503 `PricesNotSynced`: no price of `currency` is stored.
 
 ## Prices
@@ -1191,14 +1201,17 @@ prices, as the passkey app shows them on its review and confirmation of the paym
     "eur": { "amount": "31.12", "fee": "0.22" },
     "usd": { "amount": "36.09", "fee": "0.25" },
     "sourceTime": "2026-12-01T10:00:00.000Z",
-    "stale": false
+    "stale": false,
+    "testValue": false
   }
 }
 ```
 
 Each value is computed like `GET /v1/wallet/prices/btc/value` (section "BTC value") from the sats of the prepared
 payment. A currency without a stored price is left out; `sourceTime` and `stale` are those of the oldest of the prices,
-as `GET /v1/wallet/prices` names them. Without any stored price, or when the prices cannot be read, `fiat` is left out:
+as `GET /v1/wallet/prices` names them. `testValue` is `true` on `BitcoinTestnet4` and `BitcoinRegtest`: their coins
+have no market value and are valued at the BTC mainnet price, as in `balance-history`; it is `false` on `Bitcoin`.
+Without any stored price, or when the prices cannot be read, `fiat` is left out:
 a payment never fails because of prices. The prices are read after the payment is stored and the spend lock is
 released. While the feature is off, prepare reads no price and its answer has no `fiat`.
 

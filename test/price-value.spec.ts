@@ -8,6 +8,8 @@ import { PriceQuoteRow, PriceStore } from '../src/prices/price.store';
 import { PriceValueController } from '../src/prices/price-value.controller';
 import { PriceValueService } from '../src/prices/price-value.service';
 import { PricesModule } from '../src/prices/prices.module';
+import { NoStoreGuard } from '../src/prices/no-store.guard';
+import { ConfigService } from '@nestjs/config';
 import { featuresWith } from './wallet-features.fixtures';
 
 const NOW = Date.UTC(2026, 11, 11, 12, 0, 0);
@@ -97,40 +99,70 @@ describe('PriceValueService', () => {
     const chf = quote('chf', 72_514.31, 10_000);
     const usd = quote('usd', 90_233.5, 70_000);
     const { values } = service([chf, usd]);
-    await expect(values.paymentFiat(40_000, 282, NOW)).resolves.toEqual({
+    await expect(values.paymentFiat(40_000, 282, 'Bitcoin', NOW)).resolves.toEqual({
       chf: { amount: '29.01', fee: '0.20' },
       usd: { amount: '36.09', fee: '0.25' },
       sourceTime: usd.sourceTime.toISOString(),
       stale: true,
+      testValue: false,
     });
     const fresh = service([chf]);
-    await expect(fresh.values.paymentFiat(40_000, 282, NOW)).resolves.toEqual({
+    await expect(fresh.values.paymentFiat(40_000, 282, 'Bitcoin', NOW)).resolves.toEqual({
       chf: { amount: '29.01', fee: '0.20' },
       sourceTime: chf.sourceTime.toISOString(),
       stale: false,
+      testValue: false,
+    });
+  });
+
+  it.each([
+    ['Bitcoin', false],
+    ['BitcoinTestnet4', true],
+    ['BitcoinRegtest', true],
+  ])('marks the values of a payment on %s as test values: %s', async (blockchain, testValue) => {
+    const { values } = service([quote('chf', 72_514.31)]);
+    await expect(values.paymentFiat(40_000, 282, blockchain, NOW)).resolves.toMatchObject({
+      chf: { amount: '29.01', fee: '0.20' },
+      testValue,
     });
   });
 
   it('leaves out prices it cannot value with, and answers nothing without a usable price', async () => {
     const rows = [quote('gbp', 60_000), quote('eur', Number.POSITIVE_INFINITY), quote('usd', Number.NaN)];
-    await expect(service(rows).values.paymentFiat(40_000, 282, NOW)).resolves.toBeUndefined();
-    await expect(service([]).values.paymentFiat(40_000, 282, NOW)).resolves.toBeUndefined();
+    await expect(service(rows).values.paymentFiat(40_000, 282, 'Bitcoin', NOW)).resolves.toBeUndefined();
+    await expect(service([]).values.paymentFiat(40_000, 282, 'Bitcoin', NOW)).resolves.toBeUndefined();
     await expect(
-      service([...rows, quote('chf', 72_514.31)]).values.paymentFiat(40_000, 282, NOW),
+      service([...rows, quote('chf', 72_514.31)]).values.paymentFiat(40_000, 282, 'Bitcoin', NOW),
     ).resolves.toMatchObject({ chf: { amount: '29.01' } });
   });
 
-  it('reads the clock by default', async () => {
+  it('reads the clock by default, and values without a blockchain as no test value', async () => {
     const { values } = service([quote('chf', 72_514.31, 5_000, Date.now())]);
-    await expect(values.paymentFiat(1, 1)).resolves.toMatchObject({ stale: false });
-    await expect(values.btcValue('1', 'chf')).resolves.toMatchObject({ body: { stale: false } });
+    await expect(values.paymentFiat(1, 1, 'Bitcoin')).resolves.toMatchObject({ stale: false });
+    await expect(values.btcValue('1', 'chf')).resolves.toMatchObject({ body: { stale: false, testValue: false } });
   });
 
-  it('checks the currency before the sats, and both before the database', async () => {
+  it('checks the currency, then the sats, then the blockchain, all before the database', async () => {
     const { values, store } = service([quote('chf', 72_514.31)]);
-    await expect(values.btcValue('x', 'gbp', NOW)).rejects.toMatchObject({ response: { code: 'CurrencyInvalid' } });
-    await expect(values.btcValue('x', 'chf', NOW)).rejects.toMatchObject({ response: { code: 'SatsInvalid' } });
+    await expect(values.btcValue('x', 'gbp', 'nope')).rejects.toMatchObject({ response: { code: 'CurrencyInvalid' } });
+    await expect(values.btcValue('x', 'chf', 'nope')).rejects.toMatchObject({ response: { code: 'SatsInvalid' } });
+    await expect(values.btcValue('1', 'chf', 'nope')).rejects.toMatchObject({
+      response: { code: 'EsploraNotConfigured' },
+    });
     expect(store.quotes).not.toHaveBeenCalled();
+  });
+
+  it('knows BitcoinRegtest only where the environment allows it, and without an environment not at all', async () => {
+    const rows = [quote('chf', 72_514.31)];
+    const config = (environment: string) => ({ get: () => environment }) as unknown as ConfigService;
+    const store = { quotes: jest.fn(async () => rows) } as unknown as PriceStore;
+    await expect(new PriceValueService(store, config('stg')).btcValue('1', 'chf', 'BitcoinRegtest', NOW)).resolves
+      .toMatchObject({ body: { testValue: true } });
+    for (const values of [new PriceValueService(store, config('prd')), new PriceValueService(store)]) {
+      await expect(values.btcValue('1', 'chf', 'BitcoinRegtest', NOW)).rejects.toMatchObject({
+        response: { code: 'EsploraNotConfigured' },
+      });
+    }
   });
 });
 
@@ -141,7 +173,7 @@ describe('GET /v1/wallet/prices/btc/value', () => {
   let baseUrl: string;
   let store: { quotes: jest.Mock };
 
-  async function start(fiatValues: boolean, rows: PriceQuoteRow[]) {
+  async function start(fiatValues: boolean, rows: PriceQuoteRow[], environment = 'stg') {
     await app?.close();
     store = { quotes: jest.fn(async () => rows) };
     const moduleRef = await Test.createTestingModule({
@@ -149,8 +181,10 @@ describe('GET /v1/wallet/prices/btc/value', () => {
       providers: [
         PriceValueService,
         WalletFeatureGuard,
+        NoStoreGuard,
         { provide: PriceStore, useValue: store },
         { provide: WalletFeatures, useValue: featuresWith({ fiatValues }) },
+        { provide: ConfigService, useValue: { get: (key: string) => (key === 'ENVIRONMENT' ? environment : undefined) } },
       ],
     }).compile();
     app = moduleRef.createNestApplication({ logger: false });
@@ -178,13 +212,47 @@ describe('GET /v1/wallet/prices/btc/value', () => {
   });
 
   it.each(['?sats=150000&currency=chf', '', '?sats=01&currency=gbp'])(
-    'answers 403 WalletFeatureDisabled for "%s" while the feature is off, before the query and the database',
+    'answers 403 WalletFeatureDisabled with no-store for "%s" while the feature is off, before the query and the database',
     async (query) => {
       await start(false, [quote('chf', 72_514.31, 5_000, Date.now())]);
-      await expect(get(query)).resolves.toMatchObject({ status: 403, body: error(403, 'WalletFeatureDisabled') });
+      await expect(get(query)).resolves.toEqual({
+        status: 403,
+        cacheControl: 'no-store',
+        body: error(403, 'WalletFeatureDisabled'),
+      });
       expect(store.quotes).not.toHaveBeenCalled();
     },
   );
+
+  it.each<[string, boolean]>([
+    ['&blockchain=Bitcoin', false],
+    ['&blockchain=BitcoinTestnet4', true],
+    ['&blockchain=BitcoinRegtest', true],
+    ['', false],
+  ])('answers testValue for the blockchain "%s": %s', async (query, testValue) => {
+    await start(true, [quote('chf', 72_514.31, 5_000, Date.now())]);
+    await expect(get(`?sats=150000&currency=chf${query}`)).resolves.toMatchObject({
+      status: 200,
+      body: { value: '108.77', testValue },
+    });
+  });
+
+  it.each<[string, string]>([
+    ['stg', '&blockchain=Litecoin'],
+    ['stg', '&blockchain='],
+    ['stg', '&blockchain=bitcoin'],
+    ['stg', '&blockchain=Bitcoin&blockchain=BitcoinTestnet4'],
+    ['prd', '&blockchain=BitcoinRegtest'],
+  ])('answers 404 EsploraNotConfigured with no-store on %s for "%s", before the database', async (environment, query) => {
+    await start(true, [quote('chf', 72_514.31, 5_000, Date.now())], environment);
+    // The code is in the catalog of the payment routes, so it also carries its userMessage and retryable.
+    await expect(get(`?sats=150000&currency=chf${query}`)).resolves.toMatchObject({
+      status: 404,
+      cacheControl: 'no-store',
+      body: error(404, 'EsploraNotConfigured'),
+    });
+    expect(store.quotes).not.toHaveBeenCalled();
+  });
 
   it('answers the value from the stored price while the feature is on, cacheable while fresh', async () => {
     const chf = quote('chf', 72_514.31, 5_000, Date.now());
@@ -198,6 +266,7 @@ describe('GET /v1/wallet/prices/btc/value', () => {
       value: '108.77',
       sourceTime: chf.sourceTime.toISOString(),
       stale: false,
+      testValue: false,
     });
   });
 

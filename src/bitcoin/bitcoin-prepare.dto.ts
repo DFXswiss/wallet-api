@@ -132,6 +132,13 @@ export class BitcoinPrepareFiatDto {
 
   @ApiProperty({ description: 'True once the oldest of these prices is older than 60 seconds.' })
   stale: boolean;
+
+  @ApiProperty({
+    description:
+      'True on a test network (`BitcoinTestnet4`, `BitcoinRegtest`): its coins have no market value and are valued at ' +
+      'the BTC mainnet price, as in `balance-history`. False on `Bitcoin`.',
+  })
+  testValue: boolean;
 }
 
 export class BitcoinPrepareResponseDto {
