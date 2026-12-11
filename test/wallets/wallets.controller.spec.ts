@@ -42,7 +42,11 @@ describe('wallet routes', () => {
       calls.push(['descriptor', ...args]),
       { wallet: { id: 'd' }, created: false }
     ),
-    xpubCandidates: async (...args: unknown[]) => (calls.push(['candidates', ...args]), { candidates: [] }),
+    xpubCandidates: async (account: string, body: unknown, charge: (kind: 'read' | 'write') => void) => (
+      charge('write'),
+      calls.push(['candidates', account, body]),
+      { candidates: [] }
+    ),
     createPrivateKeyWallet: async (...args: unknown[]) => (calls.push(['key', ...args]), { id: 'k' }),
     addSlot: async (...args: unknown[]) => (calls.push(['addSlot', ...args]), { id: 's' }),
     removeSlot: async (...args: unknown[]) => void calls.push(['removeSlot', ...args]),
@@ -135,7 +139,10 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
     createAddressWallet: jest.fn(async () => ({ id: 'a' })),
     createXpubWallet: jest.fn(async () => ({ wallet: { id: 'x' }, created: true })),
     createDescriptorWallet: jest.fn(async () => ({ wallet: { id: 'w' }, created: true })),
-    xpubCandidates: jest.fn(async () => ({ candidates: [], complete: true })),
+    xpubCandidates: jest.fn(async (_account: string, _body: unknown, charge: (kind: 'read' | 'write') => void) => {
+      charge('write');
+      return { candidates: [], complete: true };
+    }),
     createPrivateKeyWallet: jest.fn(async () => ({ id: 'k' })),
     addSlot: jest.fn(async () => ({ id: 's' })),
     removeSlot: jest.fn(async () => undefined),
@@ -275,7 +282,9 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
     const candidates = await post('/xpub/candidates', { blockchain: 'Bitcoin', extendedKey: 'xpub' });
     expect(candidates.status).toBe(200);
     expect(await candidates.json()).toEqual({ candidates: [], complete: true });
-    expect(service.xpubCandidates.mock.calls).toEqual([[ACCOUNT, { blockchain: 'Bitcoin', extendedKey: 'xpub' }]]);
+    expect(service.xpubCandidates.mock.calls).toEqual([
+      [ACCOUNT, { blockchain: 'Bitcoin', extendedKey: 'xpub' }, expect.any(Function)],
+    ]);
     expect(service.createDescriptorWallet.mock.calls).toEqual([
       [ACCOUNT, descriptor],
       [ACCOUNT, descriptor],
@@ -297,7 +306,7 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
     expect(service.xpubCandidates).not.toHaveBeenCalled();
   });
 
-  it('counts each candidate check and each descriptor wallet against the write budget', async () => {
+  it('counts a candidate check that adds requests and each descriptor wallet against the write budget', async () => {
     const controller = new WalletsController(service as unknown as WalletsService, new WalletsLimiter());
     const request = { walletAccountId: ACCOUNT } as AuthenticatedRequest;
     const response = { setHeader: jest.fn(), status: jest.fn() } as never;
@@ -305,12 +314,40 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
       await controller.xpubCandidates(request, {} as never, response);
       await controller.createDescriptorWallet(request, {} as never, response);
     }
-    expect(await failure(Promise.resolve().then(() => controller.xpubCandidates(request, {} as never, response)))).toBe(
-      '429 WalletsRateLimited',
-    );
+    expect(await failure(controller.xpubCandidates(request, {} as never, response))).toBe('429 WalletsRateLimited');
     expect(await failure(controller.createDescriptorWallet(request, {} as never, response))).toBe(
       '429 WalletsRateLimited',
     );
+  });
+
+  it('counts a candidate check that only asks again against the read budget, so polling keeps the writes', async () => {
+    // The service charges `read` when every address of the candidates is requested by the account already.
+    const charging = service.xpubCandidates.getMockImplementation() as NonNullable<
+      ReturnType<typeof service.xpubCandidates.getMockImplementation>
+    >;
+    service.xpubCandidates.mockImplementation(async (_account, _body, charge) => {
+      charge('read');
+      return { candidates: [], complete: false };
+    });
+    try {
+      const controller = new WalletsController(service as unknown as WalletsService, new WalletsLimiter());
+      const request = { walletAccountId: ACCOUNT } as AuthenticatedRequest;
+      const response = { setHeader: jest.fn(), status: jest.fn() } as never;
+      for (let n = 0; n < WALLETS_READS_PER_HOUR; n++) {
+        await controller.xpubCandidates(request, {} as never, response);
+      }
+      // The polling used up the read budget only: the next poll and the list wait, the wallet writes do not.
+      expect(await failure(controller.xpubCandidates(request, {} as never, response))).toBe('429 WalletsRateLimited');
+      expect(
+        await failure(Promise.resolve().then(() => controller.list(request, undefined, undefined, response))),
+      ).toBe('429 WalletsRateLimited');
+      for (let n = 0; n < WALLETS_WRITES_PER_HOUR; n++) {
+        await controller.createDescriptorWallet(request, {} as never, response);
+      }
+      expect(service.createDescriptorWallet).toHaveBeenCalledTimes(WALLETS_WRITES_PER_HOUR);
+    } finally {
+      service.xpubCandidates.mockImplementation(charging);
+    }
   });
 
   it('passes kind and blockchain of the query to the list, as they arrive', async () => {

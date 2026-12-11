@@ -478,6 +478,12 @@ describe('output descriptors of one account', () => {
     ['a key without origin and an unhardened child', MAIN, `wpkh(${xpub("m/84'/0'/0")}/<0;1>/*)`],
     ['an origin step beyond 2^31', MAIN, `wpkh([${fp}/2147483648]${xpub('m/0')}/<0;1>/*)`],
     ['a broken origin', MAIN, `wpkh([${fp}/84x]${xpub('m/0')}/<0;1>/*)`],
+    ['an extra closing bracket', MAIN, `wpkh(${xpub("m/84'/0'/0'")}/0/*))`],
+    ['an extra opening bracket', MAIN, `wpkh((${xpub("m/84'/0'/0'")}/0/*)`],
+    ['a key in brackets', MAIN, `wpkh((${xpub("m/84'/0'/0'")}/0/*))`],
+    ['a closing bracket of another kind', MAIN, `wpkh([${fp}/84h/0h/0h)${xpub("m/84'/0'/0'")}/0/*]`],
+    ['an unclosed range', MAIN, `sh(wpkh(${xpub("m/49'/0'/0'")}/<0;1/*))`],
+    ['an unbalanced multisig', MAIN, `wsh(sortedmulti(2,${xpub("m/48'/0'/0'/2'")}/0/*)`],
   ] as const)('refuses %s with 400 DescriptorInvalid', (_case, network, text) => {
     expect(code(() => parseAccountDescriptor(network, text))).toBe('400 DescriptorInvalid');
   });

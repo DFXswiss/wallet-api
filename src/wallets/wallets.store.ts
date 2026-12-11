@@ -5,6 +5,7 @@ import { refusedForHistory } from '../bitcoin/chain/address-request';
 import {
   CHAIN_DESCRIPTOR_ADVISORY_LOCK,
   MULTISIG_DESCRIPTOR_PREFIX,
+  newAddressRequests,
   requestWatchedAddresses,
 } from '../bitcoin/chain/chain.store';
 import { lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
@@ -351,6 +352,14 @@ export class WalletsStore {
       const added = await topUpXpubWallet(manager, walletAccountId, id, cap);
       return added === 'too-many-addresses' ? added : { id, created: true };
     });
+  }
+
+  /**
+   * Whether requesting `addresses` for the account would add a request (`newAddressRequests`): false when the account
+   * asked for all of them within the window already, or its own descriptor derives them. Read only.
+   */
+  async addsRequests(walletAccountId: string, blockchain: string, addresses: readonly string[]): Promise<boolean> {
+    return (await newAddressRequests(this.dataSource, blockchain, walletAccountId, addresses)).length > 0;
   }
 
   /**

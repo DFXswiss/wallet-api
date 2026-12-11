@@ -103,8 +103,9 @@ export class WalletsController {
   }
 
   /**
-   * The script types of an extended public key with the state of their first addresses. A write: it requests the
-   * addresses for the account (the write budget), and the client asks again while `complete` is false.
+   * The script types of an extended public key with the state of their first addresses. The budget is taken by the
+   * service once it knows the call: the write budget when it adds requests of addresses for the account, the read
+   * budget when the client only asks again while `complete` is false.
    */
   @Post('xpub/candidates')
   @HttpCode(200)
@@ -114,7 +115,9 @@ export class WalletsController {
     @Body() dto: XpubCandidatesRequestDto,
     @Res({ passthrough: true }) response: Response,
   ) {
-    return this.wallets.xpubCandidates(this.budget('write', request, response), dto);
+    return this.wallets.xpubCandidates(request.walletAccountId as string, dto, (kind) => {
+      this.budget(kind, request, response);
+    });
   }
 
   /** As `POST xpub`: 201 with the new wallet; 200 with the account's existing `xpub` wallet of the same descriptor. */

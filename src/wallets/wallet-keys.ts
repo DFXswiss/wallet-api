@@ -165,6 +165,24 @@ const SINGLE_KEY_PATTERN = /^(?:(sh\(wpkh)\((.*)\)\)|(wpkh|tr|pkh)\((.*)\))$/;
 /** Any descriptor function, for the refusal of the kinds this service does not watch (multisig, `wsh`, `combo`, ...). */
 const FUNCTION_PATTERN = /^[a-z_]+\(.*\)$/;
 
+/** Another descriptor function as the argument (`wpkh(multi(...))`, `sh(wsh(...))`, miniscript `v:pk(...)`). */
+const NESTED_PATTERN = /^[a-z_:]+\(/;
+
+const CLOSING: Readonly<Record<string, string>> = Object.freeze({ ')': '(', ']': '[', '}': '{', '>': '<' });
+
+/** Whether every `(`, `[`, `{`, and `<` of `text` is closed by its own bracket, in order, and nothing else is closed. */
+function bracketsBalanced(text: string): boolean {
+  const open: string[] = [];
+  for (const char of text) {
+    if ('([{<'.includes(char)) {
+      open.push(char);
+    } else if (char in CLOSING && open.pop() !== CLOSING[char]) {
+      return false;
+    }
+  }
+  return open.length === 0;
+}
+
 /** A key expression: optional `[fingerprint/steps]`, the key, and its derivation steps. */
 const KEY_EXPRESSION_PATTERN =
   /^(?:\[([0-9a-fA-F]{8})((?:\/[0-9]+['hH]?)*)\])?([1-9A-HJ-NP-Za-km-z]{100,120})((?:\/[^/]+)*)$/;
@@ -203,6 +221,10 @@ export function parseAccountDescriptor(network: BitcoinNetwork, raw: string): Pa
       throw walletError(400, 'DescriptorChecksumInvalid');
     }
   }
+  // Unbalanced brackets are no descriptor at all, before any kind is told (the patterns below are greedy).
+  if (!bracketsBalanced(body)) {
+    descriptorInvalid();
+  }
   const single = SINGLE_KEY_PATTERN.exec(body);
   if (!single) {
     return FUNCTION_PATTERN.test(body) ? kindNotSupported() : descriptorInvalid();
@@ -210,7 +232,7 @@ export function parseAccountDescriptor(network: BitcoinNetwork, raw: string): Pa
   const type: DescriptorScriptType =
     single[1] !== undefined ? 'sh-wpkh' : (single[3] as Exclude<DescriptorScriptType, 'sh-wpkh'>);
   const expression = single[2] ?? single[4];
-  if (/[(),{}]/.test(expression) || FIXED_KEY_PATTERN.test(expression)) {
+  if (NESTED_PATTERN.test(expression) || /[,{}]/.test(expression) || FIXED_KEY_PATTERN.test(expression)) {
     // Another function inside, more than one key, a script tree, or a single fixed key.
     kindNotSupported();
   }

@@ -429,11 +429,14 @@ export class WalletsService {
    * are requested for the account like the given addresses of `POST account` and answered from one snapshot: `syncing`
    * while one of them is not synced since the account asked for it, else `used` when one has a transaction, else
    * `unused`; `complete` once no candidate is `syncing`. Stores no wallet. 400 `ExtendedKeyInvalid`, 409
-   * `TooManyAddresses`.
+   * `TooManyAddresses`. `charge` takes the budget once the key is checked: `write` for a call that adds a request of
+   * the account, `read` for one that only asks again about addresses the account requested already (the polling while
+   * `complete` is false), so polling never uses up the budget of the wallet writes.
    */
   async xpubCandidates(
     walletAccountId: string,
     body: { blockchain: string; extendedKey: string },
+    charge: (kind: 'read' | 'write') => void,
   ): Promise<{ candidates: XpubCandidate[]; complete: boolean }> {
     const network = this.network(body.blockchain);
     if (body.extendedKey.length > MAX_EXTENDED_KEY_LENGTH) {
@@ -448,6 +451,7 @@ export class WalletsService {
         ),
       ),
     );
+    charge((await this.store.addsRequests(walletAccountId, network.blockchain, groups.flat())) ? 'write' : 'read');
     const states = await this.store.candidateStates(
       walletAccountId,
       network.blockchain,
