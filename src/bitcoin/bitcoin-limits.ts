@@ -27,7 +27,10 @@ export const PREPARE_RETENTION_MS = 24 * 60 * 60 * 1000;
 /** Interval of the background sweep of prepared payments past {@link PREPARE_RETENTION_MS}. */
 export const PREPARE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 
-/** Unexpired, unsubmitted prepared payments per wallet account. The next prepare answers 429. */
+/**
+ * Unexpired, unsubmitted prepared payments per wallet account, not counting those a new single-key prepare replaces
+ * (`releaseReplacedPrepares`). The next prepare answers 429.
+ */
 export const MAX_LIVE_PREPARES = 20;
 
 /**
