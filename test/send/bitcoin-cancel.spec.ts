@@ -337,9 +337,7 @@ describe('prepareCancel', () => {
     const payment = await service.prepare(ACCOUNT, REGTEST, prepareDto());
     await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex: signedHex(payment) });
     const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
-    const switched = jest
-      .spyOn(features, 'isEnabled')
-      .mockImplementation((feature) => feature !== 'bitcoinCancel');
+    const switched = jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== 'bitcoinCancel');
     expect(
       await walletCodeAsync(() =>
         service.submit(ACCOUNT, REGTEST, { prepareId: cancel.prepareId, transactionHex: signedHex(cancel) }),

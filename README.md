@@ -810,7 +810,7 @@ read-only snapshot of the database, so balances, outputs, history, and tip are o
   private-key wallet is deleted once its payments are final),
   those not final yet and those that became final in the last 7 days, newest first, at most 50: `{ txid, prepareId, status, amount,
 fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, reason, replacesTxid, cancellable,
-  cancellation }`. `status` is `queued` (the
+cancellation }`. `status` is `queued` (the
   sync service has not sent it yet), `broadcast` (the node took it), `confirmed` (in a block; back to `broadcast` if a
   reorg removes the block), `rejected` (the node refused it, for example because its inputs were spent elsewhere),
   `failed` (not sent within 24 hours), or `replaced` (its cancelling replacement is in a block; feature
