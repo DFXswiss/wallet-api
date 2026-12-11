@@ -1114,15 +1114,16 @@ answers 503 `SpendLockBusy` with `Retry-After: 5` and stores nothing.
 A new prepare replaces the account's earlier prepared payments of the same addresses: in its database transaction,
 before it reads the free outputs, it releases every unsubmitted, unexpired prepared payment of the wallet account on
 this blockchain that spends an output of one of `addresses`, as `POST prepare/:prepareId/cancel` would. It does so
-whichever coins it then selects, also when the earlier payment holds other coins of those addresses: a wallet has at
-most one live single-key prepared payment per blockchain, and two payments prepared from it one after the other can
-no longer both be submitted. So going back from
-the review, changing the amount or the fee, or leaving the page never keeps the coins reserved for the next payment,
-whether or not the client released the earlier payment, and the selection is never refused with `InsufficientFunds`
-for coins only that account's own earlier prepare holds. A replaced payment is never sent: its submit answers 410
+whichever coins it then selects, also when the earlier payment holds other coins of those addresses. A client that
+names all addresses of a wallet in every prepare, as the passkey app does, therefore has at most one live single-key
+prepared payment of that wallet per blockchain, and of two payments it prepares one after the other only the newer
+can be submitted. So going back from the review, changing the amount or the fee, or leaving the page never keeps the
+coins reserved for the next payment, whether or not the client released the earlier payment, and the selection is
+never refused with `InsufficientFunds` for coins only that account's own earlier prepare holds. A replaced payment is never sent: its submit answers 410
 `PrepareExpired`. When the new prepare is refused, its transaction rolls back and the earlier payments stay as they
-were. A DFX Ultra prepared payment, a submitted one, and the prepared payments of other accounts, of other blockchains
-and of other addresses are left as they are, so a payment of another wallet of the account stays live.
+were. A DFX Ultra prepared payment, a submitted one, the prepared payments of other accounts and of other blockchains,
+and those whose inputs are at none of `addresses` (a payment of another wallet of the account, or of other addresses
+of the same wallet) are left as they are.
 
 Each previous transaction must be stored, have the requested txid, and for every input spending it, output `vout` must
 pay exactly the output's value to the wallet address's script; else 409 `AccountSyncPending` (the sync service is in
