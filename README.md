@@ -156,6 +156,9 @@ while the feature `ultra` is off ("DFX Ultra" below). The `/v1/wallet/spark/*` r
 that cannot be parsed is answered with 400, and one larger than 1 MB with 413 `PayloadTooLarge`. JSON is the only body
 format: there is no form parser, so a form (`application/x-www-form-urlencoded`) body, a body of any other content type,
 or one without a content type is not read and gets neither answer, whatever its size; the route sees an empty body.
+Every error answer of every route carries `Cache-Control: no-store`, so no cache keeps a refusal: the 403 of a family
+or feature switch, the 401 of the session check, a validation or route error, the 404 of an unknown path, and the 400
+and 413 of the body parser.
 The routes per family:
 
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
