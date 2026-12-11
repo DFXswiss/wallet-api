@@ -427,8 +427,9 @@ export class WalletsService {
    * Which script type of an extended public key is in use (`POST wallets/xpub/candidates`): for each script type the
    * key admits (`extendedKeyCandidates`), its first {@link CANDIDATE_ADDRESSES_PER_CHAIN} receive and change addresses
    * are requested for the account like the given addresses of `POST account` and answered from one snapshot: `syncing`
-   * while one of them is not synced since the account asked for it, else `used` when one has a transaction, else
-   * `unused`; `complete` once no candidate is `syncing`. Stores no wallet. 400 `ExtendedKeyInvalid`, 409
+   * while one of them is not synced since the account asked for it (one refused for its long history never is), else
+   * `used` when one has a transaction or was refused for its long history, else `unused`; `complete` once no candidate
+   * is `syncing`. Stores no wallet. 400 `ExtendedKeyInvalid`, 409
    * `TooManyAddresses`. The caller took one read of the budget before; `chargeWrite` takes a write on top only for a
    * call that adds a request of the account (`WalletsStore.addsRequests`), before anything is requested, so polling
    * about addresses the account requested already (while `complete` is false) never uses up the wallet writes.
@@ -464,11 +465,12 @@ export class WalletsService {
       refused(states);
     }
     const answer = candidates.map(({ descriptor, parsed }, n): XpubCandidate => {
-      const { syncing, txCount, confirmed, unconfirmed } = states[n];
+      const { syncing, refused, txCount, confirmed, unconfirmed } = states[n];
       return {
         scriptType: parsed.scriptType,
         descriptor,
-        state: syncing ? 'syncing' : txCount > 0 ? 'used' : 'unused',
+        // An address refused for its long history is used and never synced again: terminal, whatever txCount says.
+        state: syncing ? 'syncing' : refused || txCount > 0 ? 'used' : 'unused',
         txCount,
         balance: { confirmed, unconfirmed, total: confirmed + unconfirmed },
       };

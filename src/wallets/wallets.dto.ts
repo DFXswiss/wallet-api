@@ -107,11 +107,16 @@ export class XpubCandidateDto {
     enum: ['syncing', 'used', 'unused'],
     description:
       'syncing while one of its first 10 receive and 10 change addresses is not synced since the account asked for ' +
-      'it; else used when one has a transaction, else unused.',
+      'it; else used when one has a transaction or was refused by the sync service for its long history (more ' +
+      'history entries than it follows; such an address is never synced again and is used, not syncing), else unused.',
   })
   state: string;
 
-  @ApiProperty({ description: 'Distinct transactions of those addresses the account sees.' })
+  @ApiProperty({
+    description:
+      'Distinct transactions of those addresses the account sees. The transactions of an address refused for its long ' +
+      'history are not kept, so a used candidate may answer fewer, even 0.',
+  })
   txCount: number;
 
   @ApiProperty({ type: CandidateBalanceDto })

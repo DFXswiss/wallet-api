@@ -58,7 +58,14 @@ export type WalletAddressRow = FixedAddress & {
 };
 
 /** What the account sees of one candidate's addresses (`WalletsStore.candidateStates`); amounts in satoshis. */
-export type CandidateState = { syncing: boolean; txCount: number; confirmed: number; unconfirmed: number };
+export type CandidateState = {
+  syncing: boolean;
+  /** One of its addresses was refused for its long history: in use, though its transactions are not kept. */
+  refused: boolean;
+  txCount: number;
+  confirmed: number;
+  unconfirmed: number;
+};
 
 /** Why a write stored nothing. */
 export type WalletRefusal = 'too-many' | 'too-many-addresses' | 'address-in-wallet' | 'registered-in-account';
@@ -367,7 +374,11 @@ export class WalletsStore {
    * requested for the account like the given addresses of `POST account` (`requestWatchedAddresses`, one transaction,
    * `too-many-addresses` and nothing written beyond `cap` or the waiting-request cap), then read on one snapshot. An
    * address the sync service has not synced since the account first asked for it counts as `syncing` and is not read,
-   * whatever its rows hold, as in `POST account`; `txCount` counts each transaction of a group once.
+   * whatever its rows hold, as in `POST account`; `txCount` counts each transaction of a group once. An address the sync
+   * service refused for its long history (`refusedForHistory`, more history entries than it follows) is never synced
+   * again and its transactions are deleted: it is no longer `syncing` and makes its group `refused` (used), whether it
+   * was refused before or after the account saw it. The refusal is a property of the address that every account asking
+   * for it gets, so it tells nothing about another account.
    */
   async candidateStates(
     walletAccountId: string,
@@ -387,6 +398,12 @@ export class WalletsStore {
       const states: CandidateState[] = [];
       for (const group of groups) {
         const read = group.filter((address) => visible.has(address));
+        const refusedRows: { address: string }[] = await db.query(
+          `SELECT w."address" FROM "btc_watched_address" w
+           WHERE w."blockchain" = $1 AND w."address" = ANY($2::text[]) AND ${refusedForHistory('w')}`,
+          [blockchain, group],
+        );
+        const refused = new Set(refusedRows.map((entry) => entry.address));
         const [row] = await db.query(
           `SELECT
              (SELECT COALESCE(sum(w."confirmed_balance"), 0) FROM "btc_watched_address" w
@@ -398,7 +415,8 @@ export class WalletsStore {
           [blockchain, read],
         );
         states.push({
-          syncing: read.length < group.length,
+          syncing: group.some((address) => !visible.has(address) && !refused.has(address)),
+          refused: refused.size > 0,
           txCount: Number(row.txCount),
           confirmed: Number(row.confirmed),
           unconfirmed: Number(row.unconfirmed),

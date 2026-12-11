@@ -8,7 +8,7 @@ import { ChainService } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
 import { descriptorAccountKey } from '../../src/bitcoin/chain/wallet-descriptor';
 import { XPUB_GAP_LIMIT, lockWallets, topUpXpubWallet } from '../../src/bitcoin/chain/xpub-wallet';
-import { LOCK_DESCRIPTOR_LINKS_SHARED } from '../../src/bitcoin/chain/address-request';
+import { HISTORY_TOO_LONG, LOCK_DESCRIPTOR_LINKS_SHARED } from '../../src/bitcoin/chain/address-request';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
 import {
@@ -945,6 +945,52 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         state: 'used',
         txCount: 1,
       });
+    });
+
+    /** The sync service refuses `address` for its long history, as `BitcoinStore` marks it, and deletes its rows. */
+    const refuse = async (address: string, syncedAt: 'keep' | 'never') => {
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $2,
+           "synced_at" = CASE WHEN $3 THEN "synced_at" ELSE NULL END WHERE "address" = $1`,
+        [address, HISTORY_TOO_LONG, syncedAt === 'keep'],
+      );
+      await owner.query(`DELETE FROM "btc_address_transaction" WHERE "address" = $1`, [address]);
+    };
+    const wpkhOnly = async () =>
+      (await check(service, ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() })).candidates[0];
+
+    it('answers a candidate with an address refused before it ever synced as used, never syncing for good', async () => {
+      await wpkhOnly();
+      await refuse(wpkhAt(0, 4), 'never');
+      // The other addresses are not synced yet: still syncing.
+      expect(await wpkhOnly()).toMatchObject({ state: 'syncing' });
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now() WHERE "address" <> $1`,
+        [wpkhAt(0, 4)],
+      );
+      // The refused address is terminal: the candidate is used and the check complete, with what is known.
+      const answer = await check(service, ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
+      expect(answer).toEqual({
+        candidates: [expect.objectContaining({ scriptType: 'wpkh', state: 'used', txCount: 0, balance: zero })],
+        complete: true,
+      });
+    });
+
+    it('keeps a candidate used when its used address is refused for its long history after the account saw it', async () => {
+      await wpkhOnly();
+      await syncPass();
+      await owner.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+         VALUES ($1, $2, $3, 1000, 0, 100)`,
+        [REGTEST, wpkhAt(1, 2), 'e2'.repeat(32)],
+      );
+      expect(await wpkhOnly()).toMatchObject({ state: 'used', txCount: 1 });
+      // The sync service refuses it later and deletes its transactions: still used, with what is known (none).
+      await refuse(wpkhAt(1, 2), 'keep');
+      expect(await wpkhOnly()).toMatchObject({ state: 'used', txCount: 0 });
+      // Without the refusal the same rows would read as unused.
+      await owner.query(`UPDATE "btc_watched_address" SET "status" = 'synced', "last_error" = NULL`);
+      expect(await wpkhOnly()).toMatchObject({ state: 'unused', txCount: 0 });
     });
 
     it('refuses an invalid key, a disabled family, and an account at its cap, and requests nothing', async () => {

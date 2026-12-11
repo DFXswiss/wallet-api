@@ -1894,8 +1894,13 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
 scriptType, descriptor, state, txCount, balance: { confirmed, unconfirmed, total } }], complete }`: `descriptor` is
   the account descriptor `POST /v1/wallet/wallets/xpub` with that `scriptType` and `POST /v1/wallet/wallets/descriptor`
   store; `state` is `syncing` while one of its addresses is not synced since the account first asked for it, else
-  `used` when one of them has a transaction, else `unused`; `txCount` counts each transaction once and `balance` is in
-  satoshis, both from the addresses the account sees, as in `POST account`. `complete` is false while a candidate is
+  `used` when one of them has a transaction or the sync service refused one for its long history (more than 5000
+  history entries: such an address is never synced again and its transactions are not kept, so it counts as used and
+  never as `syncing`, whether it was refused before or after the account saw it), else `unused`; `txCount` counts each
+  transaction once and `balance` is in satoshis, both from the addresses the account sees, as in `POST account` (for a
+  candidate with a refused address they count only what is known, possibly 0). A candidate check leaves its address
+  requests on the account, as `POST account` does: they expire by the usual windows and count in the portfolio until
+  then. `complete` is false while a candidate is
   `syncing`: the client asks again, at most every 5 seconds, until it is true. Budget: like every route, each call
   takes one of the 600 reads in the order above, before the service runs (429 `WalletsRateLimited` then, with nothing
   parsed, derived, or read). A call that also adds a request of the account (an address it has not asked for within
