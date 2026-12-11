@@ -229,8 +229,17 @@ describe('the password wallet in the database', () => {
       expect(await failure(change(PASSWORD, seedEntry(passphraseSlot({ id: uuid('f', 6), kdf: former }))))).toBe(
         '400 EncryptedSecretInvalid',
       );
+      // A further secret under the stored parameters is refused until the password change.
+      const importUnder = (parameters: Record<string, unknown>, n: number) =>
+        imports.create(PASSWORD, {
+          id: uuid('a', n),
+          payload: payload(),
+          slots: [passphraseSlot({ id: uuid('b', n), kdf: parameters })],
+        });
+      expect(await failure(importUnder(former, 41))).toBe('400 EncryptedSecretInvalid');
       const { slots } = await change(PASSWORD, seedEntry(passphraseSlot({ id: uuid('f', 7) })));
       expect(slots[0].slot).toMatchObject({ id: uuid('f', 7), kdf: kdf() });
+      await expect(importUnder(kdf(), 42)).resolves.toMatchObject({ id: uuid('a', 42) });
     });
 
     it('re-wraps the wallet seed and every import with a passphrase slot together, or nothing', async () => {

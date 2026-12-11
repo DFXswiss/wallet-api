@@ -44,8 +44,8 @@ export const ALL_SLOT_KINDS: ReadonlySet<string> = new Set<SlotKind>(['passkey-p
  * and the data key never reach this service. The floor takes the memory (64 MiB), the passes (3), and the salt (128 bits)
  * of the second recommended option of RFC 9106 (section 4), but one lane instead of its four: the device computes
  * Argon2id in one JavaScript thread, where more lanes give no speed-up, and a fixed value keeps one parameter set (README,
- * "Password wallet"). The ceilings keep an unlock possible on a phone, in a browser extension, and on every later
- * client, which all run Argon2id in one JavaScript thread: the memory ceiling is 256 MiB (it was 1 GiB until
+ * "Password wallet"). The ceilings keep an unlock possible on a phone and in a browser extension, which run Argon2id in
+ * one JavaScript thread: the memory ceiling is 256 MiB (it was 1 GiB until
  * CONTRIBUTING.md, section "Frozen derivations and formats", set it). It applies to the slots a route is sent; this
  * service never checks a stored slot again, so a slot stored under the former ceiling is still answered as stored.
  */

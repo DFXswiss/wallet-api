@@ -296,20 +296,22 @@ DFXswiss/app.
    `packages/wallet/src/config/environment.ts:13-27`). They never change. A passkey is bound to its RP ID for good, and
    the seed of a PRF wallet comes from the PRF output of that passkey (DFXswiss/packages
    `packages/wallet/src/derivation/v1.ts:12-48`), so a new RP ID would orphan every passkey and every wallet of its
-   environment. `localhost` (`loc`, and the second relying party `PASSKEY_LOCAL_ORIGIN` of `stg` and `dev`,
+   environment. `prd` and `stg` accept only their RP ID (`relying-party.ts:54-64`); `dev` also accepts another RP ID
+   outside the DFX hosts (`:66-87`), so on `dev` its deployment setting keeps the RP ID, and that setting stays
+   `dev-app.dfx.swiss`. `localhost` (`loc`, and the second relying party `PASSKEY_LOCAL_ORIGIN` of `stg` and `dev`,
    `relying-party.ts:90-130`) is for development and holds no customer wallet.
 2. `dfx.swiss` is never an RP ID, and neither is any other parent of `app.dfx.swiss`: a page may request a ceremony for
    its own host or any registrable parent of it, so with `dfx.swiss` every subdomain of DFX could request the PRF output
    and derive the seed. `dev` and `loc` refuse these already (`relying-party.ts:72-83`).
 3. The domain `app.dfx.swiss` is never given up, let lapse or put to another use. No code of a third party is ever
    hosted under it, and no other host that serves code lives below it (CONTRIBUTING.md of DFXswiss/app, section
-   "Staging"). Its host must always be able to serve static files under `/.well-known/` with status 200 and without a
-   redirect: later clients prove there that they belong to the RP ID (`assetlinks.json` for Android,
-   `apple-app-site-association` for iOS and macOS, `webauthn` for related origins).
+   "Staging"). Its host must always be able to serve static files under `/.well-known/` with status 200, without a
+   redirect and as `application/json`: later clients prove there that they belong to the RP ID (`assetlinks.json` for
+   Android, `apple-app-site-association` for iOS and macOS, `webauthn` for related origins).
 4. Later clients join through the same RP ID, never through a new one: a browser extension with a host permission for
    the RP ID's host, an Android app through Digital Asset Links, an iOS or macOS app through Associated Domains, another
    web origin through Related Origin Requests. Each signs in with the same passkey and derives the same seed. This
-   service accepts one origin per relying party today (`relying-party.ts:54-70`; the localhost relying party of `stg`
+   service accepts one origin per relying party today (`relying-party.ts:54-88`; the localhost relying party of `stg`
    and `dev` aside, `:90-130`); a later client is added as a further accepted origin of the same RP ID, never as a
    second RP ID. A pull request that adds a second RP ID for an existing environment is rejected.
 
@@ -364,7 +366,8 @@ DFXswiss/app.
 8. A new `passphrase` slot asks for at most 256 MiB of Argon2id memory (`MAX_KDF_MEMORY_KIB`,
    `encrypted-secret.format.ts:41-61`; README.md, section "Password wallet"), because phones and browser extensions run
    Argon2id in one JavaScript thread and must unlock what a desktop set up. The ceiling applies to every slot a route is
-   sent, never to a stored slot: a slot stored under the former ceiling of 1 GiB is answered as stored. Raising the
+   sent, never to a stored slot: a slot stored under the former ceiling of 1 GiB is answered as stored, and until the
+   next password change a further secret under its parameters is refused (400 `EncryptedSecretInvalid`). Raising the
    ceiling needs the owner's decision.
 9. A pull request that changes anything listed in 5 to 8 other than by a new version beside it is rejected; reviews
    report it as a defect.

@@ -2221,11 +2221,13 @@ lanes give no speed-up, and a fixed `parallelism` keeps one parameter set. So a 
 the RFC's 4. `parallelism` other than 1, another name or version, a missing or extra field, or a value that is no
 integer answers 400 `EncryptedSecretInvalid`. The parameters are stored with the slot, so a later pull request can
 raise the floor for new slots while old ones stay readable; a password change re-wraps the data key with the current
-parameters. The memory ceiling was 1 GiB until 2026-12-11; it is 256 MiB because a phone, a browser extension and
-every later client run Argon2id in one JavaScript thread and must unlock what a desktop set up (CONTRIBUTING.md, section
-"Frozen derivations and formats"). Floor and ceilings are checked on every slot a route is sent, never on a stored one:
-a slot stored under the former ceiling is answered as stored, and the device moves it below 256 MiB with the next
-password change. When the ceiling fell, `passwordWallet` had never been on in `stg` or `prd` (so no passphrase slot
+parameters. The memory ceiling was 1 GiB until 2026-12-11; it is 256 MiB because phones and browser extensions run
+Argon2id in one JavaScript thread and must unlock what a desktop set up (CONTRIBUTING.md, section "Frozen derivations
+and formats"). Floor and ceilings are checked on every slot a route is sent, never on a stored one: a slot stored under
+the former ceiling is answered as stored, and the device moves it below 256 MiB with the next password change. Until
+then a new `passphrase` slot under the same parameters (an import, its further slot, a private-key wallet) answers 400
+`EncryptedSecretInvalid`, because the device wraps every further secret under the parameters of the account's password
+key. When the ceiling fell, `passwordWallet` had never been on in `stg` or `prd` (so no passphrase slot
 exists there), and the app always sends the defaults of `@dfx.swiss/wallet` (64 MiB, 3 passes). Sizes as for imported
 seeds: `nonce` 12 bytes, `ciphertext` 32 to 4096 bytes, `wrappedKey` 48 bytes; ids lower-case UUIDs chosen by the
 device.
