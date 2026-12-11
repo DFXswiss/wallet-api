@@ -444,6 +444,23 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: '/v1/wallet/prices/btc/history?currency=chf&period=1w',
     },
+    // The value of sats (feature fiatValues, switched on for this test), and the route while it is off (stg and prd).
+    {
+      route: 'GET /v1/wallet/prices/btc/value',
+      label: 'BTC value',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/prices/btc/value?sats=150000&currency=chf',
+    },
+    {
+      route: 'GET /v1/wallet/prices/btc/value',
+      label: 'BTC value while the fiatValues feature is off',
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'GET',
+      path: '/v1/wallet/prices/btc/value?sats=150000&currency=chf',
+      featureOff: 'fiatValues',
+    },
 
     // Lightning and LNURL (spark family).
     {

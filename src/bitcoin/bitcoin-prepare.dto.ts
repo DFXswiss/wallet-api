@@ -106,6 +106,34 @@ export class BitcoinPreparedOutputDto {
   kind: 'destination' | 'change';
 }
 
+export class BitcoinPrepareFiatValueDto {
+  @ApiProperty({
+    description: 'Value of `amount`, a decimal string with 2 decimals, rounded half-up.',
+    example: '29.01',
+  })
+  amount: string;
+
+  @ApiProperty({ description: 'Value of `fee`, a decimal string with 2 decimals, rounded half-up.', example: '0.20' })
+  fee: string;
+}
+
+export class BitcoinPrepareFiatDto {
+  @ApiPropertyOptional({ type: BitcoinPrepareFiatValueDto, description: 'Absent while CHF has no stored price.' })
+  chf?: BitcoinPrepareFiatValueDto;
+
+  @ApiPropertyOptional({ type: BitcoinPrepareFiatValueDto, description: 'Absent while EUR has no stored price.' })
+  eur?: BitcoinPrepareFiatValueDto;
+
+  @ApiPropertyOptional({ type: BitcoinPrepareFiatValueDto, description: 'Absent while USD has no stored price.' })
+  usd?: BitcoinPrepareFiatValueDto;
+
+  @ApiProperty({ description: 'The oldest source time of these prices, ISO 8601.' })
+  sourceTime: string;
+
+  @ApiProperty({ description: 'True once the oldest of these prices is older than 60 seconds.' })
+  stale: boolean;
+}
+
 export class BitcoinPrepareResponseDto {
   @ApiProperty({ description: 'Pass to submit.' })
   prepareId: string;
@@ -173,4 +201,12 @@ export class BitcoinPrepareResponseDto {
 
   @ApiProperty({ type: [BitcoinPreparedOutputDto], description: 'In transaction order.' })
   outputs: BitcoinPreparedOutputDto[];
+
+  @ApiPropertyOptional({
+    type: BitcoinPrepareFiatDto,
+    description:
+      'Feature `fiatValues`: `amount` and `fee` at the stored BTC prices. Only while the feature is on and a price is ' +
+      'stored; never a reason for a payment to fail.',
+  })
+  fiat?: BitcoinPrepareFiatDto;
 }

@@ -14,6 +14,10 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `fiatBalances`: `GET /v1/wallet/fiat`, the EUR and CHF balances of the linked DFX account, and the sync job that
 //   reads them from the DFX API (`dfx.fiat-balances`; README.md, "Fiat balances"); with `dfxHistory` also whether the
 //   merged history, its receipts, and its export contain their movements (README.md, "DFX history").
+// - `fiatValues`: `GET /v1/wallet/prices/btc/value`, the value of an amount of sats in CHF, EUR, or USD, and `fiat` of
+//   the answer of `POST /v1/wallet/bitcoin/:blockchain/prepare`, the values of its amount and fee, both from the stored
+//   prices (README.md, "BTC value"); while off, the route answers 403 `WalletFeatureDisabled` and prepare reads no
+//   price and answers without `fiat`.
 // - `hardwareWallets`: the request field `bip32Derivation` of `POST /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32
 //   derivation for a hardware wallet (README.md, "Hardware wallets"); while off, `true` answers 403
 //   `WalletFeatureDisabled` before the service's other checks (BitcoinSendService.prepare).
@@ -39,6 +43,7 @@ export const WALLET_FEATURES = [
   'chainReceipts',
   'dfxHistory',
   'fiatBalances',
+  'fiatValues',
   'hardwareWallets',
   'passwordWallet',
   'portfolioHistory',

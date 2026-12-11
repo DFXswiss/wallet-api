@@ -22,6 +22,8 @@ module.exports = {
     '<rootDir>/test/send/**/*.db-spec.ts',
     '<rootDir>/test/price-history.spec.ts',
     '<rootDir>/test/price-history-http.spec.ts',
+    // The fiat values of sats and of a prepared payment (feature fiatValues).
+    '<rootDir>/test/price-value.spec.ts',
     '<rootDir>/test/wallet-lookups.spec.ts',
     // The full passkey challenge pools on Postgres (the passkey modules are covered by `npm test`, not here).
     '<rootDir>/test/passkey/**/*.db-spec.ts',

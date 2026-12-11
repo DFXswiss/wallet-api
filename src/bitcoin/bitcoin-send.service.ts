@@ -4,6 +4,7 @@ import { randomInt } from 'node:crypto';
 import { walletError, WalletErrors } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
 import { Queryable } from '../database/read-snapshot';
+import { PaymentFiat, PriceValueService } from '../prices/price-value.service';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
 import {
   MAX_LIVE_PREPARES,
@@ -293,6 +294,8 @@ export class BitcoinSendService {
     @Optional() @Inject(SUBMIT_TIMING) timing?: SubmitTiming,
     // Required by the application (WalletConfigModule provides it); a service built without it has every feature off.
     private readonly features?: WalletFeatures,
+    // The stored prices for `fiat` of prepare (feature `fiatValues`, PricesModule provides it); without it no `fiat`.
+    @Optional() private readonly prices?: PriceValueService,
   ) {
     this.timing = timing ?? DEFAULT_SUBMIT_TIMING;
   }
@@ -337,7 +340,7 @@ export class BitcoinSendService {
     );
 
     const scripts = new Map(wallet.map((decoded) => [decoded.address, decoded.script]));
-    return this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
+    const prepared = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
       // Under the spend lock, which every submit of the blockchain holds while it queues: no payment can be queued
       // between this look and the stored prepare.
       const unresolved = await tx.unresolved(walletAccountId);
@@ -461,6 +464,25 @@ export class BitcoinSendService {
         outputs: storedOutputs,
       };
     });
+    return this.withFiat(prepared);
+  }
+
+  /**
+   * Feature `fiatValues`: adds `fiat`, the values of the amount and the fee at the stored prices, read after the spend
+   * lock is released. Without a stored price, or when reading it fails, the answer is left without `fiat`: a payment
+   * never fails because of prices. While the feature is off no price is read and the answer is as before the feature.
+   */
+  private async withFiat(prepared: BitcoinPrepareResponseDto): Promise<BitcoinPrepareResponseDto> {
+    if (this.features?.isEnabled('fiatValues') !== true || !this.prices) {
+      return prepared;
+    }
+    let fiat: PaymentFiat | undefined;
+    try {
+      fiat = await this.prices.paymentFiat(prepared.amount, prepared.fee);
+    } catch {
+      fiat = undefined;
+    }
+    return fiat ? { ...prepared, fiat } : prepared;
   }
 
   /**
