@@ -7,7 +7,12 @@ import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT, MAX_WALLET_ADDRESSES } from '../bi
 import { BitcoinNetwork, decodeDestination } from '../bitcoin/bitcoin-network';
 import { chainNetwork } from '../bitcoin/chain/chain-networks';
 import { MAX_DESCRIPTOR_LENGTH } from '../bitcoin/chain/chain.service';
-import { DescriptorScriptType, deriveAddress, descriptorAccountKey, descriptorScriptType } from '../bitcoin/chain/wallet-descriptor';
+import {
+  DescriptorScriptType,
+  deriveAddress,
+  descriptorAccountKey,
+  descriptorScriptType,
+} from '../bitcoin/chain/wallet-descriptor';
 import {
   ACCEPTED_SLOT_KINDS,
   ALL_SLOT_KINDS,
