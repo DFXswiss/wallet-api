@@ -288,9 +288,7 @@ describe('GET /v1/wallet/config', () => {
     expect(response.headers.get('content-type')).toContain('application/json');
     await expect(response.json()).resolves.toEqual({
       families: { bitcoin: true, spark: false, evm: false },
-      features: Object.fromEntries(
-        WALLET_FEATURES.map((feature) => [feature, feature === 'lastPasskeyConfirmation']),
-      ),
+      features: Object.fromEntries(WALLET_FEATURES.map((feature) => [feature, feature === 'lastPasskeyConfirmation'])),
     });
   });
 
