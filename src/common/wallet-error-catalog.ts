@@ -62,7 +62,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
   },
   PaymentHasDescendants: {
     userMessage:
-      'Another payment of this wallet spends the change of this payment. Please wait until that payment is confirmed.',
+      'Another payment already spends an output of this payment, so it cannot be cancelled now. Please wait until it is confirmed.',
     retryable: false,
   },
   PaymentCancelled: {

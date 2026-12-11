@@ -1,4 +1,4 @@
-import { Controller, HttpCode, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, HttpCode, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiCreatedResponse, ApiParam, ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
@@ -6,7 +6,7 @@ import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-featu
 import { BitcoinFamilyGuard } from './bitcoin-family.guard';
 import { BlockchainParam, retryLater } from './bitcoin-send.controller';
 import { BitcoinSendService } from './bitcoin-send.service';
-import { BitcoinCancelPrepareResponseDto } from './bitcoin-submit.dto';
+import { BitcoinCancelPrepareResponseDto, BitcoinCancelRequestDto } from './bitcoin-submit.dto';
 import { PrepareLimiter } from './prepare-limiter';
 
 // Cancelling a sent payment (feature `bitcoinCancel`, README.md "Cancel a payment"). Guard order: BitcoinFamilyGuard
@@ -39,12 +39,13 @@ export class BitcoinCancelController {
     @Req() request: AuthenticatedRequest,
     @Param('blockchain') blockchain: string,
     @Param('txid') txid: string,
+    @Body() dto: BitcoinCancelRequestDto,
     @Res({ passthrough: true }) response: Response,
   ): Promise<BitcoinCancelPrepareResponseDto> {
     // A cancellation is a prepare: it uses the same budget, after the guards and before any service check.
     this.prepares.take(request.walletAccountId as string);
     try {
-      return await this.send.prepareCancel(request.walletAccountId, blockchain, txid);
+      return await this.send.prepareCancel(request.walletAccountId, blockchain, txid, dto);
     } catch (error) {
       retryLater(response, error);
     }

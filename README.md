@@ -1312,11 +1312,17 @@ that the replacement pays only back to the wallet, shows the fee and the refund,
   private-key wallet with one address. No new address is derived for it.
 - **Which payments.** A payment of a single-key wallet of the account (not DFX Ultra) in the status `broadcast`, that
   cancels nothing itself, whose outputs no queued or broadcast payment spends, and without a replacement that is
-  pending or in a block. A replacement the node refused (or that could not be sent for 24 hours) can be followed by
-  another one. While another payment of the account is `queued`, 409 `PaymentUnresolved`.
+  prepared and not released (until it expires after 10 minutes), pending, or in a block: one replacement at a time,
+  because a second one would be priced against the payment only and the node would refuse it. A replacement the node
+  refused (or that could not be sent for 24 hours) can be followed by another one. While another payment of the
+  account is `queued`, 409 `PaymentUnresolved`. `POST submit` checks the same again for a replacement, under the spend
+  lock, so a replacement is never queued for a payment that confirmed, was replaced, or got a descendant meanwhile.
+- **Hardware wallets.** With the body `{ "bip32Derivation": true }` (feature `hardwareWallets`, 403
+  `WalletFeatureDisabled` while it is off) every input and the refund output carry the BIP-32 derivation of the
+  registered descriptor of the account, as on `prepare` (422 `DerivationUnknown` otherwise).
 - **State.** The replacement is an outbox row with `replacesTxid`. In the account answer every outgoing row carries
   `replacesTxid`, `cancellable` (this service's decision; always `false` while the feature is off), and `cancellation`,
-  the newest replacement with its `state`: `pending` (being sent or waiting for a block), `cancelled` (in a block),
+  the replacement that is queued, broadcast or confirmed (else the newest one) with its `state`: `pending` (being sent or waiting for a block), `cancelled` (in a block),
   `confirmedFirst` (the payment reached a block first: the node refuses the replacement, whose inputs are spent), or
   `failed` (refused while the payment is still unconfirmed). The sync service sets a payment whose replacement is in a
   block to the status `replaced` (and back to `broadcast` if a reorg takes that block away), and while its replacement

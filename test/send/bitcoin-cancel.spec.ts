@@ -271,6 +271,56 @@ describe('prepareCancel', () => {
     expect((await service.prepareCancel(ACCOUNT, REGTEST, payment.txid)).replacesTxid).toBe(payment.txid);
   });
 
+  it('prepares one replacement at a time: a second one waits until the first is released or failed', async () => {
+    const { service, payment } = await sent();
+    const first = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    // Two tabs, or a retry after a lost answer.
+    expect(await walletCodeAsync(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid))).toEqual({
+      status: 409,
+      code: 'CancelPending',
+    });
+    await service.cancel(ACCOUNT, REGTEST, first.prepareId);
+    const second = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    expect(second.replacesTxid).toBe(payment.txid);
+  });
+
+  it('checks the payment again when a replacement is submitted', async () => {
+    const { service, store, payment } = await sent();
+    const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    // The payment reached a block meanwhile: the replacement is not queued.
+    store.rowOf(payment.prepareId)!.status = 'confirmed';
+    expect(
+      await walletCodeAsync(() =>
+        service.submit(ACCOUNT, REGTEST, { prepareId: cancel.prepareId, transactionHex: signedHex(cancel) }),
+      ),
+    ).toEqual({ status: 409, code: 'PaymentConfirmed' });
+    expect(store.rowOf(cancel.prepareId)).toBeUndefined();
+    // The payment's row is gone (it can only be another account's then): 404.
+    store.rowOf(payment.prepareId)!.walletAccountId = OTHER_ACCOUNT;
+    expect(
+      await walletCodeAsync(() =>
+        service.submit(ACCOUNT, REGTEST, { prepareId: cancel.prepareId, transactionHex: signedHex(cancel) }),
+      ),
+    ).toEqual({ status: 404, code: 'PaymentNotFound' });
+    // Back to broadcast: its own prepared replacement does not count as a second one, and it is queued.
+    store.rowOf(payment.prepareId)!.walletAccountId = ACCOUNT;
+    store.rowOf(payment.prepareId)!.status = 'broadcast';
+    await expect(
+      service.submit(ACCOUNT, REGTEST, { prepareId: cancel.prepareId, transactionHex: signedHex(cancel) }),
+    ).resolves.toMatchObject({ body: { txid: cancel.txid } });
+  });
+
+  it('shows the replacement that is out, not a newer refused one', async () => {
+    const { service, store, payment } = await sent();
+    const first = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    await service.submit(ACCOUNT, REGTEST, { prepareId: first.prepareId, transactionHex: signedHex(first) });
+    // A newer replacement (made before this fix, or by another way) that the node refused.
+    const firstRow = store.rowOf(first.prepareId)!;
+    store.outbox.set('newer', { ...firstRow, txid: 'e'.repeat(64), prepareId: null, status: 'rejected' });
+    const view = (await service.outgoing(ACCOUNT, REGTEST, null)).find((entry) => entry.txid === payment.txid);
+    expect(view).toMatchObject({ cancellable: false, cancellation: { txid: first.txid, state: 'pending' } });
+  });
+
   it('answers 404 for a txid that is no payment of the account', async () => {
     const { service, payment } = await sent();
     for (const txid of ['nope', 'A'.repeat(64), 'f'.repeat(64)]) {

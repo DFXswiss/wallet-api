@@ -188,14 +188,15 @@ export class MemorySendStore {
   /** Like the SQL of `OUTGOING_COLUMNS`: the newest replacement of the row and whether a payment spends its outputs. */
   withCancel(row: MemoryOutgoing): MemoryOutgoing {
     const rows = [...this.outbox.values()];
-    const cancel = rows
-      .filter(
-        (entry) =>
-          entry.replacesTxid === row.txid &&
-          entry.blockchain === row.blockchain &&
-          entry.walletAccountId === row.walletAccountId,
-      )
-      .pop();
+    // Like the SQL: the newest queued, broadcast or confirmed replacement, else the newest one.
+    const replacements = rows.filter(
+      (entry) =>
+        entry.replacesTxid === row.txid &&
+        entry.blockchain === row.blockchain &&
+        entry.walletAccountId === row.walletAccountId,
+    );
+    const active = replacements.filter((entry) => ['queued', 'broadcast', 'confirmed'].includes(entry.status));
+    const cancel = active.length > 0 ? active.pop() : replacements.pop();
     const hasDescendant = rows.some(
       (entry) =>
         entry.blockchain === row.blockchain &&
@@ -337,7 +338,11 @@ class MemorySpendTransaction {
   }
 
   /** Like the SQL: the account's outbox row with this txid (no DFX Ultra row here), with its cancellation facts. */
-  async lockOutgoing(txid: string, walletAccountId: string): Promise<CancelCandidate | undefined> {
+  async lockOutgoing(
+    txid: string,
+    walletAccountId: string,
+    exceptPrepareId: string | null = null,
+  ): Promise<CancelCandidate | undefined> {
     const row = [...this.store.outbox.values()].find(
       (entry) =>
         entry.txid === txid && entry.walletAccountId === walletAccountId && entry.blockchain === this.blockchain,
@@ -356,6 +361,15 @@ class MemorySpendTransaction {
       replacesTxid: facts.replacesTxid as string | null,
       cancelStatus: facts.cancelStatus as CancelCandidate['cancelStatus'],
       hasDescendant: facts.hasDescendant as boolean,
+      cancelPrepared: [...this.store.prepared.values()].some(
+        (prepared) =>
+          prepared.replacesTxid === txid &&
+          prepared.walletAccountId === walletAccountId &&
+          prepared.blockchain === this.blockchain &&
+          !prepared.submittedAt &&
+          this.store.live(prepared) &&
+          prepared.id !== exceptPrepareId,
+      ),
       changeAddress: this.store.changeOf(row.prepareId),
     };
   }

@@ -88,8 +88,28 @@ describe.each<[string, WalletFamilies, boolean, string | null]>([
     expect(response.status).toBe(201);
     expect(body).toEqual({ prepareId: 'p' });
     expect(prepares.take).toHaveBeenCalledWith('account');
-    expect(service.prepareCancel).toHaveBeenCalledWith('account', 'BitcoinRegtest', TXID);
+    expect((service.prepareCancel.mock.calls[0] as unknown[]).slice(0, 3)).toEqual(['account', 'BitcoinRegtest', TXID]);
   });
+
+  if (refusal === null) {
+    it('passes the derivation request of a hardware wallet on, and refuses a body of the wrong type', async () => {
+      const withBody = (body: unknown) =>
+        fetch(url, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${VALID_TOKEN}`, 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+      expect((await withBody({ bip32Derivation: true })).status).toBe(201);
+      expect(service.prepareCancel).toHaveBeenLastCalledWith(
+        'account',
+        'BitcoinRegtest',
+        TXID,
+        expect.objectContaining({ bip32Derivation: true }),
+      );
+      expect((await withBody({ bip32Derivation: 'yes' })).status).toBe(400);
+      expect(service.prepareCancel).toHaveBeenCalledTimes(1);
+    });
+  }
 
   it('checks the session after the switches', async () => {
     const response = await post('another-token');

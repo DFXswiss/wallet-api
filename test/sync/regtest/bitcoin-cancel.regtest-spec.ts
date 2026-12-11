@@ -298,19 +298,23 @@ describe('cancelling a payment with a replacement against regtest (wallet-api, s
     const cancel = await patiently(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid));
     const signed = sign(cancel);
 
-    // The race: the payment is mined before the replacement is sent.
+    // The race: the replacement is queued while the sync service does not run yet, and a miner takes the payment
+    // before the broadcaster sends the replacement.
+    await running?.stop();
+    running = undefined;
+    expect(
+      await service.submit(ACCOUNT, REGTEST, { prepareId: cancel.prepareId, transactionHex: signed }),
+    ).toMatchObject({ httpStatus: 202, body: { status: 'queued' } });
     mine(1, minerAddress);
+    running = await startSyncService();
     await waitFor('the payment confirmed', async () => (await outgoing(payment.txid))?.status === 'confirmed');
+    // The node refuses the replacement: its inputs are spent in the block.
+    await waitFor('the replacement refused', async () => (await outgoing(cancel.txid))?.status === 'rejected');
+    expect((await outgoing(cancel.txid)).last_error).toMatch(/missingorspent|missing-inputs|bad-txns/);
     expect(await code(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid))).toEqual({
       status: 409,
       code: 'PaymentConfirmed',
     });
-
-    // The replacement was prepared before: the node refuses it, its inputs are spent.
-    expect(
-      await code(() => service.submit(ACCOUNT, REGTEST, { prepareId: cancel.prepareId, transactionHex: signed })),
-    ).toEqual({ status: 422, code: 'BroadcastRejected' });
-    expect((await outgoing(cancel.txid)).last_error).toMatch(/missingorspent|missing-inputs|bad-txns/);
     expect(await viewOf(payment.txid)).toMatchObject({
       status: 'confirmed',
       cancellable: false,

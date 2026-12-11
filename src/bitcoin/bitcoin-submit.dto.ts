@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsString } from 'class-validator';
+import { IsBoolean, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import type { CancellationState } from './bitcoin-cancel';
 import { BitcoinPreparedInputDto, BitcoinPreparedOutputDto } from './bitcoin-prepare.dto';
@@ -151,6 +151,20 @@ export class BitcoinOutgoingDto {
 
   @ApiProperty({ type: BitcoinCancellationDto, nullable: true, description: 'Its newest cancelling replacement.' })
   cancellation: BitcoinCancellationDto | null;
+}
+
+/** The optional body of `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel`. */
+export class BitcoinCancelRequestDto {
+  @ApiPropertyOptional({
+    default: false,
+    description:
+      'Hardware wallet (feature `hardwareWallets`, 403 `WalletFeatureDisabled` while it is off): every input and the ' +
+      'refund output carry the BIP-32 derivation of the registered descriptor of the account (422 `DerivationUnknown` ' +
+      'otherwise), as on `prepare`.',
+  })
+  @IsAbsentOr()
+  @IsBoolean()
+  bip32Derivation?: boolean;
 }
 
 /** `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel`: the prepared replacement; sign it, then submit it. */

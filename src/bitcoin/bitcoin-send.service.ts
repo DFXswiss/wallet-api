@@ -24,6 +24,7 @@ import { BitcoinSendStore, OutgoingRow, PreparedRow, SpendTransaction, WatchedSt
 import { cancellationState, cancelRefusal, replacementFee, vsizeOf } from './bitcoin-cancel';
 import {
   BitcoinCancelPrepareResponseDto,
+  BitcoinCancelRequestDto,
   BitcoinOutgoingDto,
   BitcoinSubmitRequestDto,
   BitcoinSubmitResponseDto,
@@ -606,6 +607,23 @@ export class BitcoinSendService {
       if (unresolved && unresolved.prepareId !== locked.id) {
         throw paymentUnresolved(unresolved);
       }
+      // A cancelling replacement (feature `bitcoinCancel`) is queued only while its payment can still be cancelled:
+      // not after it confirmed, was replaced, got a descendant, or while another replacement of it is prepared or out.
+      if (locked.replacesTxid) {
+        const payment = await spend.lockOutgoing(locked.replacesTxid, walletAccountId, locked.id);
+        const refusal = payment
+          ? cancelRefusal({
+              status: payment.status,
+              replacesTxid: payment.replacesTxid,
+              cancelStatus: payment.cancelStatus,
+              hasDescendant: payment.hasDescendant,
+              cancelPrepared: payment.cancelPrepared,
+            })
+          : walletError(404, 'PaymentNotFound');
+        if (refusal) {
+          throw refusal;
+        }
+      }
       // The signatures of the inputs were verified above: the account presented a transaction validly signed by the key
       // of each input address, so the addresses without owner become its own. Nothing else claims an address. This is
       // not a proof that the account holds the key: a copy of a transaction the key holder signed outside this service
@@ -726,7 +744,14 @@ export class BitcoinSendService {
     walletAccountId: string,
     blockchain: string,
     txid: string,
+    // The body is optional: without one (no content type) the route passes undefined.
+    dto?: BitcoinCancelRequestDto,
   ): Promise<BitcoinCancelPrepareResponseDto> {
+    // As for prepare: the derivations for a hardware wallet are part of `hardwareWallets`, refused first while it is off.
+    const withDerivation = dto?.bip32Derivation === true;
+    if (withDerivation && this.features?.isEnabled('hardwareWallets') !== true) {
+      throw WalletErrors.walletFeatureDisabled();
+    }
     const network = chainNetwork(this.environment, blockchain);
     if (typeof txid !== 'string' || !TXID_PATTERN.test(txid)) {
       throw walletError(404, 'PaymentNotFound');
@@ -747,6 +772,7 @@ export class BitcoinSendService {
         replacesTxid: payment.replacesTxid,
         cancelStatus: payment.cancelStatus,
         hasDescendant: payment.hasDescendant,
+        cancelPrepared: payment.cancelPrepared,
       });
       if (refusal) {
         throw refusal;
@@ -756,11 +782,23 @@ export class BitcoinSendService {
         throw paymentUnresolved(unresolved);
       }
       const signed = parseRawTransaction(Buffer.from(payment.rawHex, 'hex'));
+      const refund = decodeWalletAddress(network, payment.changeAddress ?? payment.inputs[0].address);
+      // A hardware wallet signs only inputs, and recognises the refund as its own, with their BIP-32 derivations.
+      const derivations = withDerivation
+        ? await this.paymentDerivations(
+            tx,
+            network,
+            walletAccountId,
+            payment.inputs.map((input) => input.address),
+            refund.address,
+          )
+        : undefined;
       const spent: SpentInput[] = payment.inputs.map(({ txid: inputTxid, vout, value, address }) => ({
         txid: inputTxid,
         vout,
         value,
         script: decodeWalletAddress(network, address).script,
+        derivation: derivations?.get(address),
       }));
       const previous = await this.readPreviousTransactions(tx, spent);
       const totalInput = payment.inputs.reduce((sum, input) => sum + input.value, 0);
@@ -771,13 +809,12 @@ export class BitcoinSendService {
         originalVsize: vsizeOf(payment.rawHex.length / 2, signed.withoutWitness.length),
         marketRate,
       });
-      const refund = decodeWalletAddress(network, payment.changeAddress ?? payment.inputs[0].address);
       const unsigned = buildUnsignedPayment(
         spent.map((input) => ({
           ...input,
           previousTransaction: (previous.get(input.txid) as ParsedTransaction).withoutWitness,
         })),
-        [{ value: fee.refund, script: refund.script }],
+        [{ value: fee.refund, script: refund.script, derivation: derivations?.get(refund.address) }],
         RBF_SEQUENCE,
       );
       const inputs: BitcoinPreparedInput[] = payment.inputs.map(({ txid: inputTxid, vout, value, address }) => ({

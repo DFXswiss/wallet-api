@@ -325,6 +325,56 @@ describe('prepare and submit for a hardware wallet', () => {
   });
 });
 
+describe('cancelling a payment of a hardware wallet (bitcoinCancel)', () => {
+  /** A payment of the device, signed by it and broadcast. */
+  async function sentByDevice() {
+    const setup = hardwareSetup(ON);
+    const prepared = await setup.service.prepare(ACCOUNT, REGTEST, hardwareDto({ amount: '40000' }));
+    const { tx } = hardwareSign(prepared.psbt, device.master, true);
+    await setup.service.submit(ACCOUNT, REGTEST, {
+      prepareId: prepared.prepareId,
+      transactionHex: Buffer.from(tx.extract()).toString('hex'),
+    });
+    return { ...setup, prepared };
+  }
+
+  it('names the derivation of every input and of the refund, so the device signs it and sees the refund as its own', async () => {
+    const { service, prepared } = await sentByDevice();
+    const cancel = await service.prepareCancel(ACCOUNT, REGTEST, prepared.txid, { bip32Derivation: true });
+    expect(cancel.refundAddress).toBe(CHANGE_0);
+    const { tx, change } = hardwareSign(cancel.psbt, device.master, true);
+    expect(change).toEqual([0]);
+    await expect(
+      service.submit(ACCOUNT, REGTEST, {
+        prepareId: cancel.prepareId,
+        transactionHex: Buffer.from(tx.extract()).toString('hex'),
+      }),
+    ).resolves.toMatchObject({ body: { txid: cancel.txid } });
+  });
+
+  it('refuses a refund address no registered descriptor of the account derives', async () => {
+    const { service, store, prepared } = await sentByDevice();
+    store.derived.set(ACCOUNT, [row(RECEIVE_0, 0, 0), row(RECEIVE_1, 0, 1)]);
+    expect(await refusal(service.prepareCancel(ACCOUNT, REGTEST, prepared.txid, { bip32Derivation: true }))).toEqual([
+      422,
+      'DerivationUnknown',
+    ]);
+  });
+
+  it('refuses the derivations while hardwareWallets is off, before anything else', async () => {
+    const { service } = hardwareSetup(OFF);
+    expect(await refusal(service.prepareCancel(ACCOUNT, 'Litecoin', 'nope', { bip32Derivation: true }))).toEqual([
+      403,
+      'WalletFeatureDisabled',
+    ]);
+    // Without the field the route works as without the feature.
+    expect(await refusal(service.prepareCancel(ACCOUNT, REGTEST, 'a'.repeat(64), { bip32Derivation: false }))).toEqual([
+      404,
+      'PaymentNotFound',
+    ]);
+  });
+});
+
 describe('paymentDerivations', () => {
   const rows = [row(RECEIVE_0, 0, 0), row(RECEIVE_1, 0, 1), row(CHANGE_0, 1, 0)];
 

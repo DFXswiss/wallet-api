@@ -53,6 +53,8 @@ export type PreparedRow = {
   expiresAt: Date;
   /** False once `expires_at` passed by the database clock. */
   live: boolean;
+  /** The payment a prepared replacement cancels (feature `bitcoinCancel`); null for an ordinary payment. */
+  replacesTxid?: string | null;
 };
 
 export type NewPrepared = {
@@ -120,6 +122,8 @@ export type CancelCandidate = {
   replacesTxid: string | null;
   cancelStatus: OutgoingStatus | null;
   hasDescendant: boolean;
+  /** A live, unsubmitted prepared replacement of it exists (other than the one named to `lockOutgoing`). */
+  cancelPrepared: boolean;
   /** The change address of its prepared payment, when it had change. */
   changeAddress: string | null;
 };
@@ -152,11 +156,15 @@ const hasDescendantSql = (alias: string) => `EXISTS (
   WHERE d."blockchain" = ${alias}."blockchain" AND d."status" IN ('queued', 'broadcast')
     AND di->>'txid' = ${alias}."txid")`;
 
-/** SQL: the newest cancelling replacement (`c`) of the outbox row `o`, of the same account. */
+/**
+ * SQL: the cancelling replacement (`c`) of the outbox row `o` that decides its state, of the same account: the newest
+ * one that is queued, broadcast or confirmed (at most one can be in the mempool or a block, and while one is pending no
+ * other is queued), else the newest one (refused or failed).
+ */
 const NEWEST_CANCEL_JOIN = `LEFT JOIN LATERAL (
   SELECT r."txid", r."status", r."fee", r."amount", r."last_error" FROM "btc_outgoing_transaction" r
   WHERE r."blockchain" = o."blockchain" AND r."replaces_txid" = o."txid" AND r."wallet_account_id" = o."wallet_account_id"
-  ORDER BY r."created_at" DESC, r."id" DESC LIMIT 1) c ON true`;
+  ORDER BY (r."status" IN ('queued', 'broadcast', 'confirmed')) DESC, r."created_at" DESC, r."id" DESC LIMIT 1) c ON true`;
 
 /** The outbox (`o`) with the newest cancelling replacement of each row (`c`). */
 const OUTGOING_FROM = `"btc_outgoing_transaction" o ${NEWEST_CANCEL_JOIN}`;
@@ -173,7 +181,7 @@ const OUTGOING_COLUMNS = `o."txid", o."prepare_id" AS "prepareId", o."status", o
 // it must see the prepare as ended.
 const PREPARED_COLUMNS = `"id", "wallet_account_id" AS "walletAccountId", "blockchain", "txid", "inputs", "outputs",
   "amount", "fee", "submitted_at" AS "submittedAt", "expires_at" AS "expiresAt",
-  "expires_at" > clock_timestamp() AS "live"`;
+  "expires_at" > clock_timestamp() AS "live", "replaces_txid" AS "replacesTxid"`;
 
 /** Anything that runs SQL: the data source or the manager of one transaction. */
 type Runner = Pick<EntityManager, 'query'>;
@@ -451,16 +459,24 @@ export class SpendTransaction {
    * payment is queued meanwhile; the sync service may confirm the payment meanwhile, which is the race a replacement
    * always runs (the node refuses it, and the account shows `confirmedFirst`).
    */
-  async lockOutgoing(txid: string, walletAccountId: string): Promise<CancelCandidate | undefined> {
+  async lockOutgoing(
+    txid: string,
+    walletAccountId: string,
+    exceptPrepareId: string | null = null,
+  ): Promise<CancelCandidate | undefined> {
     const [row] = await this.runner.query(
       `SELECT o."txid", o."status", o."raw_hex" AS "rawHex", o."inputs", o."amount", o."fee", o."replaces_txid" AS "replacesTxid",
          c."status" AS "cancelStatus", ${hasDescendantSql('o')} AS "hasDescendant",
+         EXISTS (SELECT 1 FROM "bitcoin_prepared_payment" lp
+                 WHERE lp."blockchain" = o."blockchain" AND lp."wallet_account_id" = o."wallet_account_id"
+                   AND lp."replaces_txid" = o."txid" AND lp."submitted_at" IS NULL
+                   AND lp."expires_at" > clock_timestamp() AND lp."id" IS DISTINCT FROM $4::uuid) AS "cancelPrepared",
          (SELECT po->>'address' FROM "bitcoin_prepared_payment" p, jsonb_array_elements(p."outputs") po
           WHERE p."id" = o."prepare_id" AND po->>'kind' = 'change' LIMIT 1) AS "changeAddress"
        FROM ${OUTGOING_FROM}
        WHERE o."blockchain" = $1 AND o."txid" = $2 AND o."wallet_account_id" = $3
          AND o."multisig_descriptor_id" IS NULL`,
-      [this.blockchain, txid, walletAccountId],
+      [this.blockchain, txid, walletAccountId, exceptPrepareId],
     );
     return row;
   }

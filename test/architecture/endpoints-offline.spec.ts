@@ -359,6 +359,18 @@ function cases(context: Context): Case[] {
       session: true,
     },
     {
+      route: `POST ${bitcoinRoute}/outgoing/:txid/cancel`,
+      label: 'cancel a sent payment with a replacement',
+      // The feature switch let it through (a lost WalletFeatures injection would answer 403 WalletFeatureDisabled), and
+      // the logic read the fee estimates from the database: this test stores none (prepare above takes an explicit
+      // rate), so it answers from there.
+      status: 503,
+      code: 'FeeEstimatesStale',
+      method: 'POST',
+      path: `${bitcoin}/outgoing/${'c'.repeat(64)}/cancel`,
+      session: true,
+    },
+    {
       route: `POST ${bitcoinRoute}/balance-history`,
       label: 'balance history',
       status: 200,

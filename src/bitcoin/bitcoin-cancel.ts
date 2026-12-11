@@ -78,6 +78,11 @@ export type CancelFacts = {
   cancelStatus: CancelOutgoingStatus | null;
   /** Another queued or broadcast payment spends an output of this one. */
   hasDescendant: boolean;
+  /**
+   * A live prepared replacement of it that is not submitted yet (only read where a replacement is prepared or queued,
+   * not in the account view).
+   */
+  cancelPrepared?: boolean;
 };
 
 /** The state of the newest replacement of a payment, or null when it has none. */
@@ -99,8 +104,10 @@ export function cancellationState(facts: CancelFacts): CancellationState | null 
 
 /**
  * Why the payment cannot be cancelled now, as the error the route answers, or null when it can: only a payment the
- * node accepted and no block holds (`broadcast`), that cancels nothing itself, whose outputs no other payment of the
- * account spends, and without a replacement that is pending or in a block. A failed replacement may be tried again.
+ * node accepted and no block holds (`broadcast`), that cancels nothing itself, whose outputs no other payment spends,
+ * and without a replacement that is prepared, pending, or in a block. A failed replacement may be tried again. `submit`
+ * checks the same again for a replacement under the spend lock, so a replacement is never queued for a payment that
+ * confirmed, was replaced, or got a descendant meanwhile.
  */
 export function cancelRefusal(facts: CancelFacts) {
   if (facts.replacesTxid !== null) {
@@ -116,7 +123,9 @@ export function cancelRefusal(facts: CancelFacts) {
     return walletError(409, 'PaymentNotCancellable');
   }
   const state = cancellationState(facts);
-  if (state === 'pending' || state === 'cancelled') {
+  // A second replacement would be priced against the payment only, not against the first replacement, and the node
+  // would refuse it: one at a time, also while the first one is only prepared.
+  if (state === 'pending' || state === 'cancelled' || facts.cancelPrepared === true) {
     return walletError(409, 'CancelPending');
   }
   if (facts.hasDescendant) {

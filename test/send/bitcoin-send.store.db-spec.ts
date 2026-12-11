@@ -830,7 +830,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
         ],
       );
     };
-    const [prepared] = await owner.query(
+    const [payment] = await owner.query(
       `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
          "amount", "fee", "fee_rate", "expires_at")
        VALUES ($1, $2, $3, 'p', '[]', $4, 40000, 282, 2, now()) RETURNING "id"`,
@@ -844,14 +844,10 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
         ]),
       ],
     );
-    await insert('a', { status: 'broadcast', prepare_id: prepared.id });
-    await insert('1', {
-      status: 'rejected',
-      replaces_txid: txid('a'),
-      last_error: 'insufficient fee',
-      created_at: new Date(Date.now() - 60_000),
-    });
-    await insert('2', { status: 'broadcast', replaces_txid: txid('a') });
+    await insert('a', { status: 'broadcast', prepare_id: payment.id });
+    // The replacement that is out decides, also before a newer one the node refused.
+    await insert('2', { status: 'broadcast', replaces_txid: txid('a'), created_at: new Date(Date.now() - 60_000) });
+    await insert('1', { status: 'rejected', replaces_txid: txid('a'), last_error: 'insufficient fee' });
     await insert('b', { status: 'broadcast' }); // its change spent by a queued payment
     await owner.query(
       `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
@@ -872,6 +868,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       replacesTxid: null,
       cancelStatus: 'broadcast',
       hasDescendant: false,
+      cancelPrepared: false,
       changeAddress: 'bcrt1qchange',
     });
     expect(await read('b')).toMatchObject({ hasDescendant: true, cancelStatus: null, changeAddress: null });
@@ -914,6 +911,29 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     expect(
       await owner.query(`SELECT "replaces_txid" FROM "btc_outgoing_transaction" WHERE "txid" = $1`, [txid('e')]),
     ).toEqual([{ replaces_txid: txid('a') }]);
+
+    // A live prepared replacement that is not submitted counts, except the one named.
+    const prepared = await store.underSpendLock(REGTEST, ACCOUNT, (tx) =>
+      tx.insertPrepared({
+        walletAccountId: ACCOUNT,
+        blockchain: REGTEST,
+        txid: txid('f'),
+        psbt: 'p',
+        inputs: [],
+        outputs: [],
+        amount: 1,
+        fee: 1,
+        feeRate: 1,
+        ttlMs: 60_000,
+        replacesTxid: txid('b'),
+      }),
+    );
+    expect(await read('b')).toMatchObject({ cancelPrepared: true });
+    expect(
+      await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.lockOutgoing(txid('b'), ACCOUNT, prepared.id)),
+    ).toMatchObject({ cancelPrepared: false });
+    await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.releasePrepared(prepared.id, ACCOUNT));
+    expect(await read('b')).toMatchObject({ cancelPrepared: false });
   });
 
   it('refuses a replaces_txid that is no txid and lets the status be replaced', async () => {
