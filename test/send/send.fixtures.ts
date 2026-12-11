@@ -361,10 +361,12 @@ class MemorySpendTransaction {
     walletAccountId: string,
     exceptPrepareId: string | null = null,
   ): Promise<CancelCandidate | undefined> {
-    const row = [...this.store.outbox.values()].find(
+    // Like the SQL: the broadcast row of the txid decides, else the newest.
+    const rows = [...this.store.outbox.values()].filter(
       (entry) =>
         entry.txid === txid && entry.walletAccountId === walletAccountId && entry.blockchain === this.blockchain,
     );
+    const row = rows.find((entry) => entry.status === 'broadcast') ?? rows.pop();
     if (!row) {
       return undefined;
     }

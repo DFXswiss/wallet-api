@@ -33,7 +33,7 @@ export class BitcoinCancelController {
       'The prepared replacement; sign it and pass it to `submit` with its `prepareId`. 404 `PaymentNotFound`; 409 ' +
       '`PaymentConfirmed`, `PaymentNotBroadcast`, `PaymentNotCancellable`, `CancelPending`, `PaymentHasDescendants`, ' +
       '`PaymentUnresolved`; 422 `CancelNotAffordable`; 429 `PrepareRateLimited`; 503 `ChainSyncStale`, ' +
-      '`FeeEstimatesStale`, `SpendLockBusy`.',
+      '`FeeEstimatesStale`, `FeeEstimatesUnavailable`, `SpendLockBusy`.',
   })
   async cancel(
     @Req() request: AuthenticatedRequest,

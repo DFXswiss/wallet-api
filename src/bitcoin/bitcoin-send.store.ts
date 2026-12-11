@@ -475,7 +475,10 @@ export class SpendTransaction {
           WHERE p."id" = o."prepare_id" AND po->>'kind' = 'change' LIMIT 1) AS "changeAddress"
        FROM ${OUTGOING_FROM}
        WHERE o."blockchain" = $1 AND o."txid" = $2 AND o."wallet_account_id" = $3
-         AND o."multisig_descriptor_id" IS NULL`,
+         AND o."multisig_descriptor_id" IS NULL
+       -- One txid can have several rows of the account (a failed attempt and the same payment prepared again): the
+       -- broadcast one decides, else the newest.
+       ORDER BY (o."status" = 'broadcast') DESC, o."created_at" DESC, o."id" DESC LIMIT 1`,
       [this.blockchain, txid, walletAccountId, exceptPrepareId],
     );
     return row;

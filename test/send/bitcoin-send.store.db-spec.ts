@@ -912,6 +912,17 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       await owner.query(`SELECT "replaces_txid" FROM "btc_outgoing_transaction" WHERE "txid" = $1`, [txid('e')]),
     ).toEqual([{ replaces_txid: txid('a') }]);
 
+    // One txid with a failed attempt and the same payment again, broadcast: the broadcast row decides, also when the
+    // failed one is newer; without a broadcast row, the newest.
+    await insert('7', { status: 'broadcast', created_at: new Date(Date.now() - 120_000) });
+    await insert('7', { status: 'failed' });
+    expect(await read('7')).toMatchObject({ status: 'broadcast' });
+    await owner.query(
+      `UPDATE "btc_outgoing_transaction" SET "status" = 'rejected' WHERE "txid" = $1 AND "status" = 'broadcast'`,
+      [txid('7')],
+    );
+    expect(await read('7')).toMatchObject({ status: 'failed' });
+
     // A live prepared replacement that is not submitted counts, except the one named.
     const prepared = await store.underSpendLock(REGTEST, ACCOUNT, (tx) =>
       tx.insertPrepared({

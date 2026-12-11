@@ -1335,7 +1335,8 @@ The route uses the prepare budget (429 `PrepareRateLimited`) and the cap of live
 prepare and submit. Errors (in the catalog): 404 `EsploraNotConfigured`, 404 `PaymentNotFound` (no payment of the
 account with this txid on this blockchain), 409 `PaymentConfirmed`, `PaymentNotBroadcast` (still `queued`; retryable),
 `PaymentNotCancellable` (rejected, failed, replaced, or a replacement itself), `CancelPending`, `PaymentHasDescendants`,
-`PaymentUnresolved`, 422 `CancelNotAffordable`, 503 `ChainSyncStale`, `FeeEstimatesStale`, `SpendLockBusy` (with
+`PaymentUnresolved`, 422 `CancelNotAffordable`, 503 `ChainSyncStale`, `FeeEstimatesStale`, `FeeEstimatesUnavailable`
+(the stored estimates hold none; outside `prd` the fallback rates of regtest and testnet4 apply), `SpendLockBusy` (with
 `Retry-After: 5`). `test/sync/regtest/bitcoin-cancel.regtest-spec.ts` proves it against Bitcoin Core and electrs:
 the replacement evicts the payment from the mempool and is mined instead of it, and when the payment is mined first,
 the replacement is refused and the account shows `confirmedFirst`.

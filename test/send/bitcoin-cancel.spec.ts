@@ -339,6 +339,15 @@ describe('prepareCancel', () => {
     expect(view).toMatchObject({ cancellable: false, cancellation: { txid: first.txid, state: 'pending' } });
   });
 
+  it('decides by the broadcast row when one txid has a newer failed row of the account', async () => {
+    const { service, store, payment } = await sent();
+    const row = store.rowOf(payment.prepareId)!;
+    store.outbox.set('again', { ...row, prepareId: null, status: 'failed', createdAt: new Date() });
+    await expect(service.prepareCancel(ACCOUNT, REGTEST, payment.txid)).resolves.toMatchObject({
+      replacesTxid: payment.txid,
+    });
+  });
+
   it('answers 404 for a txid that is no payment of the account', async () => {
     const { service, payment } = await sent();
     for (const txid of ['nope', 'A'.repeat(64), 'f'.repeat(64)]) {
@@ -412,6 +421,17 @@ describe('prepareCancel', () => {
     expect(await walletCodeAsync(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid))).toEqual({
       status: 503,
       code: 'FeeEstimatesStale',
+    });
+    // No estimate at all: the fallback rates outside prd (here stg on regtest), none on prd.
+    store.fees = { estimates: {}, ageMs: 1_000 };
+    await expect(service.prepareCancel(ACCOUNT, REGTEST, payment.txid)).resolves.toMatchObject({
+      replacesTxid: payment.txid,
+    });
+    const prd = sendSetup({ environment: 'prd', features: featuresWith({}) });
+    prd.store.fees = { estimates: {}, ageMs: 1_000 };
+    expect(await walletCodeAsync(() => prd.service.prepareCancel(ACCOUNT, 'Bitcoin', 'b'.repeat(64)))).toEqual({
+      status: 503,
+      code: 'FeeEstimatesUnavailable',
     });
     store.fees = { estimates: { '1': 3 }, ageMs: 1_000 };
     store.tip = undefined;
