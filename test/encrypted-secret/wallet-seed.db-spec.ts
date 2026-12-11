@@ -170,6 +170,11 @@ describe('the password wallet in the database', () => {
       ],
       ['a passkey slot', { slots: [slot({ id: uuid('e', 9) })] }, '400 EncryptedSecretInvalid'],
       ['weak parameters', { slots: [passphraseSlot({ kdf: kdf({ iterations: 1 }) })] }, '400 KdfParametersTooWeak'],
+      [
+        'more than 256 MiB of memory',
+        { slots: [passphraseSlot({ kdf: kdf({ memoryKiB: 262145 }) })] },
+        '400 EncryptedSecretInvalid',
+      ],
       ['a bad payload', { payload: payload({ v: 2 }) }, '400 EncryptedSecretInvalid'],
       ['a bad id', { id: 'x' }, '400 EncryptedSecretInvalid'],
     ])('refuses %s and stores nothing', async (_name, overrides, answer) => {
@@ -208,6 +213,24 @@ describe('the password wallet in the database', () => {
       expect(walletSeed!.updatedAt >= stored.updatedAt).toBe(true);
       // The other account's seed is untouched.
       expect((await seeds.get(OTHER_PASSWORD)).walletSeed?.slots.map((entry) => entry.id)).toEqual([uuid('e', 2)]);
+    });
+
+    it('still answers a slot stored under the former 1 GiB ceiling, and a password change moves it below 256 MiB', async () => {
+      await seeds.create(PASSWORD, body(1));
+      // A slot stored while the ceiling was 1 GiB: the routes never check a stored slot again.
+      const former = kdf({ memoryKiB: 1048576 });
+      await owner.query(`UPDATE "encrypted_secret_slot" SET "kdf" = $1::jsonb WHERE "id" = $2`, [
+        JSON.stringify(former),
+        uuid('e', 1),
+      ]);
+      const { walletSeed } = await seeds.get(PASSWORD);
+      expect(JSON.stringify(walletSeed?.slots[0].kdf)).toBe(JSON.stringify(former));
+      // The same parameters are refused for a new slot.
+      expect(await failure(change(PASSWORD, seedEntry(passphraseSlot({ id: uuid('f', 6), kdf: former }))))).toBe(
+        '400 EncryptedSecretInvalid',
+      );
+      const { slots } = await change(PASSWORD, seedEntry(passphraseSlot({ id: uuid('f', 7) })));
+      expect(slots[0].slot).toMatchObject({ id: uuid('f', 7), kdf: kdf() });
     });
 
     it('re-wraps the wallet seed and every import with a passphrase slot together, or nothing', async () => {

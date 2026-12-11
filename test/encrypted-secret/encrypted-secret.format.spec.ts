@@ -139,6 +139,14 @@ describe('passphrase slots (feature passwordWallet)', () => {
     expect(MIN_KDF_ITERATIONS).toBe(3);
   });
 
+  it('refuse more than 256 MiB of memory, the ceiling every client can unlock with', () => {
+    expect(MAX_KDF_MEMORY_KIB).toBe(256 * 1024);
+    expect(code(() => parseKdf(kdf({ memoryKiB: 256 * 1024 })))).toBe('ok');
+    for (const memoryKiB of [256 * 1024 + 1, 512 * 1024, 1024 * 1024]) {
+      expect(code(() => parseKdf(kdf({ memoryKiB })))).toBe('EncryptedSecretInvalid');
+    }
+  });
+
   it.each([
     ['too little memory', kdf({ memoryKiB: MIN_KDF_MEMORY_KIB - 1 })],
     ['too few iterations', kdf({ iterations: MIN_KDF_ITERATIONS - 1 })],
