@@ -827,8 +827,11 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     const zero = { confirmed: 0, unconfirmed: 0, total: 0 };
     /** The budget each call took (`charge`), in order. */
     const charged: string[] = [];
-    const check = (svc: WalletsService, account: string, body: { blockchain: string; extendedKey: string }) =>
-      svc.xpubCandidates(account, body, (kind) => void charged.push(kind));
+    /** One call as the controller makes it: a read of the budget first, then the service, which may charge a write. */
+    const check = (svc: WalletsService, account: string, body: { blockchain: string; extendedKey: string }) => {
+      charged.push('read');
+      return svc.xpubCandidates(account, body, () => void charged.push('write'));
+    };
 
     beforeEach(() => {
       charged.length = 0;
@@ -876,9 +879,9 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         { scriptType: 'sh-wpkh', state: 'unused', txCount: 0, balance: zero },
         { scriptType: 'pkh', state: 'unused', txCount: 0, balance: zero },
       ]);
-      // Asking again adds no request, so it takes the read budget; the first call added them and took a write.
+      // Asking again adds no request, so it takes its read alone; the first call added them and took a write on top.
       expect(await requests()).toBe(4 * 2 * CANDIDATE_ADDRESSES_PER_CHAIN);
-      expect(charged).toEqual(['write', 'read']);
+      expect(charged).toEqual(['read', 'write', 'read']);
       // The descriptor of a candidate is the wallet POST wallets/descriptor stores.
       const added = await service.createDescriptorWallet(ACCOUNT, {
         blockchain: REGTEST,
@@ -894,10 +897,10 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       // The same key without origin adds the other script types: a write again, then reads only.
       await check(service, ACCOUNT, { blockchain: REGTEST, extendedKey: bare() });
       await check(service, ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
-      expect(charged).toEqual(['write', 'write', 'read']);
+      expect(charged).toEqual(['read', 'write', 'read', 'write', 'read']);
     });
 
-    it('takes the read budget for addresses the own descriptor derives or an expired request no more', async () => {
+    it('takes no write for addresses the own descriptor derives, and one again once a request expired', async () => {
       // The key is the passkey wallet's: its addresses are the account's own and never a new request.
       await chain.registerDescriptor(ACCOUNT, REGTEST, `wpkh(${tpub84()}/<0;1>/*)`);
       // The sync service derived them for the descriptor.
@@ -919,7 +922,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
          SET "first_requested_at" = now() - interval '400 days', "last_requested_at" = now() - interval '400 days'`,
       );
       await check(service, OTHER, { blockchain: REGTEST, extendedKey: tpub84(5) });
-      expect(charged).toEqual(['read', 'write', 'write']);
+      expect(charged).toEqual(['read', 'read', 'write', 'read', 'write']);
     });
 
     it("tells nothing of another account's watch of the key: syncing until synced for this account", async () => {
@@ -959,8 +962,8 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       );
       expect(await refusal(tpub84())).toBe('409 TooManyAddresses');
       expect(await requests()).toBe(990);
-      // An invalid key or a disabled family takes no budget; the refused call that would add requests took a write.
-      expect(charged).toEqual(['write']);
+      // Every call took its read; only the refused call that would add requests took a write on top.
+      expect(charged).toEqual(['read', 'read', 'read', 'read', 'write']);
       expect(await owner.query(`SELECT 1 FROM "btc_watched_address"`)).toEqual([]);
     });
   });

@@ -127,8 +127,8 @@ export class XpubCandidatesDto {
 
   @ApiProperty({
     description:
-      'False while a candidate is syncing: ask again, at most every 5 seconds. A call that adds no request of the ' +
-      'account takes the read budget, one that adds requests the write budget.',
+      'False while a candidate is syncing: ask again, at most every 5 seconds. Every call takes one read of the ' +
+      'budget; one that adds requests of the account takes a write on top.',
   })
   complete: boolean;
 }

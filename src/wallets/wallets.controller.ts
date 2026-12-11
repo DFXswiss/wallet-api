@@ -103,9 +103,9 @@ export class WalletsController {
   }
 
   /**
-   * The script types of an extended public key with the state of their first addresses. The budget is taken by the
-   * service once it knows the call: the write budget when it adds requests of addresses for the account, the read
-   * budget when the client only asks again while `complete` is false.
+   * The script types of an extended public key with the state of their first addresses. Every call takes one read of
+   * the budget before the service runs, as every route does; the service takes a write on top only when the call adds
+   * requests of addresses for the account, so the polling while `complete` is false keeps the wallet writes.
    */
   @Post('xpub/candidates')
   @HttpCode(200)
@@ -115,8 +115,9 @@ export class WalletsController {
     @Body() dto: XpubCandidatesRequestDto,
     @Res({ passthrough: true }) response: Response,
   ) {
-    return this.wallets.xpubCandidates(request.walletAccountId as string, dto, (kind) => {
-      this.budget(kind, request, response);
+    const walletAccountId = this.budget('read', request, response);
+    return this.wallets.xpubCandidates(walletAccountId, dto, () => {
+      this.budget('write', request, response);
     });
   }
 

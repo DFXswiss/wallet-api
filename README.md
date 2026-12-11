@@ -1818,8 +1818,9 @@ itself: a device that has no copy of a private-key wallet's id, ciphertext, and 
 spend from that wallet or name its passphrase slot in a password change (409 `PassphraseSlotsMismatch`) until the
 feature is on again. While it is on, the
 checks run in this order: session (401), the plaintext-secret check (400 `PlaintextSecretRefused`), JSON types (400
-`BadRequest`), the budget of the account (60 writes and 600 lists per hour and instance; 429 `WalletsRateLimited` with
-`Retry-After`), then the service, which reads and writes only the database of this service. Creating a wallet answers
+`BadRequest`), the budget of the account (60 writes and 600 reads per hour and instance: the list and every
+candidate check take a read, every other route a write, and a candidate check that adds requests a write on top; 429
+`WalletsRateLimited` with `Retry-After`), then the service, which reads and writes only the database of this service. Creating a wallet answers
 403 `WalletFamilyDisabled` while the `bitcoin` family is off and 404 `EsploraNotConfigured` for an unknown
 `blockchain`. Deletes are `POST` routes, because CORS allows no `DELETE`.
 
@@ -1895,14 +1896,14 @@ scriptType, descriptor, state, txCount, balance: { confirmed, unconfirmed, total
   store; `state` is `syncing` while one of its addresses is not synced since the account first asked for it, else
   `used` when one of them has a transaction, else `unused`; `txCount` counts each transaction once and `balance` is in
   satoshis, both from the addresses the account sees, as in `POST account`. `complete` is false while a candidate is
-  `syncing`: the client asks again, at most every 5 seconds, until it is true. Budget: unlike the other routes, this
-  one takes its budget after the key is checked, once it knows what the call does. A call that adds a request of the
-  account (an address it has not asked for within the request window and that its own descriptor does not derive,
-  so normally the first call for a key) takes one of the 60 writes; a call that only asks again about addresses the
-  account requested already (the polling while `complete` is false) takes one of the 600 reads, so polling never
-  leaves `POST /v1/wallet/wallets/xpub` or `POST /v1/wallet/wallets/descriptor` without writes. A refused key (400
-  `ExtendedKeyInvalid` as for `POST /v1/wallet/wallets/xpub`), 403 `WalletFamilyDisabled`, and 404
-  `EsploraNotConfigured` take no budget; 409 `TooManyAddresses` takes a write.
+  `syncing`: the client asks again, at most every 5 seconds, until it is true. Budget: like every route, each call
+  takes one of the 600 reads in the order above, before the service runs (429 `WalletsRateLimited` then, with nothing
+  parsed, derived, or read). A call that also adds a request of the account (an address it has not asked for within
+  the request window and that its own descriptor does not derive, so normally the first call for a key) takes one of
+  the 60 writes on top, before anything is requested (429 `WalletsRateLimited` when they are used up, with nothing
+  requested); a call that only asks again about addresses the account requested already (the polling while
+  `complete` is false) takes the read alone, so polling never leaves `POST /v1/wallet/wallets/xpub` or `POST
+/v1/wallet/wallets/descriptor` without writes. 400 `ExtendedKeyInvalid` as for `POST /v1/wallet/wallets/xpub`.
 - `POST /v1/wallet/wallets/private-key`: `{ id, payload, slots, blockchain, publicKey }`. `id`, `payload`, and `slots`
   follow `POST /v1/wallet/imported-seeds` (the associated data binds the purpose `private-key`); `publicKey` is the
   public key of the private key in hex, 33 bytes compressed or 65 bytes uncompressed. 201 with the `Wallet`.
