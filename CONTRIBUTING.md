@@ -61,9 +61,9 @@ the CONTRIBUTING.md of DFXswiss/app and DFXswiss/packages (`@dfx.swiss/wallet`).
    password account; a route that refuses a `passphrase` slot for a secret while `passwordWallet` is on; and an answer
    or error that withholds from a password account what a PRF account gets.
 4. Allowed differences are only those of the factor itself: the `seedProtection` of a registration, the routes of the
-   account's own password seed (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password[/begin]`), the
-   `kdf` of a `passphrase` slot, and the refusal of PRF results in a ceremony response, which holds for both. Any other
-   difference needs a decision of the owner, written into this section.
+   account's own password seed (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password[/begin]`), and
+   the `kdf` of a `passphrase` slot. The refusal of PRF results in a ceremony response is no difference: it holds
+   for both. Any other difference needs a decision of the owner, written into this section.
 5. A pull request that adds or changes a route or feature of the wallet states in its body how a password account
    gets it, or that it needs no key. Its tests cover it for an account with `seedProtection` `prf` and one with
    `password`, and, where it stores a secret, with a `passkey-prf` and with a `passphrase` slot.
