@@ -1878,8 +1878,8 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
   `#checksum` must be right. A descriptor without origin or with the account path `purpose'/coin'/account'` of its
   script type and network is stored exactly as `POST /v1/wallet/wallets/xpub` stores its key (without origin: the
   fingerprint `00000000`), so both routes find the same wallet; another origin is kept as it is. Everything else is as
-  for `POST /v1/wallet/wallets/xpub`: 201 with the new `Wallet`, 200 with the account's existing `xpub` wallet of the
-  same account descriptor, the same limits, the same top-up, and the same 409s. 400 `DescriptorChecksumInvalid` for a
+  for `POST /v1/wallet/wallets/xpub`: the body is the `Wallet` itself (no wrapper), with 201 for the new wallet and 200
+  for the account's existing `xpub` wallet of the same account descriptor, the same limits, the same top-up, and the same 409s. 400 `DescriptorChecksumInvalid` for a
   wrong checksum; 400 `DescriptorKindNotSupported` for every other kind: multisig (`multi`, `sortedmulti`), `wsh`, `sh`
   of anything but `wpkh`, `combo`, `raw`, `addr`, miniscript, a script tree, a fixed key, more than one key, a hardened
   wildcard, and every range but `/0/*`, `/1/*`, and `<0;1>/*`; 400 `DescriptorInvalid` for anything else (syntax, a key
