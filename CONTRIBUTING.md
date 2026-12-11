@@ -311,8 +311,7 @@ DFXswiss/app.
    web origin through Related Origin Requests. Each signs in with the same passkey and derives the same seed. This
    service accepts one origin per relying party today (`relying-party.ts:54-70`; the localhost relying party of `stg`
    and `dev` aside, `:90-130`); a later client is added as a further accepted origin of the same RP ID, never as a
-   second RP ID. A pull request that adds a second RP ID for an existing
-   environment is rejected.
+   second RP ID. A pull request that adds a second RP ID for an existing environment is rejected.
 
 ### Frozen derivations and formats
 
@@ -326,11 +325,12 @@ DFXswiss/app.
      English BIP-39 words, with the empty BIP-39 passphrase; pinned by the known-answer vectors of
      `packages/wallet/src/__tests__/fixtures/derivation-v1.json`.
    - The key of a `passkey-prf` slot (DFXswiss/packages `packages/wallet/src/encrypted-secret/encrypted-secret.ts:33-36`
-     and `deriveSlotKey`): PRF input (`prf.eval.second`) is SHA-256 of `dfx.swiss/encrypted-secret/prf/v1`; HKDF-SHA-256 with
-     salt `dfx.swiss/encrypted-secret/kek/v1` and info `passkey-prf|<wallet account id>|<credential id>`.
+     and `deriveSlotKey`): PRF input (`prf.eval.second`) is SHA-256 of `dfx.swiss/encrypted-secret/prf/v1`;
+     HKDF-SHA-256 with salt `dfx.swiss/encrypted-secret/kek/v1` and info
+     `passkey-prf|<wallet account id>|<credential id>`.
    - Envelope v1 (`src/encrypted-secret/encrypted-secret.format.ts:10-23`, `:126-135`, `:181-221`; on the device
-     `encrypted-secret.ts`, `payloadAad` and `slotAad`): AES-256-GCM, `{ v: 1, alg: 'A256GCM', nonce, ciphertext }`, a 12-byte
-     nonce and a 48-byte wrapped key, and these associated data of the payload and of a slot:
+     `encrypted-secret.ts`, `payloadAad` and `slotAad`): AES-256-GCM, `{ v: 1, alg: 'A256GCM', nonce, ciphertext }`,
+     a 12-byte nonce and a 48-byte wrapped key, and these associated data of the payload and of a slot:
 
      ```text
      dfx.swiss/encrypted-secret|v1|payload|<purpose>|<wallet account>|<secret id>
