@@ -15,9 +15,12 @@ export const LIVE_SESSION_SQL = `
 SELECT 1 FROM "wallet_session"
 WHERE "id" = $1 AND "wallet_account_id" = $2 AND "revoked_at" IS NULL AND "expires_at" > now()`;
 
-/** Ends one live session of one account, in database time; an expired or already ended one is left as it is. */
+/**
+ * Ends one live session of one account, in database time, and erases its reload secret; an expired or already ended
+ * one is left as it is.
+ */
 export const END_SESSION_SQL = `
-UPDATE "wallet_session" SET "revoked_at" = now()
+UPDATE "wallet_session" SET "revoked_at" = now(), "reload_secret" = NULL
 WHERE "id" = $1 AND "wallet_account_id" = $2 AND "revoked_at" IS NULL AND "expires_at" > now()`;
 
 @Injectable()

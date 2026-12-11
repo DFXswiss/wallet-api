@@ -233,6 +233,14 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/logout',
       session: 'signOut',
     },
+    {
+      route: 'POST /v1/wallet/session/reload-secret',
+      label: 'reload secret of the session',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/session/reload-secret',
+      session: true,
+    },
 
     {
       route: 'PUT /v1/wallet/addresses',

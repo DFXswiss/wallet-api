@@ -30,6 +30,7 @@ export const LocEnvironment: EnvironmentConfig = {
     lastPasskeyConfirmation: true, // revoke/finish refuses the last passkey without confirmLast (M-05), see above
     passwordWallet: false, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: false, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
+    sessionReloadSecret: false, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload
     ultra: false, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
     walletManagement: false, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets
   },

@@ -35,6 +35,7 @@ const EXPECTED = {
     lastPasskeyConfirmation: false,
     passwordWallet: false,
     portfolioHistory: false,
+    sessionReloadSecret: false,
     ultra: false,
     walletManagement: false,
   },
@@ -48,6 +49,7 @@ const EXPECTED = {
     lastPasskeyConfirmation: false,
     passwordWallet: false,
     portfolioHistory: false,
+    sessionReloadSecret: false,
     ultra: false,
     walletManagement: false,
   },
@@ -61,6 +63,7 @@ const EXPECTED = {
     lastPasskeyConfirmation: true,
     passwordWallet: true,
     portfolioHistory: true,
+    sessionReloadSecret: true,
     ultra: true,
     walletManagement: true,
   },
@@ -74,6 +77,7 @@ const EXPECTED = {
     lastPasskeyConfirmation: true,
     passwordWallet: false,
     portfolioHistory: false,
+    sessionReloadSecret: false,
     ultra: false,
     walletManagement: false,
   },
@@ -85,7 +89,7 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the eleven wallet features, in alphabetical order', () => {
+  it('knows exactly the twelve wallet features, in alphabetical order', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
       'businessReceipts',
@@ -96,6 +100,7 @@ describe('wallet feature configuration', () => {
       'lastPasskeyConfirmation',
       'passwordWallet',
       'portfolioHistory',
+      'sessionReloadSecret',
       'ultra',
       'walletManagement',
     ]);
@@ -108,6 +113,7 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('lastPasskeyConfirmation')).toBe(true);
     expect(isWalletFeature('passwordWallet')).toBe(true);
     expect(isWalletFeature('portfolioHistory')).toBe(true);
+    expect(isWalletFeature('sessionReloadSecret')).toBe(true);
     expect(isWalletFeature('ultra')).toBe(true);
     expect(isWalletFeature('walletManagement')).toBe(true);
     expect(isWalletFeature('__proto__')).toBe(false);
