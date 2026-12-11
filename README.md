@@ -197,7 +197,8 @@ switch, another value, or an unknown feature stops boot. While a feature is off,
 `WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
 else behaves as without the feature. `GET /v1/wallet/config` lists every feature with its switch under `features`. A
 feature is on in `dev` and off in `stg` and `prd` until it is released; `loc` follows Production (CONTRIBUTING.md,
-"Feature configuration", point 7), so the tests of a feature switch it on themselves. A feature that is a request field
+"Feature configuration", point 7), except `lastPasskeyConfirmation` (below), so the tests of a feature switch it on
+themselves. A feature that is a request field
 or value of a route that stays on refuses it while off as named below, with the same answer or, for a `passphrase` slot,
 with 400 `SlotKindNotSupported`.
 
