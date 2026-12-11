@@ -428,14 +428,14 @@ export class SpendTransaction {
 
   /**
    * Releases the account's earlier prepared payments of this blockchain that a new prepare of `addresses` replaces:
-   * those never submitted, still live, and spending an output of one of `addresses`. Each one's `expires_at` becomes the
-   * start of this transaction, as {@link releasePrepared} does, so its inputs are free for the selection of the same
-   * transaction ({@link spendableOutputs}), it no longer counts as live, and a later submit of it answers 410
-   * `PrepareExpired` (submit reads `live` under the same locks). A DFX Ultra payment (`multisig_descriptor_id`) is left
-   * as it is: it spends no address of a single-key prepare and its co-signers may still be signing it. Call it under the
-   * account's lock ({@link BitcoinSendStore.underSpendLock} with the account), in the transaction that stores the new
-   * prepare: when that prepare is refused, the transaction rolls back and the earlier ones stay as they were. Answers
-   * how many it released.
+   * those never submitted, still live, and spending an output of one of `addresses`, whichever coins the new prepare
+   * then selects. Each one's `expires_at` becomes the start of this transaction, as {@link releasePrepared} does, so
+   * its inputs are free for the selection of the same transaction ({@link spendableOutputs}), it no longer counts as
+   * live, and a later submit of it answers 410 `PrepareExpired` (submit reads `live` under the same locks). A DFX Ultra
+   * payment (`multisig_descriptor_id`) is left as it is: it spends no address of a single-key prepare and its
+   * co-signers may still be signing it. Call it under the account's lock ({@link BitcoinSendStore.underSpendLock} with
+   * the account), in the transaction that stores the new prepare: when that prepare is refused, the transaction rolls
+   * back and the earlier ones stay as they were. Answers how many it released.
    */
   async releaseReplacedPrepares(walletAccountId: string, addresses: readonly string[]): Promise<number> {
     // Counted in a SELECT: the driver answers an UPDATE with its rows and the affected count, not with the rows alone.

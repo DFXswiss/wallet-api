@@ -1111,9 +1111,12 @@ previous transactions of the selected inputs. A wallet with more outputs prepare
 included, and `uneconomicalUtxos` counts among them. A prepare or submit that does not get the lock within 5 seconds
 answers 503 `SpendLockBusy` with `Retry-After: 5` and stores nothing.
 
-A new prepare replaces the account's earlier prepared payments of the same coins: in its database transaction, before
-it reads the free outputs, it releases every unsubmitted, unexpired prepared payment of the wallet account on this
-blockchain that spends an output of one of `addresses`, as `POST prepare/:prepareId/cancel` would. So going back from
+A new prepare replaces the account's earlier prepared payments of the same addresses: in its database transaction,
+before it reads the free outputs, it releases every unsubmitted, unexpired prepared payment of the wallet account on
+this blockchain that spends an output of one of `addresses`, as `POST prepare/:prepareId/cancel` would. It does so
+whichever coins it then selects, also when the earlier payment holds other coins of those addresses: a wallet has at
+most one live single-key prepared payment per blockchain, and two payments prepared from it one after the other can
+no longer both be submitted. So going back from
 the review, changing the amount or the fee, or leaving the page never keeps the coins reserved for the next payment,
 whether or not the client released the earlier payment, and the selection is never refused with `InsufficientFunds`
 for coins only that account's own earlier prepare holds. A replaced payment is never sent: its submit answers 410
@@ -1284,8 +1287,8 @@ are free for the next prepare instead of staying reserved for the 10 minutes of 
 the 20 live prepares, and its submit answers 410 `PrepareExpired`. A repeat, or the release of an expired one, answers
 204 as well and does not move its expiry. It takes the locks of prepare and submit (the account's, then the
 blockchain's), so it never releases a payment while that payment is being queued, and it uses no prepare budget. Like
-prepare and submit it reads and writes only the database of this service. The next prepare of the same coins releases
-the payment as well (section `POST prepare`); this route frees them without one.
+prepare and submit it reads and writes only the database of this service. The next prepare from one of its input
+addresses releases the payment as well (section `POST prepare`); this route frees them without one.
 
 Errors:
 

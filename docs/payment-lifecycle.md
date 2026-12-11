@@ -21,8 +21,8 @@ prepare ──> prepared ──submit──> queued ──node takes it──> b
 - `prepared`: `POST prepare` stored the payment (`bitcoin_prepared_payment`) and reserved its inputs for 10 minutes.
 - `expired`: it was not submitted within 10 minutes, or a submit by its prepare id alone answered 409
   `PaymentNotSubmitted` and ended it (see "Lost answers"), or it was cancelled (`POST prepare/:prepareId/cancel`), or
-  a new prepare of the account spent its coins (a new prepare replaces the account's unsubmitted prepares of the same
-  addresses; README, `POST prepare`), or its imported seed was deleted. Its inputs are free again. A submit answers 410
+  a new prepare of the account from one of its input addresses replaced it (whichever coins that prepare selects;
+  README, `POST prepare`), or its imported seed was deleted. Its inputs are free again. A submit answers 410
   `PrepareExpired` for 24 hours, then the row is deleted and a submit answers 404 `PrepareNotFound`. Nothing was sent.
 - `queued`: `POST submit` stored the signed transaction in the outbox (`btc_outgoing_transaction`); the broadcaster of
   the sync service has not had it accepted by the node yet. This is the **unresolved** payment.

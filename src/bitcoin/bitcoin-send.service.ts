@@ -472,10 +472,11 @@ export class BitcoinSendService {
    * Releases a prepared payment the account will not submit (the user cancelled its review): its inputs are free for
    * the next prepare at once instead of after {@link PREPARE_TTL_MS}, it leaves the cap of live prepares, and a submit
    * of it answers 410 `PrepareExpired`. The next prepare of the same addresses releases it as well
-   * (`releaseReplacedPrepares`); this route frees the coins without a new prepare. Repeating it, or releasing an expired one, answers the same. 404
-   * `PrepareNotFound` when the account has no such prepared payment on this blockchain (also another account's), 409
-   * `PrepareAlreadySubmitted` once it was submitted: a submitted payment is never released. Under the locks prepare and
-   * submit take (account, then blockchain), so it cannot release a payment while it is being queued.
+   * (`releaseReplacedPrepares`); this route frees the coins without a new prepare. Repeating it, or releasing an
+   * expired one, answers the same. 404 `PrepareNotFound` when the account has no such prepared payment on this
+   * blockchain (also another account's), 409 `PrepareAlreadySubmitted` once it was submitted: a submitted payment is
+   * never released. Under the locks prepare and submit take (account, then blockchain), so it cannot release a payment
+   * while it is being queued.
    */
   async cancel(walletAccountId: string, blockchain: string, prepareId: string): Promise<void> {
     chainNetwork(this.environment, blockchain);
