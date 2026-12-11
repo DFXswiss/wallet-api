@@ -1,6 +1,8 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
+import type { CancellationState } from './bitcoin-cancel';
+import { BitcoinPreparedInputDto, BitcoinPreparedOutputDto } from './bitcoin-prepare.dto';
 
 // The decorators check only JSON type and presence (400 `BadRequest`). Format and size are checked by BitcoinService,
 // which answers the documented codes (`PrepareNotFound`, `SubmitPayloadInvalid`, `TransactionInvalid`, ...).
@@ -24,7 +26,7 @@ export class BitcoinSubmitRequestDto {
   psbt?: string;
 }
 
-export type BitcoinOutgoingStatus = 'queued' | 'broadcast' | 'rejected' | 'failed' | 'confirmed';
+export type BitcoinOutgoingStatus = 'queued' | 'broadcast' | 'rejected' | 'failed' | 'confirmed' | 'replaced';
 
 export const OUTGOING_STATUSES: readonly BitcoinOutgoingStatus[] = [
   'queued',
@@ -32,7 +34,35 @@ export const OUTGOING_STATUSES: readonly BitcoinOutgoingStatus[] = [
   'rejected',
   'failed',
   'confirmed',
+  'replaced',
 ];
+
+export const CANCELLATION_STATES: readonly CancellationState[] = ['pending', 'cancelled', 'confirmedFirst', 'failed'];
+
+/** The newest cancelling replacement of a payment (README.md, "Cancel a payment"). */
+export class BitcoinCancellationDto {
+  @ApiProperty({ description: 'Txid of the replacement.' })
+  txid: string;
+
+  @ApiProperty({
+    enum: CANCELLATION_STATES,
+    description:
+      '`pending`: the replacement is being sent or waits for a block; `cancelled`: the replacement is in a block, the ' +
+      'payment never will be, and the refund is back in the wallet; `confirmedFirst`: the payment reached a block ' +
+      'before the replacement, so it was not cancelled; `failed`: the node refused the replacement (or it could not ' +
+      'be sent for 24 hours) while the payment is still unconfirmed, and the payment may be cancelled again.',
+  })
+  state: CancellationState;
+
+  @ApiProperty({ description: 'Sats; the fee of the replacement.' })
+  fee: number;
+
+  @ApiProperty({ description: 'Sats the replacement pays back to the wallet.' })
+  refund: number;
+
+  @ApiProperty({ type: String, nullable: true, description: 'The node’s reason, for `failed` only.' })
+  reason: string | null;
+}
 
 export class BitcoinSubmitResponseDto {
   @ApiProperty()
@@ -71,8 +101,9 @@ export class BitcoinOutgoingDto {
     description:
       '`queued`: waiting for the broadcast; `broadcast`: accepted by the node, not in a block yet; `confirmed`: in a ' +
       'block; `rejected`: refused by the node (for example, its inputs were spent elsewhere); `failed`: could not be ' +
-      'sent for 24 hours. Until the chain view shows a `queued` or `broadcast` transaction, show it as pending: its ' +
-      'inputs are reserved and prepare does not spend them again.',
+      'sent for 24 hours; `replaced`: a cancelling replacement of it is in a block, so it never will be. Until the ' +
+      'chain view shows a `queued` or `broadcast` transaction, show it as pending: its inputs are reserved and ' +
+      'prepare does not spend them again.',
   })
   status: BitcoinOutgoingStatus;
 
@@ -102,4 +133,76 @@ export class BitcoinOutgoingDto {
 
   @ApiProperty({ type: String, nullable: true, description: 'The node’s reason, for `rejected` and `failed` only.' })
   reason: string | null;
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description: 'Set on a replacement: the txid of the payment it cancels. Its `destination` is the wallet’s own.',
+  })
+  replacesTxid: string | null;
+
+  @ApiProperty({
+    description:
+      'True when `POST outgoing/:txid/cancel` would prepare a cancellation of this payment now (feature ' +
+      '`bitcoinCancel` on, the node accepted it, no block holds it, no replacement is pending, no other payment ' +
+      'spends its change). Always false while the feature is off.',
+  })
+  cancellable: boolean;
+
+  @ApiProperty({ type: BitcoinCancellationDto, nullable: true, description: 'Its newest cancelling replacement.' })
+  cancellation: BitcoinCancellationDto | null;
+}
+
+/** `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel`: the prepared replacement; sign it, then submit it. */
+export class BitcoinCancelPrepareResponseDto {
+  @ApiProperty({ description: 'Pass to submit with the signed replacement.' })
+  prepareId: string;
+
+  @ApiProperty()
+  expiresAt: string;
+
+  @ApiProperty()
+  blockchain: string;
+
+  @ApiProperty({ description: 'The payment it cancels.' })
+  replacesTxid: string;
+
+  @ApiProperty({
+    description:
+      'Unsigned BIP-174 PSBT, base64: every input of the payment (witnessUtxo and nonWitnessUtxo), one output.',
+  })
+  psbt: string;
+
+  @ApiProperty({ description: 'Txid the signed replacement will have.' })
+  txid: string;
+
+  @ApiProperty({ description: 'The own address of the wallet that gets the refund.' })
+  refundAddress: string;
+
+  @ApiProperty({ description: 'Sats back to the wallet.' })
+  refund: number;
+
+  @ApiProperty({ description: 'Sats; the fee of the replacement.' })
+  fee: number;
+
+  @ApiProperty({ description: 'sat/vB, rounded up from fee and vsize.' })
+  feeRate: number;
+
+  @ApiProperty({ description: 'Upper bound of the virtual size of the signed replacement.' })
+  vsize: number;
+
+  @ApiProperty({ description: 'Sats; the fee of the payment it cancels.' })
+  originalFee: number;
+
+  @ApiProperty({ description: 'Sats; what the payment it cancels pays to its destination.' })
+  originalAmount: number;
+
+  @ApiProperty({ description: 'Sats; the sum of the inputs.' })
+  totalInput: number;
+
+  @ApiProperty({ type: [BitcoinPreparedInputDto] })
+  inputs: BitcoinPreparedInputDto[];
+
+  @ApiProperty({ type: [BitcoinPreparedOutputDto], description: 'The one output, to `refundAddress`.' })
+  outputs: BitcoinPreparedOutputDto[];
 }

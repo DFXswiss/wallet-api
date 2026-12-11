@@ -1065,6 +1065,9 @@ describe('outgoing transactions in the account view', () => {
       blockHeight: null,
       attempts: 0,
       reason: null,
+      replacesTxid: null,
+      cancellable: false,
+      cancellation: null,
     });
     const confirmed = row({
       status: 'confirmed',

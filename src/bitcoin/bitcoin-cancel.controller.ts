@@ -1,0 +1,52 @@
+import { Controller, HttpCode, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { ApiBearerAuth, ApiCreatedResponse, ApiParam, ApiTags } from '@nestjs/swagger';
+import { Response } from 'express';
+import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
+import { BitcoinFamilyGuard } from './bitcoin-family.guard';
+import { BlockchainParam, retryLater } from './bitcoin-send.controller';
+import { BitcoinSendService } from './bitcoin-send.service';
+import { BitcoinCancelPrepareResponseDto } from './bitcoin-submit.dto';
+import { PrepareLimiter } from './prepare-limiter';
+
+// Cancelling a sent payment (feature `bitcoinCancel`, README.md "Cancel a payment"). Guard order: BitcoinFamilyGuard
+// (403 WalletFamilyDisabled), WalletFeatureGuard (403 WalletFeatureDisabled while the feature is off, before the
+// session check and any database access), SessionGuard, then the prepare budget and the service.
+@ApiTags('bitcoin')
+@ApiBearerAuth()
+@RequireWalletFeature('bitcoinCancel')
+@UseGuards(BitcoinFamilyGuard, WalletFeatureGuard, SessionGuard)
+@Controller('wallet/bitcoin/:blockchain/outgoing')
+export class BitcoinCancelController {
+  constructor(
+    private readonly send: BitcoinSendService,
+    private readonly prepares: PrepareLimiter,
+  ) {}
+
+  @Post(':txid/cancel')
+  @HttpCode(201)
+  @BlockchainParam()
+  @ApiParam({ name: 'txid', description: 'The txid of an unconfirmed payment of this account (`outgoing`).' })
+  @ApiCreatedResponse({
+    type: BitcoinCancelPrepareResponseDto,
+    description:
+      'The prepared replacement; sign it and pass it to `submit` with its `prepareId`. 404 `PaymentNotFound`; 409 ' +
+      '`PaymentConfirmed`, `PaymentNotBroadcast`, `PaymentNotCancellable`, `CancelPending`, `PaymentHasDescendants`, ' +
+      '`PaymentUnresolved`; 422 `CancelNotAffordable`; 429 `PrepareRateLimited`; 503 `ChainSyncStale`, ' +
+      '`FeeEstimatesStale`, `SpendLockBusy`.',
+  })
+  async cancel(
+    @Req() request: AuthenticatedRequest,
+    @Param('blockchain') blockchain: string,
+    @Param('txid') txid: string,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<BitcoinCancelPrepareResponseDto> {
+    // A cancellation is a prepare: it uses the same budget, after the guards and before any service check.
+    this.prepares.take(request.walletAccountId as string);
+    try {
+      return await this.send.prepareCancel(request.walletAccountId, blockchain, txid);
+    } catch (error) {
+      retryLater(response, error);
+    }
+  }
+}

@@ -18,7 +18,8 @@ export const BITCOIN_SPEND_ADVISORY_LOCK = 481201006;
 /** The channel the broadcaster of the sync service listens on; the payload is the blockchain. */
 export const OUTGOING_CHANNEL = 'btc_outgoing';
 
-export type OutgoingStatus = 'queued' | 'broadcast' | 'rejected' | 'failed' | 'confirmed';
+/** `replaced`: a cancelling replacement of the payment is in a block (feature `bitcoinCancel`). */
+export type OutgoingStatus = 'queued' | 'broadcast' | 'rejected' | 'failed' | 'confirmed' | 'replaced';
 
 /** The chain tip the sync service keeps, with its age by the database clock. */
 export type ChainTip = { height: number; nodeHeight: number | null; ageMs: number };
@@ -65,6 +66,8 @@ export type NewPrepared = {
   fee: number;
   feeRate: number;
   ttlMs: number;
+  /** The txid of the account's payment this prepared replacement cancels; absent for an ordinary payment. */
+  replacesTxid?: string;
 };
 
 export type PreparedRecord = { id: string; expiresAt: Date };
@@ -94,6 +97,31 @@ export type OutgoingRow = {
   broadcastAt: Date | null;
   confirmedAt: Date | null;
   blockHeight: number | null;
+  /** The payment this row cancels (a replacement), or null. Absent when the query does not read it (DFX Ultra). */
+  replacesTxid?: string | null;
+  /** The newest cancelling replacement of this payment: its txid, status, fee, refund, and node reason, or nulls. */
+  cancelTxid?: string | null;
+  cancelStatus?: OutgoingStatus | null;
+  cancelFee?: string | null;
+  cancelAmount?: string | null;
+  cancelError?: string | null;
+  /** Another queued or broadcast payment of the blockchain spends an output of this one. */
+  hasDescendant?: boolean;
+};
+
+/** A payment of the account read for its cancellation, locked. */
+export type CancelCandidate = {
+  txid: string;
+  status: OutgoingStatus;
+  rawHex: string;
+  inputs: BitcoinPreparedInput[];
+  amount: string;
+  fee: string;
+  replacesTxid: string | null;
+  cancelStatus: OutgoingStatus | null;
+  hasDescendant: boolean;
+  /** The change address of its prepared payment, when it had change. */
+  changeAddress: string | null;
 };
 
 /**
@@ -115,9 +143,29 @@ export const spendWallet = (blockchain: string, account: string, address: string
      AND sw_f."wallet_account_id" = ${account}::uuid AND sw_a."kind" = 'private-key'),
   '')`;
 
-const OUTGOING_COLUMNS = `"txid", "prepare_id" AS "prepareId", "status", "attempts", "last_error" AS "lastError",
-  "amount", "fee", "destination", "created_at" AS "createdAt", "broadcast_at" AS "broadcastAt",
-  "confirmed_at" AS "confirmedAt", "block_height" AS "blockHeight"`;
+/**
+ * SQL: whether another queued or broadcast payment of the blockchain spends an output of the outbox row `alias`
+ * (a replacement of it would evict that payment too).
+ */
+const hasDescendantSql = (alias: string) => `EXISTS (
+  SELECT 1 FROM "btc_outgoing_transaction" d, jsonb_array_elements(d."inputs") di
+  WHERE d."blockchain" = ${alias}."blockchain" AND d."status" IN ('queued', 'broadcast')
+    AND di->>'txid' = ${alias}."txid")`;
+
+/** SQL: the newest cancelling replacement (`c`) of the outbox row `o`, of the same account. */
+const NEWEST_CANCEL_JOIN = `LEFT JOIN LATERAL (
+  SELECT r."txid", r."status", r."fee", r."amount", r."last_error" FROM "btc_outgoing_transaction" r
+  WHERE r."blockchain" = o."blockchain" AND r."replaces_txid" = o."txid" AND r."wallet_account_id" = o."wallet_account_id"
+  ORDER BY r."created_at" DESC, r."id" DESC LIMIT 1) c ON true`;
+
+/** The outbox (`o`) with the newest cancelling replacement of each row (`c`). */
+const OUTGOING_FROM = `"btc_outgoing_transaction" o ${NEWEST_CANCEL_JOIN}`;
+
+const OUTGOING_COLUMNS = `o."txid", o."prepare_id" AS "prepareId", o."status", o."attempts", o."last_error" AS "lastError",
+  o."amount", o."fee", o."destination", o."created_at" AS "createdAt", o."broadcast_at" AS "broadcastAt",
+  o."confirmed_at" AS "confirmedAt", o."block_height" AS "blockHeight", o."replaces_txid" AS "replacesTxid",
+  c."txid" AS "cancelTxid", c."status" AS "cancelStatus", c."fee" AS "cancelFee", c."amount" AS "cancelAmount",
+  c."last_error" AS "cancelError", ${hasDescendantSql('o')} AS "hasDescendant"`;
 
 // `live` at the moment of the read (`clock_timestamp()`), not at the start of the transaction (`now()`): a submit that
 // waited for its locks must not queue a payment that expired meanwhile (a delete of its import may have run then), and
@@ -153,9 +201,9 @@ async function oldestQueued(
   blockchain: string,
 ): Promise<OutgoingRow | undefined> {
   const [row] = await runner.query(
-    `SELECT ${OUTGOING_COLUMNS} FROM "btc_outgoing_transaction"
-     WHERE "wallet_account_id" = $1 AND "blockchain" = $2 AND "status" = 'queued'
-     ORDER BY "created_at", "id" LIMIT 1`,
+    `SELECT ${OUTGOING_COLUMNS} FROM ${OUTGOING_FROM}
+     WHERE o."wallet_account_id" = $1 AND o."blockchain" = $2 AND o."status" = 'queued'
+     ORDER BY o."created_at", o."id" LIMIT 1`,
     [walletAccountId, blockchain],
   );
   return row;
@@ -324,9 +372,9 @@ export class SpendTransaction {
          SELECT DISTINCT ${spendWallet('$2', '$1', `"input"->>'address'`)} AS "id"
          FROM jsonb_array_elements($5::jsonb) AS "input")
        INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
-         "amount", "fee", "fee_rate", "expires_at", "encrypted_secret_id")
+         "amount", "fee", "fee_rate", "expires_at", "encrypted_secret_id", "replaces_txid")
        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(secs => $10::double precision / 1000),
-         (SELECT NULLIF("id", '')::uuid FROM "wallets" LIMIT 1)
+         (SELECT NULLIF("id", '')::uuid FROM "wallets" LIMIT 1), $11
        WHERE (SELECT count(*) FROM "wallets") <= 1
        RETURNING "id", "expires_at" AS "expiresAt"`,
       [
@@ -340,6 +388,7 @@ export class SpendTransaction {
         payment.fee,
         payment.feeRate,
         payment.ttlMs,
+        payment.replacesTxid ?? null,
       ],
     );
     if (!row) {
@@ -394,6 +443,28 @@ export class SpendTransaction {
     return row.count > 0;
   }
 
+  /**
+   * The account's payment of a single-key wallet with this txid, read for its cancellation under the spend lock, with
+   * its signed transaction, its newest cancelling replacement, whether another payment spends its outputs, and the
+   * change address of its prepared payment. Undefined when the account has no such payment. The row is not locked
+   * (wallet-api may not update the outbox): every queue of the blockchain holds the spend lock, so no replacement or
+   * payment is queued meanwhile; the sync service may confirm the payment meanwhile, which is the race a replacement
+   * always runs (the node refuses it, and the account shows `confirmedFirst`).
+   */
+  async lockOutgoing(txid: string, walletAccountId: string): Promise<CancelCandidate | undefined> {
+    const [row] = await this.runner.query(
+      `SELECT o."txid", o."status", o."raw_hex" AS "rawHex", o."inputs", o."amount", o."fee", o."replaces_txid" AS "replacesTxid",
+         c."status" AS "cancelStatus", ${hasDescendantSql('o')} AS "hasDescendant",
+         (SELECT po->>'address' FROM "bitcoin_prepared_payment" p, jsonb_array_elements(p."outputs") po
+          WHERE p."id" = o."prepare_id" AND po->>'kind' = 'change' LIMIT 1) AS "changeAddress"
+       FROM ${OUTGOING_FROM}
+       WHERE o."blockchain" = $1 AND o."txid" = $2 AND o."wallet_account_id" = $3
+         AND o."multisig_descriptor_id" IS NULL`,
+      [this.blockchain, txid, walletAccountId],
+    );
+    return row;
+  }
+
   /** The account's prepared payment, locked for the submit. */
   async lockPrepared(id: string, walletAccountId: string): Promise<PreparedRow | undefined> {
     const [row] = await this.runner.query(
@@ -436,10 +507,11 @@ export class SpendTransaction {
     // is deleted later.
     const inserted = await this.runner.query(
       `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "prepare_id", "wallet_account_id", "raw_hex",
-         "inputs", "amount", "fee", "destination", "encrypted_secret_id", "multisig_descriptor_id")
+         "inputs", "amount", "fee", "destination", "encrypted_secret_id", "multisig_descriptor_id", "replaces_txid")
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
          (SELECT "encrypted_secret_id" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
-         (SELECT "multisig_descriptor_id" FROM "bitcoin_prepared_payment" WHERE "id" = $3))
+         (SELECT "multisig_descriptor_id" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
+         (SELECT "replaces_txid" FROM "bitcoin_prepared_payment" WHERE "id" = $3))
        ON CONFLICT DO NOTHING RETURNING "id"`,
       [
         outgoing.blockchain,
@@ -608,8 +680,8 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     walletAccountId: string,
   ): Promise<OutgoingRow | undefined> {
     const [row] = await this.dataSource.query(
-      `SELECT ${OUTGOING_COLUMNS} FROM "btc_outgoing_transaction"
-       WHERE "blockchain" = $1 AND "prepare_id" = $2 AND "wallet_account_id" = $3`,
+      `SELECT ${OUTGOING_COLUMNS} FROM ${OUTGOING_FROM}
+       WHERE o."blockchain" = $1 AND o."prepare_id" = $2 AND o."wallet_account_id" = $3`,
       [blockchain, prepareId, walletAccountId],
     );
     return row;
@@ -638,12 +710,12 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     runner: Runner = this.dataSource,
   ): Promise<OutgoingRow[]> {
     return runner.query(
-      `SELECT ${OUTGOING_COLUMNS} FROM "btc_outgoing_transaction"
-       WHERE "wallet_account_id" = $1 AND "blockchain" = $2
-         AND ("status" IN ('queued', 'broadcast')
-              OR "updated_at" > now() - make_interval(secs => $3::double precision / 1000))
-         AND "encrypted_secret_id" IS NOT DISTINCT FROM $5::uuid AND "multisig_descriptor_id" IS NULL
-       ORDER BY "created_at" DESC, "txid" LIMIT $4`,
+      `SELECT ${OUTGOING_COLUMNS} FROM ${OUTGOING_FROM}
+       WHERE o."wallet_account_id" = $1 AND o."blockchain" = $2
+         AND (o."status" IN ('queued', 'broadcast')
+              OR o."updated_at" > now() - make_interval(secs => $3::double precision / 1000))
+         AND o."encrypted_secret_id" IS NOT DISTINCT FROM $5::uuid AND o."multisig_descriptor_id" IS NULL
+       ORDER BY o."created_at" DESC, o."txid" LIMIT $4`,
       [walletAccountId, blockchain, recentMs, limit, importId],
     );
   }

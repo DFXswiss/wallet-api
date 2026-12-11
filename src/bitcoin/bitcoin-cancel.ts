@@ -1,0 +1,126 @@
+import { walletError } from '../common/wallet-error';
+import { DUST_THRESHOLD } from './bitcoin-network';
+import { P2WPKH_SCRIPT_LENGTH, estimateVsize } from './coin-selection';
+
+/**
+ * Cancelling an unconfirmed outgoing payment of the account (feature `bitcoinCancel`, README.md "Cancel a payment"):
+ * a replacement (BIP 125, and full-RBF of Bitcoin Core 28 and later) that spends every input of the payment and pays
+ * everything but the fee back to an own address of the wallet. Once it is in a block, the payment can never be.
+ *
+ * The rules of Bitcoin Core that a replacement must meet (doc/policy/mempool-replacements.md):
+ * - its fee rate is higher than the fee rate of the payment it replaces;
+ * - its absolute fee is at least the payment's fee (and the fees of every transaction it evicts with it);
+ * - the extra fee pays for its own size at the incremental relay fee rate.
+ * Bitcoin Core 31 (dfxnode) relays at 0.1 sat/vB increments; {@link INCREMENTAL_RELAY_SAT_PER_VB} is the default of the
+ * versions before 29, so the replacement also passes a node that still uses it.
+ */
+
+/** sat/vB the replacement adds per vbyte of its own size on top of the payment's fee. */
+export const INCREMENTAL_RELAY_SAT_PER_VB = 1;
+
+/** The state of the newest cancelling replacement of a payment, as the account sees it. */
+export type CancellationState = 'pending' | 'cancelled' | 'confirmedFirst' | 'failed';
+
+/** The outbox status of a payment or of its replacement. */
+export type CancelOutgoingStatus = 'queued' | 'broadcast' | 'rejected' | 'failed' | 'confirmed' | 'replaced';
+
+/** The vsize of a serialized transaction: its weight (stripped size × 3 + full size) over 4, rounded up. */
+export function vsizeOf(fullBytes: number, strippedBytes: number): number {
+  return Math.ceil((strippedBytes * 3 + fullBytes) / 4);
+}
+
+/** What the fee of a replacement is computed from. */
+export type ReplacementFeeInput = {
+  /** Number of inputs of the payment, all P2WPKH; the replacement spends all of them. */
+  inputCount: number;
+  totalInput: number;
+  /** The fee and the vsize of the signed payment that is replaced. */
+  originalFee: number;
+  originalVsize: number;
+  /** The current `fast` rate of the fee estimates, sat/vB. */
+  marketRate: number;
+};
+
+export type ReplacementFee = {
+  fee: number;
+  /** Upper bound of the replacement's vsize (72-byte signatures). */
+  vsize: number;
+  /** Whole sat/vB, rounded up from fee over vsize. */
+  feeRate: number;
+  /** What reaches the own address. */
+  refund: number;
+};
+
+/**
+ * The fee of a replacement with one P2WPKH output: the highest of the market rate for its size, the payment's fee
+ * plus {@link INCREMENTAL_RELAY_SAT_PER_VB} for its size, and one sat above the payment's fee rate for its size. The
+ * vsize is an upper bound, so the real fee rate is at least the one this fee pays for it. 422 `CancelNotAffordable`
+ * when the refund would be below the dust limit of a P2WPKH output.
+ */
+export function replacementFee(input: ReplacementFeeInput): ReplacementFee {
+  const vsize = estimateVsize(input.inputCount, [P2WPKH_SCRIPT_LENGTH]);
+  const fee = Math.max(
+    Math.ceil(input.marketRate * vsize),
+    input.originalFee + Math.ceil(INCREMENTAL_RELAY_SAT_PER_VB * vsize),
+    Math.floor((input.originalFee * vsize) / input.originalVsize) + 1,
+  );
+  const refund = input.totalInput - fee;
+  if (refund < DUST_THRESHOLD.wpkh) {
+    throw walletError(422, 'CancelNotAffordable');
+  }
+  return { fee, vsize, feeRate: Math.ceil(fee / vsize), refund };
+}
+
+/** What the outbox knows about a payment and its newest cancelling replacement. */
+export type CancelFacts = {
+  status: CancelOutgoingStatus;
+  replacesTxid: string | null;
+  cancelStatus: CancelOutgoingStatus | null;
+  /** Another queued or broadcast payment spends an output of this one. */
+  hasDescendant: boolean;
+};
+
+/** The state of the newest replacement of a payment, or null when it has none. */
+export function cancellationState(facts: CancelFacts): CancellationState | null {
+  if (facts.cancelStatus === null) {
+    return null;
+  }
+  if (facts.status === 'replaced' || facts.cancelStatus === 'confirmed') {
+    return 'cancelled';
+  }
+  if (facts.status === 'confirmed') {
+    return 'confirmedFirst';
+  }
+  if (facts.cancelStatus === 'queued' || facts.cancelStatus === 'broadcast') {
+    return 'pending';
+  }
+  return 'failed';
+}
+
+/**
+ * Why the payment cannot be cancelled now, as the error the route answers, or null when it can: only a payment the
+ * node accepted and no block holds (`broadcast`), that cancels nothing itself, whose outputs no other payment of the
+ * account spends, and without a replacement that is pending or in a block. A failed replacement may be tried again.
+ */
+export function cancelRefusal(facts: CancelFacts) {
+  if (facts.replacesTxid !== null) {
+    return walletError(409, 'PaymentNotCancellable');
+  }
+  if (facts.status === 'confirmed') {
+    return walletError(409, 'PaymentConfirmed');
+  }
+  if (facts.status === 'queued') {
+    return walletError(409, 'PaymentNotBroadcast');
+  }
+  if (facts.status !== 'broadcast') {
+    return walletError(409, 'PaymentNotCancellable');
+  }
+  const state = cancellationState(facts);
+  if (state === 'pending' || state === 'cancelled') {
+    return walletError(409, 'CancelPending');
+  }
+  if (facts.hasDescendant) {
+    return walletError(409, 'PaymentHasDescendants');
+  }
+  return null;
+}

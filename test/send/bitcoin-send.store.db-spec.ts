@@ -814,6 +814,130 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     expect(await store.outgoingOfAccount(ACCOUNT, REGTEST, 7 * 24 * 3_600_000, 1, null)).toHaveLength(1);
   });
 
+  it('reads a payment for its cancellation, with its newest replacement, and stores the replacement’s link', async () => {
+    const insert = (byte: string, columns: Record<string, unknown>, account = ACCOUNT) => {
+      const names = Object.keys(columns);
+      return owner.query(
+        `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+           "fee", "destination"${names.map((name) => `, "${name}"`).join('')})
+         VALUES ($1, $2, $3, 'ab', $4, 40000, 282, 'x'${names.map((_, index) => `, $${index + 5}`).join('')})`,
+        [
+          REGTEST,
+          txid(byte),
+          account,
+          JSON.stringify([{ txid: txid('0'), vout: 0, value: 1_000, address: ADDRESS }]),
+          ...Object.values(columns),
+        ],
+      );
+    };
+    const [prepared] = await owner.query(
+      `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+         "amount", "fee", "fee_rate", "expires_at")
+       VALUES ($1, $2, $3, 'p', '[]', $4, 40000, 282, 2, now()) RETURNING "id"`,
+      [
+        ACCOUNT,
+        REGTEST,
+        txid('a'),
+        JSON.stringify([
+          { address: 'bcrt1qdestination', value: 40_000, kind: 'destination' },
+          { address: 'bcrt1qchange', value: 59_718, kind: 'change' },
+        ]),
+      ],
+    );
+    await insert('a', { status: 'broadcast', prepare_id: prepared.id });
+    await insert('1', {
+      status: 'rejected',
+      replaces_txid: txid('a'),
+      last_error: 'insufficient fee',
+      created_at: new Date(Date.now() - 60_000),
+    });
+    await insert('2', { status: 'broadcast', replaces_txid: txid('a') });
+    await insert('b', { status: 'broadcast' }); // its change spent by a queued payment
+    await owner.query(
+      `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+         "fee", "destination") VALUES ($1, $2, $3, 'ab', $4, 1, 1, 'x')`,
+      [REGTEST, txid('c'), ACCOUNT, JSON.stringify([{ txid: txid('b'), vout: 1, value: 1, address: ADDRESS }])],
+    );
+    await insert('d', { status: 'broadcast', multisig_descriptor_id: OTHER }); // a DFX Ultra payment
+
+    const read = (byte: string, account = ACCOUNT) =>
+      store.underSpendLock(REGTEST, account, (tx) => tx.lockOutgoing(txid(byte), account));
+    expect(await read('a')).toEqual({
+      txid: txid('a'),
+      status: 'broadcast',
+      rawHex: 'ab',
+      inputs: [{ txid: txid('0'), vout: 0, value: 1_000, address: ADDRESS }],
+      amount: '40000',
+      fee: '282',
+      replacesTxid: null,
+      cancelStatus: 'broadcast',
+      hasDescendant: false,
+      changeAddress: 'bcrt1qchange',
+    });
+    expect(await read('b')).toMatchObject({ hasDescendant: true, cancelStatus: null, changeAddress: null });
+    expect(await read('2')).toMatchObject({ replacesTxid: txid('a') });
+    expect(await read('a', OTHER)).toBeUndefined();
+    expect(await read('d')).toBeUndefined();
+
+    const rows = await store.outgoingOfAccount(ACCOUNT, REGTEST, 7 * 24 * 3_600_000, 50, null);
+    expect(rows.find((row) => row.txid === txid('a'))).toMatchObject({
+      replacesTxid: null,
+      cancelTxid: txid('2'),
+      cancelStatus: 'broadcast',
+      cancelFee: '282',
+      cancelAmount: '40000',
+      cancelError: null,
+      hasDescendant: false,
+    });
+    expect(rows.find((row) => row.txid === txid('b'))).toMatchObject({ cancelTxid: null, hasDescendant: true });
+
+    // A prepared replacement keeps its link, and queuing it copies the link into the outbox.
+    await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+      const record = await tx.insertPrepared({
+        walletAccountId: ACCOUNT,
+        blockchain: REGTEST,
+        txid: txid('e'),
+        psbt: 'p',
+        inputs: [{ txid: txid('0'), vout: 0, value: 1_000, address: ADDRESS }],
+        outputs: [{ address: ADDRESS, value: 600, kind: 'destination' }],
+        amount: 600,
+        fee: 400,
+        feeRate: 4,
+        ttlMs: 60_000,
+        replacesTxid: txid('a'),
+      });
+      await tx.queue(outgoing({ txid: txid('e'), prepareId: record.id, amount: 600, fee: 400 }));
+    });
+    expect(
+      await owner.query(`SELECT "replaces_txid" FROM "bitcoin_prepared_payment" WHERE "txid" = $1`, [txid('e')]),
+    ).toEqual([{ replaces_txid: txid('a') }]);
+    expect(
+      await owner.query(`SELECT "replaces_txid" FROM "btc_outgoing_transaction" WHERE "txid" = $1`, [txid('e')]),
+    ).toEqual([{ replaces_txid: txid('a') }]);
+  });
+
+  it('refuses a replaces_txid that is no txid and lets the status be replaced', async () => {
+    await expect(
+      owner.query(
+        `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+           "fee", "destination", "replaces_txid") VALUES ($1, $2, $3, 'ab', '[]', 1, 1, 'x', 'nope')`,
+        [REGTEST, txid('a'), ACCOUNT],
+      ),
+    ).rejects.toThrow(/CHK_btc_outgoing_transaction_replaces_txid/);
+    await owner.query(
+      `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+         "fee", "destination", "status") VALUES ($1, $2, $3, 'ab', '[]', 1, 1, 'x', 'replaced')`,
+      [REGTEST, txid('b'), ACCOUNT],
+    );
+    await expect(
+      owner.query(
+        `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+           "fee", "destination", "status") VALUES ($1, $2, $3, 'ab', '[]', 1, 1, 'x', 'gone')`,
+        [REGTEST, txid('c'), ACCOUNT],
+      ),
+    ).rejects.toThrow(/btc_outgoing_transaction_status_check/);
+  });
+
   it('serializes the spend work of a blockchain', async () => {
     const order: string[] = [];
     let release: () => void = () => undefined;

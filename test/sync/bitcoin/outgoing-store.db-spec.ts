@@ -69,6 +69,63 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
   const row = async (byte: string) =>
     (await source.query(`SELECT * FROM "btc_outgoing_transaction" WHERE "txid" = $1`, [txid(byte)]))[0];
 
+  it('marks a payment replaced once its cancelling replacement is in a block, and back after a reorg', async () => {
+    await outgoing('a', { status: 'broadcast' }); // replaced by '1', in a block
+    await outgoing('1', { replaces_txid: txid('a') });
+    await outgoing('b', { status: 'broadcast' }); // its replacement '2' only in the mempool
+    await outgoing('2', { replaces_txid: txid('b') });
+    await outgoing('c', { status: 'replaced' }); // its replacement '3' left the block
+    await outgoing('3', { status: 'confirmed', block_height: 101, replaces_txid: txid('c') });
+    await outgoing('d', { status: 'broadcast' }); // in a block itself before its replacement '4'
+    await outgoing('4', { status: 'rejected', replaces_txid: txid('d') });
+    await chain('a', 'dropped', null);
+    await chain('1', 'confirmed', 102);
+    await chain('b', 'dropped', null);
+    await chain('2', 'mempool', null);
+    await chain('c', 'mempool', null); // a stale view of the payment does not take `replaced` away
+    await chain('3', 'dropped', null);
+    await chain('d', 'confirmed', 102);
+
+    await expect(store.followChain(600_000)).resolves.toEqual({
+      confirmed: [txid('1'), txid('d')],
+      seen: [txid('2')],
+      unconfirmed: [txid('3')],
+      // Seen dropped since their last attempt; sendNext leaves them alone while their replacement is out (below).
+      dropped: [txid('a'), txid('b')],
+      replaced: [txid('a')],
+      unreplaced: [txid('c')],
+    });
+    expect(await row('a')).toMatchObject({ status: 'replaced', last_error: null });
+    expect(await row('b')).toMatchObject({ status: 'broadcast' });
+    expect(await row('c')).toMatchObject({ status: 'broadcast' });
+    expect((await row('c')).next_attempt_at.getTime()).toBeLessThanOrEqual(Date.now());
+    expect(await row('d')).toMatchObject({ status: 'confirmed' });
+    // A second run changes nothing: `replaced` stays while the replacement is in a block.
+    await expect(store.followChain(600_000)).resolves.toMatchObject({ replaced: [], unreplaced: [] });
+  });
+
+  it('does not send a payment again while its replacement is in the mempool or in a block', async () => {
+    const sent: string[] = [];
+    const send = async (due: { txid: string }): Promise<BroadcastOutcome> => {
+      sent.push(due.txid);
+      return { kind: 'broadcast', nextAttemptMs: 600_000 };
+    };
+    await outgoing('a', { status: 'broadcast' });
+    await outgoing('1', {
+      status: 'broadcast',
+      next_attempt_at: new Date(Date.now() + 3_600_000),
+      replaces_txid: txid('a'),
+    });
+    await outgoing('b', { status: 'broadcast' });
+    await outgoing('2', { status: 'confirmed', replaces_txid: txid('b') });
+    await outgoing('c', { status: 'broadcast' }); // its replacement failed: sent again
+    await outgoing('3', { status: 'rejected', replaces_txid: txid('c') });
+    while (await store.sendNext(send)) {
+      // all due rows
+    }
+    expect(sent).toEqual([txid('c')]);
+  });
+
   it('uses the channel wallet-api notifies', () => {
     expect(OUTGOING_CHANNEL).toBe(API_OUTGOING_CHANNEL);
   });
@@ -104,6 +161,8 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
       seen: [txid('c'), txid('d')],
       unconfirmed: [txid('e')],
       dropped: [txid('1')],
+      replaced: [],
+      unreplaced: [],
     });
     expect(await row('a')).toMatchObject({ status: 'confirmed', block_height: 102, last_error: null });
     expect((await row('a')).confirmed_at).toEqual(new Date('2026-12-01T12:00:00Z'));
@@ -125,6 +184,8 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
       seen: [],
       unconfirmed: [],
       dropped: [],
+      replaced: [],
+      unreplaced: [],
     });
   });
 

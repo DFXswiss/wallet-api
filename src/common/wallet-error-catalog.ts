@@ -39,6 +39,40 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
       'This payment could not be sent within 24 hours. Nothing left your wallet. Please start a new payment.',
     retryable: false,
   },
+  // Cancelling a sent payment (`outgoing/:txid/cancel`, feature `bitcoinCancel`).
+  PaymentNotFound: {
+    userMessage: 'This payment is not a payment of this wallet that is being sent.',
+    retryable: false,
+  },
+  PaymentConfirmed: {
+    userMessage: 'This payment is already confirmed and can no longer be cancelled.',
+    retryable: false,
+  },
+  PaymentNotBroadcast: {
+    userMessage: 'This payment is still being sent. Please try again once the Bitcoin network has accepted it.',
+    retryable: true,
+  },
+  PaymentNotCancellable: {
+    userMessage: 'This payment can no longer be cancelled.',
+    retryable: false,
+  },
+  CancelPending: {
+    userMessage: 'A cancellation of this payment is already being sent.',
+    retryable: false,
+  },
+  PaymentHasDescendants: {
+    userMessage:
+      'Another payment of this wallet spends the change of this payment. Please wait until that payment is confirmed.',
+    retryable: false,
+  },
+  PaymentCancelled: {
+    userMessage: 'This payment was cancelled. It did not reach its destination; the coins are back in your wallet.',
+    retryable: false,
+  },
+  CancelNotAffordable: {
+    userMessage: 'This payment is too small to cancel: the fee of the cancellation would take all of it.',
+    retryable: false,
+  },
   // The signed payment does not fit the prepared one.
   SubmitPayloadInvalid: {
     userMessage: 'The signed payment could not be read. Nothing was sent.',

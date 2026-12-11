@@ -201,14 +201,17 @@ feature is on in `dev` and off in `stg` and `prd` until it is released; `loc` fo
 or value of a route that stays on refuses it while off as named below, with the same answer or, for a `passphrase` slot,
 with 400 `SlotKindNotSupported`.
 
-| Environment (`ENVIRONMENT`) | `assetList` | `businessReceipts` | `chainReceipts` | `dfxHistory` | `fiatBalances` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` | `sessionReloadSecret` | `ultra` | `walletManagement` |
-| --------------------------- | ----------- | ------------------ | --------------- | ------------ | -------------- | ----------------- | ---------------- | ------------------ | --------------------- | ------- | ------------------ |
-| `prd`                       | `false`     | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false`               | `false` | `false`            |
-| `stg`                       | `false`     | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false`               | `false` | `false`            |
-| `dev`                       | `true`      | `true`             | `true`          | `true`       | `true`         | `true`            | `true`           | `true`             | `true`                | `true`  | `true`             |
-| `loc`                       | `false`     | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false`               | `false` | `false`            |
+| Environment (`ENVIRONMENT`) | `assetList` | `bitcoinCancel` | `businessReceipts` | `chainReceipts` | `dfxHistory` | `fiatBalances` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` | `sessionReloadSecret` | `ultra` | `walletManagement` |
+| --------------------------- | ----------- | --------------- | ------------------ | --------------- | ------------ | -------------- | ----------------- | ---------------- | ------------------ | --------------------- | ------- | ------------------ |
+| `prd`                       | `false`     | `false`         | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false`               | `false` | `false`            |
+| `stg`                       | `false`     | `false`         | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false`               | `false` | `false`            |
+| `dev`                       | `true`      | `true`          | `true`             | `true`          | `true`       | `true`         | `true`            | `true`           | `true`             | `true`                | `true`  | `true`             |
+| `loc`                       | `false`     | `false`         | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false`               | `false` | `false`            |
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
+- `bitcoinCancel`: `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel` (section "Cancel a payment"); while it
+  is off, `cancellable` of every outgoing row is `false`. The sync service follows a replacement made while it was on
+  whatever the switch says (its status `replaced`), and the account keeps showing its `cancellation`.
 - `businessReceipts`: `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`, the PDF
   receipt of a history entry and the CoinTracking export (section "Business receipts"). Both also need `dfxHistory`.
 - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
@@ -1284,6 +1287,50 @@ Errors:
 - 503 `SpendLockBusy` (with `Retry-After: 5`): the locks were not free within 5 seconds; nothing was released.
 
 These codes are in the catalog: the answers add `userMessage` and `retryable`, as on prepare and submit.
+
+### Cancel a payment
+
+Feature `bitcoinCancel` (section "Features"). `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel` (no body, 201) prepares the replacement that cancels an unconfirmed outgoing payment of the account, the way the DFX Bitcoin
+wallet (BTC Taro) cancels a transaction with RBF: the replacement spends **every** input of the payment and pays
+everything but its fee to an own address of the wallet. Once it is in a block, the payment can never be. This service
+decides everything: whether the payment can be cancelled, the inputs, the address, and the fee. The device checks
+that the replacement pays only back to the wallet, shows the fee and the refund, signs it, and submits it with its
+`prepareId` through `POST submit` like any payment. The user declining is a `POST prepare/:prepareId/cancel`.
+
+- **Replacement rules.** The payments of this service signal BIP 125 (`rbf`, default `true`, sequence `0xfffffffd`),
+  and the node (Bitcoin Core 31 on dfxnode) takes a replacement of any unconfirmed transaction (full RBF, the default
+  since Bitcoin Core 28). A payment prepared with `rbf: false` is cancelled the same way. The replacement signals BIP 125
+  too, so it could be replaced again.
+- **Fee.** The highest of: the current `fast` rate for the replacement's size; the payment's fee plus 1 sat/vB
+  (`INCREMENTAL_RELAY_SAT_PER_VB`, the incremental relay fee of the Bitcoin Core versions before 29; version 31 asks for
+  0.1 sat/vB) for the replacement's size; and one sat above the payment's fee rate (from the vsize of its signed
+  transaction) for the replacement's size. The size is the upper bound of one P2WPKH output and the payment's P2WPKH
+  inputs, so the real fee rate is at least the reported one. 422 `CancelNotAffordable` when the refund would be below
+  294 sat.
+- **Address.** The change address of the payment, or the address of its first input when it had no change: both are
+  provably the wallet's (the wallet chose the one and signed for the other) for every kind of wallet, also for a
+  private-key wallet with one address. No new address is derived for it.
+- **Which payments.** A payment of a single-key wallet of the account (not DFX Ultra) in the status `broadcast`, that
+  cancels nothing itself, whose outputs no queued or broadcast payment spends, and without a replacement that is
+  pending or in a block. A replacement the node refused (or that could not be sent for 24 hours) can be followed by
+  another one. While another payment of the account is `queued`, 409 `PaymentUnresolved`.
+- **State.** The replacement is an outbox row with `replacesTxid`. In the account answer every outgoing row carries
+  `replacesTxid`, `cancellable` (this service's decision; always `false` while the feature is off), and `cancellation`,
+  the newest replacement with its `state`: `pending` (being sent or waiting for a block), `cancelled` (in a block),
+  `confirmedFirst` (the payment reached a block first: the node refuses the replacement, whose inputs are spent), or
+  `failed` (refused while the payment is still unconfirmed). The sync service sets a payment whose replacement is in a
+  block to the status `replaced` (and back to `broadcast` if a reorg takes that block away), and while its replacement
+  is in the mempool or in a block it does not send the payment again. A submit of a `replaced` payment answers 409
+  `PaymentCancelled`.
+
+The route uses the prepare budget (429 `PrepareRateLimited`) and the cap of live prepares, and runs under the locks of
+prepare and submit. Errors (in the catalog): 404 `EsploraNotConfigured`, 404 `PaymentNotFound` (no payment of the
+account with this txid on this blockchain), 409 `PaymentConfirmed`, `PaymentNotBroadcast` (still `queued`; retryable),
+`PaymentNotCancellable` (rejected, failed, replaced, or a replacement itself), `CancelPending`, `PaymentHasDescendants`,
+`PaymentUnresolved`, 422 `CancelNotAffordable`, 503 `ChainSyncStale`, `FeeEstimatesStale`, `SpendLockBusy` (with
+`Retry-After: 5`). `test/sync/regtest/bitcoin-cancel.regtest-spec.ts` proves it against Bitcoin Core and electrs:
+the replacement evicts the payment from the mempool and is mined instead of it, and when the payment is mined first,
+the replacement is refused and the account shows `confirmedFirst`.
 
 ## DFX Ultra
 

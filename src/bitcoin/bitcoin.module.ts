@@ -5,6 +5,7 @@ import { WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { AccountLimiter } from './account-limiter';
 import { BalanceHistoryLimiter } from './balance-history-limiter';
 import { BitcoinBalanceHistoryController } from './bitcoin-balance-history.controller';
+import { BitcoinCancelController } from './bitcoin-cancel.controller';
 import { BitcoinFamilyGuard } from './bitcoin-family.guard';
 import { BitcoinSendController } from './bitcoin-send.controller';
 import { BitcoinSendService } from './bitcoin-send.service';
@@ -20,7 +21,13 @@ import { UltraSignatureLimiter } from './ultra/ultra-signature-limiter';
 
 @Module({
   imports: [AuthModule, WalletConfigModule, ChainModule],
-  controllers: [BitcoinController, BitcoinSendController, BitcoinBalanceHistoryController, UltraController],
+  controllers: [
+    BitcoinController,
+    BitcoinSendController,
+    BitcoinCancelController,
+    BitcoinBalanceHistoryController,
+    UltraController,
+  ],
   providers: [
     BitcoinSendService,
     BitcoinSendStore,

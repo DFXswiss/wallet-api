@@ -21,7 +21,13 @@ import {
 } from './bitcoin-network';
 import { AMOUNT_PATTERN, BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } from './bitcoin-prepare.dto';
 import { BitcoinSendStore, OutgoingRow, PreparedRow, SpendTransaction, WatchedStatus } from './bitcoin-send.store';
-import { BitcoinOutgoingDto, BitcoinSubmitRequestDto, BitcoinSubmitResponseDto } from './bitcoin-submit.dto';
+import { cancellationState, cancelRefusal, replacementFee, vsizeOf } from './bitcoin-cancel';
+import {
+  BitcoinCancelPrepareResponseDto,
+  BitcoinOutgoingDto,
+  BitcoinSubmitRequestDto,
+  BitcoinSubmitResponseDto,
+} from './bitcoin-submit.dto';
 import {
   CoinSelection,
   CoinSelectionRequest,
@@ -86,6 +92,9 @@ export const SUBMIT_TIMING = Symbol('SUBMIT_TIMING');
 export const DEFAULT_SUBMIT_TIMING: SubmitTiming = { waitMs: 5_000, pollMs: 100 };
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** A txid as the outbox stores it: 64 lowercase hex characters. */
+const TXID_PATTERN = /^[0-9a-f]{64}$/;
 
 /** A selected input with the script of its wallet address (and, for a hardware wallet, the derivation of its key). */
 type SpentInput = { txid: string; vout: number; value: number; script: Uint8Array; derivation?: Bip32Derivation };
@@ -259,8 +268,18 @@ function iso(value: Date | null): string | null {
   return value === null ? null : value.toISOString();
 }
 
-/** The account view of one outgoing transaction. */
-export function outgoingView(row: OutgoingRow): BitcoinOutgoingDto {
+/**
+ * The account view of one outgoing transaction. `cancelEnabled` is the switch `bitcoinCancel`: while it is off no row
+ * is `cancellable`; a replacement made while it was on is still shown with its state.
+ */
+export function outgoingView(row: OutgoingRow, cancelEnabled = false): BitcoinOutgoingDto {
+  const facts = {
+    status: row.status,
+    replacesTxid: row.replacesTxid ?? null,
+    cancelStatus: row.cancelStatus ?? null,
+    hasDescendant: row.hasDescendant === true,
+  };
+  const state = cancellationState(facts);
   return {
     txid: row.txid,
     prepareId: row.prepareId,
@@ -274,6 +293,18 @@ export function outgoingView(row: OutgoingRow): BitcoinOutgoingDto {
     blockHeight: row.blockHeight,
     attempts: row.attempts,
     reason: row.status === 'rejected' || row.status === 'failed' ? row.lastError : null,
+    replacesTxid: facts.replacesTxid,
+    cancellable: cancelEnabled && cancelRefusal(facts) === null,
+    cancellation:
+      state === null
+        ? null
+        : {
+            txid: row.cancelTxid as string,
+            state,
+            fee: Number(row.cancelFee),
+            refund: Number(row.cancelAmount),
+            reason: state === 'failed' ? (row.cancelError ?? null) : null,
+          },
   };
 }
 
@@ -652,7 +683,7 @@ export class BitcoinSendService {
   /** The account's unresolved payment of the blockchain (its oldest `queued` outbox row), on `db` when given. */
   async unresolved(walletAccountId: string, blockchain: string, db?: Queryable): Promise<BitcoinOutgoingDto | null> {
     const row = await this.store.unresolvedOfAccount(walletAccountId, blockchain, db);
-    return row ? outgoingView(row) : null;
+    return row ? outgoingView(row, this.cancelEnabled) : null;
   }
 
   /**
@@ -674,7 +705,125 @@ export class BitcoinSendService {
       importId,
       db,
     );
-    return rows.map(outgoingView);
+    return rows.map((row) => outgoingView(row, this.cancelEnabled));
+  }
+
+  private get cancelEnabled(): boolean {
+    return this.features?.isEnabled('bitcoinCancel') === true;
+  }
+
+  /**
+   * Prepares the replacement that cancels the account's unconfirmed payment `txid` (feature `bitcoinCancel`, README.md
+   * "Cancel a payment"): it spends every input of the payment and pays everything but its fee to an own address of
+   * the wallet: the change address of the payment, or the address of its first input when it had no change (both are
+   * the wallet's: the wallet chose the one and signed for the other). The fee follows {@link replacementFee} with the
+   * current `fast` rate. The replacement is stored as a prepared payment with `replaces_txid`; the device signs it and
+   * `submit` queues it like any payment. 404 `PaymentNotFound` when the account has no such payment of a single-key
+   * wallet on this blockchain; the refusals of {@link cancelRefusal}; 409 `PaymentUnresolved` while another payment of
+   * the account is queued; 422 `CancelNotAffordable`; and the sync answers of prepare.
+   */
+  async prepareCancel(
+    walletAccountId: string,
+    blockchain: string,
+    txid: string,
+  ): Promise<BitcoinCancelPrepareResponseDto> {
+    const network = chainNetwork(this.environment, blockchain);
+    if (typeof txid !== 'string' || !TXID_PATTERN.test(txid)) {
+      throw walletError(404, 'PaymentNotFound');
+    }
+    if ((await this.store.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
+      throw walletError(429, 'PrepareRateLimited');
+    }
+    const marketRate = (await this.feeRates(network)).fast;
+    await this.assertChainSynced(blockchain);
+
+    return this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
+      const payment = await tx.lockOutgoing(txid, walletAccountId);
+      if (!payment) {
+        throw walletError(404, 'PaymentNotFound');
+      }
+      const refusal = cancelRefusal({
+        status: payment.status,
+        replacesTxid: payment.replacesTxid,
+        cancelStatus: payment.cancelStatus,
+        hasDescendant: payment.hasDescendant,
+      });
+      if (refusal) {
+        throw refusal;
+      }
+      const unresolved = await tx.unresolved(walletAccountId);
+      if (unresolved) {
+        throw paymentUnresolved(unresolved);
+      }
+      const signed = parseRawTransaction(Buffer.from(payment.rawHex, 'hex'));
+      const spent: SpentInput[] = payment.inputs.map(({ txid: inputTxid, vout, value, address }) => ({
+        txid: inputTxid,
+        vout,
+        value,
+        script: decodeWalletAddress(network, address).script,
+      }));
+      const previous = await this.readPreviousTransactions(tx, spent);
+      const totalInput = payment.inputs.reduce((sum, input) => sum + input.value, 0);
+      const fee = replacementFee({
+        inputCount: spent.length,
+        totalInput,
+        originalFee: Number(payment.fee),
+        originalVsize: vsizeOf(payment.rawHex.length / 2, signed.withoutWitness.length),
+        marketRate,
+      });
+      const refund = decodeWalletAddress(network, payment.changeAddress ?? payment.inputs[0].address);
+      const unsigned = buildUnsignedPayment(
+        spent.map((input) => ({
+          ...input,
+          previousTransaction: (previous.get(input.txid) as ParsedTransaction).withoutWitness,
+        })),
+        [{ value: fee.refund, script: refund.script }],
+        RBF_SEQUENCE,
+      );
+      const inputs: BitcoinPreparedInput[] = payment.inputs.map(({ txid: inputTxid, vout, value, address }) => ({
+        txid: inputTxid,
+        vout,
+        value,
+        address,
+      }));
+      // The refund is the replacement's destination: `submit` queues it with it, and the account shows it so.
+      const outputs: BitcoinPreparedOutput[] = [{ address: refund.address, value: fee.refund, kind: 'destination' }];
+      await tx.sweepExpired();
+      if ((await tx.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
+        throw walletError(429, 'PrepareRateLimited');
+      }
+      const record = await tx.insertPrepared({
+        walletAccountId,
+        blockchain,
+        txid: unsigned.txid,
+        psbt: unsigned.storedPsbt,
+        inputs,
+        outputs,
+        amount: fee.refund,
+        fee: fee.fee,
+        feeRate: fee.feeRate,
+        ttlMs: PREPARE_TTL_MS,
+        replacesTxid: payment.txid,
+      });
+      return {
+        prepareId: record.id,
+        expiresAt: record.expiresAt.toISOString(),
+        blockchain,
+        replacesTxid: payment.txid,
+        psbt: unsigned.psbt,
+        txid: unsigned.txid,
+        refundAddress: refund.address,
+        refund: fee.refund,
+        fee: fee.fee,
+        feeRate: fee.feeRate,
+        vsize: fee.vsize,
+        originalFee: Number(payment.fee),
+        originalAmount: Number(payment.amount),
+        totalInput,
+        inputs,
+        outputs,
+      };
+    });
   }
 
   /**
@@ -696,6 +845,10 @@ export class BitcoinSendService {
     }
     if (status === 'failed') {
       throw walletError(502, 'BroadcastFailed');
+    }
+    if (status === 'replaced') {
+      // Its cancelling replacement is in a block (feature `bitcoinCancel`): it never reached its destination.
+      throw walletError(409, 'PaymentCancelled');
     }
     return {
       httpStatus: status === 'queued' ? 202 : 200,

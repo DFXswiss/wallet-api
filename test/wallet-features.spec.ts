@@ -26,6 +26,7 @@ const BASE_ENV = {
 const EXPECTED = {
   prd: {
     assetList: false,
+    bitcoinCancel: false,
     businessReceipts: false,
     chainReceipts: false,
     dfxHistory: false,
@@ -39,6 +40,7 @@ const EXPECTED = {
   },
   stg: {
     assetList: false,
+    bitcoinCancel: false,
     businessReceipts: false,
     chainReceipts: false,
     dfxHistory: false,
@@ -52,6 +54,7 @@ const EXPECTED = {
   },
   dev: {
     assetList: true,
+    bitcoinCancel: true,
     businessReceipts: true,
     chainReceipts: true,
     dfxHistory: true,
@@ -65,6 +68,7 @@ const EXPECTED = {
   },
   loc: {
     assetList: false,
+    bitcoinCancel: false,
     businessReceipts: false,
     chainReceipts: false,
     dfxHistory: false,
@@ -84,9 +88,10 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the eleven wallet features, in alphabetical order', () => {
+  it('knows exactly the twelve wallet features, in alphabetical order', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
+      'bitcoinCancel',
       'businessReceipts',
       'chainReceipts',
       'dfxHistory',
