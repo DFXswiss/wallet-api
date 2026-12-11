@@ -1119,11 +1119,11 @@ names all addresses of a wallet in every prepare, as the passkey app does, there
 prepared payment of that wallet per blockchain, and of two payments it prepares one after the other only the newer
 can be submitted. So going back from the review, changing the amount or the fee, or leaving the page never keeps the
 coins reserved for the next payment, whether or not the client released the earlier payment, and the selection is
-never refused with `InsufficientFunds` for coins only that account's own earlier prepare holds. A replaced payment is never sent: its submit answers 410
-`PrepareExpired`. When the new prepare is refused, its transaction rolls back and the earlier payments stay as they
-were. A DFX Ultra prepared payment, a submitted one, the prepared payments of other accounts and of other blockchains,
-and those whose inputs are at none of `addresses` (a payment of another wallet of the account, or of other addresses
-of the same wallet) are left as they are.
+never refused with `InsufficientFunds` for coins only that account's own earlier prepare holds. A replaced payment is
+never sent: its submit answers 410 `PrepareExpired`. When the new prepare is refused, its transaction rolls back and
+the earlier payments stay as they were. A DFX Ultra prepared payment, a submitted one, the prepared payments of other
+accounts and of other blockchains, and those whose inputs are at none of `addresses` (a payment of another wallet of
+the account, or of other addresses of the same wallet) are left as they are.
 
 Each previous transaction must be stored, have the requested txid, and for every input spending it, output `vout` must
 pay exactly the output's value to the wallet address's script; else 409 `AccountSyncPending` (the sync service is in
