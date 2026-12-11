@@ -932,8 +932,15 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     expect(
       await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.lockOutgoing(txid('b'), ACCOUNT, prepared.id)),
     ).toMatchObject({ cancelPrepared: false });
-    await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.releasePrepared(prepared.id, ACCOUNT));
+    // A new cancellation ends it; another account's or an ended one is not counted.
+    expect(await store.underSpendLock(REGTEST, OTHER, (tx) => tx.endPreparedReplacements(txid('b'), OTHER))).toBe(0);
+    expect(await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.endPreparedReplacements(txid('b'), ACCOUNT))).toBe(
+      1,
+    );
     expect(await read('b')).toMatchObject({ cancelPrepared: false });
+    expect(await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.endPreparedReplacements(txid('b'), ACCOUNT))).toBe(
+      0,
+    );
   });
 
   it('refuses a replaces_txid that is no txid and lets the status be replaced', async () => {

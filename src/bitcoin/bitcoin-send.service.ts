@@ -772,7 +772,6 @@ export class BitcoinSendService {
         replacesTxid: payment.replacesTxid,
         cancelStatus: payment.cancelStatus,
         hasDescendant: payment.hasDescendant,
-        cancelPrepared: payment.cancelPrepared,
       });
       if (refusal) {
         throw refusal;
@@ -781,6 +780,9 @@ export class BitcoinSendService {
       if (unresolved) {
         throw paymentUnresolved(unresolved);
       }
+      // A replacement prepared before and not submitted (lost answer, reload, another device) is superseded: one
+      // replacement at a time, and submit refuses the older one (410 `PrepareExpired`).
+      await tx.endPreparedReplacements(payment.txid, walletAccountId);
       const signed = parseRawTransaction(Buffer.from(payment.rawHex, 'hex'));
       const refund = decodeWalletAddress(network, payment.changeAddress ?? payment.inputs[0].address);
       // A hardware wallet signs only inputs, and recognises the refund as its own, with their BIP-32 derivations.

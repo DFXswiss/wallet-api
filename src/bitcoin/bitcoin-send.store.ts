@@ -481,6 +481,25 @@ export class SpendTransaction {
     return row;
   }
 
+  /**
+   * Ends every live, unsubmitted prepared replacement of the account's payment `txid` now (`expires_at` =
+   * `clock_timestamp()`): a new cancellation supersedes one the client prepared and lost or left (a reload, another
+   * device), and a late submit of the older one answers 410 `PrepareExpired`. Answers how many it ended.
+   */
+  async endPreparedReplacements(txid: string, walletAccountId: string): Promise<number> {
+    const [row] = await this.runner.query(
+      `WITH "ended" AS (
+         UPDATE "bitcoin_prepared_payment" SET "expires_at" = clock_timestamp()
+         WHERE "blockchain" = $1 AND "wallet_account_id" = $2 AND "replaces_txid" = $3 AND "submitted_at" IS NULL
+           AND "expires_at" > clock_timestamp()
+         RETURNING "id"
+       )
+       SELECT count(*)::int AS "count" FROM "ended"`,
+      [this.blockchain, walletAccountId, txid],
+    );
+    return row.count;
+  }
+
   /** The account's prepared payment, locked for the submit. */
   async lockPrepared(id: string, walletAccountId: string): Promise<PreparedRow | undefined> {
     const [row] = await this.runner.query(

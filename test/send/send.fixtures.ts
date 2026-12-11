@@ -337,6 +337,24 @@ class MemorySpendTransaction {
     return { id, expiresAt };
   }
 
+  /** Like the SQL: ends the account's live, unsubmitted prepared replacements of the payment now. */
+  async endPreparedReplacements(txid: string, walletAccountId: string): Promise<number> {
+    let ended = 0;
+    for (const prepared of this.store.prepared.values()) {
+      if (
+        prepared.replacesTxid === txid &&
+        prepared.walletAccountId === walletAccountId &&
+        prepared.blockchain === this.blockchain &&
+        !prepared.submittedAt &&
+        this.store.live(prepared)
+      ) {
+        prepared.expiresAt = new Date(this.store.now());
+        ended++;
+      }
+    }
+    return ended;
+  }
+
   /** Like the SQL: the account's outbox row with this txid (no DFX Ultra row here), with its cancellation facts. */
   async lockOutgoing(
     txid: string,

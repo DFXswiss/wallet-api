@@ -271,17 +271,35 @@ describe('prepareCancel', () => {
     expect((await service.prepareCancel(ACCOUNT, REGTEST, payment.txid)).replacesTxid).toBe(payment.txid);
   });
 
-  it('prepares one replacement at a time: a second one waits until the first is released or failed', async () => {
+  it('prepares one replacement at a time: a new one ends an older one that was not submitted', async () => {
     const { service, payment } = await sent();
     const first = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
-    // Two tabs, or a retry after a lost answer.
-    expect(await walletCodeAsync(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid))).toEqual({
-      status: 409,
-      code: 'CancelPending',
-    });
-    await service.cancel(ACCOUNT, REGTEST, first.prepareId);
+    // A retry after a lost answer, a reload, or another device: the payment stays cancellable, the older one ends.
+    expect((await service.outgoing(ACCOUNT, REGTEST, null))[0]).toMatchObject({ cancellable: true });
     const second = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
-    expect(second.replacesTxid).toBe(payment.txid);
+    expect(second.prepareId).not.toBe(first.prepareId);
+    expect(
+      await walletCodeAsync(() =>
+        service.submit(ACCOUNT, REGTEST, { prepareId: first.prepareId, transactionHex: signedHex(first) }),
+      ),
+    ).toEqual({ status: 410, code: 'PrepareExpired' });
+    await expect(
+      service.submit(ACCOUNT, REGTEST, { prepareId: second.prepareId, transactionHex: signedHex(second) }),
+    ).resolves.toMatchObject({ body: { txid: second.txid } });
+  });
+
+  it('refuses to queue a replacement while another prepared replacement of the payment is live', async () => {
+    const { service, store, payment } = await sent();
+    const first = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    // A second live one can only come from outside this route's rule (for example a row from before it): submit
+    // refuses either of them while the other one is live.
+    const second = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    store.prepared.get(first.prepareId)!.expiresAt = new Date(Date.now() + 60_000);
+    expect(
+      await walletCodeAsync(() =>
+        service.submit(ACCOUNT, REGTEST, { prepareId: second.prepareId, transactionHex: signedHex(second) }),
+      ),
+    ).toEqual({ status: 409, code: 'CancelPending' });
   });
 
   it('checks the payment again when a replacement is submitted', async () => {
