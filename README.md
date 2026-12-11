@@ -1152,7 +1152,9 @@ unexpired, unsubmitted prepared payments, not counting those this prepare replac
 
 `inputs[]` are `{ txid, vout, value, address }` in transaction order; the device signs input `i` with the key of
 `inputs[i].address`. `outputs[]` are `{ address, value, kind }` in transaction order, `kind` being `destination` or
-`change`. The prepared payment can be submitted for 10 minutes.
+`change`. The prepared payment can be submitted for 10 minutes, unless it is released earlier
+(`POST prepare/:prepareId/cancel`, or a later prepare of its addresses replaces it, above); then its submit answers 410
+`PrepareExpired`.
 
 Errors:
 
@@ -1265,7 +1267,8 @@ Errors:
   or the id of a DFX Ultra prepared payment (submitted or not; section "DFX Ultra").
 - 409 `PaymentNotSubmitted`: without a signed transaction, for a payment whose signed transaction never arrived.
 - 409 `PaymentUnresolved` (with `Retry-After` and `prepareId`): another payment of the account is `queued`.
-- 410 `PrepareExpired`: the prepared payment expired before it was submitted.
+- 410 `PrepareExpired`: the prepared payment expired before it was submitted, was cancelled, or a later prepare of its
+  addresses replaced it (section `POST prepare`).
 - 413 `PayloadTooLarge`: JSON request body larger than 1 MB.
 - 422 `TransactionMismatch`: the transaction's txid differs from the prepared one.
 - 422 `SignatureInvalid`: a signature is not a valid BIP-143 signature of the input's public key over the prepared
