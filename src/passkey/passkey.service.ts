@@ -580,17 +580,22 @@ export class PasskeyService {
     return { revokedAt: revokedAt.toISOString() };
   }
 
+  // The passkeys of the account, newest first. `lastActive` marks the only active passkey of the account (M-05): the
+  // app warns before it blocks that one and never counts the list itself. With two or more active passkeys, or none,
+  // every row has `lastActive: false`.
   async listCredentials(walletAccountId: string) {
     const credentials = await this.credentials.find({
       where: { walletAccountId },
       order: { createdAt: 'DESC' },
     });
+    const activeCount = credentials.filter((credential) => !credential.revokedAt).length;
     return credentials.map((credential) => ({
       id: credential.credentialId,
       backupEligible: credential.backupEligible,
       backedUp: credential.backedUp,
       revokedAt: credential.revokedAt?.toISOString() ?? null,
       createdAt: credential.createdAt.toISOString(),
+      lastActive: !credential.revokedAt && activeCount === 1,
     }));
   }
 

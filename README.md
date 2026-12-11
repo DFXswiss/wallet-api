@@ -528,6 +528,12 @@ time); a session route accepts a token only while that row belongs to the token'
 expired. A token without such a row (also one issued before the table existed) answers 401 `SessionInvalid`. A sign-in
 deletes the expired rows of its account.
 
+`GET /v1/wallet/credentials` lists the passkeys of the session's account, newest first: `id`, `backupEligible`,
+`backedUp`, `revokedAt` (null while active), `createdAt`, and `lastActive`. `lastActive` is `true` for the only active
+passkey of the account and `false` on every other row, also on every row while two or more passkeys are active or none
+is. The app shows its warning before blocking a passkey from this field and does not count the list itself (measure
+M-05).
+
 `POST /v1/wallet/logout` signs out: it needs a session, takes no body and answers 204. It ends exactly the session of
 its bearer token (`revoked_at = now()`); the account's other sessions stay open, and no request can name another
 session. A second sign-out of the same token answers 401 `SessionInvalid`.
