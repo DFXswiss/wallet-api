@@ -1104,7 +1104,8 @@ asked for it, being synced again after a reorg, or failed last time), and 503 `C
 index is more than 2 blocks behind its node; both carry `Retry-After: 5`. Outputs that an unconfirmed transaction
 spends are not used, and neither are the inputs of an unexpired, unsubmitted prepared payment or of a submitted
 transaction that is `queued` or `broadcast`: reading the free outputs and storing the prepared payment happen in one
-database transaction under a lock per blockchain, so two prepares never spend the same output. Since every prepare and
+database transaction under a lock per blockchain, so two live prepared payments never spend the same output (a new
+prepare first ends the account's earlier ones it replaces, below). Since every prepare and
 submit of the blockchain waits for that lock, the work under it is bounded: prepare reads at most the 1,000 free
 outputs of largest value (of the requested confirmation state), selects at most twice over them, and reads only the
 previous transactions of the selected inputs. A wallet with more outputs prepares from its 1,000 largest, `"max"`
@@ -1187,8 +1188,8 @@ Errors:
 - 422 `DerivationUnknown`: with `bip32Derivation: true`, a selected input's address or the change address (when the
   payment has change) is no address the sync service derived from a registered descriptor of the wallet account, or
   they come from more than one descriptor (section "Hardware wallets"). Nothing is stored.
-- 429 `PrepareRateLimited`: 20 unexpired, unsubmitted prepared payments per wallet, or 10 prepares in the last minute
-  from the wallet account to this instance.
+- 429 `PrepareRateLimited`: 20 unexpired, unsubmitted prepared payments per wallet account (not counting those this
+  prepare replaces), or 10 prepares in the last minute from the wallet account to this instance.
 - 503 `ChainSyncStale` (with `Retry-After`): no chain tip of the sync service in the last 60 seconds, or its index more
   than 2 blocks behind its node.
 - 503 `FeeEstimatesStale` (with `Retry-After`): `feeRate` was chosen and the stored estimates are missing or older than
