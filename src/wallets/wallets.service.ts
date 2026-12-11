@@ -442,7 +442,10 @@ export class WalletsService {
     const candidates = extendedKeyCandidates(network, body.extendedKey);
     const groups = candidates.map(({ parsed }) =>
       ([0, 1] as const).flatMap((chain) =>
-        Array.from({ length: CANDIDATE_ADDRESSES_PER_CHAIN }, (_v, index) => deriveAddress(parsed, chain, index).address),
+        Array.from(
+          { length: CANDIDATE_ADDRESSES_PER_CHAIN },
+          (_v, index) => deriveAddress(parsed, chain, index).address,
+        ),
       ),
     );
     const states = await this.store.candidateStates(

@@ -258,7 +258,8 @@ describe('account descriptors of an xpub wallet with any origin (POST wallets/de
     expect(deriveAddress(parsed, 1, 3).publicKey).toEqual(master.derive("m/48'/0'/0'/2'/1/3").publicKey);
     // Unhardened steps, the master key alone, and the account path of another network.
     expect(
-      parseWalletDescriptor(`pkh([00000001/0/7]${xpub('m/0/7')}/<0;1>/*)`, mainnet, DESCRIPTOR_SCRIPT_TYPES, any).origin,
+      parseWalletDescriptor(`pkh([00000001/0/7]${xpub('m/0/7')}/<0;1>/*)`, mainnet, DESCRIPTOR_SCRIPT_TYPES, any)
+        .origin,
     ).toEqual({ fingerprint: 1, path: [0, 7] });
     expect(
       parseWalletDescriptor(`tr([00000002]${xpub('m')}/<0;1>/*)`, mainnet, DESCRIPTOR_SCRIPT_TYPES, any).origin,
@@ -279,6 +280,7 @@ describe('account descriptors of an xpub wallet with any origin (POST wallets/de
     ['a key not at the depth of its origin', `wpkh([deadbeef/48h/0h/0h]${xpub("m/48'/0'/0'/2'")}/<0;1>/*)`, 'depth'],
     ['a key of another network', `wpkh([deadbeef/48h/1h]${xpub("m/48'/1'")}/<0;1>/*)`, 'extended public key'],
     ['a private key', `wpkh([deadbeef/48h]${master.derive("m/48'").privateExtendedKey}/<0;1>/*)`, 'private key'],
+    ['a text that is no account descriptor', 'wpkh([deadbeef/48h]not-a-key/<0;1>/*)', 'account descriptor'],
     ['a step beyond 2^31', `wpkh([deadbeef/2147483648]${xpub('m/0')}/<0;1>/*)`, 'account descriptor'],
     ['a script type that is not allowed', `tr([deadbeef/48h]${xpub("m/48'")}/<0;1>/*)`, 'account descriptor'],
   ])('refuses %s', (_case, text, message) => {

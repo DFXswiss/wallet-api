@@ -758,9 +758,9 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         descriptor: `tr([${fingerprint()}/48'/1'/0'/2']${key.publicExtendedKey}/<0;1>/*)`,
       });
       expect(created).toBe(true);
-      expect(wallet.descriptor?.startsWith(`tr([${fingerprint()}/48h/1h/0h/2h]${key.publicExtendedKey}/<0;1>/*)#`)).toBe(
-        true,
-      );
+      expect(
+        wallet.descriptor?.startsWith(`tr([${fingerprint()}/48h/1h/0h/2h]${key.publicExtendedKey}/<0;1>/*)#`),
+      ).toBe(true);
       expect(wallet.addresses[0]).toMatchObject({ address: trOf(0, 0), scriptType: 'tr', chain: 0, index: 0 });
       expect(wallet.addresses.find((row) => row.chain === 1)).toMatchObject({ address: trOf(1, 0), index: 0 });
       await syncPass();
@@ -787,7 +787,9 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(await refusal(`wpkh(${tpub84()}/<0;1>/*)`, 'Bitcoin')).toBe('400 DescriptorInvalid');
       const off = new WalletsService(config, allFamiliesOff(), store, secrets, featuresWith({ passwordWallet: false }));
       expect(
-        await failure(off.createDescriptorWallet(ACCOUNT, { blockchain: REGTEST, descriptor: `wpkh(${tpub84()}/0/*)` })),
+        await failure(
+          off.createDescriptorWallet(ACCOUNT, { blockchain: REGTEST, descriptor: `wpkh(${tpub84()}/0/*)` }),
+        ),
       ).toBe('403 WalletFamilyDisabled');
       expect(await owner.query(`SELECT * FROM "account_wallet"`)).toEqual([]);
       // The key of the passkey wallet, and the key of an xpub wallet with another descriptor.
@@ -858,7 +860,9 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       ]);
       const second = await service.xpubCandidates(ACCOUNT, { blockchain: REGTEST, extendedKey: bare() });
       expect(second.complete).toBe(true);
-      expect(second.candidates.map(({ scriptType, state, txCount, balance }) => ({ scriptType, state, txCount, balance }))).toEqual([
+      expect(
+        second.candidates.map(({ scriptType, state, txCount, balance }) => ({ scriptType, state, txCount, balance })),
+      ).toEqual([
         { scriptType: 'wpkh', state: 'used', txCount: 1, balance: { confirmed: 1005, unconfirmed: 250, total: 1255 } },
         { scriptType: 'tr', state: 'unused', txCount: 0, balance: zero },
         { scriptType: 'sh-wpkh', state: 'unused', txCount: 0, balance: zero },
@@ -887,13 +891,15 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
          VALUES ($1, $2, $3, 1000, 0, 100)`,
         [REGTEST, wpkhAt(0, 0), 'd0'.repeat(32)],
       );
-      expect((await service.xpubCandidates(OTHER, { blockchain: REGTEST, extendedKey: tpub84() })).candidates[0].state).toBe(
-        'used',
-      );
+      expect(
+        (await service.xpubCandidates(OTHER, { blockchain: REGTEST, extendedKey: tpub84() })).candidates[0].state,
+      ).toBe('used');
       const mine = await service.xpubCandidates(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() });
       expect(mine).toMatchObject({ candidates: [{ state: 'syncing', txCount: 0, balance: zero }], complete: false });
       await syncPass();
-      expect((await service.xpubCandidates(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() })).candidates[0]).toMatchObject({
+      expect(
+        (await service.xpubCandidates(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84() })).candidates[0],
+      ).toMatchObject({
         state: 'used',
         txCount: 1,
       });

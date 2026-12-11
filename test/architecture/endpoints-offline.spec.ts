@@ -83,7 +83,7 @@ const WATCH_ONLY_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 2), { private: 0x04
   "m/84'/1'/0'",
 ).publicExtendedKey;
 /** A key of another origin path for `POST wallets/descriptor`. */
-const DESCRIPTOR_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 3), { private: 0x04358394, public: 0x043587cf }).derive(
+const OTHER_ORIGIN_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 3), { private: 0x04358394, public: 0x043587cf }).derive(
   "m/48'/1'/0'/2'",
 ).publicExtendedKey;
 
@@ -850,7 +850,7 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: '/v1/wallet/wallets/descriptor',
       session: true,
-      json: { blockchain: 'BitcoinRegtest', descriptor: `tr([01020304/48h/1h/0h/2h]${DESCRIPTOR_KEY}/0/*)` },
+      json: { blockchain: 'BitcoinRegtest', descriptor: `tr([01020304/48h/1h/0h/2h]${OTHER_ORIGIN_KEY}/0/*)` },
     },
     {
       route: 'POST /v1/wallet/wallets/descriptor',

@@ -1885,12 +1885,12 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
   wildcard, and every range but `/0/*`, `/1/*`, and `<0;1>/*`; 400 `DescriptorInvalid` for anything else (syntax, a key
   of another network, a key not at the depth of its origin, too long).
 - `POST /v1/wallet/wallets/xpub/candidates`: `{ blockchain, extendedKey }`, the key as for `POST
-  /v1/wallet/wallets/xpub`. It answers which script type of the key is in use and stores no wallet. The candidates are
+/v1/wallet/wallets/xpub`. It answers which script type of the key is in use and stores no wallet. The candidates are
   the script types the key admits: the one its origin's purpose or its version (`ypub`, `zpub`, ...) fixes, else all
   four, in the order `wpkh`, `tr`, `sh-wpkh`, `pkh`. For each, the first 10 receive and 10 change addresses are
   requested for the account like the given addresses of `POST account` (they count toward its 1000 requested
   addresses: 409 `TooManyAddresses`) and answered from one snapshot of the database, 200 with `{ candidates: [{
-  scriptType, descriptor, state, txCount, balance: { confirmed, unconfirmed, total } }], complete }`: `descriptor` is
+scriptType, descriptor, state, txCount, balance: { confirmed, unconfirmed, total } }], complete }`: `descriptor` is
   the account descriptor `POST /v1/wallet/wallets/xpub` with that `scriptType` and `POST /v1/wallet/wallets/descriptor`
   store; `state` is `syncing` while one of its addresses is not synced since the account first asked for it, else
   `used` when one of them has a transaction, else `unused`; `txCount` counts each transaction once and `balance` is in

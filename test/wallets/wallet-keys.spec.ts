@@ -345,8 +345,18 @@ describe('the script-type candidates of an extended public key', () => {
   it.each([
     ['a zpub', MAIN, accountKey('z', "m/84'/0'/0'").publicExtendedKey, 'wpkh'],
     ['a upub', REGTEST, accountKey('u', "m/49'/1'/0'").publicExtendedKey, 'sh-wpkh'],
-    ['an xpub with a BIP-86 origin', MAIN, `[${fingerprint()}/86h/0h/0h]${accountKey('x', "m/86'/0'/0'").publicExtendedKey}`, 'tr'],
-    ['a tpub with a BIP-44 origin', REGTEST, `[${fingerprint()}/44'/1'/0']${accountKey('t', "m/44'/1'/0'").publicExtendedKey}`, 'pkh'],
+    [
+      'an xpub with a BIP-86 origin',
+      MAIN,
+      `[${fingerprint()}/86h/0h/0h]${accountKey('x', "m/86'/0'/0'").publicExtendedKey}`,
+      'tr',
+    ],
+    [
+      'a tpub with a BIP-44 origin',
+      REGTEST,
+      `[${fingerprint()}/44'/1'/0']${accountKey('t', "m/44'/1'/0'").publicExtendedKey}`,
+      'pkh',
+    ],
   ] as const)('admits the one script type that %s fixes', (_case, network, key, type) => {
     expect(extendedKeyCandidates(network, key).map((candidate) => candidate.parsed.scriptType)).toEqual([type]);
   });
@@ -366,18 +376,41 @@ describe('output descriptors of one account', () => {
   const withChecksum = (body: string) => `${body}#${descriptorChecksum(body)}`;
 
   it.each([
-    ['wpkh with origin', `wpkh([${fp}/84'/0'/0']${xpub("m/84'/0'/0'")}/<0;1>/*)`, `[${fp}/84'/0'/0']${xpub("m/84'/0'/0'")}`, undefined],
+    [
+      'wpkh with origin',
+      `wpkh([${fp}/84'/0'/0']${xpub("m/84'/0'/0'")}/<0;1>/*)`,
+      `[${fp}/84'/0'/0']${xpub("m/84'/0'/0'")}`,
+      undefined,
+    ],
     ['tr without origin', `tr(${xpub("m/86'/0'/5'")}/<0;1>/*)`, xpub("m/86'/0'/5'"), 'tr'],
-    ['sh(wpkh) with the receive chain', `sh(wpkh([${fp}/49h/0h/0h]${xpub("m/49'/0'/0'")}/0/*))`, `[${fp}/49h/0h/0h]${xpub("m/49'/0'/0'")}`, undefined],
-    ['pkh with the change chain', `pkh([${fp.toUpperCase()}/44H/0H/0H]${xpub("m/44'/0'/0'")}/1/*)`, `[${fp}/44h/0h/0h]${xpub("m/44'/0'/0'")}`, undefined],
-    ['wpkh without origin, with checksum', withChecksum(`wpkh(${xpub("m/84'/0'/1'")}/<0;1>/*)`), xpub("m/84'/0'/1'"), 'wpkh'],
+    [
+      'sh(wpkh) with the receive chain',
+      `sh(wpkh([${fp}/49h/0h/0h]${xpub("m/49'/0'/0'")}/0/*))`,
+      `[${fp}/49h/0h/0h]${xpub("m/49'/0'/0'")}`,
+      undefined,
+    ],
+    [
+      'pkh with the change chain',
+      `pkh([${fp.toUpperCase()}/44H/0H/0H]${xpub("m/44'/0'/0'")}/1/*)`,
+      `[${fp}/44h/0h/0h]${xpub("m/44'/0'/0'")}`,
+      undefined,
+    ],
+    [
+      'wpkh without origin, with checksum',
+      withChecksum(`wpkh(${xpub("m/84'/0'/1'")}/<0;1>/*)`),
+      xpub("m/84'/0'/1'"),
+      'wpkh',
+    ],
   ] as const)('stores %s exactly as POST wallets/xpub stores the key', (_case, text, key, type) => {
     expect(parseAccountDescriptor(MAIN, ` ${text} `).descriptor).toBe(parseExtendedKey(MAIN, key, type).descriptor);
   });
 
   it('stores another origin path as it is, with receive and change, and derives below the key', () => {
     const key = accountKey('x', "m/48'/0'/0'/2'");
-    const { descriptor, parsed } = parseAccountDescriptor(MAIN, `wpkh([${fp.toUpperCase()}/48'/0'/0'/2']${key.publicExtendedKey}/0/*)`);
+    const { descriptor, parsed } = parseAccountDescriptor(
+      MAIN,
+      `wpkh([${fp.toUpperCase()}/48'/0'/0'/2']${key.publicExtendedKey}/0/*)`,
+    );
     expect(descriptor).toBe(withChecksum(`wpkh([${fp}/48h/0h/0h/2h]${key.publicExtendedKey}/<0;1>/*)`));
     expect(deriveAddress(parsed, 1, 4).address).toBe(
       btc.p2wpkh(key.deriveChild(1).deriveChild(4).publicKey as Uint8Array).address,
@@ -386,13 +419,13 @@ describe('output descriptors of one account', () => {
     const coin = parseAccountDescriptor(REGTEST, `wpkh([${fp}/84h/0h/0h]${tpub("m/84'/0'/0'")}/<0;1>/*)`);
     expect(coin.descriptor.startsWith(`wpkh([${fp}/84h/0h/0h]`)).toBe(true);
     expect(parseAccountDescriptor(MAIN, `pkh([${fp}/0/7]${xpub('m/0/7')}/<0;1>/*)`).parsed.origin.path).toEqual([0, 7]);
-    expect(parseAccountDescriptor(MAIN, `tr([${fp}]${master('x').publicExtendedKey}/<0;1>/*)`).parsed.origin.path).toEqual(
-      [],
-    );
+    expect(
+      parseAccountDescriptor(MAIN, `tr([${fp}]${master('x').publicExtendedKey}/<0;1>/*)`).parsed.origin.path,
+    ).toEqual([]);
     // A non-standard purpose on the test networks.
-    expect(parseAccountDescriptor(REGTEST, `sh(wpkh([${fp}/45h/1h/0h]${tpub("m/45'/1'/0'")}/<0;1>/*))`).parsed.scriptType).toBe(
-      'sh-wpkh',
-    );
+    expect(
+      parseAccountDescriptor(REGTEST, `sh(wpkh([${fp}/45h/1h/0h]${tpub("m/45'/1'/0'")}/<0;1>/*))`).parsed.scriptType,
+    ).toBe('sh-wpkh');
   });
 
   it('refuses a wrong checksum with 400 DescriptorChecksumInvalid', () => {

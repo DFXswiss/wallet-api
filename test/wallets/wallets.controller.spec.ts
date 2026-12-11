@@ -305,9 +305,9 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
       await controller.xpubCandidates(request, {} as never, response);
       await controller.createDescriptorWallet(request, {} as never, response);
     }
-    expect(
-      await failure(Promise.resolve().then(() => controller.xpubCandidates(request, {} as never, response))),
-    ).toBe('429 WalletsRateLimited');
+    expect(await failure(Promise.resolve().then(() => controller.xpubCandidates(request, {} as never, response)))).toBe(
+      '429 WalletsRateLimited',
+    );
     expect(await failure(controller.createDescriptorWallet(request, {} as never, response))).toBe(
       '429 WalletsRateLimited',
     );
