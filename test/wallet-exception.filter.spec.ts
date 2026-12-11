@@ -71,6 +71,31 @@ describe('wallet exception filter', () => {
     });
   });
 
+  it('passes on the integer bounds of FeeRateOutOfRange, and nothing else under their names', () => {
+    expect(respond(walletError(422, 'FeeRateOutOfRange', { min: 1, max: 15 }))).toEqual({
+      status: 422,
+      body: {
+        statusCode: 422,
+        code: 'FeeRateOutOfRange',
+        message: 'FeeRateOutOfRange',
+        userMessage: WALLET_ERROR_CATALOG.FeeRateOutOfRange.userMessage,
+        retryable: false,
+        min: 1,
+        max: 15,
+      },
+    });
+    for (const [min, max] of [
+      ['1', '15'],
+      [1.5, Number.NaN],
+      [null, undefined],
+    ]) {
+      expect(respond(new HttpException({ code: 'Odd', message: 'x', min, max }, 422))).toEqual({
+        status: 422,
+        body: { statusCode: 422, code: 'Odd', message: 'Odd' },
+      });
+    }
+  });
+
   it('maps entity.parse.failed with status 400 to BadRequest', () => {
     const body = { statusCode: 400, code: 'BadRequest', message: 'BadRequest' };
     expect(respond({ type: 'entity.parse.failed', status: 400, message: 'invalid json' })).toEqual({

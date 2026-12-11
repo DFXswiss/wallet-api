@@ -32,6 +32,13 @@ class WalletFeaturesDto {
   chainReceipts: boolean;
 
   @ApiProperty({
+    description:
+      'Bounds of a custom fee rate (custom of GET /v1/wallet/bitcoin/:blockchain/fees) and their check in prepare',
+    example: false,
+  })
+  customFeeRate: boolean;
+
+  @ApiProperty({
     description: 'DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history)',
     example: false,
   })
