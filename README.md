@@ -1288,8 +1288,9 @@ are free for the next prepare instead of staying reserved for the 10 minutes of 
 the 20 live prepares, and its submit answers 410 `PrepareExpired`. A repeat, or the release of an expired one, answers
 204 as well and does not move its expiry. It takes the locks of prepare and submit (the account's, then the
 blockchain's), so it never releases a payment while that payment is being queued, and it uses no prepare budget. Like
-prepare and submit it reads and writes only the database of this service. The next prepare from one of its input
-addresses releases the payment as well (section `POST prepare`); this route frees them without one.
+prepare and submit it reads and writes only the database of this service. The next `POST prepare` from one of its input
+addresses releases a single-key prepared payment as well (section `POST prepare`); this route frees it without a new
+prepare, and it is the only way to free a DFX Ultra prepared payment before it expires.
 
 Errors:
 
