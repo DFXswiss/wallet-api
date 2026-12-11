@@ -156,8 +156,9 @@ describe('PriceValueService', () => {
     const rows = [quote('chf', 72_514.31)];
     const config = (environment: string) => ({ get: () => environment }) as unknown as ConfigService;
     const store = { quotes: jest.fn(async () => rows) } as unknown as PriceStore;
-    await expect(new PriceValueService(store, config('stg')).btcValue('1', 'chf', 'BitcoinRegtest', NOW)).resolves
-      .toMatchObject({ body: { testValue: true } });
+    await expect(
+      new PriceValueService(store, config('stg')).btcValue('1', 'chf', 'BitcoinRegtest', NOW),
+    ).resolves.toMatchObject({ body: { testValue: true } });
     for (const values of [new PriceValueService(store, config('prd')), new PriceValueService(store)]) {
       await expect(values.btcValue('1', 'chf', 'BitcoinRegtest', NOW)).rejects.toMatchObject({
         response: { code: 'EsploraNotConfigured' },
@@ -184,7 +185,10 @@ describe('GET /v1/wallet/prices/btc/value', () => {
         NoStoreGuard,
         { provide: PriceStore, useValue: store },
         { provide: WalletFeatures, useValue: featuresWith({ fiatValues }) },
-        { provide: ConfigService, useValue: { get: (key: string) => (key === 'ENVIRONMENT' ? environment : undefined) } },
+        {
+          provide: ConfigService,
+          useValue: { get: (key: string) => (key === 'ENVIRONMENT' ? environment : undefined) },
+        },
       ],
     }).compile();
     app = moduleRef.createNestApplication({ logger: false });
@@ -243,16 +247,19 @@ describe('GET /v1/wallet/prices/btc/value', () => {
     ['stg', '&blockchain=bitcoin'],
     ['stg', '&blockchain=Bitcoin&blockchain=BitcoinTestnet4'],
     ['prd', '&blockchain=BitcoinRegtest'],
-  ])('answers 404 EsploraNotConfigured with no-store on %s for "%s", before the database', async (environment, query) => {
-    await start(true, [quote('chf', 72_514.31, 5_000, Date.now())], environment);
-    // The code is in the catalog of the payment routes, so it also carries its userMessage and retryable.
-    await expect(get(`?sats=150000&currency=chf${query}`)).resolves.toMatchObject({
-      status: 404,
-      cacheControl: 'no-store',
-      body: error(404, 'EsploraNotConfigured'),
-    });
-    expect(store.quotes).not.toHaveBeenCalled();
-  });
+  ])(
+    'answers 404 EsploraNotConfigured with no-store on %s for "%s", before the database',
+    async (environment, query) => {
+      await start(true, [quote('chf', 72_514.31, 5_000, Date.now())], environment);
+      // The code is in the catalog of the payment routes, so it also carries its userMessage and retryable.
+      await expect(get(`?sats=150000&currency=chf${query}`)).resolves.toMatchObject({
+        status: 404,
+        cacheControl: 'no-store',
+        body: error(404, 'EsploraNotConfigured'),
+      });
+      expect(store.quotes).not.toHaveBeenCalled();
+    },
+  );
 
   it('answers the value from the stored price while the feature is on, cacheable while fresh', async () => {
     const chf = quote('chf', 72_514.31, 5_000, Date.now());

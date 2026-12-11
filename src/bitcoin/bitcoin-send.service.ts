@@ -469,8 +469,9 @@ export class BitcoinSendService {
 
   /**
    * Feature `fiatValues`: adds `fiat`, the values of the amount and the fee at the stored prices, read after the spend
-   * lock is released, with `testValue` on a test network (valued at the BTC mainnet price). Without a stored price, or when reading it fails, the answer is left without `fiat`: a payment
-   * never fails because of prices. While the feature is off no price is read and the answer is as before the feature.
+   * lock is released, with `testValue` on a test network (valued at the BTC mainnet price). Without a stored price, or
+   * when reading it fails, the answer is left without `fiat`: a payment never fails because of prices. While the
+   * feature is off no price is read and the answer is as before the feature.
    */
   private async withFiat(prepared: BitcoinPrepareResponseDto): Promise<BitcoinPrepareResponseDto> {
     if (this.features?.isEnabled('fiatValues') !== true || !this.prices) {
