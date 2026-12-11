@@ -22,7 +22,10 @@
 # Statuses belong to a commit, not to a pull request: every open pull request into staging or main at the same head SHA
 # is judged, and one failure fails the status of that SHA (fail closed).
 # A status is posted only when its state or description changes, so the sweep stays below GitHub's limit of statuses
-# per commit and name. Do not add a YAML conditional that skips a status.
+# per commit and name. Do not add a YAML conditional that skips a status (the job condition below only sets aside the
+# completion of a signal run that did not succeed: one that did not run its job, or one that failed in its exact first
+# step "Check the release pull request", such as a case variant of a release branch; the sweep still judges every pull
+# request).
 
 name: Release pull request status
 
@@ -44,13 +47,18 @@ permissions:
 
 # One sweep at a time; a newer start replaces a waiting one. A run lasts at most 3 minutes, so a start waits at most
 # 3 minutes and ends within 6.
+# CI start rule (CONTRIBUTING.md): no CI before Review 1. The signals run their job only for the release pull requests;
+# for any other pull request into staging or main their run is skipped (or cancelled). Such a completion has nothing to
+# do: it gets a concurrency group of its own (so it never replaces a waiting sweep) and its job is skipped, taking no
+# runner; the schedule below judges that pull request within 10 minutes.
 concurrency:
-  group: release-pr-status
+  group: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'success' && format('release-pr-status-idle-{0}', github.run_id) || 'release-pr-status' }}
   cancel-in-progress: false
 
 jobs:
   status:
     name: Post release pull request statuses
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:

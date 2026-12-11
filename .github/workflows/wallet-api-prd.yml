@@ -1,8 +1,9 @@
 # Every job that reads a secret runs in the environment `production`. Its deployment branch policy (main only) and its
 # secrets are GitHub settings, not in this file: docs/release-image.md, "GitHub settings of the release workflows".
 # The branch check below stays as a second guard.
-# A deploy workflow of the CI start rule (CONTRIBUTING.md): no run is ever cancelled; the promote job is serialized per
-# tag with cancel-in-progress false, so every pushed head is built and the newest one is promoted.
+# A deploy workflow of the CI start rule (CONTRIBUTING.md): no workflow concurrency, so every pushed head is built; the
+# promote job is serialized per tag with cancel-in-progress false: a promote in progress is never cancelled, a newer
+# promote replaces a waiting one of the same tag, and the newest head is promoted.
 name: wallet-api PRD
 
 on:

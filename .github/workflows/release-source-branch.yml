@@ -29,8 +29,10 @@ on:
 
 permissions: {}
 
-# A control workflow of the CI start rule (CONTRIBUTING.md): it builds and tests nothing, so it runs on every event.
-# A newer event of the same pull request cancels the older signal; the newer one starts the status as well.
+# CI start rule (CONTRIBUTING.md): no CI before Review 1. The job runs only for the release pull requests
+# (develop -> staging, staging -> main, head in this repository, opened by github-actions[bot]); for any other pull
+# request into staging or main it is skipped and takes no runner, and the status sweep of release-pr-status.yml
+# (every 10 minutes) posts its failing status. A newer event of the same pull request cancels the older signal.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -38,9 +40,24 @@ concurrency:
 jobs:
   signal:
     name: Release source branch signal
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
+      # The job condition compares the branch names without letter case; this step compares them exactly and fails for
+      # a case variant (such as a head `Develop`), so the run ends failed and starts no status job (CONTRIBUTING.md).
+      - name: Check the release pull request
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          pair="${HEAD_REF} -> ${BASE_REF}"
+          if [ "${HEAD_REPO}" != "${REPO}" ] || { [ "${pair}" != "develop -> staging" ] && [ "${pair}" != "staging -> main" ]; }; then
+            echo "::error::Only a release pull request (develop -> staging or staging -> main, head in ${REPO}) runs here."
+            exit 1
+          fi
       - name: Signal the pull request event to Release pull request status
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}

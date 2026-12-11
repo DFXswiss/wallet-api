@@ -15,8 +15,9 @@ permissions:
   contents: read
 
 concurrency:
-  # A newer start for the same ref cancels the older run.
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A newer start for the same branch cancels the older run, and so does a newer commit of that branch: the canceller
+  # cancel-heavy-wallet-api-heavy.yml joins this group on every push to any branch.
+  group: heavy-wallet-api-heavy-${{ github.ref_name }}
   cancel-in-progress: true
 
 jobs:
