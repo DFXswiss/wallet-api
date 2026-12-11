@@ -344,6 +344,11 @@ export class BitcoinSendService {
       if (unresolved) {
         throw paymentUnresolved(unresolved);
       }
+      // A new prepare replaces the account's earlier unsubmitted prepares of these addresses (the user went back from
+      // the review, changed the amount or the fee, or left the page): their coins count for this selection instead of
+      // staying reserved until they expire, whether or not the client released them. In this transaction, so a refused
+      // prepare leaves them as they were.
+      await tx.releaseReplacedPrepares(walletAccountId, [...scripts.keys()]);
       const utxos = (
         await tx.spendableOutputs([...scripts.keys()], includeUnconfirmed, MAX_SPENDABLE_OUTPUTS_READ)
       ).map((output): BudgetedUtxo => ({
@@ -466,7 +471,8 @@ export class BitcoinSendService {
   /**
    * Releases a prepared payment the account will not submit (the user cancelled its review): its inputs are free for
    * the next prepare at once instead of after {@link PREPARE_TTL_MS}, it leaves the cap of live prepares, and a submit
-   * of it answers 410 `PrepareExpired`. Repeating it, or releasing an expired one, answers the same. 404
+   * of it answers 410 `PrepareExpired`. The next prepare of the same addresses releases it as well
+   * (`releaseReplacedPrepares`); this route frees the coins without a new prepare. Repeating it, or releasing an expired one, answers the same. 404
    * `PrepareNotFound` when the account has no such prepared payment on this blockchain (also another account's), 409
    * `PrepareAlreadySubmitted` once it was submitted: a submitted payment is never released. Under the locks prepare and
    * submit take (account, then blockchain), so it cannot release a payment while it is being queued.

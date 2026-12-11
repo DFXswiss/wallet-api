@@ -290,6 +290,63 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     expect((await store.findPrepared(sent.id, ACCOUNT, REGTEST))?.live).toBe(true);
   });
 
+  it('releases the earlier unsubmitted single-key prepares of the account that spend from the new addresses', async () => {
+    await utxo('a', 0);
+    await utxo('a', 1, CHANGE);
+    const input = (vout: number, address = ADDRESS) => [{ txid: txid('a'), vout, value: 1_000, address }];
+    const rows = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+      const replaced = await tx.insertPrepared(prepared());
+      const otherAddress = await tx.insertPrepared(prepared({ txid: txid('8'), inputs: input(1, CHANGE) }));
+      const ultra = await tx.insertMultisigPrepared(
+        prepared({ txid: txid('7'), inputs: input(3) }),
+        '00000000-0000-4000-8000-0000000000d1',
+      );
+      const sent = await tx.insertPrepared(prepared({ txid: txid('6') }));
+      await tx.queue(outgoing({ txid: txid('6'), prepareId: sent.id, inputs: input(2) }));
+      const expired = await tx.insertPrepared(prepared({ txid: txid('5'), ttlMs: -1_000 }));
+      return { replaced, otherAddress, ultra, sent, expired };
+    });
+    const theirs = await store.underSpendLock(REGTEST, OTHER, (tx) =>
+      tx.insertPrepared(prepared({ walletAccountId: OTHER, txid: txid('4'), inputs: input(4) })),
+    );
+    const otherChain = await store.underSpendLock('BitcoinTestnet4', ACCOUNT, (tx) =>
+      tx.insertPrepared(prepared({ blockchain: 'BitcoinTestnet4', txid: txid('3') })),
+    );
+    const expiry = async (id: string) =>
+      (await owner.query(`SELECT "expires_at" FROM "bitcoin_prepared_payment" WHERE "id" = $1`, [id]))[0].expires_at;
+    const before = new Map(
+      await Promise.all(
+        [...Object.values(rows), theirs, otherChain].map(async (row) => [row.id, await expiry(row.id)] as const),
+      ),
+    );
+
+    // A refused prepare rolls its release back.
+    const failure = new Error('refused');
+    await expect(
+      store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+        expect(await tx.releaseReplacedPrepares(ACCOUNT, [ADDRESS])).toBe(1);
+        throw failure;
+      }),
+    ).rejects.toBe(failure);
+    expect(await expiry(rows.replaced.id)).toEqual(before.get(rows.replaced.id));
+
+    // In the transaction of the new prepare its coin is spendable at once, and only that prepare ended.
+    const spendable = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+      expect(await tx.releaseReplacedPrepares(ACCOUNT, [ADDRESS, ADDRESS, 'bcrt1qunknown'])).toBe(1);
+      return tx.spendableOutputs([ADDRESS], true, 10);
+    });
+    expect(spendable.map((row) => [row.txid, row.vout])).toEqual([[txid('a'), 0]]);
+    expect((await store.findPrepared(rows.replaced.id, ACCOUNT, REGTEST))?.live).toBe(false);
+    for (const row of [rows.otherAddress, rows.ultra, rows.sent, rows.expired, theirs, otherChain]) {
+      expect(await expiry(row.id)).toEqual(before.get(row.id));
+    }
+    expect(await store.countLive(ACCOUNT)).toBe(3);
+    // Nothing left to release: again it answers 0.
+    expect(await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.releaseReplacedPrepares(ACCOUNT, [ADDRESS]))).toBe(
+      0,
+    );
+  });
+
   it('reads the spendable outputs largest value first, at most the limit', async () => {
     await utxo('a', 0);
     await utxo('b', 0);

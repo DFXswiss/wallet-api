@@ -136,12 +136,96 @@ describe('prepare from the database', () => {
     expect(stored.getInput(0).nonWitnessUtxo).toBeUndefined();
     expect(store.locks).toEqual([[REGTEST, ACCOUNT]]);
     expect(store.sweeps).toBe(1);
+    expect(store.replacedReleases).toEqual([[ACCOUNT, REGTEST, [RECEIVE, CHANGE]]]);
 
-    // Its input is reserved: the next prepare finds nothing to spend.
-    expect(await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto()))).toEqual({
+    // Its input is reserved: a prepare of another account that may spend the address finds nothing to spend.
+    expect(await walletCodeAsync(() => service.prepare(OTHER_ACCOUNT, REGTEST, prepareDto()))).toEqual({
       status: 422,
       code: 'InsufficientFunds',
     });
+    expect(store.live(store.prepared.get(prepared.prepareId) as never)).toBe(true);
+  });
+
+  it('replaces the account’s earlier unsubmitted prepare: Back, a new amount or fee never waits for its expiry', async () => {
+    const { service, store, funding } = funded();
+    // The user reviews a payment of the only coin, goes back, and prepares again, several times, with another amount
+    // and another fee. No release reached wallet-api in between.
+    const first = await service.prepare(ACCOUNT, REGTEST, prepareDto());
+    const second = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '50000' }));
+    const third = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: 'max', feeRateSatPerVb: 3 }));
+    for (const payment of [second, third]) {
+      expect(payment.inputs).toEqual([{ txid: funding.txid, vout: 0, value: 100_000, address: RECEIVE }]);
+    }
+    expect(third).toMatchObject({ amount: 100_000 - 110 * 3, change: 0 });
+    // Only the newest one is live; the replaced ones are never sent, their submit answers 410.
+    expect(await store.countLive(ACCOUNT)).toBe(1);
+    for (const replaced of [first, second]) {
+      expect(
+        await walletCodeAsync(() =>
+          service.submit(ACCOUNT, REGTEST, { prepareId: replaced.prepareId, transactionHex: signedHex(replaced) }),
+        ),
+      ).toEqual({ status: 410, code: 'PrepareExpired' });
+    }
+    await expect(
+      service.submit(ACCOUNT, REGTEST, { prepareId: third.prepareId, transactionHex: signedHex(third) }),
+    ).resolves.toMatchObject({ body: { status: 'broadcast', alreadySubmitted: false } });
+  });
+
+  it('keeps the earlier prepare when the new one is refused, and answers InsufficientFunds only for the balance', async () => {
+    const { service, store } = funded();
+    const first = await service.prepare(ACCOUNT, REGTEST, prepareDto());
+    // More than the balance, also with the coin of the earlier prepare: refused, and the earlier one stays live.
+    expect(await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '100000' })))).toEqual({
+      status: 422,
+      code: 'InsufficientFunds',
+    });
+    expect(store.live(store.prepared.get(first.prepareId) as never)).toBe(true);
+    expect(await store.countLive(ACCOUNT)).toBe(1);
+    // Within the balance: it pays with the coin of the earlier prepare.
+    const next = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '99000' }));
+    expect(next.inputs).toEqual(first.inputs);
+    expect(store.live(store.prepared.get(first.prepareId) as never)).toBe(false);
+  });
+
+  it('replaces only the account’s own unsubmitted single-key prepares of the same addresses and blockchain', async () => {
+    const { service, store, funding } = funded();
+    const elsewhere = p2wpkh(7, REGTEST_PARAMS);
+    store.fund(100_000, 'b', elsewhere);
+    store.fund(100_000, 'd', CHANGE);
+    const later = new Date(Date.now() + 60_000);
+    /** A stored prepared payment of the account with an input of RECEIVE. */
+    const row = (id: string, change: Record<string, unknown>) =>
+      store.prepared.set(id, {
+        id,
+        walletAccountId: ACCOUNT,
+        blockchain: REGTEST,
+        txid: 'e'.repeat(64),
+        psbt: '',
+        inputs: [{ txid: 'c'.repeat(64), vout: 0, value: 1_000, address: RECEIVE }],
+        outputs: [],
+        amount: '500',
+        fee: '100',
+        feeRate: 2,
+        submittedAt: null,
+        expiresAt: later,
+        live: true,
+        ...change,
+      } as never);
+    row('ultra', { multisigDescriptorId: randomUUID() });
+    row('testnet', { blockchain: 'BitcoinTestnet4' });
+    row('submitted', { submittedAt: new Date() });
+    const theirs = await service.prepare(OTHER_ACCOUNT, REGTEST, prepareDto({ addresses: [elsewhere] }));
+    const ownOther = await service.prepare(ACCOUNT, REGTEST, prepareDto({ addresses: [CHANGE] }));
+    const replaced = await service.prepare(ACCOUNT, REGTEST, prepareDto({ addresses: [RECEIVE] }));
+
+    const next = await service.prepare(ACCOUNT, REGTEST, prepareDto({ addresses: [RECEIVE] }));
+    expect(next.inputs[0].txid).toBe(funding.txid);
+    const live = (id: string) => store.live(store.prepared.get(id) as never);
+    expect(live(replaced.prepareId)).toBe(false);
+    for (const id of [theirs.prepareId, ownOther.prepareId, next.prepareId, 'ultra', 'testnet', 'submitted']) {
+      expect(live(id)).toBe(true);
+    }
+    expect(store.prepared.get('submitted')?.expiresAt).toBe(later);
   });
 
   it('sends the maximum without change and without RBF', async () => {
@@ -339,11 +423,10 @@ describe('prepare from the database', () => {
     }
     store.tip = { height: 105, nodeHeight: null, ageMs: 0 };
     await expect(service.prepare(ACCOUNT, REGTEST, prepareDto())).resolves.toMatchObject({ amount: 40_000 });
-    // At the bounds the tip still counts; the input is reserved by the prepare before, so the selection answers.
+    // At the bounds the tip still counts (the new prepare replaces the one before and spends its input).
     store.tip = { height: 105, nodeHeight: 105 + MAX_INDEX_LAG_BLOCKS, ageMs: MAX_TIP_AGE_MS };
-    expect(await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000' })))).toEqual({
-      status: 422,
-      code: 'InsufficientFunds',
+    await expect(service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000' }))).resolves.toMatchObject({
+      amount: 30_000,
     });
   });
 
@@ -527,8 +610,8 @@ describe('prepare from the database', () => {
   it('frees the coins of a cancelled prepare for the next prepare at once (M-03 part B)', async () => {
     const { service, store, funding } = funded();
     const first = await service.prepare(ACCOUNT, REGTEST, prepareDto());
-    // The only coin is reserved by the review the user is looking at.
-    expect(await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto()))).toEqual({
+    // The only coin is reserved by the review the user is looking at (for every prepare but a new one of the account).
+    expect(await walletCodeAsync(() => service.prepare(OTHER_ACCOUNT, REGTEST, prepareDto()))).toEqual({
       status: 422,
       code: 'InsufficientFunds',
     });
@@ -767,8 +850,10 @@ describe('submit into the outbox', () => {
 
   it('refuses another transaction, payload, account, blockchain, and unknown ids', async () => {
     const { service, store, payment, transactionHex } = await prepared();
-    store.fund(100_000, 'b');
-    const other = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000' }));
+    // Another payment of the account from other addresses: it does not replace the first one.
+    const elsewhere = p2wpkh(7, REGTEST_PARAMS);
+    store.fund(100_000, 'b', elsewhere);
+    const other = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000', addresses: [elsewhere] }));
     expect(
       await walletCodeAsync(() =>
         service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex: signedHex(other) }),
