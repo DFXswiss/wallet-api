@@ -201,12 +201,12 @@ feature is on in `dev` and off in `stg` and `prd` until it is released; `loc` fo
 or value of a route that stays on refuses it while off as named below, with the same answer or, for a `passphrase` slot,
 with 400 `SlotKindNotSupported`.
 
-| Environment (`ENVIRONMENT`) | `assetList` | `businessReceipts` | `chainReceipts` | `dfxHistory` | `fiatBalances` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` | `ultra` | `walletManagement` |
-| --------------------------- | ----------- | ------------------ | --------------- | ------------ | -------------- | ----------------- | ---------------- | ------------------ | ------- | ------------------ |
-| `prd`                       | `false`     | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false` | `false`            |
-| `stg`                       | `false`     | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false` | `false`            |
-| `dev`                       | `true`      | `true`             | `true`          | `true`       | `true`         | `true`            | `true`           | `true`             | `true`  | `true`             |
-| `loc`                       | `false`     | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false` | `false`            |
+| Environment (`ENVIRONMENT`) | `assetList` | `businessReceipts` | `chainReceipts` | `dfxHistory` | `fiatBalances` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` | `sessionReloadSecret` | `ultra` | `walletManagement` |
+| --------------------------- | ----------- | ------------------ | --------------- | ------------ | -------------- | ----------------- | ---------------- | ------------------ | --------------------- | ------- | ------------------ |
+| `prd`                       | `false`     | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false`               | `false` | `false`            |
+| `stg`                       | `false`     | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false`               | `false` | `false`            |
+| `dev`                       | `true`      | `true`             | `true`          | `true`       | `true`         | `true`            | `true`           | `true`             | `true`                | `true`  | `true`             |
+| `loc`                       | `false`     | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false`               | `false` | `false`            |
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
 - `businessReceipts`: `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`, the PDF
@@ -242,6 +242,9 @@ with 400 `SlotKindNotSupported`.
   a `credentialId`; before the feature, one without it answered 400 `BadRequest` there, before the budget.
 - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history` (section "Portfolio"), and
   the portfolio job of the sync service, which does not run while the switch is off.
+- `sessionReloadSecret`: `POST /v1/wallet/session/reload-secret`, the per-session secret of a page reload of the
+  passkey wallet (section "Reload secret"). While it is off, sign-out and a passkey revocation still erase a secret
+  stored while it was on.
 - `ultra`: the five `/v1/wallet/ultra/:blockchain/*` routes (section "DFX Ultra").
 - `walletManagement`: every route of `/v1/wallet/wallets` (section "Wallets"): the wallet list of the account,
   watch-only wallets from addresses or extended public keys, private-key wallets, their key slots, and their removal.
@@ -535,8 +538,37 @@ is. The app shows its warning before blocking a passkey from this field and does
 M-05).
 
 `POST /v1/wallet/logout` signs out: it needs a session, takes no body and answers 204. It ends exactly the session of
-its bearer token (`revoked_at = now()`); the account's other sessions stay open, and no request can name another
-session. A second sign-out of the same token answers 401 `SessionInvalid`.
+its bearer token (`revoked_at = now()`) and erases its reload secret (section "Reload secret"); the account's other
+sessions stay open, and no request can name another session. A second sign-out of the same token answers 401
+`SessionInvalid`.
+
+### Reload secret
+
+`POST /v1/wallet/session/reload-secret` (feature `sessionReloadSecret`) answers the reload secret of the session of
+its bearer token: `{ "secret": "<43 characters>" }`, 32 random bytes in base64url without padding, with
+`Cache-Control: no-store`. It needs a live session and takes no body. The first call creates the secret
+(`wallet_session.reload_secret`, migration `1799140000000-SessionReloadSecret`); every later call of the same session
+answers the same one, and every session has its own. Once the session is ended or expired it answers 401
+`SessionInvalid` and never the secret again. While the feature is off it answers 403 `WalletFeatureDisabled` before
+the session check.
+
+What it is for: the passkey wallet of DFXswiss/app keeps the open wallet over a page reload. For a wallet whose seed
+comes from the passkey it keeps the recovery words encrypted on the device, under a non-extractable key of the browser
+and under this secret, which the device holds only in memory. A copy of the browser profile therefore holds no key that
+opens the words once the session has ended: the browser's own key alone does not open them, and this service no longer
+hands out the secret. The words, their ciphertext and the browser's key never reach this service; nothing here can
+decrypt anything (CONTRIBUTING.md, "Seeds: device-encrypted ciphertext only").
+
+When the secret is erased:
+
+- sign-out (`POST /v1/wallet/logout`) and a passkey revocation erase it together with `revoked_at`;
+- the account's next call of this route erases the secrets of its expired sessions, in the same statement;
+- a sign-in deletes the expired session rows of its account.
+
+What remains: the secret of an expired session of an account that never calls this route again stays in its row until
+the account signs in again. Whoever holds both a copy of the database (a backup) and a copy of the browser profile of
+such a session can open the words; neither copy alone can. A secret is random and stored, never derived from a key of
+this service, so no key of this service can rebuild the secret of a session whose row is gone.
 
 Revoking a credential ends every session of the account; signing out ends one session. One revocation needs one
 challenge, and 5 per session allow

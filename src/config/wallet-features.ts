@@ -23,6 +23,8 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   "Password wallet" and "Wallets").
 // - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history`, the pre-computed total value
 //   of the account and its history, and the sync job that computes them (README.md, "Portfolio").
+// - `sessionReloadSecret`: `POST /v1/wallet/session/reload-secret`, the per-session secret the passkey wallet keeps
+//   its page-reload entry under, handed out only while the session is live (README.md, "Reload secret").
 // - `ultra`: the DFX Ultra 2-of-3 multisig account, the routes `/v1/wallet/ultra/:blockchain/*` (README.md, "DFX
 //   Ultra").
 // - `walletManagement`: the `/v1/wallet/wallets` routes, the wallet list of the account, watch-only wallets from
@@ -40,6 +42,7 @@ export const WALLET_FEATURES = [
   'hardwareWallets',
   'passwordWallet',
   'portfolioHistory',
+  'sessionReloadSecret',
   'ultra',
   'walletManagement',
 ] as const;
