@@ -161,7 +161,7 @@ The routes per family:
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
   `PUT /v1/wallet/addresses` with chain `bitcoin`, and every `/v1/wallet/bitcoin/:blockchain/*` route (`account`,
   `balance-history`, `descriptor`, `fees`, `prepare`, `prepare/:prepareId/cancel`, `submit`,
-  `transactions/:txid/receipt`), and every `/v1/wallet/ultra/:blockchain/*` route (`descriptor`, `account`, `prepare`,
+  `outgoing/:txid/cancel`, `transactions/:txid/receipt`), and every `/v1/wallet/ultra/:blockchain/*` route (`descriptor`, `account`, `prepare`,
   `combine`, `submit`). The Esplora, Bitcoin and Ultra routes belong to this family for every blockchain id
   (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
   the blockchain lookup, so an unknown id answers 403 rather than 404 while the family is off.
@@ -683,7 +683,7 @@ network (`bc1q`, `tb1q`, `bcrt1q`); bech32 addresses are accepted in all lower o
 lower case. All amounts are integer sats.
 
 Errors have the shape `{ statusCode, code, message }`. For the codes listed below, `message` repeats `code`. The codes that `account`,
-`prepare`, `prepare/:prepareId/cancel` and `submit` raise themselves are in the catalog `src/common/wallet-error-catalog.ts`; on every route that
+`prepare`, `prepare/:prepareId/cancel`, `submit` and `outgoing/:txid/cancel` raise themselves are in the catalog `src/common/wallet-error-catalog.ts`; on every route that
 raises one of them the answer adds `userMessage` (a sentence meant for the user) and `retryable` (whether the same
 request can succeed when it is sent again). `BadRequest`, `PayloadTooLarge`, the session codes,
 `WalletFamilyDisabled` and `WalletFeatureDisabled` are not in the catalog. The life cycle of a payment is
@@ -699,7 +699,8 @@ A body of another content type (form bodies included), or without a content type
 body and answers 400 `BadRequest` for the missing required fields.
 
 `account`, `fees`, and `descriptor` (step 3 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)),
-`balance-history` (step 5), and `prepare`, `prepare/:prepareId/cancel` and `submit` (step 6) answer from the database
+`balance-history` (step 5), `prepare`, `prepare/:prepareId/cancel` and `submit` (step 6), and `outgoing/:txid/cancel`
+answer from the database
 of this service; the sync
 service fills it and sends the transactions. They depend on no Esplora upstream. So does `transactions/:txid/receipt`.
 
@@ -1332,7 +1333,8 @@ that the replacement pays only back to the wallet, shows the fee and the refund,
   `PaymentCancelled`.
 
 The route uses the prepare budget (429 `PrepareRateLimited`) and the cap of live prepares, and runs under the locks of
-prepare and submit. Errors (in the catalog): 404 `EsploraNotConfigured`, 404 `PaymentNotFound` (no payment of the
+prepare and submit. Errors (in the catalog): 400 `AddressesOfSeveralWallets` (a wallet of the account was added
+for one of the payment's input addresses after the payment), 404 `EsploraNotConfigured`, 404 `PaymentNotFound` (no payment of the
 account with this txid on this blockchain), 409 `PaymentConfirmed`, `PaymentNotBroadcast` (still `queued`; retryable),
 `PaymentNotCancellable` (rejected, failed, replaced, or a replacement itself), `CancelPending`, `PaymentHasDescendants`,
 `PaymentUnresolved`, 422 `CancelNotAffordable`, 503 `ChainSyncStale`, `FeeEstimatesStale`, `FeeEstimatesUnavailable`

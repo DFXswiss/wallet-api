@@ -1,5 +1,5 @@
 /**
- * The codes of the payment routes (`POST account`, `prepare`, `prepare/:prepareId/cancel`, `submit` of
+ * The codes of the payment routes (`POST account`, `prepare`, `prepare/:prepareId/cancel`, `submit`, `outgoing/:txid/cancel` of
  * `/v1/wallet/bitcoin/:blockchain/`) with the
  * sentence the user sees (`userMessage`) and whether the same request can succeed when it is sent again (`retryable`).
  * The client shows `userMessage` (the passkey app uses the English sentence as its translation key) and offers a retry

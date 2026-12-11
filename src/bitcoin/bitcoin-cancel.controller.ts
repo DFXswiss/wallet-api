@@ -30,7 +30,8 @@ export class BitcoinCancelController {
   @ApiCreatedResponse({
     type: BitcoinCancelPrepareResponseDto,
     description:
-      'The prepared replacement; sign it and pass it to `submit` with its `prepareId`. 404 `PaymentNotFound`; 409 ' +
+      'The prepared replacement; sign it and pass it to `submit` with its `prepareId`. 400 `AddressesOfSeveralWallets`; ' +
+      '404 `PaymentNotFound`; 409 ' +
       '`PaymentConfirmed`, `PaymentNotBroadcast`, `PaymentNotCancellable`, `CancelPending`, `PaymentHasDescendants`, ' +
       '`PaymentUnresolved`; 422 `CancelNotAffordable`; 429 `PrepareRateLimited`; 503 `ChainSyncStale`, ' +
       '`FeeEstimatesStale`, `FeeEstimatesUnavailable`, `SpendLockBusy`.',

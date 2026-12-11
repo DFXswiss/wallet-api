@@ -250,7 +250,7 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
      every block goes back to `broadcast` and is sent again, and so is a broadcast one the chain sync saw dropped; a
      queued or broadcast payment whose cancelling replacement (`replaces_txid`, feature `bitcoinCancel`) is in a block
      becomes `replaced`, and a `replaced` one whose replacement left every block again goes back to `broadcast` and is
-     sent again (a stale mempool view of the payment does not take `replaced` away);
+     sent again once that replacement is no longer `broadcast` (step 2; a stale mempool view of the payment does not take `replaced` away);
   2. takes the due rows one by one (`FOR UPDATE SKIP LOCKED`, the attempt and its result in one database transaction,
      so a crash leaves the row due) and sends each with `blockchain.transaction.broadcast`: the txid back, or "already
      in the mempool / in the chain", is `broadcast`; a reason of the node for a transaction it will not take (spent
