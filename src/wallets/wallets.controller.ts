@@ -104,8 +104,9 @@ export class WalletsController {
 
   /**
    * The script types of an extended public key with the state of their first addresses. Every call takes one read of
-   * the budget before the service runs, as every route does; the service takes a write on top only when the call adds
-   * requests of addresses for the account, so the polling while `complete` is false keeps the wallet writes.
+   * the budget before the service runs (the list does the same; every other route takes a write); the service takes a
+   * write on top only when the call adds requests of addresses for the account, so the polling while `complete` is
+   * false keeps the wallet writes.
    */
   @Post('xpub/candidates')
   @HttpCode(200)

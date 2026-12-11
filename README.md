@@ -1900,9 +1900,9 @@ scriptType, descriptor, state, txCount, balance: { confirmed, unconfirmed, total
   transaction once and `balance` is in satoshis, both from the addresses the account sees, as in `POST account` (for a
   candidate with a refused address they count only what is known, possibly 0). A candidate check leaves its address
   requests on the account, as `POST account` does: they expire by the usual windows and count in the portfolio until
-  then. `complete` is false while a candidate is
-  `syncing`: the client asks again, at most every 5 seconds, until it is true. Budget: like every route, each call
-  takes one of the 600 reads in the order above, before the service runs (429 `WalletsRateLimited` then, with nothing
+  then. `complete` is false while a candidate is `syncing`: the client asks again, at most every 5 seconds, until it is
+  true. Budget: each call takes one of the 600 reads in the order above, as the list does, before the service runs
+  (429 `WalletsRateLimited` then, with nothing
   parsed, derived, or read). A call that also adds a request of the account (an address it has not asked for within
   the request window and that its own descriptor does not derive, so normally the first call for a key) takes one of
   the 60 writes on top, before anything is requested (429 `WalletsRateLimited` when they are used up, with nothing
