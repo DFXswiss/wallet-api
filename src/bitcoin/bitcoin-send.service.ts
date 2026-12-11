@@ -609,7 +609,12 @@ export class BitcoinSendService {
       }
       // A cancelling replacement (feature `bitcoinCancel`) is queued only while its payment can still be cancelled:
       // not after it confirmed, was replaced, got a descendant, or while another replacement of it is prepared or out.
+      // A replacement prepared while the feature was on is not queued after it was switched off (403
+      // `WalletFeatureDisabled`); one that is queued already keeps its outcome, answered above.
       if (locked.replacesTxid) {
+        if (!this.cancelEnabled) {
+          throw WalletErrors.walletFeatureDisabled();
+        }
         const payment = await spend.lockOutgoing(locked.replacesTxid, walletAccountId, locked.id);
         const refusal = payment
           ? cancelRefusal({

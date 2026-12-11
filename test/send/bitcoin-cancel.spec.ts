@@ -328,6 +328,36 @@ describe('prepareCancel', () => {
     ).resolves.toMatchObject({ body: { txid: cancel.txid } });
   });
 
+  it('does not queue a replacement prepared before bitcoinCancel was switched off', async () => {
+    const features = featuresWith({});
+    const context = sendSetup({ features });
+    context.store.fund(100_000, 'a');
+    context.store.synced(CHANGE);
+    const { service, store } = context;
+    const payment = await service.prepare(ACCOUNT, REGTEST, prepareDto());
+    await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex: signedHex(payment) });
+    const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    const switched = jest
+      .spyOn(features, 'isEnabled')
+      .mockImplementation((feature) => feature !== 'bitcoinCancel');
+    expect(
+      await walletCodeAsync(() =>
+        service.submit(ACCOUNT, REGTEST, { prepareId: cancel.prepareId, transactionHex: signedHex(cancel) }),
+      ),
+    ).toEqual({ status: 403, code: 'WalletFeatureDisabled' });
+    expect(store.rowOf(cancel.prepareId)).toBeUndefined();
+    // A payment that is no replacement is submitted as before while the feature is off.
+    expect(
+      (await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex: signedHex(payment) }))
+        .body,
+    ).toMatchObject({ txid: payment.txid });
+    // Switched on again, the same prepared replacement is queued.
+    switched.mockRestore();
+    await expect(
+      service.submit(ACCOUNT, REGTEST, { prepareId: cancel.prepareId, transactionHex: signedHex(cancel) }),
+    ).resolves.toMatchObject({ body: { txid: cancel.txid } });
+  });
+
   it('shows the replacement that is out, not a newer refused one', async () => {
     const { service, store, payment } = await sent();
     const first = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);

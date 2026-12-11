@@ -210,7 +210,8 @@ with 400 `SlotKindNotSupported`.
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
 - `bitcoinCancel`: `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel` (section "Cancel a payment"); while it
-  is off, `cancellable` of every outgoing row is `false`. The sync service follows a replacement made while it was on
+  is off, `cancellable` of every outgoing row is `false` and `POST submit` queues no replacement (403
+  `WalletFeatureDisabled`). The sync service follows a replacement queued while it was on
   whatever the switch says (its status `replaced`), and the account keeps showing its `cancellation`.
 - `businessReceipts`: `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`, the PDF
   receipt of a history entry and the CoinTracking export (section "Business receipts"). Both also need `dfxHistory`.
@@ -808,10 +809,15 @@ read-only snapshot of the database, so balances, outputs, history, and tip are o
   the passkey wallet; the wallet is recorded when the transaction is queued and stays when the import or the
   private-key wallet is deleted once its payments are final),
   those not final yet and those that became final in the last 7 days, newest first, at most 50: `{ txid, prepareId, status, amount,
-fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, reason }`. `status` is `queued` (the
+fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, reason, replacesTxid, cancellable,
+  cancellation }`. `status` is `queued` (the
   sync service has not sent it yet), `broadcast` (the node took it), `confirmed` (in a block; back to `broadcast` if a
-  reorg removes the block), `rejected` (the node refused it, for example because its inputs were spent elsewhere), or
-  `failed` (not sent within 24 hours); `reason` is the node's reason for `rejected` and `failed`. Show a `queued` or
+  reorg removes the block), `rejected` (the node refused it, for example because its inputs were spent elsewhere),
+  `failed` (not sent within 24 hours), or `replaced` (its cancelling replacement is in a block; feature
+  `bitcoinCancel`); `reason` is the node's reason for `rejected` and `failed`. `replacesTxid` (the payment a
+  cancelling replacement replaces, else null), `cancellable` (always `false` while `bitcoinCancel` is off) and
+  `cancellation` (`{ txid, state, fee, refund, reason }` of the payment's newest replacement, else null) are explained
+  in "Cancel a payment". Show a `queued` or
   `broadcast` transaction as pending until `history` has it: its inputs are reserved, and prepare does not spend them.
 - `unresolvedPayment`: the account's oldest `queued` transaction of this blockchain, in the shape of `outgoing[]`, or
   null. While there is one, `prepare` (and `submit` of another prepared payment) answers 409 `PaymentUnresolved`. It may
@@ -1254,6 +1260,12 @@ Errors:
   or the id of a DFX Ultra prepared payment (submitted or not; section "DFX Ultra").
 - 409 `PaymentNotSubmitted`: without a signed transaction, for a payment whose signed transaction never arrived.
 - 409 `PaymentUnresolved` (with `Retry-After` and `prepareId`): another payment of the account is `queued`.
+- 409 `PaymentCancelled`: the payment is `replaced`, its cancelling replacement is in a block (feature `bitcoinCancel`,
+  "Cancel a payment").
+- For a cancelling replacement only ("Cancel a payment"), checked again under the spend lock before it is queued:
+  403 `WalletFeatureDisabled` (the feature `bitcoinCancel` was switched off after it was prepared), 404
+  `PaymentNotFound`, 409 `PaymentConfirmed`, `PaymentNotBroadcast`, `PaymentNotCancellable`, `CancelPending`,
+  `PaymentHasDescendants`. Nothing is queued.
 - 410 `PrepareExpired`: the prepared payment expired before it was submitted.
 - 413 `PayloadTooLarge`: JSON request body larger than 1 MB.
 - 422 `TransactionMismatch`: the transaction's txid differs from the prepared one.
@@ -1319,7 +1331,9 @@ that the replacement pays only back to the wallet, shows the fee and the refund,
   refused (or that could not be sent for 24 hours) can be followed by another one. While another payment of the
   account is `queued`, 409 `PaymentUnresolved`. `POST submit` checks the same again for a replacement, under the spend
   lock, so a replacement is never queued for a payment that confirmed, was replaced, got a descendant, or got another
-  replacement meanwhile.
+  replacement meanwhile. Nor is a replacement queued after `bitcoinCancel` was switched off (403
+  `WalletFeatureDisabled`); one that is queued already is sent and followed (CONTRIBUTING.md, Feature configuration,
+  point 5).
 - **Hardware wallets.** With the body `{ "bip32Derivation": true }` (feature `hardwareWallets`, 403
   `WalletFeatureDisabled` while it is off) every input and the refund output carry the BIP-32 derivation of the
   registered descriptor of the account, as on `prepare` (422 `DerivationUnknown` otherwise).
