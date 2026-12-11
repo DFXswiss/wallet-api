@@ -38,6 +38,11 @@ describe('wallet routes', () => {
       calls.push(['xpub', ...args]),
       { wallet: { id: 'x' }, created: true }
     ),
+    createDescriptorWallet: async (...args: unknown[]) => (
+      calls.push(['descriptor', ...args]),
+      { wallet: { id: 'd' }, created: false }
+    ),
+    xpubCandidates: async (...args: unknown[]) => (calls.push(['candidates', ...args]), { candidates: [] }),
     createPrivateKeyWallet: async (...args: unknown[]) => (calls.push(['key', ...args]), { id: 'k' }),
     addSlot: async (...args: unknown[]) => (calls.push(['addSlot', ...args]), { id: 's' }),
     removeSlot: async (...args: unknown[]) => void calls.push(['removeSlot', ...args]),
@@ -67,6 +72,14 @@ describe('wallet routes', () => {
     expect(await controller.createXpubWallet(request, { blockchain: 'b' } as never, response)).toEqual({ id: 'x' });
     // A new wallet keeps the 201 of the route.
     expect(statuses).toEqual([]);
+    // The existing wallet of a descriptor answers 200, as on the xpub route.
+    expect(await controller.createDescriptorWallet(request, { descriptor: 'w' } as never, response)).toEqual({
+      id: 'd',
+    });
+    expect(statuses).toEqual([200]);
+    expect(await controller.xpubCandidates(request, { extendedKey: 'x' } as never, response)).toEqual({
+      candidates: [],
+    });
     await controller.createPrivateKeyWallet(request, { id: 'i' } as never, response);
     await controller.addSlot(request, 'i', { id: 's' } as never, response);
     await controller.removeSlot(request, 'i', 's', response);
@@ -76,6 +89,8 @@ describe('wallet routes', () => {
       ['list', ACCOUNT, { kind: 'xpub', blockchain: 'Bitcoin' }],
       ['address', ACCOUNT, { blockchain: 'b' }],
       ['xpub', ACCOUNT, { blockchain: 'b' }],
+      ['descriptor', ACCOUNT, { descriptor: 'w' }],
+      ['candidates', ACCOUNT, { extendedKey: 'x' }],
       ['key', ACCOUNT, { id: 'i' }],
       ['addSlot', ACCOUNT, 'i', { id: 's' }],
       ['removeSlot', ACCOUNT, 'i', 's'],
@@ -119,6 +134,8 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
     list: jest.fn(async () => ({ items: [] })),
     createAddressWallet: jest.fn(async () => ({ id: 'a' })),
     createXpubWallet: jest.fn(async () => ({ wallet: { id: 'x' }, created: true })),
+    createDescriptorWallet: jest.fn(async () => ({ wallet: { id: 'w' }, created: true })),
+    xpubCandidates: jest.fn(async () => ({ candidates: [], complete: true })),
     createPrivateKeyWallet: jest.fn(async () => ({ id: 'k' })),
     addSlot: jest.fn(async () => ({ id: 's' })),
     removeSlot: jest.fn(async () => undefined),
@@ -130,6 +147,8 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
     ['GET', '', undefined],
     ['POST', '/addresses', { blockchain: 'Bitcoin', addresses: ['bc1q'] }],
     ['POST', '/xpub', { blockchain: 'Bitcoin', extendedKey: 'xpub' }],
+    ['POST', '/xpub/candidates', { blockchain: 'Bitcoin', extendedKey: 'xpub' }],
+    ['POST', '/descriptor', { blockchain: 'Bitcoin', descriptor: 'wpkh(xpub/<0;1>/*)' }],
     ['POST', '/private-key', { id: ID, blockchain: 'Bitcoin', publicKey: '02' }],
     ['POST', `/${ID}/slots`, { id: SLOT }],
     ['POST', `/${ID}/slots/${SLOT}/delete`, {}],
@@ -235,6 +254,63 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
     const existing = await post();
     expect(existing.status).toBe(200);
     expect(await existing.json()).toEqual({ id: 'e' });
+  });
+
+  it('answers 201 for a new descriptor wallet and 200 for the existing one, 200 with the candidates', async () => {
+    await start(true);
+    const post = (path: string, body: unknown) =>
+      fetch(`${baseUrl}/v1/wallet/wallets${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer good-token' },
+        body: JSON.stringify(body),
+      });
+    const descriptor = { blockchain: 'Bitcoin', descriptor: 'wpkh(xpub/<0;1>/*)' };
+    const created = await post('/descriptor', descriptor);
+    expect(created.status).toBe(201);
+    expect(await created.json()).toEqual({ id: 'w' });
+    service.createDescriptorWallet.mockResolvedValueOnce({ wallet: { id: 'e' }, created: false });
+    const existing = await post('/descriptor', descriptor);
+    expect(existing.status).toBe(200);
+    expect(await existing.json()).toEqual({ id: 'e' });
+    const candidates = await post('/xpub/candidates', { blockchain: 'Bitcoin', extendedKey: 'xpub' });
+    expect(candidates.status).toBe(200);
+    expect(await candidates.json()).toEqual({ candidates: [], complete: true });
+    expect(service.xpubCandidates.mock.calls).toEqual([[ACCOUNT, { blockchain: 'Bitcoin', extendedKey: 'xpub' }]]);
+    expect(service.createDescriptorWallet.mock.calls).toEqual([
+      [ACCOUNT, descriptor],
+      [ACCOUNT, descriptor],
+    ]);
+  });
+
+  it('refuses a private key inside a descriptor or as the key of the candidates before the service', async () => {
+    await start(true);
+    const xprv = accountKey('x', "m/84'/0'/0'").privateExtendedKey;
+    const tprv = accountKey('t', "m/84'/1'/0'").privateExtendedKey;
+    for (const [path, body] of [
+      ['/descriptor', { blockchain: 'Bitcoin', descriptor: `wpkh([01020304/84h/0h/0h]${xprv}/<0;1>/*)` }],
+      ['/descriptor', { blockchain: 'BitcoinRegtest', descriptor: `wpkh(${WIF_MAIN})` }],
+      ['/xpub/candidates', { blockchain: 'BitcoinRegtest', extendedKey: `[01020304/84h/1h/0h]${tprv}` }],
+    ] as const) {
+      expect(await call('POST', path, body, true)).toEqual({ status: 400, code: 'PlaintextSecretRefused' });
+    }
+    expect(service.createDescriptorWallet).not.toHaveBeenCalled();
+    expect(service.xpubCandidates).not.toHaveBeenCalled();
+  });
+
+  it('counts each candidate check and each descriptor wallet against the write budget', async () => {
+    const controller = new WalletsController(service as unknown as WalletsService, new WalletsLimiter());
+    const request = { walletAccountId: ACCOUNT } as AuthenticatedRequest;
+    const response = { setHeader: jest.fn(), status: jest.fn() } as never;
+    for (let n = 0; n < WALLETS_WRITES_PER_HOUR / 2; n++) {
+      await controller.xpubCandidates(request, {} as never, response);
+      await controller.createDescriptorWallet(request, {} as never, response);
+    }
+    expect(
+      await failure(Promise.resolve().then(() => controller.xpubCandidates(request, {} as never, response))),
+    ).toBe('429 WalletsRateLimited');
+    expect(await failure(controller.createDescriptorWallet(request, {} as never, response))).toBe(
+      '429 WalletsRateLimited',
+    );
   });
 
   it('passes kind and blockchain of the query to the list, as they arrive', async () => {

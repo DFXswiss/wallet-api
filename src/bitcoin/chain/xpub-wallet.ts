@@ -93,9 +93,10 @@ export async function topUpXpubWallet(
      FROM "account_wallet_address" f WHERE f."wallet_id" = $1 GROUP BY f."chain"`,
     [walletId],
   );
-  // The descriptor was checked when the wallet was stored, on its blockchain.
+  // The descriptor was checked when the wallet was stored, on its blockchain; one of `POST wallets/descriptor` may
+  // carry any origin path.
   const network = bitcoinNetwork(wallet.blockchain) as NonNullable<ReturnType<typeof bitcoinNetwork>>;
-  const descriptor = parseWalletDescriptor(wallet.descriptor, network, DESCRIPTOR_SCRIPT_TYPES);
+  const descriptor = parseWalletDescriptor(wallet.descriptor, network, DESCRIPTOR_SCRIPT_TYPES, { anyOrigin: true });
   const derived: { address: string; chain: AddressChain; index: number }[] = [];
   for (const chain of [0, 1] as const) {
     const row = chains.find((entry) => Number(entry.chain) === chain);

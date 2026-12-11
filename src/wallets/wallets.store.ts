@@ -8,6 +8,7 @@ import {
   requestWatchedAddresses,
 } from '../bitcoin/chain/chain.store';
 import { lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
+import { readSnapshot } from '../database/read-snapshot';
 import type { FixedAddress } from './wallet-keys';
 
 /** Kinds of `account_wallet`; the passkey wallet and the imported seeds have tables of their own. */
@@ -54,6 +55,9 @@ export type WalletAddressRow = FixedAddress & {
    */
   refused: boolean;
 };
+
+/** What the account sees of one candidate's addresses (`WalletsStore.candidateStates`); amounts in satoshis. */
+export type CandidateState = { syncing: boolean; txCount: number; confirmed: number; unconfirmed: number };
 
 /** Why a write stored nothing. */
 export type WalletRefusal = 'too-many' | 'too-many-addresses' | 'address-in-wallet' | 'registered-in-account';
@@ -346,6 +350,52 @@ export class WalletsStore {
       );
       const added = await topUpXpubWallet(manager, walletAccountId, id, cap);
       return added === 'too-many-addresses' ? added : { id, created: true };
+    });
+  }
+
+  /**
+   * The state of each group of addresses (the candidates of `POST wallets/xpub/candidates`): all of them are first
+   * requested for the account like the given addresses of `POST account` (`requestWatchedAddresses`, one transaction,
+   * `too-many-addresses` and nothing written beyond `cap` or the waiting-request cap), then read on one snapshot. An
+   * address the sync service has not synced since the account first asked for it counts as `syncing` and is not read,
+   * whatever its rows hold, as in `POST account`; `txCount` counts each transaction of a group once.
+   */
+  async candidateStates(
+    walletAccountId: string,
+    blockchain: string,
+    groups: readonly (readonly string[])[],
+    cap: number,
+  ): Promise<CandidateState[] | 'too-many-addresses'> {
+    const all = [...new Set(groups.flat())];
+    const requested = await this.dataSource.transaction((manager) =>
+      requestWatchedAddresses(manager, blockchain, walletAccountId, all, cap),
+    );
+    if (!requested) {
+      return 'too-many-addresses';
+    }
+    const visible = new Set(requested.filter((row) => row.visible).map((row) => row.address));
+    return readSnapshot(this.dataSource, async (db) => {
+      const states: CandidateState[] = [];
+      for (const group of groups) {
+        const read = group.filter((address) => visible.has(address));
+        const [row] = await db.query(
+          `SELECT
+             (SELECT COALESCE(sum(w."confirmed_balance"), 0) FROM "btc_watched_address" w
+              WHERE w."blockchain" = $1 AND w."address" = ANY($2::text[])) AS "confirmed",
+             (SELECT COALESCE(sum(w."unconfirmed_balance"), 0) FROM "btc_watched_address" w
+              WHERE w."blockchain" = $1 AND w."address" = ANY($2::text[])) AS "unconfirmed",
+             (SELECT count(DISTINCT a."txid") FROM "btc_address_transaction" a
+              WHERE a."blockchain" = $1 AND a."address" = ANY($2::text[])) AS "txCount"`,
+          [blockchain, read],
+        );
+        states.push({
+          syncing: read.length < group.length,
+          txCount: Number(row.txCount),
+          confirmed: Number(row.confirmed),
+          unconfirmed: Number(row.unconfirmed),
+        });
+      }
+      return states;
     });
   }
 

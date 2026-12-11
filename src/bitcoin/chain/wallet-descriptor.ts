@@ -118,8 +118,66 @@ const PATTERNS: Readonly<Record<DescriptorScriptType, RegExp>> = Object.freeze(
   ) as Record<DescriptorScriptType, RegExp>,
 );
 
+/**
+ * The same account descriptors with any origin path (`[fingerprint]` alone up to any number of steps, each hardened or
+ * not), the stored form of an `xpub` wallet from `POST wallets/descriptor`. Groups: 1 fingerprint, 2 the steps
+ * (`/84h/0h/0h`), 3 account key.
+ */
+const ANY_ORIGIN_PATTERNS: Readonly<Record<DescriptorScriptType, RegExp>> = Object.freeze(
+  Object.fromEntries(
+    DESCRIPTOR_SCRIPT_TYPES.map((type) => {
+      const [open, close] = WRAPPER[type];
+      const key = `\\[([0-9a-fA-F]{8})((?:\\/[0-9]+['hH]?)*)\\]([1-9A-HJ-NP-Za-km-z]{100,120})\\/<0;1>\\/\\*`;
+      return [type, new RegExp(`^${escapeRegExp(open)}${key}${escapeRegExp(close)}$`)];
+    }),
+  ) as Record<DescriptorScriptType, RegExp>,
+);
+
 /** Hardened indexes are below 2^31. */
 const MAX_HARDENED_INDEX = 0x7fffffff;
+
+/** The steps of an origin path (`/84h/0h/0`) as BIP-32 indexes, or undefined for a step beyond 2^31 - 1. */
+function originSteps(text: string): number[] | undefined {
+  const steps = text
+    .split('/')
+    .slice(1)
+    .map((step) => {
+      const hardened = /['hH]$/.test(step);
+      const value = Number(hardened ? step.slice(0, -1) : step);
+      return value > MAX_HARDENED_INDEX ? NaN : value + (hardened ? HARDENED_OFFSET : 0);
+    });
+  return steps.some(Number.isNaN) ? undefined : steps;
+}
+
+/**
+ * The key of an `xpub` wallet descriptor with any origin ({@link ANY_ORIGIN_PATTERNS}): the key must be at the depth
+ * the origin names. The origin is not checked against the script type or the network; the route that stores such a
+ * descriptor checked the key's network when it was stored.
+ */
+function parseAnyOrigin(
+  body: string,
+  network: BitcoinNetwork,
+  scriptType: DescriptorScriptType,
+): WalletDescriptor | undefined {
+  const match = ANY_ORIGIN_PATTERNS[scriptType].exec(body);
+  const path = match ? originSteps(match[2]) : undefined;
+  if (!match || !path) {
+    return undefined;
+  }
+  let key: HDKey;
+  try {
+    key = HDKey.fromExtendedKey(match[3], network.params.bech32 === 'bc' ? VERSIONS.main : VERSIONS.test);
+  } catch {
+    throw new Error('descriptor key is not an extended public key of this network');
+  }
+  if (key.privateKey) {
+    throw new Error('descriptor holds a private key');
+  }
+  if (key.depth !== path.length) {
+    throw new Error('descriptor key is not at the depth of its origin');
+  }
+  return { key, network, scriptType, origin: { fingerprint: parseInt(match[1], 16), path } };
+}
 
 /** The script type of a descriptor text by its outer function, or `undefined` for any other text. */
 export function descriptorScriptType(descriptor: string): DescriptorScriptType | undefined {
@@ -136,18 +194,27 @@ export function descriptorScriptType(descriptor: string): DescriptorScriptType |
  * `tr([…/86h/…]xpub/<0;1>/*)` (BIP-86), `sh(wpkh([…/49h/…]xpub/<0;1>/*))` (BIP-49), `pkh([…/44h/…]xpub/<0;1>/*)`
  * (BIP-44). `allowed` defaults to `wpkh` alone, the passkey wallet. The origin is required and must be the account path
  * of the script type on the network: coin type 0 on mainnet, 1 on the test networks; the key must be at its depth (3).
- * Only public keys: a private key is refused.
+ * Only public keys: a private key is refused. With `anyOrigin` (the stored descriptor of an `xpub` wallet, README
+ * "Wallets", `POST wallets/descriptor`) the origin may be any path, the key at its depth; such a descriptor reserves
+ * nothing and is never registered (`btc_wallet_descriptor` keeps the account path).
  */
 export function parseWalletDescriptor(
   descriptor: string,
   network: BitcoinNetwork,
   allowed: readonly DescriptorScriptType[] = ['wpkh'],
+  options: { anyOrigin?: boolean } = {},
 ): WalletDescriptor {
   const [body, checksum, ...rest] = descriptor.trim().split('#');
   if (rest.length > 0 || (checksum !== undefined && descriptorChecksum(body) !== checksum)) {
     throw new Error('descriptor checksum does not match');
   }
   const scriptType = descriptorScriptType(body);
+  if (options.anyOrigin && scriptType && allowed.includes(scriptType)) {
+    const parsed = parseAnyOrigin(body, network, scriptType);
+    if (parsed) {
+      return parsed;
+    }
+  }
   const match = scriptType && allowed.includes(scriptType) ? PATTERNS[scriptType].exec(body) : null;
   if (!scriptType || !match) {
     throw new Error(

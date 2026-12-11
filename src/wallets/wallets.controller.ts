@@ -15,9 +15,12 @@ import { ImportedSeedSlotDto, ImportedSeedSlotRequestDto } from '../encrypted-se
 import { PlaintextSecretGuard } from './plaintext-secret.guard';
 import {
   AddressWalletRequestDto,
+  DescriptorWalletRequestDto,
   PrivateKeyWalletRequestDto,
   WalletDto,
   WalletListDto,
+  XpubCandidatesDto,
+  XpubCandidatesRequestDto,
   XpubWalletRequestDto,
 } from './wallets.dto';
 import { WalletsLimiter } from './wallets-limiter';
@@ -93,6 +96,41 @@ export class WalletsController {
     @Res({ passthrough: true }) response: Response,
   ) {
     const { wallet, created } = await this.wallets.createXpubWallet(this.budget('write', request, response), dto);
+    if (!created) {
+      response.status(200);
+    }
+    return wallet;
+  }
+
+  /**
+   * The script types of an extended public key with the state of their first addresses. A write: it requests the
+   * addresses for the account (the write budget), and the client asks again while `complete` is false.
+   */
+  @Post('xpub/candidates')
+  @HttpCode(200)
+  @ApiOkResponse({ type: XpubCandidatesDto })
+  xpubCandidates(
+    @Req() request: AuthenticatedRequest,
+    @Body() dto: XpubCandidatesRequestDto,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    return this.wallets.xpubCandidates(this.budget('write', request, response), dto);
+  }
+
+  /** As `POST xpub`: 201 with the new wallet; 200 with the account's existing `xpub` wallet of the same descriptor. */
+  @Post('descriptor')
+  @HttpCode(201)
+  @ApiCreatedResponse({ type: WalletDto, description: 'The new xpub wallet.' })
+  @ApiOkResponse({
+    type: WalletDto,
+    description: 'The xpub wallet of this account with the same key and descriptor, which exists already.',
+  })
+  async createDescriptorWallet(
+    @Req() request: AuthenticatedRequest,
+    @Body() dto: DescriptorWalletRequestDto,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    const { wallet, created } = await this.wallets.createDescriptorWallet(this.budget('write', request, response), dto);
     if (!created) {
       response.status(200);
     }
