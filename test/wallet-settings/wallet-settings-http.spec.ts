@@ -104,10 +104,14 @@ describe('/v1/wallet/settings (feature walletSettings)', () => {
     }
   });
 
-  it('answers CHF for an account without a stored setting, and the stored currency otherwise, never cached', async () => {
+  it('answers CHF without a stored setting, and the stored currency otherwise, never cached', async () => {
     const empty = await start(true);
     try {
-      expect(await call(empty.baseUrl, 'GET')).toMatchObject({ status: 200, cache: 'no-store', body: { currency: 'CHF' } });
+      expect(await call(empty.baseUrl, 'GET')).toMatchObject({
+        status: 200,
+        cache: 'no-store',
+        body: { currency: 'CHF' },
+      });
       expect(empty.dataSource.query.mock.calls).toEqual([[READ_SETTINGS_SQL, [ACCOUNT]]]);
     } finally {
       await empty.app.close();

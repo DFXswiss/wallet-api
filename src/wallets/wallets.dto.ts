@@ -85,7 +85,8 @@ export class WalletNameRequestDto {
     type: String,
     nullable: true,
     maxLength: MAX_WALLET_NAME_LENGTH,
-    description: 'The name of the watch-only wallet, trimmed, 1 to 64 characters without control characters; null clears it.',
+    description:
+      'The name of the watch-only wallet, trimmed, 1 to 64 characters without control characters; null clears it.',
   })
   @ValidateIf((_object: object, value: unknown) => value !== null)
   @IsString()

@@ -6,6 +6,16 @@ export const WALLET_CURRENCIES = ['CHF', 'EUR', 'USD'] as const;
 /** The longest name of a watch-only wallet, in characters. */
 export const MAX_WALLET_NAME_LENGTH = 64;
 
+/** Adds the name of a watch-only wallet to `account_wallet` with its check and its column grant. */
+export async function addWalletNameColumn(queryRunner: QueryRunner): Promise<void> {
+  await queryRunner.query(
+    `ALTER TABLE "account_wallet" ADD COLUMN "name" text NULL CONSTRAINT "CHK_account_wallet_name" CHECK (
+      "name" IS NULL
+      OR ("kind" IN ('xpub', 'address') AND char_length("name") BETWEEN 1 AND ${MAX_WALLET_NAME_LENGTH}))`,
+  );
+  await queryRunner.query(`GRANT UPDATE ("name") ON "account_wallet" TO "${API_ROLE}"`);
+}
+
 /**
  * The wallet data the device no longer keeps (owner decision of 2026-12-12: the device stores no wallet data), stored
  * here instead:
@@ -21,15 +31,6 @@ export const MAX_WALLET_NAME_LENGTH = 64;
  * only the name of a wallet (`account_wallet` keeps its other grants: rows are written once and deleted). The sync
  * service reads neither.
  */
-/** Adds the name of a watch-only wallet to `account_wallet` with its check and its column grant. */
-export async function addWalletNameColumn(queryRunner: QueryRunner): Promise<void> {
-  await queryRunner.query(
-    `ALTER TABLE "account_wallet" ADD COLUMN "name" text NULL CONSTRAINT "CHK_account_wallet_name" CHECK (
-      "name" IS NULL OR ("kind" IN ('xpub', 'address') AND char_length("name") BETWEEN 1 AND ${MAX_WALLET_NAME_LENGTH}))`,
-  );
-  await queryRunner.query(`GRANT UPDATE ("name") ON "account_wallet" TO "${API_ROLE}"`);
-}
-
 export class WalletSettingsNames1799170000000 implements MigrationInterface {
   name = 'WalletSettingsNames1799170000000';
 

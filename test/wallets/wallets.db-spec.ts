@@ -1369,10 +1369,18 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         name: '  Cold storage  ',
       });
       expect(address.name).toBe('Cold storage');
-      const xpub = await named.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(11), name: 'Ledger' });
+      const xpub = await named.createXpubWallet(ACCOUNT, {
+        blockchain: REGTEST,
+        extendedKey: tpub84(11),
+        name: 'Ledger',
+      });
       expect([xpub.created, xpub.wallet.name]).toEqual([true, 'Ledger']);
       // Registered again: the existing wallet keeps its name.
-      const again = await named.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(11), name: 'New' });
+      const again = await named.createXpubWallet(ACCOUNT, {
+        blockchain: REGTEST,
+        extendedKey: tpub84(11),
+        name: 'New',
+      });
       expect([again.created, again.wallet.id, again.wallet.name]).toEqual([false, xpub.wallet.id, 'Ledger']);
       // Without a name, or with null, a wallet has none.
       const plain = await named.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(51)] });

@@ -26,8 +26,9 @@ import { WALLET_KINDS, WalletsService } from './wallets.service';
 
 /**
  * `/v1/wallet/wallets` (README, "Wallets"). Order: WalletFeatureGuard (403 `WalletFeatureDisabled` while
- * `walletManagement` is off, and for `POST :id/name` also while `walletNames` is off), SessionGuard, PlaintextSecretGuard (400 `PlaintextSecretRefused`), the ValidationPipe (JSON
- * types only), the per-account budget, then the service, which reads and writes only this service's database.
+ * `walletManagement` is off, and for `POST :id/name` also while `walletNames` is off), SessionGuard,
+ * PlaintextSecretGuard (400 `PlaintextSecretRefused`), the ValidationPipe (JSON types only), the per-account budget,
+ * then the service, which reads and writes only this service's database.
  * Deletes are POST routes, because CORS allows no DELETE (src/config/cors.ts).
  */
 @ApiTags('wallets')

@@ -215,7 +215,14 @@ export class WalletsStore {
     const [{ id }] = await manager.query(
       `INSERT INTO "account_wallet" ("id", "wallet_account_id", "kind", "blockchain", "encrypted_secret_id", "name")
        VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, $6) RETURNING "id"`,
-      [wallet.id ?? null, walletAccountId, wallet.kind, wallet.blockchain, wallet.secretId ?? null, wallet.name ?? null],
+      [
+        wallet.id ?? null,
+        walletAccountId,
+        wallet.kind,
+        wallet.blockchain,
+        wallet.secretId ?? null,
+        wallet.name ?? null,
+      ],
     );
     const taken: unknown[] = await manager.query(
       `SELECT 1 FROM "account_wallet_address"
@@ -372,7 +379,8 @@ export class WalletsStore {
   async rename(walletAccountId: string, id: string, name: string | null): Promise<boolean> {
     // TypeORM answers an UPDATE on Postgres as [rows, count].
     const [, count]: [unknown[], number] = await this.dataSource.query(
-      `UPDATE "account_wallet" SET "name" = $3 WHERE "id" = $1 AND "wallet_account_id" = $2 AND "kind" IN ('xpub', 'address')`,
+      `UPDATE "account_wallet" SET "name" = $3
+       WHERE "id" = $1 AND "wallet_account_id" = $2 AND "kind" IN ('xpub', 'address')`,
       [id, walletAccountId, name],
     );
     return count > 0;

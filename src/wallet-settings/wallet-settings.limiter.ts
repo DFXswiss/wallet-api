@@ -16,7 +16,11 @@ export const SETTINGS_LIMITER_MAX_ACCOUNTS = 100_000;
  */
 @Injectable()
 export class WalletSettingsLimiter {
-  readonly writes = new SlidingWindowLimiter(SETTINGS_WRITES_PER_HOUR, SETTINGS_WINDOW_MS, SETTINGS_LIMITER_MAX_ACCOUNTS);
+  readonly writes = new SlidingWindowLimiter(
+    SETTINGS_WRITES_PER_HOUR,
+    SETTINGS_WINDOW_MS,
+    SETTINGS_LIMITER_MAX_ACCOUNTS,
+  );
   readonly reads = new SlidingWindowLimiter(SETTINGS_READS_PER_HOUR, SETTINGS_WINDOW_MS, SETTINGS_LIMITER_MAX_ACCOUNTS);
 
   /** Seconds to wait when the account used its budget, or undefined when the request may go on (and is counted). */

@@ -93,13 +93,17 @@ describe('the settings of a wallet account in the database (README, "Wallet sett
   it('holds only the three currencies and one row per account', async () => {
     expect(WALLET_CURRENCIES).toEqual(['CHF', 'EUR', 'USD']);
     await expect(
-      owner.query(`INSERT INTO "wallet_account_setting" ("wallet_account_id", "currency") VALUES ($1, 'GBP')`, [ACCOUNT]),
+      owner.query(`INSERT INTO "wallet_account_setting" ("wallet_account_id", "currency") VALUES ($1, 'GBP')`, [
+        ACCOUNT,
+      ]),
     ).rejects.toThrow('CHK_wallet_account_setting_currency');
     await owner.query(`INSERT INTO "wallet_account_setting" ("wallet_account_id", "currency") VALUES ($1, 'EUR')`, [
       ACCOUNT,
     ]);
     await expect(
-      owner.query(`INSERT INTO "wallet_account_setting" ("wallet_account_id", "currency") VALUES ($1, 'USD')`, [ACCOUNT]),
+      owner.query(`INSERT INTO "wallet_account_setting" ("wallet_account_id", "currency") VALUES ($1, 'USD')`, [
+        ACCOUNT,
+      ]),
     ).rejects.toThrow('PK_wallet_account_setting');
   });
 
@@ -118,7 +122,8 @@ describe('the settings of a wallet account in the database (README, "Wallet sett
         await runner.release();
       }
     };
-    const insert = `INSERT INTO "wallet_account_setting" ("wallet_account_id", "currency") VALUES ('${ACCOUNT}', 'EUR')`;
+    const insert = `INSERT INTO "wallet_account_setting" ("wallet_account_id", "currency")
+      VALUES ('${ACCOUNT}', 'EUR')`;
     expect(await asRole(API_ROLE, insert)).toBe('ok');
     expect(await asRole(API_ROLE, `SELECT * FROM "wallet_account_setting"`)).toBe('ok');
     expect(await asRole(API_ROLE, `UPDATE "wallet_account_setting" SET "currency" = 'USD'`)).toBe('ok');

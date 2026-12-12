@@ -51,8 +51,8 @@ outputs, amount, fee, txid), imported seeds encrypted on the device (ciphertexts
 (section "Password wallet"), and the wallets of section "Wallets" (private keys encrypted on the device with their
 public keys and addresses, and watch-only wallets of addresses or extended public keys, with their names), and the
 settings of a wallet account (section "Wallet settings"), in a Postgres database owned by this service. The device
-keeps no wallet data that this service can hold. With imported seeds and these wallets one wallet account holds the descriptors and addresses of several
-wallets, kept apart per wallet. A wallet session issued by this API is a session
+keeps no wallet data that this service can hold. With imported seeds and these wallets one wallet account holds the
+descriptors and addresses of several wallets, kept apart per wallet. A wallet session issued by this API is a session
 for Wallet API only; it is not a customer session or a token for any other service.
 
 The seed and the passkey private key never reach this process in plaintext. Registration stores the COSE public key,
@@ -213,11 +213,11 @@ or value of a route that stays on refuses it while off as named below, with the 
 with 400 `SlotKindNotSupported`.
 
 | Environment (`ENVIRONMENT`) | `assetList` | `bitcoinCancel` | `businessReceipts` | `chainReceipts` | `customFeeRate` | `dfxHistory` | `fiatBalances` | `fiatValues` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` | `sessionReloadSecret` | `ultra` | `walletManagement` | `walletNames` | `walletSettings` |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `prd` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` |
-| `stg` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` |
-| `dev` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` |
-| `loc` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` |
+| --------------------------- | ----------- | --------------- | ------------------ | --------------- | --------------- | ------------ | -------------- | ------------ | ----------------- | ---------------- | ------------------ | --------------------- | ------- | ------------------ | ------------- | ---------------- |
+| `prd`                       | `false`     | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`          | `false`            | `false`               | `false` | `false`            | `false`       | `false`          |
+| `stg`                       | `false`     | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`          | `false`            | `false`               | `false` | `false`            | `false`       | `false`          |
+| `dev`                       | `true`      | `true`          | `true`             | `true`          | `true`          | `true`       | `true`         | `true`       | `true`            | `true`           | `true`             | `true`                | `true`  | `true`             | `true`        | `true`           |
+| `loc`                       | `false`     | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`          | `false`            | `false`               | `false` | `false`            | `false`       | `false`          |
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
 - `bitcoinCancel`: `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel` (section "Cancel a payment"); while it
@@ -2080,11 +2080,11 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
   `POST :id/name` (400 `WalletNameInvalid`, also for a value that is no string); absent or null for none. While the
   feature is off it is ignored.
 - `POST /v1/wallet/wallets/xpub`: `{ blockchain, extendedKey, scriptType?, name? }`; `name` as for an address wallet,
-  stored only with a new wallet (the existing wallet of the 200 answer keeps its name). `extendedKey` is an account key (depth 3):
-  `xpub`, `ypub`, `zpub` on `Bitcoin`, `tpub`, `upub`, `vpub` on the test networks, with or without its origin
-  `[fingerprint/purpose'/coin'/account']`. The script type comes from the purpose of the origin (44 `pkh`, 49 `sh-wpkh`,
-  84 `wpkh`, 86 `tr`), else from the version (`ypub`/`upub` `sh-wpkh`, `zpub`/`vpub` `wpkh`), else from `scriptType`,
-  else it is `pkh` (BIP-44); every source given must agree. Without origin the descriptor gets the fingerprint
+  stored only with a new wallet (the existing wallet of the 200 answer keeps its name). `extendedKey` is an account key
+  (depth 3): `xpub`, `ypub`, `zpub` on `Bitcoin`, `tpub`, `upub`, `vpub` on the test networks, with or without its
+  origin `[fingerprint/purpose'/coin'/account']`. The script type comes from the purpose of the origin (44 `pkh`,
+  49 `sh-wpkh`, 84 `wpkh`, 86 `tr`), else from the version (`ypub`/`upub` `sh-wpkh`, `zpub`/`vpub` `wpkh`), else from
+  `scriptType`, else it is `pkh` (BIP-44); every source given must agree. Without origin the descriptor gets the fingerprint
   `00000000` and the account number of the key, whose child number must then be hardened. 201 with the `Wallet` and at
   least its first 20 addresses of each chain, more when the account already sees a used address of the key in another
   wallet (20 unused after it); an address another wallet of the account holds stays with that wallet and is added to the

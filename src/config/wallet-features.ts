@@ -42,8 +42,8 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `walletNames`: the name of a watch-only wallet (`address` and `xpub`), stored here instead of on the device:
 //   `POST /v1/wallet/wallets/:id/name`, `name` of every entry of the wallet list and of the create answers, and the
 //   optional `name` of `POST /v1/wallet/wallets/addresses` and `POST /v1/wallet/wallets/xpub` (README.md, "Wallets");
-//   the routes also need `walletManagement`. While off, the route answers 403 `WalletFeatureDisabled`, the wallets carry
-//   no `name`, and a `name` of a create request is ignored, as before the feature.
+//   the routes also need `walletManagement`. While off, the route answers 403 `WalletFeatureDisabled`, the wallets
+//   carry no `name`, and a `name` of a create request is ignored, as before the feature.
 // - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency), stored
 //   here instead of on the device (README.md, "Wallet settings").
 //
