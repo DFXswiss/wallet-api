@@ -6,8 +6,10 @@ import { isPublicEsploraPath, isValidEsploraPath, isValidEsploraQuery } from '..
 import { Queryable } from '../../database/read-snapshot';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from '../account-view';
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
+import { storedEstimates } from '../bitcoin-send.service';
 import { decodeWalletAddresses } from '../bitcoin-network';
-import { FeeRates, feeRatesFromEstimates } from '../fee-estimates';
+import { WalletFeatures } from '../../config/wallet-features';
+import { FeeRateLimits, FeeRates, customFeeRateLimits, feeRatesFromEstimates } from '../fee-estimates';
 import { ChainAccountView, buildChainAccountView } from './chain-account';
 import { chainNetwork } from './chain-networks';
 import { ChainStore, PASSKEY_WALLET, WalletSelector } from './chain.store';
@@ -43,6 +45,8 @@ export type ChainFees = {
   syncedAt: string | null;
   /** True when the estimates are older than 2 minutes. */
   stale: boolean;
+  /** Feature `customFeeRate`: the bounds of a custom fee rate, from `rates`; absent while it is off. */
+  custom?: FeeRateLimits;
 };
 
 /** An Esplora answer from the database; `syncedAt` is when the sync service wrote the row (`Last-Modified`). */
@@ -61,6 +65,8 @@ export class ChainService {
     private readonly config: ConfigService,
     private readonly store: ChainStore,
     private readonly families: WalletFamilies,
+    // Required by the application (WalletConfigModule provides it); a service built without it has every feature off.
+    private readonly features?: WalletFeatures,
   ) {}
 
   private get environment(): string | undefined {
@@ -174,29 +180,37 @@ export class ChainService {
   /**
    * Fast, normal, and slow fee rates from `btc_fee_estimate`. Estimates older than 2 minutes are answered with
    * `stale: true`; without estimates the testnet and regtest fallback rates answer outside prd, else 503
-   * `FeeEstimatesUnavailable`.
+   * `FeeEstimatesUnavailable`. While the feature `customFeeRate` is on, `custom` adds the bounds of a custom fee rate
+   * from the same rates ({@link customFeeRateLimits}); while it is off, the answer is as before the feature.
    */
   async fees(blockchain: string, now = new Date()): Promise<ChainFees> {
     const network = chainNetwork(this.environment, blockchain);
     const row = await this.store.fees(blockchain);
-    const estimates = new Map(Object.entries(row?.estimates ?? {}).map(([target, rate]) => [Number(target), rate]));
-    const rates = feeRatesFromEstimates(estimates);
+    // The same entries as prepare and Ultra take, so the rates shown are the rates a prepare uses.
+    const rates = feeRatesFromEstimates(storedEstimates(row?.estimates));
     const syncedAt = row ? row.syncedAt.toISOString() : null;
     if (rates && row) {
       const stale = now.getTime() - row.syncedAt.getTime() > FEE_STALE_AFTER_MS;
-      return { blockchain, source: 'sync', unit: 'sat/vB', rates, syncedAt, stale };
+      return this.withCustom({ blockchain, source: 'sync', unit: 'sat/vB', rates, syncedAt, stale });
     }
     if (network.feeFallback && this.environment !== undefined && this.environment !== 'prd') {
-      return {
+      return this.withCustom({
         blockchain,
         source: 'fallback',
         unit: 'sat/vB',
         rates: { ...network.feeFallback },
         syncedAt,
         stale: false,
-      };
+      });
     }
     throw walletError(503, 'FeeEstimatesUnavailable');
+  }
+
+  /** `fees` with `custom` while the feature `customFeeRate` is on. */
+  private withCustom(fees: ChainFees): ChainFees {
+    return this.features?.isEnabled('customFeeRate') === true
+      ? { ...fees, custom: customFeeRateLimits(fees.rates) }
+      : fees;
   }
 
   /**

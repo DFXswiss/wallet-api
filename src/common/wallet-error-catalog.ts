@@ -155,6 +155,12 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Please choose a valid network fee.',
     retryable: false,
   },
+  // A fixed sentence like every entry: the passkey app uses it as its translation key. The bounds travel as the fields
+  // `min` and `max` of the answer, and `GET fees` answers them as `custom` before the user types.
+  FeeRateOutOfRange: {
+    userMessage: 'This fee rate is not possible right now. Please enter a fee rate within the limits shown.',
+    retryable: false,
+  },
   HistoryLimitInvalid: {
     userMessage: 'The history could not be loaded with these settings.',
     retryable: false,
