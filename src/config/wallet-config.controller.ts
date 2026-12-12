@@ -54,6 +54,12 @@ class WalletFeaturesDto {
   @ApiProperty({ description: 'EUR and CHF balances of the linked DFX account (GET /v1/wallet/fiat)', example: false })
   fiatBalances: boolean;
 
+  @ApiProperty({
+    description: 'Fiat values of sats and of a prepared payment (GET /v1/wallet/prices/btc/value, fiat of prepare)',
+    example: false,
+  })
+  fiatValues: boolean;
+
   @ApiProperty({ description: 'BIP-32 derivation for a hardware wallet (bip32Derivation of prepare)', example: false })
   hardwareWallets: boolean;
 
