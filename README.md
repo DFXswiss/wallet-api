@@ -117,6 +117,7 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
   "families": { "bitcoin": true, "spark": false, "evm": false },
   "features": {
     "assetList": false,
+    "bitcoinCancel": false,
     "businessReceipts": false,
     "chainReceipts": false,
     "dfxHistory": false,
