@@ -777,7 +777,8 @@ service stops watching an address without descriptor that no account asked for w
 transaction, and within 180 days if it had (so a wallet that comes back within half a year finds its balance at once;
 one that comes back later sees its addresses as `syncing` for one pass). An address without
 descriptor with more than 5000
-transactions is not followed (it stays `syncing`); the addresses of registered descriptors always are. Everything of
+transactions is not followed (it stays `syncing`), nor is one whose history the Electrum server failed to answer in
+time; the addresses of registered descriptors always are. Everything of
 the answer, `outgoing` included, is read in one
 read-only snapshot of the database, so balances, outputs, history, and tip are of one moment. Response 200:
 
