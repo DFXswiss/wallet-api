@@ -1680,6 +1680,13 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         name: 'New',
       });
       expect([again.created, again.wallet.id, again.wallet.name]).toEqual([false, xpub.wallet.id, 'Ledger']);
+      // The same account descriptor through POST wallets/descriptor: the same wallet, which keeps its name.
+      const spelled = await named.createDescriptorWallet(ACCOUNT, {
+        blockchain: REGTEST,
+        descriptor: xpub.wallet.descriptor as string,
+        name: 'Other',
+      });
+      expect([spelled.created, spelled.wallet.id, spelled.wallet.name]).toEqual([false, xpub.wallet.id, 'Ledger']);
       // Without a name, or with null, a wallet has none.
       const plain = await named.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(51)] });
       const cleared = await named.createAddressWallet(ACCOUNT, {
@@ -1708,6 +1715,26 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect((await names()).slice(-1)).toEqual([['address', null]]);
     });
 
+    it('stores the name of a new descriptor wallet, and ignores it while the feature is off', async () => {
+      const { wallet, created } = await named.createDescriptorWallet(ACCOUNT, {
+        blockchain: REGTEST,
+        descriptor: `wpkh(${tpub84(14)}/<0;1>/*)`,
+        name: ' Trezor ',
+      });
+      expect([created, wallet.kind, wallet.name]).toEqual([true, 'xpub', 'Trezor']);
+      const off = await service.createDescriptorWallet(ACCOUNT, {
+        blockchain: REGTEST,
+        descriptor: `wpkh(${tpub84(15)}/<0;1>/*)`,
+        name: 5,
+      });
+      expect([off.created, 'name' in off.wallet]).toEqual([true, false]);
+      expect(await names()).toEqual([
+        ['passkey', null],
+        ['xpub', 'Trezor'],
+        ['xpub', null],
+      ]);
+    });
+
     it('refuses a name it cannot store with 400 WalletNameInvalid and stores no wallet', async () => {
       for (const name of ['', '   ', 'x'.repeat(65), 'a\u0007b', 'line\nbreak', 5, ['a'], { a: 1 }]) {
         expect(
@@ -1715,6 +1742,11 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         ).toBe('400 WalletNameInvalid');
         expect(
           await failure(named.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(12), name })),
+        ).toBe('400 WalletNameInvalid');
+        expect(
+          await failure(
+            named.createDescriptorWallet(ACCOUNT, { blockchain: REGTEST, descriptor: `wpkh(${tpub84(12)}/0/*)`, name }),
+          ),
         ).toBe('400 WalletNameInvalid');
       }
       expect(await names()).toEqual([['passkey', null]]);

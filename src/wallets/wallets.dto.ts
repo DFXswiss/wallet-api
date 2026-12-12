@@ -109,6 +109,9 @@ export class DescriptorWalletRequestDto {
   })
   @IsString()
   descriptor: string;
+
+  @CreateNameProperty()
+  name?: unknown;
 }
 
 export class XpubCandidatesRequestDto {

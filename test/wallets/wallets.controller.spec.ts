@@ -452,6 +452,7 @@ describe('the wallet names over HTTP (feature walletNames), with the validation 
     list: jest.fn(async () => ({ items: [] })),
     createAddressWallet: jest.fn(async () => ({ id: 'a' })),
     createXpubWallet: jest.fn(async () => ({ wallet: { id: 'x' }, created: true })),
+    createDescriptorWallet: jest.fn(async () => ({ wallet: { id: 'd' }, created: true })),
     rename: jest.fn(async () => ({ id: ID, name: 'Savings' })),
   };
   const accounts = { requireAccountId: jest.fn(async () => ACCOUNT) };
@@ -546,11 +547,15 @@ describe('the wallet names over HTTP (feature walletNames), with the validation 
       await start(walletNames);
       expect((await post('/addresses', { blockchain: 'Bitcoin', addresses: ['bc1q'], name: 5 })).status).toBe(201);
       expect((await post('/xpub', { blockchain: 'Bitcoin', extendedKey: 'xpub', name: 'Cold' })).status).toBe(201);
+      expect((await post('/descriptor', { blockchain: 'Bitcoin', descriptor: 'wpkh', name: null })).status).toBe(201);
       expect(service.createAddressWallet.mock.calls).toEqual([
         [ACCOUNT, { blockchain: 'Bitcoin', addresses: ['bc1q'], name: 5 }],
       ]);
       expect(service.createXpubWallet.mock.calls).toEqual([
         [ACCOUNT, { blockchain: 'Bitcoin', extendedKey: 'xpub', name: 'Cold' }],
+      ]);
+      expect(service.createDescriptorWallet.mock.calls).toEqual([
+        [ACCOUNT, { blockchain: 'Bitcoin', descriptor: 'wpkh', name: null }],
       ]);
     },
   );

@@ -2114,8 +2114,8 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
   type), and a key of the passkey wallet or an imported seed of the account, still answer 409
   `DescriptorRegisteredInAccount` without data. Only the wallets of the calling account are read: another account's
   `xpub` wallet of the same key is neither found nor told, and the key is added for the caller as a wallet of its own.
-- `POST /v1/wallet/wallets/descriptor`: `{ blockchain, descriptor }`, an output descriptor of one account, stored as an
-  `xpub` wallet. Accepted are `wpkh(KEY)`, `tr(KEY)`, `sh(wpkh(KEY))`, and `pkh(KEY)` (at most 300 characters), where
+- `POST /v1/wallet/wallets/descriptor`: `{ blockchain, descriptor, name? }`, an output descriptor of one account,
+  stored as an `xpub` wallet; `name` as for `POST /v1/wallet/wallets/xpub` (stored only with a new wallet). Accepted are `wpkh(KEY)`, `tr(KEY)`, `sh(wpkh(KEY))`, and `pkh(KEY)` (at most 300 characters), where
   `KEY` is `[fingerprint/path]xpub.../<0;1>/*`, `.../0/*`, or `.../1/*`: either form watches receive and change (it is
   stored as `<0;1>`). The origin is optional and may name any path (also another purpose, a deeper path, or unhardened
   steps); the key is an `xpub` on `Bitcoin` and a `tpub` on the test networks (no SLIP-132 version inside a

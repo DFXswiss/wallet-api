@@ -463,17 +463,18 @@ export class WalletsService {
    * `sh(wpkh)`, `pkh` of one extended public key with `<0;1>/*`, `/0/*`, or `/1/*`, any origin), stored and answered
    * exactly as `createXpubWallet`: the same wallet for the same account descriptor (`created` false), the same limits,
    * the same top-up. 400 `DescriptorInvalid`, 400 `DescriptorChecksumInvalid`, 400 `DescriptorKindNotSupported`, and
-   * the 409s of `createXpubWallet`.
+   * the 409s of `createXpubWallet`; a `name` as for `createXpubWallet` (feature `walletNames`).
    */
   async createDescriptorWallet(
     walletAccountId: string,
-    body: { blockchain: string; descriptor: string },
+    body: { blockchain: string; descriptor: string; name?: unknown },
   ): Promise<{ wallet: WalletView; created: boolean }> {
     const network = this.network(body.blockchain);
+    const name = this.createName(body.name);
     if (body.descriptor.length > MAX_DESCRIPTOR_LENGTH) {
       throw walletError(400, 'DescriptorInvalid');
     }
-    return this.storeXpubWallet(walletAccountId, network, parseAccountDescriptor(network, body.descriptor), null);
+    return this.storeXpubWallet(walletAccountId, network, parseAccountDescriptor(network, body.descriptor), name);
   }
 
   /**
