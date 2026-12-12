@@ -10,6 +10,7 @@ import {
   OutgoingRow,
   PreparedRecord,
   PreparedRow,
+  ReplacedBy,
   SpendableOutput,
   SpendTransaction,
   StoredFeeEstimates,
@@ -34,7 +35,13 @@ export {
   signedHex,
 } from '../bitcoin-service.fixtures';
 
-type MemoryPrepared = PreparedRow & { psbt: string; feeRate: number; replacesTxid?: string | null };
+/** `multisigDescriptorId`: a DFX Ultra prepared payment (`multisig_descriptor_id`), which a test sets itself. */
+type MemoryPrepared = PreparedRow & {
+  psbt: string;
+  feeRate: number;
+  replacesTxid?: string | null;
+  multisigDescriptorId?: string;
+};
 /** An output as the sync service stores it; the size of its previous transaction is read with it. */
 type StoredOutput = Omit<SpendableOutput, 'previousBytes'>;
 type MemoryOutgoing = OutgoingRow & {
@@ -63,6 +70,8 @@ export class MemorySendStore {
   readonly owners = new Map<string, string>();
   readonly notifications: string[] = [];
   readonly locks: Array<[string, string | null]> = [];
+  /** Every release of replaced prepares: account, blockchain, and the addresses of the new prepare. */
+  readonly replacedReleases: Array<[string, string, string[]]> = [];
   sweeps = 0;
   /** What the broadcaster does with a row once it is queued (synchronously, or later by the test). */
   onQueue: (row: MemoryOutgoing) => void = (row) => {
@@ -124,10 +133,24 @@ export class MemorySendStore {
     return row.expiresAt.getTime() > this.now();
   }
 
-  async countLive(walletAccountId: string): Promise<number> {
+  /** Like the SQL: with `except`, the prepares a new prepare of those addresses replaces are not counted. */
+  async countLive(walletAccountId: string, except?: ReplacedBy): Promise<number> {
     return [...this.prepared.values()].filter(
-      (row) => row.walletAccountId === walletAccountId && !row.submittedAt && this.live(row),
+      (row) =>
+        row.walletAccountId === walletAccountId &&
+        !row.submittedAt &&
+        this.live(row) &&
+        !(except && this.replaces(row, except.blockchain, except.addresses)),
     ).length;
+  }
+
+  /** Whether a new prepare of `addresses` on `blockchain` replaces the (live, unsubmitted) row. */
+  replaces(row: MemoryPrepared, blockchain: string, addresses: readonly string[]): boolean {
+    return (
+      row.blockchain === blockchain &&
+      row.multisigDescriptorId === undefined &&
+      row.inputs.some((input) => addresses.includes(input.address))
+    );
   }
 
   view(row: MemoryPrepared): PreparedRow {
@@ -145,7 +168,19 @@ export class MemorySendStore {
     work: (tx: SpendTransaction) => Promise<T>,
   ): Promise<T> {
     this.locks.push([blockchain, walletAccountId]);
-    return work(new MemorySpendTransaction(this, blockchain) as unknown as SpendTransaction);
+    // Like the database transaction: when the work fails, the expiries it moved (a release) roll back.
+    const expiries = new Map([...this.prepared].map(([id, row]) => [id, row.expiresAt]));
+    try {
+      return await work(new MemorySpendTransaction(this, blockchain) as unknown as SpendTransaction);
+    } catch (error) {
+      for (const [id, expiresAt] of expiries) {
+        const row = this.prepared.get(id);
+        if (row) {
+          row.expiresAt = expiresAt;
+        }
+      }
+      throw error;
+    }
   }
 
   async foreignAddresses(_blockchain: string, walletAccountId: string, addresses: readonly string[]) {
@@ -421,6 +456,27 @@ class MemorySpendTransaction {
       row.expiresAt = new Date(this.store.now());
     }
     return 'released';
+  }
+
+  /**
+   * Like the SQL: the account's unsubmitted live single-key prepares of this blockchain with an input of `addresses`
+   * expire now. Records each call in `replacedReleases`.
+   */
+  async releaseReplacedPrepares(walletAccountId: string, addresses: readonly string[]): Promise<number> {
+    this.store.replacedReleases.push([walletAccountId, this.blockchain, [...addresses]]);
+    let released = 0;
+    for (const row of this.store.prepared.values()) {
+      if (
+        row.walletAccountId === walletAccountId &&
+        !row.submittedAt &&
+        this.store.live(row) &&
+        this.store.replaces(row, this.blockchain, addresses)
+      ) {
+        row.expiresAt = new Date(this.store.now());
+        released++;
+      }
+    }
+    return released;
   }
 
   async queue(outgoing: NewOutgoing): Promise<boolean> {

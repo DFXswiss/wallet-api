@@ -330,8 +330,10 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: `${bitcoin}/prepare`,
       session: true,
+      // Only RECEIVE: the stored signed payment of the submit case below spends from CHANGE, so this prepare does not
+      // replace it (a prepare replaces the account's unsubmitted prepares of the addresses it names).
       json: {
-        addresses: [RECEIVE, CHANGE],
+        addresses: [RECEIVE],
         changeAddress: CHANGE,
         destination: DESTINATION,
         amount: '40000',
@@ -1409,7 +1411,7 @@ async function storeSignedPayment(dataSource: DataSource): Promise<unknown> {
   if (!network) {
     throw new Error('BitcoinRegtest is not a known network');
   }
-  const utxo = spendableUtxo(100_000, 'e');
+  const utxo = spendableUtxo(100_000, 'e', CHANGE);
   const script = (address: string) => decodeWalletAddress(network, address).script;
   const unsigned = buildUnsignedPayment(
     [
@@ -1417,7 +1419,7 @@ async function storeSignedPayment(dataSource: DataSource): Promise<unknown> {
         txid: utxo.txid,
         vout: utxo.vout,
         value: utxo.value,
-        script: script(RECEIVE),
+        script: script(CHANGE),
         previousTransaction: Buffer.from(PREVIOUS_TRANSACTIONS.get(utxo.txid) as string, 'hex'),
       },
     ],
@@ -1427,7 +1429,8 @@ async function storeSignedPayment(dataSource: DataSource): Promise<unknown> {
     ],
     FINAL_SEQUENCE,
   );
-  const inputs = [{ txid: utxo.txid, vout: utxo.vout, value: utxo.value, address: RECEIVE }];
+  // At CHANGE, an address the prepare case does not name, so that prepare does not replace this payment.
+  const inputs = [{ txid: utxo.txid, vout: utxo.vout, value: utxo.value, address: CHANGE }];
   const [row] = await dataSource.query(
     `INSERT INTO bitcoin_prepared_payment
        (wallet_account_id, blockchain, txid, psbt, inputs, outputs, amount, fee, fee_rate, expires_at)

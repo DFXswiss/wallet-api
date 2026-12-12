@@ -353,8 +353,10 @@ export class BitcoinSendService {
       throw walletError(422, 'DestinationIsOwnAddress');
     }
     const amount = parseAmount(dto.amount);
-    // A cheap, unlocked look first; the locked count below stays the binding check.
-    if ((await this.store.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
+    // A cheap, unlocked look first; the locked count below stays the binding check. It leaves out the prepares this
+    // one replaces, as the locked count runs after their release.
+    const replaced = { blockchain, addresses: wallet.map((decoded) => decoded.address) };
+    if ((await this.store.countLive(walletAccountId, replaced)) >= MAX_LIVE_PREPARES) {
       throw walletError(429, 'PrepareRateLimited');
     }
     const feeRate = await this.resolveFeeRate(network, dto);
@@ -376,6 +378,11 @@ export class BitcoinSendService {
       if (unresolved) {
         throw paymentUnresolved(unresolved);
       }
+      // A new prepare replaces the account's earlier unsubmitted prepares of these addresses (the user went back from
+      // the review, changed the amount or the fee, or left the page): their coins count for this selection instead of
+      // staying reserved until they expire, whether or not the client released them. In this transaction, so a refused
+      // prepare leaves them as they were.
+      await tx.releaseReplacedPrepares(walletAccountId, [...scripts.keys()]);
       const utxos = (
         await tx.spendableOutputs([...scripts.keys()], includeUnconfirmed, MAX_SPENDABLE_OUTPUTS_READ)
       ).map((output): BudgetedUtxo => ({
@@ -498,10 +505,12 @@ export class BitcoinSendService {
   /**
    * Releases a prepared payment the account will not submit (the user cancelled its review): its inputs are free for
    * the next prepare at once instead of after {@link PREPARE_TTL_MS}, it leaves the cap of live prepares, and a submit
-   * of it answers 410 `PrepareExpired`. Repeating it, or releasing an expired one, answers the same. 404
-   * `PrepareNotFound` when the account has no such prepared payment on this blockchain (also another account's), 409
-   * `PrepareAlreadySubmitted` once it was submitted: a submitted payment is never released. Under the locks prepare and
-   * submit take (account, then blockchain), so it cannot release a payment while it is being queued.
+   * of it answers 410 `PrepareExpired`. The next prepare from one of its input addresses releases a single-key one as
+   * well (`releaseReplacedPrepares`); this route frees it without a new prepare, and only this route frees a DFX Ultra
+   * one before it expires. Repeating it, or releasing an expired one, answers the same. 404 `PrepareNotFound` when the
+   * account has no such prepared payment on this blockchain (also another account's), 409 `PrepareAlreadySubmitted`
+   * once it was submitted: a submitted payment is never released. Under the locks prepare and submit take (account,
+   * then blockchain), so it cannot release a payment while it is being queued.
    */
   async cancel(walletAccountId: string, blockchain: string, prepareId: string): Promise<void> {
     chainNetwork(this.environment, blockchain);
