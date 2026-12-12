@@ -34,7 +34,15 @@ export type ChainFollow = {
   unconfirmed: string[];
   /** Broadcast, then dropped from the mempool: sent again. */
   dropped: string[];
+  /** Payments whose cancelling replacement (`replaces_txid`) is in a block: `replaced`, never sent again. */
+  replaced: string[];
+  /** `replaced` before, but a reorg took the replacement's block away: `broadcast` again. */
+  unreplaced: string[];
 };
+
+/** SQL: a replacement of the outbox row `o` (a row whose `replaces_txid` is its txid) with one of `statuses`. */
+const replacementIn = (statuses: string) => `EXISTS (SELECT 1 FROM "btc_outgoing_transaction" r
+  WHERE r."blockchain" = o."blockchain" AND r."replaces_txid" = o."txid" AND r."status" IN (${statuses}))`;
 
 export type OutgoingCounts = { queued: number; broadcast: number; oldestQueuedSeconds: number };
 
@@ -80,7 +88,7 @@ export class OutgoingStore {
            "updated_at" = now()
          FROM "btc_transaction" t
          WHERE o."blockchain" = $1 AND t."blockchain" = o."blockchain" AND t."txid" = o."txid"
-           AND t."status" = 'mempool' AND o."status" <> 'broadcast'
+           AND t."status" = 'mempool' AND o."status" NOT IN ('broadcast', 'replaced')
          RETURNING o."txid"`,
         [this.blockchain, rebroadcastMs],
       );
@@ -102,11 +110,28 @@ export class OutgoingStore {
          RETURNING o."txid"`,
         [this.blockchain],
       );
+      // After the replacements' own status followed the chain above: a payment whose replacement is in a block is
+      // `replaced` (it can never be in one; a payment that is itself in a block stays `confirmed`), and one whose
+      // replacement left every block again goes back to `broadcast` and is sent again.
+      const replaced = await tx.query<{ txid: string }>(
+        `UPDATE "btc_outgoing_transaction" o SET "status" = 'replaced', "last_error" = NULL, "updated_at" = now()
+         WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast') AND ${replacementIn(`'confirmed'`)}
+         RETURNING o."txid"`,
+        [this.blockchain],
+      );
+      const unreplaced = await tx.query<{ txid: string }>(
+        `UPDATE "btc_outgoing_transaction" o SET "status" = 'broadcast', "next_attempt_at" = now(), "updated_at" = now()
+         WHERE o."blockchain" = $1 AND o."status" = 'replaced' AND NOT ${replacementIn(`'confirmed'`)}
+         RETURNING o."txid"`,
+        [this.blockchain],
+      );
       return {
         confirmed: txids(confirmed),
         seen: txids(seen),
         unconfirmed: txids(unconfirmed),
         dropped: txids(dropped),
+        replaced: txids(replaced),
+        unreplaced: txids(unreplaced),
       };
     });
   }
@@ -126,6 +151,7 @@ export class OutgoingStore {
            AND NOT EXISTS (SELECT 1 FROM "btc_transaction" t
                            WHERE t."blockchain" = o."blockchain" AND t."txid" = o."txid"
                              AND t."status" IN ('mempool', 'confirmed'))
+           AND NOT ${replacementIn(`'broadcast', 'confirmed'`)}
          ORDER BY o."next_attempt_at", o."created_at"
          LIMIT 1 FOR UPDATE SKIP LOCKED`,
         [this.blockchain],

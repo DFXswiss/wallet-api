@@ -196,7 +196,8 @@ export class UltraService {
           descriptor: descriptor.descriptor,
           scannedAt: descriptor.scannedAt ? descriptor.scannedAt.toISOString() : null,
           ...view,
-          outgoing: outgoing.map(outgoingView),
+          // DFX Ultra payments are never cancelled here (`cancellable` false): the route reads single-key wallets only.
+          outgoing: outgoing.map((row) => outgoingView(row)),
         });
       }
       return { wallets, unresolvedPayment: await this.sendService.unresolved(walletAccountId, blockchain, db) };
