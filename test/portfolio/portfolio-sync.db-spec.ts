@@ -1066,9 +1066,17 @@ describe('portfolio job (sync service)', () => {
   });
 
   it('runs only while the feature portfolioHistory is on', async () => {
-    // On in dev only; loc follows Production (CONTRIBUTING.md, "Feature configuration", point 7).
-    expect(readPortfolioSyncConfig({}, 'prd')).toEqual({ enabled: false });
-    expect(readPortfolioSyncConfig({}, 'loc')).toEqual({ enabled: false });
+    // On in every environment; loc follows Production (CONTRIBUTING.md, "Feature configuration", point 7). Without
+    // fiatBalances and dfxHistory (off in prd and loc) the fiat balances are not part of the portfolio.
+    for (const environment of ['prd', 'loc'] as const) {
+      expect(readPortfolioSyncConfig({}, environment)).toEqual({
+        enabled: true,
+        intervalMs: 30_000,
+        batch: PORTFOLIO_BATCH,
+        blockchains: [],
+        fiat: false,
+      });
+    }
     // In dev the features fiatBalances and dfxHistory are on as well: the fiat balances are part of the portfolio.
     expect(readPortfolioSyncConfig({}, 'dev')).toEqual({
       enabled: true,
@@ -1127,8 +1135,11 @@ describe('portfolio job (sync service)', () => {
       log,
       trigger: (job) => triggers.push(job),
     });
-    expect((await portfolioModule(context('prd'))).jobs).toEqual([]);
-    expect((await portfolioModule(context('loc'))).jobs).toEqual([]);
+    // Without the fiat balances (prd, loc) only the portfolio job runs.
+    for (const environment of ['prd', 'loc'] as const) {
+      const module = await portfolioModule(context(environment));
+      expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([[PORTFOLIO_JOB, 30_000]]);
+    }
     const { jobs } = await portfolioModule(context('dev'));
     // With the fiat balances part of the portfolio (dev), the fiat rate job runs next to it.
     expect(jobs.map((job) => [job.name, job.intervalMs])).toEqual([
