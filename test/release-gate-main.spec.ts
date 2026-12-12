@@ -485,11 +485,11 @@ const NEGATIVE: Record<string, Fixture> = {
   'the records come from an unlisted admin': edit((f) => (f.comments![0].login = 'unlisted')),
   'the record comment was edited': edit((f) => (f.comments![0].edited = '2026-12-12T12:30:00Z')),
   'the record comment was posted through an app': edit((f) => (f.comments![0].app = { slug: 'some-app' })),
-  // a valid record stays, but another comment naming the head for that kind was edited (by anyone): the kind fails
-  'an edited record of another author blocks its kind': edit((f) =>
+  // a valid record stays, but another listed recorder's comment naming the head for that kind was edited: the kind fails
+  'an edited record of another recorder blocks its kind': edit((f) =>
     f.comments!.push({
       id: 503,
-      login: 'stranger',
+      login: 'reader',
       body: rec('release-review'),
       updated_at: '2026-12-12T11:00:00Z',
       edited: '2026-12-12T11:05:00Z',
@@ -562,6 +562,31 @@ describeScript('release gate of main: the script', () => {
       });
     });
     expect(verdict(f)).toBe('success');
+  });
+
+  it('lets no stranger block a kind with an edited or app-posted record, and proves it by mutation', () => {
+    const strangers = edit((f) => {
+      f.comments!.push({
+        id: 504,
+        login: 'stranger',
+        body: rec('release-review'),
+        updated_at: '2026-12-12T11:00:00Z',
+        edited: '2026-12-12T11:05:00Z',
+      });
+      f.comments!.push({
+        id: 505,
+        login: 'other-stranger',
+        body: rec('cloudflare-security-review'),
+        updated_at: '2026-12-12T11:10:00Z',
+        app: { slug: 'some-app' },
+      });
+    });
+    expect(verdict(strangers)).toBe('success');
+    // without the recorder condition on tainting, the strangers' comments block both kinds
+    const original = ' && [ "${tainted}" != "false" ] && recorder "${login}"; then';
+    expect(script).toContain(original);
+    const mutated = script.split(original).join(' && [ "${tainted}" != "false" ]; then');
+    expect(verdict(strangers, mutated)).toBe('failure');
   });
 
   it('takes the recorders only from the repository variable, as a comma list or a JSON array', () => {
@@ -650,9 +675,9 @@ describeScript('release gate of main: the script', () => {
       'the record comment was posted through an app',
     ],
     [
-      'a tainted record blocks its kind whoever wrote it',
+      'a tainted record of a recorder blocks its kind',
       [['    if [ -n "${tainted_id}" ]; then', '    if false; then']],
-      'an edited record of another author blocks its kind',
+      'an edited record of another recorder blocks its kind',
     ],
     ['the result of a record', [['if [ "${result}" != "pass" ]; then', 'if false; then']], 'a record says fail'],
     [

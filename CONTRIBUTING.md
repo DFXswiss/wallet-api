@@ -354,9 +354,10 @@ for that head SHA, `failure` otherwise, also when a read fails. The judgement is
   by pull requests of agents. The agent accounts of the platform are users with write access, so write access alone is
   not enough.
 
-  If any record comment of a kind that names the head was edited or posted through a GitHub App
-  (`performed_via_github_app` set), whoever wrote it, that kind does not pass: "edited record - post a new record
-  comment". Delete the edited comment and post the record again in a new one.
+  If any record comment of a kind that names the head by a listed recorder was edited or posted through a GitHub App
+  (`performed_via_github_app` set), that kind does not pass: "edited record - post a new record comment". Delete the
+  edited comment and post the record again in a new one. Such a comment of anyone not listed never counts and blocks
+  nothing, so a stranger cannot block a release by posting and editing a record.
 
   Otherwise per kind the newest counting record of the head decides (by its comment's creation), so a later `fail`
   withdraws an earlier `pass`. The release review and the security review put their record into their own comment.

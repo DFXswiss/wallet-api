@@ -22,9 +22,10 @@
 # repository is admin, maintain or write. RELEASE_RECORDERS comes from the Actions repository variable
 # A38_RELEASE_RECORDERS, which only an admin can change (no file of any branch counts): a JSON array of logins or a
 # comma-separated list; unset, empty or malformed (one entry that is no login is enough) lets no record count.
-# If any record comment of a kind that names this head was edited (`updated_at` differs from `created_at`) or posted
-# through a GitHub App (`performed_via_github_app` set), whoever wrote it, that kind does not pass: "edited record -
-# post a new record comment". A correction is a new comment, and the edited one is deleted.
+# If any record comment of a kind that names this head by a listed recorder was edited (`updated_at` differs from
+# `created_at`) or posted through a GitHub App (`performed_via_github_app` set), that kind does not pass: "edited
+# record - post a new record comment". A correction is a new comment, and the edited one is deleted. Such a comment of
+# anyone else never counts and blocks nothing, so a stranger cannot block a release.
 # Otherwise, for each kind the newest counting record of that head (by its comment's creation) decides, so a later
 # `fail` withdraws an earlier `pass`, and a record for another head never counts.
 #
@@ -214,7 +215,8 @@ records() {
     local decided="" tainted_id=""
     while IFS="${sep}" read -r _created id login rtype rkind result tainted; do
       [ -n "${id:-}" ] || continue
-      if [ "${rkind}" = "${kind}" ] && [ "${tainted}" != "false" ]; then tainted_id="${id}"; fi
+      # only a listed recorder's comment taints: a stranger on a public repository cannot block a release this way
+      if [ "${rkind}" = "${kind}" ] && [ "${tainted}" != "false" ] && recorder "${login}"; then tainted_id="${id}"; fi
     done <<< "${lines}"
     if [ -n "${tainted_id}" ]; then
       reason "${kind}: edited record - post a new record comment (comment ${tainted_id} was edited or posted through an app)"
