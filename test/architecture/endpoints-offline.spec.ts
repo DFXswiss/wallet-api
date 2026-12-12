@@ -318,9 +318,12 @@ function cases(context: Context): Case[] {
       label: 'prepare a payment for a hardware wallet',
       // The feature switch reaches the Nest-wired service: with hardwareWallets on, the derivation logic ran and found
       // none for the passkey addresses (a lost WalletFeatures injection would answer 403 WalletFeatureDisabled).
-      // Refused before anything is stored, so the next case still finds the coins.
+      // Refused before anything is stored, so the next case still finds the coins. The feature customFeeRate is off
+      // here: it checks an explicit fee rate against stored fee estimates, which this database has none of (the
+      // Esplora and cancel cases below rely on that).
       status: 422,
       code: 'DerivationUnknown',
+      featureOff: 'customFeeRate',
       method: 'POST',
       path: `${bitcoin}/prepare`,
       session: true,
@@ -337,6 +340,8 @@ function cases(context: Context): Case[] {
       route: `POST ${bitcoinRoute}/prepare`,
       label: 'prepare a payment',
       status: 201,
+      // Without stored fee estimates, as above: the explicit fee rate goes through unchecked.
+      featureOff: 'customFeeRate',
       method: 'POST',
       path: `${bitcoin}/prepare`,
       session: true,
