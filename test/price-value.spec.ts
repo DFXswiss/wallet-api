@@ -8,7 +8,6 @@ import { PriceQuoteRow, PriceStore } from '../src/prices/price.store';
 import { PriceValueController } from '../src/prices/price-value.controller';
 import { PriceValueService } from '../src/prices/price-value.service';
 import { PricesModule } from '../src/prices/prices.module';
-import { NoStoreGuard } from '../src/prices/no-store.guard';
 import { ConfigService } from '@nestjs/config';
 import { featuresWith } from './wallet-features.fixtures';
 
@@ -182,7 +181,6 @@ describe('GET /v1/wallet/prices/btc/value', () => {
       providers: [
         PriceValueService,
         WalletFeatureGuard,
-        NoStoreGuard,
         { provide: PriceStore, useValue: store },
         { provide: WalletFeatures, useValue: featuresWith({ fiatValues }) },
         {

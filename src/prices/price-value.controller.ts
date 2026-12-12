@@ -3,7 +3,6 @@ import { ApiOkResponse, ApiProperty, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
 import { BITCOIN_NETWORKS } from '../bitcoin/bitcoin-network';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
-import { NoStoreGuard } from './no-store.guard';
 import { PRICE_CURRENCIES } from './price-periods';
 import { BtcValueResponse, PriceValueService } from './price-value.service';
 
@@ -35,10 +34,11 @@ export class BtcValueDto {
 // `GET /v1/wallet/prices`: the answer is the same for every caller and tells nothing about an account. It reads one
 // table of this service's database (`price_quote`). A fresh answer carries `Cache-Control: public, max-age=<seconds>`
 // (what is left of the 60 seconds), so the CDN may keep it that long; a stale one `no-cache`. Every error, the 403 of
-// the switched-off feature included, carries `no-store` (NoStoreGuard runs first), so no cache keeps a refusal.
+// the switched-off feature included, carries `no-store` from the exception filter (WalletExceptionFilter; README.md,
+// "Wallet families"), so no cache keeps a refusal.
 @ApiTags('prices')
 @RequireWalletFeature('fiatValues')
-@UseGuards(NoStoreGuard, WalletFeatureGuard)
+@UseGuards(WalletFeatureGuard)
 @Controller('wallet/prices')
 export class PriceValueController {
   constructor(private readonly values: PriceValueService) {}
