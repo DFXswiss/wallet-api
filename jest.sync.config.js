@@ -6,9 +6,10 @@
 // of an account (routes, migration `1799010000000-WalletManagement`), of the fiat balances (endpoint side in
 // test/fiat/, sync side in test/sync/dfx/, migration `1799100000000-FiatBalance`), of the reload secret of a session
 // (route, migration `1799140000000-SessionReloadSecret`), and of the feature switches and
-// their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. The
-// `*.db-spec.ts` tests need a Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md).
-// `npm test` runs the `*.spec.ts` tests as well, without the database.
+// their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
+// the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
+// Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the
+// `*.spec.ts` tests as well, without the database.
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
@@ -25,7 +26,8 @@ module.exports = {
     // The fiat values of sats and of a prepared payment (feature fiatValues).
     '<rootDir>/test/price-value.spec.ts',
     '<rootDir>/test/wallet-lookups.spec.ts',
-    // The full passkey challenge pools on Postgres (the passkey modules are covered by `npm test`, not here).
+    // The passkey database tests: full challenge pools and revocation on Postgres (the passkey modules are covered by
+    // `npm test`, not here).
     '<rootDir>/test/passkey/**/*.db-spec.ts',
     // M-03 part B: the encrypted secrets and the imported seeds on top of them.
     '<rootDir>/test/encrypted-secret/**/*.spec.ts',

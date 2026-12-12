@@ -13,7 +13,8 @@ export const PrdEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
-  // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
+  // Features deployed switched off until they are released. While off, the routes of a feature answer 403
+  // WalletFeatureDisabled; lastPasskeyConfirmation has no route: while off, revoke/finish revokes the last passkey.
   walletFeatures: {
     assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
     bitcoinCancel: false, // cancel an unconfirmed outgoing Bitcoin payment with a replacement (.../outgoing/:txid/cancel)
@@ -24,6 +25,7 @@ export const PrdEnvironment: EnvironmentConfig = {
     fiatBalances: false, // EUR and CHF balances of the linked DFX account
     fiatValues: false, // GET /v1/wallet/prices/btc/value and fiat of prepare: values in CHF, EUR, USD
     hardwareWallets: false, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
+    lastPasskeyConfirmation: false, // revoke/finish refuses the last passkey without confirmLast (M-05)
     passwordWallet: false, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
     sessionReloadSecret: false, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload

@@ -125,6 +125,7 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
     "fiatBalances": false,
     "fiatValues": false,
     "hardwareWallets": false,
+    "lastPasskeyConfirmation": false,
     "passwordWallet": false,
     "portfolioHistory": true,
     "sessionReloadSecret": false,
@@ -205,16 +206,17 @@ switch, another value, or an unknown feature stops boot. While a feature is off,
 `WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
 else behaves as without the feature. `GET /v1/wallet/config` lists every feature with its switch under `features`. A
 feature is on in `dev` and off in `stg` and `prd` until it is released; `loc` follows Production (CONTRIBUTING.md,
-"Feature configuration", point 7), so the tests of a feature switch it on themselves. A feature that is a request field
+"Feature configuration", point 7), except `lastPasskeyConfirmation` (below), so the tests of a feature switch it on
+themselves. A feature that is a request field
 or value of a route that stays on refuses it while off as named below, with the same answer or, for a `passphrase` slot,
 with 400 `SlotKindNotSupported`.
 
-| Environment (`ENVIRONMENT`) | `assetList` | `bitcoinCancel` | `businessReceipts` | `chainReceipts` | `customFeeRate` | `dfxHistory` | `fiatBalances` | `fiatValues` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` | `sessionReloadSecret` | `ultra` | `walletManagement` |
-| --------------------------- | ----------- | --------------- | ------------------ | --------------- | --------------- | ------------ | -------------- | ------------ | ----------------- | ---------------- | ------------------ | --------------------- | ------- | ------------------ |
-| `prd`                       | `true`      | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`          | `true`             | `false`               | `false` | `false`            |
-| `stg`                       | `true`      | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`          | `true`             | `false`               | `false` | `false`            |
-| `dev`                       | `true`      | `true`          | `true`             | `true`          | `true`          | `true`       | `true`         | `true`       | `true`            | `true`           | `true`             | `true`                | `true`  | `true`             |
-| `loc`                       | `true`      | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`          | `true`             | `false`               | `false` | `false`            |
+| Environment (`ENVIRONMENT`) | `assetList` | `bitcoinCancel` | `businessReceipts` | `chainReceipts` | `customFeeRate` | `dfxHistory` | `fiatBalances` | `fiatValues` | `hardwareWallets` | `lastPasskeyConfirmation` | `passwordWallet` | `portfolioHistory` | `sessionReloadSecret` | `ultra` | `walletManagement` |
+| --------------------------- | ----------- | --------------- | ------------------ | --------------- | --------------- | ------------ | -------------- | ------------ | ----------------- | ------------------------- | ---------------- | ------------------ | --------------------- | ------- | ------------------ |
+| `prd`                       | `true`      | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`                   | `false`          | `true`             | `false`               | `false` | `false`            |
+| `stg`                       | `true`      | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`                   | `false`          | `true`             | `false`               | `false` | `false`            |
+| `dev`                       | `true`      | `true`          | `true`             | `true`          | `true`          | `true`       | `true`         | `true`       | `true`            | `true`                    | `true`           | `true`             | `true`                | `true`  | `true`             |
+| `loc`                       | `true`      | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `true`                    | `false`          | `true`             | `false`               | `false` | `false`            |
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
 - `bitcoinCancel`: `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel` (section "Cancel a payment"); while it
@@ -251,6 +253,11 @@ with 400 `SlotKindNotSupported`.
   session check, the JSON type check, and the prepare budget (429 `PrepareRateLimited`), before every check of the
   payment and before any database read of it; a prepare without it, or with `false`, is the same as
   before the feature.
+- `lastPasskeyConfirmation`: `POST /v1/wallet/revoke/finish` refuses the last active passkey without `confirmLast`
+  (the revocation notes of the passkey routes, measure M-05). It has no route of its own; while it is off, the last
+  passkey is revoked as any other. It is on in `loc` already, as Production will have it once M-05 is released, so a
+  local run and the app's full-stack E2E (DFXswiss/app, `e2e-stack/specs/passkey-wallet-block.spec.ts`) test the
+  refusal against this service; `stg` and `prd` stay off until the app that sends `confirmLast` is live.
 - `passwordWallet`: the wallet seed of a passkey without PRF under a personal password (section "Password wallet"):
   `GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password/begin` and `POST /v1/wallet/seed/password`, the
   field `seedProtection` of `POST /v1/wallet/register/finish` (while off, a request that carries it answers 403
@@ -514,6 +521,15 @@ RP ids and origin hosts are compared exactly, in lower case and without a traili
 
 The stg and dev hosts are not under `app.dfx.swiss`, so script on them cannot claim the production RP id. The former
 hosts `stg.app.dfx.swiss` and `dev.app.dfx.swiss` are under `app.dfx.swiss` and are accepted in no environment.
+
+While the feature `lastPasskeyConfirmation` is on (section "Features"), `POST revoke/finish` refuses to revoke the last
+active passkey of an account unless its body carries `"confirmLast": true` (only the JSON value `true` counts); while it
+is off, the last passkey is revoked as any other. Without the confirmation the answer is 409 `LastCredential`: the passkey
+stays active and the challenge is used up, so it does not hold one of the account's live revoke challenges; the client
+shows its warning and starts a new ceremony with the confirmation. After the last passkey is revoked, nothing opens that
+wallet account any more; the recovery words still open the funds in another wallet. Revocations of one account run one
+after the other: the account row is locked (`FOR NO KEY UPDATE`) before the credential, so two passkeys revoked at the
+same time cannot both count the other one as remaining.
 
 Session tokens are HMAC-signed JWTs with issuer `wallet-api`, audience `wallet`, and a 12-hour lifetime. Revoking a
 credential locks that row before the clock is read and ends every session row of the account in the same transaction
