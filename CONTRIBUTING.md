@@ -39,6 +39,38 @@ through this service, which answers from its database; only the sync service con
 request that moves the seed or the private key into this service in plaintext is incomplete; a seed or an imported
 private key reaches it only as device-made ciphertext, section "Seeds: device-encrypted ciphertext only".
 
+## Password accounts are equal to PRF accounts
+
+**A password account is a full passkey wallet account.** This is binding, decided by the owner on 2026-12-11, and every
+review checks it: "Password-protected wallets must be absolutely equal to passkey wallets. With a passkey that has PRF,
+the PRF module signs (unlocks the key material); with a passkey without PRF, the password signs." The same rule is in
+the CONTRIBUTING.md of DFXswiss/app and DFXswiss/packages (`@dfx.swiss/wallet`).
+
+1. An account keeps its seed in one of two ways (`wallet_account.seed_protection`): `prf`, derived on the device from
+   the PRF output of the passkey, or `password`, a device-made ciphertext opened with the personal password (feature
+   `passwordWallet`, README.md, section "Password wallet"). The two differ in one thing only: the factor that unlocks
+   the secrets on the device. Every route, feature and answer of this service is there for both alike, behind the same
+   feature switch.
+2. Where a route stores, lists or changes a secret (imported seeds, private-key and seed wallets, every later secret), it
+   accepts a `passphrase` slot wherever it accepts a `passkey-prf` slot, under the same feature switch plus
+   `passwordWallet`, without which no password account exists. The password-derived key takes the role that the PRF
+   slot key has for an account with PRF; this service sees neither of them (section "Seeds: device-encrypted ciphertext
+   only").
+3. A violation is anything that leaves a password account with less than a PRF account: a route, a feature or an answer
+   that depends on `seedProtection === 'prf'`, on a `passkey-prf` slot or on PRF results without the same path for a
+   password account; a route that refuses a `passphrase` slot for a secret while `passwordWallet` is on; and an answer
+   or error that withholds from a password account what a PRF account gets.
+4. Allowed differences are only those of the factor itself: the `seedProtection` of a registration, the routes of the
+   account's own password seed (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password[/begin]`), and
+   the `kdf` of a `passphrase` slot. The refusal of PRF results in a ceremony response is no difference: it holds
+   for both. Any other difference needs a decision of the owner, written into this section.
+5. A pull request that adds or changes a route or feature of the wallet states in its body how a password account
+   gets it, or that it needs no key. Its tests cover it for an account with `seedProtection` `prf` and one with
+   `password`, and, where it stores a secret, with a `passkey-prf` and with a `passphrase` slot.
+6. Reviews report every violation as a defect, also one that a change only keeps or copies. When this rule was written,
+   pull request #131 found no violation in this service; the known violations of the app and of `@dfx.swiss/wallet` are
+   listed in their pull requests (DFXswiss/app#1906, DFXswiss/packages#324). No violation may be added.
+
 ## Seeds: device-encrypted ciphertext only
 
 Seeds and private keys never reach this service in plaintext. A seed or an imported private key reaches it only as
