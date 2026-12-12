@@ -848,7 +848,11 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    (`test/dfx-history/dfx-history-http.spec.ts`, `test/sync/dfx/dfx-config.spec.ts`, `test/sync/dfx/dfx-module.spec.ts`
    for `dfxHistory`, `test/ultra-feature-guard.spec.ts` for `ultra`, `test/business-receipts/business-receipt-http.spec.ts`
    for `businessReceipts`, `test/send/bitcoin-cancel.controller.spec.ts` and `test/send/bitcoin-cancel.spec.ts` for
-   `bitcoinCancel`, `test/price-value.spec.ts` and `test/send/bitcoin-send-fiat.spec.ts` for `fiatValues`).
+   `bitcoinCancel`, `test/price-value.spec.ts` and `test/send/bitcoin-send-fiat.spec.ts` for `fiatValues`,
+   `test/dfx-history/history-ids.spec.ts`, `test/dfx-history/dfx-history.spec.ts`,
+   `test/bitcoin-account-answer.spec.ts`, `test/send/bitcoin-send.controller.spec.ts`,
+   `test/send/ultra.controller.spec.ts` and `test/business-receipts/business-receipt-http.spec.ts` for
+   `opaqueHistoryIds`).
    `fiatValues` is also the response field `fiat` of `POST prepare`, a route that stays on: while it is off, prepare
    reads no price and answers without it (README.md, "Features"). Deviation: the broadcaster of the sync service follows a cancelling replacement (status
    `replaced`, no new broadcast of the payment while its replacement is out) whatever `bitcoinCancel` says; while it is
@@ -871,7 +875,15 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    `feeRateSatPerVb` in `POST prepare` (422 `FeeRateOutOfRange`, `feeRateLimits`), and while it is off both answer
    exactly as before the feature (README.md, "Features"; `test/custom-fee-rate.spec.ts` tests both positions).
    Recommendation: keep it so; refusing `feeRateSatPerVb` while the feature is off would break the clients that send
-   it today. Deviation: `passwordWallet` is also a request value of
+   it today. Deviation: `opaqueHistoryIds` refuses no route and no field: it changes the ids of
+   `GET /v1/wallet/history`, `GET /v1/wallet/history/:id` and its receipt and adds `historyId` to the answers of the
+   Bitcoin and Ultra `account` and `submit` routes, which stay on; while it is off, all answer exactly as before the
+   feature and `wallet_history_id` is neither read nor written (README.md, "History ids";
+   `test/dfx-history/history-ids.spec.ts`, `test/dfx-history/dfx-history.spec.ts`,
+   `test/bitcoin-account-answer.spec.ts`, `test/send/bitcoin-send.controller.spec.ts`,
+   `test/send/ultra.controller.spec.ts` and `test/business-receipts/business-receipt-http.spec.ts` test both
+   positions). Recommendation: keep it so; the routes must keep working without the feature. Deviation:
+   `passwordWallet` is also a request value of
    the imported-seed writes, which stay on, and of the key slots of the wallet routes (`walletManagement`): while it is
    off, a `passphrase` slot answers 400 `SlotKindNotSupported`
    (not 403) after the session check, the JSON type check, and the write budget of the route (429
