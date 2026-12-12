@@ -27,6 +27,9 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `hardwareWallets`: the request field `bip32Derivation` of `POST /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32
 //   derivation for a hardware wallet (README.md, "Hardware wallets"); while off, `true` answers 403
 //   `WalletFeatureDisabled` before the service's other checks (BitcoinSendService.prepare).
+// - `lastPasskeyConfirmation`: `POST /v1/wallet/revoke/finish` refuses the last active passkey of an account without
+//   `confirmLast: true` (409 `LastCredential`, measure M-05). It has no route of its own: while it is off, the
+//   revocation behaves as without the feature.
 // - `opaqueHistoryIds`: the id of every entry of the merged history is a random opaque id stored per account
 //   (`wallet_history_id`) that does not reveal the txid; `GET /v1/wallet/history/:id` and its receipt take only that
 //   id, and the rows and payments of the Bitcoin and Ultra account routes and the answers of both submit routes carry it
@@ -57,6 +60,7 @@ export const WALLET_FEATURES = [
   'fiatBalances',
   'fiatValues',
   'hardwareWallets',
+  'lastPasskeyConfirmation',
   'opaqueHistoryIds',
   'passwordWallet',
   'portfolioHistory',

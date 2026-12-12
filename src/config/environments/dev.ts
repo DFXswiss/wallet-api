@@ -14,7 +14,8 @@ export const DevEnvironment: EnvironmentConfig = {
     ens: false, // ENS name and reverse lookup
   },
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off. A new feature is on
-  // for Develop (CONTRIBUTING.md, "Feature configuration", point 7).
+  // for Develop (CONTRIBUTING.md, "Feature configuration", point 7). lastPasskeyConfirmation has no route: while off,
+  // revoke/finish revokes the last passkey.
   walletFeatures: {
     assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
     bitcoinCancel: true, // cancel an unconfirmed outgoing Bitcoin payment with a replacement (.../outgoing/:txid/cancel)
@@ -25,6 +26,7 @@ export const DevEnvironment: EnvironmentConfig = {
     fiatBalances: true, // EUR and CHF balances of the linked DFX account
     fiatValues: true, // GET /v1/wallet/prices/btc/value and fiat of prepare: values in CHF, EUR, USD
     hardwareWallets: true, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
+    lastPasskeyConfirmation: true, // revoke/finish refuses the last passkey without confirmLast (M-05)
     opaqueHistoryIds: true, // random history entry ids that do not reveal the txid, historyId of the Bitcoin rows
     passwordWallet: true, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job

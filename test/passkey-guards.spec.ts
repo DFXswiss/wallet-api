@@ -48,6 +48,7 @@ describe('passkey request guards', () => {
       {} as any,
       {} as any,
       verifier as any,
+      {} as any,
     );
     const error = await captureError(
       service.finishRegistration({
@@ -80,6 +81,7 @@ describe('passkey request guards', () => {
       {} as any,
       {} as any,
       verifier as any,
+      {} as any,
     );
     const error = await captureError(
       service.finishRegistration({

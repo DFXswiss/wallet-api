@@ -440,7 +440,7 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
 The portfolio job (`src/sync/portfolio/`) computes, per wallet account, the total value of its wallets and the history
 of it for the chart, so that `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history` answer stored rows only
 (README.md, "Portfolio"). It runs only while the feature `portfolioHistory` of the environment is on
-(`src/config/environments/<env>.ts`; on in `dev`, off in `stg`, `prd`, and `loc`); while it is off the module has no
+(`src/config/environments/<env>.ts`; on in `dev`, `stg`, `prd`, and `loc`); while it is off the module has no
 job, the tables stay as they are, and the routes answer 403. It reads only the database: the Bitcoin rows the chain
 sync keeps and the prices of the price jobs. `SYNC_PORTFOLIO_INTERVAL_SECONDS` (optional, 5 to 30, default 30) is
 the pause between two runs of the job `portfolio`; at most 30, because the routes answer an account `stale` after 2
@@ -879,9 +879,10 @@ a database: they are heavy suites of `.github/workflows/wallet-api-heavy.yml`, s
   `1798800000000-PortfolioHistory`, tests in `test/portfolio/`), the DFX history routes (`src/dfx-history/`, the
   migration `1798950000000-DfxHistory`, tests in `test/dfx-history/`; its sync side is under `src/sync/dfx/`, tests in
   `test/sync/dfx/`), and the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
-  `test/fiat/` and `test/sync/dfx/`). It needs a Postgres server of its own: the tests wipe the database of
-  `SYNC_TEST_DATABASE_URL` and drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server).
-  Its user must be a superuser:
+  `test/fiat/` and `test/sync/dfx/`). It also runs the passkey database tests (`test/passkey/`), which are not counted
+  in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
+  drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
+  superuser:
 
 ```sh
 docker run -d --name wallet-sync-test -e POSTGRES_USER=wallet -e POSTGRES_PASSWORD=wallet \

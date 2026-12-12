@@ -136,7 +136,8 @@ The heavy suites need a Postgres database. They are no required check and start 
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
   route and the migration `1799140000000-SessionReloadSecret`), of the opaque ids of the history (the migration
   `1799172400000-OpaqueHistoryId`), among them the grants of the two
-  database roles, and 100 % coverage of their modules.
+  database roles, and 100 % coverage of their modules; it also runs the passkey database tests (`test/passkey/`), which
+  are not counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
   grants, and 100 % coverage of `src/spark/` and the Spark migration.
 
@@ -921,8 +922,12 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    once the architecture rule allows it. `loc.ts` matches Production ("a local run shows what the app shows in
    production"), so a new feature that is on only in `dev` is off in a local run and in the test suite.
    Recommendation: a person decides whether `loc` follows Develop or Production. The wallet features follow this point
-   as it stands: each is on in `dev` and off in `stg`, `prd`, and `loc`, and a test that needs a feature switches it
-   on itself (`test/wallet-features.fixtures.ts`).
+   as it stands: each is on in `dev` and off in `stg`, `prd`, and `loc` until it is released (`assetList` and
+   `portfolioHistory` are released and on in all four), and a test that needs a feature switches it on itself
+   (`test/wallet-features.fixtures.ts`). Exception by the owner's decision of 2026-12-09: `lastPasskeyConfirmation`
+   is on in `loc` already, as Production will have it once M-05 is released, so the app's full-stack E2E tests the
+   409 `LastCredential` path against this service; it stays off in `stg` and `prd` until the app that sends
+   `confirmLast` is live.
 
 A missing configuration does not pass:
 

@@ -64,6 +64,12 @@ class WalletFeaturesDto {
   hardwareWallets: boolean;
 
   @ApiProperty({
+    description: 'Revocation of the last active passkey needs confirmLast true (POST /v1/wallet/revoke/finish)',
+    example: false,
+  })
+  lastPasskeyConfirmation: boolean;
+
+  @ApiProperty({
     description:
       'Random history entry ids that do not reveal the txid (GET /v1/wallet/history[/:id]) and historyId of the Bitcoin rows',
     example: false,

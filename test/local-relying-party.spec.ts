@@ -193,6 +193,7 @@ describe('ceremonies with a local relying party', () => {
       { issue: () => 'token' } as any,
       { transaction: async (run: (tx: typeof manager) => Promise<unknown>) => run(manager) } as any,
       { verifyRegistration: jest.fn(), verifyAuthentication } as any,
+      {} as any,
     );
   }
 
@@ -221,7 +222,15 @@ describe('ceremonies with a local relying party', () => {
       PASSKEY_ORIGIN: STG.origin,
       PASSKEY_LOCAL_ORIGIN: LOCAL_ORIGIN,
     });
-    const passkeyService = new PasskeyService({} as any, {} as any, parties, {} as any, {} as any, {} as any);
+    const passkeyService = new PasskeyService(
+      {} as any,
+      {} as any,
+      parties,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    );
     const stored = jest
       .spyOn(passkeyService as any, 'storeChallenge')
       .mockResolvedValue({ id: '00000000-0000-4000-8000-000000000002' });
