@@ -247,14 +247,18 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   listener, so a lost notification only delays. Each run:
   1. lets the status follow the chain sync (`btc_transaction`): in a block is `confirmed` (with the block's height and
      time, whatever the status was), in the mempool is `broadcast`; a confirmed transaction that a reorg took out of
-     every block goes back to `broadcast` and is sent again, and so is a broadcast one the chain sync saw dropped;
+     every block goes back to `broadcast` and is sent again, and so is a broadcast one the chain sync saw dropped; a
+     queued or broadcast payment whose cancelling replacement (`replaces_txid`, feature `bitcoinCancel`) is in a block
+     becomes `replaced`, and a `replaced` one whose replacement left every block again goes back to `broadcast` and is
+     sent again once that replacement is no longer `broadcast` (step 2; a stale mempool view of the payment does not take `replaced` away);
   2. takes the due rows one by one (`FOR UPDATE SKIP LOCKED`, the attempt and its result in one database transaction,
      so a crash leaves the row due) and sends each with `blockchain.transaction.broadcast`: the txid back, or "already
      in the mempool / in the chain", is `broadcast`; a reason of the node for a transaction it will not take (spent
      inputs, conflict, fee too low, non-standard) is `rejected` with the reason in `last_error`; anything else (no
      connection, timeout, a passing state of the node) stays `queued` with `attempts` and `next_attempt_at` (backoff 5 s
      doubling up to 5 min); a row never accepted within 24 h is `failed`. A broadcast row that the chain sync does not
-     see is sent again every 10 min.
+     see is sent again every 10 min, except while a cancelling replacement of it is `broadcast` or `confirmed`: then it
+     is not sent again at all.
      The sync service writes only the status columns of the outbox; wallet-api only inserts (`test/send/` checks the
      grants).
 - **Addresses.** A new or changed address is read with `blockchain.scripthash.get_history`, then, once the history
