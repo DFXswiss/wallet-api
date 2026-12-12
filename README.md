@@ -2084,18 +2084,18 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
   (depth 3): `xpub`, `ypub`, `zpub` on `Bitcoin`, `tpub`, `upub`, `vpub` on the test networks, with or without its
   origin `[fingerprint/purpose'/coin'/account']`. The script type comes from the purpose of the origin (44 `pkh`,
   49 `sh-wpkh`, 84 `wpkh`, 86 `tr`), else from the version (`ypub`/`upub` `sh-wpkh`, `zpub`/`vpub` `wpkh`), else from
-  `scriptType`, else it is `pkh` (BIP-44); every source given must agree. Without origin the descriptor gets the fingerprint
-  `00000000` and the account number of the key, whose child number must then be hardened. 201 with the `Wallet` and at
-  least its first 20 addresses of each chain, more when the account already sees a used address of the key in another
-  wallet (20 unused after it); an address another wallet of the account holds stays with that wallet and is added to the
-  `xpub` wallet by the next top-up after that wallet is deleted. When the key is an `xpub` wallet of this account on
-  that blockchain with the same account descriptor already, the answer is 200 with that `Wallet` and no wallet is added
-  (also when the account is at its limit of wallets), so a device can register its account again and check its
-  addresses on the device. The answer is read like the wallet list, so the account's `xpub` wallets are topped up to
-  their gap limit first, as on every list. The key with another descriptor (another origin or script type), and a key of the passkey
-  wallet or an imported seed of the account, still answer 409 `DescriptorRegisteredInAccount` without data. Only the
-  wallets of the calling account are read: another account's `xpub` wallet of the same key is neither found nor told,
-  and the key is added for the caller as a wallet of its own.
+  `scriptType`, else it is `pkh` (BIP-44); every source given must agree. Without origin the descriptor gets the
+  fingerprint `00000000` and the account number of the key, whose child number must then be hardened. 201 with the
+  `Wallet` and at least its first 20 addresses of each chain, more when the account already sees a used address of the
+  key in another wallet (20 unused after it); an address another wallet of the account holds stays with that wallet and
+  is added to the `xpub` wallet by the next top-up after that wallet is deleted. When the key is an `xpub` wallet of
+  this account on that blockchain with the same account descriptor already, the answer is 200 with that `Wallet` and no
+  wallet is added (also when the account is at its limit of wallets), so a device can register its account again and
+  check its addresses on the device. The answer is read like the wallet list, so the account's `xpub` wallets are
+  topped up to their gap limit first, as on every list. The key with another descriptor (another origin or script
+  type), and a key of the passkey wallet or an imported seed of the account, still answer 409
+  `DescriptorRegisteredInAccount` without data. Only the wallets of the calling account are read: another account's
+  `xpub` wallet of the same key is neither found nor told, and the key is added for the caller as a wallet of its own.
 - `POST /v1/wallet/wallets/private-key`: `{ id, payload, slots, blockchain, publicKey }`. `id`, `payload`, and `slots`
   follow `POST /v1/wallet/imported-seeds` (the associated data binds the purpose `private-key`); `publicKey` is the
   public key of the private key in hex, 33 bytes compressed or 65 bytes uncompressed. 201 with the `Wallet`.
