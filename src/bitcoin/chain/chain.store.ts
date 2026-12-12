@@ -133,6 +133,32 @@ const ownDescriptorAddress = (address: string) => `EXISTS (
     AND own_descriptor."wallet_account_id" = $2 AND ${notOwnedByOther('own_watched')})`;
 
 /**
+ * SQL: `r` is a current request of the account (`days` names the parameter of the window), or the kept request of a
+ * fixed address of one of its wallets ({@link ownWalletAddress}).
+ */
+const current = (days: string) => `r."blockchain" = $1 AND r."wallet_account_id" = $2
+  AND (r."last_requested_at" > now() - make_interval(days => ${days}::int) OR ${ownWalletAddress('r."address"')})`;
+
+/**
+ * The addresses of `addresses` that would be new requests of the account in {@link requestWatchedAddresses}: no
+ * current request of the account and no address of its own descriptor. Read only; `POST wallets/xpub/candidates` uses
+ * it to charge a write, on top of its read, only to a call that adds requests.
+ */
+export async function newAddressRequests(
+  runner: Queryable,
+  blockchain: string,
+  walletAccountId: string,
+  addresses: readonly string[],
+): Promise<{ address: string }[]> {
+  return runner.query(
+    `SELECT a."address" FROM unnest($3::text[]) AS a("address")
+     WHERE NOT ${ownDescriptorAddress('a."address"')}
+       AND NOT EXISTS (SELECT 1 FROM "btc_address_request" r WHERE ${current('$4')} AND r."address" = a."address")`,
+    [blockchain, walletAccountId, addresses, REQUESTED_ADDRESSES_WINDOW_DAYS],
+  );
+}
+
+/**
  * Asks the sync service to watch the addresses, inside the caller's transaction: a new address is added as `pending`
  * for the wallet account, a known one is marked requested again; answers the status of each. Answers `undefined` and
  * writes nothing when the account's new requests would take it over `cap` addresses of the blockchain requested within
@@ -163,18 +189,7 @@ export async function requestWatchedAddresses(
 ): Promise<RequestedAddress[] | undefined> {
   const sorted = [...addresses].sort();
   await runner.query(LOCK_ACCOUNT_REQUESTS, [blockchain, walletAccountId]);
-  /**
-   * SQL: `r` is a current request of the account (`days` names the parameter of the window), or the kept request of a
-   * fixed address of one of its wallets ({@link ownWalletAddress}).
-   */
-  const current = (days: string) => `r."blockchain" = $1 AND r."wallet_account_id" = $2
-    AND (r."last_requested_at" > now() - make_interval(days => ${days}::int) OR ${ownWalletAddress('r."address"')})`;
-  const fresh: { address: string }[] = await runner.query(
-    `SELECT a."address" FROM unnest($3::text[]) AS a("address")
-     WHERE NOT ${ownDescriptorAddress('a."address"')}
-       AND NOT EXISTS (SELECT 1 FROM "btc_address_request" r WHERE ${current('$4')} AND r."address" = a."address")`,
-    [blockchain, walletAccountId, sorted, REQUESTED_ADDRESSES_WINDOW_DAYS],
-  );
+  const fresh = await newAddressRequests(runner, blockchain, walletAccountId, sorted);
   if (fresh.length > 0) {
     const [counts] = await runner.query(
       `SELECT count(*) AS "requested" FROM "btc_address_request" r

@@ -55,6 +55,89 @@ export class XpubWalletRequestDto {
   scriptType?: string;
 }
 
+export class DescriptorWalletRequestDto {
+  @BlockchainProperty()
+  @IsString()
+  blockchain: string;
+
+  @ApiProperty({
+    maxLength: 300,
+    example: "wpkh([d34db33f/84'/0'/0']xpub.../<0;1>/*)#checksum",
+    description:
+      'An output descriptor of one account: wpkh(KEY), tr(KEY), sh(wpkh(KEY)), or pkh(KEY), where KEY is ' +
+      '`[fingerprint/path]xpub.../<0;1>/*` (or `/0/*`, `/1/*`; receive and change are both watched), the origin ' +
+      'optional and of any path, an xpub on Bitcoin and a tpub on the test networks at the depth of its origin (depth 3 ' +
+      'without origin). An optional #checksum must be right. Never a private key.',
+  })
+  @IsString()
+  descriptor: string;
+}
+
+export class XpubCandidatesRequestDto {
+  @BlockchainProperty()
+  @IsString()
+  blockchain: string;
+
+  @ApiProperty({ description: 'The extendedKey of POST wallets/xpub: an account key, optionally with its origin.' })
+  @IsString()
+  extendedKey: string;
+}
+
+export class CandidateBalanceDto {
+  @ApiProperty({ description: 'Satoshis.' })
+  confirmed: number;
+
+  @ApiProperty({ description: 'Satoshis.' })
+  unconfirmed: number;
+
+  @ApiProperty({ description: 'Satoshis.' })
+  total: number;
+}
+
+export class XpubCandidateDto {
+  @ApiProperty({ enum: ['wpkh', 'tr', 'sh-wpkh', 'pkh'] })
+  scriptType: string;
+
+  @ApiProperty({
+    description: 'The account descriptor POST wallets/xpub (with this scriptType) and POST wallets/descriptor store.',
+  })
+  descriptor: string;
+
+  @ApiProperty({
+    enum: ['syncing', 'used', 'unused'],
+    description:
+      'syncing while one of its first 10 receive and 10 change addresses is not synced since the account asked for ' +
+      'it; else used when one has a transaction or was refused by the sync service for its long history (more ' +
+      'history entries than it follows; such an address is never synced again and is used, not syncing), else unused.',
+  })
+  state: string;
+
+  @ApiProperty({
+    description:
+      'Distinct transactions of those addresses the account sees. The transactions of an address refused for its long ' +
+      'history are not kept, so a used candidate may answer fewer, even 0.',
+  })
+  txCount: number;
+
+  @ApiProperty({ type: CandidateBalanceDto })
+  balance: CandidateBalanceDto;
+}
+
+export class XpubCandidatesDto {
+  @ApiProperty({
+    type: [XpubCandidateDto],
+    description: 'One per script type the key admits: one when its origin or version fixes it, else all four.',
+  })
+  candidates: XpubCandidateDto[];
+
+  @ApiProperty({
+    description:
+      'False while a candidate is syncing: ask again, at most every 5 seconds. Every call takes one read of the ' +
+      'budget; one that adds requests of the account takes a write on top.',
+  })
+  complete: boolean;
+}
+
 export class PrivateKeyWalletRequestDto {
   @ApiProperty({ format: 'uuid', description: 'Chosen by the device (lower case); bound into the associated data.' })
   @IsString()

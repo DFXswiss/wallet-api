@@ -269,7 +269,8 @@ with 400 `SlotKindNotSupported`.
   stored while it was on.
 - `ultra`: the five `/v1/wallet/ultra/:blockchain/*` routes (section "DFX Ultra").
 - `walletManagement`: every route of `/v1/wallet/wallets` (section "Wallets"): the wallet list of the account,
-  watch-only wallets from addresses or extended public keys, private-key wallets, their key slots, and their removal.
+  watch-only wallets from addresses, extended public keys, or output descriptors, the script-type candidates of an
+  extended public key, private-key wallets, their key slots, and their removal.
   Wallets created while it was on stay in force on the server while it is off (section "Wallets", also for what a
   device without a copy of the list cannot do then).
 
@@ -2025,8 +2026,9 @@ itself: a device that has no copy of a private-key wallet's id, ciphertext, and 
 spend from that wallet or name its passphrase slot in a password change (409 `PassphraseSlotsMismatch`) until the
 feature is on again. While it is on, the
 checks run in this order: session (401), the plaintext-secret check (400 `PlaintextSecretRefused`), JSON types (400
-`BadRequest`), the budget of the account (60 writes and 600 lists per hour and instance; 429 `WalletsRateLimited` with
-`Retry-After`), then the service, which reads and writes only the database of this service. Creating a wallet answers
+`BadRequest`), the budget of the account (60 writes and 600 reads per hour and instance: the list and every
+candidate check take a read, every other route a write, and a candidate check that adds requests a write on top; 429
+`WalletsRateLimited` with `Retry-After`), then the service, which reads and writes only the database of this service. Creating a wallet answers
 403 `WalletFamilyDisabled` while the `bitcoin` family is off and 404 `EsploraNotConfigured` for an unknown
 `blockchain`. Deletes are `POST` routes, because CORS allows no `DELETE`.
 
@@ -2076,6 +2078,45 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
   wallet or an imported seed of the account, still answer 409 `DescriptorRegisteredInAccount` without data. Only the
   wallets of the calling account are read: another account's `xpub` wallet of the same key is neither found nor told,
   and the key is added for the caller as a wallet of its own.
+- `POST /v1/wallet/wallets/descriptor`: `{ blockchain, descriptor }`, an output descriptor of one account, stored as an
+  `xpub` wallet. Accepted are `wpkh(KEY)`, `tr(KEY)`, `sh(wpkh(KEY))`, and `pkh(KEY)` (at most 300 characters), where
+  `KEY` is `[fingerprint/path]xpub.../<0;1>/*`, `.../0/*`, or `.../1/*`: either form watches receive and change (it is
+  stored as `<0;1>`). The origin is optional and may name any path (also another purpose, a deeper path, or unhardened
+  steps); the key is an `xpub` on `Bitcoin` and a `tpub` on the test networks (no SLIP-132 version inside a
+  descriptor), at the depth its origin names, or at depth 3 with a hardened child number without origin. An optional
+  `#checksum` must be right. A descriptor without origin or with the account path `purpose'/coin'/account'` of its
+  script type and network is stored exactly as `POST /v1/wallet/wallets/xpub` stores its key (without origin: the
+  fingerprint `00000000`), so both routes find the same wallet; another origin is kept as it is. Everything else is as
+  for `POST /v1/wallet/wallets/xpub`: the body is the `Wallet` itself (no wrapper), with 201 for the new wallet and 200
+  for the account's existing `xpub` wallet of the same account descriptor, the same limits, the same top-up, and the same 409s. 400 `DescriptorChecksumInvalid` for a
+  wrong checksum; 400 `DescriptorKindNotSupported` for every other kind: multisig (`multi`, `sortedmulti`), `wsh`, `sh`
+  of anything but `wpkh`, `combo`, `raw`, `addr`, miniscript, a script tree, a fixed key, more than one key, a hardened
+  wildcard, and every range but `/0/*`, `/1/*`, and `<0;1>/*`; 400 `DescriptorInvalid` for anything else (syntax, a key
+  of another network, a key not at the depth of its origin, too long).
+- `POST /v1/wallet/wallets/xpub/candidates`: `{ blockchain, extendedKey }`, the key as for `POST
+/v1/wallet/wallets/xpub`. It answers which script type of the key is in use and stores no wallet. The candidates are
+  the script types the key admits: the one its origin's purpose or its version (`ypub`, `zpub`, ...) fixes, else all
+  four, in the order `wpkh`, `tr`, `sh-wpkh`, `pkh`. For each, the first 10 receive and 10 change addresses are
+  requested for the account like the given addresses of `POST account` (they count toward its 1000 requested
+  addresses: 409 `TooManyAddresses`) and answered from one snapshot of the database, 200 with `{ candidates: [{
+scriptType, descriptor, state, txCount, balance: { confirmed, unconfirmed, total } }], complete }`: `descriptor` is
+  the account descriptor `POST /v1/wallet/wallets/xpub` with that `scriptType` and `POST /v1/wallet/wallets/descriptor`
+  store; `state` is `syncing` while one of its addresses is not synced since the account first asked for it, else
+  `used` when one of them has a transaction or the sync service refused one for its long history (more than 5000
+  history entries: such an address is never synced again and its transactions are not kept, so it counts as used and
+  never as `syncing`, whether it was refused before or after the account saw it), else `unused`; `txCount` counts each
+  transaction once and `balance` is in satoshis, both from the addresses the account sees, as in `POST account` (for a
+  candidate with a refused address they count only what is known, possibly 0). A candidate check leaves its address
+  requests on the account, as `POST account` does: they expire by the usual windows and count in the portfolio until
+  then. `complete` is false while a candidate is `syncing`: the client asks again, at most every 5 seconds, until it is
+  true. Budget: each call takes one of the 600 reads in the order above, as the list does, before the service runs
+  (429 `WalletsRateLimited` then, with nothing
+  parsed, derived, or read). A call that also adds a request of the account (an address it has not asked for within
+  the request window and that its own descriptor does not derive, so normally the first call for a key) takes one of
+  the 60 writes on top, before anything is requested (429 `WalletsRateLimited` when they are used up, with nothing
+  requested); a call that only asks again about addresses the account requested already (the polling while
+  `complete` is false) takes the read alone, so polling never leaves `POST /v1/wallet/wallets/xpub` or `POST
+/v1/wallet/wallets/descriptor` without writes. 400 `ExtendedKeyInvalid` as for `POST /v1/wallet/wallets/xpub`.
 - `POST /v1/wallet/wallets/private-key`: `{ id, payload, slots, blockchain, publicKey }`. `id`, `payload`, and `slots`
   follow `POST /v1/wallet/imported-seeds` (the associated data binds the purpose `private-key`); `publicKey` is the
   public key of the private key in hex, 33 bytes compressed or 65 bytes uncompressed. 201 with the `Wallet`.
@@ -2131,7 +2172,8 @@ Errors:
   base58 decodes. Nothing of the request is stored. The password wallet uses the same detector (section "Password
   wallet").
 - 400 `BadRequest`: a field of the wrong JSON type (including `null`).
-- 400 `AddressInvalid`, 400 `ExtendedKeyInvalid`, 400 `PublicKeyInvalid`, 400 `WalletFilterInvalid`.
+- 400 `AddressInvalid`, 400 `ExtendedKeyInvalid`, 400 `PublicKeyInvalid`, 400 `WalletFilterInvalid`, 400
+  `DescriptorInvalid`, 400 `DescriptorChecksumInvalid`, 400 `DescriptorKindNotSupported`.
 - 400 `EncryptedSecretInvalid`, 400 `SlotKindNotSupported`, 400 `CredentialNotOwned`: as for the imported seeds.
 - 403 `WalletFeatureDisabled`, 403 `WalletFamilyDisabled`; 404 `EsploraNotConfigured`.
 - 404 `WalletNotFound`: no wallet of this account with that id (also another account's id). 404 `SlotNotFound`.

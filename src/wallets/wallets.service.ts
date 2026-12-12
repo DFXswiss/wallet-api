@@ -6,7 +6,13 @@ import { WalletFeatures } from '../config/wallet-features';
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT, MAX_WALLET_ADDRESSES } from '../bitcoin/bitcoin-limits';
 import { BitcoinNetwork, decodeDestination } from '../bitcoin/bitcoin-network';
 import { chainNetwork } from '../bitcoin/chain/chain-networks';
-import { descriptorAccountKey, descriptorScriptType } from '../bitcoin/chain/wallet-descriptor';
+import { MAX_DESCRIPTOR_LENGTH } from '../bitcoin/chain/chain.service';
+import {
+  DescriptorScriptType,
+  deriveAddress,
+  descriptorAccountKey,
+  descriptorScriptType,
+} from '../bitcoin/chain/wallet-descriptor';
 import {
   ACCEPTED_SLOT_KINDS,
   ALL_SLOT_KINDS,
@@ -22,7 +28,14 @@ import {
   StoredSecret,
   StoredSlot,
 } from '../encrypted-secret/encrypted-secret.store';
-import { FixedAddress, parseExtendedKey, publicKeyAddresses } from './wallet-keys';
+import {
+  FixedAddress,
+  ParsedExtendedKey,
+  extendedKeyCandidates,
+  parseAccountDescriptor,
+  parseExtendedKey,
+  publicKeyAddresses,
+} from './wallet-keys';
 import { WalletAddressRow, WalletDescriptorRow, WalletRefusal, WalletRow, WalletsStore } from './wallets.store';
 
 /** Watch-only wallets (`xpub` and `address`) one wallet account may hold, over all blockchains. */
@@ -31,6 +44,21 @@ export const MAX_WATCH_WALLETS_PER_ACCOUNT = 20;
 export const MAX_PRIVATE_KEY_WALLETS_PER_ACCOUNT = 20;
 /** Longest `extendedKey` accepted (an origin and a key take about 130 characters). */
 export const MAX_EXTENDED_KEY_LENGTH = 200;
+
+/** Receive and change addresses of each candidate `POST wallets/xpub/candidates` requests and reads. */
+export const CANDIDATE_ADDRESSES_PER_CHAIN = 10;
+
+/** One script type of an extended public key and what the account sees of its first addresses. */
+export type XpubCandidate = {
+  scriptType: DescriptorScriptType;
+  /** The account descriptor `POST wallets/xpub` (with this `scriptType`) and `POST wallets/descriptor` store. */
+  descriptor: string;
+  state: 'syncing' | 'used' | 'unused';
+  /** The distinct transactions of its addresses the account sees. */
+  txCount: number;
+  /** Satoshis of its addresses the account sees. */
+  balance: { confirmed: number; unconfirmed: number; total: number };
+};
 
 /** The id of the passkey wallet in the wallet list and the wallet routes. */
 export const PASSKEY_WALLET_ID = 'passkey';
@@ -374,7 +402,88 @@ export class WalletsService {
     if (body.extendedKey.length > MAX_EXTENDED_KEY_LENGTH) {
       throw walletError(400, 'ExtendedKeyInvalid');
     }
-    const { descriptor, parsed } = parseExtendedKey(network, body.extendedKey, body.scriptType);
+    return this.storeXpubWallet(walletAccountId, network, parseExtendedKey(network, body.extendedKey, body.scriptType));
+  }
+
+  /**
+   * Adds an `xpub` wallet from an output descriptor of one account (`parseAccountDescriptor`: `wpkh`, `tr`,
+   * `sh(wpkh)`, `pkh` of one extended public key with `<0;1>/*`, `/0/*`, or `/1/*`, any origin), stored and answered
+   * exactly as `createXpubWallet`: the same wallet for the same account descriptor (`created` false), the same limits,
+   * the same top-up. 400 `DescriptorInvalid`, 400 `DescriptorChecksumInvalid`, 400 `DescriptorKindNotSupported`, and
+   * the 409s of `createXpubWallet`.
+   */
+  async createDescriptorWallet(
+    walletAccountId: string,
+    body: { blockchain: string; descriptor: string },
+  ): Promise<{ wallet: WalletView; created: boolean }> {
+    const network = this.network(body.blockchain);
+    if (body.descriptor.length > MAX_DESCRIPTOR_LENGTH) {
+      throw walletError(400, 'DescriptorInvalid');
+    }
+    return this.storeXpubWallet(walletAccountId, network, parseAccountDescriptor(network, body.descriptor));
+  }
+
+  /**
+   * Which script type of an extended public key is in use (`POST wallets/xpub/candidates`): for each script type the
+   * key admits (`extendedKeyCandidates`), its first {@link CANDIDATE_ADDRESSES_PER_CHAIN} receive and change addresses
+   * are requested for the account like the given addresses of `POST account` and answered from one snapshot: `syncing`
+   * while one of them is not synced since the account asked for it (one refused for its long history never is), else
+   * `used` when one has a transaction or was refused for its long history, else `unused`; `complete` once no candidate
+   * is `syncing`. Stores no wallet. 400 `ExtendedKeyInvalid`, 409
+   * `TooManyAddresses`. The caller took one read of the budget before; `chargeWrite` takes a write on top only for a
+   * call that adds a request of the account (`WalletsStore.addsRequests`), before anything is requested, so polling
+   * about addresses the account requested already (while `complete` is false) never uses up the wallet writes.
+   */
+  async xpubCandidates(
+    walletAccountId: string,
+    body: { blockchain: string; extendedKey: string },
+    chargeWrite: () => void,
+  ): Promise<{ candidates: XpubCandidate[]; complete: boolean }> {
+    const network = this.network(body.blockchain);
+    if (body.extendedKey.length > MAX_EXTENDED_KEY_LENGTH) {
+      throw walletError(400, 'ExtendedKeyInvalid');
+    }
+    const candidates = extendedKeyCandidates(network, body.extendedKey);
+    const groups = candidates.map(({ parsed }) =>
+      ([0, 1] as const).flatMap((chain) =>
+        Array.from(
+          { length: CANDIDATE_ADDRESSES_PER_CHAIN },
+          (_v, index) => deriveAddress(parsed, chain, index).address,
+        ),
+      ),
+    );
+    if (await this.store.addsRequests(walletAccountId, network.blockchain, groups.flat())) {
+      chargeWrite();
+    }
+    const states = await this.store.candidateStates(
+      walletAccountId,
+      network.blockchain,
+      groups,
+      MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+    );
+    if (states === 'too-many-addresses') {
+      refused(states);
+    }
+    const answer = candidates.map(({ descriptor, parsed }, n): XpubCandidate => {
+      const { syncing, refused, txCount, confirmed, unconfirmed } = states[n];
+      return {
+        scriptType: parsed.scriptType,
+        descriptor,
+        // An address refused for its long history is used and never synced again: terminal, whatever txCount says.
+        state: syncing ? 'syncing' : refused || txCount > 0 ? 'used' : 'unused',
+        txCount,
+        balance: { confirmed, unconfirmed, total: confirmed + unconfirmed },
+      };
+    });
+    return { candidates: answer, complete: answer.every((candidate) => candidate.state !== 'syncing') };
+  }
+
+  /** Stores the `xpub` wallet of a parsed account descriptor (`createXpubWallet`, `createDescriptorWallet`). */
+  private async storeXpubWallet(
+    walletAccountId: string,
+    network: BitcoinNetwork,
+    { descriptor, parsed }: ParsedExtendedKey,
+  ): Promise<{ wallet: WalletView; created: boolean }> {
     const stored = await this.store.createXpubWallet(
       walletAccountId,
       network.blockchain,
