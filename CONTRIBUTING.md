@@ -799,8 +799,8 @@ production rollout.
   published tag nor the notice `image-published` to the infrastructure may roll Production out.
 - A pull agent on the production host that follows `latest` would roll out without the two approvals, so such an agent
   must not be armed there.
-- Open point: no tool for the two device approvals exists yet. Until it exists and both approvals are given,
-  Production of this service is not rolled out.
+- Open point: no tool for the two device approvals exists yet. Without both approvals, Production of this
+  service is not rolled out. Until the tool exists, it is rolled out only by hand, after the two approvals.
 
 ### Feature configuration
 
