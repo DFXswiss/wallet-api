@@ -687,7 +687,8 @@ The binding development and release workflow of the DFX team rule set applies to
   Production. A failed test stops it: it goes on to no further stage and reports no successful release.
 - Switching an existing feature on or off is a pull request of its own that changes only the line of the switch in each
   environment file it concerns, and nothing else (section "Configuration pull requests"): no code change, bug fix,
-  refactoring, test, document, or other configuration change. An agent prepares and opens
+  refactoring, document, or other configuration change, and no test change beyond point 4 of that section. An agent
+  prepares and opens
   it only after an explicit order of a person and never decides on its own to switch a feature on or off. To switch a
   feature on, the agent changes the configuration of Staging and Production (and `loc.ts` while it follows
   Production, point 7 of "Feature configuration"), merges into Develop (no new functional
@@ -944,10 +945,12 @@ this repository: the families, the features, the lookups, and any other per-envi
    together (an activation changes `stg.ts` and `prd.ts` together, and `loc.ts` while it follows Production, point 7 of
    "Feature configuration"), the pull request changes exactly the one line of the switch in each of those files and
    nothing else. The explicit order of a person, the isolation of the pull request, the emergency switch-off, and
-   `stg` equal to `prd` stay as stated above.
+   `stg` equal to `prd` stay as stated above. Point 4 is the only exception while it applies.
 2. Tests do not copy the value of a switch per environment: no value pins. They may check rules that hold whatever the
-   current value is: every key in every file, only booleans, an unknown environment refused, and the dependencies
-   between switches this file keeps (for example `stg` equal to `prd`). Where a value must be guarded, the review
+   current value is, for example: every key in every file, no optional key and no missing section, keys and types
+   equal to those of `prd.ts`, only booleans, the lookups only `false` until step 7b, an unknown environment refused,
+   no module outside the accessors importing an environment file, the dependencies between switches this file keeps
+   (for example `stg` equal to `prd`), and every other structural check of "Feature configuration". Where a value must be guarded, the review
    guards it, not a copy in a test. A test of a feature's behaviour sets the switch itself (for example
    `test/wallet-features.fixtures.ts`) or tests the state the file has; it does not assert the position of an
    environment.
@@ -958,7 +961,7 @@ this repository: the families, the features, the lookups, and any other per-envi
    `docs/`, the comments of the environment files, and the positions named in this file) are removed by a cleanup
    pull request of its own. Until then, a switch pull request whose CI would fail on such a pin may change that pin
    too, and nothing else: no document, comment, or other file. A position statement it leaves stale is left to the
-   cleanup and is no defect of the switch pull request.
+   cleanup and is no defect of the switch pull request. The cleanup pull request also removes this point.
 
 The lookups are not switchable this way until step 7b of [docs/sync-migration-plan.md](docs/sync-migration-plan.md):
 their type allows only `false` (point 2 of "Feature configuration"), so switching one on first needs the pull request
