@@ -23,7 +23,10 @@ type Method = 'registerDescriptor' | 'account' | 'prepare' | 'combine' | 'submit
 
 /** HistoryIds with the switch `opaqueHistoryIds`, whose ids come from a map instead of the database. */
 function historyIdsFake(enabled: boolean): HistoryIds {
-  const ids = new HistoryIds({ query: jest.fn() } as unknown as DataSource, featuresWith({ opaqueHistoryIds: enabled }));
+  const ids = new HistoryIds(
+    { query: jest.fn() } as unknown as DataSource,
+    featuresWith({ opaqueHistoryIds: enabled }),
+  );
   jest
     .spyOn(ids, 'ids')
     .mockImplementation(async (_account, keys) => new Map(keys.map((key) => [key, `h-${key.slice(-22)}`])));

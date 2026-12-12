@@ -20,11 +20,7 @@ function historyIdsOf(enabled: boolean): HistoryIds {
   return ids;
 }
 
-function setup(
-  receive?: object,
-  wallet: { importId: string | null } = { importId: null },
-  historyIds?: HistoryIds,
-) {
+function setup(receive?: object, wallet: { importId: string | null } = { importId: null }, historyIds?: HistoryIds) {
   const db = { query: jest.fn() };
   const chain = {
     account: jest.fn(
@@ -102,7 +98,11 @@ describe('POST account answer', () => {
 
   it('names the entry of every row and payment by historyId while opaqueHistoryIds is on', async () => {
     const historyId = (txid: string) => `h-${chainEntryKey('BitcoinRegtest', txid).slice(-22)}`;
-    const { controller, request } = setup({ receiveIndex: 1, receiveAddress: 'r1', receiveAddressReused: false }, undefined, historyIdsOf(true));
+    const { controller, request } = setup(
+      { receiveIndex: 1, receiveAddress: 'r1', receiveAddressReused: false },
+      undefined,
+      historyIdsOf(true),
+    );
     await expect(controller.account(request, 'BitcoinRegtest', { receiveAddresses: ['r0'] })).resolves.toEqual({
       blockchain: 'BitcoinRegtest',
       complete: true,

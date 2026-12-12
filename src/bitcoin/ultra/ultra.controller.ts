@@ -99,7 +99,7 @@ export class UltraController {
     }
     // Feature `opaqueHistoryIds`: every row and payment of every wallet names its entry of the history by `historyId`.
     const historyIds = this.historyIds;
-    const [unresolved, ...groups] = await historyIds.withChainIds(walletAccountId, blockchain, [
+    const [unresolved, ...groups] = await historyIds.withChainIds<{ txid: string }>(walletAccountId, blockchain, [
       answer.unresolvedPayment ? [answer.unresolvedPayment] : [],
       ...answer.wallets.flatMap((wallet) => [wallet.history, wallet.outgoing]),
     ]);

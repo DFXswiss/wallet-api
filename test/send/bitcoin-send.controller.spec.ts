@@ -12,7 +12,10 @@ import { featuresWith } from '../wallet-features.fixtures';
 
 /** HistoryIds with the switch `opaqueHistoryIds`, whose ids come from a map instead of the database. */
 function historyIdsFake(enabled: boolean): HistoryIds {
-  const ids = new HistoryIds({ query: jest.fn() } as unknown as DataSource, featuresWith({ opaqueHistoryIds: enabled }));
+  const ids = new HistoryIds(
+    { query: jest.fn() } as unknown as DataSource,
+    featuresWith({ opaqueHistoryIds: enabled }),
+  );
   jest
     .spyOn(ids, 'ids')
     .mockImplementation(async (_account, keys) => new Map(keys.map((key) => [key, `h-${key.slice(-22)}`])));
@@ -98,7 +101,12 @@ describe('BitcoinSendController', () => {
     const on = historyIdsFake(true);
     const labelled = setup({ submit: jest.fn(async () => ({ httpStatus: 200, body })) }, on);
     await expect(
-      labelled.controller.submit(labelled.request, 'Bitcoin', { prepareId: 'p' }, labelled.response as unknown as Response),
+      labelled.controller.submit(
+        labelled.request,
+        'Bitcoin',
+        { prepareId: 'p' },
+        labelled.response as unknown as Response,
+      ),
     ).resolves.toEqual({ ...body, historyId: `h-${'ab'.repeat(11)}` });
     expect(on.ids).toHaveBeenCalledWith('acc', [`c-Bitcoin-${'ab'.repeat(32)}`]);
     expect(labelled.response.statusCode).toBe(200);

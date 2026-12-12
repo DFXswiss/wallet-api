@@ -145,9 +145,13 @@ function fakeIds(enabled: boolean) {
     enabled,
     ids: jest.fn(async (_account: string, keys: string[]) => new Map(keys.map((key) => [key, opaque(key)]))),
     key: jest.fn(async (account: string, id: string) =>
-      account === ACCOUNT ? ['c-Bitcoin-1', 'c-Bitcoin-2', 'c-Bitcoin-3', 'd-B1'].find((key) => opaque(key) === id) : undefined,
+      account === ACCOUNT
+        ? ['c-Bitcoin-1', 'c-Bitcoin-2', 'c-Bitcoin-3', 'd-B1'].find((key) => opaque(key) === id)
+        : undefined,
     ),
-    entryId: jest.fn(async (account: string, id: string) => (id === opaque('c-Bitcoin-9') ? 'd-B1' : ids.key(account, id))),
+    entryId: jest.fn(async (account: string, id: string) =>
+      id === opaque('c-Bitcoin-9') ? 'd-B1' : ids.key(account, id),
+    ),
   };
   return { ids: ids as unknown as HistoryIds & typeof ids, opaque };
 }

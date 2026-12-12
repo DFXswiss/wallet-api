@@ -66,7 +66,11 @@ describe('opaque history ids on the database', () => {
     api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
     await api.initialize();
     ids = new HistoryIds(api, featuresWith({ opaqueHistoryIds: true }));
-    service = new DfxHistoryService(new DfxHistoryStore(api), { get: () => undefined } as unknown as ConfigService, ids);
+    service = new DfxHistoryService(
+      new DfxHistoryStore(api),
+      { get: () => undefined } as unknown as ConfigService,
+      ids,
+    );
     await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [A, B]);
   });
 
@@ -84,9 +88,9 @@ describe('opaque history ids on the database', () => {
       VALUES ('${A}', 'd-B1', 'h-AAAAAAAAAAAAAAAAAAAAAA')`;
     expect(await asRole(source, API_ROLE, insert)).toBe('ok');
     expect(await asRole(source, API_ROLE, `SELECT * FROM "wallet_history_id"`)).toBe('ok');
-    expect(await asRole(source, API_ROLE, `UPDATE "wallet_history_id" SET "id" = 'h-BBBBBBBBBBBBBBBBBBBBBB'`)).toContain(
-      'permission denied',
-    );
+    expect(
+      await asRole(source, API_ROLE, `UPDATE "wallet_history_id" SET "id" = 'h-BBBBBBBBBBBBBBBBBBBBBB'`),
+    ).toContain('permission denied');
     expect(await asRole(source, API_ROLE, `DELETE FROM "wallet_history_id"`)).toContain('permission denied');
     expect(await asRole(source, SYNC_ROLE, `SELECT * FROM "wallet_history_id"`)).toContain('permission denied');
     expect(await asRole(source, SYNC_ROLE, insert)).toContain('permission denied');
@@ -125,7 +129,9 @@ describe('opaque history ids on the database', () => {
   });
 
   it('answers the history by opaque ids, page by page, and an entry only by its opaque id', async () => {
-    const receive = entry(`c-Bitcoin-${TXID(2)}`, '2026-12-03T10:00:00.000Z', [{ networkId: 'Bitcoin', txId: TXID(2) }]);
+    const receive = entry(`c-Bitcoin-${TXID(2)}`, '2026-12-03T10:00:00.000Z', [
+      { networkId: 'Bitcoin', txId: TXID(2) },
+    ]);
     const sell = entry('d-S1', '2026-12-02T10:00:00.000Z', [{ networkId: 'Bitcoin', txId: TXID(3) }]);
     const older = entry(`c-Bitcoin-${TXID(4)}`, '2026-12-01T10:00:00.000Z', [{ networkId: 'Bitcoin', txId: TXID(4) }]);
     for (const value of [receive, sell, older]) {
@@ -169,7 +175,10 @@ describe('opaque history ids on the database', () => {
       response: { code: 'HistoryEntryNotFound' },
     });
     // Once the sync service matched it as an entry of its own, the same id answers that entry.
-    await store(A, entry(chainEntryKey('Bitcoin', TXID(6)), '2026-12-05T10:00:00.000Z', [{ networkId: 'Bitcoin', txId: TXID(6) }]));
+    await store(
+      A,
+      entry(chainEntryKey('Bitcoin', TXID(6)), '2026-12-05T10:00:00.000Z', [{ networkId: 'Bitcoin', txId: TXID(6) }]),
+    );
     expect((await service.entry(A, labelled[1].historyId as string)).id).toBe(labelled[1].historyId);
     const page = await service.page(A, undefined, undefined);
     expect(page.entries.map((item) => item.id)).toContain(labelled[1].historyId);
