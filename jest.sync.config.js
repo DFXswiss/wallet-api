@@ -1,13 +1,15 @@
 // The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
 // the stored current prices (migration `1799110000000-PriceTick`), of sending through the database, of the central
 // asset registry, of the pre-computed portfolio (sync job, routes, migrations `1798800000000-PortfolioHistory` and
-// `1799120000000-PortfolioFiatHolding`), of the
-// DFX history (migration `1798950000000-DfxHistory`) and its business receipts and CoinTracking export, of the wallets
+// `1799120000000-PortfolioFiatHolding`), of the DFX history (migrations `1798950000000-DfxHistory` and
+// `1799130000000-HistoryPayoutKind`) and its business receipts and CoinTracking export, of the wallets
 // of an account (routes, migration `1799010000000-WalletManagement`), of the fiat balances (endpoint side in
-// test/fiat/, sync side in test/sync/dfx/, migration `1799100000000-FiatBalance`), and of the feature switches and
-// their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. The
-// `*.db-spec.ts` tests need a Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md).
-// `npm test` runs the `*.spec.ts` tests as well, without the database.
+// test/fiat/, sync side in test/sync/dfx/, migration `1799100000000-FiatBalance`), of the reload secret of a session
+// (route, migration `1799140000000-SessionReloadSecret`), and of the feature switches and
+// their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
+// the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
+// Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the
+// `*.spec.ts` tests as well, without the database.
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
@@ -21,8 +23,11 @@ module.exports = {
     '<rootDir>/test/send/**/*.db-spec.ts',
     '<rootDir>/test/price-history.spec.ts',
     '<rootDir>/test/price-history-http.spec.ts',
+    // The fiat values of sats and of a prepared payment (feature fiatValues).
+    '<rootDir>/test/price-value.spec.ts',
     '<rootDir>/test/wallet-lookups.spec.ts',
-    // The full passkey challenge pools on Postgres (the passkey modules are covered by `npm test`, not here).
+    // The passkey database tests: full challenge pools and revocation on Postgres (the passkey modules are covered by
+    // `npm test`, not here).
     '<rootDir>/test/passkey/**/*.db-spec.ts',
     // M-03 part B: the encrypted secrets and the imported seeds on top of them.
     '<rootDir>/test/encrypted-secret/**/*.spec.ts',
@@ -47,6 +52,9 @@ module.exports = {
     // The wallets of an account (README, "Wallets").
     '<rootDir>/test/wallets/**/*.spec.ts',
     '<rootDir>/test/wallets/**/*.db-spec.ts',
+    // The reload secret of a wallet session (README, "Reload secret").
+    '<rootDir>/test/session-reload/**/*.spec.ts',
+    '<rootDir>/test/session-reload/**/*.db-spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
@@ -82,10 +90,16 @@ module.exports = {
     'src/bitcoin/ultra/**/*.ts',
     // Every fetched current price kept for good (sync side).
     'src/migrations/1799110000000-PriceTick.ts',
+    // The kind `payout` of the merged history (the movements of the fiat balances).
+    'src/migrations/1799130000000-HistoryPayoutKind.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
     'src/bitcoin/bitcoin-send.store.ts',
+    // Cancelling a payment with a replacement (feature bitcoinCancel).
+    'src/bitcoin/bitcoin-cancel.ts',
+    'src/bitcoin/bitcoin-cancel.controller.ts',
+    'src/migrations/1799161000000-BitcoinCancel.ts',
     // The derivation of a hardware wallet's keys in a prepared payment.
     'src/bitcoin/hardware-wallet.ts',
     // Step 4: the price routes (endpoint side).
@@ -115,6 +129,9 @@ module.exports = {
     // The wallets of an account (endpoint side).
     'src/wallets/**/*.ts',
     'src/migrations/1799010000000-WalletManagement.ts',
+    // The reload secret of a wallet session.
+    'src/session-reload/**/*.ts',
+    'src/migrations/1799140000000-SessionReloadSecret.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

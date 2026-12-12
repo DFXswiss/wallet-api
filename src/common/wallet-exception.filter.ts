@@ -8,12 +8,15 @@ type ExceptionBody = {
   userMessage?: unknown;
   retryable?: unknown;
   prepareId?: unknown;
+  min?: unknown;
+  max?: unknown;
 };
 
 /**
  * The answer of an error with a code: `message` is always the code, whatever text the exception carries (released
  * clients compare it). A code of the catalog (`walletError` set both) adds its `userMessage` and `retryable`;
- * `prepareId` is passed on when `walletError` set it.
+ * `prepareId`, and the integer bounds `min` and `max` of `FeeRateOutOfRange`, are passed on when `walletError` set
+ * them.
  */
 function codedBody(status: number, body: ExceptionBody & { code: string }): Record<string, unknown> {
   const catalogued = typeof body.retryable === 'boolean' && typeof body.userMessage === 'string';
@@ -23,6 +26,8 @@ function codedBody(status: number, body: ExceptionBody & { code: string }): Reco
     message: body.code,
     ...(catalogued ? { userMessage: body.userMessage, retryable: body.retryable } : {}),
     ...(typeof body.prepareId === 'string' ? { prepareId: body.prepareId } : {}),
+    ...(Number.isSafeInteger(body.min) ? { min: body.min } : {}),
+    ...(Number.isSafeInteger(body.max) ? { max: body.max } : {}),
   };
 }
 
@@ -68,10 +73,16 @@ export function walletParserErrorMiddleware(
   };
 }
 
+/**
+ * Writes every error answer of the service: the refusals of guards (a static `@Header` of a route is set only after
+ * its guards pass), of pipes and of the routes, the 404 of an unknown path, and the body parser's 400 and 413 before
+ * routing. Each carries `Cache-Control: no-store`, so no cache keeps a refusal (README.md, "Wallet families").
+ */
 @Catch()
 export class WalletExceptionFilter implements ExceptionFilter {
   catch(exception: unknown, host: ArgumentsHost): void {
     const response = host.switchToHttp().getResponse<Response>();
+    response.setHeader('Cache-Control', 'no-store');
     if (exception instanceof HttpException) {
       const status = exception.getStatus();
       const original = exception.getResponse();

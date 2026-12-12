@@ -1,4 +1,5 @@
 import { DataSource } from 'typeorm';
+import * as walletFeatures from '../../src/config/wallet-features';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { PORTFOLIO_STALE_AFTER_MS } from '../../src/portfolio/portfolio-model';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
@@ -747,9 +748,13 @@ describe('portfolio job (sync service)', () => {
          ($2, 'Bitcoin:BTC', 'chain', 'synced', 1, false, 1, 1, 1, 8, 'btc')`,
       [A, B],
     );
-    const [last] = await source.query(`SELECT "name" FROM "migrations" ORDER BY "id" DESC LIMIT 1`);
-    expect(last.name).toBe('PortfolioFiatHolding1799120000000');
-    await source.undoLastMigration();
+    // Undo the later migrations down to and with this one; runMigrations below applies them all again.
+    const applied = async (name: string) =>
+      (await source.query(`SELECT 1 FROM "migrations" WHERE "name" = $1`, [name])).length > 0;
+    expect(await applied('PortfolioFiatHolding1799120000000')).toBe(true);
+    while (await applied('PortfolioFiatHolding1799120000000')) {
+      await source.undoLastMigration();
+    }
     expect(await source.query(`SELECT "wallet_account_id", "asset_id" FROM "portfolio_holding"`)).toEqual([
       { wallet_account_id: B, asset_id: 'Bitcoin:BTC' },
     ]);
@@ -1062,9 +1067,17 @@ describe('portfolio job (sync service)', () => {
   });
 
   it('runs only while the feature portfolioHistory is on', async () => {
-    // On in dev only; loc follows Production (CONTRIBUTING.md, "Feature configuration", point 7).
-    expect(readPortfolioSyncConfig({}, 'prd')).toEqual({ enabled: false });
-    expect(readPortfolioSyncConfig({}, 'loc')).toEqual({ enabled: false });
+    // On in every environment; loc follows Production (CONTRIBUTING.md, "Feature configuration", point 7). Without
+    // fiatBalances and dfxHistory (off in prd and loc) the fiat balances are not part of the portfolio.
+    for (const environment of ['prd', 'loc'] as const) {
+      expect(readPortfolioSyncConfig({}, environment)).toEqual({
+        enabled: true,
+        intervalMs: 30_000,
+        batch: PORTFOLIO_BATCH,
+        blockchains: [],
+        fiat: false,
+      });
+    }
     // In dev the features fiatBalances and dfxHistory are on as well: the fiat balances are part of the portfolio.
     expect(readPortfolioSyncConfig({}, 'dev')).toEqual({
       enabled: true,
@@ -1123,8 +1136,22 @@ describe('portfolio job (sync service)', () => {
       log,
       trigger: (job) => triggers.push(job),
     });
-    expect((await portfolioModule(context('prd'))).jobs).toEqual([]);
-    expect((await portfolioModule(context('loc'))).jobs).toEqual([]);
+    // Without the fiat balances (prd, loc) only the portfolio job runs.
+    for (const environment of ['prd', 'loc'] as const) {
+      const module = await portfolioModule(context(environment));
+      expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([[PORTFOLIO_JOB, 30_000]]);
+    }
+    // While the switch portfolioHistory of the environment is off, the module has no job. It is on in every
+    // environment file, so this case switches it off for one read of the file.
+    const read = walletFeatures.readWalletFeatures;
+    const switchedOff = jest
+      .spyOn(walletFeatures, 'readWalletFeatures')
+      .mockImplementation((name) => ({ ...read(name), portfolioHistory: false }));
+    try {
+      expect((await portfolioModule(context('loc'))).jobs).toEqual([]);
+    } finally {
+      switchedOff.mockRestore();
+    }
     const { jobs } = await portfolioModule(context('dev'));
     // With the fiat balances part of the portfolio (dev), the fiat rate job runs next to it.
     expect(jobs.map((job) => [job.name, job.intervalMs])).toEqual([

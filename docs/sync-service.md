@@ -247,14 +247,18 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   listener, so a lost notification only delays. Each run:
   1. lets the status follow the chain sync (`btc_transaction`): in a block is `confirmed` (with the block's height and
      time, whatever the status was), in the mempool is `broadcast`; a confirmed transaction that a reorg took out of
-     every block goes back to `broadcast` and is sent again, and so is a broadcast one the chain sync saw dropped;
+     every block goes back to `broadcast` and is sent again, and so is a broadcast one the chain sync saw dropped; a
+     queued or broadcast payment whose cancelling replacement (`replaces_txid`, feature `bitcoinCancel`) is in a block
+     becomes `replaced`, and a `replaced` one whose replacement left every block again goes back to `broadcast` and is
+     sent again once that replacement is no longer `broadcast` (step 2; a stale mempool view of the payment does not take `replaced` away);
   2. takes the due rows one by one (`FOR UPDATE SKIP LOCKED`, the attempt and its result in one database transaction,
      so a crash leaves the row due) and sends each with `blockchain.transaction.broadcast`: the txid back, or "already
      in the mempool / in the chain", is `broadcast`; a reason of the node for a transaction it will not take (spent
      inputs, conflict, fee too low, non-standard) is `rejected` with the reason in `last_error`; anything else (no
      connection, timeout, a passing state of the node) stays `queued` with `attempts` and `next_attempt_at` (backoff 5 s
      doubling up to 5 min); a row never accepted within 24 h is `failed`. A broadcast row that the chain sync does not
-     see is sent again every 10 min.
+     see is sent again every 10 min, except while a cancelling replacement of it is `broadcast` or `confirmed`: then it
+     is not sent again at all.
      The sync service writes only the status columns of the outbox; wallet-api only inserts (`test/send/` checks the
      grants).
 - **Addresses.** A new or changed address is read with `blockchain.scripthash.get_history`, then, once the history
@@ -436,7 +440,7 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
 The portfolio job (`src/sync/portfolio/`) computes, per wallet account, the total value of its wallets and the history
 of it for the chart, so that `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history` answer stored rows only
 (README.md, "Portfolio"). It runs only while the feature `portfolioHistory` of the environment is on
-(`src/config/environments/<env>.ts`; on in `dev`, off in `stg`, `prd`, and `loc`); while it is off the module has no
+(`src/config/environments/<env>.ts`; on in `dev`, `stg`, `prd`, and `loc`); while it is off the module has no
 job, the tables stay as they are, and the routes answer 403. It reads only the database: the Bitcoin rows the chain
 sync keeps and the prices of the price jobs. `SYNC_PORTFOLIO_INTERVAL_SECONDS` (optional, 5 to 30, default 30) is
 the pause between two runs of the job `portfolio`; at most 30, because the routes answer an account `stale` after 2
@@ -694,7 +698,10 @@ warns once, and the route then answers `notSynced` for every linked account.
   currency the movements created at or after one hour before the newest stored one (`HISTORY_OVERLAP_MS`, so a movement
   the DFX API shows only after a newer one is still read; one read again is stored once; pages of 100, the next page
   from the newest time of the page before, at most 20 pages per currency and run), stored in one transaction with
-  `fiat_sync_state.synced_at`.
+  `fiat_sync_state.synced_at`. When a movement is new or changed in what the merged history shows of it (type,
+  currency, amount, order id, transaction uid, time), the same transaction marks the account's history due
+  (`wallet_history_state.due`, created for an account never matched), after the lock of the link, the lock order of
+  `history.match` (section "DFX history" below); movements read again unchanged mark nothing.
   Like `dfx.links`, the store first locks the link while it is still `active` with the sealed credential that was read
   (`FOR UPDATE`), so nothing is stored for a link that was unlinked, refused, or linked again meanwhile. A failure for
   one account (`unauthorized`, `http-<status>`, `no-json`, `too-large`, `malformed`, `unreachable`, `history-stuck`, or
@@ -711,8 +718,10 @@ warns once, and the route then answers `notSynced` for every linked account.
   `price_point` rows of the assets `eur` and `chf`. No further source is asked. A derived quote carries the older
   `source_time` and `synced_at` of its two BTC quotes, and every point of a derived series the oldest `synced_at` of its
   two BTC series, so a rate never looks fresher than the BTC prices it comes from; a series is written again when its
-  points or that time change. They value the fiat holdings of the pre-computed portfolio. The portfolio job keys on
-  every stored price series, so these rows would make it compute every account again without any holding using them;
+  points or that time change. They value the fiat holdings of the pre-computed portfolio, and on the business receipts
+  and in the CoinTracking export an amount in EUR or CHF in the other currency (README.md, "Business receipts"). The
+  portfolio job keys on every stored price series, so these rows would make it compute every account again without any
+  holding using them;
   the portfolio module (`src/sync/portfolio/portfolio.module.ts`) therefore schedules this job, and only while the fiat
   balances are part of the portfolio (`portfolioHistory`, `fiatBalances`, and `dfxHistory` on; section "Portfolio").
 - **Portfolio source.** `fiatHoldings` (`src/sync/dfx/fiat-portfolio-source.ts`) gives the holdings `fiat:EUR` and
@@ -791,7 +800,17 @@ again.
   match's snapshot is older than the match: such a chain transaction or link makes the account due once more a minute
   after it was written (`COMMIT_MARGIN_SECONDS`). A change of the DFX rows during a match fails the match's write of
   the state row with a serialization failure, also for an account that had no link at the snapshot, and the account
-  stays due.
+  stays due. New or changed movements of the fiat balances mark the account due as well (`dfx.fiat-balances`, section
+  "Fiat balances").
+- **Fiat balances.** While the features `fiatBalances` and `dfxHistory` are both on, a match also reads the movements
+  of the account's fiat balances of its `active` link (`fiat_balance_movement`) in its snapshot, after the lock of the
+  link: a movement that names the uid of one of the account's DFX rows (as order id or transaction uid) is listed in
+  the detail of that DFX entry (`fiatMovements`), and the other movements of its order with it, every other order or
+  movement becomes an entry of the fiat balance (`deposit`, `buy`, `sell`, `payout`, id `f-<hash>`; README.md "DFX
+  history"). Every writer takes the link row first and the state row after it: the match `FOR SHARE`, the DFX link
+  job and the fiat balance store `FOR UPDATE`, so they never wait for each other in the opposite order. A fiat store
+  that comes during a match waits for it and then marks the account due. While either feature is off, the match does
+  not read the movements and the history is the same as without them.
 - **Backlog.** A run matches at most 50 accounts (`MATCH_BATCH`). Accounts due for a change come before the periodic
   rematches, so a backlog of those never delays a change; with more accounts due than a run matches, the job runs
   again right after a run that matched at least one account instead of waiting for its interval. A run in which every
@@ -843,9 +862,10 @@ curl -s 127.0.0.1:3001/health
 
 ## Tests
 
-Checks run as npm scripts in GitHub Actions on GitHub-hosted runners (`.github/workflows/wallet-api-ci.yml`).
-`npm run test:sync` is the check "Sync tests" and `npm run test:spark` the check "Spark tests"; both are required before
-every merge (CONTRIBUTING.md).
+Checks run as npm scripts in GitHub Actions on GitHub-hosted runners. `npm test` is the light check "Test" of
+`.github/workflows/wallet-api-ci.yml`. `npm run test:sync` ("Sync tests") and `npm run test:spark` ("Spark tests") need
+a database: they are heavy suites of `.github/workflows/wallet-api-heavy.yml`, start only by hand
+(`gh workflow run wallet-api-heavy.yml --ref <branch>`) and are no required check (CONTRIBUTING.md, "CI start rule").
 
 - `npm test` runs the unit tests of `test/sync/` with the others, without a database.
 - `npm run test:sync` runs them together with the database tests (`*.db-spec.ts`, the proof of the grants) and
@@ -859,9 +879,10 @@ every merge (CONTRIBUTING.md).
   `1798800000000-PortfolioHistory`, tests in `test/portfolio/`), the DFX history routes (`src/dfx-history/`, the
   migration `1798950000000-DfxHistory`, tests in `test/dfx-history/`; its sync side is under `src/sync/dfx/`, tests in
   `test/sync/dfx/`), and the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
-  `test/fiat/` and `test/sync/dfx/`). It needs a Postgres server of its own: the tests wipe the database of
-  `SYNC_TEST_DATABASE_URL` and drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server).
-  Its user must be a superuser:
+  `test/fiat/` and `test/sync/dfx/`). It also runs the passkey database tests (`test/passkey/`), which are not counted
+  in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
+  drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
+  superuser:
 
 ```sh
 docker run -d --name wallet-sync-test -e POSTGRES_USER=wallet -e POSTGRES_PASSWORD=wallet \

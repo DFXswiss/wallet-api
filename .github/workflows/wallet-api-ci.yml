@@ -1,30 +1,86 @@
-# Checks of every pull request and of every push to the long-lived branches.
-# Runs on GitHub-hosted runners only. Pull requests from forks get no secret: no job here reads one, and the
-# token is read-only. Keep every run under ten minutes; make a slow job faster instead of raising timeout-minutes.
+# The light checks: Format, Lint, Build, Test. None of them needs a service, a database, a browser or a Docker build.
+# The heavy suites (Architecture, Sync tests, Spark tests) are in wallet-api-heavy.yml and start only by hand.
+# CI start rule (CONTRIBUTING.md): no CI before Review 1. An ordinary pull request starts no run of this workflow; the
+# gate ci-after-review-1.yml dispatches it once a Review 1 comment names the current head (workflow_dispatch with the
+# inputs pr and head). A commit pushed between the gate's check and the dispatch makes every job of the dispatched run
+# fail in its first step, before any checkout: a skipped required check would count as passed, so the race fails
+# closed (it costs a few seconds of a runner, only then). On a pull request the same step checks the release pair and
+# the head repository by exact names (the job condition compares them without case). That step has exactly the keys
+# name, env and run, and no job here continues on error, sets defaults, a container, services or needs; job env,
+# runs-on and actions are pinned by the test. The only pull requests with
+# a run of their own are
+# the release pull requests of auto-release-pr.yaml (develop -> staging, staging -> main, head in this repository,
+# opened by github-actions[bot]), which get no review comments. Pushes to develop, staging and main run it as well.
+# Runs on GitHub-hosted runners only and reads no secret; the token is read-only. Keep every run under ten minutes.
+# test/workflow-ci-start-rule.spec.ts (part of npm test) enforces the triggers, the job gate and the concurrency below.
 
 name: Wallet API CI
 
 on:
   pull_request:
+    # Only the release pull requests: the job gate below checks the pair, the head repository and the author.
+    branches: [staging, main]
+    types: [opened, synchronize, reopened]
   push:
     branches:
       - develop
       - staging
       - main
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+        type: string
+      head:
+        description: Head commit SHA the run is for; the jobs fail when the branch moved on
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: wallet-api-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # One group per branch (a release pull request: per pull request number). The canceller
+  # cancel-light-wallet-api-ci.yml joins the group of a branch on every push to it, so a newer commit cancels the run
+  # of the older one at once, without a runner.
+  # A release pull request's key `release-pr:<number>` holds a colon, which no branch name can (git check-ref-format),
+  # so it never shares a group with a branch.
+  group: light-wallet-api-ci-${{ github.event_name == 'pull_request' && format('release-pr:{0}', github.event.pull_request.number) || github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
   format:
     name: Format
+    # CI start rule (CONTRIBUTING.md): a push to develop, staging or main, a release pull request, or a dispatch (whose
+    # first step fails when its head is no longer the head of the branch).
+    if: (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
+      # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch, and a pull request
+      # that is no release pull request by exact (case-sensitive) names, which the job condition compares without case.
+      - name: Check the dispatched head
+        env:
+          EVENT: ${{ github.event_name }}
+          DISPATCHED_HEAD: ${{ inputs.head }}
+          SHA: ${{ github.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then
+            echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
+            exit 1
+          fi
+          if [ "${EVENT}" = "pull_request" ]; then
+            pair="${HEAD_REF} -> ${BASE_REF}"
+            if [ "${HEAD_REPO}" != "${REPO}" ] || { [ "${pair}" != "develop -> staging" ] && [ "${pair}" != "staging -> main" ]; }; then
+              echo "::error::Only a release pull request (develop -> staging or staging -> main, head in ${REPO}) runs here."
+              exit 1
+            fi
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -37,9 +93,34 @@ jobs:
 
   lint:
     name: Lint
+    # CI start rule (CONTRIBUTING.md): as the job format.
+    if: (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
+      # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch, and a pull request
+      # that is no release pull request by exact (case-sensitive) names, which the job condition compares without case.
+      - name: Check the dispatched head
+        env:
+          EVENT: ${{ github.event_name }}
+          DISPATCHED_HEAD: ${{ inputs.head }}
+          SHA: ${{ github.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then
+            echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
+            exit 1
+          fi
+          if [ "${EVENT}" = "pull_request" ]; then
+            pair="${HEAD_REF} -> ${BASE_REF}"
+            if [ "${HEAD_REPO}" != "${REPO}" ] || { [ "${pair}" != "develop -> staging" ] && [ "${pair}" != "staging -> main" ]; }; then
+              echo "::error::Only a release pull request (develop -> staging or staging -> main, head in ${REPO}) runs here."
+              exit 1
+            fi
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -52,9 +133,34 @@ jobs:
 
   build:
     name: Build
+    # CI start rule (CONTRIBUTING.md): as the job format.
+    if: (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
+      # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch, and a pull request
+      # that is no release pull request by exact (case-sensitive) names, which the job condition compares without case.
+      - name: Check the dispatched head
+        env:
+          EVENT: ${{ github.event_name }}
+          DISPATCHED_HEAD: ${{ inputs.head }}
+          SHA: ${{ github.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then
+            echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
+            exit 1
+          fi
+          if [ "${EVENT}" = "pull_request" ]; then
+            pair="${HEAD_REF} -> ${BASE_REF}"
+            if [ "${HEAD_REPO}" != "${REPO}" ] || { [ "${pair}" != "develop -> staging" ] && [ "${pair}" != "staging -> main" ]; }; then
+              echo "::error::Only a release pull request (develop -> staging or staging -> main, head in ${REPO}) runs here."
+              exit 1
+            fi
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -65,14 +171,40 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run build
 
+  # npm test runs the *.spec.ts files only; the *.db-spec.ts database tests run in wallet-api-heavy.yml.
   test:
     name: Test
+    # CI start rule (CONTRIBUTING.md): as the job format.
+    if: (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:
       ENVIRONMENT: loc
       WALLET_SESSION_SECRET: wallet-api-ci-test-secret-32-characters
     steps:
+      # Fail closed, before any checkout: a dispatch whose head is no longer the head of the branch, and a pull request
+      # that is no release pull request by exact (case-sensitive) names, which the job condition compares without case.
+      - name: Check the dispatched head
+        env:
+          EVENT: ${{ github.event_name }}
+          DISPATCHED_HEAD: ${{ inputs.head }}
+          SHA: ${{ github.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then
+            echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
+            exit 1
+          fi
+          if [ "${EVENT}" = "pull_request" ]; then
+            pair="${HEAD_REF} -> ${BASE_REF}"
+            if [ "${HEAD_REPO}" != "${REPO}" ] || { [ "${pair}" != "develop -> staging" ] && [ "${pair}" != "staging -> main" ]; }; then
+              echo "::error::Only a release pull request (develop -> staging or staging -> main, head in ${REPO}) runs here."
+              exit 1
+            fi
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -82,103 +214,3 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm test
-
-  # The database checks of CONTRIBUTING.md. Each job has a Postgres server of its own that the tests wipe.
-  architecture:
-    name: Architecture
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: wallet
-          POSTGRES_PASSWORD: wallet
-          POSTGRES_DB: wallet_architecture
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U wallet"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
-    env:
-      ENVIRONMENT: loc
-      WALLET_SESSION_SECRET: wallet-api-ci-test-secret-32-characters
-      ARCHITECTURE_TEST_DATABASE_URL: postgres://wallet:wallet@127.0.0.1:5432/wallet_architecture
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24.24.0
-          cache: npm
-      - run: npm ci --no-audit --no-fund
-      - run: npm run check:architecture
-
-  sync:
-    name: Sync tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: wallet
-          POSTGRES_PASSWORD: wallet
-          POSTGRES_DB: wallet_sync_test
-        ports:
-          - 55432:5432
-        options: >-
-          --health-cmd "pg_isready -U wallet"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
-    env:
-      ENVIRONMENT: loc
-      WALLET_SESSION_SECRET: wallet-api-ci-test-secret-32-characters
-      SYNC_TEST_DATABASE_URL: postgres://wallet:wallet@127.0.0.1:55432/wallet_sync_test
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24.24.0
-          cache: npm
-      - run: npm ci --no-audit --no-fund
-      - run: npm run test:sync
-
-  spark:
-    name: Spark tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: wallet
-          POSTGRES_PASSWORD: wallet
-          POSTGRES_DB: wallet_sync_test
-        ports:
-          - 55432:5432
-        options: >-
-          --health-cmd "pg_isready -U wallet"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
-    env:
-      ENVIRONMENT: loc
-      WALLET_SESSION_SECRET: wallet-api-ci-test-secret-32-characters
-      SYNC_TEST_DATABASE_URL: postgres://wallet:wallet@127.0.0.1:55432/wallet_sync_test
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24.24.0
-          cache: npm
-      - run: npm ci --no-audit --no-fund
-      - run: npm run test:spark

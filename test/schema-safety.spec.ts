@@ -28,6 +28,8 @@ const migrations = [
   'src/migrations/1799100000000-FiatBalance.ts',
   'src/migrations/1799110000000-PriceTick.ts',
   'src/migrations/1799120000000-PortfolioFiatHolding.ts',
+  'src/migrations/1799130000000-HistoryPayoutKind.ts',
+  'src/migrations/1799140000000-SessionReloadSecret.ts',
 ];
 const files = [
   ...migrations,

@@ -109,19 +109,19 @@
   ],
   "exclusions": [
     {
-      "workflow": ".github/workflows/wallet-api-ci.yml",
+      "workflow": ".github/workflows/wallet-api-heavy.yml",
       "job": "architecture",
-      "reason": "Runs npm run check:architecture against a Postgres service container that the job starts. It needs that database, so it runs only on GitHub-hosted runners and is required as the GitHub check Architecture."
+      "reason": "Heavy suite of the CI start rule: runs npm run check:architecture against a Postgres service container that the job starts. It starts only by hand (workflow_dispatch) and is no required check."
     },
     {
-      "workflow": ".github/workflows/wallet-api-ci.yml",
+      "workflow": ".github/workflows/wallet-api-heavy.yml",
       "job": "sync",
-      "reason": "Runs npm run test:sync against a Postgres service container that the job starts. It needs that database, so it runs only on GitHub-hosted runners and is required as the GitHub check Sync tests."
+      "reason": "Heavy suite of the CI start rule: runs npm run test:sync against a Postgres service container that the job starts. It starts only by hand (workflow_dispatch) and is no required check."
     },
     {
-      "workflow": ".github/workflows/wallet-api-ci.yml",
+      "workflow": ".github/workflows/wallet-api-heavy.yml",
       "job": "spark",
-      "reason": "Runs npm run test:spark against a Postgres service container that the job starts. It needs that database, so it runs only on GitHub-hosted runners and is required as the GitHub check Spark tests."
+      "reason": "Heavy suite of the CI start rule: runs npm run test:spark against a Postgres service container that the job starts. It starts only by hand (workflow_dispatch) and is no required check."
     },
     {
       "workflow": ".github/workflows/a38-guard.yml",
@@ -187,6 +187,21 @@
       "workflow": ".github/workflows/release-source-branch.yml",
       "job": "signal",
       "reason": "Signals a pull request event into staging or main so that Release pull request status judges its source branch. It is not an author test."
+    },
+    {
+      "workflow": ".github/workflows/ci-after-review-1.yml",
+      "job": "gate",
+      "reason": "Gate of the CI start rule: dispatches the light checks once a Review 1 comment names the current head. It checks out nothing and is not an author test."
+    },
+    {
+      "workflow": ".github/workflows/cancel-light-wallet-api-ci.yml",
+      "job": "cancel",
+      "reason": "Canceller of the CI start rule: on a push to a branch other than develop, staging and main, and on a closed pull request the gate could have dispatched for (head in this repository, base develop, head no long-lived branch), its run joins the light checks' concurrency group of that branch and cancels the older run; any other closed pull request is keyed release-pr:<number>, the group of its own pull_request runs, so its close cancels those and no run of a branch; its job is always skipped and takes no runner. It is not an author test."
+    },
+    {
+      "workflow": ".github/workflows/cancel-heavy-wallet-api-heavy.yml",
+      "job": "cancel",
+      "reason": "Canceller of the CI start rule: on a push to any branch, and on a closed pull request the gate could have dispatched for (head in this repository, base develop, head no long-lived branch), its run joins the heavy suites' concurrency group of that branch and cancels the older run started by hand; any other closed pull request is keyed release-pr:<number>, which matches no heavy group, so its close cancels no heavy run; its job is always skipped and takes no runner. It is not an author test."
     }
   ]
 }

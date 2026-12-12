@@ -46,6 +46,7 @@ describe('passkey begins counted over the challenge lifetime on Postgres', () =>
       {} as any,
       source,
       {} as any,
+      {} as any,
     );
   }, 60_000);
 
