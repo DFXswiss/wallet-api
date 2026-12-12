@@ -750,8 +750,9 @@ The rule of this repository, as of every DFX repository:
 - `develop` deploys the Develop environment (DEV) only. `staging` deploys the Staging environment (STG) only, with the
   feature configuration of Production (`stg.ts`, equal to `prd.ts`). `main` is the branch of Production. No
   environment deploys from another branch, and `staging` never follows `main`.
-- Deployments to Develop and Staging are fully automatic: a merge into `develop` or `staging` rolls out its environment
-  with no manual step and no manual approval between the merge and the rollout. Production is rolled out only after two
+- Deployments to Develop and Staging are automatic today: a merge into `develop` or `staging` rolls out its environment
+  with no manual step and no approval between the merge and the rollout. Planned: a two-key gate for all environments,
+  Develop and Staging included (owner decision 2026-12-12). Production is rolled out only after two
   SSH approvals from two different approver devices; a merge into `main` is not the production rollout (section
   "Production rollout").
 - The release pull requests from `develop` into `staging` and from `staging` into `main` come only from the release
@@ -784,14 +785,17 @@ Where this repository still differs from the rule:
   before them.
 
 Further settings outside the files of this repository: merge commits allowed for the release pull requests; no required reviewers and no wait timer on the environments; and
-the rollout of the tags `beta` and `stg` to their hosts without a manual step (the tag `latest` is rolled out only after
-the two device approvals of the section "Production rollout").
+the rollout of the tags `beta` and `stg` to their hosts without a manual step today (planned: the two-key gate for all
+environments of the section "Production rollout"; the tag `latest` is rolled out only after the two device approvals).
 
 ### Production rollout
 
-Production is rolled out only after two SSH approvals from two different approver devices. Develop and Staging keep
-deploying automatically from `develop` and `staging`, without any approval. A merge into `main` by a person is not the
-production rollout.
+Production is rolled out only after two SSH approvals from two different approver devices. A merge into `main` by a
+person is not the production rollout.
+
+Today Develop and Staging deploy automatically from `develop` and `staging`, without an approval. Planned: Develop and
+Staging also need two key approvals; a two-key gate for all environments is designed and built in a task of its own
+(owner decision 2026-12-12).
 
 - `wallet-api-prd.yml` stays enabled and only publishes the image tag `latest` (and the commit SHA tag) on a push to
   `main`; so does the release by hand of [docs/release-image.md](docs/release-image.md), the fallback when the
