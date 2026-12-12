@@ -159,6 +159,9 @@ The time limits keep every run of a pull request or a push, waiting included, un
 - `release-pr-status.yml`: 3 minutes. Its runs share one concurrency group, so a run waits at most 3 minutes for the one
   before it and ends within 6 minutes; signal and status end within 7 minutes after GitHub starts the signal run. Its
   sweep every 10 minutes is no pull request or push run and has the same 3-minute limit.
+- `release-gate-main.yml`: 3 minutes, with one shared concurrency group like `release-pr-status.yml`, so a run ends
+  within 6 minutes; a start with nothing to do gets a group of its own and a skipped job. Its sweep every 10 minutes is
+  no pull request or push run.
 - `a38-guard.yml`: 4 minutes for a Review or local CI report comment, a finished dispatched light run, or an event of
   a release pull request (every other comment or completion skips its job, section "CI start rule"); the runs of one
   pull request share one concurrency group, so a run that waits for the run of the same pull request before it still
@@ -267,6 +270,7 @@ request is merged:
    `wallet-api-ci.yml`.
 4. Close the old release pull request `develop` -> `main`; it fails "Release source branch" and is replaced by
    `develop` -> `staging`.
+5. Branch rule of `main`: also require the status "Release gate (main)" (section "Test and review protocol").
 
 Reviews follow [REVIEW.md](REVIEW.md).
 
@@ -281,6 +285,94 @@ orders and their deposit instructions (and buy and sell, as before) go from the 
 login, the exception of the architecture rule. This rule
 follows the owner's order of 8 December 2026 for the wallet product requirements ("make sure everything is completed in
 full").
+
+## Test and review protocol
+
+The A38 test and review protocol of the DFX core repositories applies here: section "Test and review protocol" of
+<https://github.com/DFXswiss/agent/blob/1b72cc376872b26da45aa2c7dd8deb73d7aa9293/docs/a38.md> (ADR-1065 of
+DFXswiss/agent; pinned at the head of DFXswiss/agent#1065 until it is merged). It complements the rules of this file
+and replaces none: "No CI before Review 1" and "heavy suites only by hand" (section "CI start rule") hold unchanged.
+This repository's row of its table:
+
+- Light checks of a feature pull request: `Wallet API CI` (`wallet-api-ci.yml`: Format, Lint, Build, Test).
+- Heavy suites, started by hand only, mandatory before every merge into `main`: `Wallet API heavy suites`
+  (`wallet-api-heavy.yml`: Architecture, Sync tests, Spark tests), and the `Full-stack E2E` of DFXswiss/app run with
+  this repository at the head of the release pull request.
+- Stage 3 enforced by: the required status `Release gate (main)` (below), once an admin requires it on `main`; until
+  then the person who merges checks the same conditions on the head.
+
+Stage 1, feature pull request into `develop`: after the Review 1 comment of the head the gate dispatches `Wallet API CI`,
+whose job Test runs `npm test`, every `*.spec.ts` file of the repository. There is no selection of touched tests, so no
+touched light test can be left out and nothing can fail open; a changed path, a deleted file or a change of the test
+configuration all run the whole light suite. Limit: the `*.db-spec.ts` tests and the architecture check need Postgres
+and are heavy (section "CI start rule"). A touched database test runs only by hand (`gh workflow run
+wallet-api-heavy.yml --ref <branch>`), and at the latest in stage 3, where the gate requires all three heavy jobs.
+
+Stage 2, release pull request `develop` -> `staging`: its own light checks only, as before. No review comment, no
+heavy suite.
+
+Stage 3, release pull request `staging` -> `main`: before every merge, on exactly its head,
+
+1. the light checks of `Wallet API CI` succeeded;
+2. `Wallet API heavy suites`, started by hand on the head (`gh workflow run wallet-api-heavy.yml --ref staging`),
+   succeeded with all three jobs;
+3. the `Full-stack E2E` of DFXswiss/app, started by hand with this repository at the head
+   (`gh workflow run full-stack-e2e.yml --repo DFXswiss/app -f branch=staging -f wallet_api=<head SHA>`), succeeded;
+4. the release review, one review run of the diff from `main` to the head, is posted on the release pull request
+   without the A38 review marker (so it is no Review 1 or Review 2 comment), names the head and reports no defect;
+5. the Cloudflare security review of the range from `main` to the head passed (procedure and pass criterion: the
+   protocol above).
+
+A new head needs all of it again (the security review only for the added commits).
+
+`.github/workflows/release-gate-main.yml` ("Release gate (main)") checks this and posts the commit status
+`Release gate (main)` on the head of every open pull request into `main`: `success` only when every condition holds
+for that head SHA, `failure` otherwise, also when a read fails. The judgement is `scripts/release-gate-main.sh`:
+
+- 1 and 2: the newest completed run of the workflow at the head SHA that was not cancelled or skipped succeeded, and
+  each required job of it (by name) succeeded; for the heavy suites that run was started by hand
+  (`workflow_dispatch`). A run of the heavy jobs inside another workflow (`workflow_call`) does not count: its runs and
+  its concurrency group belong to the calling workflow, so the gate could not tell it from a partial run.
+- 3, 4 and 5: a release record in a comment on the pull request. One line per record:
+
+  ```text
+  <!-- A38-RELEASE-RECORD:v1 {"kind":"release-review","head":"<40-hex head SHA>","result":"pass"} -->
+  ```
+
+  `kind` is `release-review`, `cloudflare-security-review` or `full-stack-e2e`; the last also names the run of
+  DFXswiss/app, `"run":<run id>`. `result` is `pass` or `fail`. A record counts only when the comment's author is a
+  GitHub user (no bot or app) whose permission on this repository is admin, maintain or write, and only for the head it
+  names. Per kind the newest record of the head decides (by the comment's last update), so a later `fail` withdraws an
+  earlier `pass`. The release review and the security review put their record into their own comment. For
+  `full-stack-e2e` the gate also reads the app's run: it must be a completed, successful, hand-started run of
+  `.github/workflows/full-stack-e2e.yml` in DFXswiss/app that started after the head commit was made.
+
+The gate starts nothing: no heavy suite, no light check, no re-run. It runs from the default branch on the completion
+of a run on `staging` (a heavy suite, the light checks, the signal "Release source branch"), on a comment with a release
+record of a user, every 10 minutes and by hand; its job is skipped for every other event and takes no runner. Like the
+two release statuses, it reads through the API, checks out only the default branch and runs no pull request code.
+
+Limits:
+
+- The commit of the app's run: the app's `Full-stack E2E` shows which commit of this repository it ran only in its job
+  log and summary, which the API of a run does not return. The record's author vouches that the run used the head; the
+  gate checks everything else of the run.
+- The source of the status: it is posted with the token of GitHub Actions, as the two release statuses are, so the
+  limits of section "The two gates" below (a job of a pull request that posts a status of the same name) apply to it as
+  well: a job of a pull request that posts a status of the same name, as described for the two gates of pull requests
+  into `staging` and `main` above, with the same fix (a dedicated GitHub App). Before the gate's first status on a new
+  head the required status is missing, which blocks the merge.
+- Until an admin requires `Release gate (main)` on `main`, the status is information only.
+
+Where two rules meet (each read so that both hold):
+
+- `CONTRIBUTING.md:17-19` and `:121` ("no required check"): the heavy suites stay no required check of any pull request
+  and start only by hand; on `main` the gate's status is required, not a heavy suite, and the gate starts none.
+- `CONTRIBUTING.md:100-102` (release pull requests get no A38 review comments): the release review and the release
+  records carry no A38 review marker, so the guard and the gate of the CI start rule ignore them.
+- Section "CI start rule", item 1 (no run before Review 1): the gate takes a runner on a pull request only for a
+  comment with a release record of a user, a run of the review process like the guard's runs on A38 comments (section
+  "Runs on comments are part of the review process"); it builds and tests nothing.
 
 ## CI start rule
 
@@ -456,7 +548,10 @@ dispatch runs the workflow file of the branch's new tip. Changes to workflow fil
 
 ### Runs on comments are part of the review process
 
-Two workflows run a job for comments, and only for A38 comments of the review process: the gate (above) for a
+The release gate of `main` (`release-gate-main.yml`, section "Test and review protocol") also runs a job for a comment
+on a pull request, only for one with a release record (`<!-- A38-RELEASE-RECORD:v1 `) whose author is a person
+(`user.type` `User`); it reads the runs and records of the pull requests into `main` and posts a status, and builds and
+tests nothing. Apart from it, two workflows run a job for comments, and only for A38 comments of the review process: the gate (above) for a
 Review 1 comment with `"defects":0`, and the guard (`a38-guard.yml`) for a comment that carries the Review marker
 `<!-- A38-REVIEW:v1 -->` or the local CI report marker `<!-- DFX-LOCAL-CI:v1 -->`, in both cases only by a person
 (`user.type` not `Bot`) with the association `OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR` (a private
@@ -585,6 +680,7 @@ runs of `wallet-api-ci.yml` run the light jobs, draft or not (no label needed); 
 | `a38-guard.yml`                                                           | job skipped but for a Review or local CI report comment of a listed author | comments, dispatched light runs, release runs, sweep, by hand                        |
 | `release-source-branch.yml`, `release-pr-author.yml`                      | nothing (release pull requests only)                                       | pull request into `staging`/`main`                                                   |
 | `release-pr-status.yml`                                                   | job skipped for a signal that did not run                                  | signal completion, every 10 minutes, by hand                                         |
+| `release-gate-main.yml`                                                   | job skipped but for a comment with a release record of a user              | completion of a run on `staging`, release record comments, every 10 minutes, by hand |
 | `auto-release-pr.yaml`, `ensure-branches.yml`                             | nothing                                                                    | push to `develop`/`staging`, `main`                                                  |
 | `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml` (deploy) | nothing                                                                    | push to their branch, by hand                                                        |
 

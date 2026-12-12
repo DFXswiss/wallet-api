@@ -16,7 +16,7 @@ export const FIRST_RUN_LANES = ['conformity-a', 'logic-a'];
 // The zero-defects field as A38 writes it in its compact JSON.
 export const ZERO_DEFECTS = '"defects":0';
 // The commit statuses the branch rules of staging and main require; release-pr-status.yml posts them.
-export const RELEASE_STATUS_NAMES = ['Release source branch', 'Release PR from the bot'];
+export const RELEASE_STATUS_NAMES = ['Release source branch', 'Release PR from the bot', 'Release gate (main)'];
 
 // The platform's GitHub App (its login as GitHub shows it; the App `dfx-agent` of DFXswiss/agent): it posts the Review 1
 // of the pull requests it opens, is no collaborator, and its association (NONE, or CONTRIBUTOR once one of its commits is on the default branch) is no
@@ -189,6 +189,21 @@ export const STATUS_JOB_IF = "github.event_name != 'workflow_run' || github.even
 export const STATUS_GROUP =
   "${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'success' && " +
   "format('release-pr-status-idle-{0}', github.run_id) || 'release-pr-status' }}";
+
+/** The marker of a release record (A38 stage 3), read by release-gate-main.yml and scripts/release-gate-main.sh. */
+export const RELEASE_RECORD_MARKER = '<!-- A38-RELEASE-RECORD:v1 ';
+/**
+ * release-gate-main.yml: its sweep and manual start, a completed run on staging that was not cancelled or skipped, or a
+ * comment with a release record of a user on a pull request. Everything else has nothing to do.
+ */
+export const RELEASE_GATE_JOB_IF =
+  "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || " +
+  "(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'cancelled' && " +
+  "github.event.workflow_run.conclusion != 'skipped' && github.event.workflow_run.head_branch == 'staging') || " +
+  "(github.event_name == 'issue_comment' && github.event.issue.pull_request && " +
+  `github.event.comment.user.type == 'User' && contains(github.event.comment.body, '${RELEASE_RECORD_MARKER}'))`;
+export const RELEASE_GATE_GROUP =
+  `\${{ !(${RELEASE_GATE_JOB_IF}) && format('release-gate-main-idle-{0}', github.run_id) || ` + "'release-gate-main' }}";
 
 /** The concurrency groups of the light and heavy workflows and of their cancellers. */
 export const LIGHT_GROUP =

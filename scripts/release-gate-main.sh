@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+# The release gate of main (A38 stage 3, docs/a38.md "Test and review protocol" of DFXswiss/agent): judges the head of
+# every open pull request into main and posts the commit status "Release gate (main)" on it. The status is `success`
+# only when, for exactly that head SHA, all five conditions hold; otherwise it is `failure` (fail closed):
+#
+# 1. light checks: the newest completed run of wallet-api-ci.yml at the head that was not cancelled or skipped has the
+#    jobs Format, Lint, Build and Test, each with the conclusion `success`;
+# 2. heavy suites: the newest such run of wallet-api-heavy.yml at the head was started by hand (`workflow_dispatch`)
+#    and has the jobs Architecture, Sync tests and Spark tests, each `success`;
+# 3. a release-review record with the result `pass`;
+# 4. a cloudflare-security-review record with the result `pass`;
+# 5. a full-stack-e2e record with the result `pass` whose `run` is a successful, completed, hand-started run of
+#    .github/workflows/full-stack-e2e.yml in DFXswiss/app that started after the head commit was made.
+#
+# A record is one line in a comment on the pull request, by a GitHub user (no bot or app) whose permission on this
+# repository is admin, maintain or write:
+#   <!-- A38-RELEASE-RECORD:v1 {"kind":"release-review","head":"<40-hex sha>","result":"pass"} -->
+# kind is release-review, cloudflare-security-review or full-stack-e2e (with "run":<run id of DFXswiss/app>), result
+# pass or fail. For each kind the newest record of that head (by the comment's last update) decides, so a later `fail`
+# withdraws an earlier `pass`, and a record for another head never counts.
+#
+# The gate starts nothing: no workflow, no heavy suite, no re-run. It reads GitHub through the API only and runs no code
+# of a pull request. Every read that fails leaves its condition unmet, so an error fails the status, never passes it.
+#
+# Environment: REPO (owner/name), GH_TOKEN (for gh), RUN_URL (the target URL of the status), APP_REPO (default
+# DFXswiss/app). Tested by test/release-gate-main.spec.ts with a stand-in gh.
+
+set -euo pipefail
+
+CONTEXT='Release gate (main)'
+APP_REPO="${APP_REPO:-DFXswiss/app}"
+LIGHT_WORKFLOW='wallet-api-ci.yml'
+LIGHT_JOBS=('Format' 'Lint' 'Build' 'Test')
+HEAVY_WORKFLOW='wallet-api-heavy.yml'
+HEAVY_JOBS=('Architecture' 'Sync tests' 'Spark tests')
+E2E_PATH='.github/workflows/full-stack-e2e.yml'
+KINDS=('release-review' 'cloudflare-security-review' 'full-stack-e2e')
+CONDITIONS=5
+MARKER='<!-- A38-RELEASE-RECORD:v1 '
+sep=$'\x1f'
+
+reasons=()
+met=0
+declare -A permission_of
+
+reason() { reasons+=("$1"); }
+
+# workflow_green <label> <workflow file> <sha> <manual: yes|no> <job names...>: one condition.
+workflow_green() {
+  local label="$1" file="$2" sha="$3" manual="$4"
+  shift 4
+  local pages newest id conclusion event jobs name ok
+  if ! pages=$(gh api --paginate "repos/${REPO}/actions/workflows/${file}/runs?head_sha=${sha}&per_page=100"); then
+    reason "${label}: the runs of ${file} could not be read"
+    return 0
+  fi
+  if ! newest=$(jq -rs --arg sep "${sep}" '[.[].workflow_runs[]?
+      | select(.status == "completed" and .conclusion != "cancelled" and .conclusion != "skipped")]
+      | sort_by(.created_at, .id) | last
+      | if . == null then "" else [(.id | tostring), (.conclusion // ""), (.event // "")] | join($sep) end' \
+    <<< "${pages}"); then
+    reason "${label}: the runs of ${file} could not be parsed"
+    return 0
+  fi
+  if [ -z "${newest}" ]; then
+    reason "${label}: no completed run of ${file} at this head"
+    return 0
+  fi
+  IFS="${sep}" read -r id conclusion event <<< "${newest}"
+  if [ "${manual}" = "yes" ] && [ "${event}" != "workflow_dispatch" ]; then
+    reason "${label}: the newest run ${id} of ${file} was not started by hand (event ${event})"
+    return 0
+  fi
+  if [ "${conclusion}" != "success" ]; then
+    reason "${label}: the newest run ${id} of ${file} ended ${conclusion}"
+    return 0
+  fi
+  if ! jobs=$(gh api --paginate "repos/${REPO}/actions/runs/${id}/jobs?filter=latest&per_page=100"); then
+    reason "${label}: the jobs of run ${id} could not be read"
+    return 0
+  fi
+  ok=yes
+  for name in "$@"; do
+    if ! jq -es --arg name "${name}" \
+      '[.[].jobs[]? | select(.name == $name)] | length > 0 and all(.conclusion == "success")' \
+      <<< "${jobs}" > /dev/null; then
+      reason "${label}: job ${name} of run ${id} did not succeed"
+      ok=no
+    fi
+  done
+  if [ "${ok}" = "yes" ]; then met=$((met + 1)); fi
+}
+
+# writer <login>: whether the login has admin, maintain or write on this repository (cached; a failed lookup: no).
+writer() {
+  local login="$1" answer
+  if [ -z "${permission_of[${login}]+set}" ]; then
+    if answer=$(gh api "repos/${REPO}/collaborators/${login}/permission" 2> /dev/null < /dev/null) &&
+      answer=$(jq -r '.permission // ""' <<< "${answer}"); then
+      permission_of[${login}]="${answer}"
+    else
+      permission_of[${login}]=""
+    fi
+  fi
+  case "${permission_of[${login}]}" in admin | maintain | write) return 0 ;; *) return 1 ;; esac
+}
+
+# e2e_run_ok <run id> <sha>: whether the run of the app is a successful, hand-started full-stack E2E run that started
+# after the head commit was made.
+e2e_run_ok() {
+  local run="$1" sha="$2" answer made
+  if ! [[ "${run}" =~ ^[1-9][0-9]{0,19}$ ]]; then
+    reason "full-stack-e2e record: run is no run id"
+    return 1
+  fi
+  if ! answer=$(gh api "repos/${APP_REPO}/actions/runs/${run}"); then
+    reason "full-stack-e2e record: run ${run} of ${APP_REPO} could not be read"
+    return 1
+  fi
+  if ! made=$(gh api "repos/${REPO}/commits/${sha}" | jq -er '.commit.committer.date'); then
+    reason "full-stack-e2e record: the date of the head commit could not be read"
+    return 1
+  fi
+  if ! jq -e --arg repo "${APP_REPO}" --arg path "${E2E_PATH}" --arg made "${made}" '
+      .repository.full_name == $repo and ((.path // "") | split("@")[0]) == $path
+      and .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success"
+      and ((.run_started_at // .created_at // "") | fromdateiso8601) >= ($made | fromdateiso8601)' \
+    <<< "${answer}" > /dev/null; then
+    reason "full-stack-e2e record: run ${run} is no successful hand-started Full-stack E2E run of ${APP_REPO} after the head commit"
+    return 1
+  fi
+  return 0
+}
+
+# records <number> <sha>: the three record conditions.
+records() {
+  local number="$1" sha="$2" pages lines kind updated id login rkind result run
+  if ! pages=$(gh api --paginate "repos/${REPO}/issues/${number}/comments?per_page=100"); then
+    reason "records: the comments of #${number} could not be read"
+    return 0
+  fi
+  # One line per record of this head, newest first: updated, id, login, kind, result, run.
+  if ! lines=$(jq -rs --arg head "${sha}" --arg sep "${sep}" '[.[][]?
+      | select(.user.type == "User") | . as $c
+      | ($c.body // "") | [scan("<!-- A38-RELEASE-RECORD:v1 (\\{[^\\n]*?\\}) -->")[0]][]
+      | (try fromjson catch null) | select(type == "object" and .head == $head)
+      | {updated: ($c.updated_at // $c.created_at // ""), id: $c.id, login: $c.user.login,
+         kind: (.kind | tostring), result: (.result | tostring), run: ((.run // "") | tostring)}]
+      | sort_by(.updated, .id) | reverse | .[]
+      | [.updated, (.id | tostring), .login, .kind, .result, .run] | join($sep)' <<< "${pages}"); then
+    reason "records: the comments of #${number} could not be parsed"
+    return 0
+  fi
+  for kind in "${KINDS[@]}"; do
+    local decided=""
+    while IFS="${sep}" read -r updated id login rkind result run; do
+      [ -n "${id:-}" ] || continue
+      [ "${rkind}" = "${kind}" ] || continue
+      writer "${login}" || continue
+      decided="${result}${sep}${run}${sep}${id}"
+      break
+    done <<< "${lines}"
+    if [ -z "${decided}" ]; then
+      reason "no ${kind} record of a writer for this head"
+      continue
+    fi
+    IFS="${sep}" read -r result run id <<< "${decided}"
+    if [ "${result}" != "pass" ]; then
+      reason "the newest ${kind} record (comment ${id}) says ${result}"
+      continue
+    fi
+    if [ "${kind}" = "full-stack-e2e" ] && ! e2e_run_ok "${run}" "${sha}"; then
+      continue
+    fi
+    met=$((met + 1))
+  done
+}
+
+# judge <number> <sha>: fills reasons and met for one pull request.
+judge() {
+  reasons=()
+  met=0
+  workflow_green "light checks" "${LIGHT_WORKFLOW}" "$2" no "${LIGHT_JOBS[@]}"
+  workflow_green "heavy suites" "${HEAVY_WORKFLOW}" "$2" yes "${HEAVY_JOBS[@]}"
+  records "$1" "$2"
+}
+
+post() {
+  local sha="$1" state="$2" description="${3:0:140}" current
+  # the combined status holds the newest status of each context
+  current=$(gh api "repos/${REPO}/commits/${sha}/status?per_page=100" |
+    jq -r --arg context "${CONTEXT}" --arg sep "${sep}" \
+      '[.statuses[]? | select(.context == $context)] | first // empty | [.state, (.description // "")] | join($sep)')
+  if [ "${current}" = "${state}${sep}${description}" ]; then
+    echo "${sha} ${CONTEXT}: ${state} (unchanged)"
+    return
+  fi
+  gh api -X POST "repos/${REPO}/statuses/${sha}" \
+    -f state="${state}" -f context="${CONTEXT}" -f description="${description}" -f target_url="${RUN_URL:-}" > /dev/null
+  echo "${sha} ${CONTEXT}: ${state} (${description})"
+}
+
+prs=$(gh api --paginate "repos/${REPO}/pulls?state=open&base=main&per_page=100" |
+  jq -rs --arg sep "${sep}" '.[][]? | [(.number | tostring), .head.sha] | join($sep)')
+declare -A state_of note_of
+shas=()
+while IFS="${sep}" read -r number sha; do
+  [ -n "${number}" ] || continue
+  if ! [[ "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "::error::Pull request #${number} has no valid head SHA."
+    exit 1
+  fi
+  # </dev/null: the loop reads the pull requests from stdin
+  judge "${number}" "${sha}" < /dev/null
+  echo "::group::#${number} at ${sha}: ${met} of ${CONDITIONS} conditions met"
+  printf '%s\n' "${reasons[@]}"
+  echo "::endgroup::"
+  if [ -z "${state_of[${sha}]:-}" ]; then
+    shas+=("${sha}")
+    state_of[${sha}]=success
+    note_of[${sha}]="Light checks, heavy suites and the three release records pass on ${sha:0:12}."
+  fi
+  if [ "${#reasons[@]}" -gt 0 ] || [ "${met}" -ne "${CONDITIONS}" ]; then
+    state_of[${sha}]=failure
+    note_of[${sha}]="#${number}: ${reasons[0]:-a condition is unmet}${reasons[1]:+ (+$((${#reasons[@]} - 1)) more in the run log)}"
+  fi
+done <<< "${prs}"
+
+if [ "${#shas[@]}" -eq 0 ]; then
+  echo "No open pull request into main."
+  exit 0
+fi
+for sha in "${shas[@]}"; do
+  post "${sha}" "${state_of[${sha}]}" "${note_of[${sha}]}"
+done

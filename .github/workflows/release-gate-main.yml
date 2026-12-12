@@ -1,0 +1,65 @@
+# Release gate of main (A38 stage 3, CONTRIBUTING.md "Test and review protocol"): posts the commit status
+# "Release gate (main)" on the head of every open pull request into main. It is `success` only when, on exactly that
+# head, the light checks and every heavy suite of this repository succeeded and the release review, the Cloudflare
+# security review and the full-stack E2E of the app are recorded as passed; otherwise `failure`. The judgement is
+# scripts/release-gate-main.sh, which states the conditions and the record format.
+# It starts nothing: no heavy suite, no light check, no re-run. A person starts the heavy suites by hand on the head
+# (gh workflow run wallet-api-heavy.yml --ref staging), as the CI start rule says.
+# It runs from the default branch only (workflow_run, issue_comment, schedule and workflow_dispatch all do): a pull
+# request cannot change this definition or the script, and it never checks out or runs pull request code.
+# Every run judges every open pull request into main, whatever started it:
+# - workflow_run of a run on the branch staging (a heavy suite started by hand, the light checks of the release pull
+#   request or of the push to staging, the signal "Release source branch" of a release pull request event);
+# - issue_comment with a release record of a user (part of the release review, like the guard's A38 comments);
+# - schedule every 10 minutes and workflow_dispatch, so a missed event costs at most one sweep.
+# The job has its own name; no job carries the status name (test/workflow-ci-start-rule.spec.ts).
+
+name: Release gate (main)
+
+on:
+  workflow_run:
+    workflows:
+      - Wallet API heavy suites
+      - Wallet API CI
+      - Release source branch
+    types: [completed]
+  issue_comment:
+    types: [created, edited, deleted]
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+  issues: read
+  pull-requests: read
+  statuses: write
+
+# One judgement at a time; a newer start replaces a waiting one. A run lasts at most 3 minutes, so a start waits at most
+# 3 minutes and ends within 6. A start with nothing to do (a completion off staging, a cancelled or skipped run, a
+# comment without a release record of a user) gets a group of its own, so it never replaces a waiting judgement, and its
+# job is skipped and takes no runner.
+concurrency:
+  group: ${{ !(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'cancelled' && github.event.workflow_run.conclusion != 'skipped' && github.event.workflow_run.head_branch == 'staging') || (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.user.type == 'User' && contains(github.event.comment.body, '<!-- A38-RELEASE-RECORD:v1 '))) && format('release-gate-main-idle-{0}', github.run_id) || 'release-gate-main' }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Judge pull requests into main
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'cancelled' && github.event.workflow_run.conclusion != 'skipped' && github.event.workflow_run.head_branch == 'staging') || (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.user.type == 'User' && contains(github.event.comment.body, '<!-- A38-RELEASE-RECORD:v1 '))
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      # The default branch at this run's commit, never a ref of a pull request.
+      - name: Checkout the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Judge every open pull request into main and post the status
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash scripts/release-gate-main.sh

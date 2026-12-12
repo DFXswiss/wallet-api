@@ -154,6 +154,11 @@
       "reason": "Posts the statuses Release PR from the bot and Release source branch on the head of a pull request into staging or main. It is not an author test."
     },
     {
+      "workflow": ".github/workflows/release-gate-main.yml",
+      "job": "gate",
+      "reason": "Release gate of main (A38 stage 3): posts the status Release gate (main) on the head of a pull request into main from the runs and release records it reads through the API. It starts nothing, checks out only the default branch and is not an author test."
+    },
+    {
       "workflow": ".github/workflows/wallet-api-dev.yml",
       "job": "build-and-push",
       "reason": "Publishes the develop container image by its commit SHA in the environment development. It is not an author test."

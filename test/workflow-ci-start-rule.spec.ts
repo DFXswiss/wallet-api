@@ -31,6 +31,8 @@ import {
   LIGHT_JOB_KEYS,
   LIGHT_JOB_PINS,
   rawConditionAllowed,
+  RELEASE_GATE_GROUP,
+  RELEASE_GATE_JOB_IF,
   RELEASE_PR_IF,
   RELEASE_STATUS_NAMES,
   REPO,
@@ -65,6 +67,7 @@ export const CONTROL: Record<string, string[]> = {
   'release-source-branch.yml': ['signal'],
   'release-pr-author.yml': ['signal'],
   'release-pr-status.yml': ['status'],
+  'release-gate-main.yml': ['gate'],
   'a38-guard.yml': ['guard'],
   'ensure-branches.yml': ['ensure'],
   'auto-release-pr.yaml': ['create-release-pr'],
@@ -102,7 +105,12 @@ export const HEAVY_FILE = 'wallet-api-heavy.yml';
 export const GATE_FILE = 'ci-after-review-1.yml';
 // Control workflows serialized by design: one run at a time (cancel-in-progress false), so a run in progress is never
 // cancelled; a newer run replaces a waiting one of the same group.
-export const SERIALIZED_CONTROL = ['a38-guard.yml', 'release-pr-status.yml', 'auto-release-pr.yaml'];
+export const SERIALIZED_CONTROL = [
+  'a38-guard.yml',
+  'release-pr-status.yml',
+  'release-gate-main.yml',
+  'auto-release-pr.yaml',
+];
 
 // The concurrency of the deploy and serialized control workflows, per scope (`workflow` or a job id): a run in progress
 // is never cancelled (cancel-in-progress false), and a newer run replaces a waiting one of the same group. A string is
@@ -116,6 +124,8 @@ export const NON_CANCELLING: Record<string, Record<string, GroupPin>> = {
   'a38-guard.yml': { workflow: { contains: "format('a38-pr-guard-pr-{0}-{1}', github.repository" } },
   // one sweep group; a signal completion that did not run its job gets a group of its own
   'release-pr-status.yml': { workflow: STATUS_GROUP },
+  // one judgement group; a start with nothing to do gets a group of its own
+  'release-gate-main.yml': { workflow: RELEASE_GATE_GROUP },
   'auto-release-pr.yaml': { workflow: 'auto-release-pr' },
 };
 
@@ -147,6 +157,7 @@ export const PR_EVENT_TRIGGERS: Record<string, string[]> = {
   'ci-after-review-1.yml': ['issue_comment'],
   'a38-guard.yml': ['issue_comment', 'workflow_run'],
   'release-pr-status.yml': ['workflow_run'],
+  'release-gate-main.yml': ['issue_comment', 'workflow_run'],
   // a closed pull request, for the runner-free cancellers (their only job is skipped)
   'cancel-light-wallet-api-ci.yml': ['pull_request'],
   'cancel-heavy-wallet-api-heavy.yml': ['pull_request'],
@@ -161,6 +172,7 @@ export const PR_JOB_IF: Record<string, Record<string, string>> = {
   'ci-after-review-1.yml': { gate: GATE_JOB_IF },
   'a38-guard.yml': { guard: GUARD_JOB_IF },
   'release-pr-status.yml': { status: STATUS_JOB_IF },
+  'release-gate-main.yml': { gate: RELEASE_GATE_JOB_IF },
 };
 // The one line of the gate that starts a workflow, and the workflows it may start: the light ones only, always with the
 // inputs pr and head (a light workflow at the head that declares no such inputs is skipped, never dispatched).
@@ -774,6 +786,15 @@ export const TRIGGER_PINS: Record<string, Mapping> = {
     schedule: [{ cron: '*/10 * * * *' }],
     workflow_dispatch: null,
   },
+  'release-gate-main.yml': {
+    workflow_run: {
+      workflows: ['Wallet API heavy suites', 'Wallet API CI', 'Release source branch'],
+      types: ['completed'],
+    },
+    issue_comment: { types: ['created', 'edited', 'deleted'] },
+    schedule: [{ cron: '*/10 * * * *' }],
+    workflow_dispatch: null,
+  },
   'auto-release-pr.yaml': { push: { branches: ['develop', 'staging'] }, workflow_dispatch: null },
   'ensure-branches.yml': { push: { branches: ['main'] } },
   'wallet-api-dev.yml': { push: { branches: ['develop'] }, workflow_dispatch: null },
@@ -810,6 +831,7 @@ export const STABLE_CONTROL_HASHES: Record<string, string> = {
   'release-source-branch.yml': '749ea36e675907d88f4f1319656eeb436b4c1464e052dffca0c2780592b3fe8a',
   'release-pr-author.yml': 'bc7fa295979c51e0d1639df634024b7a107989580a0eaddb334efee4cef150b6',
   'release-pr-status.yml': '633bc0a735904f021d7d923fe700d003074d03be7aabb4bef7f22bef925d09ac',
+  'release-gate-main.yml': 'TO_BE_COMPUTED',
 };
 // The gate's script alone, pinned exactly (also covered by the hash of its file).
 export const GATE_SCRIPT_SHA256 = '7c8c92402ba28f53153423b9b90bf5ba55636fd2ba48db92a9377705de104353';
@@ -1243,6 +1265,7 @@ describe('CI start rule', () => {
       ['release-source-branch.yml', (w) => ((w.on as Mapping).pull_request_target = null)],
       ['release-pr-author.yml', (w) => (w.name = 'Release PR author 2')],
       ['release-pr-status.yml', (w) => ((w.on as Mapping).schedule = [{ cron: '* * * * *' }])],
+      ['release-gate-main.yml', (w) => ((w.permissions as Mapping).actions = 'write')],
     ];
     for (const [file, change] of mutations) {
       const workflow = readWorkflow(file);
@@ -1401,8 +1424,9 @@ describe('CI start rule', () => {
       ['release-source-branch.yml', 'signal'],
       ['release-pr-author.yml', 'signal'],
       ['release-pr-status.yml', 'status'],
+      ['release-gate-main.yml', 'gate'],
     ]) {
-      for (const name of [...RELEASE_STATUS_NAMES, 'release source branch']) {
+      for (const name of [...RELEASE_STATUS_NAMES, 'release source branch', 'RELEASE GATE (MAIN)']) {
         const workflow = readWorkflow(file);
         (workflow.jobs as Record<string, Mapping>)[id].name = name;
         expect(startRuleProblems(file, workflow)).toEqual([`l) job ${id} carries the required status name ${name}`]);
