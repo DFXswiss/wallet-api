@@ -195,11 +195,19 @@ export const RELEASE_RECORD_MARKER = '<!-- A38-RELEASE-RECORD:v1 ';
 /** What the job condition looks for, also in the text before an edit: the tag of the marker alone. */
 export const RELEASE_RECORD_TAG = 'A38-RELEASE-RECORD:v1';
 /**
- * release-gate-main.yml: its sweep, a manual start on the default branch, a completed run on staging that was not
- * cancelled or skipped, or a comment of a user on a pull request that holds a release record or held one before an
- * edit (so an edit that removes a record re-judges). Everything else has nothing to do.
+ * The verdict run of release-gate-main.yml: a pull_request event of a pull request from this repository's staging into
+ * main, the release pull request into main (exempt from the Review 1 hold, CI start rule point 5).
+ */
+export const RELEASE_GATE_PR_IF =
+  "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && " +
+  "github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main')";
+/**
+ * release-gate-main.yml: the verdict run, its sweep, a manual start on the default branch, a completed run on staging
+ * that was not cancelled or skipped, or a comment of a user on a pull request that holds a release record or held one
+ * before an edit (so an edit that removes a record re-judges). Everything else has nothing to do.
  */
 export const RELEASE_GATE_JOB_IF =
+  `${RELEASE_GATE_PR_IF} || ` +
   "github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && " +
   "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || " +
   "(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'cancelled' && " +
@@ -210,6 +218,7 @@ export const RELEASE_GATE_JOB_IF =
   `contains(github.event.changes.body.from, '${RELEASE_RECORD_TAG}')))`;
 export const RELEASE_GATE_GROUP =
   `\${{ !(${RELEASE_GATE_JOB_IF}) && format('release-gate-main-idle-{0}', github.run_id) || ` +
+  "github.event_name == 'pull_request' && format('release-gate-main-pr-{0}', github.event.pull_request.number) || " +
   "'release-gate-main' }}";
 
 /** The concurrency groups of the light and heavy workflows and of their cancellers. */

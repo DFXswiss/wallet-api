@@ -29,6 +29,10 @@
 # Otherwise, for each kind the newest counting record of that head (by its comment's creation) decides, so a later
 # `fail` withdraws an earlier `pass`, and a record for another head never counts.
 #
+# In the verdict run (EVENT_NAME pull_request, the release pull request staging -> main with PR_HEAD_SHA, PR_HEAD_REF,
+# PR_BASE_REF and PR_HEAD_REPO) the script also exits 1 unless stage 3 holds for that head, so the job carries the
+# verdict; every other run exits 0 after posting.
+#
 # The pull requests come from the API (every open pull request into main), never from an event's
 # workflow_run.pull_requests, which is empty for a run of a branch.
 #
@@ -296,10 +300,28 @@ while IFS="${sep}" read -r number sha; do
   fi
 done <<< "${prs}"
 
-if [ "${#shas[@]}" -eq 0 ]; then
-  echo "No open pull request into main."
-  exit 0
-fi
 for sha in "${shas[@]}"; do
   post "${sha}" "${state_of[${sha}]}" "${note_of[${sha}]}"
 done
+if [ "${#shas[@]}" -eq 0 ]; then
+  echo "No open pull request into main."
+fi
+
+# The verdict run (the release pull request's own pull_request event into main): the job fails unless stage 3 holds for
+# its head. The pair is compared exactly here, since the job condition compares branch names without letter case.
+# Every other trigger ends here with success; it has posted the statuses.
+if [ "${EVENT_NAME:-}" = "pull_request" ]; then
+  if [ "${PR_HEAD_REPO:-}" != "${REPO}" ] || [ "${PR_HEAD_REF:-}" != "staging" ] || [ "${PR_BASE_REF:-}" != "main" ]; then
+    echo "::error::Only the release pull request staging -> main of ${REPO} gets a verdict here."
+    exit 1
+  fi
+  if ! [[ "${PR_HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || [ -z "${state_of[${PR_HEAD_SHA}]:-}" ]; then
+    echo "::error::The head ${PR_HEAD_SHA:-?} of this pull request is not an open pull request into main; no verdict."
+    exit 1
+  fi
+  if [ "${state_of[${PR_HEAD_SHA}]}" != "success" ]; then
+    echo "::error::Stage 3 does not hold on ${PR_HEAD_SHA}: ${note_of[${PR_HEAD_SHA}]}"
+    exit 1
+  fi
+  echo "Stage 3 holds on ${PR_HEAD_SHA}."
+fi

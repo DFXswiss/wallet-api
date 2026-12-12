@@ -362,16 +362,18 @@ for that head SHA, `failure` otherwise, also when a read fails. The judgement is
   Otherwise per kind the newest counting record of the head decides (by its comment's creation), so a later `fail`
   withdraws an earlier `pass`. The release review and the security review put their record into their own comment.
 
-The gate starts nothing: no heavy suite, no light check, no re-run. It runs from the default branch on the completion
+The gate starts nothing: no heavy suite, no light check, no re-run. It runs on the release pull request's own
+`pull_request` events into `main` (the verdict run, below; its checkout is the default branch too, never the pull
+request), and from the default branch on the completion
 of a run on `staging` (a heavy suite, the light checks, the signal "Release source branch"), on a comment of a user that
 holds the tag `A38-RELEASE-RECORD:v1` or held it before an edit (so editing a record out re-judges), every 10 minutes
 and by hand on the default branch (a manual start on
 another ref is skipped); its job is skipped for every other event and takes no runner. Every run judges every pull
 request into `main` from the current state, so the next run withdraws a success after a failed run, an edited or
 deleted record or a new head; the 10-minute sweep catches what no event reports (for example a heavy run started on
-another branch at the same commit). All judging runs share one concurrency group whatever started them (each run
-judges every pull request into `main`, so one group per pull request would let two runs post for the same head out of
-order); a run in progress is never cancelled and the newest waiting run decides. The pull requests into `main` come
+another branch at the same commit). All judging runs but the verdict run share one concurrency group (each run judges
+every pull request into `main`, so they post in order); a run in progress is never cancelled and the newest waiting run
+decides. The verdict run has a group per pull request, so a sweep never replaces it while it waits. The pull requests into `main` come
 from the API, never from the event (`workflow_run.pull_requests` is empty for a run of a branch). Like the two release
 statuses, it reads through the API, checks out only the default branch and runs no pull request code.
 
@@ -382,19 +384,25 @@ Limits:
   (fail closed); a token that may read the app's Actions logs is then the fix. The log line is written by the app's
   workflow, so a change of that line in the app (its text or order) also leaves the status `failure` until the gate
   follows it.
-- Forged statuses: any account that can push a branch of this repository can add a workflow that posts a status
-  `Release gate (main)` with the source GitHub Actions, the same source as the gate's (a job of a pull request with
-  `statuses: write`, or a changed copy of this workflow started by hand on another ref; the default branch's definition
-  skips such a start, a changed copy need not). Requiring the status with the expected source "GitHub Actions" does not
-  tell them apart. The ruleset "Require workflows to pass" of `main`, pinned to `.github/workflows/release-gate-main.yml`
-  of the default branch, is therefore a required admin setting. Stated plainly: as this gate is built today it still
-  does not hold against a forged status, because GitHub runs a required workflow on the events of the pull request,
-  which this gate does not take (CI start rule), and the gate's job ends green whatever status it posts, so the rule
-  proves only that the pinned file ran. Where the ruleset is unavailable, the gate does not hold against a forged
-  status at all. Closing the gap needs a source a branch cannot use: a dedicated GitHub App whose key only the default
-  branch's environment holds, with the required check pinned to it (as for the two release statuses), or a gate job
-  that runs on the release pull request and fails with a failing verdict, pinned by that ruleset. Before the gate's
-  first status on a new head the required status is missing, which blocks the merge.
+- Forged statuses and the verdict run: any account that can push a branch of this repository can add a workflow that
+  posts a status `Release gate (main)` with the source GitHub Actions, the same source as the gate's; requiring the
+  status with the expected source "GitHub Actions" does not tell them apart. So the verdict lives in a job, not only in
+  the status: on the release pull request's own `pull_request` events into `main` (opened, synchronize, reopened; head
+  `staging` of this repository, any author) the gate's job fails unless stage 3 holds for the head. Release pull
+  requests are exempt from the Review 1 hold (section "CI start rule", point 5), so this run is allowed before any
+  review; no other pull request gets it. The ruleset "Require workflows to pass" of `main`, pinned to
+  `.github/workflows/release-gate-main.yml` of the default branch, is a required admin setting: GitHub then runs that
+  file, from the default branch, as a required workflow of the release pull request, and a workflow added on a branch
+  cannot stand in for it. What remains:
+  - The verdict is taken when the event arrives. Stage 3 is normally not complete when the release pull request opens
+    or gets a new head (the heavy suites, the E2E and the records come later), so that run fails. Once the status
+    `Release gate (main)` turns `success`, the person who merges re-runs the failed verdict job (Re-run jobs on the
+    pull request); the gate itself never re-runs anything. A re-run judges the same head anew.
+  - The required workflow is the default branch's file: a change of it on `develop` changes the verdict, so a change of
+    this workflow or of `scripts/release-gate-main.sh` needs a person's review, as every workflow change does.
+  - Where the ruleset is unavailable, the gate does not hold against a forged status: only the status and the person
+    who merges stand between a forged success and the merge.
+  - Before the gate's first status on a new head the required status is missing, which blocks the merge as well.
 - Until an admin requires `Release gate (main)` on `main`, the status is information only.
 
 Where two rules meet (each read so that both hold):
@@ -403,7 +411,8 @@ Where two rules meet (each read so that both hold):
   and start only by hand; on `main` the gate's status is required, not a heavy suite, and the gate starts none.
 - `CONTRIBUTING.md:100-102` (release pull requests get no A38 review comments): the release review and the release
   records carry no A38 review marker, so the guard and the gate of the CI start rule ignore them.
-- Section "CI start rule", item 1 (no run before Review 1): the gate takes a runner on a pull request only for a
+- Section "CI start rule", item 1 (no run before Review 1): the gate takes a runner on a pull request only for the
+  release pull request `staging` -> `main` (the exception of point 5, like its light checks and signals) and for a
   comment with a release record of a user, a run of the review process like the guard's runs on A38 comments (section
   "Runs on comments are part of the review process"); it builds and tests nothing.
 
@@ -703,19 +712,19 @@ runs of `wallet-api-ci.yml` run the light jobs, draft or not (no label needed); 
 
 ### Every workflow
 
-| Workflow                                                                  | On a pull request before Review 1                                          | Starts                                                                               |
-| ------------------------------------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `wallet-api-ci.yml` (light)                                               | nothing                                                                    | gate or person (dispatch), push to `develop`/`staging`/`main`, release pull requests |
-| `ci-after-review-1.yml` (gate)                                            | job skipped for every comment but a Review 1 comment                       | issue comment, by hand                                                               |
-| `cancel-light-wallet-api-ci.yml`, `cancel-heavy-wallet-api-heavy.yml`     | no runner (job skipped)                                                    | push (light: other branches; heavy: every branch), closed pull request               |
-| `wallet-api-heavy.yml` (heavy)                                            | nothing                                                                    | by hand only                                                                         |
-| `a38-pr-event.yml`                                                        | nothing (release pull requests only)                                       | pull request into `staging`/`main`                                                   |
-| `a38-guard.yml`                                                           | job skipped but for a Review or local CI report comment of a listed author | comments, dispatched light runs, release runs, sweep, by hand                        |
-| `release-source-branch.yml`, `release-pr-author.yml`                      | nothing (release pull requests only)                                       | pull request into `staging`/`main`                                                   |
-| `release-pr-status.yml`                                                   | job skipped for a signal that did not run                                  | signal completion, every 10 minutes, by hand                                         |
-| `release-gate-main.yml`                                                   | job skipped but for a comment with a release record of a user              | completion of a run on `staging`, release record comments, every 10 minutes, by hand |
-| `auto-release-pr.yaml`, `ensure-branches.yml`                             | nothing                                                                    | push to `develop`/`staging`, `main`                                                  |
-| `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml` (deploy) | nothing                                                                    | push to their branch, by hand                                                        |
+| Workflow                                                                  | On a pull request before Review 1                                           | Starts                                                                                                                 |
+| ------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `wallet-api-ci.yml` (light)                                               | nothing                                                                     | gate or person (dispatch), push to `develop`/`staging`/`main`, release pull requests                                   |
+| `ci-after-review-1.yml` (gate)                                            | job skipped for every comment but a Review 1 comment                        | issue comment, by hand                                                                                                 |
+| `cancel-light-wallet-api-ci.yml`, `cancel-heavy-wallet-api-heavy.yml`     | no runner (job skipped)                                                     | push (light: other branches; heavy: every branch), closed pull request                                                 |
+| `wallet-api-heavy.yml` (heavy)                                            | nothing                                                                     | by hand only                                                                                                           |
+| `a38-pr-event.yml`                                                        | nothing (release pull requests only)                                        | pull request into `staging`/`main`                                                                                     |
+| `a38-guard.yml`                                                           | job skipped but for a Review or local CI report comment of a listed author  | comments, dispatched light runs, release runs, sweep, by hand                                                          |
+| `release-source-branch.yml`, `release-pr-author.yml`                      | nothing (release pull requests only)                                        | pull request into `staging`/`main`                                                                                     |
+| `release-pr-status.yml`                                                   | job skipped for a signal that did not run                                   | signal completion, every 10 minutes, by hand                                                                           |
+| `release-gate-main.yml`                                                   | release pull request `staging` -> `main` and record comments of a user only | release pull request into `main`, completion of a run on `staging`, release record comments, every 10 minutes, by hand |
+| `auto-release-pr.yaml`, `ensure-branches.yml`                             | nothing                                                                     | push to `develop`/`staging`, `main`                                                                                    |
+| `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml` (deploy) | nothing                                                                     | push to their branch, by hand                                                                                          |
 
 The guard consumes the comment markers `<!-- A38-REVIEW:v1 -->` (the Review comments) and `<!-- DFX-LOCAL-CI:v1 -->`
 (the local CI report) (docs/a38-guard.md of the pinned agent revision); a comment of another author than a person

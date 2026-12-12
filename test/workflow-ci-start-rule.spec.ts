@@ -157,7 +157,8 @@ export const PR_EVENT_TRIGGERS: Record<string, string[]> = {
   'ci-after-review-1.yml': ['issue_comment'],
   'a38-guard.yml': ['issue_comment', 'workflow_run'],
   'release-pr-status.yml': ['workflow_run'],
-  'release-gate-main.yml': ['issue_comment', 'workflow_run'],
+  // the verdict run on the release pull request into main (its job condition), record comments and completions
+  'release-gate-main.yml': ['pull_request', 'issue_comment', 'workflow_run'],
   // a closed pull request, for the runner-free cancellers (their only job is skipped)
   'cancel-light-wallet-api-ci.yml': ['pull_request'],
   'cancel-heavy-wallet-api-heavy.yml': ['pull_request'],
@@ -787,6 +788,7 @@ export const TRIGGER_PINS: Record<string, Mapping> = {
     workflow_dispatch: null,
   },
   'release-gate-main.yml': {
+    pull_request: { ...PR_BASES, types: ['opened', 'synchronize', 'reopened'] },
     workflow_run: {
       workflows: ['Wallet API heavy suites', 'Wallet API CI', 'Release source branch'],
       types: ['completed'],
@@ -831,7 +833,7 @@ export const STABLE_CONTROL_HASHES: Record<string, string> = {
   'release-source-branch.yml': '749ea36e675907d88f4f1319656eeb436b4c1464e052dffca0c2780592b3fe8a',
   'release-pr-author.yml': 'bc7fa295979c51e0d1639df634024b7a107989580a0eaddb334efee4cef150b6',
   'release-pr-status.yml': '633bc0a735904f021d7d923fe700d003074d03be7aabb4bef7f22bef925d09ac',
-  'release-gate-main.yml': '3a143f6e2d7e1be448e28952a16f57ca3ffc483b3da729e3736c785d18dbcdfb',
+  'release-gate-main.yml': '790ee5142665188e9835c5d8052cc5420f311ebcc8c96e0a79eb868602c288cb',
 };
 // The gate's script alone, pinned exactly (also covered by the hash of its file).
 export const GATE_SCRIPT_SHA256 = '7c8c92402ba28f53153423b9b90bf5ba55636fd2ba48db92a9377705de104353';

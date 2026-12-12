@@ -8,6 +8,7 @@ import {
   dispatchContext,
   evaluate,
   interpolate,
+  pullRequestContext,
   RELEASE_GATE_GROUP,
   RELEASE_GATE_JOB_IF,
   RELEASE_RECORD_MARKER,
@@ -57,6 +58,8 @@ describe('release gate of main: the workflow', () => {
   it('runs from the default branch on the completions, record comments, a sweep and by hand', () => {
     expect(workflow.name).toBe('Release gate (main)');
     expect(workflow.on).toEqual({
+      // the verdict run of the release pull request into main
+      pull_request: { branches: ['staging', 'main'], types: ['opened', 'synchronize', 'reopened'] },
       workflow_run: {
         workflows: ['Wallet API heavy suites', 'Wallet API CI', 'Release source branch'],
         types: ['completed'],
@@ -92,9 +95,25 @@ describe('release gate of main: the workflow', () => {
   it('checks out only the default branch, without credentials, and runs the script of that branch', () => {
     expect(steps).toHaveLength(2);
     expect(String(steps[0].uses)).toMatch(/^actions\/checkout@[0-9a-f]{40}$/);
-    expect(steps[0].with).toEqual({ 'persist-credentials': false });
+    // the default branch also on pull_request, where the checkout's default would be the pull request's merge commit
+    expect(steps[0].with).toEqual({
+      ref: '${{ github.event.repository.default_branch }}',
+      'persist-credentials': false,
+    });
     expect(steps[1].run).toBe('bash scripts/release-gate-main.sh');
-    expect(Object.keys(steps[1].env as Mapping).sort()).toEqual(['GH_TOKEN', 'RELEASE_RECORDERS', 'REPO', 'RUN_URL']);
+    expect(Object.keys(steps[1].env as Mapping).sort()).toEqual([
+      'EVENT_NAME',
+      'GH_TOKEN',
+      'PR_BASE_REF',
+      'PR_HEAD_REF',
+      'PR_HEAD_REPO',
+      'PR_HEAD_SHA',
+      'RELEASE_RECORDERS',
+      'REPO',
+      'RUN_URL',
+    ]);
+    expect((steps[1].env as Mapping).PR_HEAD_SHA).toBe('${{ github.event.pull_request.head.sha }}');
+    expect((steps[1].env as Mapping).EVENT_NAME).toBe('${{ github.event_name }}');
     // who may record: only the repository variable, which only an admin can change
     expect((steps[1].env as Mapping).RELEASE_RECORDERS).toBe('${{ vars.A38_RELEASE_RECORDERS }}');
     expect(existsSync(join(root, '.github', 'release-recorders.json'))).toBe(false);
@@ -180,6 +199,42 @@ describe('release gate of main: when its job runs', () => {
         name,
         run: true,
         group: 'release-gate-main',
+      });
+    }
+  });
+
+  // a pull_request event (with a run id for an idle group)
+  const prEvent = (pr: Parameters<typeof pullRequestContext>[0]) => {
+    const context = pullRequestContext(pr);
+    (context.github as Mapping).run_id = 95;
+    return context;
+  };
+
+  it('runs the verdict run for the release pull request into main, in a group of that pull request', () => {
+    // any author: a person's pull request from staging gets a real verdict as well
+    for (const author of ['github-actions[bot]', 'someone']) {
+      const context = prEvent({ number: 125, head: 'staging', base: 'main', author });
+      expect({ author, run: run(context), group: group(context) }).toEqual({
+        author,
+        run: true,
+        group: 'release-gate-main-pr-125',
+      });
+    }
+  });
+
+  it('takes no runner for any other pull request before Review 1', () => {
+    for (const [name, pr] of [
+      ['develop -> staging', { head: 'develop', base: 'staging' }],
+      ['a feature branch into main', { head: 'feature/x', base: 'main' }],
+      ['develop into main', { head: 'develop', base: 'main' }],
+      ['staging of a fork into main', { head: 'staging', base: 'main', headRepo: 'someone/wallet-api' }],
+      ['a deleted head repository', { head: 'staging', base: 'main', headRepo: null }],
+    ] as [string, Parameters<typeof pullRequestContext>[0]][]) {
+      const context = prEvent(pr);
+      expect({ name, run: run(context), group: group(context) }).toEqual({
+        name,
+        run: false,
+        group: 'release-gate-main-idle-95',
       });
     }
   });
@@ -343,6 +398,7 @@ function base(): Fixture {
 function runGate(
   f: Fixture,
   body = script,
+  extraEnv: Record<string, string> = {},
 ): { status: number | null; posted: string[]; calls: string[]; output: string } {
   const dir = mkdtempSync(join(tmpdir(), 'release-gate-'));
   try {
@@ -388,6 +444,7 @@ function runGate(
         GH_TOKEN: 'x',
         RUN_URL: 'https://example.invalid/run',
         ...(f.recorders === undefined ? {} : { RELEASE_RECORDERS: f.recorders }),
+        ...extraEnv,
       },
     });
     const read = (name: string) =>
@@ -562,6 +619,74 @@ describeScript('release gate of main: the script', () => {
       });
     });
     expect(verdict(f)).toBe('success');
+  });
+
+  // The verdict run: the release pull request's own pull_request event into main.
+  const VERDICT_ENV = {
+    EVENT_NAME: 'pull_request',
+    PR_HEAD_SHA: HEAD,
+    PR_HEAD_REF: 'staging',
+    PR_BASE_REF: 'main',
+    PR_HEAD_REPO: REPO,
+  };
+  const verdictRun = (f: Fixture, env: Record<string, string> = {}, body = script) =>
+    runGate(f, body, { ...VERDICT_ENV, ...env });
+
+  it('verdict run: the job passes only when stage 3 holds for the head, and posts the status either way', () => {
+    const pass = verdictRun(base());
+    expect(pass.status).toBe(0);
+    expect(pass.posted.some((p) => p.includes('state=success'))).toBe(true);
+    for (const [name, fixture] of Object.entries(NEGATIVE)) {
+      const result = verdictRun(fixture);
+      expect({
+        name,
+        status: result.status,
+        failurePosted: result.posted.some((p) => p.includes('state=failure')),
+      }).toEqual({ name, status: 1, failurePosted: true });
+    }
+  });
+
+  it('verdict run: fails for anything but the release pull request staging -> main of this repository', () => {
+    for (const env of [
+      { PR_HEAD_REF: 'Staging' },
+      { PR_BASE_REF: 'Main' },
+      { PR_HEAD_REF: 'develop' },
+      { PR_HEAD_REPO: 'someone/wallet-api' },
+      { PR_HEAD_REPO: '' },
+    ]) {
+      expect({ env, status: verdictRun(base(), env).status }).toEqual({ env, status: 1 });
+    }
+    // a head that is no open pull request into main gets no verdict
+    expect(verdictRun(base(), { PR_HEAD_SHA: OTHER }).status).toBe(1);
+    expect(verdictRun(base(), { PR_HEAD_SHA: 'not-a-sha' }).status).toBe(1);
+    expect(verdictRun(edit((f) => (f.pulls = []))).status).toBe(1);
+    // every other trigger ends green, also when stage 3 does not hold
+    expect(runGate(NEGATIVE['no heavy run at the head']).status).toBe(0);
+  });
+
+  it('mutation proof of the verdict run: each removed check lets a failing case pass', () => {
+    const cases: [string, string, string, Fixture, Record<string, string>][] = [
+      [
+        'the verdict',
+        '  if [ "${state_of[${PR_HEAD_SHA}]}" != "success" ]; then',
+        '  if false; then',
+        NEGATIVE['no heavy run at the head'],
+        {},
+      ],
+      [
+        'the exact release pair',
+        '  if [ "${PR_HEAD_REPO:-}" != "${REPO}" ] || [ "${PR_HEAD_REF:-}" != "staging" ] || [ "${PR_BASE_REF:-}" != "main" ]; then',
+        '  if false; then',
+        base(),
+        { PR_HEAD_REF: 'Staging' },
+      ],
+    ];
+    for (const [check, original, replacement, fixture, env] of cases) {
+      expect({ check, present: script.includes(original) }).toEqual({ check, present: true });
+      expect({ check, original: verdictRun(fixture, env).status }).toEqual({ check, original: 1 });
+      const mutated = script.split(original).join(replacement);
+      expect({ check, mutated: verdictRun(fixture, env, mutated).status }).toEqual({ check, mutated: 0 });
+    }
   });
 
   it('lets no stranger block a kind with an edited or app-posted record, and proves it by mutation', () => {
