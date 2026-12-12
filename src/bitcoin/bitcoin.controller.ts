@@ -1,6 +1,7 @@
-import { Body, Controller, Get, HttpCode, Param, Post, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Optional, Param, Post, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiCreatedResponse, ApiOkResponse, ApiParam, ApiTags } from '@nestjs/swagger';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { HistoryIds } from '../dfx-history/history-ids';
 import { AccountLimiter } from './account-limiter';
 import { BitcoinAccountRequestDto, BitcoinAccountResponseDto } from './bitcoin-account.dto';
 import { BitcoinDescriptorRequestDto, BitcoinDescriptorResponseDto } from './bitcoin-descriptor.dto';
@@ -30,6 +31,8 @@ export class BitcoinController {
     private readonly chain: ChainService,
     private readonly send: BitcoinSendService,
     private readonly accounts: AccountLimiter,
+    // Provided by HistoryIdModule; without it (a test module) the answers carry no `historyId`.
+    @Optional() private readonly historyIds?: HistoryIds,
   ) {}
 
   /**
@@ -59,7 +62,9 @@ export class BitcoinController {
         unresolvedPayment: await this.send.unresolved(walletAccountId, blockchain, db),
       }),
     );
-    const answer = { ...view, ...(alongside as NonNullable<typeof alongside>) };
+    // Feature `opaqueHistoryIds`: every row and payment names its entry of the history by `historyId`.
+    const plain = { ...view, ...(alongside as NonNullable<typeof alongside>) };
+    const answer = this.historyIds ? await this.historyIds.withAccountIds(walletAccountId, blockchain, plain) : plain;
     if (!receive) {
       return answer;
     }

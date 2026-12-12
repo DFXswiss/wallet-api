@@ -24,6 +24,7 @@ export const PrdEnvironment: EnvironmentConfig = {
     fiatBalances: false, // EUR and CHF balances of the linked DFX account
     fiatValues: false, // GET /v1/wallet/prices/btc/value and fiat of prepare: values in CHF, EUR, USD
     hardwareWallets: false, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
+    opaqueHistoryIds: false, // random history entry ids that do not reveal the txid, historyId of the Bitcoin rows
     passwordWallet: false, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: false, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
     sessionReloadSecret: false, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload

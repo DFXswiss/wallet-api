@@ -1,4 +1,4 @@
-import { Body, Controller, HttpCode, HttpException, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, HttpCode, HttpException, Optional, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
 import {
   ApiAcceptedResponse,
   ApiBearerAuth,
@@ -10,9 +10,11 @@ import {
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../../auth/session.guard';
 import { RequireWalletFeature, WalletFeatureGuard } from '../../config/wallet-feature.guard';
+import { HistoryIds } from '../../dfx-history/history-ids';
 import { AccountLimiter } from '../account-limiter';
 import { BitcoinFamilyGuard } from '../bitcoin-family.guard';
 import { BITCOIN_NETWORKS } from '../bitcoin-network';
+import { withSubmitHistoryId } from '../bitcoin-send.controller';
 import { RETRY_LATER_CODES, SYNC_RETRY_AFTER_SECONDS, SubmitResult } from '../bitcoin-send.service';
 import { BitcoinSubmitResponseDto } from '../bitcoin-submit.dto';
 import { PrepareLimiter } from '../prepare-limiter';
@@ -63,6 +65,8 @@ export class UltraController {
     private readonly accounts: AccountLimiter,
     private readonly prepares: PrepareLimiter,
     private readonly signatures: UltraSignatureLimiter,
+    // Provided by HistoryIdModule; without it (a test module) the answers carry no `historyId`.
+    @Optional() private readonly historyIds?: HistoryIds,
   ) {}
 
   /** Registers the public descriptor of a 2-of-3 account; the sync service derives and watches its addresses. */
@@ -82,13 +86,31 @@ export class UltraController {
   @HttpCode(200)
   @BlockchainParam()
   @ApiOkResponse({ type: UltraAccountResponseDto })
-  account(
+  async account(
     @Req() request: AuthenticatedRequest,
     @Param('blockchain') blockchain: string,
     @Body() dto: UltraAccountRequestDto,
   ): Promise<UltraAccountResponseDto> {
-    this.accounts.take(request.walletAccountId as string);
-    return this.ultra.account(request.walletAccountId as string, blockchain, dto);
+    const walletAccountId = request.walletAccountId as string;
+    this.accounts.take(walletAccountId);
+    const answer = await this.ultra.account(walletAccountId, blockchain, dto);
+    if (!this.historyIds?.enabled) {
+      return answer;
+    }
+    // Feature `opaqueHistoryIds`: every row and payment of every wallet names its entry of the history by `historyId`.
+    const historyIds = this.historyIds;
+    const [unresolved, ...groups] = await historyIds.withChainIds(walletAccountId, blockchain, [
+      answer.unresolvedPayment ? [answer.unresolvedPayment] : [],
+      ...answer.wallets.flatMap((wallet) => [wallet.history, wallet.outgoing]),
+    ]);
+    return {
+      wallets: answer.wallets.map((wallet, index) => ({
+        ...wallet,
+        history: groups[2 * index] as typeof wallet.history,
+        outgoing: groups[2 * index + 1] as typeof wallet.outgoing,
+      })),
+      unresolvedPayment: unresolved[0] ?? null,
+    };
   }
 
   @Post('prepare')
@@ -141,6 +163,6 @@ export class UltraController {
       retryLater(response, error);
     }
     response.status(result.httpStatus);
-    return result.body;
+    return withSubmitHistoryId(this.historyIds, request.walletAccountId as string, blockchain, result.body);
   }
 }

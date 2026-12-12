@@ -1,4 +1,4 @@
-import { Body, Controller, HttpCode, HttpException, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, HttpCode, HttpException, Optional, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
 import {
   ApiAcceptedResponse,
   ApiBearerAuth,
@@ -10,6 +10,7 @@ import {
 } from '@nestjs/swagger';
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { HistoryIds } from '../dfx-history/history-ids';
 import { BitcoinFamilyGuard } from './bitcoin-family.guard';
 import { BITCOIN_NETWORKS } from './bitcoin-network';
 import { BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } from './bitcoin-prepare.dto';
@@ -50,6 +51,8 @@ export class BitcoinSendController {
     private readonly send: BitcoinSendService,
     private readonly prepares: PrepareLimiter,
     private readonly submits: SubmitLimiter,
+    // Provided by HistoryIdModule; without it (a test module) the answers carry no `historyId`.
+    @Optional() private readonly historyIds?: HistoryIds,
   ) {}
 
   @Post('prepare')
@@ -112,6 +115,23 @@ export class BitcoinSendController {
       retryLater(response, error);
     }
     response.status(result.httpStatus);
-    return result.body;
+    return withSubmitHistoryId(this.historyIds, request.walletAccountId as string, blockchain, result.body);
   }
+}
+
+/**
+ * The answer of a submit route with `historyId`, the opaque id of the payment's entry of the history, while the feature
+ * `opaqueHistoryIds` is on (README.md, "History ids"); unchanged while it is off or without the ids (a test module).
+ */
+export async function withSubmitHistoryId(
+  historyIds: HistoryIds | undefined,
+  walletAccountId: string,
+  blockchain: string,
+  body: BitcoinSubmitResponseDto,
+): Promise<BitcoinSubmitResponseDto> {
+  if (!historyIds) {
+    return body;
+  }
+  const [[answer]] = await historyIds.withChainIds(walletAccountId, blockchain, [[body]]);
+  return answer;
 }

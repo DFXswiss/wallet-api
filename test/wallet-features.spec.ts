@@ -34,6 +34,7 @@ const EXPECTED = {
     fiatBalances: false,
     fiatValues: false,
     hardwareWallets: false,
+    opaqueHistoryIds: false,
     passwordWallet: false,
     portfolioHistory: false,
     sessionReloadSecret: false,
@@ -50,6 +51,7 @@ const EXPECTED = {
     fiatBalances: false,
     fiatValues: false,
     hardwareWallets: false,
+    opaqueHistoryIds: false,
     passwordWallet: false,
     portfolioHistory: false,
     sessionReloadSecret: false,
@@ -66,6 +68,7 @@ const EXPECTED = {
     fiatBalances: true,
     fiatValues: true,
     hardwareWallets: true,
+    opaqueHistoryIds: true,
     passwordWallet: true,
     portfolioHistory: true,
     sessionReloadSecret: true,
@@ -82,6 +85,7 @@ const EXPECTED = {
     fiatBalances: false,
     fiatValues: false,
     hardwareWallets: false,
+    opaqueHistoryIds: false,
     passwordWallet: false,
     portfolioHistory: false,
     sessionReloadSecret: false,
@@ -96,7 +100,7 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the fourteen wallet features, in alphabetical order', () => {
+  it('knows exactly the fifteen wallet features, in alphabetical order', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
       'bitcoinCancel',
@@ -107,6 +111,7 @@ describe('wallet feature configuration', () => {
       'fiatBalances',
       'fiatValues',
       'hardwareWallets',
+      'opaqueHistoryIds',
       'passwordWallet',
       'portfolioHistory',
       'sessionReloadSecret',
@@ -122,6 +127,7 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('fiatBalances')).toBe(true);
     expect(isWalletFeature('fiatValues')).toBe(true);
     expect(isWalletFeature('hardwareWallets')).toBe(true);
+    expect(isWalletFeature('opaqueHistoryIds')).toBe(true);
     expect(isWalletFeature('passwordWallet')).toBe(true);
     expect(isWalletFeature('portfolioHistory')).toBe(true);
     expect(isWalletFeature('sessionReloadSecret')).toBe(true);

@@ -27,6 +27,10 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `hardwareWallets`: the request field `bip32Derivation` of `POST /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32
 //   derivation for a hardware wallet (README.md, "Hardware wallets"); while off, `true` answers 403
 //   `WalletFeatureDisabled` before the service's other checks (BitcoinSendService.prepare).
+// - `opaqueHistoryIds`: the id of every entry of the merged history is a random opaque id stored per account
+//   (`wallet_history_id`) that does not reveal the txid; `GET /v1/wallet/history/:id` and its receipt take only that
+//   id, and the rows and payments of the Bitcoin and Ultra account routes and the answers of both submit routes carry it
+//   as `historyId` (README.md, "History ids"); while off, the ids are the old ones and no `historyId` is answered.
 // - `passwordWallet`: the wallet seed of a passkey without PRF, stored as device-made ciphertext under a personal
 //   password (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password[/begin]`, `seedProtection` of
 //   `POST /v1/wallet/register/finish`, and `passphrase` key slots of imported seeds and private-key wallets; README.md,
@@ -53,6 +57,7 @@ export const WALLET_FEATURES = [
   'fiatBalances',
   'fiatValues',
   'hardwareWallets',
+  'opaqueHistoryIds',
   'passwordWallet',
   'portfolioHistory',
   'sessionReloadSecret',
