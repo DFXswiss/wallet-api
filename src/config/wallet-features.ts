@@ -4,6 +4,8 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 
 // The features of wallet-api that are deployed switched off until they are released, one boolean switch each:
 // - `assetList`: `GET /v1/wallet/assets`, the central registry of networks and assets (README.md, "Assets").
+// - `bitcoinCancel`: `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel`, the replacement that cancels an
+//   unconfirmed outgoing payment of the account (README.md, "Cancel a payment"), and `cancellable` of its outgoing rows.
 // - `businessReceipts`: `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`, the PDF
 //   receipt of an entry of the merged history and its CoinTracking export (README.md, "Business receipts"); they also
 //   need `dfxHistory`.
@@ -39,6 +41,7 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // (WalletFeatureGuard). `GET /v1/wallet/config` answers every switch under `features`.
 export const WALLET_FEATURES = [
   'assetList',
+  'bitcoinCancel',
   'businessReceipts',
   'chainReceipts',
   'customFeeRate',

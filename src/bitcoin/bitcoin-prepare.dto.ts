@@ -12,7 +12,9 @@ export const AMOUNT_PATTERN = /^(max|[1-9][0-9]{0,15})$/;
 // `FeeRateChoiceInvalid`, ...).
 export class BitcoinPrepareRequestDto {
   @ApiProperty({
-    description: 'The wallet addresses whose UTXOs may be spent (BIP-84 P2WPKH on the route network).',
+    description:
+      'The wallet addresses whose UTXOs may be spent (BIP-84 P2WPKH on the route network). The prepare replaces the ' +
+      "account's earlier unsubmitted prepared payments with an input at one of them; their submit then answers 410.",
     type: [String],
     minItems: 1,
     maxItems: MAX_WALLET_ADDRESSES,

@@ -50,8 +50,10 @@ request of its own, on the order of a person (CONTRIBUTING.md, "Development and 
   - the `bip32Derivation` of all three keys (fingerprint and full path).
 
   The change output carries its `witnessScript` and the three derivations. The inputs are reserved like those of the
-  single-key prepare. While a payment of the wallet account is `queued` (of any of its wallets), prepare answers 409
-  `PaymentUnresolved`, as the single-key prepare does (docs/payment-lifecycle.md, "Unresolved payments").
+  single-key prepare, except that a new prepare does not replace an Ultra prepared payment: only
+  `POST prepare/:prepareId/cancel` frees it before it expires (README, `POST prepare`). While a payment of the wallet
+  account is `queued` (of any of its wallets), prepare answers 409 `PaymentUnresolved`, as the single-key prepare does
+  (docs/payment-lifecycle.md, "Unresolved payments").
 
 - **Combine.** It merges the `partialSig` entries of PSBTs of exactly the prepared unsigned transaction. It also takes
   the signatures of an input that a device finalized. Every signature is verified (BIP-143, `SIGHASH_ALL`, strict DER,

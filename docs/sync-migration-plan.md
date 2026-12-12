@@ -119,11 +119,13 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
    from `btc_fee_estimate`. It builds the PSBT (with `nonWitnessUtxo`, as #28 introduced) and stores the prepared
    payment (`bitcoin_prepared_payment`, as today). Reading the free outputs and storing the prepared payment happen in
    one database transaction under an advisory lock per blockchain (`submit` queues under the same lock), so two
-   prepares never select the same output. If a spending address is not synced, it answers 409 `AccountSyncPending`
-   with `Retry-After` and adds the address to `btc_watched_address`; without a tip of the last 60 s, or while the
-   index is more than 2 blocks behind its node, 503 `ChainSyncStale`. An address counts as synced once the sync
-   service subscribed it and stored the history of its current status hash: an address without new payments is not
-   synced again at every block, so "synced at the current tip" is the fresh tip together with the live subscription.
+   live prepared payments never select the same output (a new prepare first ends the account's earlier single-key
+   prepares of its addresses, README `POST prepare`). If a spending address is not synced, it answers 409
+   `AccountSyncPending` with `Retry-After` and adds the address to `btc_watched_address`; without a tip of the last
+   60 s, or while the index is more than 2 blocks behind its node, 503 `ChainSyncStale`. An address counts as synced
+   once the sync service subscribed it and stored the history of its current status hash: an address without new
+   payments is not synced again at every block, so "synced at the current tip" is the fresh tip together with the
+   live subscription.
 2. **Sign.** The device checks and signs the PSBT, unchanged.
 3. **Submit** (E8). wallet-api checks the signed transaction against the prepared payment, unchanged. In one database
    transaction it inserts the raw transaction into `btc_outgoing_transaction` (status `queued`, one row per prepared
