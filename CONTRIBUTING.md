@@ -896,8 +896,9 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    once the architecture rule allows it. `loc.ts` matches Production ("a local run shows what the app shows in
    production"), so a new feature that is on only in `dev` is off in a local run and in the test suite.
    Recommendation: a person decides whether `loc` follows Develop or Production. The wallet features follow this point
-   as it stands: each is on in `dev` and off in `stg`, `prd`, and `loc`, and a test that needs a feature switches it
-   on itself (`test/wallet-features.fixtures.ts`).
+   as it stands: each is on in `dev` and off in `stg`, `prd`, and `loc` until it is released (`assetList` and
+   `portfolioHistory` are released and on in all four), and a test that needs a feature switches it on itself
+   (`test/wallet-features.fixtures.ts`).
 
 A missing configuration does not pass:
 

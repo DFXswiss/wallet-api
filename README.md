@@ -203,10 +203,10 @@ with 400 `SlotKindNotSupported`.
 
 | Environment (`ENVIRONMENT`) | `assetList` | `businessReceipts` | `chainReceipts` | `dfxHistory` | `fiatBalances` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` | `sessionReloadSecret` | `ultra` | `walletManagement` |
 | --------------------------- | ----------- | ------------------ | --------------- | ------------ | -------------- | ----------------- | ---------------- | ------------------ | --------------------- | ------- | ------------------ |
-| `prd`                       | `false`     | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false`               | `false` | `false`            |
-| `stg`                       | `false`     | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false`               | `false` | `false`            |
+| `prd`                       | `true`      | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `true`             | `false`               | `false` | `false`            |
+| `stg`                       | `true`      | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `true`             | `false`               | `false` | `false`            |
 | `dev`                       | `true`      | `true`             | `true`          | `true`       | `true`         | `true`            | `true`           | `true`             | `true`                | `true`  | `true`             |
-| `loc`                       | `false`     | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `false`            | `false`               | `false` | `false`            |
+| `loc`                       | `true`      | `false`            | `false`         | `false`      | `false`        | `false`           | `false`          | `true`             | `false`               | `false` | `false`            |
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
 - `businessReceipts`: `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`, the PDF

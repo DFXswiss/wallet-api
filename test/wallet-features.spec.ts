@@ -21,31 +21,31 @@ const BASE_ENV = {
   WALLET_SESSION_SECRET: 'a-session-secret-with-at-least-32-characters',
 };
 
-// The switches each environment file must carry: on in dev, off in stg and prd until released, and off in loc, which
-// follows Production (CONTRIBUTING.md, "Feature configuration", point 7).
+// The switches each environment file must carry: on in dev, off in stg and prd until released, and in loc as in
+// Production (CONTRIBUTING.md, "Feature configuration", point 7). Released: assetList and portfolioHistory.
 const EXPECTED = {
   prd: {
-    assetList: false,
+    assetList: true,
     businessReceipts: false,
     chainReceipts: false,
     dfxHistory: false,
     fiatBalances: false,
     hardwareWallets: false,
     passwordWallet: false,
-    portfolioHistory: false,
+    portfolioHistory: true,
     sessionReloadSecret: false,
     ultra: false,
     walletManagement: false,
   },
   stg: {
-    assetList: false,
+    assetList: true,
     businessReceipts: false,
     chainReceipts: false,
     dfxHistory: false,
     fiatBalances: false,
     hardwareWallets: false,
     passwordWallet: false,
-    portfolioHistory: false,
+    portfolioHistory: true,
     sessionReloadSecret: false,
     ultra: false,
     walletManagement: false,
@@ -64,14 +64,14 @@ const EXPECTED = {
     walletManagement: true,
   },
   loc: {
-    assetList: false,
+    assetList: true,
     businessReceipts: false,
     chainReceipts: false,
     dfxHistory: false,
     fiatBalances: false,
     hardwareWallets: false,
     passwordWallet: false,
-    portfolioHistory: false,
+    portfolioHistory: true,
     sessionReloadSecret: false,
     ultra: false,
     walletManagement: false,
