@@ -1,0 +1,24 @@
+import { readFileSync } from 'fs';
+import { join } from 'path';
+import { WALLET_FAMILIES } from '../src/config/wallet-families';
+import { WALLET_FEATURES } from '../src/config/wallet-features';
+
+// README.md, "Wallet families": the example answer of `GET /v1/wallet/config` claims that every family and every
+// feature switch is present. It must list exactly the families and the switches the route answers.
+function configExample(): { families: Record<string, boolean>; features: Record<string, boolean> } {
+  const readme = readFileSync(join(__dirname, '..', 'README.md'), 'utf8');
+  const section = readme.slice(readme.indexOf('### Wallet families'));
+  const match = /```json\n([\s\S]*?)\n```/.exec(section);
+  if (!match) throw new Error('README.md, "Wallet families": no JSON example of GET /v1/wallet/config');
+  return JSON.parse(match[1]);
+}
+
+describe('README example of GET /v1/wallet/config', () => {
+  it('lists every family', () => {
+    expect(Object.keys(configExample().families).sort()).toEqual([...WALLET_FAMILIES].sort());
+  });
+
+  it('lists every feature switch', () => {
+    expect(Object.keys(configExample().features).sort()).toEqual([...WALLET_FEATURES].sort());
+  });
+});
