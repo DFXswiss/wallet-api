@@ -161,11 +161,21 @@ async function oldestQueued(
   return row;
 }
 
-async function countLivePrepares(runner: Runner, walletAccountId: string): Promise<number> {
+/**
+ * The prepared payments a new prepare of `addresses` on `blockchain` replaces
+ * ({@link SpendTransaction.releaseReplacedPrepares}).
+ */
+export type ReplacedBy = { blockchain: string; addresses: readonly string[] };
+
+async function countLivePrepares(runner: Runner, walletAccountId: string, except?: ReplacedBy): Promise<number> {
+  // Without `except` the replacement filter is off ($2 NULL); with it, the live single-key prepares of the blockchain
+  // with an input at one of the addresses are left out, as releaseReplacedPrepares ends them.
   const [row] = await runner.query(
-    `SELECT count(*) AS "count" FROM "bitcoin_prepared_payment"
-     WHERE "wallet_account_id" = $1 AND "submitted_at" IS NULL AND "expires_at" > now()`,
-    [walletAccountId],
+    `SELECT count(*) AS "count" FROM "bitcoin_prepared_payment" p
+     WHERE p."wallet_account_id" = $1 AND p."submitted_at" IS NULL AND p."expires_at" > now()
+       AND NOT ($2::text IS NOT NULL AND p."blockchain" = $2 AND p."multisig_descriptor_id" IS NULL
+         AND EXISTS (SELECT 1 FROM jsonb_array_elements(p."inputs") AS i WHERE i->>'address' = ANY($3::text[])))`,
+    [walletAccountId, except?.blockchain ?? null, except ? [...new Set(except.addresses)] : []],
   );
   return Number(row.count);
 }
@@ -427,6 +437,34 @@ export class SpendTransaction {
   }
 
   /**
+   * Releases the account's earlier prepared payments of this blockchain that a new prepare of `addresses` replaces:
+   * those never submitted, still live, and spending an output of one of `addresses`, whichever coins the new prepare
+   * then selects. Each one's `expires_at` becomes the start of this transaction, as {@link releasePrepared} does, so
+   * its inputs are free for the selection of the same transaction ({@link spendableOutputs}), it no longer counts as
+   * live, and a later submit of it answers 410 `PrepareExpired` (submit reads `live` under the same locks). A DFX Ultra
+   * payment (`multisig_descriptor_id`) is left as it is: it spends no address of a single-key prepare and its
+   * co-signers may still be signing it. Call it under the account's lock ({@link BitcoinSendStore.underSpendLock} with
+   * the account), in the transaction that stores the new prepare: when that prepare is refused, the transaction rolls
+   * back and the earlier ones stay as they were. Answers how many it released.
+   */
+  async releaseReplacedPrepares(walletAccountId: string, addresses: readonly string[]): Promise<number> {
+    // Counted in a SELECT: the driver answers an UPDATE with its rows and the affected count, not with the rows alone.
+    const [row] = await this.runner.query(
+      `WITH "released" AS (
+         UPDATE "bitcoin_prepared_payment" p SET "expires_at" = now()
+         WHERE p."wallet_account_id" = $1 AND p."blockchain" = $2 AND p."submitted_at" IS NULL
+           AND p."expires_at" > now() AND p."multisig_descriptor_id" IS NULL
+           AND EXISTS (
+             SELECT 1 FROM jsonb_array_elements(p."inputs") AS i WHERE i->>'address' = ANY($3::text[]))
+         RETURNING p."id"
+       )
+       SELECT count(*)::int AS "count" FROM "released"`,
+      [walletAccountId, this.blockchain, [...new Set(addresses)]],
+    );
+    return row.count;
+  }
+
+  /**
    * Queues the signed transaction, marks the prepared payment submitted, and wakes the broadcaster: the notification
    * is delivered when this transaction commits. A row of another prepared payment with the same txid does not stop it.
    * Answers false, and changes nothing, when the prepared payment has a row already.
@@ -534,9 +572,13 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     return rows && new Map(rows.map((row) => [row.address, row.status]));
   }
 
-  /** Unexpired, unsubmitted prepared payments of the account, read without a lock (for an early refusal). */
-  countLive(walletAccountId: string): Promise<number> {
-    return countLivePrepares(this.dataSource, walletAccountId);
+  /**
+   * Unexpired, unsubmitted prepared payments of the account, read without a lock (for an early refusal). With `except`,
+   * those a new prepare of these addresses replaces are not counted, so the early refusal agrees with the count under
+   * the lock, which runs after the release.
+   */
+  countLive(walletAccountId: string, except?: ReplacedBy): Promise<number> {
+    return countLivePrepares(this.dataSource, walletAccountId, except);
   }
 
   /**
