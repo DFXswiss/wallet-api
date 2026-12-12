@@ -3,12 +3,14 @@ import { PREPARE_RETENTION_MS } from '../../src/bitcoin/bitcoin-limits';
 import { BitcoinSendService, SubmitTiming } from '../../src/bitcoin/bitcoin-send.service';
 import {
   BitcoinSendStore,
+  CancelCandidate,
   ChainTip,
   NewOutgoing,
   NewPrepared,
   OutgoingRow,
   PreparedRecord,
   PreparedRow,
+  ReplacedBy,
   SpendableOutput,
   SpendTransaction,
   StoredFeeEstimates,
@@ -34,7 +36,13 @@ export {
   signedHex,
 } from '../bitcoin-service.fixtures';
 
-type MemoryPrepared = PreparedRow & { psbt: string; feeRate: number };
+/** `multisigDescriptorId`: a DFX Ultra prepared payment (`multisig_descriptor_id`), which a test sets itself. */
+type MemoryPrepared = PreparedRow & {
+  psbt: string;
+  feeRate: number;
+  replacesTxid?: string | null;
+  multisigDescriptorId?: string;
+};
 /** An output as the sync service stores it; the size of its previous transaction is read with it. */
 type StoredOutput = Omit<SpendableOutput, 'previousBytes'>;
 type MemoryOutgoing = OutgoingRow & {
@@ -63,6 +71,8 @@ export class MemorySendStore {
   readonly owners = new Map<string, string>();
   readonly notifications: string[] = [];
   readonly locks: Array<[string, string | null]> = [];
+  /** Every release of replaced prepares: account, blockchain, and the addresses of the new prepare. */
+  readonly replacedReleases: Array<[string, string, string[]]> = [];
   sweeps = 0;
   /** What the broadcaster does with a row once it is queued (synchronously, or later by the test). */
   onQueue: (row: MemoryOutgoing) => void = (row) => {
@@ -124,10 +134,24 @@ export class MemorySendStore {
     return row.expiresAt.getTime() > this.now();
   }
 
-  async countLive(walletAccountId: string): Promise<number> {
+  /** Like the SQL: with `except`, the prepares a new prepare of those addresses replaces are not counted. */
+  async countLive(walletAccountId: string, except?: ReplacedBy): Promise<number> {
     return [...this.prepared.values()].filter(
-      (row) => row.walletAccountId === walletAccountId && !row.submittedAt && this.live(row),
+      (row) =>
+        row.walletAccountId === walletAccountId &&
+        !row.submittedAt &&
+        this.live(row) &&
+        !(except && this.replaces(row, except.blockchain, except.addresses)),
     ).length;
+  }
+
+  /** Whether a new prepare of `addresses` on `blockchain` replaces the (live, unsubmitted) row. */
+  replaces(row: MemoryPrepared, blockchain: string, addresses: readonly string[]): boolean {
+    return (
+      row.blockchain === blockchain &&
+      row.multisigDescriptorId === undefined &&
+      row.inputs.some((input) => addresses.includes(input.address))
+    );
   }
 
   view(row: MemoryPrepared): PreparedRow {
@@ -145,7 +169,19 @@ export class MemorySendStore {
     work: (tx: SpendTransaction) => Promise<T>,
   ): Promise<T> {
     this.locks.push([blockchain, walletAccountId]);
-    return work(new MemorySpendTransaction(this, blockchain) as unknown as SpendTransaction);
+    // Like the database transaction: when the work fails, the expiries it moved (a release) roll back.
+    const expiries = new Map([...this.prepared].map(([id, row]) => [id, row.expiresAt]));
+    try {
+      return await work(new MemorySpendTransaction(this, blockchain) as unknown as SpendTransaction);
+    } catch (error) {
+      for (const [id, expiresAt] of expiries) {
+        const row = this.prepared.get(id);
+        if (row) {
+          row.expiresAt = expiresAt;
+        }
+      }
+      throw error;
+    }
   }
 
   async foreignAddresses(_blockchain: string, walletAccountId: string, addresses: readonly string[]) {
@@ -181,7 +217,44 @@ export class MemorySendStore {
   async outgoingOfAccount(walletAccountId: string, blockchain: string): Promise<OutgoingRow[]> {
     return [...this.outbox.values()]
       .filter((row) => row.walletAccountId === walletAccountId && row.blockchain === blockchain)
-      .reverse();
+      .reverse()
+      .map((row) => this.withCancel(row));
+  }
+
+  /** Like the SQL of `OUTGOING_COLUMNS`: the newest replacement of the row and whether a payment spends its outputs. */
+  withCancel(row: MemoryOutgoing): MemoryOutgoing {
+    const rows = [...this.outbox.values()];
+    // Like the SQL: the newest queued, broadcast or confirmed replacement, else the newest one.
+    const replacements = rows.filter(
+      (entry) =>
+        entry.replacesTxid === row.txid &&
+        entry.blockchain === row.blockchain &&
+        entry.walletAccountId === row.walletAccountId,
+    );
+    const active = replacements.filter((entry) => ['queued', 'broadcast', 'confirmed'].includes(entry.status));
+    const cancel = active.length > 0 ? active.pop() : replacements.pop();
+    const hasDescendant = rows.some(
+      (entry) =>
+        entry.blockchain === row.blockchain &&
+        (entry.status === 'queued' || entry.status === 'broadcast') &&
+        entry.inputs.some((input) => input.txid === row.txid),
+    );
+    return {
+      ...row,
+      replacesTxid: row.replacesTxid ?? null,
+      cancelTxid: cancel?.txid ?? null,
+      cancelStatus: cancel?.status ?? null,
+      cancelFee: cancel?.fee ?? null,
+      cancelAmount: cancel?.amount ?? null,
+      cancelError: cancel?.lastError ?? null,
+      hasDescendant,
+    };
+  }
+
+  /** The change address of a prepared payment, as `lockOutgoing` reads it. */
+  changeOf(prepareId: string | null): string | null {
+    const prepared = prepareId === null ? undefined : this.prepared.get(prepareId);
+    return prepared?.outputs.find((output) => output.kind === 'change')?.address ?? null;
   }
 
   /** Like the SQL: the account's oldest `queued` row of the blockchain. */
@@ -295,8 +368,66 @@ class MemorySpendTransaction {
       submittedAt: null,
       expiresAt,
       live: true,
+      replacesTxid: payment.replacesTxid ?? null,
     });
     return { id, expiresAt };
+  }
+
+  /** Like the SQL: ends the account's live, unsubmitted prepared replacements of the payment now. */
+  async endPreparedReplacements(txid: string, walletAccountId: string): Promise<number> {
+    let ended = 0;
+    for (const prepared of this.store.prepared.values()) {
+      if (
+        prepared.replacesTxid === txid &&
+        prepared.walletAccountId === walletAccountId &&
+        prepared.blockchain === this.blockchain &&
+        !prepared.submittedAt &&
+        this.store.live(prepared)
+      ) {
+        prepared.expiresAt = new Date(this.store.now());
+        ended++;
+      }
+    }
+    return ended;
+  }
+
+  /** Like the SQL: the account's outbox row with this txid (no DFX Ultra row here), with its cancellation facts. */
+  async lockOutgoing(
+    txid: string,
+    walletAccountId: string,
+    exceptPrepareId: string | null = null,
+  ): Promise<CancelCandidate | undefined> {
+    // Like the SQL: the broadcast row of the txid decides, else the newest.
+    const rows = [...this.store.outbox.values()].filter(
+      (entry) =>
+        entry.txid === txid && entry.walletAccountId === walletAccountId && entry.blockchain === this.blockchain,
+    );
+    const row = rows.find((entry) => entry.status === 'broadcast') ?? rows.pop();
+    if (!row) {
+      return undefined;
+    }
+    const facts = this.store.withCancel(row);
+    return {
+      txid: row.txid,
+      status: row.status,
+      rawHex: row.rawHex,
+      inputs: row.inputs,
+      amount: row.amount,
+      fee: row.fee,
+      replacesTxid: facts.replacesTxid as string | null,
+      cancelStatus: facts.cancelStatus as CancelCandidate['cancelStatus'],
+      hasDescendant: facts.hasDescendant as boolean,
+      cancelPrepared: [...this.store.prepared.values()].some(
+        (prepared) =>
+          prepared.replacesTxid === txid &&
+          prepared.walletAccountId === walletAccountId &&
+          prepared.blockchain === this.blockchain &&
+          !prepared.submittedAt &&
+          this.store.live(prepared) &&
+          prepared.id !== exceptPrepareId,
+      ),
+      changeAddress: this.store.changeOf(row.prepareId),
+    };
   }
 
   /** Like the SQL: ends an unsubmitted live prepared payment now. */
@@ -328,6 +459,27 @@ class MemorySpendTransaction {
     return 'released';
   }
 
+  /**
+   * Like the SQL: the account's unsubmitted live single-key prepares of this blockchain with an input of `addresses`
+   * expire now. Records each call in `replacedReleases`.
+   */
+  async releaseReplacedPrepares(walletAccountId: string, addresses: readonly string[]): Promise<number> {
+    this.store.replacedReleases.push([walletAccountId, this.blockchain, [...addresses]]);
+    let released = 0;
+    for (const row of this.store.prepared.values()) {
+      if (
+        row.walletAccountId === walletAccountId &&
+        !row.submittedAt &&
+        this.store.live(row) &&
+        this.store.replaces(row, this.blockchain, addresses)
+      ) {
+        row.expiresAt = new Date(this.store.now());
+        released++;
+      }
+    }
+    return released;
+  }
+
   async queue(outgoing: NewOutgoing): Promise<boolean> {
     // Like the SQL: one row per prepared payment; another payment's row with the same txid does not count.
     if (this.store.rowOf(outgoing.prepareId)) {
@@ -353,6 +505,7 @@ class MemorySpendTransaction {
       broadcastAt: null,
       confirmedAt: null,
       blockHeight: null,
+      replacesTxid: prepared.replacesTxid ?? null,
     };
     this.store.outbox.set(randomUUID(), row);
     this.store.onQueue(row);

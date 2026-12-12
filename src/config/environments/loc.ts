@@ -18,6 +18,7 @@ export const LocEnvironment: EnvironmentConfig = {
   // feature switches it on itself (test/wallet-features.fixtures.ts; CONTRIBUTING.md, "Feature configuration", point 7).
   walletFeatures: {
     assetList: false, // GET /v1/wallet/assets: the central registry of networks and assets
+    bitcoinCancel: false, // cancel an unconfirmed outgoing Bitcoin payment with a replacement (.../outgoing/:txid/cancel)
     businessReceipts: false, // PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/...)
     chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
     dfxHistory: false, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync

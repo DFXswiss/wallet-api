@@ -290,6 +290,70 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     expect((await store.findPrepared(sent.id, ACCOUNT, REGTEST))?.live).toBe(true);
   });
 
+  it('releases the earlier unsubmitted single-key prepares of the account that spend from the new addresses', async () => {
+    await utxo('a', 0);
+    await utxo('a', 1, CHANGE);
+    const input = (vout: number, address = ADDRESS) => [{ txid: txid('a'), vout, value: 1_000, address }];
+    const rows = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+      const replaced = await tx.insertPrepared(prepared());
+      const otherAddress = await tx.insertPrepared(prepared({ txid: txid('8'), inputs: input(1, CHANGE) }));
+      const ultra = await tx.insertMultisigPrepared(
+        prepared({ txid: txid('7'), inputs: input(3) }),
+        '00000000-0000-4000-8000-0000000000d1',
+      );
+      const sent = await tx.insertPrepared(prepared({ txid: txid('6') }));
+      await tx.queue(outgoing({ txid: txid('6'), prepareId: sent.id, inputs: input(2) }));
+      const expired = await tx.insertPrepared(prepared({ txid: txid('5'), ttlMs: -1_000 }));
+      return { replaced, otherAddress, ultra, sent, expired };
+    });
+    const theirs = await store.underSpendLock(REGTEST, OTHER, (tx) =>
+      tx.insertPrepared(prepared({ walletAccountId: OTHER, txid: txid('4'), inputs: input(4) })),
+    );
+    const otherChain = await store.underSpendLock('BitcoinTestnet4', ACCOUNT, (tx) =>
+      tx.insertPrepared(prepared({ blockchain: 'BitcoinTestnet4', txid: txid('3') })),
+    );
+    const expiry = async (id: string) =>
+      (await owner.query(`SELECT "expires_at" FROM "bitcoin_prepared_payment" WHERE "id" = $1`, [id]))[0].expires_at;
+    const before = new Map(
+      await Promise.all(
+        [...Object.values(rows), theirs, otherChain].map(async (row) => [row.id, await expiry(row.id)] as const),
+      ),
+    );
+
+    // The unlocked count of the early refusal leaves out what a prepare of the addresses replaces, as the release does.
+    expect(await store.countLive(ACCOUNT)).toBe(4);
+    expect(await store.countLive(ACCOUNT, { blockchain: REGTEST, addresses: [ADDRESS] })).toBe(3);
+    expect(await store.countLive(ACCOUNT, { blockchain: REGTEST, addresses: [CHANGE, CHANGE] })).toBe(3);
+    expect(await store.countLive(ACCOUNT, { blockchain: 'BitcoinTestnet4', addresses: [ADDRESS] })).toBe(3);
+    expect(await store.countLive(ACCOUNT, { blockchain: REGTEST, addresses: ['bcrt1qunknown'] })).toBe(4);
+
+    // A refused prepare rolls its release back.
+    const failure = new Error('refused');
+    await expect(
+      store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+        expect(await tx.releaseReplacedPrepares(ACCOUNT, [ADDRESS])).toBe(1);
+        throw failure;
+      }),
+    ).rejects.toBe(failure);
+    expect(await expiry(rows.replaced.id)).toEqual(before.get(rows.replaced.id));
+
+    // In the transaction of the new prepare its coin is spendable at once, and only that prepare ended.
+    const spendable = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+      expect(await tx.releaseReplacedPrepares(ACCOUNT, [ADDRESS, ADDRESS, 'bcrt1qunknown'])).toBe(1);
+      return tx.spendableOutputs([ADDRESS], true, 10);
+    });
+    expect(spendable.map((row) => [row.txid, row.vout])).toEqual([[txid('a'), 0]]);
+    expect((await store.findPrepared(rows.replaced.id, ACCOUNT, REGTEST))?.live).toBe(false);
+    for (const row of [rows.otherAddress, rows.ultra, rows.sent, rows.expired, theirs, otherChain]) {
+      expect(await expiry(row.id)).toEqual(before.get(row.id));
+    }
+    expect(await store.countLive(ACCOUNT)).toBe(3);
+    // Nothing left to release: again it answers 0.
+    expect(await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.releaseReplacedPrepares(ACCOUNT, [ADDRESS]))).toBe(
+      0,
+    );
+  });
+
   it('reads the spendable outputs largest value first, at most the limit', async () => {
     await utxo('a', 0);
     await utxo('b', 0);
@@ -812,6 +876,168 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       [txid('a'), 'queued'],
     ]);
     expect(await store.outgoingOfAccount(ACCOUNT, REGTEST, 7 * 24 * 3_600_000, 1, null)).toHaveLength(1);
+  });
+
+  it('reads a payment for its cancellation, with its newest replacement, and stores the replacement’s link', async () => {
+    const insert = (byte: string, columns: Record<string, unknown>, account = ACCOUNT) => {
+      const names = Object.keys(columns);
+      return owner.query(
+        `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+           "fee", "destination"${names.map((name) => `, "${name}"`).join('')})
+         VALUES ($1, $2, $3, 'ab', $4, 40000, 282, 'x'${names.map((_, index) => `, $${index + 5}`).join('')})`,
+        [
+          REGTEST,
+          txid(byte),
+          account,
+          JSON.stringify([{ txid: txid('0'), vout: 0, value: 1_000, address: ADDRESS }]),
+          ...Object.values(columns),
+        ],
+      );
+    };
+    const [payment] = await owner.query(
+      `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+         "amount", "fee", "fee_rate", "expires_at")
+       VALUES ($1, $2, $3, 'p', '[]', $4, 40000, 282, 2, now()) RETURNING "id"`,
+      [
+        ACCOUNT,
+        REGTEST,
+        txid('a'),
+        JSON.stringify([
+          { address: 'bcrt1qdestination', value: 40_000, kind: 'destination' },
+          { address: 'bcrt1qchange', value: 59_718, kind: 'change' },
+        ]),
+      ],
+    );
+    await insert('a', { status: 'broadcast', prepare_id: payment.id });
+    // The replacement that is out decides, also before a newer one the node refused.
+    await insert('2', { status: 'broadcast', replaces_txid: txid('a'), created_at: new Date(Date.now() - 60_000) });
+    await insert('1', { status: 'rejected', replaces_txid: txid('a'), last_error: 'insufficient fee' });
+    await insert('b', { status: 'broadcast' }); // its change spent by a queued payment
+    await owner.query(
+      `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+         "fee", "destination") VALUES ($1, $2, $3, 'ab', $4, 1, 1, 'x')`,
+      [REGTEST, txid('c'), ACCOUNT, JSON.stringify([{ txid: txid('b'), vout: 1, value: 1, address: ADDRESS }])],
+    );
+    await insert('d', { status: 'broadcast', multisig_descriptor_id: OTHER }); // a DFX Ultra payment
+
+    const read = (byte: string, account = ACCOUNT) =>
+      store.underSpendLock(REGTEST, account, (tx) => tx.lockOutgoing(txid(byte), account));
+    expect(await read('a')).toEqual({
+      txid: txid('a'),
+      status: 'broadcast',
+      rawHex: 'ab',
+      inputs: [{ txid: txid('0'), vout: 0, value: 1_000, address: ADDRESS }],
+      amount: '40000',
+      fee: '282',
+      replacesTxid: null,
+      cancelStatus: 'broadcast',
+      hasDescendant: false,
+      cancelPrepared: false,
+      changeAddress: 'bcrt1qchange',
+    });
+    expect(await read('b')).toMatchObject({ hasDescendant: true, cancelStatus: null, changeAddress: null });
+    expect(await read('2')).toMatchObject({ replacesTxid: txid('a') });
+    expect(await read('a', OTHER)).toBeUndefined();
+    expect(await read('d')).toBeUndefined();
+
+    const rows = await store.outgoingOfAccount(ACCOUNT, REGTEST, 7 * 24 * 3_600_000, 50, null);
+    expect(rows.find((row) => row.txid === txid('a'))).toMatchObject({
+      replacesTxid: null,
+      cancelTxid: txid('2'),
+      cancelStatus: 'broadcast',
+      cancelFee: '282',
+      cancelAmount: '40000',
+      cancelError: null,
+      hasDescendant: false,
+    });
+    expect(rows.find((row) => row.txid === txid('b'))).toMatchObject({ cancelTxid: null, hasDescendant: true });
+
+    // A prepared replacement keeps its link, and queuing it copies the link into the outbox.
+    await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+      const record = await tx.insertPrepared({
+        walletAccountId: ACCOUNT,
+        blockchain: REGTEST,
+        txid: txid('e'),
+        psbt: 'p',
+        inputs: [{ txid: txid('0'), vout: 0, value: 1_000, address: ADDRESS }],
+        outputs: [{ address: ADDRESS, value: 600, kind: 'destination' }],
+        amount: 600,
+        fee: 400,
+        feeRate: 4,
+        ttlMs: 60_000,
+        replacesTxid: txid('a'),
+      });
+      await tx.queue(outgoing({ txid: txid('e'), prepareId: record.id, amount: 600, fee: 400 }));
+    });
+    expect(
+      await owner.query(`SELECT "replaces_txid" FROM "bitcoin_prepared_payment" WHERE "txid" = $1`, [txid('e')]),
+    ).toEqual([{ replaces_txid: txid('a') }]);
+    expect(
+      await owner.query(`SELECT "replaces_txid" FROM "btc_outgoing_transaction" WHERE "txid" = $1`, [txid('e')]),
+    ).toEqual([{ replaces_txid: txid('a') }]);
+
+    // One txid with a failed attempt and the same payment again, broadcast: the broadcast row decides, also when the
+    // failed one is newer; without a broadcast row, the newest.
+    await insert('7', { status: 'broadcast', created_at: new Date(Date.now() - 120_000) });
+    await insert('7', { status: 'failed' });
+    expect(await read('7')).toMatchObject({ status: 'broadcast' });
+    await owner.query(
+      `UPDATE "btc_outgoing_transaction" SET "status" = 'rejected' WHERE "txid" = $1 AND "status" = 'broadcast'`,
+      [txid('7')],
+    );
+    expect(await read('7')).toMatchObject({ status: 'failed' });
+
+    // A live prepared replacement that is not submitted counts, except the one named.
+    const prepared = await store.underSpendLock(REGTEST, ACCOUNT, (tx) =>
+      tx.insertPrepared({
+        walletAccountId: ACCOUNT,
+        blockchain: REGTEST,
+        txid: txid('f'),
+        psbt: 'p',
+        inputs: [],
+        outputs: [],
+        amount: 1,
+        fee: 1,
+        feeRate: 1,
+        ttlMs: 60_000,
+        replacesTxid: txid('b'),
+      }),
+    );
+    expect(await read('b')).toMatchObject({ cancelPrepared: true });
+    expect(
+      await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.lockOutgoing(txid('b'), ACCOUNT, prepared.id)),
+    ).toMatchObject({ cancelPrepared: false });
+    // A new cancellation ends it; another account's or an ended one is not counted.
+    expect(await store.underSpendLock(REGTEST, OTHER, (tx) => tx.endPreparedReplacements(txid('b'), OTHER))).toBe(0);
+    expect(await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.endPreparedReplacements(txid('b'), ACCOUNT))).toBe(
+      1,
+    );
+    expect(await read('b')).toMatchObject({ cancelPrepared: false });
+    expect(await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.endPreparedReplacements(txid('b'), ACCOUNT))).toBe(
+      0,
+    );
+  });
+
+  it('refuses a replaces_txid that is no txid and lets the status be replaced', async () => {
+    await expect(
+      owner.query(
+        `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+           "fee", "destination", "replaces_txid") VALUES ($1, $2, $3, 'ab', '[]', 1, 1, 'x', 'nope')`,
+        [REGTEST, txid('a'), ACCOUNT],
+      ),
+    ).rejects.toThrow(/CHK_btc_outgoing_transaction_replaces_txid/);
+    await owner.query(
+      `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+         "fee", "destination", "status") VALUES ($1, $2, $3, 'ab', '[]', 1, 1, 'x', 'replaced')`,
+      [REGTEST, txid('b'), ACCOUNT],
+    );
+    await expect(
+      owner.query(
+        `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+           "fee", "destination", "status") VALUES ($1, $2, $3, 'ab', '[]', 1, 1, 'x', 'gone')`,
+        [REGTEST, txid('c'), ACCOUNT],
+      ),
+    ).rejects.toThrow(/btc_outgoing_transaction_status_check/);
   });
 
   it('serializes the spend work of a blockchain', async () => {

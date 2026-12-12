@@ -94,6 +94,10 @@ module.exports = {
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
     'src/bitcoin/bitcoin-send.store.ts',
+    // Cancelling a payment with a replacement (feature bitcoinCancel).
+    'src/bitcoin/bitcoin-cancel.ts',
+    'src/bitcoin/bitcoin-cancel.controller.ts',
+    'src/migrations/1799161000000-BitcoinCancel.ts',
     // The derivation of a hardware wallet's keys in a prepared payment.
     'src/bitcoin/hardware-wallet.ts',
     // Step 4: the price routes (endpoint side).
