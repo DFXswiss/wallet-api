@@ -285,10 +285,10 @@ with 400 `SlotKindNotSupported`.
   device without a copy of the list cannot do then).
 - `walletNames`: the name of a watch-only wallet (`address`, `xpub`), stored by this service instead of on the device
   (section "Wallets"): `POST /v1/wallet/wallets/:id/name`, the field `name` of every `Wallet` of the list and of the
-  create answers, and the optional `name` of `POST /v1/wallet/wallets/addresses` and `POST /v1/wallet/wallets/xpub`.
-  Its route also needs `walletManagement`. While it is off, the route answers 403 `WalletFeatureDisabled` before the
-  session check, a `Wallet` has no field `name`, and a `name` of a create request is ignored, as every unknown field
-  was before the feature. Names stored while it was on stay in the database.
+  create answers, and the optional `name` of `POST /v1/wallet/wallets/addresses`, `POST /v1/wallet/wallets/xpub`, and
+  `POST /v1/wallet/wallets/descriptor`. Its route also needs `walletManagement`. While it is off, the route answers 403
+  `WalletFeatureDisabled` before the session check, a `Wallet` has no field `name`, and a `name` of a create request is
+  ignored, as every unknown field was before the feature. Names stored while it was on stay in the database.
 - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency), stored by
   this service instead of on the device (section "Wallet settings").
 
