@@ -100,7 +100,8 @@ describe('release gate of main: the workflow', () => {
     const start =
       /\bgh\s+workflow\s+run\b|\bgh\s+run\s+rerun\b|\/dispatches\b|\/rerun|\bnpm\b|\bnpx\b|wallet-api-heavy\.ya?ml\s+--ref/;
     expect(start.test(script)).toBe(false);
-    expect(start.test(readFileSync(workflowFile, 'utf8'))).toBe(false);
+    // what the workflow runs (its comments name the manual start of the heavy suites for people)
+    expect(steps.some((step) => start.test(String(step.run ?? '')))).toBe(false);
   });
 
   it('requires every heavy job and every light check by name', () => {
@@ -118,15 +119,45 @@ describe('release gate of main: when its job runs', () => {
   const group = (context: Record<string, unknown>) => interpolate(RELEASE_GATE_GROUP, context);
   const record = `${RELEASE_RECORD_MARKER}{"kind":"release-review","head":"${HEAD}","result":"pass"} -->`;
 
+  // a manual start on another ref (with a run id for its idle group)
+  const dispatchOn = (ref: string) => {
+    const context = dispatchContext(ref, {});
+    (context.github as Mapping).run_id = 96;
+    return context;
+  };
+  // an edit of a comment: the new body, and the old one in changes.body.from
+  const edited = (body: string, from: string) => {
+    const context = commentContext({ body });
+    const event = (context.github as Mapping).event as Mapping;
+    event.action = 'edited';
+    event.changes = { body: { from } };
+    return context;
+  };
+
   const busy: [string, Record<string, unknown>][] = [
     ['the sweep', scheduleContext()],
-    ['a manual start', dispatchContext('develop', {})],
-    ['a heavy run on staging', workflowRunContext({ event: 'workflow_dispatch', conclusion: 'success', branch: 'staging' })],
-    ['a failed run on staging', workflowRunContext({ event: 'workflow_dispatch', conclusion: 'failure', branch: 'staging' })],
-    ['a release pull request run', workflowRunContext({ event: 'pull_request', conclusion: 'success', branch: 'staging' })],
+    ['a manual start on the default branch', dispatchContext('develop', {})],
+    ['an edit that removes a record', edited('withdrawn', `text\n${record}`)],
+    ['an edit that adds a record', edited(record, 'text')],
+    [
+      'a heavy run on staging',
+      workflowRunContext({ event: 'workflow_dispatch', conclusion: 'success', branch: 'staging' }),
+    ],
+    [
+      'a failed run on staging',
+      workflowRunContext({ event: 'workflow_dispatch', conclusion: 'failure', branch: 'staging' }),
+    ],
+    [
+      'a release pull request run',
+      workflowRunContext({ event: 'pull_request', conclusion: 'success', branch: 'staging' }),
+    ],
     ['a record of a user on a pull request', commentContext({ body: `text\n${record}` })],
   ];
   const idle: [string, Record<string, unknown>][] = [
+    // a start on another ref would run that ref's workflow file; the default branch's definition refuses it
+    ['a manual start on a feature branch', dispatchOn('feature/x')],
+    ['a manual start on staging', dispatchOn('staging')],
+    ['an edit of a comment without a record', edited('looks better', 'looks good')],
     ['a cancelled run', workflowRunContext({ event: 'workflow_dispatch', conclusion: 'cancelled', branch: 'staging' })],
     ['a skipped signal', workflowRunContext({ event: 'pull_request', conclusion: 'skipped', branch: 'staging' })],
     ['a run of a feature branch', workflowRunContext({ event: 'workflow_dispatch', conclusion: 'success' })],
@@ -176,6 +207,9 @@ const fakeGh = [
   '  shift; printf "%s\\n" "$*" >> "${STUB_DIR}/posted"; exit 0',
   'fi',
   'case "${path}" in',
+  '  repos/DFXswiss/wallet-api) answer repo.json ;;',
+  // the recorder list as it is on one ref (raw contents)
+  '  repos/*/contents/.github/release-recorders.json\\?ref=*) answer "recorders-${path##*ref=}.raw" ;;',
   '  repos/DFXswiss/app/actions/runs/*) answer "app-run-${path##*/}.json" ;;',
   '  repos/*/pulls*) answer pulls.json ;;',
   '  repos/*/actions/workflows/wallet-api-ci.yml/runs*) answer light-runs.json ;;',
@@ -201,9 +235,15 @@ interface Comment {
   login: string;
   type?: string;
   body: string;
+  // created_at; updated_at is the same unless `edited` names a later time
   updated_at?: string;
+  edited?: string;
+  app?: Mapping;
 }
 interface Fixture {
+  // the default branch, and the recorder list per ref (raw file text); a missing ref answers 404
+  defaultBranch: string | null;
+  recorders: Record<string, string>;
   pulls: Mapping[];
   lightRuns: Run[] | null;
   heavyRuns: Run[] | null;
@@ -225,6 +265,9 @@ function rec(kind: string, result = 'pass', extra: Mapping = {}, head = HEAD): s
 
 function base(): Fixture {
   return {
+    defaultBranch: 'develop',
+    // logins compare without letter case
+    recorders: { develop: JSON.stringify({ recorders: ['Releaser', 'reader'] }) },
     pulls: [{ number: 125, head: { sha: HEAD } }],
     lightRuns: [{ id: 11, event: 'pull_request', created_at: '2026-12-12T11:00:00Z' }],
     heavyRuns: [{ id: 21, event: 'workflow_dispatch', created_at: '2026-12-12T11:10:00Z' }],
@@ -243,7 +286,7 @@ function base(): Fixture {
         updated_at: '2026-12-12T12:00:00Z',
       },
     ],
-    permissions: { releaser: 'write', reader: 'read', 'github-actions[bot]': 'write' },
+    permissions: { releaser: 'write', reader: 'read', 'github-actions[bot]': 'write', unlisted: 'admin' },
     appRuns: {
       31: {
         repository: { full_name: 'DFXswiss/app' },
@@ -259,7 +302,10 @@ function base(): Fixture {
   };
 }
 
-function runGate(f: Fixture, body = script): { status: number | null; posted: string[]; output: string } {
+function runGate(
+  f: Fixture,
+  body = script,
+): { status: number | null; posted: string[]; calls: string[]; output: string } {
   const dir = mkdtempSync(join(tmpdir(), 'release-gate-'));
   try {
     const write = (name: string, value: unknown) => writeFileSync(join(dir, name), JSON.stringify(value));
@@ -280,10 +326,13 @@ function runGate(f: Fixture, body = script): { status: number | null; posted: st
           body: c.body,
           user: { login: c.login, type: c.type ?? (c.login.endsWith('[bot]') ? 'Bot' : 'User') },
           created_at: c.updated_at ?? '2026-12-12T12:00:00Z',
-          updated_at: c.updated_at ?? '2026-12-12T12:00:00Z',
+          updated_at: c.edited ?? c.updated_at ?? '2026-12-12T12:00:00Z',
+          performed_via_github_app: c.app ?? null,
         })),
       );
     }
+    if (f.defaultBranch !== null) write('repo.json', { full_name: REPO, default_branch: f.defaultBranch });
+    for (const [ref, text] of Object.entries(f.recorders)) writeFileSync(join(dir, `recorders-${ref}.raw`), text);
     for (const [login, permission] of Object.entries(f.permissions)) {
       write(`permission-${login}.json`, { permission, role_name: permission });
     }
@@ -301,10 +350,14 @@ function runGate(f: Fixture, body = script): { status: number | null; posted: st
         RUN_URL: 'https://example.invalid/run',
       },
     });
-    const posted = existsSync(join(dir, 'posted'))
-      ? readFileSync(join(dir, 'posted'), 'utf8').split('\n').filter(Boolean)
-      : [];
-    return { status: result.status, posted, output: result.stdout + result.stderr };
+    const read = (name: string) =>
+      existsSync(join(dir, name)) ? readFileSync(join(dir, name), 'utf8').split('\n').filter(Boolean) : [];
+    return {
+      status: result.status,
+      posted: read('posted'),
+      calls: read('calls'),
+      output: result.stdout + result.stderr,
+    };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -342,13 +395,20 @@ const NEGATIVE: Record<string, Fixture> = {
   'heavy jobs unreadable': edit((f) => (f.jobs[21] = null)),
   // the jobs of the failed run are recorded as passed, so only the run's conclusion fails it
   'the newest heavy run failed': edit((f) => {
-    f.heavyRuns!.push({ id: 22, event: 'workflow_dispatch', conclusion: 'failure', created_at: '2026-12-12T11:20:00Z' });
+    f.heavyRuns!.push({
+      id: 22,
+      event: 'workflow_dispatch',
+      conclusion: 'failure',
+      created_at: '2026-12-12T11:20:00Z',
+    });
     f.jobs[22] = okJobs(HEAVY);
   }),
   'the heavy run was not started by hand': edit((f) => (f.heavyRuns![0].event = 'workflow_call')),
   'a heavy job is missing': edit((f) => (f.jobs[21] = okJobs(['Architecture', 'Sync tests']))),
   'a heavy job failed': edit((f) => (f.jobs[21]![2] = { name: 'Spark tests', conclusion: 'failure' })),
-  'no release-review record': edit((f) => (f.comments![0].body = f.comments![0].body.replace(rec('release-review'), ''))),
+  'no release-review record': edit(
+    (f) => (f.comments![0].body = f.comments![0].body.replace(rec('release-review'), '')),
+  ),
   'no cloudflare-security-review record': edit(
     (f) => (f.comments![0].body = f.comments![0].body.replace(rec('cloudflare-security-review'), '')),
   ),
@@ -359,13 +419,31 @@ const NEGATIVE: Record<string, Fixture> = {
     (f) => (f.comments![0].body = f.comments![0].body.replace(rec('release-review'), rec('release-review', 'fail'))),
   ),
   'a newer record withdraws the pass': edit((f) =>
-    f.comments!.push({ id: 502, login: 'releaser', body: rec('cloudflare-security-review', 'fail'), updated_at: '2026-12-12T13:00:00Z' }),
+    f.comments!.push({
+      id: 502,
+      login: 'releaser',
+      body: rec('cloudflare-security-review', 'fail'),
+      updated_at: '2026-12-12T13:00:00Z',
+    }),
   ),
   'the records name another head': edit((f) => (f.comments![0].body = f.comments![0].body.split(HEAD).join(OTHER))),
   'the records come from a reader': edit((f) => (f.comments![0].login = 'reader')),
   'the records come from a bot with write': edit((f) => (f.comments![0].login = 'github-actions[bot]')),
   'the records come from an unknown login': edit((f) => (f.comments![0].login = 'stranger')),
+  // a listed login with write whose comment GitHub reports as a bot's
+  'the record comment is by a bot': edit((f) => (f.comments![0].type = 'Bot')),
   'comments unreadable': edit((f) => (f.comments = null)),
+  'no recorder list on the default branch': edit((f) => (f.recorders = {})),
+  'an empty recorder list': edit((f) => (f.recorders = { develop: '{ "recorders": [] }\n' })),
+  'an invalid recorder list': edit((f) => (f.recorders = { develop: 'recorders: [releaser]' })),
+  'a recorder list that is no list of logins': edit((f) => (f.recorders = { develop: '{"recorders":"releaser"}' })),
+  'the recorder list only on the pull request head': edit(
+    (f) => (f.recorders = { staging: JSON.stringify({ recorders: ['releaser'] }) }),
+  ),
+  'the default branch is unreadable': edit((f) => (f.defaultBranch = null)),
+  'the records come from an unlisted admin': edit((f) => (f.comments![0].login = 'unlisted')),
+  'the record comment was edited': edit((f) => (f.comments![0].edited = '2026-12-12T12:30:00Z')),
+  'the record comment was posted through an app': edit((f) => (f.comments![0].app = { slug: 'some-app' })),
   'the e2e record names no run': edit(
     (f) =>
       (f.comments![0].body = f.comments![0].body.replace(
@@ -377,9 +455,7 @@ const NEGATIVE: Record<string, Fixture> = {
   'the app run failed': edit((f) => (f.appRuns[31].conclusion = 'failure')),
   'the app run is another workflow': edit((f) => (f.appRuns[31].path = '.github/workflows/visual.yml')),
   'the app run was not started by hand': edit((f) => (f.appRuns[31].event = 'push')),
-  'the app run belongs to another repository': edit(
-    (f) => (f.appRuns[31].repository = { full_name: 'someone/app' }),
-  ),
+  'the app run belongs to another repository': edit((f) => (f.appRuns[31].repository = { full_name: 'someone/app' })),
   'the app run started before the head commit': edit((f) => (f.appRuns[31].run_started_at = '2026-12-12T09:00:00Z')),
   'the head commit date is unreadable': edit((f) => (f.commitDate = null)),
 };
@@ -402,18 +478,50 @@ describeScript('release gate of main: the script', () => {
 
   it('ignores a cancelled newest run and an older failed one', () => {
     const f = edit((g) => {
-      g.heavyRuns!.unshift({ id: 20, event: 'workflow_dispatch', conclusion: 'failure', created_at: '2026-12-12T10:30:00Z' });
-      g.heavyRuns!.push({ id: 23, event: 'workflow_dispatch', conclusion: 'cancelled', created_at: '2026-12-12T11:40:00Z' });
+      g.heavyRuns!.unshift({
+        id: 20,
+        event: 'workflow_dispatch',
+        conclusion: 'failure',
+        created_at: '2026-12-12T10:30:00Z',
+      });
+      g.heavyRuns!.push({
+        id: 23,
+        event: 'workflow_dispatch',
+        conclusion: 'cancelled',
+        created_at: '2026-12-12T11:40:00Z',
+      });
     });
     expect(verdict(f)).toBe('success');
   });
 
   it('takes a newer pass after an older fail, and a writer among others', () => {
     const f = edit((g) => {
-      g.comments!.unshift({ id: 400, login: 'releaser', body: rec('release-review', 'fail'), updated_at: '2026-12-12T08:00:00Z' });
-      g.comments!.push({ id: 600, login: 'reader', body: rec('release-review', 'fail'), updated_at: '2026-12-12T14:00:00Z' });
+      g.comments!.unshift({
+        id: 400,
+        login: 'releaser',
+        body: rec('release-review', 'fail'),
+        updated_at: '2026-12-12T08:00:00Z',
+      });
+      g.comments!.push({
+        id: 600,
+        login: 'reader',
+        body: rec('release-review', 'fail'),
+        updated_at: '2026-12-12T14:00:00Z',
+      });
     });
     expect(verdict(f)).toBe('success');
+  });
+
+  it('reads the recorder list only from the default branch, and ships it empty', () => {
+    const result = runGate(base());
+    expect(result.status).toBe(0);
+    expect(result.calls.filter((call) => call.includes('release-recorders.json'))).toEqual([
+      `gh api -H Accept: application/vnd.github.raw repos/${REPO}/contents/.github/release-recorders.json?ref=develop`,
+    ]);
+    const shipped = readFileSync(join(root, '.github', 'release-recorders.json'), 'utf8');
+    expect(JSON.parse(shipped)).toEqual({ recorders: [] });
+    // the shipped list lets no record count
+    expect(verdict(edit((f) => (f.recorders = { develop: shipped })))).toBe('failure');
   });
 
   it('posts nothing when there is no pull request into main, and nothing unchanged', () => {
@@ -425,72 +533,95 @@ describeScript('release gate of main: the script', () => {
   });
 
   // The mutation proof: each check of the script, removed, lets its negative case pass.
-  const MUTATIONS: [string, string, string, string][] = [
+  // [check, the replacements that remove it (original -> replacement), its negative case]
+  const MUTATIONS: [string, [string, string][], string][] = [
     [
       'the light checks',
-      'workflow_green "light checks" "${LIGHT_WORKFLOW}" "$2" no "${LIGHT_JOBS[@]}"',
-      'met=$((met + 1))',
+      [['workflow_green "light checks" "${LIGHT_WORKFLOW}" "$2" no "${LIGHT_JOBS[@]}"', 'met=$((met + 1))']],
       'no light run at the head',
     ],
     [
       'the heavy suites',
-      'workflow_green "heavy suites" "${HEAVY_WORKFLOW}" "$2" yes "${HEAVY_JOBS[@]}"',
-      'met=$((met + 1))',
+      [['workflow_green "heavy suites" "${HEAVY_WORKFLOW}" "$2" yes "${HEAVY_JOBS[@]}"', 'met=$((met + 1))']],
       'no heavy run at the head',
     ],
     [
       'the manual start of the heavy suites',
-      'if [ "${manual}" = "yes" ] && [ "${event}" != "workflow_dispatch" ]; then',
-      'if false; then',
+      [['if [ "${manual}" = "yes" ] && [ "${event}" != "workflow_dispatch" ]; then', 'if false; then']],
       'the heavy run was not started by hand',
     ],
     [
       'the conclusion of the newest run',
-      'if [ "${conclusion}" != "success" ]; then',
-      'if false; then',
+      [['if [ "${conclusion}" != "success" ]; then', 'if false; then']],
       'the newest heavy run failed',
     ],
-    ['each job by name', 'length > 0 and all(.conclusion == "success")', 'true', 'a heavy job is missing'],
+    ['each job by name', [['length > 0 and all(.conclusion == "success")', 'true']], 'a heavy job is missing'],
     [
       'the release records',
-      'for kind in "${KINDS[@]}"; do',
-      'met=$((met + 3)); for kind in; do',
+      [['for kind in "${KINDS[@]}"; do', 'met=$((met + 3)); for kind in; do']],
       'no release-review record',
     ],
-    ['the writer of a record', '      writer "${login}" || continue\n', '', 'the records come from a reader'],
-    ['the user type of a record', '| select(.user.type == "User") ', '', 'the records come from a bot with write'],
-    ['the result of a record', 'if [ "${result}" != "pass" ]; then', 'if false; then', 'a record says fail'],
-    ['the newest record decides', '| sort_by(.updated, .id) | reverse |', '| sort_by(.updated, .id) |', 'a newer record withdraws the pass'],
+    ['the writer of a record', [['      writer "${login}" || continue\n', '']], 'the records come from a reader'],
+    ['the user type of a record', [['      | select(.user.type == "User")\n', '']], 'the record comment is by a bot'],
+    ['the recorder list', [['      recorder "${login}" || continue\n', '']], 'the records come from an unlisted admin'],
+    [
+      'no list lets no record count',
+      [
+        ['  if [ -z "${recorders}" ]; then\n    reason "${recorders_problem}"\n    return 0\n  fi\n', ''],
+        ['  [ -n "${recorders}" ] && grep -Fxq -- "${1,,}" <<< "${recorders}"', '  true'],
+      ],
+      'an empty recorder list',
+    ],
+    [
+      'the list of the default branch',
+      [['?ref=${default_branch}"', '?ref=staging"']],
+      'the recorder list only on the pull request head',
+    ],
+    [
+      'unedited record comments',
+      [['      | select(.created_at != null and .updated_at == .created_at)\n', '']],
+      'the record comment was edited',
+    ],
+    [
+      'no record through an app',
+      [['      | select(.performed_via_github_app == null)\n', '']],
+      'the record comment was posted through an app',
+    ],
+    ['the result of a record', [['if [ "${result}" != "pass" ]; then', 'if false; then']], 'a record says fail'],
+    [
+      'the newest record decides',
+      [['| sort_by(.created, .id) | reverse |', '| sort_by(.created, .id) |']],
+      'a newer record withdraws the pass',
+    ],
     [
       'the head of a record',
-      'select(type == "object" and .head == $head)',
-      'select(type == "object")',
+      [['select(type == "object" and .head == $head)', 'select(type == "object")']],
       'the records name another head',
     ],
     [
       'the e2e run',
-      'if [ "${kind}" = "full-stack-e2e" ] && ! e2e_run_ok "${run}" "${sha}"; then',
-      'if false; then',
+      [['if [ "${kind}" = "full-stack-e2e" ] && ! e2e_run_ok "${run}" "${sha}"; then', 'if false; then']],
       'the app run failed',
     ],
     [
       'the e2e run after the head commit',
-      ' and ((.run_started_at // .created_at // "") | fromdateiso8601) >= ($made | fromdateiso8601)',
-      '',
+      [[' and ((.run_started_at // .created_at // "") | fromdateiso8601) >= ($made | fromdateiso8601)', '']],
       'the app run started before the head commit',
     ],
     [
       'the count of met conditions',
-      'if [ "${#reasons[@]}" -gt 0 ] || [ "${met}" -ne "${CONDITIONS}" ]; then',
-      'if [ "${met}" -lt 0 ]; then',
+      [['if [ "${#reasons[@]}" -gt 0 ] || [ "${met}" -ne "${CONDITIONS}" ]; then', 'if [ "${met}" -lt 0 ]; then']],
       'comments unreadable',
     ],
   ];
 
   it('mutation proof: each removed check lets its negative case pass', () => {
-    for (const [check, original, replacement, negative] of MUTATIONS) {
-      expect({ check, present: script.includes(original) }).toEqual({ check, present: true });
-      const mutated = script.split(original).join(replacement);
+    for (const [check, replacements, negative] of MUTATIONS) {
+      let mutated = script;
+      for (const [original, replacement] of replacements) {
+        expect({ check, original, present: script.includes(original) }).toEqual({ check, original, present: true });
+        mutated = mutated.split(original).join(replacement);
+      }
       expect({ check, original: verdict(NEGATIVE[negative]) }).toEqual({ check, original: 'failure' });
       expect({ check, mutated: verdict(NEGATIVE[negative], mutated) }).toEqual({ check, mutated: 'success' });
     }

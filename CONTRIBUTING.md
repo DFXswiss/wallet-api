@@ -340,17 +340,33 @@ for that head SHA, `failure` otherwise, also when a read fails. The judgement is
   ```
 
   `kind` is `release-review`, `cloudflare-security-review` or `full-stack-e2e`; the last also names the run of
-  DFXswiss/app, `"run":<run id>`. `result` is `pass` or `fail`. A record counts only when the comment's author is a
-  GitHub user (no bot or app) whose permission on this repository is admin, maintain or write, and only for the head it
-  names. Per kind the newest record of the head decides (by the comment's last update), so a later `fail` withdraws an
+  DFXswiss/app, `"run":<run id>`. `result` is `pass` or `fail`. A record counts only for the head it names, and only
+  when its comment
+  - is by a GitHub user (`user.type` `User`, no bot) whose login is listed in `.github/release-recorders.json`
+    (`{"recorders": [...]}`) and whose permission on this repository is admin, maintain or write. The gate reads that
+    list through the API from the default branch, never from a pull request, so a list changed on a pull request head
+    counts only once it is merged into `develop`. A missing, invalid or empty list lets no record count. The list is
+    shipped empty; the owner fills it with the logins that may record a release (the agent accounts of the platform are
+    users with write access too, so write access alone is not enough);
+  - was not posted through a GitHub App (`performed_via_github_app` empty);
+  - was never edited: an edited record comment counts no more, so editing a record withdraws it, as deleting it does.
+    A correction is a new comment.
+
+  Per kind the newest counting record of the head decides (by its comment's creation), so a later `fail` withdraws an
   earlier `pass`. The release review and the security review put their record into their own comment. For
   `full-stack-e2e` the gate also reads the app's run: it must be a completed, successful, hand-started run of
   `.github/workflows/full-stack-e2e.yml` in DFXswiss/app that started after the head commit was made.
 
 The gate starts nothing: no heavy suite, no light check, no re-run. It runs from the default branch on the completion
-of a run on `staging` (a heavy suite, the light checks, the signal "Release source branch"), on a comment with a release
-record of a user, every 10 minutes and by hand; its job is skipped for every other event and takes no runner. Like the
-two release statuses, it reads through the API, checks out only the default branch and runs no pull request code.
+of a run on `staging` (a heavy suite, the light checks, the signal "Release source branch"), on a comment of a user that
+holds a release record or held one before an edit, every 10 minutes and by hand on the default branch (a manual start on
+another ref is skipped); its job is skipped for every other event and takes no runner. Every run judges every pull
+request into `main` from the current state, so the next run withdraws a success after a failed run, an edited or
+deleted record or a new head; the 10-minute sweep catches what no event reports (for example a heavy run started on
+another branch at the same commit). All judging runs share one concurrency group whatever started them (each run
+judges every pull request into `main`, so one group per pull request would let two runs post for the same head out of
+order); a run in progress is never cancelled and the newest waiting run decides. Like the two release statuses, it
+reads through the API, checks out only the default branch and runs no pull request code.
 
 Limits:
 
@@ -361,7 +377,13 @@ Limits:
   limits of section "The two gates" below (a job of a pull request that posts a status of the same name) apply to it as
   well: a job of a pull request that posts a status of the same name, as described for the two gates of pull requests
   into `staging` and `main` above, with the same fix (a dedicated GitHub App). Before the gate's first status on a new
-  head the required status is missing, which blocks the merge.
+  head the required status is missing, which blocks the merge. A manual start on another ref runs that ref's copy of
+  the workflow, which a branch can change; the default branch's definition skips such a start, but a changed copy
+  could still post the status. Requiring the status with the expected source "GitHub Actions" does not tell the two
+  apart, since both are GitHub Actions. A ruleset "Require workflows to pass" that pins `release-gate-main.yml` of the
+  default branch is recommended, but it adds little today: GitHub runs such a required workflow for pull request
+  events, which this gate does not take (CI start rule), and the gate's job ends green whatever status it posts, so the
+  rule could at most prove that the pinned file ran. Only the dedicated GitHub App closes the gap.
 - Until an admin requires `Release gate (main)` on `main`, the status is information only.
 
 Where two rules meet (each read so that both hold):

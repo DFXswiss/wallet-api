@@ -193,17 +193,22 @@ export const STATUS_GROUP =
 /** The marker of a release record (A38 stage 3), read by release-gate-main.yml and scripts/release-gate-main.sh. */
 export const RELEASE_RECORD_MARKER = '<!-- A38-RELEASE-RECORD:v1 ';
 /**
- * release-gate-main.yml: its sweep and manual start, a completed run on staging that was not cancelled or skipped, or a
- * comment with a release record of a user on a pull request. Everything else has nothing to do.
+ * release-gate-main.yml: its sweep, a manual start on the default branch, a completed run on staging that was not
+ * cancelled or skipped, or a comment of a user on a pull request that holds a release record or held one before an
+ * edit (so an edit that removes a record re-judges). Everything else has nothing to do.
  */
 export const RELEASE_GATE_JOB_IF =
-  "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || " +
+  "github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && " +
+  "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || " +
   "(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'cancelled' && " +
   "github.event.workflow_run.conclusion != 'skipped' && github.event.workflow_run.head_branch == 'staging') || " +
   "(github.event_name == 'issue_comment' && github.event.issue.pull_request && " +
-  `github.event.comment.user.type == 'User' && contains(github.event.comment.body, '${RELEASE_RECORD_MARKER}'))`;
+  "github.event.comment.user.type == 'User' && " +
+  `(contains(github.event.comment.body, '${RELEASE_RECORD_MARKER}') || ` +
+  `contains(github.event.changes.body.from, '${RELEASE_RECORD_MARKER}')))`;
 export const RELEASE_GATE_GROUP =
-  `\${{ !(${RELEASE_GATE_JOB_IF}) && format('release-gate-main-idle-{0}', github.run_id) || ` + "'release-gate-main' }}";
+  `\${{ !(${RELEASE_GATE_JOB_IF}) && format('release-gate-main-idle-{0}', github.run_id) || ` +
+  "'release-gate-main' }}";
 
 /** The concurrency groups of the light and heavy workflows and of their cancellers. */
 export const LIGHT_GROUP =

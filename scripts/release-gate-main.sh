@@ -12,11 +12,17 @@
 # 5. a full-stack-e2e record with the result `pass` whose `run` is a successful, completed, hand-started run of
 #    .github/workflows/full-stack-e2e.yml in DFXswiss/app that started after the head commit was made.
 #
-# A record is one line in a comment on the pull request, by a GitHub user (no bot or app) whose permission on this
-# repository is admin, maintain or write:
+# A record is one line in a comment on the pull request:
 #   <!-- A38-RELEASE-RECORD:v1 {"kind":"release-review","head":"<40-hex sha>","result":"pass"} -->
 # kind is release-review, cloudflare-security-review or full-stack-e2e (with "run":<run id of DFXswiss/app>), result
-# pass or fail. For each kind the newest record of that head (by the comment's last update) decides, so a later `fail`
+# pass or fail. A record counts only when its comment
+# - is by a GitHub user (`user.type` User, no bot) whose login is listed in .github/release-recorders.json
+#   ({"recorders":[...]}, read through the API from the DEFAULT branch, never from the pull request) and whose
+#   permission on this repository is admin, maintain or write; a missing, invalid or empty list lets no record count;
+# - was not posted through a GitHub App (`performed_via_github_app` null);
+# - was never edited (`updated_at` equals `created_at`): an edited record comment counts no more, so editing it
+#   withdraws it, as deleting it does.
+# For each kind the newest counting record of that head (by its comment's creation) decides, so a later `fail`
 # withdraws an earlier `pass`, and a record for another head never counts.
 #
 # The gate starts nothing: no workflow, no heavy suite, no re-run. It reads GitHub through the API only and runs no code
@@ -37,13 +43,46 @@ E2E_PATH='.github/workflows/full-stack-e2e.yml'
 KINDS=('release-review' 'cloudflare-security-review' 'full-stack-e2e')
 CONDITIONS=5
 MARKER='<!-- A38-RELEASE-RECORD:v1 '
+RECORDERS_FILE='.github/release-recorders.json'
 sep=$'\x1f'
 
 reasons=()
 met=0
 declare -A permission_of
+recorders=""
+recorders_problem=""
 
 reason() { reasons+=("$1"); }
+
+# load_recorders: the lower-cased logins of RECORDERS_FILE on the default branch, one per line, in `recorders`; when
+# there are none, why, in `recorders_problem`.
+load_recorders() {
+  local default_branch raw
+  recorders=""
+  if ! default_branch=$(gh api "repos/${REPO}" < /dev/null |
+    jq -er '.default_branch | select(type == "string" and test("^[A-Za-z0-9._/-]+$"))'); then
+    recorders_problem="the default branch could not be read, so no record counts"
+    return 0
+  fi
+  if ! raw=$(gh api -H "Accept: application/vnd.github.raw" \
+    "repos/${REPO}/contents/${RECORDERS_FILE}?ref=${default_branch}" 2> /dev/null < /dev/null); then
+    recorders_problem="no ${RECORDERS_FILE} on ${default_branch}, so no record counts"
+    return 0
+  fi
+  if ! recorders=$(jq -er '.recorders
+      | if type == "array" and all(type == "string" and test("^[A-Za-z0-9-]+$")) then .[] | ascii_downcase
+        else error("invalid") end' <<< "${raw}" 2> /dev/null); then
+    recorders=""
+  fi
+  if [ -z "${recorders}" ]; then
+    recorders_problem="${RECORDERS_FILE} on ${default_branch} lists no valid recorder, so no record counts"
+  fi
+}
+
+# recorder <login>: whether the login is listed (logins compare without letter case, as on GitHub).
+recorder() {
+  [ -n "${recorders}" ] && grep -Fxq -- "${1,,}" <<< "${recorders}"
+}
 
 # workflow_green <label> <workflow file> <sha> <manual: yes|no> <job names...>: one condition.
 workflow_green() {
@@ -134,34 +173,43 @@ e2e_run_ok() {
 
 # records <number> <sha>: the three record conditions.
 records() {
-  local number="$1" sha="$2" pages lines kind updated id login rkind result run
+  local number="$1" sha="$2" pages lines kind _created id login rkind result run
+  if [ -z "${recorders}" ]; then
+    reason "${recorders_problem}"
+    return 0
+  fi
   if ! pages=$(gh api --paginate "repos/${REPO}/issues/${number}/comments?per_page=100"); then
     reason "records: the comments of #${number} could not be read"
     return 0
   fi
-  # One line per record of this head, newest first: updated, id, login, kind, result, run.
-  if ! lines=$(jq -rs --arg head "${sha}" --arg sep "${sep}" '[.[][]?
-      | select(.user.type == "User") | . as $c
-      | ($c.body // "") | [scan("<!-- A38-RELEASE-RECORD:v1 (\\{[^\\n]*?\\}) -->")[0]][]
+  # One line per record of this head, newest first: created, id, login, kind, result, run. Only comments of a user,
+  # not posted through an app and never edited.
+  if ! lines=$(jq -rs --arg head "${sha}" --arg sep "${sep}" --arg marker "${MARKER}" '[.[][]?
+      | select(.user.type == "User")
+      | select(.performed_via_github_app == null)
+      | select(.created_at != null and .updated_at == .created_at)
+      | . as $c
+      | ($c.body // "") | [scan($marker + "(\\{[^\\n]*?\\}) -->")[0]][]
       | (try fromjson catch null) | select(type == "object" and .head == $head)
-      | {updated: ($c.updated_at // $c.created_at // ""), id: $c.id, login: $c.user.login,
+      | {created: $c.created_at, id: $c.id, login: $c.user.login,
          kind: (.kind | tostring), result: (.result | tostring), run: ((.run // "") | tostring)}]
-      | sort_by(.updated, .id) | reverse | .[]
-      | [.updated, (.id | tostring), .login, .kind, .result, .run] | join($sep)' <<< "${pages}"); then
+      | sort_by(.created, .id) | reverse | .[]
+      | [.created, (.id | tostring), .login, .kind, .result, .run] | join($sep)' <<< "${pages}"); then
     reason "records: the comments of #${number} could not be parsed"
     return 0
   fi
   for kind in "${KINDS[@]}"; do
     local decided=""
-    while IFS="${sep}" read -r updated id login rkind result run; do
+    while IFS="${sep}" read -r _created id login rkind result run; do
       [ -n "${id:-}" ] || continue
       [ "${rkind}" = "${kind}" ] || continue
+      recorder "${login}" || continue
       writer "${login}" || continue
       decided="${result}${sep}${run}${sep}${id}"
       break
     done <<< "${lines}"
     if [ -z "${decided}" ]; then
-      reason "no ${kind} record of a writer for this head"
+      reason "no ${kind} record of a listed recorder with write access for this head"
       continue
     fi
     IFS="${sep}" read -r result run id <<< "${decided}"
@@ -200,6 +248,7 @@ post() {
   echo "${sha} ${CONTEXT}: ${state} (${description})"
 }
 
+load_recorders
 prs=$(gh api --paginate "repos/${REPO}/pulls?state=open&base=main&per_page=100" |
   jq -rs --arg sep "${sep}" '.[][]? | [(.number | tostring), .head.sha] | join($sep)')
 declare -A state_of note_of
