@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsArray, IsBoolean, IsNumber, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
+import { FeeRateLimitsDto } from './bitcoin-fees.dto';
 import { FEE_RATE_CHOICES, FeeRateChoice, MAX_FEE_RATE_SAT_PER_VB } from './fee-estimates';
 import { MAX_WALLET_ADDRESSES } from './bitcoin-limits';
 
@@ -47,7 +48,9 @@ export class BitcoinPrepareRequestDto {
     minimum: 1,
     maximum: MAX_FEE_RATE_SAT_PER_VB,
     type: 'integer',
-    description: 'Integer sat/vB.',
+    description:
+      'Integer sat/vB. While the feature `customFeeRate` is on, also within `custom` of `GET fees` (422 ' +
+      '`FeeRateOutOfRange` with `min` and `max` otherwise).',
   })
   @IsAbsentOr()
   @IsNumber()
@@ -175,4 +178,12 @@ export class BitcoinPrepareResponseDto {
 
   @ApiProperty({ type: [BitcoinPreparedOutputDto], description: 'In transaction order.' })
   outputs: BitcoinPreparedOutputDto[];
+
+  @ApiPropertyOptional({
+    type: FeeRateLimitsDto,
+    description:
+      'Feature `customFeeRate`: the bounds the custom rate (`feeRateSatPerVb`) was checked against. Only for ' +
+      '`feeRateSatPerVb` while the feature is on.',
+  })
+  feeRateLimits?: FeeRateLimitsDto;
 }
