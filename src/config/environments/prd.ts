@@ -31,5 +31,7 @@ export const PrdEnvironment: EnvironmentConfig = {
     sessionReloadSecret: false, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload
     ultra: false, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
     walletManagement: false, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets
+    walletNames: false, // names of watch-only wallets stored here (POST /v1/wallet/wallets/:id/name, name of the list)
+    walletSettings: false, // GET and POST /v1/wallet/settings: the display currency of the account
   },
 };

@@ -134,9 +134,10 @@ The heavy suites need a Postgres database. They are no required check and start 
   `1799130000000-HistoryPayoutKind`) with its business receipts and CoinTracking export, of the wallets of an account
   (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat balances
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
-  route and the migration `1799140000000-SessionReloadSecret`), among them the grants of the two
-  database roles, and 100 % coverage of their modules; it also runs the passkey database tests (`test/passkey/`), which
-  are not counted in its coverage.
+  route and the migration `1799140000000-SessionReloadSecret`), of the settings of an account and the names of its
+  watch-only wallets (the routes and the migration `1799170000000-WalletSettingsNames`), among them the grants of the
+  two database roles, and 100 % coverage of their modules; it also runs the passkey database tests (`test/passkey/`),
+  which are not counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
   grants, and 100 % coverage of `src/spark/` and the Spark migration.
 

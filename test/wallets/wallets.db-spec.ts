@@ -18,6 +18,7 @@ import {
   parseSlots,
 } from '../../src/encrypted-secret/encrypted-secret.format';
 import { WalletManagement1799010000000 } from '../../src/migrations/1799010000000-WalletManagement';
+import { addWalletNameColumn } from '../../src/migrations/1799170000000-WalletSettingsNames';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
 import { parseExtendedKey, publicKeyAddresses } from '../../src/wallets/wallet-keys';
@@ -78,7 +79,15 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     syncDb = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
     store = new WalletsStore(api);
     secrets = new EncryptedSecretStore(api);
-    service = new WalletsService(config, allFamiliesOn(), store, secrets, featuresWith({ passwordWallet: false }));
+    // `walletNames` off: the answers without `name`, as before the feature (its own tests: "the names of watch-only
+    // wallets" below).
+    service = new WalletsService(
+      config,
+      allFamiliesOn(),
+      store,
+      secrets,
+      featuresWith({ passwordWallet: false, walletNames: false }),
+    );
     chain = new ChainService(config, new ChainStore(api), allFamiliesOn());
   });
 
@@ -1343,7 +1352,166 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     });
   });
 
+  describe('the names of watch-only wallets (feature walletNames)', () => {
+    let named: WalletsService;
+
+    beforeAll(() => {
+      named = new WalletsService(config, allFamiliesOn(), store, secrets, featuresWith({ passwordWallet: false }));
+    });
+
+    const names = async (walletAccountId = ACCOUNT) =>
+      (await named.list(walletAccountId)).items.map((item) => [item.kind, item.name]);
+
+    it('stores the name of a new address or xpub wallet and answers it on every entry of the list', async () => {
+      const address = await named.createAddressWallet(ACCOUNT, {
+        blockchain: REGTEST,
+        addresses: [wpkhOf(50)],
+        name: '  Cold storage  ',
+      });
+      expect(address.name).toBe('Cold storage');
+      const xpub = await named.createXpubWallet(ACCOUNT, {
+        blockchain: REGTEST,
+        extendedKey: tpub84(11),
+        name: 'Ledger',
+      });
+      expect([xpub.created, xpub.wallet.name]).toEqual([true, 'Ledger']);
+      // Registered again: the existing wallet keeps its name.
+      const again = await named.createXpubWallet(ACCOUNT, {
+        blockchain: REGTEST,
+        extendedKey: tpub84(11),
+        name: 'New',
+      });
+      expect([again.created, again.wallet.id, again.wallet.name]).toEqual([false, xpub.wallet.id, 'Ledger']);
+      // Without a name, or with null, a wallet has none.
+      const plain = await named.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(51)] });
+      const cleared = await named.createAddressWallet(ACCOUNT, {
+        blockchain: REGTEST,
+        addresses: [wpkhOf(52)],
+        name: null,
+      });
+      expect([plain.name, cleared.name]).toEqual([null, null]);
+      await named.createPrivateKeyWallet(ACCOUNT, privateKeyBody(30, COMPRESSED_G));
+      expect(await names()).toEqual([
+        ['passkey', null],
+        ['address', 'Cold storage'],
+        ['xpub', 'Ledger'],
+        ['address', null],
+        ['address', null],
+        ['private-key', null],
+      ]);
+      // The list without the feature carries no name, and a name of a create request is ignored.
+      expect((await service.list(ACCOUNT)).items.every((item) => !('name' in item))).toBe(true);
+      const ignored = await service.createAddressWallet(ACCOUNT, {
+        blockchain: REGTEST,
+        addresses: [wpkhOf(53)],
+        name: 5,
+      });
+      expect('name' in ignored).toBe(false);
+      expect((await names()).slice(-1)).toEqual([['address', null]]);
+    });
+
+    it('refuses a name it cannot store with 400 WalletNameInvalid and stores no wallet', async () => {
+      for (const name of ['', '   ', 'x'.repeat(65), 'a\u0007b', 'line\nbreak', 5, ['a'], { a: 1 }]) {
+        expect(
+          await failure(named.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(54)], name })),
+        ).toBe('400 WalletNameInvalid');
+        expect(
+          await failure(named.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(12), name })),
+        ).toBe('400 WalletNameInvalid');
+      }
+      expect(await names()).toEqual([['passkey', null]]);
+    });
+
+    it('sets, changes, and clears the name of a watch-only wallet of the account', async () => {
+      const address = await named.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(55)] });
+      const xpub = (await named.createXpubWallet(ACCOUNT, { blockchain: REGTEST, extendedKey: tpub84(13) })).wallet;
+      expect((await named.rename(ACCOUNT, address.id, { name: ' Savings ' })).name).toBe('Savings');
+      // 64 characters, counted as the column counts them (an emoji is one character).
+      const long = '\u{1F600}'.repeat(64);
+      const renamed = await named.rename(ACCOUNT, xpub.id, { name: long });
+      expect([renamed.id, renamed.kind, renamed.name]).toEqual([xpub.id, 'xpub', long]);
+      expect(await names()).toEqual([
+        ['passkey', null],
+        ['address', 'Savings'],
+        ['xpub', long],
+      ]);
+      expect((await named.rename(ACCOUNT, address.id, { name: null })).name).toBeNull();
+      expect(await failure(named.rename(ACCOUNT, address.id, { name: '\u{1F600}'.repeat(65) }))).toBe(
+        '400 WalletNameInvalid',
+      );
+      expect(await failure(named.rename(ACCOUNT, address.id, { name: undefined }))).toBe('400 WalletNameInvalid');
+      expect(await names()).toEqual([
+        ['passkey', null],
+        ['address', null],
+        ['xpub', long],
+      ]);
+    });
+
+    it('names no other kind of wallet and no wallet of another account', async () => {
+      const mine = await named.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(56)] });
+      const others = await named.createAddressWallet(OTHER, {
+        blockchain: REGTEST,
+        addresses: [wpkhOf(57)],
+        name: 'Theirs',
+      });
+      const key = await named.createPrivateKeyWallet(ACCOUNT, privateKeyBody(31, COMPRESSED_G));
+      await secrets.create(
+        ACCOUNT,
+        'imported-seed',
+        uuid('f', 31),
+        parsePayload(payload()),
+        parseSlots([slot({ id: uuid('e', 131) })]),
+        20,
+      );
+      for (const id of [PASSKEY_WALLET_ID, key.id, uuid('f', 31)]) {
+        expect(await failure(named.rename(ACCOUNT, id, { name: 'x' }))).toBe('409 WalletNameNotSupported');
+      }
+      // Another account's wallet answers like an unknown one and keeps its name.
+      for (const id of [others.id, uuid('d', 99), 'nope']) {
+        expect(await failure(named.rename(ACCOUNT, id, { name: 'x' }))).toBe('404 WalletNotFound');
+      }
+      expect(await names(OTHER)).toEqual([
+        ['passkey', null],
+        ['address', 'Theirs'],
+      ]);
+      // The name is checked before the wallet.
+      expect(await failure(named.rename(ACCOUNT, 'nope', { name: '' }))).toBe('400 WalletNameInvalid');
+      expect((await named.rename(ACCOUNT, mine.id, { name: 'Mine' })).name).toBe('Mine');
+    });
+
+    it('lets the column hold a name only for a watch-only wallet, of at most 64 characters', async () => {
+      const key = await named.createPrivateKeyWallet(ACCOUNT, privateKeyBody(32, COMPRESSED_G));
+      const address = await named.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(58)] });
+      await expect(owner.query(`UPDATE "account_wallet" SET "name" = 'x' WHERE "id" = $1`, [key.id])).rejects.toThrow(
+        'CHK_account_wallet_name',
+      );
+      await expect(
+        owner.query(`UPDATE "account_wallet" SET "name" = $2 WHERE "id" = $1`, [address.id, 'x'.repeat(65)]),
+      ).rejects.toThrow('CHK_account_wallet_name');
+      await expect(
+        owner.query(`UPDATE "account_wallet" SET "name" = '' WHERE "id" = $1`, [address.id]),
+      ).rejects.toThrow('CHK_account_wallet_name');
+    });
+  });
+
   describe('the migration', () => {
+    // A rollback of `1799010000000-WalletManagement` drops `account_wallet` with the name of a watch-only wallet, which
+    // the later migration `1799170000000-WalletSettingsNames` added: it is put back as that migration adds it.
+    afterEach(async () => {
+      const [{ count }] = await owner.query(
+        `SELECT count(*)::int AS "count" FROM information_schema.columns
+         WHERE "table_name" = 'account_wallet' AND "column_name" = 'name'`,
+      );
+      if (count === 0) {
+        const runner = owner.createQueryRunner();
+        try {
+          await addWalletNameColumn(runner);
+        } finally {
+          await runner.release();
+        }
+      }
+    });
+
     it('gives the sync service only the fixed addresses and the endpoints no update', async () => {
       const asRole = async (role: string, sql: string) => {
         const runner = owner.createQueryRunner();
@@ -1362,6 +1530,12 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(await asRole(SYNC_ROLE, `SELECT * FROM "account_wallet_address"`)).toBe('ok');
       expect(await asRole(SYNC_ROLE, `SELECT * FROM "account_wallet"`)).toContain('permission denied');
       expect(await asRole(API_ROLE, `UPDATE "account_wallet" SET "kind" = 'xpub'`)).toContain('permission denied');
+      // Of a wallet, the endpoints update only its name (migration `1799170000000-WalletSettingsNames`).
+      expect(await asRole(API_ROLE, `UPDATE "account_wallet" SET "name" = NULL`)).toBe('ok');
+      expect(await asRole(API_ROLE, `UPDATE "account_wallet" SET "name" = NULL, "blockchain" = 'x'`)).toContain(
+        'permission denied',
+      );
+      expect(await asRole(SYNC_ROLE, `UPDATE "account_wallet" SET "name" = NULL`)).toContain('permission denied');
       // The endpoints may detach a watch row from its descriptor, and change nothing else of it.
       expect(
         await asRole(

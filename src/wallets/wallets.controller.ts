@@ -18,6 +18,7 @@ import {
   PrivateKeyWalletRequestDto,
   WalletDto,
   WalletListDto,
+  WalletNameRequestDto,
   XpubWalletRequestDto,
 } from './wallets.dto';
 import { WalletsLimiter } from './wallets-limiter';
@@ -25,8 +26,9 @@ import { WALLET_KINDS, WalletsService } from './wallets.service';
 
 /**
  * `/v1/wallet/wallets` (README, "Wallets"). Order: WalletFeatureGuard (403 `WalletFeatureDisabled` while
- * `walletManagement` is off), SessionGuard, PlaintextSecretGuard (400 `PlaintextSecretRefused`), the ValidationPipe (JSON
- * types only), the per-account budget, then the service, which reads and writes only this service's database.
+ * `walletManagement` is off, and for `POST :id/name` also while `walletNames` is off), SessionGuard,
+ * PlaintextSecretGuard (400 `PlaintextSecretRefused`), the ValidationPipe (JSON types only), the per-account budget,
+ * then the service, which reads and writes only this service's database.
  * Deletes are POST routes, because CORS allows no DELETE (src/config/cors.ts).
  */
 @ApiTags('wallets')
@@ -132,6 +134,20 @@ export class WalletsController {
     @Res({ passthrough: true }) response: Response,
   ): Promise<void> {
     await this.wallets.removeSlot(this.budget('write', request, response), id, slotId);
+  }
+
+  /** Feature `walletNames` as well: 403 `WalletFeatureDisabled` while either feature is off. */
+  @Post(':id/name')
+  @RequireWalletFeature('walletNames')
+  @HttpCode(200)
+  @ApiOkResponse({ type: WalletDto, description: 'The watch-only wallet with its new name.' })
+  rename(
+    @Req() request: AuthenticatedRequest,
+    @Param('id') id: string,
+    @Body() dto: WalletNameRequestDto,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    return this.wallets.rename(this.budget('write', request, response), id, dto);
   }
 
   @Post(':id/delete')

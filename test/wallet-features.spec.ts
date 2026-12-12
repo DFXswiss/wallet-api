@@ -42,6 +42,8 @@ const EXPECTED = {
     sessionReloadSecret: false,
     ultra: false,
     walletManagement: false,
+    walletNames: false,
+    walletSettings: false,
   },
   stg: {
     assetList: true,
@@ -59,6 +61,8 @@ const EXPECTED = {
     sessionReloadSecret: false,
     ultra: false,
     walletManagement: false,
+    walletNames: false,
+    walletSettings: false,
   },
   dev: {
     assetList: true,
@@ -76,6 +80,8 @@ const EXPECTED = {
     sessionReloadSecret: true,
     ultra: true,
     walletManagement: true,
+    walletNames: true,
+    walletSettings: true,
   },
   loc: {
     assetList: true,
@@ -93,6 +99,8 @@ const EXPECTED = {
     sessionReloadSecret: false,
     ultra: false,
     walletManagement: false,
+    walletNames: false,
+    walletSettings: false,
   },
 } as const;
 
@@ -102,7 +110,7 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the fifteen wallet features, in alphabetical order', () => {
+  it('knows exactly the seventeen wallet features, in alphabetical order', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
       'bitcoinCancel',
@@ -119,6 +127,8 @@ describe('wallet feature configuration', () => {
       'sessionReloadSecret',
       'ultra',
       'walletManagement',
+      'walletNames',
+      'walletSettings',
     ]);
     expect(isWalletFeature('assetList')).toBe(true);
     expect(isWalletFeature('bitcoinCancel')).toBe(true);
@@ -135,6 +145,8 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('sessionReloadSecret')).toBe(true);
     expect(isWalletFeature('ultra')).toBe(true);
     expect(isWalletFeature('walletManagement')).toBe(true);
+    expect(isWalletFeature('walletNames')).toBe(true);
+    expect(isWalletFeature('walletSettings')).toBe(true);
     expect(isWalletFeature('__proto__')).toBe(false);
     expect(isWalletFeature(1)).toBe(false);
   });
@@ -269,15 +281,32 @@ describe('WalletFeatureGuard over HTTP', () => {
     }
   }
 
+  // A route that names a feature of its own under a controller that names another: it needs both.
+  @Controller('wallet/pair-probe')
+  @RequireWalletFeature('walletManagement')
+  @UseGuards(WalletFeatureGuard)
+  class PairController {
+    @Get()
+    @RequireWalletFeature('walletNames')
+    named() {
+      return work();
+    }
+
+    @Get('plain')
+    plain() {
+      return work();
+    }
+  }
+
   let app: INestApplication;
   let baseUrl: string;
 
   // The probe needs `ultra`; every other feature is set to the opposite, so only the probe's own switch decides.
-  async function start(ultra: boolean) {
+  async function start(ultra: boolean, switches: Record<WalletFeature, boolean> = { ...allFeatures(!ultra), ultra }) {
     await app?.close();
-    const features = new WalletFeatures({ ...allFeatures(!ultra), ultra });
+    const features = new WalletFeatures(switches);
     const moduleRef = await Test.createTestingModule({
-      controllers: [ProbeController, UnmarkedController],
+      controllers: [ProbeController, UnmarkedController, PairController],
       providers: [WalletFeatureGuard, { provide: WalletFeatures, useValue: features }],
     }).compile();
     app = moduleRef.createNestApplication({ logger: false });
@@ -310,6 +339,25 @@ describe('WalletFeatureGuard over HTTP', () => {
     expect(await response.json()).toEqual({ ok: true });
     expect(work).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    [true, true, 200, 200],
+    [true, false, 403, 200],
+    [false, true, 403, 403],
+    [false, false, 403, 403],
+  ])(
+    'needs the features of the controller and of the route (walletManagement %s, walletNames %s)',
+    async (walletManagement, walletNames, named, plain) => {
+      await start(false, { ...allFeatures(true), walletManagement, walletNames });
+      const namedAnswer = await fetch(`${baseUrl}/v1/wallet/pair-probe`);
+      expect(namedAnswer.status).toBe(named);
+      if (named === 403) {
+        expect(await namedAnswer.json()).toMatchObject({ code: 'WalletFeatureDisabled' });
+      }
+      expect((await fetch(`${baseUrl}/v1/wallet/pair-probe/plain`)).status).toBe(plain);
+      expect(work).toHaveBeenCalledTimes((named === 200 ? 1 : 0) + (plain === 200 ? 1 : 0));
+    },
+  );
 
   it('fails closed on a route without RequireWalletFeature', async () => {
     await start(true);

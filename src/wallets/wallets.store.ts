@@ -20,6 +20,8 @@ export type WalletRow = {
   blockchain: string;
   descriptor: string | null;
   createdAt: Date;
+  /** The name of an `xpub` or `address` wallet (feature `walletNames`), else null. */
+  name: string | null;
 };
 
 /** A registered descriptor of the account (passkey wallet or imported seed) with the sync state of its addresses. */
@@ -97,7 +99,7 @@ export class WalletsStore {
   /** The account's rows of `account_wallet`, oldest first. */
   async wallets(walletAccountId: string): Promise<WalletRow[]> {
     return this.dataSource.query(
-      `SELECT "id", "kind", "blockchain", "descriptor", "created_at" AS "createdAt" FROM "account_wallet"
+      `SELECT "id", "kind", "blockchain", "descriptor", "created_at" AS "createdAt", "name" FROM "account_wallet"
        WHERE "wallet_account_id" = $1 ORDER BY "created_at", "id"`,
       [walletAccountId],
     );
@@ -205,15 +207,22 @@ export class WalletsStore {
   private async insertFixed(
     manager: EntityManager,
     walletAccountId: string,
-    wallet: { id?: string; kind: StoredWalletKind; blockchain: string; secretId?: string },
+    wallet: { id?: string; kind: StoredWalletKind; blockchain: string; secretId?: string; name?: string | null },
     addresses: readonly FixedAddress[],
     cap: number,
   ): Promise<string> {
     const list = addresses.map((entry) => entry.address);
     const [{ id }] = await manager.query(
-      `INSERT INTO "account_wallet" ("id", "wallet_account_id", "kind", "blockchain", "encrypted_secret_id")
-       VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5) RETURNING "id"`,
-      [wallet.id ?? null, walletAccountId, wallet.kind, wallet.blockchain, wallet.secretId ?? null],
+      `INSERT INTO "account_wallet" ("id", "wallet_account_id", "kind", "blockchain", "encrypted_secret_id", "name")
+       VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, $6) RETURNING "id"`,
+      [
+        wallet.id ?? null,
+        walletAccountId,
+        wallet.kind,
+        wallet.blockchain,
+        wallet.secretId ?? null,
+        wallet.name ?? null,
+      ],
     );
     const taken: unknown[] = await manager.query(
       `SELECT 1 FROM "account_wallet_address"
@@ -243,6 +252,7 @@ export class WalletsStore {
   /**
    * Adds an address wallet: its addresses, watched for the account like the given addresses of `POST account`, inside
    * one transaction under the account's advisory lock of its wallets, so parallel requests cannot pass `maxWallets`.
+   * `name` is its checked name (feature `walletNames`), null for none.
    */
   async createAddressWallet(
     walletAccountId: string,
@@ -250,13 +260,14 @@ export class WalletsStore {
     addresses: readonly FixedAddress[],
     maxWallets: number,
     cap: number,
+    name: string | null = null,
   ): Promise<string | WalletRefusal> {
     return this.run(async (manager) => {
       await lockWallets(manager, walletAccountId);
       if ((await this.countWatchWallets(manager, walletAccountId)) >= maxWallets) {
         return 'too-many';
       }
-      return this.insertFixed(manager, walletAccountId, { kind: 'address', blockchain }, addresses, cap);
+      return this.insertFixed(manager, walletAccountId, { kind: 'address', blockchain, name }, addresses, cap);
     });
   }
 
@@ -298,7 +309,8 @@ export class WalletsStore {
    * that wallet's id with `created` false and this method writes nothing, so a device can register its account again and check its
    * addresses. A key that is another wallet of this account already, on this blockchain (the passkey wallet, an imported
    * seed, or an `xpub` wallet with another descriptor), answers `registered-in-account`; another account's use of the
-   * key is neither checked nor told, so neither answer can name another account's wallet.
+   * key is neither checked nor told, so neither answer can name another account's wallet. `name` (feature
+   * `walletNames`, null for none) is stored only with a new wallet: the existing one keeps its name.
    */
   async createXpubWallet(
     walletAccountId: string,
@@ -307,6 +319,7 @@ export class WalletsStore {
     accountKey: string,
     maxWallets: number,
     cap: number,
+    name: string | null = null,
   ): Promise<{ id: string; created: boolean } | WalletRefusal> {
     return this.run(async (manager) => {
       // The lock of the account's descriptors of the blockchain first, as `ChainStore.registerDescriptor` takes it, so
@@ -340,9 +353,9 @@ export class WalletsStore {
         return 'too-many';
       }
       const [{ id }] = await manager.query(
-        `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain", "descriptor", "account_key")
-         VALUES ($1, 'xpub', $2, $3, $4) RETURNING "id"`,
-        [walletAccountId, blockchain, descriptor, accountKey],
+        `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain", "descriptor", "account_key", "name")
+         VALUES ($1, 'xpub', $2, $3, $4, $5) RETURNING "id"`,
+        [walletAccountId, blockchain, descriptor, accountKey, name],
       );
       const added = await topUpXpubWallet(manager, walletAccountId, id, cap);
       return added === 'too-many-addresses' ? added : { id, created: true };
@@ -356,6 +369,21 @@ export class WalletsStore {
       [id, walletAccountId],
     );
     return row?.kind;
+  }
+
+  /**
+   * Sets or clears (null) the name of a watch-only wallet of the account (`xpub` or `address`, feature `walletNames`).
+   * False when the account has no such wallet with that id: another account's wallet, a private-key wallet, and an
+   * unknown id change nothing.
+   */
+  async rename(walletAccountId: string, id: string, name: string | null): Promise<boolean> {
+    // TypeORM answers an UPDATE on Postgres as [rows, count].
+    const [, count]: [unknown[], number] = await this.dataSource.query(
+      `UPDATE "account_wallet" SET "name" = $3
+       WHERE "id" = $1 AND "wallet_account_id" = $2 AND "kind" IN ('xpub', 'address')`,
+      [id, walletAccountId, name],
+    );
+    return count > 0;
   }
 
   /**

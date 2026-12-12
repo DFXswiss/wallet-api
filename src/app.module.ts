@@ -30,6 +30,7 @@ import { ProxyModule } from './proxy/proxy.module';
 import { SessionReloadModule } from './session-reload/session-reload.module';
 import { SparkModule } from './spark/spark.module';
 import { WalletModule } from './wallet/wallet.module';
+import { WalletSettingsModule } from './wallet-settings/wallet-settings.module';
 import { WalletsModule } from './wallets/wallets.module';
 
 @Module({
@@ -79,6 +80,7 @@ import { WalletsModule } from './wallets/wallets.module';
     PortfolioModule,
     WalletsModule,
     SessionReloadModule,
+    WalletSettingsModule,
   ],
 })
 export class AppModule {}
