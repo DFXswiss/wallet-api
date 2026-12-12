@@ -27,6 +27,9 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `hardwareWallets`: the request field `bip32Derivation` of `POST /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32
 //   derivation for a hardware wallet (README.md, "Hardware wallets"); while off, `true` answers 403
 //   `WalletFeatureDisabled` before the service's other checks (BitcoinSendService.prepare).
+// - `lastPasskeyConfirmation`: `POST /v1/wallet/revoke/finish` refuses the last active passkey of an account without
+//   `confirmLast: true` (409 `LastCredential`, measure M-05). It has no route of its own: while it is off, the
+//   revocation behaves as without the feature.
 // - `passwordWallet`: the wallet seed of a passkey without PRF, stored as device-made ciphertext under a personal
 //   password (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password[/begin]`, `seedProtection` of
 //   `POST /v1/wallet/register/finish`, and `passphrase` key slots of imported seeds and private-key wallets; README.md,
@@ -60,6 +63,7 @@ export const WALLET_FEATURES = [
   'fiatBalances',
   'fiatValues',
   'hardwareWallets',
+  'lastPasskeyConfirmation',
   'passwordWallet',
   'portfolioHistory',
   'sessionReloadSecret',

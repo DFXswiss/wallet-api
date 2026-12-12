@@ -127,7 +127,7 @@ type Context = {
   submitBody: () => unknown;
   registerBody: () => Promise<unknown>;
   authenticateBody: () => Promise<unknown>;
-  revokeBody: () => Promise<unknown>;
+  revokeBody: (confirmLast: boolean) => Promise<unknown>;
   passwordChangeBody: () => Promise<unknown>;
   sparkSessionBody: () => Promise<unknown>;
   /** The body of combine (two PSBTs, each signed by one key) or submit (one PSBT with both signatures). */
@@ -200,12 +200,22 @@ function cases(context: Context): Case[] {
     },
     {
       route: 'POST /v1/wallet/revoke/finish',
+      label: 'revoke finish, last passkey without confirmation',
+      status: 409,
+      code: 'LastCredential',
+      method: 'POST',
+      path: '/v1/wallet/revoke/finish',
+      session: 'revoker',
+      json: () => context.revokeBody(false),
+    },
+    {
+      route: 'POST /v1/wallet/revoke/finish',
       label: 'revoke finish',
       status: 200,
       method: 'POST',
       path: '/v1/wallet/revoke/finish',
       session: 'revoker',
-      json: () => context.revokeBody(),
+      json: () => context.revokeBody(true),
     },
     {
       route: 'GET /v1/wallet/credentials',
@@ -1051,9 +1061,10 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       const begin = await post('/v1/wallet/authenticate/begin', {});
       return { challengeId: begin.challengeId, response: signer.authenticate(begin.challenge) };
     },
-    revokeBody: async () => {
+    // The revoker account holds one passkey only: it is revoked with `confirmLast: true`, without it the answer is 409.
+    revokeBody: async (confirmLast: boolean) => {
       const begin = await post('/v1/wallet/revoke/begin', {}, revokerToken);
-      return { challengeId: begin.challengeId, response: revoked.authenticate(begin.challenge) };
+      return { challengeId: begin.challengeId, response: revoked.authenticate(begin.challenge), confirmLast };
     },
     // A fresh step-up of the passkey of the account, and one new passphrase slot for a secret the account does not have.
     passwordChangeBody: async () => {

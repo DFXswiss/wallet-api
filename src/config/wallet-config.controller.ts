@@ -63,6 +63,12 @@ class WalletFeaturesDto {
   @ApiProperty({ description: 'BIP-32 derivation for a hardware wallet (bip32Derivation of prepare)', example: false })
   hardwareWallets: boolean;
 
+  @ApiProperty({
+    description: 'Revocation of the last active passkey needs confirmLast true (POST /v1/wallet/revoke/finish)',
+    example: false,
+  })
+  lastPasskeyConfirmation: boolean;
+
   @ApiProperty({ description: 'Wallet seed of a passkey without PRF under a personal password', example: false })
   passwordWallet: boolean;
 
