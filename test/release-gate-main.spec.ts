@@ -790,6 +790,11 @@ describeScript('release gate of main: the script', () => {
       'a recorder list with one malformed entry',
     ],
     [
+      'an empty entry invalidates the list',
+      [['    if [[ "${raw}" =~ (^|,)[[:space:]]*(,|$) ]]; then', '    if false; then']],
+      'a recorder list with an empty entry',
+    ],
+    [
       'an edited record taints its kind',
       [['($c.updated_at != $c.created_at)', 'false']],
       'the record comment was edited',

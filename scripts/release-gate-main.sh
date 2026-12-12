@@ -76,6 +76,10 @@ load_recorders() {
     list=$(jq -er 'if type == "array" and length > 0 and all(type == "string") then .[] else error("invalid") end' \
       <<< "${raw}" 2> /dev/null) || return 0
   else
+    # an empty entry anywhere (also a leading or trailing comma) is malformed; the split below would drop a last one
+    if [[ "${raw}" =~ (^|,)[[:space:]]*(,|$) ]]; then
+      return 0
+    fi
     list=$(tr ',' '\n' <<< "${raw}")
   fi
   while IFS= read -r entry; do
