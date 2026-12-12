@@ -62,8 +62,7 @@ bash scripts/release-image.sh publish <sha from build> # sign in, confirm, push
 The workflow also told the infrastructure about the new digest (`image-published`). Putting the digest into the PRD
 stack is the production rollout: it needs two SSH approvals from two different approver devices first, and no tool for
 these approvals exists yet (CONTRIBUTING.md, "Production rollout"). With both approvals, put the printed
-`dfxswiss/wallet-api:latest@sha256:<digest>` into the PRD stack (DFXServer/dfxcore,
-`infrastructure/dfxcoreprd/wallet-api/`) for both `wallet-api` and `wallet-sync`. The roles `wallet_api` and
+`dfxswiss/wallet-api:latest@sha256:<digest>` into the PRD stack of the infrastructure for both `wallet-api` and `wallet-sync`. The roles `wallet_api` and
 `wallet_sync` and their logins must exist on the PRD database before the first start of an image that contains the
 migration `SyncJobState` (`docs/sync-service.md`, "Database roles").
 

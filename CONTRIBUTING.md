@@ -761,13 +761,13 @@ The rule of this repository, as of every DFX repository:
 - Host names of the environments have the form `<env>-<service>.<zone>` (for example `stg-app.dfx.swiss`), never
   `<env>.<service>.<zone>`.
 
-Which branch deploys which environment (`.github/workflows/`):
+Which branch publishes the image of which environment (`.github/workflows/`):
 
-| Environment | Branch    | Workflow                                         | Image tag | Environment file |
-| ----------- | --------- | ------------------------------------------------ | --------- | ---------------- |
-| Develop     | `develop` | `wallet-api-dev.yml`, on every push to `develop` | `beta`    | `dev.ts`         |
-| Staging     | `staging` | `wallet-api-stg.yml`, on every push to `staging` | `stg`     | `stg.ts`         |
-| Production  | `main`    | `wallet-api-prd.yml`, on every push to `main`    | `latest`  | `prd.ts`         |
+| Environment | Branch    | Workflow                                                                                                                                  | Image tag | Environment file |
+| ----------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------- | --------- | ---------------- |
+| Develop     | `develop` | `wallet-api-dev.yml`, on every push to `develop`                                                                                          | `beta`    | `dev.ts`         |
+| Staging     | `staging` | `wallet-api-stg.yml`, on every push to `staging`                                                                                          | `stg`     | `stg.ts`         |
+| Production  | `main`    | `wallet-api-prd.yml`, on every push to `main`; publishes `latest` only; rollout after two device approvals (section "Production rollout") | `latest`  | `prd.ts`         |
 
 The workflows publish the image tags; which server runs a tag, and with which `ENVIRONMENT`, is set outside this
 repository, so the last column names the file meant for that environment. `test/release-workflows.spec.ts` (part of
@@ -948,5 +948,6 @@ no unrelated change.
 
 ### Open points
 
-Not settled by this workflow yet: the technical enforcement through GitHub permissions and CI checks, and the test
-procedure for switching a feature off.
+Not settled by this workflow yet: the technical enforcement through GitHub permissions and CI checks, the test
+procedure for switching a feature off, and the tool for the two SSH device approvals of a production rollout (section
+"Production rollout").
