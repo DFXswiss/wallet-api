@@ -317,7 +317,8 @@ Stage 3, release pull request `staging` -> `main`: before every merge, on exactl
 2. `Wallet API heavy suites`, started by hand on the head (`gh workflow run wallet-api-heavy.yml --ref staging`),
    succeeded with all three jobs;
 3. the `Full-stack E2E` of DFXswiss/app, started by hand with this repository at the head
-   (`gh workflow run full-stack-e2e.yml --repo DFXswiss/app -f branch=staging -f wallet_api=<head SHA>`), succeeded;
+   (`gh workflow run full-stack-e2e.yml --repo DFXswiss/app -f branch=staging -f wallet_api=<head SHA>`; started
+   with `--ref staging` or another long-lived branch of the app), succeeded;
 4. the release review, one review run of the diff from `main` to the head, is posted on the release pull request
    without the A38 review marker (so it is no Review 1 or Review 2 comment), names the head and reports no defect;
 5. the Cloudflare security review of the range from `main` to the head passed (procedure and pass criterion: the
@@ -333,14 +334,19 @@ for that head SHA, `failure` otherwise, also when a read fails. The judgement is
   each required job of it (by name) succeeded; for the heavy suites that run was started by hand
   (`workflow_dispatch`). A run of the heavy jobs inside another workflow (`workflow_call`) does not count: its runs and
   its concurrency group belong to the calling workflow, so the gate could not tell it from a partial run.
-- 3, 4 and 5: a release record in a comment on the pull request. One line per record:
+- 3: the app's run, read through the API: a successful run of `.github/workflows/full-stack-e2e.yml` in DFXswiss/app,
+  started by hand (`workflow_dispatch`) on `develop`, `staging` or `main` of that repository, created after the head
+  commit was made, whose job "Resolve heads" succeeded and logged
+  `Branch <branch>: app <sha>, API <sha>, wallet-api <head SHA>, front-api <sha>`. The gate reads that job log; a run
+  whose jobs or log it cannot read does not count, so an unreadable log fails the status. No record is needed for it.
+- 4 and 5: a release record in a comment on the pull request. One line per record:
 
   ```text
   <!-- A38-RELEASE-RECORD:v1 {"kind":"release-review","head":"<40-hex head SHA>","result":"pass"} -->
   ```
 
-  `kind` is `release-review`, `cloudflare-security-review` or `full-stack-e2e`; the last also names the run of
-  DFXswiss/app, `"run":<run id>`. `result` is `pass` or `fail`. A record counts only for the head it names, and only
+  `kind` is `release-review` or `cloudflare-security-review`. `result` is `pass` or `fail`. A record counts only for
+  the head it names, and only
   when its comment
   - is by a GitHub user (`user.type` `User`, no bot) whose login is listed in `.github/release-recorders.json`
     (`{"recorders": [...]}`) and whose permission on this repository is admin, maintain or write. The gate reads that
@@ -353,9 +359,7 @@ for that head SHA, `failure` otherwise, also when a read fails. The judgement is
     A correction is a new comment.
 
   Per kind the newest counting record of the head decides (by its comment's creation), so a later `fail` withdraws an
-  earlier `pass`. The release review and the security review put their record into their own comment. For
-  `full-stack-e2e` the gate also reads the app's run: it must be a completed, successful, hand-started run of
-  `.github/workflows/full-stack-e2e.yml` in DFXswiss/app that started after the head commit was made.
+  earlier `pass`. The release review and the security review put their record into their own comment.
 
 The gate starts nothing: no heavy suite, no light check, no re-run. It runs from the default branch on the completion
 of a run on `staging` (a heavy suite, the light checks, the signal "Release source branch"), on a comment of a user that
@@ -370,12 +374,14 @@ reads through the API, checks out only the default branch and runs no pull reque
 
 Limits:
 
-- The commit of the app's run: the app's `Full-stack E2E` shows which commit of this repository it ran only in its job
-  log and summary, which the API of a run does not return. The record's author vouches that the run used the head; the
-  gate checks everything else of the run.
+- The app's run: the gate reads the log of "Resolve heads" of DFXswiss/app with the token of this repository's GitHub
+  Actions. If GitHub refuses that token the log of another repository, no run counts and the status stays `failure`
+  (fail closed); a token that may read the app's Actions logs is then the fix. The log line is written by the app's
+  workflow, so a change of that line in the app (its text or order) also leaves the status `failure` until the gate
+  follows it.
 - The source of the status: it is posted with the token of GitHub Actions, as the two release statuses are, so the
-  limits of section "The two gates" below (a job of a pull request that posts a status of the same name) apply to it as
-  well: a job of a pull request that posts a status of the same name, as described for the two gates of pull requests
+  limits described for those two gates apply to it as well: a job of a pull request that posts a status of the same
+  name, as described for the two gates of pull requests
   into `staging` and `main` above, with the same fix (a dedicated GitHub App). Before the gate's first status on a new
   head the required status is missing, which blocks the merge. A manual start on another ref runs that ref's copy of
   the workflow, which a branch can change; the default branch's definition skips such a start, but a changed copy

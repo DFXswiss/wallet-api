@@ -1,7 +1,8 @@
 # Release gate of main (A38 stage 3, CONTRIBUTING.md "Test and review protocol"): posts the commit status
 # "Release gate (main)" on the head of every open pull request into main. It is `success` only when, on exactly that
-# head, the light checks and every heavy suite of this repository succeeded and the release review, the Cloudflare
-# security review and the full-stack E2E of the app are recorded as passed; otherwise `failure`. The judgement is
+# head, the light checks, every heavy suite of this repository and the app's full-stack E2E with wallet-api at that head
+# succeeded, and the release review and the Cloudflare security review are recorded as passed; otherwise `failure`.
+# The judgement is
 # scripts/release-gate-main.sh, which states the conditions, the record format and who may record
 # (.github/release-recorders.json on the default branch).
 # It starts nothing: no heavy suite, no light check, no re-run. A person starts the heavy suites by hand on the head

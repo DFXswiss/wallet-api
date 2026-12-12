@@ -108,7 +108,8 @@ describe('release gate of main: the workflow', () => {
     expect(scriptArray('HEAVY_JOBS')).toEqual(jobNames('wallet-api-heavy.yml'));
     expect(scriptArray('LIGHT_JOBS')).toEqual(jobNames('wallet-api-ci.yml'));
     expect(scriptArray('LIGHT_JOBS')).toEqual(REQUIRED_CHECK_NAMES);
-    expect(scriptArray('KINDS')).toEqual(['release-review', 'cloudflare-security-review', 'full-stack-e2e']);
+    expect(scriptArray('KINDS')).toEqual(['release-review', 'cloudflare-security-review']);
+    expect(script).toContain("E2E_WORKFLOW='full-stack-e2e.yml'");
     expect(script).toContain("CONTEXT='Release gate (main)'");
     expect(script).toContain(`MARKER='${RELEASE_RECORD_MARKER}'`);
   });
@@ -210,7 +211,9 @@ const fakeGh = [
   '  repos/DFXswiss/wallet-api) answer repo.json ;;',
   // the recorder list as it is on one ref (raw contents)
   '  repos/*/contents/.github/release-recorders.json\\?ref=*) answer "recorders-${path##*ref=}.raw" ;;',
-  '  repos/DFXswiss/app/actions/runs/*) answer "app-run-${path##*/}.json" ;;',
+  // the app's full-stack E2E runs, and the raw log of a job
+  '  repos/DFXswiss/app/actions/workflows/full-stack-e2e.yml/runs*) answer app-runs.json ;;',
+  '  repos/DFXswiss/app/actions/jobs/*/logs) id="${path%/logs}"; answer "log-${id##*/}.txt" ;;',
   '  repos/*/pulls*) answer pulls.json ;;',
   '  repos/*/actions/workflows/wallet-api-ci.yml/runs*) answer light-runs.json ;;',
   '  repos/*/actions/workflows/wallet-api-heavy.yml/runs*) answer heavy-runs.json ;;',
@@ -250,12 +253,34 @@ interface Fixture {
   jobs: Record<number, Mapping[] | null>;
   comments: Comment[] | null;
   permissions: Record<string, string>;
-  appRuns: Record<number, Mapping>;
+  // the app's full-stack E2E runs (the list answer; null: unreadable) and the raw job logs by job id
+  appRuns: Mapping[] | null;
+  logs: Record<number, string>;
   commitDate: string | null;
   current: Mapping[];
 }
 
 const okJobs = (names: string[]) => names.map((name) => ({ name, conclusion: 'success' }));
+const SHA_APP = 'c'.repeat(40);
+const SHA_API = 'd'.repeat(40);
+const SHA_FRONT = 'e'.repeat(40);
+/**
+ * A log of "Resolve heads" as GitHub returns it: a timestamp on every line, CRLF line ends, and the step's script with
+ * its unexpanded echo line before the line it prints.
+ */
+function resolveLog(walletApi: string, printed = true): string {
+  return [
+    '2026-12-12T11:30:01.0000000Z ##[group]Run set -euo pipefail',
+    '2026-12-12T11:30:01.0000001Z \u001b[36;1mecho "Branch ${BRANCH}: app ${app}, API ${api}, wallet-api ${wallet_api}, front-api ${front_api}"\u001b[0m',
+    ...(printed
+      ? [
+          `2026-12-12T11:30:05.1234567Z Branch staging: app ${SHA_APP}, API ${SHA_API}, wallet-api ${walletApi}, front-api ${SHA_FRONT}`,
+        ]
+      : []),
+    '2026-12-12T11:30:05.2000000Z ##[endgroup]',
+    '',
+  ].join('\r\n');
+}
 const LIGHT = ['Format', 'Lint', 'Build', 'Test'];
 const HEAVY = ['Architecture', 'Sync tests', 'Spark tests'];
 
@@ -271,32 +296,37 @@ function base(): Fixture {
     pulls: [{ number: 125, head: { sha: HEAD } }],
     lightRuns: [{ id: 11, event: 'pull_request', created_at: '2026-12-12T11:00:00Z' }],
     heavyRuns: [{ id: 21, event: 'workflow_dispatch', created_at: '2026-12-12T11:10:00Z' }],
-    jobs: { 11: okJobs(LIGHT), 21: okJobs(HEAVY) },
+    jobs: {
+      11: okJobs(LIGHT),
+      21: okJobs(HEAVY),
+      31: [
+        { id: 77, name: 'Resolve heads', conclusion: 'success' },
+        { id: 78, name: 'Full-stack E2E', conclusion: 'success' },
+      ],
+    },
     comments: [
       {
         id: 501,
         login: 'releaser',
-        body: [
-          'EN:',
-          'Release records.',
-          rec('release-review'),
-          rec('cloudflare-security-review'),
-          rec('full-stack-e2e', 'pass', { run: 31 }),
-        ].join('\n'),
+        body: ['EN:', 'Release records.', rec('release-review'), rec('cloudflare-security-review')].join('\n'),
         updated_at: '2026-12-12T12:00:00Z',
       },
     ],
     permissions: { releaser: 'write', reader: 'read', 'github-actions[bot]': 'write', unlisted: 'admin' },
-    appRuns: {
-      31: {
+    appRuns: [
+      {
+        id: 31,
         repository: { full_name: 'DFXswiss/app' },
+        head_repository: { full_name: 'DFXswiss/app' },
+        head_branch: 'staging',
         path: '.github/workflows/full-stack-e2e.yml',
         event: 'workflow_dispatch',
         status: 'completed',
         conclusion: 'success',
-        run_started_at: '2026-12-12T11:30:00Z',
+        created_at: '2026-12-12T11:30:00Z',
       },
-    },
+    ],
+    logs: { 77: resolveLog(HEAD) },
     commitDate: '2026-12-12T10:00:00Z',
     current: [],
   };
@@ -336,7 +366,8 @@ function runGate(
     for (const [login, permission] of Object.entries(f.permissions)) {
       write(`permission-${login}.json`, { permission, role_name: permission });
     }
-    for (const [id, answer] of Object.entries(f.appRuns)) write(`app-run-${id}.json`, answer);
+    if (f.appRuns) write('app-runs.json', { workflow_runs: f.appRuns });
+    for (const [id, text] of Object.entries(f.logs)) writeFileSync(join(dir, `log-${id}.txt`), text);
     if (f.commitDate) write('commit.json', { commit: { committer: { date: f.commitDate } } });
     write('status.json', { statuses: f.current });
     writeFileSync(join(dir, 'script.sh'), body);
@@ -412,9 +443,6 @@ const NEGATIVE: Record<string, Fixture> = {
   'no cloudflare-security-review record': edit(
     (f) => (f.comments![0].body = f.comments![0].body.replace(rec('cloudflare-security-review'), '')),
   ),
-  'no full-stack-e2e record': edit(
-    (f) => (f.comments![0].body = f.comments![0].body.replace(rec('full-stack-e2e', 'pass', { run: 31 }), '')),
-  ),
   'a record says fail': edit(
     (f) => (f.comments![0].body = f.comments![0].body.replace(rec('release-review'), rec('release-review', 'fail'))),
   ),
@@ -444,19 +472,20 @@ const NEGATIVE: Record<string, Fixture> = {
   'the records come from an unlisted admin': edit((f) => (f.comments![0].login = 'unlisted')),
   'the record comment was edited': edit((f) => (f.comments![0].edited = '2026-12-12T12:30:00Z')),
   'the record comment was posted through an app': edit((f) => (f.comments![0].app = { slug: 'some-app' })),
-  'the e2e record names no run': edit(
-    (f) =>
-      (f.comments![0].body = f.comments![0].body.replace(
-        rec('full-stack-e2e', 'pass', { run: 31 }),
-        rec('full-stack-e2e', 'pass', { run: 'latest' }),
-      )),
-  ),
-  'the app run is unknown': edit((f) => (f.appRuns = {})),
-  'the app run failed': edit((f) => (f.appRuns[31].conclusion = 'failure')),
-  'the app run is another workflow': edit((f) => (f.appRuns[31].path = '.github/workflows/visual.yml')),
-  'the app run was not started by hand': edit((f) => (f.appRuns[31].event = 'push')),
-  'the app run belongs to another repository': edit((f) => (f.appRuns[31].repository = { full_name: 'someone/app' })),
-  'the app run started before the head commit': edit((f) => (f.appRuns[31].run_started_at = '2026-12-12T09:00:00Z')),
+  'no app run after the head commit': edit((f) => (f.appRuns = [])),
+  'app runs unreadable': edit((f) => (f.appRuns = null)),
+  'the app run logged another wallet-api commit': edit((f) => (f.logs[77] = resolveLog(OTHER))),
+  // only the step's script names wallet-api, with ${wallet_api} unexpanded
+  'the log holds only the unexpanded script line': edit((f) => (f.logs[77] = resolveLog(HEAD, false))),
+  'the Resolve heads log is unreadable': edit((f) => (f.logs = {})),
+  'the app jobs are unreadable': edit((f) => (f.jobs[31] = null)),
+  'Resolve heads failed': edit((f) => (f.jobs[31]![0] = { id: 77, name: 'Resolve heads', conclusion: 'failure' })),
+  'the app run failed': edit((f) => (f.appRuns![0].conclusion = 'failure')),
+  'the app run was not started by hand': edit((f) => (f.appRuns![0].event = 'push')),
+  'the app run is another workflow': edit((f) => (f.appRuns![0].path = '.github/workflows/visual.yml')),
+  'the app run came from a fork': edit((f) => (f.appRuns![0].head_repository = { full_name: 'someone/app' })),
+  'the app run is of a feature branch': edit((f) => (f.appRuns![0].head_branch = 'feature/x')),
+  'the app run was created before the head commit': edit((f) => (f.appRuns![0].created_at = '2026-12-12T09:00:00Z')),
   'the head commit date is unreadable': edit((f) => (f.commitDate = null)),
 };
 
@@ -526,7 +555,7 @@ describeScript('release gate of main: the script', () => {
 
   it('posts nothing when there is no pull request into main, and nothing unchanged', () => {
     expect(runGate(edit((f) => (f.pulls = []))).posted).toEqual([]);
-    const description = `Light checks, heavy suites and the three release records pass on ${HEAD.slice(0, 12)}.`;
+    const description = `Light checks, heavy suites, full-stack E2E and both release records pass on ${HEAD.slice(0, 12)}.`;
     expect(runGate(edit((f) => (f.current = [{ context: CONTEXT, state: 'success', description }]))).posted).toEqual(
       [],
     );
@@ -558,7 +587,7 @@ describeScript('release gate of main: the script', () => {
     ['each job by name', [['length > 0 and all(.conclusion == "success")', 'true']], 'a heavy job is missing'],
     [
       'the release records',
-      [['for kind in "${KINDS[@]}"; do', 'met=$((met + 3)); for kind in; do']],
+      [['for kind in "${KINDS[@]}"; do', 'met=$((met + 2)); for kind in; do']],
       'no release-review record',
     ],
     ['the writer of a record', [['      writer "${login}" || continue\n', '']], 'the records come from a reader'],
@@ -598,15 +627,46 @@ describeScript('release gate of main: the script', () => {
       [['select(type == "object" and .head == $head)', 'select(type == "object")']],
       'the records name another head',
     ],
+    ['the full-stack E2E', [['  e2e_green "$2"\n', '  met=$((met + 1))\n']], 'no app run after the head commit'],
     [
-      'the e2e run',
-      [['if [ "${kind}" = "full-stack-e2e" ] && ! e2e_run_ok "${run}" "${sha}"; then', 'if false; then']],
-      'the app run failed',
+      'the head in the log',
+      [['wallet-api ${sha}, front-api', 'wallet-api [0-9a-f]{40}, front-api']],
+      'the app run logged another wallet-api commit',
     ],
     [
       'the e2e run after the head commit',
-      [[' and ((.run_started_at // .created_at // "") | fromdateiso8601) >= ($made | fromdateiso8601)', '']],
-      'the app run started before the head commit',
+      [['      | select((.created_at | fromdateiso8601) >= ($made | fromdateiso8601))]', '      ]']],
+      'the app run was created before the head commit',
+    ],
+    [
+      'the e2e run from the app repository',
+      [['      | select(.repository.full_name == $repo and .head_repository.full_name == $repo)\n', '']],
+      'the app run came from a fork',
+    ],
+    [
+      'the e2e run from a long-lived branch',
+      [['      | select(.head_branch == "develop" or .head_branch == "staging" or .head_branch == "main")\n', '']],
+      'the app run is of a feature branch',
+    ],
+    [
+      'the e2e run succeeded and was started by hand',
+      [
+        [
+          'select(.event == "workflow_dispatch" and .status == "completed" and .conclusion == "success")',
+          'select(true)',
+        ],
+      ],
+      'the app run failed',
+    ],
+    [
+      'the e2e workflow file',
+      [['      | select(((.path // "") | split("@")[0]) == $path)\n', '']],
+      'the app run is another workflow',
+    ],
+    [
+      'Resolve heads succeeded',
+      [['select(.name == "Resolve heads" and .conclusion == "success")', 'select(.name == "Resolve heads")']],
+      'Resolve heads failed',
     ],
     [
       'the count of met conditions',

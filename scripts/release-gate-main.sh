@@ -7,15 +7,17 @@
 #    jobs Format, Lint, Build and Test, each with the conclusion `success`;
 # 2. heavy suites: the newest such run of wallet-api-heavy.yml at the head was started by hand (`workflow_dispatch`)
 #    and has the jobs Architecture, Sync tests and Spark tests, each `success`;
-# 3. a release-review record with the result `pass`;
-# 4. a cloudflare-security-review record with the result `pass`;
-# 5. a full-stack-e2e record with the result `pass` whose `run` is a successful, completed, hand-started run of
-#    .github/workflows/full-stack-e2e.yml in DFXswiss/app that started after the head commit was made.
+# 3. the full-stack E2E: a successful run of .github/workflows/full-stack-e2e.yml in DFXswiss/app, started by hand
+#    (`workflow_dispatch`) on a branch of that repository (develop, staging or main), created after the head commit was
+#    made, whose job "Resolve heads" succeeded and logged that it ran wallet-api at exactly this head
+#    ("Branch <branch>: app <sha>, API <sha>, wallet-api <head>, front-api <sha>"); the log is read through the API, and
+#    a run whose jobs or log cannot be read does not count;
+# 4. a release-review record with the result `pass`;
+# 5. a cloudflare-security-review record with the result `pass`.
 #
 # A record is one line in a comment on the pull request:
 #   <!-- A38-RELEASE-RECORD:v1 {"kind":"release-review","head":"<40-hex sha>","result":"pass"} -->
-# kind is release-review, cloudflare-security-review or full-stack-e2e (with "run":<run id of DFXswiss/app>), result
-# pass or fail. A record counts only when its comment
+# kind is release-review or cloudflare-security-review, result pass or fail. A record counts only when its comment
 # - is by a GitHub user (`user.type` User, no bot) whose login is listed in .github/release-recorders.json
 #   ({"recorders":[...]}, read through the API from the DEFAULT branch, never from the pull request) and whose
 #   permission on this repository is admin, maintain or write; a missing, invalid or empty list lets no record count;
@@ -39,8 +41,9 @@ LIGHT_WORKFLOW='wallet-api-ci.yml'
 LIGHT_JOBS=('Format' 'Lint' 'Build' 'Test')
 HEAVY_WORKFLOW='wallet-api-heavy.yml'
 HEAVY_JOBS=('Architecture' 'Sync tests' 'Spark tests')
-E2E_PATH='.github/workflows/full-stack-e2e.yml'
-KINDS=('release-review' 'cloudflare-security-review' 'full-stack-e2e')
+E2E_WORKFLOW='full-stack-e2e.yml'
+E2E_PATH=".github/workflows/${E2E_WORKFLOW}"
+KINDS=('release-review' 'cloudflare-security-review')
 CONDITIONS=5
 MARKER='<!-- A38-RELEASE-RECORD:v1 '
 RECORDERS_FILE='.github/release-recorders.json'
@@ -144,36 +147,44 @@ writer() {
   case "${permission_of[${login}]}" in admin | maintain | write) return 0 ;; *) return 1 ;; esac
 }
 
-# e2e_run_ok <run id> <sha>: whether the run of the app is a successful, hand-started full-stack E2E run that started
-# after the head commit was made.
-e2e_run_ok() {
-  local run="$1" sha="$2" answer made
-  if ! [[ "${run}" =~ ^[1-9][0-9]{0,19}$ ]]; then
-    reason "full-stack-e2e record: run is no run id"
-    return 1
+# e2e_green <sha>: the full-stack E2E condition. The candidates are the successful hand-started runs of the app's
+# workflow from a long-lived branch of the app repository, created after the head commit was made, newest first; one
+# whose job "Resolve heads" succeeded and logged wallet-api at exactly this head meets it.
+e2e_green() {
+  local sha="$1" made runs run job log
+  if ! made=$(gh api "repos/${REPO}/commits/${sha}" | jq -er '.commit.committer.date | select(test("^[0-9T:Z-]+$"))'); then
+    reason "full-stack E2E: the date of the head commit could not be read"
+    return 0
   fi
-  if ! answer=$(gh api "repos/${APP_REPO}/actions/runs/${run}"); then
-    reason "full-stack-e2e record: run ${run} of ${APP_REPO} could not be read"
-    return 1
+  if ! runs=$(gh api "repos/${APP_REPO}/actions/workflows/${E2E_WORKFLOW}/runs?event=workflow_dispatch&status=success&created=%3E%3D${made}&per_page=30" |
+    jq -r --arg repo "${APP_REPO}" --arg path "${E2E_PATH}" --arg made "${made}" '[.workflow_runs[]?
+      | select(.event == "workflow_dispatch" and .status == "completed" and .conclusion == "success")
+      | select(((.path // "") | split("@")[0]) == $path)
+      | select(.repository.full_name == $repo and .head_repository.full_name == $repo)
+      | select(.head_branch == "develop" or .head_branch == "staging" or .head_branch == "main")
+      | select((.created_at | fromdateiso8601) >= ($made | fromdateiso8601))]
+      | sort_by(.created_at, .id) | reverse | .[].id'); then
+    reason "full-stack E2E: the runs of ${APP_REPO} could not be read"
+    return 0
   fi
-  if ! made=$(gh api "repos/${REPO}/commits/${sha}" | jq -er '.commit.committer.date'); then
-    reason "full-stack-e2e record: the date of the head commit could not be read"
-    return 1
-  fi
-  if ! jq -e --arg repo "${APP_REPO}" --arg path "${E2E_PATH}" --arg made "${made}" '
-      .repository.full_name == $repo and ((.path // "") | split("@")[0]) == $path
-      and .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success"
-      and ((.run_started_at // .created_at // "") | fromdateiso8601) >= ($made | fromdateiso8601)' \
-    <<< "${answer}" > /dev/null; then
-    reason "full-stack-e2e record: run ${run} is no successful hand-started Full-stack E2E run of ${APP_REPO} after the head commit"
-    return 1
-  fi
-  return 0
+  while read -r run; do
+    [[ "${run}" =~ ^[0-9]+$ ]] || continue
+    job=$(gh api --paginate "repos/${APP_REPO}/actions/runs/${run}/jobs?filter=latest&per_page=100" < /dev/null |
+      jq -rs '[.[].jobs[]? | select(.name == "Resolve heads" and .conclusion == "success") | .id] | first // ""') || job=""
+    [[ "${job}" =~ ^[0-9]+$ ]] || continue
+    log=$(gh api "repos/${APP_REPO}/actions/jobs/${job}/logs" < /dev/null | tr -d '\r') || continue
+    if grep -Eq "Branch (develop|staging|main): app [0-9a-f]{40}, API [0-9a-f]{40}, wallet-api ${sha}, front-api [0-9a-f]{40}\$" <<< "${log}"; then
+      echo "full-stack E2E: run ${run} of ${APP_REPO} ran wallet-api at ${sha}"
+      met=$((met + 1))
+      return 0
+    fi
+  done <<< "${runs}"
+  reason "full-stack E2E: no successful hand-started run of ${APP_REPO} after the head commit logged wallet-api ${sha}"
 }
 
-# records <number> <sha>: the three record conditions.
+# records <number> <sha>: the two record conditions.
 records() {
-  local number="$1" sha="$2" pages lines kind _created id login rkind result run
+  local number="$1" sha="$2" pages lines kind _created id login rkind result
   if [ -z "${recorders}" ]; then
     reason "${recorders_problem}"
     return 0
@@ -182,7 +193,7 @@ records() {
     reason "records: the comments of #${number} could not be read"
     return 0
   fi
-  # One line per record of this head, newest first: created, id, login, kind, result, run. Only comments of a user,
+  # One line per record of this head, newest first: created, id, login, kind, result. Only comments of a user,
   # not posted through an app and never edited.
   if ! lines=$(jq -rs --arg head "${sha}" --arg sep "${sep}" --arg marker "${MARKER}" '[.[][]?
       | select(.user.type == "User")
@@ -192,32 +203,29 @@ records() {
       | ($c.body // "") | [scan($marker + "(\\{[^\\n]*?\\}) -->")[0]][]
       | (try fromjson catch null) | select(type == "object" and .head == $head)
       | {created: $c.created_at, id: $c.id, login: $c.user.login,
-         kind: (.kind | tostring), result: (.result | tostring), run: ((.run // "") | tostring)}]
+         kind: (.kind | tostring), result: (.result | tostring)}]
       | sort_by(.created, .id) | reverse | .[]
-      | [.created, (.id | tostring), .login, .kind, .result, .run] | join($sep)' <<< "${pages}"); then
+      | [.created, (.id | tostring), .login, .kind, .result] | join($sep)' <<< "${pages}"); then
     reason "records: the comments of #${number} could not be parsed"
     return 0
   fi
   for kind in "${KINDS[@]}"; do
     local decided=""
-    while IFS="${sep}" read -r _created id login rkind result run; do
+    while IFS="${sep}" read -r _created id login rkind result; do
       [ -n "${id:-}" ] || continue
       [ "${rkind}" = "${kind}" ] || continue
       recorder "${login}" || continue
       writer "${login}" || continue
-      decided="${result}${sep}${run}${sep}${id}"
+      decided="${result}${sep}${id}"
       break
     done <<< "${lines}"
     if [ -z "${decided}" ]; then
       reason "no ${kind} record of a listed recorder with write access for this head"
       continue
     fi
-    IFS="${sep}" read -r result run id <<< "${decided}"
+    IFS="${sep}" read -r result id <<< "${decided}"
     if [ "${result}" != "pass" ]; then
       reason "the newest ${kind} record (comment ${id}) says ${result}"
-      continue
-    fi
-    if [ "${kind}" = "full-stack-e2e" ] && ! e2e_run_ok "${run}" "${sha}"; then
       continue
     fi
     met=$((met + 1))
@@ -230,6 +238,7 @@ judge() {
   met=0
   workflow_green "light checks" "${LIGHT_WORKFLOW}" "$2" no "${LIGHT_JOBS[@]}"
   workflow_green "heavy suites" "${HEAVY_WORKFLOW}" "$2" yes "${HEAVY_JOBS[@]}"
+  e2e_green "$2"
   records "$1" "$2"
 }
 
@@ -267,7 +276,7 @@ while IFS="${sep}" read -r number sha; do
   if [ -z "${state_of[${sha}]:-}" ]; then
     shas+=("${sha}")
     state_of[${sha}]=success
-    note_of[${sha}]="Light checks, heavy suites and the three release records pass on ${sha:0:12}."
+    note_of[${sha}]="Light checks, heavy suites, full-stack E2E and both release records pass on ${sha:0:12}."
   fi
   if [ "${#reasons[@]}" -gt 0 ] || [ "${met}" -ne "${CONDITIONS}" ]; then
     state_of[${sha}]=failure
