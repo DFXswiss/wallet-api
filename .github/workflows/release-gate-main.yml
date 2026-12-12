@@ -85,6 +85,7 @@ jobs:
           RELEASE_RECORDERS: ${{ vars.A38_RELEASE_RECORDERS }}
           # the verdict run: the event and its pull request (empty for every other trigger)
           EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
           PR_BASE_REF: ${{ github.event.pull_request.base.ref }}

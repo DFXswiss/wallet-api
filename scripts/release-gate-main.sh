@@ -3,15 +3,18 @@
 # every open pull request into main and posts the commit status "Release gate (main)" on it. The status is `success`
 # only when, for exactly that head SHA, all five conditions hold; otherwise it is `failure` (fail closed):
 #
-# 1. light checks: the newest completed run of wallet-api-ci.yml at the head that was not cancelled or skipped has the
-#    jobs Format, Lint, Build and Test, each with the conclusion `success`;
-# 2. heavy suites: the newest such run of wallet-api-heavy.yml at the head was started by hand (`workflow_dispatch`)
-#    and has the jobs Architecture, Sync tests and Spark tests, each `success`;
+# 1. light checks: the newest completed `push` or `workflow_dispatch` run of wallet-api-ci.yml of this repository at the
+#    head that was not cancelled or skipped has the jobs Format, Lint, Build and Test, each with the conclusion
+#    `success`;
+# 2. heavy suites: the same for wallet-api-heavy.yml, but only runs started by hand (`workflow_dispatch`) count, with
+#    the jobs Architecture, Sync tests and Spark tests. A pull_request run at the same head SHA runs the workflow file
+#    of its merge commit (the base's) and never counts for either, also when it is newer;
 # 3. the full-stack E2E: a successful run of .github/workflows/full-stack-e2e.yml in DFXswiss/app, started by hand
 #    (`workflow_dispatch`) on a branch of that repository (develop, staging or main), created after the head commit was
-#    made, whose job "Resolve heads" succeeded and logged that it ran wallet-api at exactly this head
-#    ("Branch <branch>: app <sha>, API <sha>, wallet-api <head>, front-api <sha>"); the log is read through the API, and
-#    a run whose jobs or log cannot be read does not count;
+#    made, whose job "Resolve heads" succeeded and tested the release stack: its log says
+#    "Branch staging: app <sha>, API <sha>, wallet-api <head>, front-api <sha>", and the step's inputs in that log are
+#    BRANCH staging, no override of app, API (BACKEND) and front-api (so each ran the head of its staging), and
+#    WALLET_API empty or exactly this head; anything else, and a run whose jobs or log cannot be read, does not count;
 # 4. a release-review record with the result `pass`;
 # 5. a cloudflare-security-review record with the result `pass`.
 #
@@ -22,12 +25,17 @@
 # repository is admin, maintain or write. RELEASE_RECORDERS comes from the Actions repository variable
 # A38_RELEASE_RECORDERS, which only an admin can change (no file of any branch counts): a JSON array of logins or a
 # comma-separated list; unset, empty or malformed (one entry that is no login is enough) lets no record count.
-# If any record comment of a kind that names this head by a listed recorder was edited (`updated_at` differs from
-# `created_at`) or posted through a GitHub App (`performed_via_github_app` set), that kind does not pass: "edited
-# record - post a new record comment". A correction is a new comment, and the edited one is deleted. Such a comment of
-# anyone else never counts and blocks nothing, so a stranger cannot block a release.
-# Otherwise, for each kind the newest counting record of that head (by its comment's creation) decides, so a later
-# `fail` withdraws an earlier `pass`, and a record for another head never counts.
+# Per kind, each listed recorder's newest entry counts (by comment id, which rises with time). An entry is a clean
+# record of that head (`pass` or `fail`, in a comment never edited and not posted through an app), or a tainted comment
+# of that recorder, which is "blocked" for both kinds whatever it says now: edited (`updated_at` differs from
+# `created_at`), posted through a GitHub App (`performed_via_github_app` set), or holding a record marker that is not
+# an exact record ("malformed"). The API shows only the new text of an edited comment, so an edited `fail` must not
+# vanish. The kind passes only when no recorder's newest entry is a `fail` or blocked and at least one is a `pass`.
+# A recorder lifts their own fail or block with a newer clean record ("edited record - post a new record comment",
+# "malformed record - post a new record comment"); another recorder's `pass` never overrides them. The records of a
+# tainted comment never count, a stranger's entries count for nothing (a stranger cannot block a release), and a record
+# for another head never counts. A permission lookup that fails otherwise than with exactly HTTP 404 decides nothing:
+# that kind fails, and no older record counts in its place.
 #
 # In the verdict run (EVENT_NAME pull_request, the release pull request staging -> main with PR_HEAD_SHA, PR_HEAD_REF,
 # PR_BASE_REF and PR_HEAD_REPO) the script also exits 1 unless stage 3 holds for that head, so the job carries the
@@ -98,16 +106,21 @@ recorder() {
   [ -n "${recorders}" ] && grep -Fxq -- "${1,,}" <<< "${recorders}"
 }
 
-# workflow_green <label> <workflow file> <sha> <manual: yes|no> <job names...>: one condition.
+# workflow_green <label> <workflow file> <sha> <events> <job names...>: one condition. Only runs of one of the events
+# (space-separated) whose head repository is this repository count: a pull_request run at the same head SHA runs the
+# workflow file of its merge commit (the base's), and a run of a fork is no run of this repository, so neither ever
+# counts, also not when it is newer.
 workflow_green() {
-  local label="$1" file="$2" sha="$3" manual="$4"
+  local label="$1" file="$2" sha="$3" events="$4"
   shift 4
   local pages newest id conclusion event jobs name ok
   if ! pages=$(gh api --paginate "repos/${REPO}/actions/workflows/${file}/runs?head_sha=${sha}&per_page=100"); then
     reason "${label}: the runs of ${file} could not be read"
     return 0
   fi
-  if ! newest=$(jq -rs --arg sep "${sep}" '[.[].workflow_runs[]?
+  if ! newest=$(jq -rs --arg sep "${sep}" --arg events "${events}" --arg repo "${REPO}" '[.[].workflow_runs[]?
+      | select(((.event // "") as $e | $events | split(" ") | index($e)) != null)
+      | select(.head_repository.full_name == $repo)
       | select(.status == "completed" and .conclusion != "cancelled" and .conclusion != "skipped")]
       | sort_by(.created_at, .id) | last
       | if . == null then "" else [(.id | tostring), (.conclusion // ""), (.event // "")] | join($sep) end' \
@@ -116,14 +129,10 @@ workflow_green() {
     return 0
   fi
   if [ -z "${newest}" ]; then
-    reason "${label}: no completed run of ${file} at this head"
+    reason "${label}: no completed ${events// / or } run of ${file} of ${REPO} at this head"
     return 0
   fi
   IFS="${sep}" read -r id conclusion event <<< "${newest}"
-  if [ "${manual}" = "yes" ] && [ "${event}" != "workflow_dispatch" ]; then
-    reason "${label}: the newest run ${id} of ${file} was not started by hand (event ${event})"
-    return 0
-  fi
   if [ "${conclusion}" != "success" ]; then
     reason "${label}: the newest run ${id} of ${file} ended ${conclusion}"
     return 0
@@ -144,23 +153,45 @@ workflow_green() {
   if [ "${ok}" = "yes" ]; then met=$((met + 1)); fi
 }
 
-# writer <login>: whether the login has admin, maintain or write on this repository (cached; a failed lookup: no).
+# writer <login>: 0 when the login has admin, maintain or write on this repository, 1 when it has less or is no
+# collaborator (GitHub answers exactly HTTP 404), 2 when the lookup failed otherwise (cached). Only gh's exact
+# "(HTTP 404)" counts as not found, never a 404 somewhere in an error body.
 writer() {
-  local login="$1" answer
+  local login="$1" answer errors
   if [ -z "${permission_of[${login}]+set}" ]; then
-    if answer=$(gh api "repos/${REPO}/collaborators/${login}/permission" 2> /dev/null < /dev/null) &&
-      answer=$(jq -r '.permission // ""' <<< "${answer}"); then
+    errors=$(mktemp)
+    if answer=$(gh api "repos/${REPO}/collaborators/${login}/permission" 2> "${errors}" < /dev/null) &&
+      answer=$(jq -er '.permission | select(type == "string")' <<< "${answer}" 2> /dev/null); then
       permission_of[${login}]="${answer}"
-    else
+    elif grep -Fq '(HTTP 404)' "${errors}"; then
       permission_of[${login}]=""
+    else
+      permission_of[${login}]="lookup failed"
     fi
+    rm -f "${errors}"
   fi
-  case "${permission_of[${login}]}" in admin | maintain | write) return 0 ;; *) return 1 ;; esac
+  case "${permission_of[${login}]}" in
+    admin | maintain | write) return 0 ;;
+    "lookup failed") return 2 ;;
+    *) return 1 ;;
+  esac
 }
 
 # e2e_green <sha>: the full-stack E2E condition. The candidates are the successful hand-started runs of the app's
 # workflow from a long-lived branch of the app repository, created after the head commit was made, newest first; one
 # whose job "Resolve heads" succeeded and logged wallet-api at exactly this head meets it.
+release_inputs() {
+  local log="$1" sha="$2" inputs
+  # GitHub writes a step's env into the job log ("  BRANCH: staging", one per line after the timestamp); the inputs of
+  # "Resolve the four commits" are BRANCH, APP, WALLET_API, FRONT_API and BACKEND. Each must appear exactly once.
+  inputs=$(sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //' <<< "${log}" |
+    grep -E '^[[:space:]]+(BRANCH|APP|WALLET_API|FRONT_API|BACKEND):' |
+    sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | sort) || return 1
+  # no override but wallet_api, which is empty (the head of staging) or exactly this head
+  [ "${inputs}" = "$(printf '%s\n' 'APP:' 'BACKEND:' 'BRANCH: staging' 'FRONT_API:' 'WALLET_API:' | sort)" ] ||
+    [ "${inputs}" = "$(printf '%s\n' 'APP:' 'BACKEND:' 'BRANCH: staging' 'FRONT_API:' "WALLET_API: ${sha}" | sort)" ]
+}
+
 e2e_green() {
   local sha="$1" made runs run job log
   if ! made=$(gh api "repos/${REPO}/commits/${sha}" | jq -er '.commit.committer.date | select(test("^[0-9T:Z-]+$"))'); then
@@ -184,18 +215,20 @@ e2e_green() {
       jq -rs '[.[].jobs[]? | select(.name == "Resolve heads" and .conclusion == "success") | .id] | first // ""') || job=""
     [[ "${job}" =~ ^[0-9]+$ ]] || continue
     log=$(gh api "repos/${APP_REPO}/actions/jobs/${job}/logs" < /dev/null | tr -d '\r') || continue
-    if grep -Eq "Branch (develop|staging|main): app [0-9a-f]{40}, API [0-9a-f]{40}, wallet-api ${sha}, front-api [0-9a-f]{40}\$" <<< "${log}"; then
+    # the release stack: branch staging, wallet-api at exactly this head, the other three at the head of their staging
+    if grep -Eq "Branch staging: app [0-9a-f]{40}, API [0-9a-f]{40}, wallet-api ${sha}, front-api [0-9a-f]{40}\$" <<< "${log}" &&
+      release_inputs "${log}" "${sha}"; then
       echo "full-stack E2E: run ${run} of ${APP_REPO} ran wallet-api at ${sha}"
       met=$((met + 1))
       return 0
     fi
   done <<< "${runs}"
-  reason "full-stack E2E: no successful hand-started run of ${APP_REPO} after the head commit logged wallet-api ${sha}"
+  reason "full-stack E2E: no successful hand-started run of ${APP_REPO} after the head commit tested the release stack (staging, wallet-api ${sha})"
 }
 
 # records <number> <sha>: the two record conditions.
 records() {
-  local number="$1" sha="$2" pages lines kind _created id login rtype rkind result tainted
+  local number="$1" sha="$2" pages lines tainted kind id login rtype rkind result why rc lookup_failed
   if [ -z "${recorders}" ]; then
     reason "${recorders_problem}"
     return 0
@@ -204,51 +237,105 @@ records() {
     reason "records: the comments of #${number} could not be read"
     return 0
   fi
-  # One line per record of this head in any comment, newest first: created, id, login, user type, kind, result, and
-  # whether the comment was edited or posted through an app ("tainted").
-  if ! lines=$(jq -rs --arg head "${sha}" --arg sep "${sep}" --arg marker "${MARKER}" '[.[][]?
-      | . as $c
-      | ($c.body // "") | [scan($marker + "(\\{[^\\n]*?\\}) -->")[0]][]
-      | (try fromjson catch null) | select(type == "object" and .head == $head)
-      | {created: ($c.created_at // ""), id: $c.id, login: ($c.user.login // ""), type: ($c.user.type // ""),
-         kind: (.kind | tostring), result: (.result | tostring),
-         tainted: (($c.created_at == null) or ($c.updated_at != $c.created_at) or ($c.performed_via_github_app != null))}]
-      | sort_by(.created, .id) | reverse | .[]
-      | [.created, (.id | tostring), .login, .type, .kind, .result, (.tainted | tostring)] | join($sep)' \
-    <<< "${pages}"); then
+  # Every marker occurrence must be an exact record: the text after each marker (up to the next marker) starts with one
+  # JSON object on the same line, then " -->", and that object has the strings kind, head and result. A comment with
+  # one occurrence that is not ("malformed", also next to valid records) counts no record at all. The tag
+  # A38-RELEASE-RECORD:v1 outside the exact marker form (without "<!-- " or the space after it) is malformed as well.
+  local defs='def segments: (.body // "") | split($marker) | .[1:][];
+    def record: (capture("^(?<j>\\{[^\\n]*?\\}) -->") | .j | try fromjson catch null)
+      | select(type == "object" and (.kind | type) == "string" and (.head | type) == "string" and (.result | type) == "string");
+    def exact: [record] | length == 1;
+    def recs: [segments | record];
+    def tags: (.body // "") | [indices($marker | ltrimstr("<!-- ") | rtrimstr(" "))[]] | length;
+    def malformed: any(segments; exact | not) or (tags != ([segments] | length));'
+  # The tainted comments, whatever they say: edited (updated_at differs from created_at), posted through a GitHub App,
+  # or holding a record marker that does not parse. The API shows only the new text of an edited comment, so editing a
+  # newer `fail` out (marker removed or broken) must not let an older `pass` count: one line per such comment, id,
+  # login and why.
+  if ! tainted=$(jq -rs --arg sep "${sep}" --arg marker "${MARKER}" "${defs}"' .[][]?
+      | select((.created_at == null) or (.updated_at != .created_at) or (.performed_via_github_app != null) or malformed)
+      | [(.id | tostring), (.user.login // ""),
+         (if (.created_at == null) or (.updated_at != .created_at) or (.performed_via_github_app != null)
+          then "edited" else "malformed" end)] | join($sep)' <<< "${pages}"); then
     reason "records: the comments of #${number} could not be parsed"
     return 0
   fi
+  # The records of this head in the clean comments (never edited, not posted through an app, no marker that does not
+  # parse), newest first by comment id (GitHub's comment ids rise with time): id, login, user type, kind, result. A
+  # tainted comment's records never count.
+  if ! lines=$(jq -rs --arg head "${sha}" --arg sep "${sep}" --arg marker "${MARKER}" "${defs}"' [.[][]?
+      | select(.created_at != null and .updated_at == .created_at and .performed_via_github_app == null)
+      | select(malformed | not)
+      | . as $c | recs[] | select(.head == $head)
+      | {id: $c.id, login: ($c.user.login // ""), type: ($c.user.type // ""), kind: .kind, result: .result}]
+      | sort_by(.id) | reverse | .[]
+      | [(.id | tostring), .login, .type, .kind, .result] | join($sep)' <<< "${pages}"); then
+    reason "records: the comments of #${number} could not be parsed"
+    return 0
+  fi
+  # The entries, newest first by comment id: every clean record of this head, and every tainted comment as an entry
+  # "blocked" for both kinds (kind "*"), whatever it says now.
+  local blocked_entries="" entries
+  while IFS="${sep}" read -r id login why; do
+    [[ "${id:-}" =~ ^[0-9]+$ ]] || continue
+    blocked_entries+="${id}${sep}${login}${sep}User${sep}*${sep}blocked:${why}"$'\n'
+  done <<< "${tainted}"
+  entries=$(printf '%s\n%s' "${lines}" "${blocked_entries}" | grep -v '^$' | sort -t "${sep}" -k1,1nr || true)
+  # Per kind: each listed recorder's newest entry counts, a clean record (pass or fail) or a tainted comment of that
+  # recorder (blocked, for both kinds). The kind passes only when no recorder's newest entry is a fail or blocked and at
+  # least one is a pass. A recorder lifts their own block or fail with a newer clean record; another recorder's pass
+  # never overrides them. A stranger's entries never count, so a stranger cannot block a release.
   for kind in "${KINDS[@]}"; do
-    local decided="" tainted_id=""
-    while IFS="${sep}" read -r _created id login rtype rkind result tainted; do
-      [ -n "${id:-}" ] || continue
-      # only a listed recorder's comment taints: a stranger on a public repository cannot block a release this way
-      if [ "${rkind}" = "${kind}" ] && [ "${tainted}" != "false" ] && recorder "${login}"; then tainted_id="${id}"; fi
-    done <<< "${lines}"
-    if [ -n "${tainted_id}" ]; then
-      reason "${kind}: edited record - post a new record comment (comment ${tainted_id} was edited or posted through an app)"
-      continue
-    fi
-    while IFS="${sep}" read -r _created id login rtype rkind result tainted; do
-      [ -n "${id:-}" ] || continue
-      [ "${rkind}" = "${kind}" ] || continue
-      [ "${rtype}" = "User" ] || continue
+    local -A newest_of=()
+    local key rresult rid fail_note="" blocked_note="" any_pass=""
+    lookup_failed=""
+    while IFS="${sep}" read -r id login rtype rkind result; do
+      [[ "${id:-}" =~ ^[0-9]+$ ]] || continue
+      [ "${rkind}" = "${kind}" ] || [ "${rkind}" = "*" ] || continue
       recorder "${login}" || continue
-      writer "${login}" || continue
-      decided="${result}${sep}${id}"
-      break
-    done <<< "${lines}"
-    if [ -z "${decided}" ]; then
-      reason "no ${kind} record of a listed recorder with write access for this head"
+      # only each recorder's newest entry (the entries come newest first)
+      [ -z "${newest_of[${login,,}]+set}" ] || continue
+      if [ "${rkind}" = "*" ]; then
+        newest_of[${login,,}]="${result}${sep}${id}"
+        continue
+      fi
+      [ "${rtype}" = "User" ] || continue
+      rc=0
+      writer "${login}" || rc=$?
+      # a failed lookup decides nothing and lets no older record count
+      if [ "${rc}" -eq 2 ]; then
+        lookup_failed="${login}"
+        break
+      fi
+      [ "${rc}" -eq 0 ] || continue
+      newest_of[${login,,}]="${result}${sep}${id}"
+    done <<< "${entries}"
+    if [ -n "${lookup_failed}" ]; then
+      reason "${kind}: the permission lookup of ${lookup_failed} failed (not an HTTP 404), so no record counts"
       continue
     fi
-    IFS="${sep}" read -r result id <<< "${decided}"
-    if [ "${result}" != "pass" ]; then
-      reason "the newest ${kind} record (comment ${id}) says ${result}"
+    for key in "${!newest_of[@]}"; do
+      IFS="${sep}" read -r rresult rid <<< "${newest_of[${key}]}"
+      case "${rresult}" in
+        pass) any_pass="${rid}" ;;
+        blocked:malformed) blocked_note="${kind}: malformed record - post a new record comment (comment ${rid} of ${key} holds a record marker that does not parse)" ;;
+        blocked:*) blocked_note="${kind}: edited record - post a new record comment (comment ${rid} of ${key} was edited or posted through an app)" ;;
+        *) fail_note="the newest ${kind} record of ${key} (comment ${rid}) says ${rresult}" ;;
+      esac
+    done
+    if [ -n "${fail_note}" ]; then
+      reason "${fail_note}"
       continue
     fi
-    met=$((met + 1))
+    if [ -n "${blocked_note}" ]; then
+      reason "${blocked_note}"
+      continue
+    fi
+    if [ -n "${any_pass}" ]; then
+      met=$((met + 1))
+      continue
+    fi
+    reason "no ${kind} record of a listed recorder with write access for this head"
   done
 }
 
@@ -256,8 +343,10 @@ records() {
 judge() {
   reasons=()
   met=0
-  workflow_green "light checks" "${LIGHT_WORKFLOW}" "$2" no "${LIGHT_JOBS[@]}"
-  workflow_green "heavy suites" "${HEAVY_WORKFLOW}" "$2" yes "${HEAVY_JOBS[@]}"
+  # the light checks run on the push to staging (the head of the release pull request) and by dispatch; the heavy
+  # suites only by hand
+  workflow_green "light checks" "${LIGHT_WORKFLOW}" "$2" "push workflow_dispatch" "${LIGHT_JOBS[@]}"
+  workflow_green "heavy suites" "${HEAVY_WORKFLOW}" "$2" "workflow_dispatch" "${HEAVY_JOBS[@]}"
   e2e_green "$2"
   records "$1" "$2"
 }
@@ -280,7 +369,7 @@ post() {
 load_recorders
 prs=$(gh api --paginate "repos/${REPO}/pulls?state=open&base=main&per_page=100" |
   jq -rs --arg sep "${sep}" '.[][]? | [(.number | tostring), .head.sha] | join($sep)')
-declare -A state_of note_of
+declare -A state_of note_of head_of
 shas=()
 while IFS="${sep}" read -r number sha; do
   [ -n "${number}" ] || continue
@@ -290,6 +379,7 @@ while IFS="${sep}" read -r number sha; do
   fi
   # </dev/null: the loop reads the pull requests from stdin
   judge "${number}" "${sha}" < /dev/null
+  head_of[${number}]="${sha}"
   echo "::group::#${number} at ${sha}: ${met} of ${CONDITIONS} conditions met"
   printf '%s\n' "${reasons[@]}"
   echo "::endgroup::"
@@ -321,6 +411,12 @@ if [ "${EVENT_NAME:-}" = "pull_request" ]; then
   fi
   if ! [[ "${PR_HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || [ -z "${state_of[${PR_HEAD_SHA}]:-}" ]; then
     echo "::error::The head ${PR_HEAD_SHA:-?} of this pull request is not an open pull request into main; no verdict."
+    exit 1
+  fi
+  # the head judged for this pull request must be the head of the event (github.event.pull_request.head.sha); a push
+  # after the event gets its own run
+  if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || [ "${head_of[${PR_NUMBER}]:-}" != "${PR_HEAD_SHA}" ]; then
+    echo "::error::The judged head of #${PR_NUMBER:-?} (${head_of[${PR_NUMBER:-0}]:-none}) is not the event's head ${PR_HEAD_SHA}."
     exit 1
   fi
   if [ "${state_of[${PR_HEAD_SHA}]}" != "success" ]; then

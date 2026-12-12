@@ -331,14 +331,19 @@ A new head needs all of it again (the security review only for the added commits
 for that head SHA, `failure` otherwise, also when a read fails. The judgement is `scripts/release-gate-main.sh`:
 
 - 1 and 2: the newest completed run of the workflow at the head SHA that was not cancelled or skipped succeeded, and
-  each required job of it (by name) succeeded; for the heavy suites that run was started by hand
-  (`workflow_dispatch`). A run of the heavy jobs inside another workflow (`workflow_call`) does not count: its runs and
-  its concurrency group belong to the calling workflow, so the gate could not tell it from a partial run.
+  each required job of it (by name) succeeded. Only runs of this repository (`head_repository`) count, for the light
+  checks only `push` (the push to `staging`) and `workflow_dispatch` runs, for the heavy suites only runs started by
+  hand (`workflow_dispatch`). A `pull_request` run at the same head SHA runs the workflow file of its merge commit (the
+  base's) and never counts, also when it is newer and green. A run of the heavy jobs inside another workflow
+  (`workflow_call`) does not count: its runs and its concurrency group belong to the calling workflow, so the gate
+  could not tell it from a partial run.
 - 3: the app's run, read through the API: a successful run of `.github/workflows/full-stack-e2e.yml` in DFXswiss/app,
   started by hand (`workflow_dispatch`) on `develop`, `staging` or `main` of that repository, created after the head
-  commit was made, whose job "Resolve heads" succeeded and logged
-  `Branch <branch>: app <sha>, API <sha>, wallet-api <head SHA>, front-api <sha>`. The gate reads that job log; a run
-  whose jobs or log it cannot read does not count, so an unreadable log fails the status. No record is needed for it.
+  commit was made, whose job "Resolve heads" succeeded and tested the release stack: it logged
+  `Branch staging: app <sha>, API <sha>, wallet-api <head SHA>, front-api <sha>`, and the step's inputs in that log are
+  `BRANCH: staging`, no override of app, API (`BACKEND`) and front-api (each ran the head of its `staging`), and
+  `WALLET_API` empty or exactly the head SHA. Anything else does not count. The gate reads that job log; a run whose
+  jobs or log it cannot read does not count, so an unreadable log fails the status. No record is needed for it.
 - 4 and 5: a release record in a comment on the pull request. One line per record:
 
   ```text
@@ -354,13 +359,24 @@ for that head SHA, `failure` otherwise, also when a read fails. The judgement is
   by pull requests of agents. The agent accounts of the platform are users with write access, so write access alone is
   not enough.
 
-  If any record comment of a kind that names the head by a listed recorder was edited or posted through a GitHub App
-  (`performed_via_github_app` set), that kind does not pass: "edited record - post a new record comment". Delete the
-  edited comment and post the record again in a new one. Such a comment of anyone not listed never counts and blocks
-  nothing, so a stranger cannot block a release by posting and editing a record.
+  Per kind, each listed recorder's newest entry counts (by comment id, which rises with time). An entry is either a
+  clean record of the head (`pass` or `fail`, in a comment never edited and not posted through an app), or a tainted
+  comment of that recorder, which counts as blocked for both kinds whatever it says now: a comment that was edited,
+  posted through a GitHub App (`performed_via_github_app` set), or holds a record marker that is not an exact record
+  (every marker occurrence must be one exact record; "malformed"). The API shows only the new text of an edited
+  comment, so an edited `fail` must not vanish. The kind passes only when no recorder's newest entry is a `fail` or
+  blocked, and at least one is a `pass`. A recorder lifts their own `fail` or block with a newer clean record ("edited
+  record - post a new record comment", "malformed record - post a new record comment"); another recorder's `pass`
+  never overrides it. The records of a tainted comment never count, and the comments of anyone not listed count for
+  nothing, so a stranger cannot block a release. A permission lookup of a recorder that fails otherwise than with
+  exactly HTTP 404 (gh's `(HTTP 404)`, never a 404 elsewhere in an error) decides nothing: that kind fails, and no
+  older record counts in its place. The release review and the security review put their record into their own
+  comment.
 
-  Otherwise per kind the newest counting record of the head decides (by its comment's creation), so a later `fail`
-  withdraws an earlier `pass`. The release review and the security review put their record into their own comment.
+  Residuals: a token that may write issues (for example a workflow's `GITHUB_TOKEN` with `issues: write`, or a person
+  with triage, maintain or admin) can delete a recorder's `fail` comment; the deletion leaves no trace in the comments,
+  so any `pass` counts again. Deleted comments are visible only in the audit log. An edit within the same second as
+  the comment's creation is invisible (`updated_at` equals `created_at`).
 
 The gate starts nothing: no heavy suite, no light check, no re-run. It runs on the release pull request's own
 `pull_request` events into `main` (the verdict run, below; its checkout is the default branch too, never the pull
@@ -388,7 +404,8 @@ Limits:
   posts a status `Release gate (main)` with the source GitHub Actions, the same source as the gate's; requiring the
   status with the expected source "GitHub Actions" does not tell them apart. So the verdict lives in a job, not only in
   the status: on the release pull request's own `pull_request` events into `main` (opened, synchronize, reopened; head
-  `staging` of this repository, any author) the gate's job fails unless stage 3 holds for the head. Release pull
+  `staging` of this repository, any author) the gate's job fails unless stage 3 holds for the head, and unless the head
+  it judged for that pull request is the event's head (`github.event.pull_request.head.sha`). Release pull
   requests are exempt from the Review 1 hold (section "CI start rule", point 5), so this run is allowed before any
   review; no other pull request gets it. The ruleset "Require workflows to pass" of `main`, pinned to
   `.github/workflows/release-gate-main.yml` of the default branch, is a required admin setting: GitHub then runs that

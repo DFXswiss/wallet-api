@@ -108,6 +108,7 @@ describe('release gate of main: the workflow', () => {
       'PR_HEAD_REF',
       'PR_HEAD_REPO',
       'PR_HEAD_SHA',
+      'PR_NUMBER',
       'RELEASE_RECORDERS',
       'REPO',
       'RUN_URL',
@@ -282,13 +283,18 @@ const fakeGh = [
   '  repos/*/commits/*/status*) answer status.json ;;',
   '  repos/*/commits/*) answer commit.json ;;',
   '  repos/*/issues/*/comments*) answer comments.json ;;',
-  '  repos/*/collaborators/*/permission) login="${path#*/collaborators/}"; answer "permission-${login%/permission}.json" ;;',
+  // the permission of a login; an error file: that error on stderr and exit 1; no file: gh's exact 404
+  '  repos/*/collaborators/*/permission) login="${path#*/collaborators/}"; login="${login%/permission}"',
+  '    if [ -f "${STUB_DIR}/permission-error-${login}.txt" ]; then cat "${STUB_DIR}/permission-error-${login}.txt" >&2; exit 1; fi',
+  '    answer "permission-${login}.json" ;;',
   '  *) echo "unexpected api $*" >&2; exit 2 ;;',
   'esac',
 ].join('\n');
 
 interface Run {
   id: number;
+  // the run's head repository (default: this repository)
+  headRepo?: string;
   conclusion?: string;
   status?: string;
   event?: string;
@@ -316,6 +322,8 @@ interface Fixture {
   jobs: Record<number, Mapping[] | null>;
   comments: Comment[] | null;
   permissions: Record<string, string>;
+  // a failed permission lookup per login: gh's stderr
+  permissionErrors: Record<string, string>;
   // the app's full-stack E2E runs (the list answer; null: unreadable) and the raw job logs by job id
   appRuns: Mapping[] | null;
   logs: Record<number, string>;
@@ -327,20 +335,36 @@ const okJobs = (names: string[]) => names.map((name) => ({ name, conclusion: 'su
 const SHA_APP = 'c'.repeat(40);
 const SHA_API = 'd'.repeat(40);
 const SHA_FRONT = 'e'.repeat(40);
+// The inputs of the step "Resolve the four commits" of the release stack: branch staging, no override.
+const RELEASE_INPUTS: Record<string, string> = { BRANCH: 'staging', APP: '', WALLET_API: '', FRONT_API: '', BACKEND: '' };
 /**
- * A log of "Resolve heads" as GitHub returns it: a timestamp on every line, CRLF line ends, and the step's script with
- * its unexpanded echo line before the line it prints.
+ * A log of "Resolve heads" as GitHub returns it: a timestamp on every line, CRLF line ends, the step's script with its
+ * unexpanded echo line, the step's env (an empty value keeps its trailing space; the secret is masked), and the line it
+ * prints. `branch` is the branch of that line; `inputs` replaces the env (null: none).
  */
-function resolveLog(walletApi: string, printed = true): string {
+function resolveLog(
+  walletApi: string,
+  printed = true,
+  { branch = 'staging', inputs = RELEASE_INPUTS }: { branch?: string; inputs?: Record<string, string> | null } = {},
+): string {
   return [
     '2026-12-12T11:30:01.0000000Z ##[group]Run set -euo pipefail',
     '2026-12-12T11:30:01.0000001Z \u001b[36;1mecho "Branch ${BRANCH}: app ${app}, API ${api}, wallet-api ${wallet_api}, front-api ${front_api}"\u001b[0m',
+    '2026-12-12T11:30:01.0000002Z shell: /usr/bin/bash -e {0}',
+    ...(inputs === null
+      ? []
+      : [
+          '2026-12-12T11:30:01.0000003Z env:',
+          ...Object.entries(inputs).map(([key, value]) => `2026-12-12T11:30:01.0000004Z   ${key}: ${value}`),
+          '2026-12-12T11:30:01.0000005Z   KEY: ***',
+          '2026-12-12T11:30:01.0000006Z   GH_TOKEN: ***',
+        ]),
+    '2026-12-12T11:30:01.0000007Z ##[endgroup]',
     ...(printed
       ? [
-          `2026-12-12T11:30:05.1234567Z Branch staging: app ${SHA_APP}, API ${SHA_API}, wallet-api ${walletApi}, front-api ${SHA_FRONT}`,
+          `2026-12-12T11:30:05.1234567Z Branch ${branch}: app ${SHA_APP}, API ${SHA_API}, wallet-api ${walletApi}, front-api ${SHA_FRONT}`,
         ]
       : []),
-    '2026-12-12T11:30:05.2000000Z ##[endgroup]',
     '',
   ].join('\r\n');
 }
@@ -354,10 +378,11 @@ function rec(kind: string, result = 'pass', extra: Mapping = {}, head = HEAD): s
 function base(): Fixture {
   return {
     // logins compare without letter case; the comma form with spaces
-    recorders: ' Releaser , reader',
+    recorders: ' Releaser , reader, second',
     recorderFile: null,
     pulls: [{ number: 125, head: { sha: HEAD } }],
-    lightRuns: [{ id: 11, event: 'pull_request', created_at: '2026-12-12T11:00:00Z' }],
+    // the push run of staging, whose head is the release pull request's head
+    lightRuns: [{ id: 11, event: 'push', created_at: '2026-12-12T11:00:00Z' }],
     heavyRuns: [{ id: 21, event: 'workflow_dispatch', created_at: '2026-12-12T11:10:00Z' }],
     jobs: {
       11: okJobs(LIGHT),
@@ -375,7 +400,14 @@ function base(): Fixture {
         updated_at: '2026-12-12T12:00:00Z',
       },
     ],
-    permissions: { releaser: 'write', reader: 'read', 'github-actions[bot]': 'write', unlisted: 'admin' },
+    permissions: {
+      releaser: 'write',
+      second: 'write',
+      reader: 'read',
+      'github-actions[bot]': 'write',
+      unlisted: 'admin',
+    },
+    permissionErrors: {},
     appRuns: [
       {
         id: 31,
@@ -407,7 +439,12 @@ function runGate(
     chmodSync(join(dir, 'gh'), 0o755);
     write('pulls.json', f.pulls);
     const runs = (list: Run[]) => ({
-      workflow_runs: list.map((r) => ({ status: 'completed', conclusion: 'success', ...r })),
+      workflow_runs: list.map(({ headRepo, ...r }) => ({
+        status: 'completed',
+        conclusion: 'success',
+        head_repository: { full_name: headRepo ?? REPO },
+        ...r,
+      })),
     });
     if (f.lightRuns) write('light-runs.json', runs(f.lightRuns));
     if (f.heavyRuns) write('heavy-runs.json', runs(f.heavyRuns));
@@ -429,6 +466,9 @@ function runGate(
     if (f.recorderFile !== null) writeFileSync(join(dir, 'recorder-file.raw'), f.recorderFile);
     for (const [login, permission] of Object.entries(f.permissions)) {
       write(`permission-${login}.json`, { permission, role_name: permission });
+    }
+    for (const [login, error] of Object.entries(f.permissionErrors)) {
+      writeFileSync(join(dir, `permission-error-${login}.txt`), error);
     }
     if (f.appRuns) write('app-runs.json', { workflow_runs: f.appRuns });
     for (const [id, text] of Object.entries(f.logs)) writeFileSync(join(dir, `log-${id}.txt`), text);
@@ -501,6 +541,14 @@ const NEGATIVE: Record<string, Fixture> = {
     f.jobs[22] = okJobs(HEAVY);
   }),
   'the heavy run was not started by hand': edit((f) => (f.heavyRuns![0].event = 'workflow_call')),
+  // a pull_request run at the same head SHA runs its base's workflow file: never counts, also when it is newer and green
+  'a newer green pull_request heavy run does not replace a failed manual run': edit((f) => {
+    f.heavyRuns![0].conclusion = 'failure';
+    f.heavyRuns!.push({ id: 22, event: 'pull_request', created_at: '2026-12-12T11:20:00Z' });
+    f.jobs[22] = okJobs(HEAVY);
+  }),
+  'only a pull_request light run at the head': edit((f) => (f.lightRuns![0].event = 'pull_request')),
+  'the heavy run comes from a fork': edit((f) => (f.heavyRuns![0].headRepo = 'someone/wallet-api')),
   'a heavy job is missing': edit((f) => (f.jobs[21] = okJobs(['Architecture', 'Sync tests']))),
   'a heavy job failed': edit((f) => (f.jobs[21]![2] = { name: 'Spark tests', conclusion: 'failure' })),
   'no release-review record': edit(
@@ -552,12 +600,156 @@ const NEGATIVE: Record<string, Fixture> = {
       edited: '2026-12-12T11:05:00Z',
     }),
   ),
+  // a newer fail of the recorder, later edited so its marker is gone: the API shows only the new text, the older pass
+  // must not count
+  // a newer fail of a listed recorder whose permission lookup fails with HTTP 500 (its body names a 404): that kind
+  // fails, and the older pass does not count in its place
+  'a failed permission lookup of a newer recorder lets no older pass count': edit((f) => {
+    f.recorders = ' Releaser , reader, flaky';
+    f.permissionErrors = { flaky: 'gh: upstream answered "404 page not found" (HTTP 500)\n' };
+    f.comments!.push({ id: 530, login: 'flaky', body: rec('release-review', 'fail'), updated_at: '2026-12-12T13:00:00Z' });
+  }),
+  // a newer comment of the recorder whose record does not parse (a broken fail): it blocks, the older pass does not count
+  'a newer malformed record of the recorder blocks the older pass': edit((f) =>
+    f.comments!.push({
+      id: 540,
+      login: 'releaser',
+      body: `${RELEASE_RECORD_MARKER}{"kind":"release-review","head":"${HEAD}","result":"fail" -->`,
+      updated_at: '2026-12-12T13:00:00Z',
+    }),
+  ),
+  // per recorder, the newest clean record: an older clean fail of one recorder stays, an unrelated edited comment of a
+  // recorder blocks, and a newer pass of another recorder (newer than that block) does not override the fail
+  'an older clean fail, an unrelated edited recorder comment and a newer pass of another recorder': edit((f) => {
+    f.comments = [
+      {
+        id: 501,
+        login: 'second',
+        body: [rec('release-review', 'fail'), rec('cloudflare-security-review')].join('\n'),
+        updated_at: '2026-12-12T12:00:00Z',
+      },
+      { id: 505, login: 'reader', body: 'looks fine', updated_at: '2026-12-12T12:10:00Z', edited: '2026-12-12T12:11:00Z' },
+      {
+        id: 510,
+        login: 'releaser',
+        body: [rec('release-review'), rec('cloudflare-security-review')].join('\n'),
+        updated_at: '2026-12-12T12:20:00Z',
+      },
+    ];
+  }),
+  // A fail, B pass, then A edits their own fail: A's newest entry is blocked, so B's pass does not pass the kind
+  'A fail, B pass, A edits own fail': edit((f) => {
+    f.comments = [
+      {
+        id: 501,
+        login: 'second',
+        body: [rec('release-review', 'fail'), rec('cloudflare-security-review')].join('\n'),
+        updated_at: '2026-12-12T12:00:00Z',
+        edited: '2026-12-12T12:30:00Z',
+      },
+      {
+        id: 510,
+        login: 'releaser',
+        body: [rec('release-review'), rec('cloudflare-security-review')].join('\n'),
+        updated_at: '2026-12-12T12:20:00Z',
+      },
+    ];
+  }),
+  // A fail, then a pass of B: B's pass never overrides A's fail
+  'A fail then B pass': edit((f) => {
+    f.comments = [
+      {
+        id: 501,
+        login: 'second',
+        body: [rec('release-review', 'fail'), rec('cloudflare-security-review')].join('\n'),
+        updated_at: '2026-12-12T12:00:00Z',
+      },
+      {
+        id: 510,
+        login: 'releaser',
+        body: [rec('release-review'), rec('cloudflare-security-review')].join('\n'),
+        updated_at: '2026-12-12T12:20:00Z',
+      },
+    ];
+  }),
+  // every marker occurrence must be an exact record: a marker the parser does not match at all, next to valid records
+  // in the same comment, makes the whole comment malformed (its valid passes do not count, and it blocks)
+  'a broken marker next to valid records makes the comment malformed': edit((f) => {
+    f.comments = [
+      {
+        id: 560,
+        login: 'releaser',
+        body: [rec('release-review'), `${RELEASE_RECORD_MARKER}{ -->`, rec('cloudflare-security-review')].join('\n'),
+        updated_at: '2026-12-12T12:00:00Z',
+      },
+    ];
+  }),
+  // the tag outside the exact marker form (no "<!-- ") next to valid records: malformed as well
+  'a bare record tag next to valid records makes the comment malformed': edit((f) => {
+    f.comments = [
+      {
+        id: 561,
+        login: 'releaser',
+        body: [
+          rec('release-review'),
+          rec('cloudflare-security-review'),
+          `A38-RELEASE-RECORD:v1 {"kind":"release-review","head":"${HEAD}","result":"fail"}`,
+        ].join('\n'),
+        updated_at: '2026-12-12T12:00:00Z',
+      },
+    ];
+  }),
+  'a newer fail edited out blocks the older pass': edit((f) =>
+    f.comments!.push({
+      id: 502,
+      login: 'releaser',
+      body: 'withdrawn',
+      updated_at: '2026-12-12T13:00:00Z',
+      edited: '2026-12-12T13:05:00Z',
+    }),
+  ),
+  'an edited comment of a recorder without a record blocks both kinds': edit((f) =>
+    f.comments!.push({
+      id: 510,
+      login: 'reader',
+      body: 'looks fine',
+      updated_at: '2026-12-12T13:00:00Z',
+      edited: '2026-12-12T13:01:00Z',
+    }),
+  ),
+  // a new clean record clears the block only for its own kind
+  'a new clean record of one kind clears only that kind': edit((f) => {
+    f.comments![0].edited = '2026-12-12T12:30:00Z';
+    f.comments!.push({ id: 520, login: 'releaser', body: rec('release-review'), updated_at: '2026-12-12T13:00:00Z' });
+  }),
   'no app run after the head commit': edit((f) => (f.appRuns = [])),
   'app runs unreadable': edit((f) => (f.appRuns = null)),
   'the app run logged another wallet-api commit': edit((f) => (f.logs[77] = resolveLog(OTHER))),
   // only the step's script names wallet-api, with ${wallet_api} unexpanded
   'the log holds only the unexpanded script line': edit((f) => (f.logs[77] = resolveLog(HEAD, false))),
   'the Resolve heads log is unreadable': edit((f) => (f.logs = {})),
+  // the release stack: branch staging, wallet-api at the head, the other three at the head of their staging
+  'the E2E line names branch develop': edit((f) => (f.logs[77] = resolveLog(HEAD, true, { branch: 'develop' }))),
+  'the E2E inputs name branch develop': edit(
+    (f) => (f.logs[77] = resolveLog(HEAD, true, { inputs: { ...RELEASE_INPUTS, BRANCH: 'develop' } })),
+  ),
+  'the E2E overrode the app': edit(
+    (f) => (f.logs[77] = resolveLog(HEAD, true, { inputs: { ...RELEASE_INPUTS, APP: '1900' } })),
+  ),
+  'the E2E overrode the API': edit(
+    (f) => (f.logs[77] = resolveLog(HEAD, true, { inputs: { ...RELEASE_INPUTS, BACKEND: 'feature/x' } })),
+  ),
+  'the E2E overrode front-api': edit(
+    (f) => (f.logs[77] = resolveLog(HEAD, true, { inputs: { ...RELEASE_INPUTS, FRONT_API: '70' } })),
+  ),
+  'the E2E pinned wallet-api to a branch': edit(
+    (f) => (f.logs[77] = resolveLog(HEAD, true, { inputs: { ...RELEASE_INPUTS, WALLET_API: 'staging' } })),
+  ),
+  'the E2E log holds no inputs': edit((f) => (f.logs[77] = resolveLog(HEAD, true, { inputs: null }))),
+  'the E2E log holds an input twice': edit(
+    (f) =>
+      (f.logs[77] = `${resolveLog(HEAD)}2026-12-12T11:30:06.0000000Z   FRONT_API: 70\r\n`),
+  ),
   'the app jobs are unreadable': edit((f) => (f.jobs[31] = null)),
   'Resolve heads failed': edit((f) => (f.jobs[31]![0] = { id: 77, name: 'Resolve heads', conclusion: 'failure' })),
   'the app run failed': edit((f) => (f.appRuns![0].conclusion = 'failure')),
@@ -624,6 +816,7 @@ describeScript('release gate of main: the script', () => {
   // The verdict run: the release pull request's own pull_request event into main.
   const VERDICT_ENV = {
     EVENT_NAME: 'pull_request',
+    PR_NUMBER: '125',
     PR_HEAD_SHA: HEAD,
     PR_HEAD_REF: 'staging',
     PR_BASE_REF: 'main',
@@ -656,6 +849,9 @@ describeScript('release gate of main: the script', () => {
     ]) {
       expect({ env, status: verdictRun(base(), env).status }).toEqual({ env, status: 1 });
     }
+    // the event's pull request number must be the pull request whose judged head is the event's head
+    expect(verdictRun(base(), { PR_NUMBER: '126' }).status).toBe(1);
+    expect(verdictRun(base(), { PR_NUMBER: '' }).status).toBe(1);
     // a head that is no open pull request into main gets no verdict
     expect(verdictRun(base(), { PR_HEAD_SHA: OTHER }).status).toBe(1);
     expect(verdictRun(base(), { PR_HEAD_SHA: 'not-a-sha' }).status).toBe(1);
@@ -671,6 +867,14 @@ describeScript('release gate of main: the script', () => {
         '  if [ "${state_of[${PR_HEAD_SHA}]}" != "success" ]; then',
         '  if false; then',
         NEGATIVE['no heavy run at the head'],
+        {},
+      ],
+      [
+        // pull request 125 moved to OTHER after the event; HEAD is still judged (as the head of another pull request)
+        'the judged head of this pull request is the event head',
+        '  if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || [ "${head_of[${PR_NUMBER}]:-}" != "${PR_HEAD_SHA}" ]; then',
+        '  if false; then',
+        edit((f) => (f.pulls = [{ number: 125, head: { sha: OTHER } }, { number: 126, head: { sha: HEAD } }])),
         {},
       ],
       [
@@ -708,10 +912,71 @@ describeScript('release gate of main: the script', () => {
     });
     expect(verdict(strangers)).toBe('success');
     // without the recorder condition on tainting, the strangers' comments block both kinds
-    const original = ' && [ "${tainted}" != "false" ] && recorder "${login}"; then';
+    const original = '      recorder "${login}" || continue\n';
     expect(script).toContain(original);
-    const mutated = script.split(original).join(' && [ "${tainted}" != "false" ]; then');
+    const mutated = script.split(original).join('      [ "${rkind}" = "*" ] || recorder "${login}" || continue\n');
     expect(verdict(strangers, mutated)).toBe('failure');
+  });
+
+  it('lets a recorder correct their own fail with a newer pass (A fail then A pass)', () => {
+    const corrected = edit((f) => {
+      f.comments = [
+        {
+          id: 501,
+          login: 'releaser',
+          body: [rec('release-review', 'fail'), rec('cloudflare-security-review')].join('\n'),
+          updated_at: '2026-12-12T12:00:00Z',
+        },
+        {
+          id: 510,
+          login: 'releaser',
+          body: [rec('release-review'), rec('cloudflare-security-review')].join('\n'),
+          updated_at: '2026-12-12T12:20:00Z',
+        },
+      ];
+    });
+    expect(verdict(corrected)).toBe('success');
+  });
+
+  it('names a malformed record and a failed permission lookup in the run log', () => {
+    expect(runGate(NEGATIVE['a newer malformed record of the recorder blocks the older pass']).output).toContain(
+      'malformed record - post a new record comment',
+    );
+    expect(runGate(NEGATIVE['the record comment was edited']).output).toContain(
+      'edited record - post a new record comment',
+    );
+    expect(
+      runGate(NEGATIVE['a failed permission lookup of a newer recorder lets no older pass count']).output,
+    ).toContain('the permission lookup of flaky failed (not an HTTP 404)');
+    // a malformed comment of a stranger blocks nothing
+    const stranger = edit((f) =>
+      f.comments!.push({ id: 550, login: 'stranger', body: `${RELEASE_RECORD_MARKER}{broken -->`, updated_at: '2026-12-12T13:00:00Z' }),
+    );
+    expect(verdict(stranger)).toBe('success');
+  });
+
+  it('clears a block with a newer clean record of each kind, and proves it by mutation', () => {
+    // the recorder's record comment was edited; a new clean comment with both records follows it
+    const cleared = edit((f) => {
+      f.comments![0].edited = '2026-12-12T12:30:00Z';
+      f.comments!.push({
+        id: 520,
+        login: 'releaser',
+        body: [rec('release-review'), rec('cloudflare-security-review')].join('\n'),
+        updated_at: '2026-12-12T13:00:00Z',
+      });
+    });
+    expect(verdict(cleared)).toBe('success');
+    // with the oldest entry counting instead of the newest, the block holds whatever follows
+    const original = 'sort -t "${sep}" -k1,1nr';
+    expect(script).toContain(original);
+    expect(verdict(cleared, script.split(original).join('sort -t "${sep}" -k1,1n'))).toBe('failure');
+  });
+
+  it('accepts the release stack with wallet_api empty or set to exactly the head', () => {
+    expect(verdict(base())).toBe('success');
+    const pinned = edit((f) => (f.logs[77] = resolveLog(HEAD, true, { inputs: { ...RELEASE_INPUTS, WALLET_API: HEAD } })));
+    expect(verdict(pinned)).toBe('success');
   });
 
   it('takes the recorders only from the repository variable, as a comma list or a JSON array', () => {
@@ -754,9 +1019,15 @@ describeScript('release gate of main: the script', () => {
       'no heavy run at the head',
     ],
     [
-      'the manual start of the heavy suites',
-      [['if [ "${manual}" = "yes" ] && [ "${event}" != "workflow_dispatch" ]; then', 'if false; then']],
-      'the heavy run was not started by hand',
+      // any event: a newer green pull_request run would count
+      'only runs of the listed events count',
+      [['      | select(((.event // "") as $e | $events | split(" ") | index($e)) != null)\n', '']],
+      'a newer green pull_request heavy run does not replace a failed manual run',
+    ],
+    [
+      'only runs of this repository count',
+      [['      | select(.head_repository.full_name == $repo)\n', '']],
+      'the heavy run comes from a fork',
     ],
     [
       'the conclusion of the newest run',
@@ -769,7 +1040,34 @@ describeScript('release gate of main: the script', () => {
       [['for kind in "${KINDS[@]}"; do', 'met=$((met + 2)); for kind in; do']],
       'no release-review record',
     ],
-    ['the writer of a record', [['      writer "${login}" || continue\n', '']], 'the records come from a reader'],
+    ['the writer of a record', [['      [ "${rc}" -eq 0 ] || continue\n', '']], 'the records come from a reader'],
+    [
+      // any 404 in the output: an HTTP 500 whose body names a 404 would read as "no collaborator"
+      'only gh exact HTTP 404 means no collaborator',
+      [["grep -Fq '(HTTP 404)'", "grep -Fq '404'"]],
+      'a failed permission lookup of a newer recorder lets no older pass count',
+    ],
+    [
+      'a failed lookup lets no older record count',
+      [['      if [ "${rc}" -eq 2 ]; then', '      if false; then']],
+      'a failed permission lookup of a newer recorder lets no older pass count',
+    ],
+    [
+      // only an all-broken comment would be malformed: one broken marker next to valid records would pass
+      'every marker occurrence must be an exact record',
+      [['any(segments; exact | not)', 'all(segments; exact | not)']],
+      'a broken marker next to valid records makes the comment malformed',
+    ],
+    [
+      'the tag outside the exact marker form is malformed',
+      [[' or (tags != ([segments] | length))', '']],
+      'a bare record tag next to valid records makes the comment malformed',
+    ],
+    [
+      'a malformed record of a recorder taints',
+      [[' or malformed)', ')']],
+      'a newer malformed record of the recorder blocks the older pass',
+    ],
     [
       'the user type of a record',
       [['      [ "${rtype}" = "User" ] || continue\n', '']],
@@ -795,32 +1093,77 @@ describeScript('release gate of main: the script', () => {
       'a recorder list with an empty entry',
     ],
     [
-      'an edited record taints its kind',
-      [['($c.updated_at != $c.created_at)', 'false']],
+      'an edited comment taints and its records do not count',
+      [
+        ['or (.updated_at != .created_at) ', ''],
+        ['and .updated_at == .created_at ', ''],
+      ],
       'the record comment was edited',
     ],
     [
-      'a record through an app taints its kind',
-      [['($c.performed_via_github_app != null)', 'false']],
+      'an App-posted comment taints and its records do not count',
+      [
+        [' or (.performed_via_github_app != null)', ''],
+        [' and .performed_via_github_app == null', ''],
+      ],
       'the record comment was posted through an app',
     ],
     [
-      'a tainted record of a recorder blocks its kind',
-      [['    if [ -n "${tainted_id}" ]; then', '    if false; then']],
+      'a blocked entry of a recorder blocks both kinds',
+      [['    if [ -n "${blocked_note}" ]; then', '    if false; then']],
       'an edited record of another recorder blocks its kind',
     ],
-    ['the result of a record', [['if [ "${result}" != "pass" ]; then', 'if false; then']], 'a record says fail'],
     [
-      'the newest record decides',
-      [['| sort_by(.created, .id) | reverse |', '| sort_by(.created, .id) |']],
+      // skip tainted comments: A's own edited fail would vanish, and B's newer pass would pass
+      'skip tainted comments',
+      [['printf \'%s\\n%s\' "${lines}" "${blocked_entries}"', 'printf \'%s\\n%s\' "${lines}" ""']],
+      'A fail, B pass, A edits own fail',
+    ],
+    [
+      // drop A's fail: with the fail check off, the older clean fail next to B's newer pass would not count
+      'a fail is never dropped',
+      [['    if [ -n "${fail_note}" ]; then', '    if false; then']],
+      'A fail then B pass',
+    ],
+    [
+      // only the newest record overall: another recorder's newer pass would override a fail
+      'each recorder keeps their own newest record',
+      [['      [ -z "${newest_of[${login,,}]+set}" ] || continue\n', '      [ "${#newest_of[@]}" -eq 0 ] || break\n']],
+      'A fail then B pass',
+    ],
+    [
+      'any comment of a recorder taints, also one without a record',
+      [['      | select((.created_at == null) or', '      | select((.body // "") | contains($marker)) | select((.created_at == null) or']],
+      'a newer fail edited out blocks the older pass',
+    ],
+    [
+      'the result of a record',
+      [['        pass) any_pass="${rid}" ;;', '        pass | fail) any_pass="${rid}" ;;']],
+      'a record says fail',
+    ],
+    [
+      // another recorder's pass overrides: without the fail check, B's pass passes over A's fail
+      "another recorder's pass never overrides a fail",
+      [['    if [ -n "${fail_note}" ]; then', '    if false; then']],
+      'A fail then B pass',
+    ],
+    [
+      'the newest entry decides',
+      [['sort -t "${sep}" -k1,1nr', 'sort -t "${sep}" -k1,1n']],
       'a newer record withdraws the pass',
     ],
     [
       'the head of a record',
-      [['select(type == "object" and .head == $head)', 'select(type == "object")']],
+      [['select(.head == $head)', 'select(true)']],
       'the records name another head',
     ],
     ['the full-stack E2E', [['  e2e_green "$2"\n', '  met=$((met + 1))\n']], 'no app run after the head commit'],
+    ['the branch staging in the log', [['"Branch staging: app', '"Branch [a-z]+: app']], 'the E2E line names branch develop'],
+    [
+      'the inputs of the release stack',
+      [['      release_inputs "${log}" "${sha}"; then', '      true; then']],
+      'the E2E overrode front-api',
+    ],
     [
       'the head in the log',
       [['wallet-api ${sha}, front-api', 'wallet-api [0-9a-f]{40}, front-api']],
