@@ -371,10 +371,7 @@ export class WalletsService {
    * blockchain, duplicates merged. 400 `AddressInvalid`, 409 `TooManyWallets`, 409 `AddressInOtherWallet`, 409
    * `TooManyAddresses`; with the feature `walletNames`, 400 `WalletNameInvalid` for a `name` it refuses.
    */
-  async createAddressWallet(
-    walletAccountId: string,
-    body: { blockchain: string; addresses: unknown; name?: unknown },
-  ) {
+  async createAddressWallet(walletAccountId: string, body: { blockchain: string; addresses: unknown; name?: unknown }) {
     const network = this.network(body.blockchain);
     const name = this.createName(body.name);
     const raw = body.addresses;
