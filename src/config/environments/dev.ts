@@ -30,5 +30,7 @@ export const DevEnvironment: EnvironmentConfig = {
     sessionReloadSecret: true, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload
     ultra: true, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
     walletManagement: true, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets
+    walletNames: true, // names of watch-only wallets stored here (POST /v1/wallet/wallets/:id/name, name of the list)
+    walletSettings: true, // GET and POST /v1/wallet/settings: the display currency of the account
   },
 };

@@ -1,7 +1,9 @@
+import { applyDecorators } from '@nestjs/common';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsArray, IsObject, IsString } from 'class-validator';
+import { Allow, IsArray, IsObject, IsString, ValidateIf } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import { MAX_WALLET_ADDRESSES } from '../bitcoin/bitcoin-limits';
+import { MAX_WALLET_NAME_LENGTH } from '../migrations/1799170000000-WalletSettingsNames';
 import { BITCOIN_NETWORKS } from '../bitcoin/bitcoin-network';
 import { MAX_SLOTS_PER_SECRET } from '../encrypted-secret/encrypted-secret.format';
 import {
@@ -17,10 +19,29 @@ import {
 const BlockchainProperty = () =>
   ApiProperty({ enum: Object.keys(BITCOIN_NETWORKS), description: 'BitcoinRegtest only outside production.' });
 
+// The optional name of a new watch-only wallet (feature `walletNames`). `@Allow` keeps the field through the
+// ValidationPipe without a type check: while the feature is off it is ignored, as every unknown field was before the
+// feature; while it is on WalletsService checks it (400 `WalletNameInvalid`).
+const CreateNameProperty = () =>
+  applyDecorators(
+    ApiPropertyOptional({
+      type: String,
+      nullable: true,
+      maxLength: MAX_WALLET_NAME_LENGTH,
+      description:
+        'Feature walletNames: the name of the new wallet, trimmed, 1 to 64 characters without control characters; ' +
+        'absent or null for none. Ignored while the feature is off and for a wallet that exists already.',
+    }),
+    Allow(),
+  );
+
 export class AddressWalletRequestDto {
   @BlockchainProperty()
   @IsString()
   blockchain: string;
+
+  @CreateNameProperty()
+  name?: unknown;
 
   @ApiProperty({
     type: [String],
@@ -53,6 +74,22 @@ export class XpubWalletRequestDto {
   @IsAbsentOr()
   @IsString()
   scriptType?: string;
+
+  @CreateNameProperty()
+  name?: unknown;
+}
+
+/** `POST /v1/wallet/wallets/:id/name` (feature `walletNames`): the field must be there, a string or null. */
+export class WalletNameRequestDto {
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    maxLength: MAX_WALLET_NAME_LENGTH,
+    description: 'The name of the watch-only wallet, trimmed, 1 to 64 characters without control characters; null clears it.',
+  })
+  @ValidateIf((_object: object, value: unknown) => value !== null)
+  @IsString()
+  name: string | null;
 }
 
 export class PrivateKeyWalletRequestDto {
@@ -173,6 +210,15 @@ export class WalletDto {
 
   @ApiProperty({ type: WalletSecretDto, nullable: true })
   secret: WalletSecretDto | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    description:
+      'Feature walletNames: the name of an address or xpub wallet, null for none and for every other kind. Absent ' +
+      'while the feature is off.',
+  })
+  name?: string | null;
 }
 
 export class WalletListDto {

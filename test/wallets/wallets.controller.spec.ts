@@ -1,4 +1,4 @@
-import { Body, Controller, INestApplication, Param, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, INestApplication, Param, Post, UseGuards, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { SessionAccountService } from '../../src/auth/session-account.service';
 import { AuthenticatedRequest, SessionGuard } from '../../src/auth/session.guard';
@@ -41,6 +41,7 @@ describe('wallet routes', () => {
     createPrivateKeyWallet: async (...args: unknown[]) => (calls.push(['key', ...args]), { id: 'k' }),
     addSlot: async (...args: unknown[]) => (calls.push(['addSlot', ...args]), { id: 's' }),
     removeSlot: async (...args: unknown[]) => void calls.push(['removeSlot', ...args]),
+    rename: async (...args: unknown[]) => (calls.push(['rename', ...args]), { id: 'n' }),
     remove: async (...args: unknown[]) => void calls.push(['remove', ...args]),
   } as unknown as WalletsService;
   const request = { walletAccountId: ACCOUNT } as AuthenticatedRequest;
@@ -70,6 +71,7 @@ describe('wallet routes', () => {
     await controller.createPrivateKeyWallet(request, { id: 'i' } as never, response);
     await controller.addSlot(request, 'i', { id: 's' } as never, response);
     await controller.removeSlot(request, 'i', 's', response);
+    expect(await controller.rename(request, 'i', { name: 'Savings' }, response)).toEqual({ id: 'n' });
     await controller.remove(request, 'i', response);
     expect(calls).toEqual([
       ['list', ACCOUNT, { kind: undefined, blockchain: undefined }],
@@ -79,6 +81,7 @@ describe('wallet routes', () => {
       ['key', ACCOUNT, { id: 'i' }],
       ['addSlot', ACCOUNT, 'i', { id: 's' }],
       ['removeSlot', ACCOUNT, 'i', 's'],
+      ['rename', ACCOUNT, 'i', { name: 'Savings' }],
       ['remove', ACCOUNT, 'i'],
     ]);
   });
@@ -122,6 +125,7 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
     createPrivateKeyWallet: jest.fn(async () => ({ id: 'k' })),
     addSlot: jest.fn(async () => ({ id: 's' })),
     removeSlot: jest.fn(async () => undefined),
+    rename: jest.fn(async () => ({ id: 'n' })),
     remove: jest.fn(async () => undefined),
   };
   const accounts = { requireAccountId: jest.fn(async () => ACCOUNT) };
@@ -133,13 +137,14 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
     ['POST', '/private-key', { id: ID, blockchain: 'Bitcoin', publicKey: '02' }],
     ['POST', `/${ID}/slots`, { id: SLOT }],
     ['POST', `/${ID}/slots/${SLOT}/delete`, {}],
+    ['POST', `/${ID}/name`, { name: 'Savings' }],
     ['POST', `/${ID}/delete`, {}],
   ];
 
   let app: INestApplication | undefined;
   let baseUrl: string;
 
-  async function start(walletManagement: boolean) {
+  async function start(walletManagement: boolean, walletNames = true) {
     await app?.close();
     const moduleRef = await Test.createTestingModule({
       controllers: [WalletsController],
@@ -148,7 +153,7 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
         SessionGuard,
         PlaintextSecretGuard,
         WalletsLimiter,
-        { provide: WalletFeatures, useValue: featuresWith({ walletManagement }) },
+        { provide: WalletFeatures, useValue: featuresWith({ walletManagement, walletNames }) },
         { provide: SessionAccountService, useValue: accounts },
         { provide: WalletsService, useValue: service },
       ],
@@ -257,6 +262,116 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
     expect(await call('GET', `?${query}`, undefined, true)).toEqual({ status: 400, code: 'PlaintextSecretRefused' });
     expect(service.list).not.toHaveBeenCalled();
   });
+});
+
+describe('the wallet names over HTTP (feature walletNames), with the validation of the service', () => {
+  const ID = '00000000-0000-4000-8000-000000000001';
+  const service = {
+    list: jest.fn(async () => ({ items: [] })),
+    createAddressWallet: jest.fn(async () => ({ id: 'a' })),
+    createXpubWallet: jest.fn(async () => ({ wallet: { id: 'x' }, created: true })),
+    rename: jest.fn(async () => ({ id: ID, name: 'Savings' })),
+  };
+  const accounts = { requireAccountId: jest.fn(async () => ACCOUNT) };
+  let app: INestApplication | undefined;
+  let baseUrl: string;
+
+  async function start(walletNames: boolean) {
+    await app?.close();
+    const moduleRef = await Test.createTestingModule({
+      controllers: [WalletsController],
+      providers: [
+        WalletFeatureGuard,
+        SessionGuard,
+        PlaintextSecretGuard,
+        WalletsLimiter,
+        { provide: WalletFeatures, useValue: featuresWith({ walletNames }) },
+        { provide: SessionAccountService, useValue: accounts },
+        { provide: WalletsService, useValue: service },
+      ],
+    }).compile();
+    app = moduleRef.createNestApplication({ logger: false });
+    app.setGlobalPrefix('v1');
+    // The pipe of the service (src/app-setup.ts).
+    app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true, forbidNonWhitelisted: false }));
+    app.useGlobalFilters(new WalletExceptionFilter());
+    await app.listen(0, '127.0.0.1');
+    baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
+  }
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  const post = async (path: string, body: unknown, session = true) => {
+    const response = await fetch(`${baseUrl}/v1/wallet/wallets${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...(session ? { authorization: 'Bearer good-token' } : {}) },
+      body: JSON.stringify(body),
+    });
+    const text = await response.text();
+    return { status: response.status, body: text ? JSON.parse(text) : undefined };
+  };
+
+  it('answers 403 WalletFeatureDisabled for the name route while walletNames is off, before the session', async () => {
+    await start(false);
+    for (const session of [false, true]) {
+      const answer = await post(`/${ID}/name`, { name: 'Savings' }, session);
+      expect([answer.status, answer.body.code]).toEqual([403, 'WalletFeatureDisabled']);
+    }
+    expect(accounts.requireAccountId).not.toHaveBeenCalled();
+    expect(service.rename).not.toHaveBeenCalled();
+    // The other routes of walletManagement stay on.
+    expect((await post('/addresses', { blockchain: 'Bitcoin', addresses: ['bc1q'], name: 'x' })).status).toBe(201);
+  });
+
+  it.each([
+    ['without name', {}],
+    ['with a number', { name: 5 }],
+    ['with a list', { name: ['a'] }],
+    ['with an object', { name: { text: 'a' } }],
+  ])('answers 400 BadRequest for a name request %s, before the service', async (_case, body) => {
+    await start(true);
+    const answer = await post(`/${ID}/name`, body);
+    expect([answer.status, answer.body.code]).toEqual([400, 'BadRequest']);
+    expect(service.rename).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a string', { name: ' Savings ' }],
+    ['null', { name: null }],
+  ])('passes %s as the name to the service and answers 200 with the wallet', async (_case, body) => {
+    await start(true);
+    const answer = await post(`/${ID}/name`, body);
+    expect(answer).toEqual({ status: 200, body: { id: ID, name: 'Savings' } });
+    expect(service.rename.mock.calls).toEqual([[ACCOUNT, ID, body]]);
+  });
+
+  it('refuses a name that holds a mnemonic as a plaintext secret', async () => {
+    await start(true);
+    const mnemonic = await post(`/${ID}/name`, { name: MNEMONIC });
+    expect([mnemonic.status, mnemonic.body.code]).toEqual([400, 'PlaintextSecretRefused']);
+    expect(service.rename).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    'keeps the name of a create request untyped for the service (walletNames %s)',
+    async (walletNames) => {
+      await start(walletNames);
+      expect((await post('/addresses', { blockchain: 'Bitcoin', addresses: ['bc1q'], name: 5 })).status).toBe(201);
+      expect((await post('/xpub', { blockchain: 'Bitcoin', extendedKey: 'xpub', name: 'Cold' })).status).toBe(201);
+      expect(service.createAddressWallet.mock.calls).toEqual([
+        [ACCOUNT, { blockchain: 'Bitcoin', addresses: ['bc1q'], name: 5 }],
+      ]);
+      expect(service.createXpubWallet.mock.calls).toEqual([
+        [ACCOUNT, { blockchain: 'Bitcoin', extendedKey: 'xpub', name: 'Cold' }],
+      ]);
+    },
+  );
 });
 
 describe('PlaintextSecretGuard over HTTP', () => {

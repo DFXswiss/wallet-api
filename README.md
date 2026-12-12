@@ -49,8 +49,9 @@ wallet addresses, diagnostics, prepared Bitcoin payments (unsigned PSBT, inputs 
 outputs, amount, fee, txid), imported seeds encrypted on the device (ciphertexts and wrapped keys only, section
 "Imported seeds"), the wallet seed of a passkey without PRF, encrypted on the device under the user's password
 (section "Password wallet"), and the wallets of section "Wallets" (private keys encrypted on the device with their
-public keys and addresses, and watch-only wallets of addresses or extended public keys), in a Postgres database owned by
-this service. With imported seeds and these wallets one wallet account holds the descriptors and addresses of several
+public keys and addresses, and watch-only wallets of addresses or extended public keys, with their names), and the
+settings of a wallet account (section "Wallet settings"), in a Postgres database owned by this service. The device
+keeps no wallet data that this service can hold. With imported seeds and these wallets one wallet account holds the descriptors and addresses of several
 wallets, kept apart per wallet. A wallet session issued by this API is a session
 for Wallet API only; it is not a customer session or a token for any other service.
 
@@ -129,7 +130,9 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
     "portfolioHistory": false,
     "sessionReloadSecret": false,
     "ultra": false,
-    "walletManagement": false
+    "walletManagement": false,
+    "walletNames": false,
+    "walletSettings": false
   }
 }
 ```
@@ -209,12 +212,12 @@ feature is on in `dev` and off in `stg` and `prd` until it is released; `loc` fo
 or value of a route that stays on refuses it while off as named below, with the same answer or, for a `passphrase` slot,
 with 400 `SlotKindNotSupported`.
 
-| Environment (`ENVIRONMENT`) | `assetList` | `bitcoinCancel` | `businessReceipts` | `chainReceipts` | `customFeeRate` | `dfxHistory` | `fiatBalances` | `fiatValues` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` | `sessionReloadSecret` | `ultra` | `walletManagement` |
-| --------------------------- | ----------- | --------------- | ------------------ | --------------- | --------------- | ------------ | -------------- | ------------ | ----------------- | ---------------- | ------------------ | --------------------- | ------- | ------------------ |
-| `prd`                       | `false`     | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`          | `false`            | `false`               | `false` | `false`            |
-| `stg`                       | `false`     | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`          | `false`            | `false`               | `false` | `false`            |
-| `dev`                       | `true`      | `true`          | `true`             | `true`          | `true`          | `true`       | `true`         | `true`       | `true`            | `true`           | `true`             | `true`                | `true`  | `true`             |
-| `loc`                       | `false`     | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`          | `false`            | `false`               | `false` | `false`            |
+| Environment (`ENVIRONMENT`) | `assetList` | `bitcoinCancel` | `businessReceipts` | `chainReceipts` | `customFeeRate` | `dfxHistory` | `fiatBalances` | `fiatValues` | `hardwareWallets` | `passwordWallet` | `portfolioHistory` | `sessionReloadSecret` | `ultra` | `walletManagement` | `walletNames` | `walletSettings` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `prd` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` |
+| `stg` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` |
+| `dev` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` | `true` |
+| `loc` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` | `false` |
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
 - `bitcoinCancel`: `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel` (section "Cancel a payment"); while it
@@ -272,6 +275,14 @@ with 400 `SlotKindNotSupported`.
   watch-only wallets from addresses or extended public keys, private-key wallets, their key slots, and their removal.
   Wallets created while it was on stay in force on the server while it is off (section "Wallets", also for what a
   device without a copy of the list cannot do then).
+- `walletNames`: the name of a watch-only wallet (`address`, `xpub`), stored by this service instead of on the device
+  (section "Wallets"): `POST /v1/wallet/wallets/:id/name`, the field `name` of every `Wallet` of the list and of the
+  create answers, and the optional `name` of `POST /v1/wallet/wallets/addresses` and `POST /v1/wallet/wallets/xpub`.
+  Its route also needs `walletManagement`. While it is off, the route answers 403 `WalletFeatureDisabled` before the
+  session check, a `Wallet` has no field `name`, and a `name` of a create request is ignored, as every unknown field
+  was before the feature. Names stored while it was on stay in the database.
+- `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency), stored by
+  this service instead of on the device (section "Wallet settings").
 
 ## Assets
 
@@ -2008,8 +2019,11 @@ addresses, and extended public keys; several wallets per account). The kinds:
 The rule of the imported seeds applies to private keys as well (CONTRIBUTING.md, section "Seeds: device-encrypted
 ciphertext only"): this service never receives a private key, a seed, or the personal password in
 plaintext, and nothing in it can open a ciphertext. Every route below refuses a request that carries one after the
-feature and session checks, before validation and the route (see "Errors"). Watch-only wallets store no label: names exist only inside the device's
-ciphertexts, as the imported seeds decided; a client keeps the name of a watch-only wallet on the device.
+feature and session checks, before validation and the route (see "Errors"). The name of a `seed` or a `private-key`
+wallet exists only inside the device's ciphertext, as the imported seeds decided. The name of a watch-only wallet
+(`address`, `xpub`) is stored here, in `account_wallet.name` (feature `walletNames`): the device keeps no wallet data
+(owner decision of 2026-12-12), so a client shows the `name` of the list and changes it with
+`POST /v1/wallet/wallets/:id/name`.
 
 The routes belong to the feature `walletManagement` (section "Features": `true` in `dev`, `false` in `stg`, `prd`,
 and `loc`). While it is off, every route below answers 403 `WalletFeatureDisabled` before the session check and
@@ -2056,11 +2070,17 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
   - `addresses` are the fixed addresses of `private-key`, `address`, and `xpub` wallets; `chain` (0 receive, 1 change)
     and `index` are set for an `xpub` wallet, null otherwise.
   - `secret` is `{ payload, slots }` of a `seed` or `private-key` wallet (the format of "Imported seeds"), else null.
-- `POST /v1/wallet/wallets/addresses`: `{ blockchain, addresses: string[1..50] }`, P2PKH, P2SH, P2WPKH, P2WSH, or P2TR of
-  the blockchain; duplicates (also bech32 in other case) are merged. 201 with the `Wallet`. The addresses are requested
-  from the sync service for the account like given addresses of `POST account` (they count toward its 1000 requested
-  addresses).
-- `POST /v1/wallet/wallets/xpub`: `{ blockchain, extendedKey, scriptType? }`. `extendedKey` is an account key (depth 3):
+  - `name` (only while the feature `walletNames` is on, else the field is absent): the name of an `address` or `xpub`
+    wallet, a string of 1 to 64 characters, or null for none; always null for `passkey`, `seed`, and `private-key`.
+    The create answers and `POST :id/name` answer the same `Wallet`.
+- `POST /v1/wallet/wallets/addresses`: `{ blockchain, addresses: string[1..50], name? }`, P2PKH, P2SH, P2WPKH, P2WSH,
+  or P2TR of the blockchain; duplicates (also bech32 in other case) are merged. 201 with the `Wallet`. The addresses
+  are requested from the sync service for the account like given addresses of `POST account` (they count toward its
+  1000 requested addresses). `name` (feature `walletNames`): the name of the new wallet, checked as for
+  `POST :id/name` (400 `WalletNameInvalid`, also for a value that is no string); absent or null for none. While the
+  feature is off it is ignored.
+- `POST /v1/wallet/wallets/xpub`: `{ blockchain, extendedKey, scriptType?, name? }`; `name` as for an address wallet,
+  stored only with a new wallet (the existing wallet of the 200 answer keeps its name). `extendedKey` is an account key (depth 3):
   `xpub`, `ypub`, `zpub` on `Bitcoin`, `tpub`, `upub`, `vpub` on the test networks, with or without its origin
   `[fingerprint/purpose'/coin'/account']`. The script type comes from the purpose of the origin (44 `pkh`, 49 `sh-wpkh`,
   84 `wpkh`, 86 `tr`), else from the version (`ypub`/`upub` `sh-wpkh`, `zpub`/`vpub` `wpkh`), else from `scriptType`,
@@ -2084,6 +2104,13 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
   `passwordWallet` is on (else 400 `SlotKindNotSupported`), so a user whose passkey has no PRF keeps a private key under
   the personal password as well. A password change (section "Password wallet") names every secret of the account with
   a `passphrase` slot, the private-key wallets included.
+- `POST /v1/wallet/wallets/:id/name` (feature `walletNames` as well; 403 `WalletFeatureDisabled` while either is off):
+  `{ name: string | null }`, the field required (400 `BadRequest` without it or for another JSON type). Sets the name
+  of an `address` or `xpub` wallet of the account, or clears it with null; 200 with the `Wallet`. The name is trimmed
+  and must then have 1 to 64 characters (Unicode code points) and no control character, else 400 `WalletNameInvalid`;
+  like every field it must not look like a secret (400 `PlaintextSecretRefused`). The passkey wallet, a `seed`, and a
+  `private-key` wallet of the account answer 409 `WalletNameNotSupported`; another account's id answers 404
+  `WalletNotFound` like an unknown one. A write of the account's budget.
 - `POST /v1/wallet/wallets/:id/delete`: 204. Deletes a wallet of the account with its rows: an `address` or `xpub`
   wallet with its addresses (the account's requests of them stay and expire as usual), a `private-key` wallet or a
   `seed` with its ciphertext, slots, addresses, and descriptors (refused while one of its payments is live, as for the
@@ -2131,15 +2158,34 @@ Errors:
   base58 decodes. Nothing of the request is stored. The password wallet uses the same detector (section "Password
   wallet").
 - 400 `BadRequest`: a field of the wrong JSON type (including `null`).
-- 400 `AddressInvalid`, 400 `ExtendedKeyInvalid`, 400 `PublicKeyInvalid`, 400 `WalletFilterInvalid`.
+- 400 `AddressInvalid`, 400 `ExtendedKeyInvalid`, 400 `PublicKeyInvalid`, 400 `WalletFilterInvalid`, 400
+  `WalletNameInvalid`.
 - 400 `EncryptedSecretInvalid`, 400 `SlotKindNotSupported`, 400 `CredentialNotOwned`: as for the imported seeds.
 - 403 `WalletFeatureDisabled`, 403 `WalletFamilyDisabled`; 404 `EsploraNotConfigured`.
 - 404 `WalletNotFound`: no wallet of this account with that id (also another account's id). 404 `SlotNotFound`.
 - 409 `TooManyWallets`, 409 `TooManyAddresses` (as for `POST account`), 409 `AddressInOtherWallet`, 409
   `DescriptorRegisteredInAccount` (the key is the passkey wallet, an imported seed, or an `xpub` wallet with another
   account descriptor of the account on that blockchain already; the same descriptor answers 200 with that wallet), 409 `EncryptedSecretIdTaken`, 409 `SlotExists`, 409 `TooManySlots`, 409
-  `LastSlot`, 409 `WalletPaymentPending`, 409 `PasskeyWalletNotRemovable`.
+  `LastSlot`, 409 `WalletPaymentPending`, 409 `PasskeyWalletNotRemovable`, 409 `WalletNameNotSupported`.
 - 429 `WalletsRateLimited`.
+
+## Wallet settings
+
+The settings of a wallet account, today its display currency, are stored here, not on the device (owner decision of
+2026-12-12: the device keeps no wallet data). An account that never changed them has the default `CHF`. The table is
+`wallet_account_setting` (migration `1799170000000-WalletSettingsNames`), one row per account, written on the first
+change and deleted with its account.
+
+The routes belong to the feature `walletSettings` (section "Features": `true` in `dev`, `false` in `stg`, `prd`, and
+`loc`). While it is off, both answer 403 `WalletFeatureDisabled` before the session check and any other work. While it
+is on, the checks run in this order: session (401), JSON types (400 `BadRequest`), the budget of the account (60
+changes and 600 reads per hour and instance; 429 `WalletSettingsRateLimited` with `Retry-After`), then the service,
+which reads and writes only the database of this service. The answers carry `Cache-Control: no-store`.
+
+- `GET /v1/wallet/settings`: 200 `{ currency: 'CHF' | 'EUR' | 'USD' }`, `CHF` while nothing is stored.
+- `POST /v1/wallet/settings`: `{ currency: 'CHF' | 'EUR' | 'USD' }` (a string, else 400 `BadRequest`); stores it for
+  the account and answers 200 with the same shape as `GET`. Exactly these three values in capitals, else 400
+  `CurrencyInvalid`. A change is a `POST`, as every change of this service.
 
 ## DFX history
 

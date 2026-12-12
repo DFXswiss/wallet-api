@@ -39,6 +39,13 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   Ultra").
 // - `walletManagement`: the `/v1/wallet/wallets` routes, the wallet list of the account, watch-only wallets from
 //   addresses or extended public keys, and private-key wallets (README.md, "Wallets").
+// - `walletNames`: the name of a watch-only wallet (`address` and `xpub`), stored here instead of on the device:
+//   `POST /v1/wallet/wallets/:id/name`, `name` of every entry of the wallet list and of the create answers, and the
+//   optional `name` of `POST /v1/wallet/wallets/addresses` and `POST /v1/wallet/wallets/xpub` (README.md, "Wallets");
+//   the routes also need `walletManagement`. While off, the route answers 403 `WalletFeatureDisabled`, the wallets carry
+//   no `name`, and a `name` of a create request is ignored, as before the feature.
+// - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency), stored
+//   here instead of on the device (README.md, "Wallet settings").
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
@@ -58,6 +65,8 @@ export const WALLET_FEATURES = [
   'sessionReloadSecret',
   'ultra',
   'walletManagement',
+  'walletNames',
+  'walletSettings',
 ] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];

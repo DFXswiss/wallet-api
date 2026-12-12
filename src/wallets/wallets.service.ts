@@ -22,6 +22,7 @@ import {
   StoredSecret,
   StoredSlot,
 } from '../encrypted-secret/encrypted-secret.store';
+import { MAX_WALLET_NAME_LENGTH } from '../migrations/1799170000000-WalletSettingsNames';
 import { FixedAddress, parseExtendedKey, publicKeyAddresses } from './wallet-keys';
 import { WalletAddressRow, WalletDescriptorRow, WalletRefusal, WalletRow, WalletsStore } from './wallets.store';
 
@@ -82,7 +83,35 @@ export type WalletView = {
   }[];
   /** The device's ciphertext of an imported seed or a private key (README, "Imported seeds"); null otherwise. */
   secret: Pick<StoredSecret, 'payload' | 'slots'> | null;
+  /**
+   * Feature `walletNames`: the name of an `xpub` or `address` wallet, null for none and for every other kind. Absent
+   * while the feature is off.
+   */
+  name?: string | null;
 };
+
+/** Any control character (Unicode category Cc): refused in a wallet name. */
+const CONTROL_CHARACTER = /\p{Cc}/u;
+
+/**
+ * A wallet name of a request (feature `walletNames`): null stays null (no name); a string is trimmed and must then
+ * have 1 to 64 characters (code points, as the column counts them) and no control character. Anything else answers 400
+ * `WalletNameInvalid`.
+ */
+export function parseWalletName(value: unknown): string | null {
+  if (value === null) {
+    return null;
+  }
+  if (typeof value !== 'string') {
+    throw walletError(400, 'WalletNameInvalid');
+  }
+  const name = value.trim();
+  const length = [...name].length;
+  if (length < 1 || length > MAX_WALLET_NAME_LENGTH || CONTROL_CHARACTER.test(name)) {
+    throw walletError(400, 'WalletNameInvalid');
+  }
+  return name;
+}
 
 /** The one script type `POST prepare` spends (the device signs P2WPKH inputs only). */
 const SPENDABLE = 'wpkh';
@@ -254,6 +283,7 @@ export class WalletsService {
       this.secrets.list(walletAccountId, 'private-key'),
     ]);
     const keySecrets = new Map(keys.map((secret) => [secret.id, secret]));
+    const names = this.features.isEnabled('walletNames');
     const view = (
       id: string | null,
       kind: WalletKind,
@@ -307,6 +337,8 @@ export class WalletsService {
           syncing: !row.visible || row.status !== 'synced',
         })),
         secret: secret ? { payload: secret.payload, slots: secret.slots } : null,
+        // Only a watch-only wallet has a row with a name; the passkey wallet, a seed, and a private key have none.
+        ...(names ? { name: row?.name ?? null } : {}),
       };
     };
     const others = [
@@ -314,6 +346,18 @@ export class WalletsService {
       ...rows.map((row) => view(row.id, row.kind, row.createdAt, keySecrets.get(row.id), row)),
     ].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
     return { items: [view(null, 'passkey', createdAt, undefined), ...others] };
+  }
+
+  /**
+   * The name of a create request (feature `walletNames`): while the feature is on, absent or null is no name and a
+   * string is checked (`parseWalletName`); while it is off the field is ignored, as every unknown field was before the
+   * feature.
+   */
+  private createName(value: unknown): string | null {
+    if (!this.features.isEnabled('walletNames') || value === undefined) {
+      return null;
+    }
+    return parseWalletName(value);
   }
 
   /** The view of one wallet of the account, right after it was stored. */
@@ -325,10 +369,14 @@ export class WalletsService {
   /**
    * Adds an address wallet: 1 to 50 addresses of any standard type (P2PKH, P2SH, P2WPKH, P2WSH, P2TR) of the
    * blockchain, duplicates merged. 400 `AddressInvalid`, 409 `TooManyWallets`, 409 `AddressInOtherWallet`, 409
-   * `TooManyAddresses`.
+   * `TooManyAddresses`; with the feature `walletNames`, 400 `WalletNameInvalid` for a `name` it refuses.
    */
-  async createAddressWallet(walletAccountId: string, body: { blockchain: string; addresses: unknown }) {
+  async createAddressWallet(
+    walletAccountId: string,
+    body: { blockchain: string; addresses: unknown; name?: unknown },
+  ) {
     const network = this.network(body.blockchain);
+    const name = this.createName(body.name);
     const raw = body.addresses;
     if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_WALLET_ADDRESSES) {
       throw walletError(400, 'AddressInvalid');
@@ -353,6 +401,7 @@ export class WalletsService {
       [...decoded.values()],
       MAX_WATCH_WALLETS_PER_ACCOUNT,
       MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+      name,
     );
     return isRefusal(id) ? refused(id) : this.one(walletAccountId, id);
   }
@@ -364,13 +413,15 @@ export class WalletsService {
    * it answers that wallet with `created` false and adds no wallet (the answer is read like the list, which tops up the
    * account's `xpub` wallets). 400 `ExtendedKeyInvalid`, 409 `TooManyWallets`, 409
    * `DescriptorRegisteredInAccount` (the passkey wallet, an imported seed, or an `xpub` wallet with another descriptor),
-   * 409 `TooManyAddresses`.
+   * 409 `TooManyAddresses`. With the feature `walletNames`, a `name` is stored with a new wallet (400
+   * `WalletNameInvalid` for one it refuses); the existing wallet keeps its name.
    */
   async createXpubWallet(
     walletAccountId: string,
-    body: { blockchain: string; extendedKey: string; scriptType?: string },
+    body: { blockchain: string; extendedKey: string; scriptType?: string; name?: unknown },
   ): Promise<{ wallet: WalletView; created: boolean }> {
     const network = this.network(body.blockchain);
+    const name = this.createName(body.name);
     if (body.extendedKey.length > MAX_EXTENDED_KEY_LENGTH) {
       throw walletError(400, 'ExtendedKeyInvalid');
     }
@@ -382,6 +433,7 @@ export class WalletsService {
       descriptorAccountKey(parsed),
       MAX_WATCH_WALLETS_PER_ACCOUNT,
       MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+      name,
     );
     if (typeof stored === 'string') {
       refused(stored);
@@ -447,6 +499,29 @@ export class WalletsService {
     if (removed !== true) {
       refused(removed);
     }
+  }
+
+  /**
+   * Sets or clears (null) the name of a watch-only wallet (`xpub` or `address`) of the account (feature `walletNames`)
+   * and answers the wallet as the list shows it. The name is checked first (400 `WalletNameInvalid`). Only these kinds
+   * carry a name here: the passkey wallet, a seed, and a private-key wallet of the account answer 409
+   * `WalletNameNotSupported` (the name of a seed or a private key stays inside its ciphertext). Never data of another
+   * account: another account's id answers 404 `WalletNotFound` like an unknown one.
+   */
+  async rename(walletAccountId: string, rawId: string, body: { name: unknown }): Promise<WalletView> {
+    const name = parseWalletName(body.name);
+    if (rawId === PASSKEY_WALLET_ID) {
+      throw walletError(409, 'WalletNameNotSupported');
+    }
+    const id = pathId(rawId);
+    if (await this.store.rename(walletAccountId, id, name)) {
+      return this.one(walletAccountId, id);
+    }
+    const seeds = await this.secrets.list(walletAccountId, 'imported-seed');
+    if ((await this.store.kind(walletAccountId, id)) === 'private-key' || seeds.some((seed) => seed.id === id)) {
+      throw walletError(409, 'WalletNameNotSupported');
+    }
+    throw walletError(404, 'WalletNotFound');
   }
 
   /**

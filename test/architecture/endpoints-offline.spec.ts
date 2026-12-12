@@ -232,6 +232,25 @@ function cases(context: Context): Case[] {
       session: true,
     },
 
+    // Settings of the account (feature walletSettings, switched on for this test): the database of this service only.
+    {
+      route: 'GET /v1/wallet/settings',
+      label: 'settings of the account',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/settings',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/settings',
+      label: 'change the display currency',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/settings',
+      session: true,
+      json: { currency: 'EUR' },
+    },
+
     {
       route: 'PUT /v1/wallet/addresses',
       label: 'store a bitcoin address',
@@ -928,6 +947,16 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: '/v1/wallet/wallets/00000000-0000-4000-8000-00000000c001/slots/00000000-0000-4000-8000-00000000d001/delete',
       session: true,
+    },
+    {
+      route: 'POST /v1/wallet/wallets/:id/name',
+      label: 'name a watch-only wallet (feature walletNames)',
+      status: 404,
+      code: 'WalletNotFound',
+      method: 'POST',
+      path: '/v1/wallet/wallets/00000000-0000-4000-8000-00000000c001/name',
+      session: true,
+      json: { name: 'Savings' },
     },
     {
       route: 'POST /v1/wallet/wallets/:id/delete',
