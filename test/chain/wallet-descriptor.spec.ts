@@ -241,3 +241,51 @@ describe('account descriptors of an imported seed (M-03 part B)', () => {
     expect(() => parseWalletDescriptor(stored, mainnet, DESCRIPTOR_SCRIPT_TYPES)).not.toThrow();
   });
 });
+
+describe('account descriptors of an xpub wallet with any origin (POST wallets/descriptor)', () => {
+  const master = HDKey.fromMasterSeed(Buffer.alloc(32, 9));
+  const testMaster = HDKey.fromMasterSeed(Buffer.alloc(32, 9), TEST_VERSIONS);
+  const xpub = (path: string) => master.derive(path).publicExtendedKey;
+  const any = { anyOrigin: true };
+
+  it('takes any origin path with the key at its depth, and answers that origin', () => {
+    const multisigPath = `wpkh([deadbeef/48h/0h/0h/2h]${xpub("m/48'/0'/0'/2'")}/<0;1>/*)`;
+    const parsed = parseWalletDescriptor(multisigPath, mainnet, DESCRIPTOR_SCRIPT_TYPES, any);
+    expect(parsed.origin).toEqual({
+      fingerprint: 0xdeadbeef,
+      path: [48, 0, 0, 2].map((step) => step + HARDENED_OFFSET),
+    });
+    expect(deriveAddress(parsed, 1, 3).publicKey).toEqual(master.derive("m/48'/0'/0'/2'/1/3").publicKey);
+    // Unhardened steps, the master key alone, and the account path of another network.
+    expect(
+      parseWalletDescriptor(`pkh([00000001/0/7]${xpub('m/0/7')}/<0;1>/*)`, mainnet, DESCRIPTOR_SCRIPT_TYPES, any)
+        .origin,
+    ).toEqual({ fingerprint: 1, path: [0, 7] });
+    expect(
+      parseWalletDescriptor(`tr([00000002]${xpub('m')}/<0;1>/*)`, mainnet, DESCRIPTOR_SCRIPT_TYPES, any).origin,
+    ).toEqual({ fingerprint: 2, path: [] });
+    const coin = `wpkh([00000003/84h/0h/0h]${testMaster.derive("m/84'/0'/0'").publicExtendedKey}/<0;1>/*)`;
+    expect(parseWalletDescriptor(coin, regtest, DESCRIPTOR_SCRIPT_TYPES, any).scriptType).toBe('wpkh');
+    // Without the option, a registered descriptor keeps the account path of its script type and network.
+    expect(() => parseWalletDescriptor(multisigPath, mainnet, DESCRIPTOR_SCRIPT_TYPES)).toThrow();
+    expect(() => parseWalletDescriptor(coin, regtest, DESCRIPTOR_SCRIPT_TYPES)).toThrow('account path');
+    // A standard account descriptor reads the same with the option.
+    const standard = `sh(wpkh([deadbeef/49h/0h/0h]${xpub("m/49'/0'/0'")}/<0;1>/*))`;
+    expect(parseWalletDescriptor(standard, mainnet, DESCRIPTOR_SCRIPT_TYPES, any)).toEqual(
+      parseWalletDescriptor(standard, mainnet, DESCRIPTOR_SCRIPT_TYPES),
+    );
+  });
+
+  it.each([
+    ['a key not at the depth of its origin', `wpkh([deadbeef/48h/0h/0h]${xpub("m/48'/0'/0'/2'")}/<0;1>/*)`, 'depth'],
+    ['a key of another network', `wpkh([deadbeef/48h/1h]${xpub("m/48'/1'")}/<0;1>/*)`, 'extended public key'],
+    ['a private key', `wpkh([deadbeef/48h]${master.derive("m/48'").privateExtendedKey}/<0;1>/*)`, 'private key'],
+    ['a text that is no account descriptor', 'wpkh([deadbeef/48h]not-a-key/<0;1>/*)', 'account descriptor'],
+    ['a step beyond 2^31', `wpkh([deadbeef/2147483648]${xpub('m/0')}/<0;1>/*)`, 'account descriptor'],
+    ['a script type that is not allowed', `tr([deadbeef/48h]${xpub("m/48'")}/<0;1>/*)`, 'account descriptor'],
+  ])('refuses %s', (_case, text, message) => {
+    const network = message === 'extended public key' ? regtest : mainnet;
+    const allowed = text.startsWith('tr(') ? (['wpkh'] as const) : DESCRIPTOR_SCRIPT_TYPES;
+    expect(() => parseWalletDescriptor(text, network, allowed, any)).toThrow(message);
+  });
+});
