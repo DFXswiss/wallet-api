@@ -192,6 +192,8 @@ export const STATUS_GROUP =
 
 /** The marker of a release record (A38 stage 3), read by release-gate-main.yml and scripts/release-gate-main.sh. */
 export const RELEASE_RECORD_MARKER = '<!-- A38-RELEASE-RECORD:v1 ';
+/** What the job condition looks for, also in the text before an edit: the tag of the marker alone. */
+export const RELEASE_RECORD_TAG = 'A38-RELEASE-RECORD:v1';
 /**
  * release-gate-main.yml: its sweep, a manual start on the default branch, a completed run on staging that was not
  * cancelled or skipped, or a comment of a user on a pull request that holds a release record or held one before an
@@ -204,8 +206,8 @@ export const RELEASE_GATE_JOB_IF =
   "github.event.workflow_run.conclusion != 'skipped' && github.event.workflow_run.head_branch == 'staging') || " +
   "(github.event_name == 'issue_comment' && github.event.issue.pull_request && " +
   "github.event.comment.user.type == 'User' && " +
-  `(contains(github.event.comment.body, '${RELEASE_RECORD_MARKER}') || ` +
-  `contains(github.event.changes.body.from, '${RELEASE_RECORD_MARKER}')))`;
+  `(contains(github.event.comment.body, '${RELEASE_RECORD_TAG}') || ` +
+  `contains(github.event.changes.body.from, '${RELEASE_RECORD_TAG}')))`;
 export const RELEASE_GATE_GROUP =
   `\${{ !(${RELEASE_GATE_JOB_IF}) && format('release-gate-main-idle-{0}', github.run_id) || ` +
   "'release-gate-main' }}";

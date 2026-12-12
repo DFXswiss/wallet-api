@@ -17,21 +17,25 @@
 #
 # A record is one line in a comment on the pull request:
 #   <!-- A38-RELEASE-RECORD:v1 {"kind":"release-review","head":"<40-hex sha>","result":"pass"} -->
-# kind is release-review or cloudflare-security-review, result pass or fail. A record counts only when its comment
-# - is by a GitHub user (`user.type` User, no bot) whose login is listed in .github/release-recorders.json
-#   ({"recorders":[...]}, read through the API from the DEFAULT branch, never from the pull request) and whose
-#   permission on this repository is admin, maintain or write; a missing, invalid or empty list lets no record count;
-# - was not posted through a GitHub App (`performed_via_github_app` null);
-# - was never edited (`updated_at` equals `created_at`): an edited record comment counts no more, so editing it
-#   withdraws it, as deleting it does.
-# For each kind the newest counting record of that head (by its comment's creation) decides, so a later `fail`
-# withdraws an earlier `pass`, and a record for another head never counts.
+# kind is release-review or cloudflare-security-review, result pass or fail. A record counts only when its comment is
+# by a GitHub user (`user.type` User, no bot) whose login is in RELEASE_RECORDERS and whose permission on this
+# repository is admin, maintain or write. RELEASE_RECORDERS comes from the Actions repository variable
+# A38_RELEASE_RECORDERS, which only an admin can change (no file of any branch counts): a JSON array of logins or a
+# comma-separated list; unset, empty or malformed (one entry that is no login is enough) lets no record count.
+# If any record comment of a kind that names this head was edited (`updated_at` differs from `created_at`) or posted
+# through a GitHub App (`performed_via_github_app` set), whoever wrote it, that kind does not pass: "edited record -
+# post a new record comment". A correction is a new comment, and the edited one is deleted.
+# Otherwise, for each kind the newest counting record of that head (by its comment's creation) decides, so a later
+# `fail` withdraws an earlier `pass`, and a record for another head never counts.
+#
+# The pull requests come from the API (every open pull request into main), never from an event's
+# workflow_run.pull_requests, which is empty for a run of a branch.
 #
 # The gate starts nothing: no workflow, no heavy suite, no re-run. It reads GitHub through the API only and runs no code
 # of a pull request. Every read that fails leaves its condition unmet, so an error fails the status, never passes it.
 #
-# Environment: REPO (owner/name), GH_TOKEN (for gh), RUN_URL (the target URL of the status), APP_REPO (default
-# DFXswiss/app). Tested by test/release-gate-main.spec.ts with a stand-in gh.
+# Environment: REPO (owner/name), GH_TOKEN (for gh), RUN_URL (the target URL of the status), RELEASE_RECORDERS,
+# APP_REPO (default DFXswiss/app). Tested by test/release-gate-main.spec.ts with a stand-in gh.
 
 set -euo pipefail
 
@@ -46,7 +50,6 @@ E2E_PATH=".github/workflows/${E2E_WORKFLOW}"
 KINDS=('release-review' 'cloudflare-security-review')
 CONDITIONS=5
 MARKER='<!-- A38-RELEASE-RECORD:v1 '
-RECORDERS_FILE='.github/release-recorders.json'
 sep=$'\x1f'
 
 reasons=()
@@ -57,29 +60,28 @@ recorders_problem=""
 
 reason() { reasons+=("$1"); }
 
-# load_recorders: the lower-cased logins of RECORDERS_FILE on the default branch, one per line, in `recorders`; when
-# there are none, why, in `recorders_problem`.
+# load_recorders: the lower-cased logins of RELEASE_RECORDERS (the repository variable A38_RELEASE_RECORDERS), one per
+# line, in `recorders`; when there are none, why, in `recorders_problem`. A JSON array of strings, or logins separated
+# by commas (spaces around them allowed); a single entry that is no GitHub login makes the whole list invalid.
 load_recorders() {
-  local default_branch raw
+  local raw="${RELEASE_RECORDERS:-}" entry list=""
   recorders=""
-  if ! default_branch=$(gh api "repos/${REPO}" < /dev/null |
-    jq -er '.default_branch | select(type == "string" and test("^[A-Za-z0-9._/-]+$"))'); then
-    recorders_problem="the default branch could not be read, so no record counts"
-    return 0
+  recorders_problem="the repository variable A38_RELEASE_RECORDERS lists no valid recorder, so no record counts"
+  if [[ "${raw}" =~ ^[[:space:]]*\[ ]]; then
+    list=$(jq -er 'if type == "array" and length > 0 and all(type == "string") then .[] else error("invalid") end' \
+      <<< "${raw}" 2> /dev/null) || return 0
+  else
+    list=$(tr ',' '\n' <<< "${raw}")
   fi
-  if ! raw=$(gh api -H "Accept: application/vnd.github.raw" \
-    "repos/${REPO}/contents/${RECORDERS_FILE}?ref=${default_branch}" 2> /dev/null < /dev/null); then
-    recorders_problem="no ${RECORDERS_FILE} on ${default_branch}, so no record counts"
-    return 0
-  fi
-  if ! recorders=$(jq -er '.recorders
-      | if type == "array" and all(type == "string" and test("^[A-Za-z0-9-]+$")) then .[] | ascii_downcase
-        else error("invalid") end' <<< "${raw}" 2> /dev/null); then
-    recorders=""
-  fi
-  if [ -z "${recorders}" ]; then
-    recorders_problem="${RECORDERS_FILE} on ${default_branch} lists no valid recorder, so no record counts"
-  fi
+  while IFS= read -r entry; do
+    entry="${entry#"${entry%%[![:space:]]*}"}"
+    entry="${entry%"${entry##*[![:space:]]}"}"
+    if ! [[ "${entry}" =~ ^[A-Za-z0-9-]{1,39}$ ]]; then
+      recorders=""
+      return 0
+    fi
+    recorders+="${entry,,}"$'\n'
+  done <<< "${list}"
 }
 
 # recorder <login>: whether the login is listed (logins compare without letter case, as on GitHub).
@@ -184,7 +186,7 @@ e2e_green() {
 
 # records <number> <sha>: the two record conditions.
 records() {
-  local number="$1" sha="$2" pages lines kind _created id login rkind result
+  local number="$1" sha="$2" pages lines kind _created id login rtype rkind result tainted
   if [ -z "${recorders}" ]; then
     reason "${recorders_problem}"
     return 0
@@ -193,27 +195,35 @@ records() {
     reason "records: the comments of #${number} could not be read"
     return 0
   fi
-  # One line per record of this head, newest first: created, id, login, kind, result. Only comments of a user,
-  # not posted through an app and never edited.
+  # One line per record of this head in any comment, newest first: created, id, login, user type, kind, result, and
+  # whether the comment was edited or posted through an app ("tainted").
   if ! lines=$(jq -rs --arg head "${sha}" --arg sep "${sep}" --arg marker "${MARKER}" '[.[][]?
-      | select(.user.type == "User")
-      | select(.performed_via_github_app == null)
-      | select(.created_at != null and .updated_at == .created_at)
       | . as $c
       | ($c.body // "") | [scan($marker + "(\\{[^\\n]*?\\}) -->")[0]][]
       | (try fromjson catch null) | select(type == "object" and .head == $head)
-      | {created: $c.created_at, id: $c.id, login: $c.user.login,
-         kind: (.kind | tostring), result: (.result | tostring)}]
+      | {created: ($c.created_at // ""), id: $c.id, login: ($c.user.login // ""), type: ($c.user.type // ""),
+         kind: (.kind | tostring), result: (.result | tostring),
+         tainted: (($c.created_at == null) or ($c.updated_at != $c.created_at) or ($c.performed_via_github_app != null))}]
       | sort_by(.created, .id) | reverse | .[]
-      | [.created, (.id | tostring), .login, .kind, .result] | join($sep)' <<< "${pages}"); then
+      | [.created, (.id | tostring), .login, .type, .kind, .result, (.tainted | tostring)] | join($sep)' \
+    <<< "${pages}"); then
     reason "records: the comments of #${number} could not be parsed"
     return 0
   fi
   for kind in "${KINDS[@]}"; do
-    local decided=""
-    while IFS="${sep}" read -r _created id login rkind result; do
+    local decided="" tainted_id=""
+    while IFS="${sep}" read -r _created id login rtype rkind result tainted; do
+      [ -n "${id:-}" ] || continue
+      if [ "${rkind}" = "${kind}" ] && [ "${tainted}" != "false" ]; then tainted_id="${id}"; fi
+    done <<< "${lines}"
+    if [ -n "${tainted_id}" ]; then
+      reason "${kind}: edited record - post a new record comment (comment ${tainted_id} was edited or posted through an app)"
+      continue
+    fi
+    while IFS="${sep}" read -r _created id login rtype rkind result tainted; do
       [ -n "${id:-}" ] || continue
       [ "${rkind}" = "${kind}" ] || continue
+      [ "${rtype}" = "User" ] || continue
       recorder "${login}" || continue
       writer "${login}" || continue
       decided="${result}${sep}${id}"

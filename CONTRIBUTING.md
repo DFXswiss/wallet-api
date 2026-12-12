@@ -346,31 +346,33 @@ for that head SHA, `failure` otherwise, also when a read fails. The judgement is
   ```
 
   `kind` is `release-review` or `cloudflare-security-review`. `result` is `pass` or `fail`. A record counts only for
-  the head it names, and only
-  when its comment
-  - is by a GitHub user (`user.type` `User`, no bot) whose login is listed in `.github/release-recorders.json`
-    (`{"recorders": [...]}`) and whose permission on this repository is admin, maintain or write. The gate reads that
-    list through the API from the default branch, never from a pull request, so a list changed on a pull request head
-    counts only once it is merged into `develop`. A missing, invalid or empty list lets no record count. The list is
-    shipped empty; the owner fills it with the logins that may record a release (the agent accounts of the platform are
-    users with write access too, so write access alone is not enough);
-  - was not posted through a GitHub App (`performed_via_github_app` empty);
-  - was never edited: an edited record comment counts no more, so editing a record withdraws it, as deleting it does.
-    A correction is a new comment.
+  the head it names, and only when its comment is by a GitHub user (`user.type` `User`, no bot) whose login is listed
+  in the Actions repository variable `A38_RELEASE_RECORDERS` and whose permission on this repository is admin,
+  maintain or write. The variable holds a JSON array of logins (`["login-a", "login-b"]`) or logins separated by
+  commas; it is unset today. Unset, empty or malformed (one entry that is no GitHub login is enough) lets no record
+  count. Only an admin can change a repository variable; no file counts, on any branch, since `develop` can be changed
+  by pull requests of agents. The agent accounts of the platform are users with write access, so write access alone is
+  not enough.
 
-  Per kind the newest counting record of the head decides (by its comment's creation), so a later `fail` withdraws an
-  earlier `pass`. The release review and the security review put their record into their own comment.
+  If any record comment of a kind that names the head was edited or posted through a GitHub App
+  (`performed_via_github_app` set), whoever wrote it, that kind does not pass: "edited record - post a new record
+  comment". Delete the edited comment and post the record again in a new one.
+
+  Otherwise per kind the newest counting record of the head decides (by its comment's creation), so a later `fail`
+  withdraws an earlier `pass`. The release review and the security review put their record into their own comment.
 
 The gate starts nothing: no heavy suite, no light check, no re-run. It runs from the default branch on the completion
 of a run on `staging` (a heavy suite, the light checks, the signal "Release source branch"), on a comment of a user that
-holds a release record or held one before an edit, every 10 minutes and by hand on the default branch (a manual start on
+holds the tag `A38-RELEASE-RECORD:v1` or held it before an edit (so editing a record out re-judges), every 10 minutes
+and by hand on the default branch (a manual start on
 another ref is skipped); its job is skipped for every other event and takes no runner. Every run judges every pull
 request into `main` from the current state, so the next run withdraws a success after a failed run, an edited or
 deleted record or a new head; the 10-minute sweep catches what no event reports (for example a heavy run started on
 another branch at the same commit). All judging runs share one concurrency group whatever started them (each run
 judges every pull request into `main`, so one group per pull request would let two runs post for the same head out of
-order); a run in progress is never cancelled and the newest waiting run decides. Like the two release statuses, it
-reads through the API, checks out only the default branch and runs no pull request code.
+order); a run in progress is never cancelled and the newest waiting run decides. The pull requests into `main` come
+from the API, never from the event (`workflow_run.pull_requests` is empty for a run of a branch). Like the two release
+statuses, it reads through the API, checks out only the default branch and runs no pull request code.
 
 Limits:
 
@@ -379,17 +381,19 @@ Limits:
   (fail closed); a token that may read the app's Actions logs is then the fix. The log line is written by the app's
   workflow, so a change of that line in the app (its text or order) also leaves the status `failure` until the gate
   follows it.
-- The source of the status: it is posted with the token of GitHub Actions, as the two release statuses are, so the
-  limits described for those two gates apply to it as well: a job of a pull request that posts a status of the same
-  name, as described for the two gates of pull requests
-  into `staging` and `main` above, with the same fix (a dedicated GitHub App). Before the gate's first status on a new
-  head the required status is missing, which blocks the merge. A manual start on another ref runs that ref's copy of
-  the workflow, which a branch can change; the default branch's definition skips such a start, but a changed copy
-  could still post the status. Requiring the status with the expected source "GitHub Actions" does not tell the two
-  apart, since both are GitHub Actions. A ruleset "Require workflows to pass" that pins `release-gate-main.yml` of the
-  default branch is recommended, but it adds little today: GitHub runs such a required workflow for pull request
-  events, which this gate does not take (CI start rule), and the gate's job ends green whatever status it posts, so the
-  rule could at most prove that the pinned file ran. Only the dedicated GitHub App closes the gap.
+- Forged statuses: any account that can push a branch of this repository can add a workflow that posts a status
+  `Release gate (main)` with the source GitHub Actions, the same source as the gate's (a job of a pull request with
+  `statuses: write`, or a changed copy of this workflow started by hand on another ref; the default branch's definition
+  skips such a start, a changed copy need not). Requiring the status with the expected source "GitHub Actions" does not
+  tell them apart. The ruleset "Require workflows to pass" of `main`, pinned to `.github/workflows/release-gate-main.yml`
+  of the default branch, is therefore a required admin setting. Stated plainly: as this gate is built today it still
+  does not hold against a forged status, because GitHub runs a required workflow on the events of the pull request,
+  which this gate does not take (CI start rule), and the gate's job ends green whatever status it posts, so the rule
+  proves only that the pinned file ran. Where the ruleset is unavailable, the gate does not hold against a forged
+  status at all. Closing the gap needs a source a branch cannot use: a dedicated GitHub App whose key only the default
+  branch's environment holds, with the required check pinned to it (as for the two release statuses), or a gate job
+  that runs on the release pull request and fails with a failing verdict, pinned by that ruleset. Before the gate's
+  first status on a new head the required status is missing, which blocks the merge.
 - Until an admin requires `Release gate (main)` on `main`, the status is information only.
 
 Where two rules meet (each read so that both hold):
@@ -577,7 +581,7 @@ dispatch runs the workflow file of the branch's new tip. Changes to workflow fil
 ### Runs on comments are part of the review process
 
 The release gate of `main` (`release-gate-main.yml`, section "Test and review protocol") also runs a job for a comment
-on a pull request, only for one with a release record (`<!-- A38-RELEASE-RECORD:v1 `) whose author is a person
+on a pull request, only for one that holds the tag `A38-RELEASE-RECORD:v1` or held it before an edit, whose author is a person
 (`user.type` `User`); it reads the runs and records of the pull requests into `main` and posts a status, and builds and
 tests nothing. Apart from it, two workflows run a job for comments, and only for A38 comments of the review process: the gate (above) for a
 Review 1 comment with `"defects":0`, and the guard (`a38-guard.yml`) for a comment that carries the Review marker

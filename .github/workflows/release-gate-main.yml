@@ -2,9 +2,11 @@
 # "Release gate (main)" on the head of every open pull request into main. It is `success` only when, on exactly that
 # head, the light checks, every heavy suite of this repository and the app's full-stack E2E with wallet-api at that head
 # succeeded, and the release review and the Cloudflare security review are recorded as passed; otherwise `failure`.
-# The judgement is
-# scripts/release-gate-main.sh, which states the conditions, the record format and who may record
-# (.github/release-recorders.json on the default branch).
+# The judgement is scripts/release-gate-main.sh, which states the conditions and the record format. Who may record is
+# the Actions repository variable A38_RELEASE_RECORDERS, which only an admin can change (no file of any branch).
+# Any account that can push a branch can add a workflow that posts a forged "Release gate (main)" status with the source
+# GitHub Actions. The gate holds against that only with the ruleset "Require workflows to pass" pinned to this file on
+# the default branch (CONTRIBUTING.md, "Test and review protocol"); without it, it does not.
 # It starts nothing: no heavy suite, no light check, no re-run. A person starts the heavy suites by hand on the head
 # (gh workflow run wallet-api-heavy.yml --ref staging), as the CI start rule says.
 # It runs from the default branch only: workflow_run, issue_comment and schedule always do, and a manual start runs
@@ -46,13 +48,13 @@ permissions:
 # lasts at most 3 minutes, so a start waits at most 3 minutes and ends within 6. A start with nothing to do gets a
 # group of its own, so it never replaces a waiting judgement, and its job is skipped and takes no runner.
 concurrency:
-  group: ${{ !(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'cancelled' && github.event.workflow_run.conclusion != 'skipped' && github.event.workflow_run.head_branch == 'staging') || (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.user.type == 'User' && (contains(github.event.comment.body, '<!-- A38-RELEASE-RECORD:v1 ') || contains(github.event.changes.body.from, '<!-- A38-RELEASE-RECORD:v1 ')))) && format('release-gate-main-idle-{0}', github.run_id) || 'release-gate-main' }}
+  group: ${{ !(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'cancelled' && github.event.workflow_run.conclusion != 'skipped' && github.event.workflow_run.head_branch == 'staging') || (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.user.type == 'User' && (contains(github.event.comment.body, 'A38-RELEASE-RECORD:v1') || contains(github.event.changes.body.from, 'A38-RELEASE-RECORD:v1')))) && format('release-gate-main-idle-{0}', github.run_id) || 'release-gate-main' }}
   cancel-in-progress: false
 
 jobs:
   gate:
     name: Judge pull requests into main
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'cancelled' && github.event.workflow_run.conclusion != 'skipped' && github.event.workflow_run.head_branch == 'staging') || (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.user.type == 'User' && (contains(github.event.comment.body, '<!-- A38-RELEASE-RECORD:v1 ') || contains(github.event.changes.body.from, '<!-- A38-RELEASE-RECORD:v1 ')))
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'cancelled' && github.event.workflow_run.conclusion != 'skipped' && github.event.workflow_run.head_branch == 'staging') || (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.user.type == 'User' && (contains(github.event.comment.body, 'A38-RELEASE-RECORD:v1') || contains(github.event.changes.body.from, 'A38-RELEASE-RECORD:v1')))
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -67,4 +69,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # who may record: a repository variable only an admin can change; unset or malformed lets no record count
+          RELEASE_RECORDERS: ${{ vars.A38_RELEASE_RECORDERS }}
         run: bash scripts/release-gate-main.sh

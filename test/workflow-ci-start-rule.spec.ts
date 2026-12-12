@@ -831,7 +831,7 @@ export const STABLE_CONTROL_HASHES: Record<string, string> = {
   'release-source-branch.yml': '749ea36e675907d88f4f1319656eeb436b4c1464e052dffca0c2780592b3fe8a',
   'release-pr-author.yml': 'bc7fa295979c51e0d1639df634024b7a107989580a0eaddb334efee4cef150b6',
   'release-pr-status.yml': '633bc0a735904f021d7d923fe700d003074d03be7aabb4bef7f22bef925d09ac',
-  'release-gate-main.yml': '7b4d440718dcf372ff2f9252e046d3b9aa01bff3d6021b9eceb9fd3712295af8',
+  'release-gate-main.yml': '3a143f6e2d7e1be448e28952a16f57ca3ffc483b3da729e3736c785d18dbcdfb',
 };
 // The gate's script alone, pinned exactly (also covered by the hash of its file).
 export const GATE_SCRIPT_SHA256 = '7c8c92402ba28f53153423b9b90bf5ba55636fd2ba48db92a9377705de104353';

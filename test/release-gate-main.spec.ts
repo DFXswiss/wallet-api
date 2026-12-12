@@ -31,6 +31,7 @@ const workflowFile = join(root, '.github', 'workflows', 'release-gate-main.yml')
 const scriptFile = join(root, 'scripts', 'release-gate-main.sh');
 const readYaml = (file: string) => parse(readFileSync(file, 'utf8')) as Mapping;
 const script = readFileSync(scriptFile, 'utf8');
+const workflowText = readFileSync(workflowFile, 'utf8');
 
 const CONTEXT = 'Release gate (main)';
 const HEAD = 'a'.repeat(40);
@@ -93,7 +94,10 @@ describe('release gate of main: the workflow', () => {
     expect(String(steps[0].uses)).toMatch(/^actions\/checkout@[0-9a-f]{40}$/);
     expect(steps[0].with).toEqual({ 'persist-credentials': false });
     expect(steps[1].run).toBe('bash scripts/release-gate-main.sh');
-    expect(Object.keys(steps[1].env as Mapping).sort()).toEqual(['GH_TOKEN', 'REPO', 'RUN_URL']);
+    expect(Object.keys(steps[1].env as Mapping).sort()).toEqual(['GH_TOKEN', 'RELEASE_RECORDERS', 'REPO', 'RUN_URL']);
+    // who may record: only the repository variable, which only an admin can change
+    expect((steps[1].env as Mapping).RELEASE_RECORDERS).toBe('${{ vars.A38_RELEASE_RECORDERS }}');
+    expect(existsSync(join(root, '.github', 'release-recorders.json'))).toBe(false);
   });
 
   it('starts nothing: no workflow, no heavy suite, no re-run', () => {
@@ -140,6 +144,8 @@ describe('release gate of main: when its job runs', () => {
     ['a manual start on the default branch', dispatchContext('develop', {})],
     ['an edit that removes a record', edited('withdrawn', `text\n${record}`)],
     ['an edit that adds a record', edited(record, 'text')],
+    // the marker edited out, even a broken one: the tag alone in the old text re-judges
+    ['an edit that removes a broken marker', edited('withdrawn', 'A38-RELEASE-RECORD:v1 {"kind":')],
     [
       'a heavy run on staging',
       workflowRunContext({ event: 'workflow_dispatch', conclusion: 'success', branch: 'staging' }),
@@ -208,9 +214,9 @@ const fakeGh = [
   '  shift; printf "%s\\n" "$*" >> "${STUB_DIR}/posted"; exit 0',
   'fi',
   'case "${path}" in',
+  // the repository and any file on any ref: a recorder file, if a case offers one (it must never count)
   '  repos/DFXswiss/wallet-api) answer repo.json ;;',
-  // the recorder list as it is on one ref (raw contents)
-  '  repos/*/contents/.github/release-recorders.json\\?ref=*) answer "recorders-${path##*ref=}.raw" ;;',
+  '  repos/*/contents/*) answer recorder-file.raw ;;',
   // the app's full-stack E2E runs, and the raw log of a job
   '  repos/DFXswiss/app/actions/workflows/full-stack-e2e.yml/runs*) answer app-runs.json ;;',
   '  repos/DFXswiss/app/actions/jobs/*/logs) id="${path%/logs}"; answer "log-${id##*/}.txt" ;;',
@@ -245,8 +251,10 @@ interface Comment {
 }
 interface Fixture {
   // the default branch, and the recorder list per ref (raw file text); a missing ref answers 404
-  defaultBranch: string | null;
-  recorders: Record<string, string>;
+  // the repository variable A38_RELEASE_RECORDERS as the workflow passes it (undefined: unset), and a recorder file
+  // that the stand-in offers on every ref (null: none)
+  recorders: string | undefined;
+  recorderFile: string | null;
   pulls: Mapping[];
   lightRuns: Run[] | null;
   heavyRuns: Run[] | null;
@@ -290,9 +298,9 @@ function rec(kind: string, result = 'pass', extra: Mapping = {}, head = HEAD): s
 
 function base(): Fixture {
   return {
-    defaultBranch: 'develop',
-    // logins compare without letter case
-    recorders: { develop: JSON.stringify({ recorders: ['Releaser', 'reader'] }) },
+    // logins compare without letter case; the comma form with spaces
+    recorders: ' Releaser , reader',
+    recorderFile: null,
     pulls: [{ number: 125, head: { sha: HEAD } }],
     lightRuns: [{ id: 11, event: 'pull_request', created_at: '2026-12-12T11:00:00Z' }],
     heavyRuns: [{ id: 21, event: 'workflow_dispatch', created_at: '2026-12-12T11:10:00Z' }],
@@ -361,8 +369,8 @@ function runGate(
         })),
       );
     }
-    if (f.defaultBranch !== null) write('repo.json', { full_name: REPO, default_branch: f.defaultBranch });
-    for (const [ref, text] of Object.entries(f.recorders)) writeFileSync(join(dir, `recorders-${ref}.raw`), text);
+    write('repo.json', { full_name: REPO, default_branch: 'develop' });
+    if (f.recorderFile !== null) writeFileSync(join(dir, 'recorder-file.raw'), f.recorderFile);
     for (const [login, permission] of Object.entries(f.permissions)) {
       write(`permission-${login}.json`, { permission, role_name: permission });
     }
@@ -379,6 +387,7 @@ function runGate(
         REPO,
         GH_TOKEN: 'x',
         RUN_URL: 'https://example.invalid/run',
+        ...(f.recorders === undefined ? {} : { RELEASE_RECORDERS: f.recorders }),
       },
     });
     const read = (name: string) =>
@@ -461,17 +470,31 @@ const NEGATIVE: Record<string, Fixture> = {
   // a listed login with write whose comment GitHub reports as a bot's
   'the record comment is by a bot': edit((f) => (f.comments![0].type = 'Bot')),
   'comments unreadable': edit((f) => (f.comments = null)),
-  'no recorder list on the default branch': edit((f) => (f.recorders = {})),
-  'an empty recorder list': edit((f) => (f.recorders = { develop: '{ "recorders": [] }\n' })),
-  'an invalid recorder list': edit((f) => (f.recorders = { develop: 'recorders: [releaser]' })),
-  'a recorder list that is no list of logins': edit((f) => (f.recorders = { develop: '{"recorders":"releaser"}' })),
-  'the recorder list only on the pull request head': edit(
-    (f) => (f.recorders = { staging: JSON.stringify({ recorders: ['releaser'] }) }),
-  ),
-  'the default branch is unreadable': edit((f) => (f.defaultBranch = null)),
+  'the recorder variable is unset': edit((f) => (f.recorders = undefined)),
+  'an empty recorder list': edit((f) => (f.recorders = '')),
+  'an empty JSON recorder list': edit((f) => (f.recorders = '[]')),
+  'a recorder list with one malformed entry': edit((f) => (f.recorders = 'releaser, not a login!')),
+  'a recorder list with an empty entry': edit((f) => (f.recorders = 'releaser,')),
+  'a JSON recorder list with a non-string': edit((f) => (f.recorders = '["releaser", 5]')),
+  'a broken JSON recorder list': edit((f) => (f.recorders = '["releaser"')),
+  // a recorder file on every ref of the repository, but no variable: the file never counts
+  'a recorder file on a branch and no variable': edit((f) => {
+    f.recorders = undefined;
+    f.recorderFile = JSON.stringify({ recorders: ['releaser'] });
+  }),
   'the records come from an unlisted admin': edit((f) => (f.comments![0].login = 'unlisted')),
   'the record comment was edited': edit((f) => (f.comments![0].edited = '2026-12-12T12:30:00Z')),
   'the record comment was posted through an app': edit((f) => (f.comments![0].app = { slug: 'some-app' })),
+  // a valid record stays, but another comment naming the head for that kind was edited (by anyone): the kind fails
+  'an edited record of another author blocks its kind': edit((f) =>
+    f.comments!.push({
+      id: 503,
+      login: 'stranger',
+      body: rec('release-review'),
+      updated_at: '2026-12-12T11:00:00Z',
+      edited: '2026-12-12T11:05:00Z',
+    }),
+  ),
   'no app run after the head commit': edit((f) => (f.appRuns = [])),
   'app runs unreadable': edit((f) => (f.appRuns = null)),
   'the app run logged another wallet-api commit': edit((f) => (f.logs[77] = resolveLog(OTHER))),
@@ -541,16 +564,22 @@ describeScript('release gate of main: the script', () => {
     expect(verdict(f)).toBe('success');
   });
 
-  it('reads the recorder list only from the default branch, and ships it empty', () => {
-    const result = runGate(base());
+  it('takes the recorders only from the repository variable, as a comma list or a JSON array', () => {
+    // a JSON array counts like the comma form
+    expect(verdict(edit((f) => (f.recorders = '["releaser", "reader"]')))).toBe('success');
+    // a recorder file offered on every ref is never read and never counts
+    const result = runGate(edit((f) => (f.recorderFile = JSON.stringify({ recorders: ['releaser'] }))));
     expect(result.status).toBe(0);
-    expect(result.calls.filter((call) => call.includes('release-recorders.json'))).toEqual([
-      `gh api -H Accept: application/vnd.github.raw repos/${REPO}/contents/.github/release-recorders.json?ref=develop`,
-    ]);
-    const shipped = readFileSync(join(root, '.github', 'release-recorders.json'), 'utf8');
-    expect(JSON.parse(shipped)).toEqual({ recorders: [] });
-    // the shipped list lets no record count
-    expect(verdict(edit((f) => (f.recorders = { develop: shipped })))).toBe('failure');
+    expect(result.calls.filter((call) => call.includes('/contents/'))).toEqual([]);
+    expect(script).not.toContain('release-recorders.json');
+  });
+
+  it('lists the pull requests into main through the API, never from the event', () => {
+    const result = runGate(base());
+    expect(result.calls).toContain(`gh api --paginate repos/${REPO}/pulls?state=open&base=main&per_page=100`);
+    // the event (and its workflow_run.pull_requests, empty for a run of a branch) is not read
+    expect(script).not.toContain('GITHUB_EVENT_PATH');
+    expect(workflowText).not.toContain('pull_requests');
   });
 
   it('posts nothing when there is no pull request into main, and nothing unchanged', () => {
@@ -591,7 +620,11 @@ describeScript('release gate of main: the script', () => {
       'no release-review record',
     ],
     ['the writer of a record', [['      writer "${login}" || continue\n', '']], 'the records come from a reader'],
-    ['the user type of a record', [['      | select(.user.type == "User")\n', '']], 'the record comment is by a bot'],
+    [
+      'the user type of a record',
+      [['      [ "${rtype}" = "User" ] || continue\n', '']],
+      'the record comment is by a bot',
+    ],
     ['the recorder list', [['      recorder "${login}" || continue\n', '']], 'the records come from an unlisted admin'],
     [
       'no list lets no record count',
@@ -602,19 +635,24 @@ describeScript('release gate of main: the script', () => {
       'an empty recorder list',
     ],
     [
-      'the list of the default branch',
-      [['?ref=${default_branch}"', '?ref=staging"']],
-      'the recorder list only on the pull request head',
+      'one malformed entry invalidates the list',
+      [['      recorders=""\n      return 0\n    fi\n    recorders+=', '      continue\n    fi\n    recorders+=']],
+      'a recorder list with one malformed entry',
     ],
     [
-      'unedited record comments',
-      [['      | select(.created_at != null and .updated_at == .created_at)\n', '']],
+      'an edited record taints its kind',
+      [['($c.updated_at != $c.created_at)', 'false']],
       'the record comment was edited',
     ],
     [
-      'no record through an app',
-      [['      | select(.performed_via_github_app == null)\n', '']],
+      'a record through an app taints its kind',
+      [['($c.performed_via_github_app != null)', 'false']],
       'the record comment was posted through an app',
+    ],
+    [
+      'a tainted record blocks its kind whoever wrote it',
+      [['    if [ -n "${tainted_id}" ]; then', '    if false; then']],
+      'an edited record of another author blocks its kind',
     ],
     ['the result of a record', [['if [ "${result}" != "pass" ]; then', 'if false; then']], 'a record says fail'],
     [
