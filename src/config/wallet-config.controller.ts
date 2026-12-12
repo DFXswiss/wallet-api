@@ -1,6 +1,7 @@
 import { Controller, Get } from '@nestjs/common';
 import { ApiOkResponse, ApiProperty, ApiTags } from '@nestjs/swagger';
 import { WalletConfigResponse, WalletFamilies } from './wallet-families';
+import { WalletFeature, WalletFeatures } from './wallet-features';
 
 class WalletFamiliesDto {
   @ApiProperty({ description: 'Bitcoin on-chain', example: true })
@@ -13,20 +14,83 @@ class WalletFamiliesDto {
   evm: boolean;
 }
 
-class WalletConfigDto implements WalletConfigResponse {
+class WalletFeaturesDto {
+  @ApiProperty({ description: 'Central registry of networks and assets (GET /v1/wallet/assets)', example: false })
+  assetList: boolean;
+
+  @ApiProperty({
+    description:
+      'PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/:id/receipt, /v1/wallet/history/export/cointracking)',
+    example: false,
+  })
+  businessReceipts: boolean;
+
+  @ApiProperty({
+    description: 'PDF receipt of a chain transaction (GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt)',
+    example: false,
+  })
+  chainReceipts: boolean;
+
+  @ApiProperty({
+    description: 'DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history)',
+    example: false,
+  })
+  dfxHistory: boolean;
+
+  @ApiProperty({ description: 'EUR and CHF balances of the linked DFX account (GET /v1/wallet/fiat)', example: false })
+  fiatBalances: boolean;
+
+  @ApiProperty({ description: 'BIP-32 derivation for a hardware wallet (bip32Derivation of prepare)', example: false })
+  hardwareWallets: boolean;
+
+  @ApiProperty({ description: 'Wallet seed of a passkey without PRF under a personal password', example: false })
+  passwordWallet: boolean;
+
+  @ApiProperty({
+    description: 'Pre-computed portfolio value and its history (GET /v1/wallet/portfolio[/history])',
+    example: false,
+  })
+  portfolioHistory: boolean;
+
+  @ApiProperty({
+    description:
+      'Per-session secret for keeping the passkey wallet over a page reload (POST /v1/wallet/session/reload-secret)',
+    example: false,
+  })
+  sessionReloadSecret: boolean;
+
+  @ApiProperty({ description: 'DFX Ultra 2-of-3 multisig account (/v1/wallet/ultra/:blockchain/*)', example: false })
+  ultra: boolean;
+
+  @ApiProperty({
+    description: 'Wallet list, watch-only and private-key wallets of the account (/v1/wallet/wallets)',
+    example: false,
+  })
+  walletManagement: boolean;
+}
+
+export type WalletConfigAnswer = WalletConfigResponse & { features: Record<WalletFeature, boolean> };
+
+class WalletConfigDto implements WalletConfigAnswer {
   @ApiProperty({ type: WalletFamiliesDto })
   families: WalletFamiliesDto;
+
+  @ApiProperty({ type: WalletFeaturesDto })
+  features: WalletFeaturesDto;
 }
 
 @ApiTags('config')
 @Controller('wallet/config')
 export class WalletConfigController {
-  constructor(private readonly families: WalletFamilies) {}
+  constructor(
+    private readonly families: WalletFamilies,
+    private readonly features: WalletFeatures,
+  ) {}
 
-  // Public: the app shows exactly the families that are true here.
+  // Public: the app shows exactly the families and features that are true here.
   @Get()
   @ApiOkResponse({ type: WalletConfigDto })
-  get(): WalletConfigResponse {
-    return this.families.toResponse();
+  get(): WalletConfigAnswer {
+    return { ...this.families.toResponse(), features: this.features.toResponse() };
   }
 }

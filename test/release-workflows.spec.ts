@@ -2,8 +2,7 @@ import { readdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { parse } from 'yaml';
 
-// The release secrets (Docker Hub, dispatch) and the identity token of the image publish endpoint are protected by
-// GitHub environments, not by the branch check inside a workflow file that a branch can edit
+// The release secrets (Docker Hub, dispatch) and any identity token are protected by GitHub environments, not by the branch check inside a workflow file that a branch can edit
 // (docs/release-image.md, "GitHub settings of the release workflows").
 //
 // Each workflow is parsed as YAML (the `yaml` package, YAML 1.2 as GitHub reads it; anchors, aliases and merge keys
@@ -133,6 +132,7 @@ function environmentOf(job: Job): string | undefined {
   return typeof name === 'string' && knownEnvironments.includes(name) ? name : undefined;
 }
 
+// Every job that reads a secret runs in an environment; there is no exemption.
 function unprotectedJobs(file: string, text: string): string[] {
   return jobsOf(text)
     .filter((job) => usesSecrets(job) && !environmentOf(job))
@@ -153,7 +153,6 @@ function workflowLevelUse(text: string): string[] {
 
 const releaseWorkflows = [
   { file: 'wallet-api-dev.yml', environment: 'development', branch: 'develop' },
-  // Each environment deploys its own branch: develop -> DEV, staging -> STG, main -> PRD.
   { file: 'wallet-api-stg.yml', environment: 'staging', branch: 'staging' },
   { file: 'wallet-api-prd.yml', environment: 'production', branch: 'main' },
 ];
@@ -452,54 +451,87 @@ describe('release workflows', () => {
     expect(first.run).toContain(`if [ "\${REF}" != "refs/heads/${branch}" ]; then`);
   });
 
-  // One image build per branch: DEV and STG only build the image and move their tag. The DEV and STG hosts fetch the
-  // tag themselves, so neither workflow deploys, connects to a host, requests an identity token or notifies anything.
-  const testWorkflows = releaseWorkflows.filter(({ file }) => file !== 'wallet-api-prd.yml');
-  const deployOrNotify = /dispatch|image-published|id-token|ssh|scp|cloudflared|deploy_|curl|gh api|gh workflow/i;
-
-  it.each(testWorkflows)('$file only builds and tags its image, with no deploy or notify step', ({ file }) => {
-    const jobs = jobsOf(readWorkflow(file));
-    expect(jobs.map((job) => job.id).sort()).toEqual(['build-and-push', 'promote']);
-    const offending = jobs.flatMap((job) =>
-      stringsOf(job.body, job.id)
-        .filter(([path, text]) => !path.endsWith('{key}') && deployOrNotify.test(text))
-        .map(([path, text]) => `${path}: ${text.split('\n')[0]}`),
-    );
-    expect(offending).toEqual([]);
-    for (const job of jobs) expect(grantsIdentityToken(job.body.permissions)).toBe(false);
-    const promote = jobs.find((job) => job.id === 'promote') as Job;
-    const steps = (promote.body.steps as Mapping[]).map((step) => step.name);
-    expect(steps[steps.length - 1]).toBe('Promote channel tag');
+  // The release path develop -> staging -> main (CONTRIBUTING.md, "Branch flow and deployments").
+  it('opens the release pull requests develop -> staging and staging -> main', () => {
+    const workflow = parseWorkflow(readWorkflow('auto-release-pr.yaml'));
+    expect((workflow.on as Mapping).push).toEqual({ branches: ['develop', 'staging'] });
+    const [job] = jobsOf(readWorkflow('auto-release-pr.yaml'));
+    const create = (job.body.steps as Mapping[]).find((step) => step.name === 'Create draft release PRs when needed');
+    expect((create?.env as Mapping).PAIRS).toBe('develop:staging staging:main');
   });
 
-  // Nothing takes the release pull request into staging out of draft (the A38 guard excludes it): whoever merges it
-  // marks it ready once every other condition is met. The body of that pull request and both documents say so.
-  it('tells who marks the release pull request into staging ready', () => {
-    const flat = (text: string): string => text.replace(/\s+/g, ' ');
-    const root = join(__dirname, '..');
-    const body = readWorkflow('auto-release-pr.yaml');
-    expect(body).toContain(
-      "'Nothing takes this pull request out of draft by itself: the AI agent or person who merges it marks it ready once every other condition is met.'",
-    );
-    expect(flat(readFileSync(join(root, 'CONTRIBUTING.md'), 'utf8'))).toContain(
-      'nothing takes it out of draft by itself (the A38 guard excludes it): the AI agent or person who merges it marks it ready once every other condition is met',
-    );
-    expect(flat(readFileSync(join(root, 'README.md'), 'utf8'))).toContain(
-      'nothing takes it out of draft by itself: the AI agent or person who merges it marks it ready once every other condition is met',
-    );
+  // A same-repo pull request develop -> main shares the head SHA of the release pull request develop -> staging and
+  // fails its status "Release source branch"; the workflow closes it, whoever opened it.
+  it('closes every same-repo pull request between release branches that is no release pair', () => {
+    const [job] = jobsOf(readWorkflow('auto-release-pr.yaml'));
+    const create = (job.body.steps as Mapping[]).find((step) => step.name === 'Create draft release PRs when needed');
+    const run = create?.run as string;
+    expect(run).toContain('for head in develop staging; do');
+    expect(run).toContain('for base in staging main; do');
+    expect(run).toContain('case " ${PAIRS} " in *" ${head}:${base} "*) continue ;; esac');
+    expect(run).toContain('select(.head.repo.full_name == "\'"${GITHUB_REPOSITORY}"\'")');
+    expect(run).toContain('gh pr close "${number}" --repo "${GITHUB_REPOSITORY}" --comment "${stray_note}"');
+    // Closed regardless of the author, and before any release pull request is looked up or opened.
+    const stray = run.slice(0, run.indexOf('for pair in $PAIRS; do'));
+    expect(stray).toContain('stray_prs=');
+    expect(stray).not.toContain('author');
   });
 
-  it('detects a deploy or notify step in a test environment workflow', () => {
-    for (const text of [
-      'gh api "repos/${DISPATCH_REPO}/dispatches"',
-      "audience='https://image-published.example/v1/image-published'",
-      'ssh -i "$key" user@host dfx-api',
-      'id-token',
-    ]) {
-      expect(deployOrNotify.test(text)).toBe(true);
+  it('gates pull requests into staging and main by their source branch and author', () => {
+    for (const file of ['release-source-branch.yml', 'release-pr-author.yml']) {
+      const on = parseWorkflow(readWorkflow(file)).on as Mapping;
+      expect({ file, branches: (on.pull_request as Mapping).branches }).toEqual({
+        file,
+        branches: ['staging', 'main'],
+      });
     }
-    expect(deployOrNotify.test('docker buildx imagetools create --tag "${IMAGE}:${TAG}" "${IMAGE}:${HEAD_SHA}"')).toBe(
-      false,
+    const status = readWorkflow('release-pr-status.yml');
+    expect((parseWorkflow(status).on as Mapping).workflow_run).toEqual({
+      workflows: ['Release PR author', 'Release source branch', 'a38 pr event'],
+      types: ['completed'],
+    });
+    expect(status).toContain('for pair in staging:develop main:staging; do');
+    expect(status).toContain('"Release source branch"');
+    expect(status).toContain('"Release PR from the bot"');
+    expect(status).toContain('compare/main...${sha}');
+    expect(status).toContain('compare/develop...${sha}');
+    // The only checkout is the default branch (no ref, so never a ref of a pull request), without credentials.
+    const [statusJob] = jobsOf(status);
+    const checkouts = (statusJob.body.steps as Mapping[]).filter((step) =>
+      String(step.uses ?? '').startsWith('actions/checkout@'),
     );
+    expect(checkouts).toHaveLength(1);
+    expect(checkouts[0].with).toEqual({ 'fetch-depth': 0, 'persist-credentials': false });
+    expect(status.match(/actions\/checkout@/g)).toHaveLength(1);
+    for (const removed of ['staging-from-main.yml', 'main-from-develop.yml', 'main-pr-status.yml']) {
+      expect(workflowFiles()).not.toContain(removed);
+    }
+  });
+
+  // Two merge bases between a release head and its base make GitHub report a false conflict (DFXswiss/app#1854):
+  // the status and the release automation both run scripts/release-ancestry.sh and fail when it fails.
+  it('runs the release ancestry check in the status and before a release pull request', () => {
+    const status = readWorkflow('release-pr-status.yml');
+    expect(parseWorkflow(status).permissions).toEqual({
+      contents: 'read',
+      'pull-requests': 'read',
+      statuses: 'write',
+    });
+    expect(status).toContain(
+      'bash scripts/release-ancestry.sh "${base}" "origin/${base}" "${sha}" </dev/null || ancestry=failure',
+    );
+    expect(status).toContain('source_state[${sha}]=failure');
+    const [job] = jobsOf(readWorkflow('auto-release-pr.yaml'));
+    const create = (job.body.steps as Mapping[]).find((step) => step.name === 'Create draft release PRs when needed');
+    const run = create?.run as string;
+    const check = run.indexOf(
+      'if ! bash scripts/release-ancestry.sh "${base}" "origin/${base}" "origin/${head}"; then',
+    );
+    expect(check).toBeGreaterThan(-1);
+    // before the open release pull request is skipped and before a new one is created
+    expect(check).toBeLessThan(run.indexOf('is already open; skipping.'));
+    expect(check).toBeLessThan(run.indexOf('gh pr create'));
+    expect(run).toContain('failed="${failed} ${head}->${base}"');
+    expect(run.slice(run.lastIndexOf('done'))).toContain('exit 1');
   });
 });

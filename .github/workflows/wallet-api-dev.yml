@@ -1,9 +1,9 @@
-# DEV follows develop: every push to develop builds the image of the pushed commit once and points the tag beta at the
-# image of the develop head. Nothing deploys from here and nothing is notified: the DEV host fetches beta itself. STG
-# builds its own image from staging (wallet-api-stg.yml).
-# Every job that reads a secret runs in the environment `development`. Its deployment branch policy (develop only) and
-# its secrets are GitHub settings, not in this file: docs/release-image.md, "GitHub settings of the release workflows".
+# Every job that reads a secret runs in the environment `development`. Its deployment branch policy (develop only) and its
+# secrets are GitHub settings, not in this file: docs/release-image.md, "GitHub settings of the release workflows".
 # The branch check below stays as a second guard.
+# A deploy workflow of the CI start rule (CONTRIBUTING.md): no workflow concurrency, so every pushed head is built; the
+# promote job is serialized per tag with cancel-in-progress false: a promote in progress is never cancelled, a newer
+# promote replaces a waiting one of the same tag, and the newest head is promoted.
 name: wallet-api DEV
 
 on:
@@ -134,3 +134,21 @@ jobs:
         run: |
           set -euo pipefail
           docker buildx imagetools create --tag "${IMAGE}:${TAG}" "${IMAGE}:${HEAD_SHA}"
+
+      - name: Notify infrastructure
+        if: steps.image.outputs.promote == 'true' && github.event_name != 'push'
+        env:
+          GH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}
+          DISPATCH_REPO: ${{ secrets.DISPATCH_REPO }}
+          HEAD_SHA: ${{ steps.head.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN}" ] || [ -z "${DISPATCH_REPO}" ]; then
+            echo "::error::DISPATCH_TOKEN or DISPATCH_REPO is missing in this environment; the image-published notification was not sent"
+            exit 1
+          fi
+          gh api "repos/${DISPATCH_REPO}/dispatches" \
+            -f event_type=image-published \
+            -f "client_payload[image]=${IMAGE}" \
+            -f "client_payload[tag]=${TAG}" \
+            -f "client_payload[sha]=${HEAD_SHA}"

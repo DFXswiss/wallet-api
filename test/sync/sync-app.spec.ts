@@ -8,6 +8,7 @@ import {
   runFromProcess,
   startSync,
 } from '../../src/sync/sync-app';
+import { portfolioModule } from '../../src/sync/portfolio/portfolio.module';
 import { pricesModule } from '../../src/sync/prices/prices.module';
 import { MemoryLogger } from './support/fakes';
 
@@ -124,9 +125,12 @@ describe('startSync', () => {
     await job.run();
     expect(pool.query).toHaveBeenCalledWith('SELECT 1', []);
     const defaults = defaultDependencies();
-    // The core, prices, Bitcoin and Spark modules (Spark has no jobs while the spark family is off).
-    expect(defaults.modules).toHaveLength(4);
+    // The core, prices, Bitcoin, Spark, portfolio, DFX history and fiat balance modules (Spark has no jobs while the
+    // spark family is off, the portfolio none while its feature is off, the DFX history none while the feature
+    // dfxHistory is off, the fiat balances none while the feature fiatBalances is off).
+    expect(defaults.modules).toHaveLength(7);
     expect(defaults.modules.slice(0, 2)).toEqual([coreModule, pricesModule]);
+    expect(defaults.modules[4]).toBe(portfolioModule);
     const connected = defaults.connect('postgres://nobody@127.0.0.1:1/none', new MemoryLogger());
     await connected.close();
   });

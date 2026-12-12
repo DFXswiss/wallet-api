@@ -18,6 +18,18 @@ import { BtcProbeTurn1798490000000 } from '../migrations/1798490000000-BtcProbeT
 import { PasskeyCeremonyBegin1798720000000 } from '../migrations/1798720000000-PasskeyCeremonyBegin';
 import { EncryptedSecret1798730000000 } from '../migrations/1798730000000-EncryptedSecret';
 import { WalletSession1798740000000 } from '../migrations/1798740000000-WalletSession';
+import { AssetRegistry1798741200000 } from '../migrations/1798741200000-AssetRegistry';
+import { PreparedPaymentUnsubmittedIndex1798750000000 } from '../migrations/1798750000000-PreparedPaymentUnsubmittedIndex';
+import { PortfolioHistory1798800000000 } from '../migrations/1798800000000-PortfolioHistory';
+import { PasswordWallet1798810000000 } from '../migrations/1798810000000-PasswordWallet';
+import { DfxHistory1798950000000 } from '../migrations/1798950000000-DfxHistory';
+import { UltraMultisig1799000000000 } from '../migrations/1799000000000-UltraMultisig';
+import { WalletManagement1799010000000 } from '../migrations/1799010000000-WalletManagement';
+import { FiatBalance1799100000000 } from '../migrations/1799100000000-FiatBalance';
+import { PriceTick1799110000000 } from '../migrations/1799110000000-PriceTick';
+import { PortfolioFiatHolding1799120000000 } from '../migrations/1799120000000-PortfolioFiatHolding';
+import { HistoryPayoutKind1799130000000 } from '../migrations/1799130000000-HistoryPayoutKind';
+import { SessionReloadSecret1799140000000 } from '../migrations/1799140000000-SessionReloadSecret';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -41,4 +53,16 @@ export const WALLET_MIGRATIONS = [
   PasskeyCeremonyBegin1798720000000,
   EncryptedSecret1798730000000,
   WalletSession1798740000000,
+  AssetRegistry1798741200000,
+  PreparedPaymentUnsubmittedIndex1798750000000,
+  PortfolioHistory1798800000000,
+  PasswordWallet1798810000000,
+  DfxHistory1798950000000,
+  UltraMultisig1799000000000,
+  WalletManagement1799010000000,
+  FiatBalance1799100000000,
+  PriceTick1799110000000,
+  PortfolioFiatHolding1799120000000,
+  HistoryPayoutKind1799130000000,
+  SessionReloadSecret1799140000000,
 ];

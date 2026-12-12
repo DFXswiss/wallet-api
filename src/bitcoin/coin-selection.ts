@@ -24,6 +24,28 @@ const P2WPKH_INPUT_BASE_BYTES = 41;
 const P2WPKH_INPUT_WITNESS_WEIGHT = 108;
 const SEGWIT_MARKER_FLAG_WEIGHT = 2;
 
+/** What one signed input of the wallet costs and what its change output looks like. */
+export type SpendProfile = {
+  /** Bytes of a signed input outside the witness. */
+  inputBaseBytes: number;
+  /** Upper bound of the weight of a signed input's witness. */
+  inputWitnessWeight: number;
+  /** Upper bound of a signed input in vbytes, rounded up; an output worth less than this times the fee is uneconomical. */
+  inputVbytes: number;
+  changeScriptLength: number;
+  /** Change below this value is not created and is added to the fee instead. */
+  changeDust: number;
+};
+
+/** The passkey wallet: P2WPKH inputs and P2WPKH change. */
+export const P2WPKH_SPEND: SpendProfile = Object.freeze({
+  inputBaseBytes: P2WPKH_INPUT_BASE_BYTES,
+  inputWitnessWeight: P2WPKH_INPUT_WITNESS_WEIGHT,
+  inputVbytes: P2WPKH_INPUT_VBYTES,
+  changeScriptLength: P2WPKH_SCRIPT_LENGTH,
+  changeDust: DUST_THRESHOLD.wpkh,
+});
+
 export type SelectableUtxo = {
   txid: string;
   vout: number;
@@ -40,6 +62,8 @@ export type CoinSelectionRequest = {
   feeRate: number;
   destinationScriptLength: number;
   destinationDust: number;
+  /** The inputs and the change of the wallet; P2WPKH ({@link P2WPKH_SPEND}) when absent. */
+  spend?: SpendProfile;
 };
 
 export type CoinSelection = {
@@ -67,19 +91,24 @@ export function varIntSize(value: number): number {
 }
 
 /**
- * Virtual size in vbytes of a version 2 transaction with `inputCount` signed P2WPKH inputs and outputs with the given
- * script lengths. The signature is counted at its maximum length, so the estimate never undershoots.
+ * Virtual size in vbytes of a version 2 transaction with `inputCount` signed inputs of `spend` (P2WPKH by default) and
+ * outputs with the given script lengths. Signatures are counted at their maximum length, so the estimate never
+ * undershoots.
  */
-export function estimateVsize(inputCount: number, outputScriptLengths: number[]): number {
+export function estimateVsize(
+  inputCount: number,
+  outputScriptLengths: number[],
+  spend: SpendProfile = P2WPKH_SPEND,
+): number {
   const outputs = outputScriptLengths.reduce((sum, length) => sum + 8 + varIntSize(length) + length, 0);
   const base =
     4 +
     varIntSize(inputCount) +
-    inputCount * P2WPKH_INPUT_BASE_BYTES +
+    inputCount * spend.inputBaseBytes +
     varIntSize(outputScriptLengths.length) +
     outputs +
     4;
-  const witness = SEGWIT_MARKER_FLAG_WEIGHT + inputCount * P2WPKH_INPUT_WITNESS_WEIGHT;
+  const witness = SEGWIT_MARKER_FLAG_WEIGHT + inputCount * spend.inputWitnessWeight;
   return Math.ceil((base * 4 + witness) / 4);
 }
 
@@ -112,15 +141,16 @@ function assertInteger(value: number, minimum: number): void {
  */
 export function selectCoins(request: CoinSelectionRequest): CoinSelection {
   const { feeRate, destinationScriptLength, destinationDust } = request;
+  const spend = request.spend ?? P2WPKH_SPEND;
   assertInteger(feeRate, 1);
   // Zero-value outputs are valid on chain and anyone can send one to a wallet address; they are counted as
   // uneconomical below and never spent.
   request.utxos.forEach((utxo) => assertInteger(utxo.value, 0));
   const ordered = [...request.utxos].sort(compareUtxos);
-  const spendable = ordered.filter((utxo) => utxo.value > P2WPKH_INPUT_VBYTES * feeRate);
+  const spendable = ordered.filter((utxo) => utxo.value > spend.inputVbytes * feeRate);
   const uneconomicalUtxos = ordered.length - spendable.length;
   const destinationOnly = [destinationScriptLength];
-  const withChange = [destinationScriptLength, P2WPKH_SCRIPT_LENGTH];
+  const withChange = [destinationScriptLength, spend.changeScriptLength];
 
   if (request.amount === 'max') {
     if (spendable.length === 0) {
@@ -130,7 +160,7 @@ export function selectCoins(request: CoinSelectionRequest): CoinSelection {
       throw walletError(422, 'TooManyInputs');
     }
     const totalInput = spendable.reduce((sum, utxo) => sum + utxo.value, 0);
-    const vsize = estimateVsize(spendable.length, destinationOnly);
+    const vsize = estimateVsize(spendable.length, destinationOnly, spend);
     const fee = vsize * feeRate;
     const amount = totalInput - fee;
     if (amount <= 0) {
@@ -167,16 +197,16 @@ export function selectCoins(request: CoinSelectionRequest): CoinSelection {
     }
     inputs.push(utxo);
     totalInput += utxo.value;
-    const vsizeWithoutChange = estimateVsize(inputs.length, destinationOnly);
+    const vsizeWithoutChange = estimateVsize(inputs.length, destinationOnly, spend);
     const feeWithoutChange = vsizeWithoutChange * feeRate;
     if (totalInput < amount + feeWithoutChange) {
       continue;
     }
-    const vsizeWithChange = estimateVsize(inputs.length, withChange);
+    const vsizeWithChange = estimateVsize(inputs.length, withChange, spend);
     const feeWithChange = vsizeWithChange * feeRate;
     const change = totalInput - amount - feeWithChange;
     const selection: CoinSelection =
-      change >= CHANGE_DUST_THRESHOLD
+      change >= spend.changeDust
         ? {
             inputs,
             totalInput,

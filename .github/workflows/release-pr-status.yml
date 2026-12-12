@@ -1,18 +1,31 @@
-# Posts the commit statuses of the two release pull requests on the head of every open pull request into staging or
-# main. The branch rule of staging requires "Release PR from the bot" and "Staging only from develop"; the branch rule
-# of main requires "Release PR from the bot" and "Main only from staging".
+# Posts the commit statuses "Release PR from the bot" and "Release source branch" on the head of every open pull
+# request into staging or main. The branch rules of staging and main require both names.
+# The release path is develop -> staging -> main: the expected head of a pull request into staging is this
+# repository's develop, of one into main this repository's staging, and that staging head must not carry a non-merge
+# commit that is neither on main nor on develop (read through the compare API).
 # Every run judges every open pull request into staging and main, whatever started it:
 # - workflow_run of a signal ("Release PR author", "Release source branch", "a38 pr event") for speed;
 # - schedule every 10 minutes and workflow_dispatch, which a pull request cannot remove or rename, so a pull request
 #   that deletes or renames its signal workflows still gets its statuses, a failing one when it fails.
 # GitHub runs workflow_run, schedule and workflow_dispatch from the default branch only: a pull request cannot change
-# this definition. A fork pull request's signal run may wait for the approval of its workflows; the sweep does not.
-# It reads the pull requests through the API only. It never checks out or runs pull request code and never reads
+# this definition, and a change of it takes effect only once it is on the default branch. A fork pull request's
+# signal run may wait for the approval of its workflows; the sweep does not.
+# The head of a release pull request must also have exactly one merge base with its base, and a release into main fails
+# when main has a commit outside the staging head that is no release merge of staging (scripts/release-ancestry.sh).
+# GitHub judges a pull request against one merge base; with two (a criss-cross, for example after staging was recreated
+# from main while releases still went develop -> main) it may report a conflict for content that merges cleanly
+# (DFXswiss/app#1854). The compare API returns one merge base and cannot tell, so this needs git: the job checks out the
+# default branch (trusted, this definition's own commit, with the history of every branch) and fetches the head commit
+# of the pull request as objects only, after its source was checked to be this repository's develop or staging.
+# It reads the pull requests through the API and git. It never checks out or runs pull request code and never reads
 # workflow_run.pull_requests or artifacts.
 # Statuses belong to a commit, not to a pull request: every open pull request into staging or main at the same head SHA
 # is judged, and one failure fails the status of that SHA (fail closed).
 # A status is posted only when its state or description changes, so the sweep stays below GitHub's limit of statuses
-# per commit and name. Do not add a YAML conditional that skips a status.
+# per commit and name. Do not add a YAML conditional that skips a status (the job condition below only sets aside the
+# completion of a signal run that did not succeed: one that did not run its job, or one that failed in its exact first
+# step "Check the release pull request", such as a case variant of a release branch; the sweep still judges every pull
+# request).
 
 name: Release pull request status
 
@@ -28,21 +41,35 @@ on:
   workflow_dispatch:
 
 permissions:
+  contents: read
   pull-requests: read
   statuses: write
 
 # One sweep at a time; a newer start replaces a waiting one. A run lasts at most 3 minutes, so a start waits at most
 # 3 minutes and ends within 6.
+# CI start rule (CONTRIBUTING.md): no CI before Review 1. The signals run their job only for the release pull requests;
+# for any other pull request into staging or main their run is skipped (or cancelled). Such a completion has nothing to
+# do: it gets a concurrency group of its own (so it never replaces a waiting sweep) and its job is skipped, taking no
+# runner; the schedule below judges that pull request within 10 minutes.
 concurrency:
-  group: release-pr-status
+  group: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'success' && format('release-pr-status-idle-{0}', github.run_id) || 'release-pr-status' }}
   cancel-in-progress: false
 
 jobs:
   status:
     name: Post release pull request statuses
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
+      # The default branch at this run's commit, never a ref of a pull request: workflow_run, schedule and
+      # workflow_dispatch all run on the default branch.
+      - name: Checkout the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Judge every open pull request into staging and main and post the statuses
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -55,10 +82,10 @@ jobs:
           bot='github-actions[bot]'
           declare -A author_state author_note source_state source_note
           shas=()
-          keys=()
-          # base, the only head branch of this repository it takes, and the name of its source status
-          for release in 'staging develop Staging only from develop' 'main staging Main only from staging'; do
-            read -r base source context <<< "${release}"
+          # Each pair is <base>:<expected head>.
+          for pair in staging:develop main:staging; do
+            base="${pair%%:*}"
+            expected="${pair##*:}"
             prs=$(gh api --paginate "repos/${REPO}/pulls?state=open&base=${base}&per_page=100" \
               --jq '.[] | [(.number | tostring), .head.sha, .user.login, (.head.repo.full_name // ""), .head.ref] | join("\u001f")')
             while IFS="${sep}" read -r number sha login head_repo head_ref; do
@@ -71,20 +98,45 @@ jobs:
                 shas+=("${sha}")
                 author_state[${sha}]=success
                 author_note[${sha}]="Opened by ${bot}."
+                source_state[${sha}]=success
+                source_note[${sha}]="Head is ${REPO}@${expected} for ${base}."
               fi
               if [ "${login}" != "${bot}" ]; then
                 author_state[${sha}]=failure
                 author_note[${sha}]="#${number} was opened by ${login}; only the Auto Release PR workflow opens it."
               fi
-              key="${sha}${sep}${context}"
-              if [ -z "${source_state[${key}]:-}" ]; then
-                keys+=("${key}")
-                source_state[${key}]=success
-                source_note[${key}]="Head is ${REPO}@${source}."
+              if [ "${head_repo}" != "${REPO}" ] || [ "${head_ref}" != "${expected}" ]; then
+                source_state[${sha}]=failure
+                source_note[${sha}]="#${number} into ${base} comes from ${head_repo:-a deleted repository}:${head_ref}; only ${REPO}@${expected}."
+                continue
               fi
-              if [ "${head_repo}" != "${REPO}" ] || [ "${head_ref}" != "${source}" ]; then
-                source_state[${key}]=failure
-                source_note[${key}]="#${number} comes from ${head_repo:-a deleted repository}:${head_ref}; only ${REPO}@${source}."
+              # One merge base, and into main no main commit outside the head but the release merges of staging. The
+              # head commit is fetched as objects only; the script is the default branch's. Its output (the offending
+              # commits and the repair) is in the log of this run, which the status links.
+              echo "::group::#${number} ${expected} -> ${base}: release ancestry"
+              ancestry=success
+              # </dev/null: the loop reads the pull requests from stdin.
+              git fetch --quiet --no-tags origin "+refs/heads/${base}:refs/remotes/origin/${base}" "${sha}" </dev/null &&
+                bash scripts/release-ancestry.sh "${base}" "origin/${base}" "${sha}" </dev/null || ancestry=failure
+              echo "::endgroup::"
+              if [ "${ancestry}" != "success" ]; then
+                echo "::error::#${number} ${expected} -> ${base}: the release ancestry check failed; see the group above."
+                source_state[${sha}]=failure
+                source_note[${sha}]="#${number}: release ancestry check failed (merge bases or main-only commits); the run log names the commits and the repair."
+              fi
+              if [ "${base}" = "main" ]; then
+                # staging may only carry what came from develop: a non-merge commit of the head that is neither on
+                # main nor on develop (a commit made on staging, a squash or rebase of the release) fails. Read
+                # through the compare API only; nothing of the pull request is checked out.
+                not_main=$(gh api --paginate "repos/${REPO}/compare/main...${sha}?per_page=100" \
+                  --jq '.commits[] | select(.parents | length == 1) | .sha' | sort -u)
+                not_develop=$(gh api --paginate "repos/${REPO}/compare/develop...${sha}?per_page=100" \
+                  --jq '.commits[] | select(.parents | length == 1) | .sha' | sort -u)
+                extra=$(comm -12 <(printf '%s\n' "${not_main}") <(printf '%s\n' "${not_develop}") | grep -c . || true)
+                if [ "${extra}" != "0" ]; then
+                  source_state[${sha}]=failure
+                  source_note[${sha}]="#${number}: staging has ${extra} commit(s) on neither main nor develop; recreate staging from main or go through develop."
+                fi
               fi
             done <<< "${prs}"
           done
@@ -106,8 +158,5 @@ jobs:
           }
           for sha in "${shas[@]}"; do
             post "${sha}" "${author_state[${sha}]}" "Release PR from the bot" "${author_note[${sha}]}"
-          done
-          for key in "${keys[@]}"; do
-            IFS="${sep}" read -r sha context <<< "${key}"
-            post "${sha}" "${source_state[${key}]}" "${context}" "${source_note[${key}]}"
+            post "${sha}" "${source_state[${sha}]}" "Release source branch" "${source_note[${sha}]}"
           done

@@ -13,7 +13,10 @@ type RequiredSections<T> = { [K in keyof T]-?: Required<T[K]> };
 const NO_OPTIONAL_KEY: Equal<EnvironmentConfig, RequiredSections<EnvironmentConfig>> = true;
 
 // Fails to compile while a section of EnvironmentConfig is missing here or this list names one it does not have.
-const SECTIONS = { walletFamilies: true, walletLookups: true } satisfies Record<keyof EnvironmentConfig, true>;
+const SECTIONS = { walletFamilies: true, walletFeatures: true, walletLookups: true } satisfies Record<
+  keyof EnvironmentConfig,
+  true
+>;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -38,7 +41,7 @@ const CONFIG_DIRECTORY = join(ROOT, 'src/config/environments');
 
 // The only modules that read the environment files; everything else asks them (CONTRIBUTING.md, "Feature
 // configuration", point 4).
-const ACCESSORS = ['src/config/wallet-families.ts', 'src/config/wallet-lookups.ts'];
+const ACCESSORS = ['src/config/wallet-families.ts', 'src/config/wallet-features.ts', 'src/config/wallet-lookups.ts'];
 
 function sourceFiles(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {

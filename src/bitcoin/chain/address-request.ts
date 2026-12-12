@@ -9,6 +9,20 @@ export const CHAIN_REQUEST_ADVISORY_LOCK = 481201007;
 export const LOCK_ACCOUNT_REQUESTS = `SELECT pg_advisory_xact_lock(${CHAIN_REQUEST_ADVISORY_LOCK}, hashtext($1::text || ':' || $2::text))`;
 
 /**
+ * First key of the advisory lock of one descriptor's watch rows (the second key is `hashtext(descriptor id)`): the sync
+ * service holds it shared while it adds or links the derived addresses of the descriptor (`BitcoinStore.addDerived`),
+ * wallet-api exclusively while it deletes an imported seed (`EncryptedSecretStore.remove`), so the fixed wallet
+ * addresses it detaches from the seed's descriptors first are all the rows the descriptors have.
+ */
+export const DESCRIPTOR_LINK_ADVISORY_LOCK = 481201012;
+
+/** SQL: takes the lock of a descriptor's watch rows shared; `$1` is the descriptor id. */
+export const LOCK_DESCRIPTOR_LINKS_SHARED = `SELECT pg_advisory_xact_lock_shared(${DESCRIPTOR_LINK_ADVISORY_LOCK}, hashtext($1::text))`;
+
+/** SQL: takes the lock of a descriptor's watch rows exclusively; `$1` is the descriptor id. */
+export const LOCK_DESCRIPTOR_LINKS = `SELECT pg_advisory_xact_lock(${DESCRIPTOR_LINK_ADVISORY_LOCK}, hashtext($1::text))`;
+
+/**
  * `last_error` of a requested address (without descriptor) whose history is longer than the sync service follows. It
  * is not subscribed and not tried again, and its transaction and output rows are deleted; a descriptor that derives
  * the address syncs it again. It counts as an address without activity.
@@ -40,3 +54,15 @@ export const requestExpired = (request: string, windowDays: string, activeWindow
                      WHERE x."blockchain" = ${request}."blockchain" AND x."address" = ${request}."address"
                        AND ${refusedForHistory('x')})
      THEN ${activeWindowDays}::int ELSE ${windowDays}::int END)`;
+
+/**
+ * SQL: the row `request` (an alias of `btc_address_request`) has lapsed: it expired ({@link requestExpired}) and no
+ * wallet of its own account holds the address (`account_wallet_address`, README "Wallets"), whose request is kept while
+ * the wallet holds it. The readers that count an account's requested addresses as its own (the portfolio) use it, so a
+ * fixed wallet address never drops out of them; the subquery's alias (`held_fixed`) is used nowhere else.
+ */
+export const requestLapsed = (request: string, windowDays: string, activeWindowDays: string): string =>
+  `(${requestExpired(request, windowDays, activeWindowDays)} AND NOT EXISTS (
+     SELECT 1 FROM "account_wallet_address" held_fixed
+     WHERE held_fixed."blockchain" = ${request}."blockchain" AND held_fixed."address" = ${request}."address"
+       AND held_fixed."wallet_account_id" = ${request}."wallet_account_id"))`;

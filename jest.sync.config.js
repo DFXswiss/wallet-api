@@ -1,7 +1,14 @@
-// The tests of the sync service, of the routes that read its tables, and of sending through the database, with 100 %
-// coverage of these modules: `npm run test:sync`. The `*.db-spec.ts` tests need a Postgres database that they wipe,
-// named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the `*.spec.ts` tests as well, without the
-// database.
+// The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
+// the stored current prices (migration `1799110000000-PriceTick`), of sending through the database, of the central
+// asset registry, of the pre-computed portfolio (sync job, routes, migrations `1798800000000-PortfolioHistory` and
+// `1799120000000-PortfolioFiatHolding`), of the DFX history (migrations `1798950000000-DfxHistory` and
+// `1799130000000-HistoryPayoutKind`) and its business receipts and CoinTracking export, of the wallets
+// of an account (routes, migration `1799010000000-WalletManagement`), of the fiat balances (endpoint side in
+// test/fiat/, sync side in test/sync/dfx/, migration `1799100000000-FiatBalance`), of the reload secret of a session
+// (route, migration `1799140000000-SessionReloadSecret`), and of the feature switches and
+// their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. The
+// `*.db-spec.ts` tests need a Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md).
+// `npm test` runs the `*.spec.ts` tests as well, without the database.
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
@@ -21,6 +28,29 @@ module.exports = {
     // M-03 part B: the encrypted secrets and the imported seeds on top of them.
     '<rootDir>/test/encrypted-secret/**/*.spec.ts',
     '<rootDir>/test/encrypted-secret/**/*.db-spec.ts',
+    // The central asset registry and the feature switches.
+    '<rootDir>/test/assets/**/*.db-spec.ts',
+    // The PDF receipts of chain transactions.
+    '<rootDir>/test/receipts/**/*.spec.ts',
+    '<rootDir>/test/receipts/**/*.db-spec.ts',
+    '<rootDir>/test/wallet-features.spec.ts',
+    // The fiat balances of the linked DFX account (endpoint side; the sync side is in test/sync/dfx/).
+    '<rootDir>/test/fiat/**/*.spec.ts',
+    '<rootDir>/test/fiat/**/*.db-spec.ts',
+    // The DFX account link and the merged history (endpoint side; the sync side is under test/sync/dfx/).
+    '<rootDir>/test/dfx-history/**/*.spec.ts',
+    // The pre-computed portfolio (sync job and routes).
+    '<rootDir>/test/portfolio/**/*.spec.ts',
+    '<rootDir>/test/portfolio/**/*.db-spec.ts',
+    // The business receipts of the merged history and its CoinTracking export.
+    '<rootDir>/test/business-receipts/**/*.spec.ts',
+    '<rootDir>/test/business-receipts/**/*.db-spec.ts',
+    // The wallets of an account (README, "Wallets").
+    '<rootDir>/test/wallets/**/*.spec.ts',
+    '<rootDir>/test/wallets/**/*.db-spec.ts',
+    // The reload secret of a wallet session (README, "Reload secret").
+    '<rootDir>/test/session-reload/**/*.spec.ts',
+    '<rootDir>/test/session-reload/**/*.db-spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
@@ -44,16 +74,56 @@ module.exports = {
     // M-03 part B: the encrypted secrets (endpoint side).
     'src/migrations/1798730000000-EncryptedSecret.ts',
     'src/encrypted-secret/**/*.ts',
+    // The password wallet (feature passwordWallet) on top of them.
+    'src/migrations/1798810000000-PasswordWallet.ts',
+    // Step 6: the index of the unsubmitted prepared payments.
+    'src/migrations/1798750000000-PreparedPaymentUnsubmittedIndex.ts',
+    // The DFX account link and the merged history (endpoint side).
+    'src/migrations/1798950000000-DfxHistory.ts',
+    'src/dfx-history/**/*.ts',
+    // The DFX Ultra account (endpoint side; its descriptors are in `src/bitcoin/chain/`).
+    'src/migrations/1799000000000-UltraMultisig.ts',
+    'src/bitcoin/ultra/**/*.ts',
+    // Every fetched current price kept for good (sync side).
+    'src/migrations/1799110000000-PriceTick.ts',
+    // The kind `payout` of the merged history (the movements of the fiat balances).
+    'src/migrations/1799130000000-HistoryPayoutKind.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
     'src/bitcoin/bitcoin-send.store.ts',
+    // The derivation of a hardware wallet's keys in a prepared payment.
+    'src/bitcoin/hardware-wallet.ts',
     // Step 4: the price routes (endpoint side).
     'src/prices/**/*.ts',
     // Step 7: the lookups that wait for their sync.
     'src/config/wallet-lookups.ts',
     'src/lnurl/lnurl.service.ts',
     'src/ens/ens.service.ts',
+    // The central asset registry and the feature switches.
+    'src/assets/**/*.ts',
+    'src/migrations/1798741200000-AssetRegistry.ts',
+    // The PDF receipts of chain transactions (from the database).
+    'src/receipts/**/*.ts',
+    'src/bitcoin/receipt/**/*.ts',
+    'src/config/wallet-features.ts',
+    'src/config/wallet-feature.guard.ts',
+    // The fiat balances: the tables on the DFX link of the DFX history, and the route.
+    'src/migrations/1799100000000-FiatBalance.ts',
+    'src/fiat/**/*.ts',
+    // The pre-computed portfolio (endpoint side; the sync job is under src/sync/).
+    'src/portfolio/**/*.ts',
+    'src/migrations/1798800000000-PortfolioHistory.ts',
+    // The fiat balances as holdings of the portfolio.
+    'src/migrations/1799120000000-PortfolioFiatHolding.ts',
+    // The business receipts of the merged history (from the database).
+    'src/business-receipts/**/*.ts',
+    // The wallets of an account (endpoint side).
+    'src/wallets/**/*.ts',
+    'src/migrations/1799010000000-WalletManagement.ts',
+    // The reload secret of a wallet session.
+    'src/session-reload/**/*.ts',
+    'src/migrations/1799140000000-SessionReloadSecret.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

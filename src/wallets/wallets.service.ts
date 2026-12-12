@@ -1,0 +1,479 @@
+import { Injectable } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { walletError } from '../common/wallet-error';
+import { WalletFamilies } from '../config/wallet-families';
+import { WalletFeatures } from '../config/wallet-features';
+import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT, MAX_WALLET_ADDRESSES } from '../bitcoin/bitcoin-limits';
+import { BitcoinNetwork, decodeDestination } from '../bitcoin/bitcoin-network';
+import { chainNetwork } from '../bitcoin/chain/chain-networks';
+import { descriptorAccountKey, descriptorScriptType } from '../bitcoin/chain/wallet-descriptor';
+import {
+  ACCEPTED_SLOT_KINDS,
+  ALL_SLOT_KINDS,
+  MAX_SLOTS_PER_SECRET,
+  parsePayload,
+  parseSecretId,
+  parseSlot,
+  parseSlots,
+} from '../encrypted-secret/encrypted-secret.format';
+import {
+  EncryptedSecretStore,
+  SecretRefusal,
+  StoredSecret,
+  StoredSlot,
+} from '../encrypted-secret/encrypted-secret.store';
+import { FixedAddress, parseExtendedKey, publicKeyAddresses } from './wallet-keys';
+import { WalletAddressRow, WalletDescriptorRow, WalletRefusal, WalletRow, WalletsStore } from './wallets.store';
+
+/** Watch-only wallets (`xpub` and `address`) one wallet account may hold, over all blockchains. */
+export const MAX_WATCH_WALLETS_PER_ACCOUNT = 20;
+/** Private-key wallets one wallet account may hold, over all blockchains. */
+export const MAX_PRIVATE_KEY_WALLETS_PER_ACCOUNT = 20;
+/** Longest `extendedKey` accepted (an origin and a key take about 130 characters). */
+export const MAX_EXTENDED_KEY_LENGTH = 200;
+
+/** The id of the passkey wallet in the wallet list and the wallet routes. */
+export const PASSKEY_WALLET_ID = 'passkey';
+
+/** Every kind of the wallet list, in the order of README.md, "Wallets". */
+export const WALLET_KINDS = ['passkey', 'seed', 'private-key', 'xpub', 'address'] as const;
+export type WalletKind = (typeof WALLET_KINDS)[number];
+/** The query parameters of `GET /v1/wallet/wallets` as they arrive, checked by `WalletsService.list`. */
+export type WalletListQuery = { kind?: unknown; blockchain?: unknown };
+/** The checked filter of the wallet list; an absent field is no filter. */
+type WalletFilter = { kind?: WalletKind; blockchain?: string };
+export type WalletSyncState = 'none' | 'syncing' | 'synced' | 'error';
+/** Why a wallet, or some of its coins, cannot be spent with this service. */
+export type ReadOnlyReason = 'WatchOnly' | 'ScriptTypeNotSpendable';
+
+export type WalletView = {
+  id: string;
+  kind: WalletKind;
+  createdAt: string;
+  blockchains: string[];
+  watchOnly: boolean;
+  /** The script types `POST prepare` spends for this wallet: `wpkh` (P2WPKH) where the wallet has it. */
+  spendableScriptTypes: string[];
+  /**
+   * Null when every address and descriptor of the wallet is of a spendable script type (`wpkh`); `WatchOnly` for a
+   * watch-only wallet; `ScriptTypeNotSpendable` when it has addresses or descriptors of other types, whatever their coins.
+   */
+  readOnlyReason: ReadOnlyReason | null;
+  syncState: WalletSyncState;
+  /** The account descriptor of an `xpub` wallet (its addresses are derived by this service); null otherwise. */
+  descriptor: string | null;
+  /** The registered descriptors of the passkey wallet or an imported seed (scanned by the sync service). */
+  descriptors: {
+    descriptorId: string;
+    blockchain: string;
+    descriptor: string;
+    scriptType: string;
+    scannedAt: string | null;
+  }[];
+  /** The fixed addresses of a private-key, address, or `xpub` wallet (`chain` and `index` for an `xpub` wallet). */
+  addresses: {
+    blockchain: string;
+    address: string;
+    scriptType: string;
+    descriptor: string | null;
+    chain: number | null;
+    index: number | null;
+    syncing: boolean;
+  }[];
+  /** The device's ciphertext of an imported seed or a private key (README, "Imported seeds"); null otherwise. */
+  secret: Pick<StoredSecret, 'payload' | 'slots'> | null;
+};
+
+/** The one script type `POST prepare` spends (the device signs P2WPKH inputs only). */
+const SPENDABLE = 'wpkh';
+
+const SECRET_ANSWERS: Readonly<Record<SecretRefusal, [number, string]>> = Object.freeze({
+  'id-taken': [409, 'EncryptedSecretIdTaken'],
+  'too-many': [409, 'TooManyWallets'],
+  'credential-not-owned': [400, 'CredentialNotOwned'],
+  'slot-exists': [409, 'SlotExists'],
+  'too-many-slots': [409, 'TooManySlots'],
+  'slot-not-found': [404, 'SlotNotFound'],
+  'last-slot': [409, 'LastSlot'],
+  'payment-pending': [409, 'WalletPaymentPending'],
+  // Also another account's id, so the answer tells nothing about other accounts.
+  'not-found': [404, 'WalletNotFound'],
+  // Refusals of the password wallet's writes (a `wallet-seed`, a password change), which the wallet routes never make.
+  'protection-mismatch': [409, 'SeedProtectionMismatch'],
+  'passphrase-mismatch': [409, 'PassphraseSlotsMismatch'],
+});
+
+const WALLET_ANSWERS: Readonly<Record<WalletRefusal, [number, string]>> = Object.freeze({
+  'too-many': [409, 'TooManyWallets'],
+  'too-many-addresses': [409, 'TooManyAddresses'],
+  'address-in-wallet': [409, 'AddressInOtherWallet'],
+  'registered-in-account': [409, 'DescriptorRegisteredInAccount'],
+});
+
+/** The answer of each refusal of the stores. */
+const ANSWERS: Readonly<Record<SecretRefusal | WalletRefusal, [number, string]>> = Object.freeze({
+  ...SECRET_ANSWERS,
+  ...WALLET_ANSWERS,
+});
+
+function refused(refusal: SecretRefusal | WalletRefusal): never {
+  const [status, code] = ANSWERS[refusal];
+  throw walletError(status, code);
+}
+
+/** Whether `result` is a refusal of a store rather than the id of a stored wallet (ids are UUIDs). */
+function isRefusal(result: string): result is SecretRefusal | WalletRefusal {
+  return Object.hasOwn(ANSWERS, result);
+}
+
+/** A wallet id of the path: a lower-case UUID, else no wallet of the account (404 `WalletNotFound`). */
+function pathId(raw: string, code: 'WalletNotFound' | 'SlotNotFound' = 'WalletNotFound'): string {
+  try {
+    return parseSecretId(raw);
+  } catch {
+    throw walletError(404, code);
+  }
+}
+
+/** The script type of a decoded address: the address types of `bitcoin-network`. */
+function addressScriptType(type: string): FixedAddress['scriptType'] {
+  return type as FixedAddress['scriptType'];
+}
+
+function syncStateOf(descriptors: WalletDescriptorRow[], addresses: WalletAddressRow[]): WalletSyncState {
+  if (descriptors.length === 0 && addresses.length === 0) {
+    return 'none';
+  }
+  if (
+    descriptors.some((row) => row.errors > 0) ||
+    addresses.some((row) => (row.visible || row.refused) && row.status === 'error')
+  ) {
+    return 'error';
+  }
+  if (
+    descriptors.some((row) => row.scannedAt === null || row.unsynced > 0) ||
+    addresses.some((row) => !row.visible || row.status !== 'synced')
+  ) {
+    return 'syncing';
+  }
+  return 'synced';
+}
+
+/**
+ * The wallets of a wallet account (README, section "Wallets"): the list with kind, networks, and sync state, the
+ * watch-only wallets from addresses or an extended public key, the private-key wallets (a device-made ciphertext of
+ * the key, with only the public key in plaintext), their key slots, and the removal of a wallet. Every answer comes
+ * from the database of this service; the sync service watches the addresses. No private key, seed, or password ever
+ * reaches it in plaintext (`PlaintextSecretGuard` refuses one in every field before this service runs).
+ */
+@Injectable()
+export class WalletsService {
+  constructor(
+    private readonly config: ConfigService,
+    private readonly families: WalletFamilies,
+    private readonly store: WalletsStore,
+    private readonly secrets: EncryptedSecretStore,
+    private readonly features: WalletFeatures,
+  ) {}
+
+  /**
+   * The slot kinds of a private-key wallet or an imported seed on these routes, as on the imported-seed routes:
+   * `passphrase` only while the feature `passwordWallet` is on, so a user whose passkey has no PRF can import a private
+   * key under the personal password as well.
+   */
+  private kinds(): ReadonlySet<string> {
+    return this.features.isEnabled('passwordWallet') ? ALL_SLOT_KINDS : ACCEPTED_SLOT_KINDS;
+  }
+
+  /** The Bitcoin network of a request: 403 `WalletFamilyDisabled` while the family is off, 404 for an unknown id. */
+  private network(blockchain: string): BitcoinNetwork {
+    this.families.assertEnabled('bitcoin');
+    return chainNetwork(this.config.get<string>('ENVIRONMENT'), blockchain);
+  }
+
+  /**
+   * The filter of the wallet list from the query (`kind`, `blockchain`), each optional. An absent or empty value is no
+   * filter. `kind` is one of `WALLET_KINDS`, else 400 `WalletFilterInvalid`; `blockchain` is a network of this
+   * environment as on the create routes (403 `WalletFamilyDisabled` while the family is off, 404 `EsploraNotConfigured`
+   * for an unknown one). A repeated parameter (a list) answers 400 `WalletFilterInvalid`.
+   */
+  private filter({ kind, blockchain }: WalletListQuery): WalletFilter {
+    const text = (value: unknown): string | undefined => {
+      if (value === undefined || value === '') {
+        return undefined;
+      }
+      if (typeof value !== 'string') {
+        throw walletError(400, 'WalletFilterInvalid');
+      }
+      return value;
+    };
+    const filter: WalletFilter = {};
+    const wantedKind = text(kind);
+    if (wantedKind !== undefined) {
+      if (!(WALLET_KINDS as readonly string[]).includes(wantedKind)) {
+        throw walletError(400, 'WalletFilterInvalid');
+      }
+      filter.kind = wantedKind as WalletKind;
+    }
+    const wantedBlockchain = text(blockchain);
+    if (wantedBlockchain !== undefined) {
+      filter.blockchain = this.network(wantedBlockchain).blockchain;
+    }
+    return filter;
+  }
+
+  /**
+   * Every wallet of the account: the passkey wallet first, then the others, oldest first; with a filter only the
+   * wallets of that `kind` and those whose `blockchains` hold that `blockchain` (a wallet without a descriptor or an
+   * address yet, such as a new passkey wallet, holds none). The `xpub` wallets are topped up to their gap limit first
+   * (`WalletsStore.topUpXpubWallets`), whatever the filter; one the account's cap of requested addresses stops is
+   * answered with `syncState` `error`.
+   */
+  async list(walletAccountId: string, query: WalletListQuery = {}): Promise<{ items: WalletView[] }> {
+    // Checked before the top-up, so a wrong filter writes nothing.
+    const filter = this.filter(query);
+    const { items } = await this.all(walletAccountId);
+    return {
+      items: items.filter(
+        (item) =>
+          (filter.kind === undefined || item.kind === filter.kind) &&
+          (filter.blockchain === undefined || item.blockchains.includes(filter.blockchain)),
+      ),
+    };
+  }
+
+  /** Every wallet of the account, unfiltered (`list`). */
+  private async all(walletAccountId: string): Promise<{ items: WalletView[] }> {
+    const stopped = await this.store.topUpXpubWallets(walletAccountId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
+    const [createdAt, rows, descriptors, addresses, seeds, keys] = await Promise.all([
+      this.store.accountCreatedAt(walletAccountId),
+      this.store.wallets(walletAccountId),
+      this.store.descriptors(walletAccountId),
+      this.store.addresses(walletAccountId),
+      this.secrets.list(walletAccountId, 'imported-seed'),
+      this.secrets.list(walletAccountId, 'private-key'),
+    ]);
+    const keySecrets = new Map(keys.map((secret) => [secret.id, secret]));
+    const view = (
+      id: string | null,
+      kind: WalletKind,
+      created: Date | string,
+      secret: StoredSecret | undefined,
+      row?: WalletRow,
+    ): WalletView => {
+      const ownDescriptors = descriptors.filter((row) => row.wallet === id);
+      const ownAddresses = addresses.filter((row) => row.wallet === id);
+      const scriptTypes = [
+        ...ownDescriptors.map((row) => descriptorScriptType(row.descriptor) as string),
+        ...ownAddresses.map((row) => row.scriptType as string),
+      ];
+      const watchOnly = kind === 'xpub' || kind === 'address';
+      const spendable = !watchOnly && (kind === 'passkey' || scriptTypes.includes(SPENDABLE)) ? [SPENDABLE] : [];
+      return {
+        id: id ?? PASSKEY_WALLET_ID,
+        kind,
+        createdAt: new Date(created).toISOString(),
+        blockchains: [
+          ...new Set([
+            ...(row ? [row.blockchain] : []),
+            ...ownDescriptors.map((row) => row.blockchain),
+            ...ownAddresses.map((row) => row.blockchain),
+          ]),
+        ].sort(),
+        watchOnly,
+        spendableScriptTypes: spendable,
+        readOnlyReason: watchOnly
+          ? 'WatchOnly'
+          : scriptTypes.some((type) => type !== SPENDABLE)
+            ? 'ScriptTypeNotSpendable'
+            : null,
+        // An xpub wallet the account's cap stops from deriving its gap misses coins: never `synced`.
+        syncState: id !== null && stopped.has(id) ? 'error' : syncStateOf(ownDescriptors, ownAddresses),
+        descriptor: row?.descriptor ?? null,
+        descriptors: ownDescriptors.map((row) => ({
+          descriptorId: row.id,
+          blockchain: row.blockchain,
+          descriptor: row.descriptor,
+          scriptType: descriptorScriptType(row.descriptor) as string,
+          scannedAt: row.scannedAt ? row.scannedAt.toISOString() : null,
+        })),
+        addresses: ownAddresses.map((row) => ({
+          blockchain: row.blockchain,
+          address: row.address,
+          scriptType: row.scriptType,
+          descriptor: row.descriptor,
+          chain: row.chain,
+          index: row.index,
+          syncing: !row.visible || row.status !== 'synced',
+        })),
+        secret: secret ? { payload: secret.payload, slots: secret.slots } : null,
+      };
+    };
+    const others = [
+      ...seeds.map((secret) => view(secret.id, 'seed', secret.createdAt, secret)),
+      ...rows.map((row) => view(row.id, row.kind, row.createdAt, keySecrets.get(row.id), row)),
+    ].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+    return { items: [view(null, 'passkey', createdAt, undefined), ...others] };
+  }
+
+  /** The view of one wallet of the account, right after it was stored. */
+  private async one(walletAccountId: string, id: string): Promise<WalletView> {
+    const { items } = await this.all(walletAccountId);
+    return items.find((item) => item.id === id) as WalletView;
+  }
+
+  /**
+   * Adds an address wallet: 1 to 50 addresses of any standard type (P2PKH, P2SH, P2WPKH, P2WSH, P2TR) of the
+   * blockchain, duplicates merged. 400 `AddressInvalid`, 409 `TooManyWallets`, 409 `AddressInOtherWallet`, 409
+   * `TooManyAddresses`.
+   */
+  async createAddressWallet(walletAccountId: string, body: { blockchain: string; addresses: unknown }) {
+    const network = this.network(body.blockchain);
+    const raw = body.addresses;
+    if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_WALLET_ADDRESSES) {
+      throw walletError(400, 'AddressInvalid');
+    }
+    const decoded = new Map<string, FixedAddress>();
+    for (const entry of raw) {
+      let address: { address: string; type: string };
+      try {
+        address = decodeDestination(network, entry);
+      } catch {
+        throw walletError(400, 'AddressInvalid');
+      }
+      decoded.set(address.address, {
+        address: address.address,
+        scriptType: addressScriptType(address.type),
+        descriptor: null,
+      });
+    }
+    const id = await this.store.createAddressWallet(
+      walletAccountId,
+      network.blockchain,
+      [...decoded.values()],
+      MAX_WATCH_WALLETS_PER_ACCOUNT,
+      MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+    );
+    return isRefusal(id) ? refused(id) : this.one(walletAccountId, id);
+  }
+
+  /**
+   * Adds an `xpub` wallet from an account's extended public key (`parseExtendedKey`), with at least the first 20
+   * addresses of each chain (more when the account already sees a used address of the key, `topUpXpubWallet`); `created`
+   * true. For a key that is an `xpub` wallet of the account on the blockchain with the same account descriptor already,
+   * it answers that wallet with `created` false and adds no wallet (the answer is read like the list, which tops up the
+   * account's `xpub` wallets). 400 `ExtendedKeyInvalid`, 409 `TooManyWallets`, 409
+   * `DescriptorRegisteredInAccount` (the passkey wallet, an imported seed, or an `xpub` wallet with another descriptor),
+   * 409 `TooManyAddresses`.
+   */
+  async createXpubWallet(
+    walletAccountId: string,
+    body: { blockchain: string; extendedKey: string; scriptType?: string },
+  ): Promise<{ wallet: WalletView; created: boolean }> {
+    const network = this.network(body.blockchain);
+    if (body.extendedKey.length > MAX_EXTENDED_KEY_LENGTH) {
+      throw walletError(400, 'ExtendedKeyInvalid');
+    }
+    const { descriptor, parsed } = parseExtendedKey(network, body.extendedKey, body.scriptType);
+    const stored = await this.store.createXpubWallet(
+      walletAccountId,
+      network.blockchain,
+      descriptor,
+      descriptorAccountKey(parsed),
+      MAX_WATCH_WALLETS_PER_ACCOUNT,
+      MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+    );
+    if (typeof stored === 'string') {
+      refused(stored);
+    }
+    return { wallet: await this.one(walletAccountId, stored.id), created: stored.created };
+  }
+
+  /**
+   * Adds a private-key wallet: the device-made ciphertext of the key (the format of the imported seeds, purpose
+   * `private-key`) and the public key, from which this service derives the addresses it watches. The checks of the
+   * imported seeds apply to `id`, `payload`, and `slots`; 400 `PublicKeyInvalid`, 409 `TooManyWallets`, 409
+   * `AddressInOtherWallet`, 409 `TooManyAddresses`.
+   */
+  async createPrivateKeyWallet(
+    walletAccountId: string,
+    body: { id?: unknown; payload?: unknown; slots?: unknown; blockchain: string; publicKey: string },
+  ) {
+    const network = this.network(body.blockchain);
+    const id = parseSecretId(body.id);
+    const payload = parsePayload(body.payload);
+    const slots = parseSlots(body.slots, this.kinds());
+    const addresses = publicKeyAddresses(network, body.publicKey.toLowerCase());
+    const stored = await this.secrets.create(
+      walletAccountId,
+      'private-key',
+      id,
+      payload,
+      slots,
+      MAX_PRIVATE_KEY_WALLETS_PER_ACCOUNT,
+      (manager) =>
+        this.store.insertPrivateKeyWallet(
+          manager,
+          walletAccountId,
+          id,
+          network.blockchain,
+          addresses,
+          MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
+        ),
+    );
+    return typeof stored === 'string' ? refused(stored) : this.one(walletAccountId, id);
+  }
+
+  /** The purpose of the encrypted secret of a wallet: a private-key wallet's, else that of an imported seed. */
+  private async purposeOf(walletAccountId: string, id: string): Promise<'private-key' | 'imported-seed'> {
+    return (await this.store.kind(walletAccountId, id)) === 'private-key' ? 'private-key' : 'imported-seed';
+  }
+
+  /** Adds a key slot to an imported seed or a private-key wallet of the account (as for the imported seeds). */
+  async addSlot(walletAccountId: string, rawId: string, body: unknown): Promise<StoredSlot> {
+    const id = pathId(rawId);
+    const slot = parseSlot(body, this.kinds());
+    const purpose = await this.purposeOf(walletAccountId, id);
+    const stored = await this.secrets.addSlot(walletAccountId, purpose, id, slot, MAX_SLOTS_PER_SECRET);
+    return typeof stored === 'string' ? refused(stored) : stored;
+  }
+
+  /** Deletes a key slot of an imported seed or a private-key wallet; the last one stays (409 `LastSlot`). */
+  async removeSlot(walletAccountId: string, rawId: string, rawSlotId: string): Promise<void> {
+    const id = pathId(rawId);
+    const slotId = pathId(rawSlotId, 'SlotNotFound');
+    const purpose = await this.purposeOf(walletAccountId, id);
+    const removed = await this.secrets.removeSlot(walletAccountId, purpose, id, slotId);
+    if (removed !== true) {
+      refused(removed);
+    }
+  }
+
+  /**
+   * Removes a wallet of the account with its rows: a watch-only wallet with its addresses and descriptor, a private-key
+   * wallet or an imported seed with its ciphertext, slots, addresses, and descriptors (refused with 409
+   * `WalletPaymentPending` while a payment of it is live, as for the imported seeds). Never data of another account:
+   * another account's id answers 404 `WalletNotFound` like an unknown one. The passkey wallet is not removed (409
+   * `PasskeyWalletNotRemovable`).
+   */
+  async remove(walletAccountId: string, rawId: string): Promise<void> {
+    if (rawId === PASSKEY_WALLET_ID) {
+      throw walletError(409, 'PasskeyWalletNotRemovable');
+    }
+    const id = pathId(rawId);
+    const kind = await this.store.kind(walletAccountId, id);
+    if (kind === 'xpub' || kind === 'address') {
+      // A parallel delete that came first leaves nothing to delete; the answer is the same.
+      await this.store.removeWatchWallet(walletAccountId, id);
+      return;
+    }
+    const removed = await this.secrets.remove(
+      walletAccountId,
+      kind === 'private-key' ? 'private-key' : 'imported-seed',
+      id,
+    );
+    if (removed !== true) {
+      refused(removed);
+    }
+  }
+}

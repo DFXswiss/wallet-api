@@ -1,14 +1,12 @@
 # Release of the image by hand
 
 `.github/workflows/wallet-api-prd.yml` builds `dfxswiss/wallet-api` on a push to `main` and promotes it to `latest`.
-This is the fallback for as long as the release workflows (`wallet-api-dev.yml`, `wallet-api-stg.yml`,
-`wallet-api-prd.yml`) are switched off in this repository (GitHub Actions were switched off on 2026-11-18; the checks
-of pull requests run again, the release workflows run again on GitHub-hosted runners once an admin switches them on):
-a person with write access to
-`dfxswiss/wallet-api` on Docker Hub publishes the image by hand with `scripts/release-image.sh`. The script does what
-the workflow does and checks the image before anything is published. This manual fallback is a deviation from the rule
-that deployments are fully automatic (CONTRIBUTING.md, "Branch flow and deployments"); it
-ends once an admin switches the release workflows on again.
+This is the fallback for as long as `wallet-api-prd.yml` is switched off in the Actions settings of this repository
+(`wallet-api-dev.yml` and `wallet-api-stg.yml` run on GitHub-hosted runners; CONTRIBUTING.md, "Branch flow and
+deployments"): a person with write access to
+`dfxswiss/wallet-api` on Docker Hub publishes the production image by hand with `scripts/release-image.sh`. The script
+does what the workflow does and checks the image before anything is published. This manual fallback is a deviation
+from the rule that deployments are fully automatic; it ends once an admin switches `wallet-api-prd.yml` on again.
 
 ## What you need
 
@@ -80,26 +78,21 @@ docker buildx imagetools inspect dfxswiss/wallet-api@sha256:<digest> --format '{
 The tag `dfxswiss/wallet-api:<sha>` of that commit has the same digest
 (`docker buildx imagetools inspect dfxswiss/wallet-api:<sha>`).
 
-Once the release workflows run again, the workflow publishes as before and this is not needed.
+Once `wallet-api-prd.yml` runs again, the workflow publishes as before and this is not needed.
 
 ## GitHub settings of the release workflows
 
-The release workflows read the Docker Hub secrets; the PRD workflow also reads the dispatch secrets and requests an
-identity token for the image publish endpoint. The DEV and STG workflows only build the image and point their tag at
-it: they deploy nothing and notify nothing, and the DEV and STG hosts fetch their tag themselves. The branch check at the top of each workflow is part of the workflow file, which anyone with write access
+The release workflows read the Docker Hub and dispatch secrets; none of them requests an identity token. The branch
+check at the top of each workflow is part of the workflow file, which anyone with write access
 can change on a branch of their own and start with `workflow_dispatch`; it does not protect the secrets. They are
 protected by GitHub environments: every job that reads a secret or requests an identity token names its environment,
 and GitHub releases the environment's secrets only to a run from a branch that the environment allows.
 
-| Workflow             | Jobs                        | Environment   | Deployment branch | Tag      | Host         |
-| -------------------- | --------------------------- | ------------- | ----------------- | -------- | ------------ |
-| `wallet-api-prd.yml` | `build-and-push`, `promote` | `production`  | `main`            | `latest` | `dfxcoreprd` |
-| `wallet-api-stg.yml` | `build-and-push`, `promote` | `staging`     | `staging`         | `stg`    | `dfxcorestg` |
-| `wallet-api-dev.yml` | `build-and-push`, `promote` | `development` | `develop`         | `beta`   | `dfxcoredev` |
-
-Each branch deploys exactly one environment, and each deployment runs by itself after the push: no manual step and no
-approval between the merge and the rollout. Each branch has one image build; the hosts `dfxcoredev` and `dfxcorestg`
-fetch `beta` and `stg` themselves.
+| Workflow             | Jobs                        | Environment   | Deployment branch | Tag      |
+| -------------------- | --------------------------- | ------------- | ----------------- | -------- |
+| `wallet-api-prd.yml` | `build-and-push`, `promote` | `production`  | `main`            | `latest` |
+| `wallet-api-stg.yml` | `build-and-push`, `promote` | `staging`     | `staging`         | `stg`    |
+| `wallet-api-dev.yml` | `build-and-push`, `promote` | `development` | `develop`         | `beta`   |
 
 `test/release-workflows.spec.ts` (part of `npm test`) parses every workflow in `.github/workflows/` as YAML (the
 `yaml` package, YAML 1.2; anchors, aliases and merge keys resolved, duplicate keys refused) and fails when a job
@@ -118,28 +111,29 @@ secret only through the `with:`, `env:` or `secrets:` the test scans), and a dif
 `yaml` package read a file (the test resolves merge keys and refuses duplicate keys, so it reads at least as much as
 GitHub runs). `secrets['GITHUB_TOKEN']` counts as a stored secret (stricter than needed).
 
+No job reads a secret outside an environment; the test has no exemption.
+
 The `environment:` lines alone protect nothing. When a job names an environment that does not exist, GitHub creates it
 on the first run, without a branch policy and without secrets, and the job runs; repository and organization secrets
 stay readable by every job, with or without an environment. The protection holds only once all of the required
-steps 1 to 6 below are applied. Step 3 (repository and organization secrets deleted) is the one that keeps the
+steps 1 to 5 below are applied. Step 3 (repository and organization secrets deleted) is the one that keeps the
 secrets away from runs of other branches; step 4 keeps the `development` and `staging` credentials from writing
 `latest` only once `stg` and `beta` are published to repositories of their own (until then the residual of step 4
-stays); step 5 keeps people from pushing to the release branches directly; step 6 keeps identity tokens of other
-branches and environments away from the image publish endpoint. After steps 1 to 3, a release job on its
+stays); step 5 keeps people from pushing to the release branches directly. After steps 1 to 3, a release job on its
 own branch whose environment lacks a secret fails: without the Docker Hub secrets before anything is pushed; without
-`DISPATCH_TOKEN` or `DISPATCH_REPO` (`production`, manual runs only) in the step "Notify
+`DISPATCH_TOKEN` or `DISPATCH_REPO` (`production` and `development`, manual runs only) in the step "Notify
 infrastructure", which fails the run, but only after the promote step has already moved the channel tag. An admin of
-this repository applies steps 1 to 5 and 7, except the check of `image-published` in step 4, which the owner
-of the repository in `DISPATCH_REPO` makes there; the operator of the image publish endpoint applies step 6. All of
-this is done before the release workflows run with their `environment:` lines, since every push to `main`,
-`staging` or `develop` starts one:
+this repository applies steps 1 to 6, except the check of `image-published` per tag in step 4, which the owner
+of the repository in `DISPATCH_REPO` makes there. All of
+this is done before the release workflows run with their `environment:` lines, since every push to `main`, `staging`
+or `develop` starts one:
 
 1. Settings > Environments: create `production`, `staging` and `development`. For each, "Deployment branches and
    tags": "Selected branches and tags" with exactly one branch rule, `main` for `production`, `staging` for `staging`,
-   `develop` for `development`. No tag rule, no wildcard, no required reviewer and no wait timer (step 7).
+   `develop` for `development`. No tag rule, no wildcard.
 2. Put `DOCKER_USERNAME` and `DOCKER_PASSWORD` into each of the three environments as environment secrets, and
-   `DISPATCH_TOKEN` and `DISPATCH_REPO` into `production` only (the one workflow that sends the dispatch); remove them
-   from `development` and `staging`.
+   `DISPATCH_TOKEN` and `DISPATCH_REPO` into `production` and `development` (the two workflows that send the
+   dispatch).
 3. Delete the same secrets at repository level (Settings > Secrets and variables > Actions > Repository secrets) and
    make sure no organization secret of the same name is available to this repository. A repository or organization
    secret would still be readable by any job, with or without an environment.
@@ -152,34 +146,15 @@ this is done before the release workflows run with their `environment:` lines, s
    published to other repositories than `latest` (for example `dfxswiss/wallet-api-stg` and `dfxswiss/wallet-api-dev`,
    with the workflows and the stacks changed to match). Until that is done, the residual stays: whoever can run a job in
    the `staging` or `development` environment (a push to `staging` or `develop`) holds credentials that can overwrite
-   `latest`. `DISPATCH_TOKEN` exists only in `production`, of a user of its own, and the repository in `DISPATCH_REPO`
-   accepts `image-published` for `dfxswiss/wallet-api` only from that user and only for the tag `latest` (a change in
-   that repository, made by its owner).
+   `latest`. `DISPATCH_TOKEN` (`production` and `development`): one per environment, each of a user of its own, and
+   the repository in `DISPATCH_REPO` accepts `image-published` for a tag only from the user of that tag's environment
+   (a change in that repository, made by its owner); otherwise a `development` job can send `image-published` with the
+   tag `latest`.
 5. Branch protection (Settings > Branches or rulesets) of `main`, `staging` and `develop` against direct pushes and
-   force pushes: changes only through pull requests, no push by GitHub Actions. `main` and `staging` change only
-   through the release pull requests and require their statuses (CONTRIBUTING.md, "Reviews and checks"). `main` needs
-   at least one required approval of a person: only the owner merges into it. `staging` and `develop` need no
-   approval: an AI agent may merge into them once every merge condition of CONTRIBUTING.md ("Branches and release") is
-   met on the head, and an agent cannot approve. Instead of the approval the rule of `develop` requires what proves the
-   reviews and the checks: the checks of `wallet-api-ci.yml` (Format, Lint, Build,
-   Test, Architecture, Sync tests, Spark tests) and the commit status `A38 / report (develop)`, set by GitHub Actions,
-   that the A38 guard (`a38-guard.yml`) posts on the head. It passes only when the review comments the guard requires
-   and a valid author report or its waiver cover that head. Without the guard's status nothing but the agent itself
-   would hold back a merge without reviews. Residual: because the rule accepts the status from GitHub Actions, a
-   `pull_request` job of a branch of this repository can request `statuses: write` and post a passing
-   `A38 / report (develop)` on its own head, which stands until the guard's next run on that head (a fork pull request
-   cannot; its token is read-only). The fix is the dedicated source of CONTRIBUTING.md, "Reviews and checks": a GitHub
-   App whose token pull requests cannot use, with the required status pinned to that app.
-6. Required: the image publish endpoint (`https://image-published.dfxserve.com/v1/image-published`) checks the claims
-   of the identity token. It requires the claim `repository` `DFXswiss/wallet-api`, and it accepts a token only for
-   the `latest` tag, with `environment` `production` and `ref` `refs/heads/main`. The DEV and STG workflows send
-   nothing to it, so it accepts no `stg` or `beta`. Without this check any branch can request an identity token (a workflow on it only needs
-   `id-token: write`, no secret and no environment) and have the endpoint accept it. With an environment the token's
-   `sub` becomes `repo:DFXswiss/wallet-api:environment:<environment>` instead of `repo:DFXswiss/wallet-api:ref:<ref>`:
-   an endpoint still configured for the old `sub` refuses the tokens of the release jobs, so its configuration must be
-   changed together with steps 1 and 2. This is a setting of the endpoint, not of GitHub.
-7. No environment has required reviewers or a wait timer: deployments run fully automatically after the merge, and
-   the human decision for production is the owner's merge into `main`, not a step before the rollout (CONTRIBUTING.md,
-   "Branch flow and deployments"). `main` itself only moves through the reviewed release pull request from `staging`,
-   and `staging` only through the one from `develop` (`release-pr-status.yml`, `release-source-branch.yml`,
-   `release-pr-author.yml`), once step 5 is applied.
+   force pushes: changes only through pull requests with at least one required approval, `develop` included. `staging` takes changes only through the
+   release pull request from `develop` (CONTRIBUTING.md, "Branch flow and deployments"), so its rule lets no workflow
+   push.
+6. No required reviewers and no wait timer on `production`, `staging` or `development`: a deployment runs without a
+   manual step or approval between the merge and the rollout (CONTRIBUTING.md, "Branch flow and deployments").
+   `staging` and `main` only move through the release pull requests (`release-source-branch.yml`,
+   `release-pr-author.yml`, `release-pr-status.yml`) once step 5 is applied.

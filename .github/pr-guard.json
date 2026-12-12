@@ -5,14 +5,7 @@
     "exclude": ["staging", "main"],
     "default": "enforce"
   },
-  "one_review_authors": [
-    "davidleomay",
-    "TaprootFreak",
-    "TaprootFreakAI",
-    "Danswar",
-    "davidleomayAI",
-    "Daniel-DFX"
-  ],
+  "one_review_authors": ["davidleomay", "TaprootFreak", "TaprootFreakAI", "Danswar", "davidleomayAI", "Daniel-DFX"],
   "workflow_approval": {
     "enabled": true,
     "workflows": [".github/workflows/wallet-api-ci.yml", ".github/workflows/a38-pr-event.yml"]
@@ -21,9 +14,24 @@
     "enabled": true,
     "auto_ready": true,
     "required_workflows": [".github/workflows/wallet-api-ci.yml"],
-    "ignored_workflows": [".github/workflows/a38-guard.yml", ".github/workflows/a38-pr-event.yml", ".github/workflows/ensure-branches.yml", ".github/workflows/auto-release-pr.yaml", ".github/workflows/release-pr-author.yml", ".github/workflows/wallet-api-dev.yml", ".github/workflows/wallet-api-stg.yml", ".github/workflows/wallet-api-prd.yml", ".github/workflows/release-source-branch.yml", ".github/workflows/release-pr-status.yml"],
+    "ignored_workflows": [
+      ".github/workflows/a38-guard.yml",
+      ".github/workflows/a38-pr-event.yml",
+      ".github/workflows/ensure-branches.yml",
+      ".github/workflows/auto-release-pr.yaml",
+      ".github/workflows/release-pr-author.yml",
+      ".github/workflows/wallet-api-dev.yml",
+      ".github/workflows/wallet-api-stg.yml",
+      ".github/workflows/wallet-api-prd.yml",
+      ".github/workflows/release-source-branch.yml",
+      ".github/workflows/release-pr-status.yml",
+      ".github/workflows/wallet-api-heavy.yml",
+      ".github/workflows/ci-after-review-1.yml",
+      ".github/workflows/cancel-light-wallet-api-ci.yml",
+      ".github/workflows/cancel-heavy-wallet-api-heavy.yml"
+    ],
     "required_checks": {
-      ".github/workflows/wallet-api-ci.yml": ["Format", "Lint", "Build", "Test", "Architecture", "Sync tests", "Spark tests"]
+      ".github/workflows/wallet-api-ci.yml": ["Format", "Lint", "Build", "Test"]
     }
   }
 }

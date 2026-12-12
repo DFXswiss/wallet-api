@@ -1,0 +1,206 @@
+import type { WalletEnvironment } from '../../config/environment';
+import type { SyncJob } from '../job-runner';
+import type { SyncLogger } from '../logger';
+import type { SyncModuleFactory } from '../sync-app';
+import type { CredentialBox } from './credential-box';
+import { DfxHistoryClient, DfxHttpError } from './dfx-client';
+import { readDfxSyncConfig } from './dfx-config';
+import { fiatBalancesEnabled } from './dfx-fiat-config';
+import { parseDfxHistory } from './dfx-parser';
+import { DfxStore, DueLink } from './dfx-store';
+import { dfxState, fingerprint, matchHistory } from './history-matcher';
+import { HistoryStore, SERIALIZATION_FAILURE } from './history-store';
+
+export const LINK_JOB = 'dfx.links';
+export const MATCH_JOB = 'history.match';
+export const LINK_INTERVAL_MS = 10_000;
+export const MATCH_INTERVAL_MS = 10_000;
+/** Links and accounts per run. */
+export const LINK_BATCH = 20;
+export const MATCH_BATCH = 50;
+/**
+ * The next sync of a link: soon while a business transaction created within the last day is open, else every 5 minutes.
+ * An unassigned deposit and an older open transaction (one waiting for KYC, for example) keep the 5-minute schedule.
+ */
+export const OPEN_SYNC_MS = 30_000;
+export const IDLE_SYNC_MS = 5 * 60_000;
+export const OPEN_WINDOW_MS = 24 * 60 * 60_000;
+/** After a failure: 1 minute, doubling with every further failure, at most 1 hour. */
+export const RETRY_MIN_MS = 60_000;
+export const RETRY_MAX_MS = 60 * 60_000;
+/** An unlinked credential the DFX API did not take back within this time is deleted all the same. */
+export const REVOKE_GIVE_UP_MS = 24 * 60 * 60_000;
+
+/** States in which a business transaction waits for nothing the next minutes. */
+const IDLE_STATES = new Set(['completed', 'failed', 'returned', 'unassigned']);
+
+type Client = Pick<DfxHistoryClient, 'history' | 'revoke'>;
+type Links = Pick<DfxStore, 'dueRevocations' | 'dueLinks' | 'end' | 'defer' | 'saveHistory'>;
+type Matches = Pick<HistoryStore, 'dueAccounts' | 'rematch'>;
+
+/** A short code of a failure for `dfx_link.last_error`; never an error text, which could carry an answer of the API. */
+export function failureCode(error: unknown): string {
+  if (error instanceof DfxHttpError) {
+    return `http-${error.status}`;
+  }
+  return error instanceof Error && error.message.startsWith('DFX history answer malformed')
+    ? 'malformed'
+    : 'unreachable';
+}
+
+export function retryAt(failures: number, now: number): Date {
+  return new Date(now + Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** Math.min(failures, 16)));
+}
+
+/**
+ * The link job: revokes the credentials of unlinked accounts at the DFX API and deletes them, then reads the history of
+ * every due link and replaces its DFX rows. A failing link waits (backoff) and does not stop the others; the run fails
+ * only when the DFX API failed every link it tried, so `/health` shows an outage of the DFX API.
+ */
+export function linkJob(
+  links: Links,
+  client: Client,
+  box: Pick<CredentialBox, 'keyId' | 'open'>,
+  trigger: (job: string) => void,
+  log: SyncLogger,
+  now: () => number = Date.now,
+): SyncJob {
+  const open = (link: DueLink) =>
+    link.keyId === box.keyId ? box.open(link.credential, link.walletAccountId) : undefined;
+  return {
+    name: LINK_JOB,
+    intervalMs: LINK_INTERVAL_MS,
+    run: async () => {
+      let tried = 0;
+      let failed = 0;
+      let changed = false;
+      for (const link of await links.dueRevocations(LINK_BATCH)) {
+        const credential = open(link);
+        try {
+          if (credential !== undefined) {
+            tried += 1;
+            await client.revoke(credential);
+          }
+          // A credential this service cannot open (a new key pair) may still be valid at the DFX API: the link ends with
+          // `credential-unreadable`, so the app can tell the user to revoke it there.
+          const error = credential === undefined ? 'credential-unreadable' : null;
+          changed = (await links.end(link, 'revoking', 'revoked', error)) || changed;
+        } catch (error) {
+          failed += 1;
+          if (now() - link.updatedAt.getTime() >= REVOKE_GIVE_UP_MS) {
+            log.warn('DFX credential not revoked at the DFX API, deleted', { error: failureCode(error) });
+            changed = (await links.end(link, 'revoking', 'revoked', 'revoke-failed')) || changed;
+          } else {
+            await links.defer(link, 'revoking', failureCode(error), retryAt(link.failures, now()));
+          }
+        }
+      }
+      for (const link of await links.dueLinks(LINK_BATCH)) {
+        const credential = open(link);
+        if (credential === undefined) {
+          changed = (await links.end(link, 'active', 'refused', 'credential-unreadable')) || changed;
+          continue;
+        }
+        tried += 1;
+        try {
+          const answer = await client.history(credential);
+          if (answer === undefined) {
+            changed = (await links.end(link, 'active', 'refused', 'credential-refused')) || changed;
+            continue;
+          }
+          const history = parseDfxHistory(answer.body);
+          if (history.skipped > 0) {
+            log.warn('DFX history entries of unknown types left out', { skipped: history.skipped });
+          }
+          const pending = history.rows.some(
+            (row) => !IDLE_STATES.has(dfxState(row.state)) && now() - row.createdAt.getTime() < OPEN_WINDOW_MS,
+          );
+          const next = new Date(now() + (pending ? OPEN_SYNC_MS : IDLE_SYNC_MS));
+          changed = (await links.saveHistory(link, history.rows, next)) || changed;
+        } catch (error) {
+          failed += 1;
+          await links.defer(link, 'active', failureCode(error), retryAt(link.failures, now()));
+        }
+      }
+      if (changed) {
+        trigger(MATCH_JOB);
+      }
+      if (tried > 0 && failed === tried) {
+        throw new Error(`DFX API failed every link of the run (${failed})`);
+      }
+    },
+  };
+}
+
+/**
+ * The matching job: recomputes the merged history of every due account (src/sync/dfx/history-matcher.ts). An account
+ * whose link changed during its match (a serialization failure) stays due and is matched again in the next run. Any
+ * other failure of one account is logged and does not stop the others; the run fails after the loop, so `/health`
+ * shows it. A run matches at most `batch` accounts; with more due, the job runs again right after a run that matched
+ * at least one account, so a backlog never waits for the interval, while a run in which every account failed waits it.
+ */
+export function matchJob(
+  matches: Matches,
+  log: SyncLogger,
+  trigger: (job: string) => void,
+  batch: number = MATCH_BATCH,
+): SyncJob {
+  return {
+    name: MATCH_JOB,
+    intervalMs: MATCH_INTERVAL_MS,
+    run: async () => {
+      let failed = 0;
+      let matched = 0;
+      const due = await matches.dueAccounts(batch + 1);
+      for (const account of due.slice(0, batch)) {
+        try {
+          await matches.rematch(account, (chain, dfx, fiat) => {
+            const entries = matchHistory(chain, dfx, fiat);
+            return { entries, fingerprint: fingerprint(entries) };
+          });
+          matched += 1;
+        } catch (error) {
+          const code = (error as { code?: unknown })?.code;
+          if (code !== SERIALIZATION_FAILURE) {
+            failed += 1;
+            log.warn('History match of an account failed', { code: typeof code === 'string' ? code : 'unknown' });
+          }
+        }
+      }
+      // Only a run that matched something goes on at once: one whose accounts all failed waits its interval, so a
+      // persistent failure never loops without a pause.
+      if (due.length > batch && matched > 0) {
+        log.info('history match backlog', { batch });
+        trigger(MATCH_JOB);
+      }
+      if (failed > 0) {
+        throw new Error(`History match failed for ${failed} account(s)`);
+      }
+    },
+  };
+}
+
+/**
+ * The DFX history part of the sync service. It has no jobs while the feature `dfxHistory` is off; while it is on, the
+ * matching job runs, and the link job too when the DFX API and the credential key are configured. The matching takes
+ * the movements of the fiat balances in only while `fiatBalances` is on as well (`fiatOn`, the switch of the fiat
+ * balance part, src/sync/dfx/dfx-fiat-config.ts); otherwise the history is the same as without the fiat balances.
+ */
+export const dfxModule =
+  (
+    featureOn?: (environment: WalletEnvironment) => boolean,
+    fiatOn: (environment: WalletEnvironment) => boolean = fiatBalancesEnabled,
+  ): SyncModuleFactory =>
+  ({ env, config, db, log, trigger }) => {
+    const dfx = readDfxSyncConfig(env, config.environment, featureOn);
+    if (!dfx.enabled) {
+      return { jobs: [] };
+    }
+    const jobs = [matchJob(new HistoryStore(db, { fiatBalances: fiatOn(config.environment) }), log, trigger)];
+    if (dfx.link === null) {
+      log.warn('DFX link sync not configured: SYNC_DFX_API_URL and SYNC_DFX_CREDENTIAL_KEY are unset');
+    } else {
+      jobs.push(linkJob(new DfxStore(db), new DfxHistoryClient(dfx.link.apiUrl), dfx.link.box, trigger, log));
+    }
+    return { jobs };
+  };
