@@ -26,6 +26,8 @@ module.exports = {
     // The fiat values of sats and of a prepared payment (feature fiatValues).
     '<rootDir>/test/price-value.spec.ts',
     '<rootDir>/test/wallet-lookups.spec.ts',
+    // A custom fee rate (feature customFeeRate): its bounds in a prepare and in `fees`.
+    '<rootDir>/test/custom-fee-rate.spec.ts',
     // The passkey database tests: full challenge pools and revocation on Postgres (the passkey modules are covered by
     // `npm test`, not here).
     '<rootDir>/test/passkey/**/*.db-spec.ts',
