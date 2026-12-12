@@ -132,6 +132,8 @@ module.exports = {
     // The reload secret of a wallet session.
     'src/session-reload/**/*.ts',
     'src/migrations/1799140000000-SessionReloadSecret.ts',
+    // The opaque ids of the merged history (feature opaqueHistoryIds; the module is under src/dfx-history/).
+    'src/migrations/1799172400000-OpaqueHistoryId.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

@@ -126,6 +126,7 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
     "fiatValues": false,
     "hardwareWallets": false,
     "lastPasskeyConfirmation": false,
+    "opaqueHistoryIds": false,
     "passwordWallet": false,
     "portfolioHistory": true,
     "sessionReloadSecret": false,
@@ -211,12 +212,12 @@ themselves. A feature that is a request field
 or value of a route that stays on refuses it while off as named below, with the same answer or, for a `passphrase` slot,
 with 400 `SlotKindNotSupported`.
 
-| Environment (`ENVIRONMENT`) | `assetList` | `bitcoinCancel` | `businessReceipts` | `chainReceipts` | `customFeeRate` | `dfxHistory` | `fiatBalances` | `fiatValues` | `hardwareWallets` | `lastPasskeyConfirmation` | `passwordWallet` | `portfolioHistory` | `sessionReloadSecret` | `ultra` | `walletManagement` |
-| --------------------------- | ----------- | --------------- | ------------------ | --------------- | --------------- | ------------ | -------------- | ------------ | ----------------- | ------------------------- | ---------------- | ------------------ | --------------------- | ------- | ------------------ |
-| `prd`                       | `true`      | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`                   | `false`          | `true`             | `false`               | `false` | `false`            |
-| `stg`                       | `true`      | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`                   | `false`          | `true`             | `false`               | `false` | `false`            |
-| `dev`                       | `true`      | `true`          | `true`             | `true`          | `true`          | `true`       | `true`         | `true`       | `true`            | `true`                    | `true`           | `true`             | `true`                | `true`  | `true`             |
-| `loc`                       | `true`      | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `true`                    | `false`          | `true`             | `false`               | `false` | `false`            |
+| Environment (`ENVIRONMENT`) | `assetList` | `bitcoinCancel` | `businessReceipts` | `chainReceipts` | `customFeeRate` | `dfxHistory` | `fiatBalances` | `fiatValues` | `hardwareWallets` | `lastPasskeyConfirmation` | `opaqueHistoryIds` | `passwordWallet` | `portfolioHistory` | `sessionReloadSecret` | `ultra` | `walletManagement` |
+| --------------------------- | ----------- | --------------- | ------------------ | --------------- | --------------- | ------------ | -------------- | ------------ | ----------------- | ------------------------- | ------------------ | ---------------- | ------------------ | --------------------- | ------- | ------------------ |
+| `prd`                       | `true`      | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`                   | `false`            | `false`          | `true`             | `false`               | `false` | `false`            |
+| `stg`                       | `true`      | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`                   | `false`            | `false`          | `true`             | `false`               | `false` | `false`            |
+| `dev`                       | `true`      | `true`          | `true`             | `true`          | `true`          | `true`       | `true`         | `true`       | `true`            | `true`                    | `true`             | `true`           | `true`             | `true`                | `true`  | `true`             |
+| `loc`                       | `true`      | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `true`                    | `false`            | `false`          | `true`             | `false`               | `false` | `false`            |
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
 - `bitcoinCancel`: `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel` (section "Cancel a payment"); while it
@@ -258,6 +259,11 @@ with 400 `SlotKindNotSupported`.
   passkey is revoked as any other. It is on in `loc` already, as Production will have it once M-05 is released, so a
   local run and the app's full-stack E2E (DFXswiss/app, `e2e-stack/specs/passkey-wallet-block.spec.ts`) test the
   refusal against this service; `stg` and `prd` stay off until the app that sends `confirmLast` is live.
+- `opaqueHistoryIds`: the opaque ids of the history (section "History ids"). It switches no route: while it is on,
+  every entry of `GET /v1/wallet/history` and `GET /v1/wallet/history/:id` carries a random id that does not reveal
+  its txid, those routes and the receipt of an entry take only that id, and the history rows and payments of the
+  Bitcoin and Ultra `account` routes and the answers of both `submit` routes carry it as `historyId`. While it is off,
+  every answer is exactly as before the feature: the old ids, no `historyId`, and nothing is written.
 - `passwordWallet`: the wallet seed of a passkey without PRF under a personal password (section "Password wallet"):
   `GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password/begin` and `POST /v1/wallet/seed/password`, the
   field `seedProtection` of `POST /v1/wallet/register/finish` (while off, a request that carries it answers 403
@@ -906,6 +912,9 @@ cancellation }`. `status` is `queued` (the
   account): the refusal is
   account-wide, so the
   view of every wallet names it, while `outgoing` lists the payments of the wallet the view answers.
+- `historyId` (feature `opaqueHistoryIds`, section "History ids"): while the feature is on, every row of `history[]`
+  and `outgoing[]` and the `unresolvedPayment` carry the opaque id of their transaction's entry of
+  `GET /v1/wallet/history`, the id to name the transaction by in a URL; while it is off the field is absent.
 
 Errors:
 
@@ -1374,6 +1383,10 @@ electrs to its node. The request then waits up to 5 seconds on the database for 
   is too low); the reason is in `outgoing`. Prepare a new payment; its inputs are free again.
 - 502 `BroadcastFailed`: the transaction could not be sent within 24 hours.
 
+While the feature `opaqueHistoryIds` is on, the answers 200 and 202 also carry `historyId`, the opaque id of the
+payment's entry of `GET /v1/wallet/history` (section "History ids"), the same id as `historyId` of its row in
+`outgoing` of `POST account`; while it is off the field is absent.
+
 A repeated submit of the same payment queues nothing again: it answers the status of the queued transaction with
 `alreadySubmitted: true`, also after the prepared payment expired. The outbox holds one row per prepared payment, and
 submit reads only the row of its own payment: a row of another payment with the same txid (of another wallet account,
@@ -1527,6 +1540,8 @@ the session check and the body. Each one answers from the database only.
   addresses (receive, then change), balance, UTXOs, history, `syncedAt`, `complete`. It also has `outgoing`, the
   account's transactions from the outbox. Next to `wallets`, `unresolvedPayment` is that of `POST account` of the
   Bitcoin routes: the wallet account's oldest `queued` payment of this blockchain (of any of its wallets), or null.
+  While the feature `opaqueHistoryIds` is on, every row of `history` and `outgoing` of every wallet and the
+  `unresolvedPayment` carry `historyId` as on `POST account` of the Bitcoin routes (section "History ids").
   404 `DescriptorNotRegistered`.
 - `prepare` `{ id, destination, amount | sendAll: true, feeRate? }`: `amount` is integer sats as a string; `feeRate` is
   `fast`, `normal` (the default), `slow`, or integer sat/vB. It spends confirmed outputs only. Answer 201 with these
@@ -1556,7 +1571,8 @@ the session check and the body. Each one answers from the database only.
   no previous transactions, together with the second device's PSBT.
 - `submit` `{ preparedId, psbt }`: finalizes a PSBT with two valid signatures on every input (400 `TransactionNotSigned`
   otherwise) and queues the transaction for the broadcaster of the sync service. It answers like `POST submit` of the
-  Bitcoin routes, also 409 `PaymentUnresolved` while another payment of the wallet account is `queued`.
+  Bitcoin routes (with `historyId` while `opaqueHistoryIds` is on), also 409 `PaymentUnresolved` while another
+  payment of the wallet account is `queued`.
 - `combine` and `submit` share a budget of 20 requests per wallet account and minute in each instance (429
   `SignatureRateLimited`), taken before the PSBTs are decoded.
 - An Ultra prepared payment is released like a single-key one with
@@ -2279,9 +2295,11 @@ user's DFX account gains) or `out`. Asset ids are `<network id>:<symbol>` (for e
   the account, null before the first. Each entry: `{ id, kind, state, time, legs: [{ assetId, amount, direction }],
 fiatLegs: [{ currency, amount, direction }], chainTxIds: [{ networkId, txId }], dfxReference }`. `kind` is `buy`,
   `sell`, `swap`, `deposit` (an unassigned bank deposit, or a deposit to the fiat balance), `send`, `receive`, `self`,
-  `referral`, or `payout` (a bank payout from the fiat balance); `id` is `d-<DFX uid>`, `c-<network id>-<txid>`, or
-  `f-<hash>` for an entry of the fiat balance; `dfxReference` is the DFX uid, for an entry of the fiat balance its DFX
-  order id or transaction uid, or null. 400 `HistoryLimitInvalid`, 400 `HistoryCursorInvalid`.
+  `referral`, or `payout` (a bank payout from the fiat balance); `id` is the opaque id of section "History ids" while
+  the feature `opaqueHistoryIds` is on, else `d-<DFX uid>`, `c-<network id>-<txid>`, or `f-<hash>` for an entry of the
+  fiat balance; `dfxReference` is the DFX uid, for an entry of the fiat balance its DFX order id or transaction uid, or
+  null. 400 `HistoryLimitInvalid`, 400 `HistoryCursorInvalid` (while `opaqueHistoryIds` is on, also for a cursor that
+  does not name an entry by an opaque id of the account).
 - `GET /v1/wallet/history/:id`: the entry and its detail: `fees` (`[{ kind, amount, assetId? , currency? }]`, `kind`
   `network` for the wallet's own network fee, `dfx`, `payoutNetwork`, `bank`, `platform` for the fees DFX charged in
   the unit of the input), `rates` (`[{ from, to, rate, kind }]`, `exchange` and `final` with fees, units of `from` per
@@ -2291,7 +2309,36 @@ fiatLegs: [{ currency, amount, direction }], chainTxIds: [{ networkId, txId }], 
   (`[{ id, type, currency, amount, direction, time }]`, the movements of the fiat balance it is made of or that belong
   to it, oldest first; `type` as the DFX API names it, `amount` positive with two places, `direction` `in` when it
   adds to the available balance and `out` when it takes from it); an entry without movements has no such field. 404
-  `HistoryEntryNotFound`, also for another account's id.
+  `HistoryEntryNotFound`, also for another account's id, and while `opaqueHistoryIds` is on for every id that is not
+  an opaque id of the account (the old forms `d-`, `c-`, `f-` included).
+
+### History ids
+
+Feature `opaqueHistoryIds` (section "Features"). The app opens a transaction at a URL that holds its id, so the id
+stays in the browser history; while the feature is on, no id of the history reveals the txid:
+
+- Every entry of `GET /v1/wallet/history` and `GET /v1/wallet/history/:id` has as `id` an opaque id: `h-` and 22
+  base64url characters (`^h-[A-Za-z0-9_-]{22}$`), 16 random bytes drawn by wallet-api. It is random: no hash or
+  encoding of the txid, the DFX uid, or any other value, so it cannot be checked against known txids. It is stable:
+  an entry keeps its id across reads, pages, and matches. It is unique and per account: two accounts never get the
+  same id, also not for the same chain transaction, and an id of another account answers like an unknown one.
+- The ids are stored in this service's database (`wallet_history_id`: account, internal key of the entry, id). The
+  routes add the id of an entry the first time they answer it and never change or delete one; deleting the account
+  deletes its ids. The internal key is the id the sync service gives the entry (`d-<DFX uid>`, `c-<network id>-<txid>`,
+  `f-<hash>`) and is never answered.
+- `GET /v1/wallet/history/:id` and `GET /v1/wallet/history/:id/receipt` take only the opaque id; any other text,
+  among it the old forms, answers 404 `HistoryEntryNotFound`. The receipt's file name holds the opaque id, also the one
+  of a chain entry. The `cursor` of `GET /v1/wallet/history` names its last entry by the opaque id as well.
+- A chain transaction has its id before the sync service matched it: `historyId` on every row of `history[]` and
+  `outgoing[]` and on `unresolvedPayment` of `POST /v1/wallet/bitcoin/:blockchain/account` and of each wallet of
+  `POST /v1/wallet/ultra/:blockchain/account`, and on the answers 200 and 202 of both `submit` routes. It is the id of
+  the transaction's entry once the sync service matched it (at the latest after 10 minutes). Once a chain transaction
+  is part of a DFX entry (a sell's pay-in, a buy's payout), its `historyId` stays valid: `GET /v1/wallet/history/:id`
+  answers the DFX entry that holds it, with that entry's own id. An id whose transaction is not matched yet answers
+  404 `HistoryEntryNotFound` from the history routes, while the account route answers its row.
+- While the feature is off, every answer is as before the feature: the ids of the sync service, no `historyId`, and
+  nothing is read from or written to `wallet_history_id`. Switching it off does not delete the stored ids, so an
+  entry gets its old id again when it is switched on again.
 
 Each wallet account may send 20 link writes and 1200 reads per hour to one instance; the next one answers 429
 `DfxHistoryRateLimited` with `Retry-After`, before any database access.
@@ -2310,6 +2357,8 @@ Tables (other parts of the wallet, the fiat balance and the accounting, read the
 - `wallet_history_entry`: the merged entries (`entry` and `detail` as the routes answer them); `wallet_history_state`:
   the last match per account (`matched_at` null before the first) and `due` once the DFX rows or the movements of the
   fiat balances changed after it. Only the sync service writes them.
+- `wallet_history_id`: the opaque id per account and internal key of an entry (section "History ids"). Only
+  wallet-api reads and adds them; the sync service has no access.
 - `fiat_sync_state`, `fiat_balance`, `fiat_balance_movement` (section "Fiat balances"): the fiat balances read with the
   same credential. Only the sync service writes them; they are deleted with the DFX rows when the link ends, and their
   readers treat every state but `active` as not linked.

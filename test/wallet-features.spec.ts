@@ -37,6 +37,7 @@ const EXPECTED = {
     fiatValues: false,
     hardwareWallets: false,
     lastPasskeyConfirmation: false,
+    opaqueHistoryIds: false,
     passwordWallet: false,
     portfolioHistory: true,
     sessionReloadSecret: false,
@@ -54,6 +55,7 @@ const EXPECTED = {
     fiatValues: false,
     hardwareWallets: false,
     lastPasskeyConfirmation: false,
+    opaqueHistoryIds: false,
     passwordWallet: false,
     portfolioHistory: true,
     sessionReloadSecret: false,
@@ -71,6 +73,7 @@ const EXPECTED = {
     fiatValues: true,
     hardwareWallets: true,
     lastPasskeyConfirmation: true,
+    opaqueHistoryIds: true,
     passwordWallet: true,
     portfolioHistory: true,
     sessionReloadSecret: true,
@@ -88,6 +91,7 @@ const EXPECTED = {
     fiatValues: false,
     hardwareWallets: false,
     lastPasskeyConfirmation: true,
+    opaqueHistoryIds: false,
     passwordWallet: false,
     portfolioHistory: true,
     sessionReloadSecret: false,
@@ -102,7 +106,7 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the fifteen wallet features, in alphabetical order', () => {
+  it('knows exactly the sixteen wallet features, in alphabetical order', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
       'bitcoinCancel',
@@ -114,6 +118,7 @@ describe('wallet feature configuration', () => {
       'fiatValues',
       'hardwareWallets',
       'lastPasskeyConfirmation',
+      'opaqueHistoryIds',
       'passwordWallet',
       'portfolioHistory',
       'sessionReloadSecret',
@@ -130,6 +135,7 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('fiatValues')).toBe(true);
     expect(isWalletFeature('hardwareWallets')).toBe(true);
     expect(isWalletFeature('lastPasskeyConfirmation')).toBe(true);
+    expect(isWalletFeature('opaqueHistoryIds')).toBe(true);
     expect(isWalletFeature('passwordWallet')).toBe(true);
     expect(isWalletFeature('portfolioHistory')).toBe(true);
     expect(isWalletFeature('sessionReloadSecret')).toBe(true);

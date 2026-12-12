@@ -3,10 +3,24 @@ import { AccountLimiter } from '../src/bitcoin/account-limiter';
 import { BitcoinSendService } from '../src/bitcoin/bitcoin-send.service';
 import { BitcoinController } from '../src/bitcoin/bitcoin.controller';
 import { ChainService } from '../src/bitcoin/chain/chain.service';
+import { DataSource } from 'typeorm';
+import { HistoryIds, chainEntryKey } from '../src/dfx-history/history-ids';
+import { featuresWith } from './wallet-features.fixtures';
 
 const QUEUED = { prepareId: 'p-1', txid: 'ab'.repeat(32), status: 'queued' };
+const HISTORY_ROW = { txid: 'cd'.repeat(32), confirmed: true, direction: 'incoming' };
 
-function setup(receive?: object, wallet: { importId: string | null } = { importId: null }) {
+/** HistoryIds over a map of chain keys to ids, without a database. */
+function historyIdsOf(enabled: boolean): HistoryIds {
+  const db = { query: jest.fn() };
+  const ids = new HistoryIds(db as unknown as DataSource, featuresWith({ opaqueHistoryIds: enabled }));
+  jest
+    .spyOn(ids, 'ids')
+    .mockImplementation(async (_account, keys) => new Map(keys.map((key) => [key, `h-${key.slice(-22)}`])));
+  return ids;
+}
+
+function setup(receive?: object, wallet: { importId: string | null } = { importId: null }, historyIds?: HistoryIds) {
   const db = { query: jest.fn() };
   const chain = {
     account: jest.fn(
@@ -18,6 +32,7 @@ function setup(receive?: object, wallet: { importId: string | null } = { importI
       ) => ({
         blockchain: 'BitcoinRegtest',
         complete: true,
+        history: [HISTORY_ROW],
         alongside: await alongside(db, wallet),
         ...(receive ? { receive } : {}),
       }),
@@ -31,6 +46,7 @@ function setup(receive?: object, wallet: { importId: string | null } = { importI
     chain as unknown as ChainService,
     send as unknown as BitcoinSendService,
     { take: jest.fn() } as unknown as AccountLimiter,
+    historyIds,
   );
   return { controller, chain, send, db, request: { walletAccountId: 'acc' } as AuthenticatedRequest };
 }
@@ -41,6 +57,7 @@ describe('POST account answer', () => {
     await expect(controller.account(request, 'BitcoinRegtest', { addresses: ['a'] })).resolves.toEqual({
       blockchain: 'BitcoinRegtest',
       complete: true,
+      history: [HISTORY_ROW],
       outgoing: [QUEUED],
       unresolvedPayment: QUEUED,
     });
@@ -70,11 +87,44 @@ describe('POST account answer', () => {
     await expect(controller.account(request, 'BitcoinRegtest', { receiveAddresses: ['r0'] })).resolves.toEqual({
       blockchain: 'BitcoinRegtest',
       complete: true,
+      history: [HISTORY_ROW],
       outgoing: [QUEUED],
       unresolvedPayment: QUEUED,
       receiveIndex: 3,
       receiveAddress: 'r3',
       receiveAddressReused: false,
     });
+  });
+
+  it('names the entry of every row and payment by historyId while opaqueHistoryIds is on', async () => {
+    const historyId = (txid: string) => `h-${chainEntryKey('BitcoinRegtest', txid).slice(-22)}`;
+    const { controller, request } = setup(
+      { receiveIndex: 1, receiveAddress: 'r1', receiveAddressReused: false },
+      undefined,
+      historyIdsOf(true),
+    );
+    await expect(controller.account(request, 'BitcoinRegtest', { receiveAddresses: ['r0'] })).resolves.toEqual({
+      blockchain: 'BitcoinRegtest',
+      complete: true,
+      history: [{ ...HISTORY_ROW, historyId: historyId(HISTORY_ROW.txid) }],
+      outgoing: [{ ...QUEUED, historyId: historyId(QUEUED.txid) }],
+      unresolvedPayment: { ...QUEUED, historyId: historyId(QUEUED.txid) },
+      receiveIndex: 1,
+      receiveAddress: 'r1',
+      receiveAddressReused: false,
+    });
+  });
+
+  it('answers without historyId while opaqueHistoryIds is off', async () => {
+    const historyIds = historyIdsOf(false);
+    const { controller, request } = setup(undefined, undefined, historyIds);
+    await expect(controller.account(request, 'BitcoinRegtest', {})).resolves.toEqual({
+      blockchain: 'BitcoinRegtest',
+      complete: true,
+      history: [HISTORY_ROW],
+      outgoing: [QUEUED],
+      unresolvedPayment: QUEUED,
+    });
+    expect(historyIds.ids).not.toHaveBeenCalled();
   });
 });

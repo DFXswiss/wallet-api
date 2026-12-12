@@ -1,7 +1,8 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { BITCOIN_ROUTE_FAMILY } from '../bitcoin/bitcoin-family.guard';
 import { BitcoinReceiptService } from '../bitcoin/receipt/bitcoin-receipt.service';
 import { walletError } from '../common/wallet-error';
+import { HistoryIds } from '../dfx-history/history-ids';
 import { WalletFamilies } from '../config/wallet-families';
 import { WalletFeatures } from '../config/wallet-features';
 import { parseCurrency } from '../prices/price-history';
@@ -37,6 +38,8 @@ export class BusinessReceiptService {
     private readonly chainReceipts: BitcoinReceiptService,
     private readonly features: WalletFeatures,
     private readonly families: WalletFamilies,
+    // Provided by the module (HistoryIdModule); a service built without it takes the ids of the sync service.
+    @Optional() private readonly historyIds?: HistoryIds,
   ) {}
 
   /**
@@ -55,7 +58,10 @@ export class BusinessReceiptService {
   ): Promise<BusinessReceiptFile> {
     const currency = parseCurrency(query.currency);
     const language = parseReceiptLanguage(query.language);
-    const rows = ENTRY_ID.test(id) ? await this.store.read(walletAccountId, id, currency) : null;
+    // While `opaqueHistoryIds` is on, only an opaque id of the account names an entry (README.md, "History ids").
+    const opaque = this.historyIds?.enabled ? this.historyIds : undefined;
+    const entryId = opaque ? await opaque.entryId(walletAccountId, id) : ENTRY_ID.test(id) ? id : undefined;
+    const rows = entryId === undefined ? null : await this.store.read(walletAccountId, entryId, currency);
     const tx = rows?.entry.chainTxIds[0];
     if (!rows || (!isBusinessKind(rows.entry.kind) && !tx)) {
       throw walletError(404, 'HistoryEntryNotFound');
@@ -64,7 +70,7 @@ export class BusinessReceiptService {
     if (tx && !isBusinessKind(entry.kind)) {
       this.families.assertEnabled(BITCOIN_ROUTE_FAMILY);
       this.features.assertEnabled('chainReceipts');
-      return this.chainReceipts.receipt(
+      const file = await this.chainReceipts.receipt(
         walletAccountId,
         tx.networkId,
         {
@@ -75,6 +81,8 @@ export class BusinessReceiptService {
         },
         now,
       );
+      // The chain receipt's own file name holds the start of the txid; the opaque id does not reveal it.
+      return opaque ? { ...file, fileName: `receipt-${id}-${file.language}.pdf` } : file;
     }
     const document = buildBusinessReceipt({
       walletAccountId,
@@ -86,7 +94,8 @@ export class BusinessReceiptService {
     });
     const { pdf } = await renderReceiptPdf(document, language);
     return {
-      fileName: `receipt-${entry.id.slice(0, 66)}-${language}.pdf`,
+      // The id the request named: while `opaqueHistoryIds` is on, the opaque one.
+      fileName: `receipt-${(opaque ? id : entry.id).slice(0, 66)}-${language}.pdf`,
       language,
       pdf,
     };
