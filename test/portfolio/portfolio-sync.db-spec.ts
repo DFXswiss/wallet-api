@@ -1,4 +1,5 @@
 import { DataSource } from 'typeorm';
+import * as walletFeatures from '../../src/config/wallet-features';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { PORTFOLIO_STALE_AFTER_MS } from '../../src/portfolio/portfolio-model';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
@@ -1139,6 +1140,17 @@ describe('portfolio job (sync service)', () => {
     for (const environment of ['prd', 'loc'] as const) {
       const module = await portfolioModule(context(environment));
       expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([[PORTFOLIO_JOB, 30_000]]);
+    }
+    // While the switch portfolioHistory of the environment is off, the module has no job. It is on in every
+    // environment file, so this case switches it off for one read of the file.
+    const read = walletFeatures.readWalletFeatures;
+    const switchedOff = jest
+      .spyOn(walletFeatures, 'readWalletFeatures')
+      .mockImplementation((name) => ({ ...read(name), portfolioHistory: false }));
+    try {
+      expect((await portfolioModule(context('loc'))).jobs).toEqual([]);
+    } finally {
+      switchedOff.mockRestore();
     }
     const { jobs } = await portfolioModule(context('dev'));
     // With the fiat balances part of the portfolio (dev), the fiat rate job runs next to it.
