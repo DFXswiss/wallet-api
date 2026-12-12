@@ -109,7 +109,7 @@ export class UltraController {
         history: groups[2 * index] as typeof wallet.history,
         outgoing: groups[2 * index + 1] as typeof wallet.outgoing,
       })),
-      unresolvedPayment: unresolved[0] ?? null,
+      unresolvedPayment: (unresolved[0] as UltraAccountResponseDto['unresolvedPayment'] | undefined) ?? null,
     };
   }
 
