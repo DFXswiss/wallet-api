@@ -685,9 +685,9 @@ The binding development and release workflow of the DFX team rule set applies to
   that the release automation opened, and tests there that the feature is really off and has no unintended effect,
   together with regression tests of the existing functions. Then it reports to a person that the change is ready for
   Production. A failed test stops it: it goes on to no further stage and reports no successful release.
-- Switching an existing feature on or off is a pull request of its own that changes only the configuration files
-  needed for it, with the tests and documents that state the value (section "Configuration pull requests"): no code
-  change, bug fix, refactoring, or unrelated configuration change. An agent prepares and opens
+- Switching an existing feature on or off is a pull request of its own that changes only the line of the switch in each
+  environment file it concerns, and nothing else (section "Configuration pull requests"): no code change, bug fix,
+  refactoring, test, document, or other configuration change. An agent prepares and opens
   it only after an explicit order of a person and never decides on its own to switch a feature on or off. To switch a
   feature on, the agent changes the configuration of Staging and Production (and `loc.ts` while it follows
   Production, point 7 of "Feature configuration"), merges into Develop (no new functional
@@ -935,10 +935,34 @@ such runtime switch today: the switches change only with a pull request and a de
 
 ### Configuration pull requests
 
-The tests that pin the value of a switch (for example `test/wallet-families.spec.ts` and
-`test/wallet-lookups.spec.ts`) and the documents that state it (for example README.md, "Wallet families") are part of
-the configuration that a pull request switching a feature on or off changes; they belong in that pull request and are
-no unrelated change.
+Owner rule of 2026-12-12: switching a switch on or off needs one line. It holds for every per-environment switch of
+this repository: the families, the features, the lookups, and any other per-environment on/off value of
+`src/config/environments/`.
+
+1. The line in the environment file is the single source of the value. Switching a switch on or off in one environment
+   is a pull request that changes exactly that one line and nothing else. Where the workflow switches several files
+   together (an activation changes `stg.ts` and `prd.ts` together, and `loc.ts` while it follows Production, point 7 of
+   "Feature configuration"), the pull request changes exactly the one line of the switch in each of those files and
+   nothing else. The explicit order of a person, the isolation of the pull request, the emergency switch-off, and
+   `stg` equal to `prd` stay as stated above.
+2. Tests do not copy the value of a switch per environment: no value pins. They may check rules that hold whatever the
+   current value is: every key in every file, only booleans, an unknown environment refused, and the dependencies
+   between switches this file keeps (for example `stg` equal to `prd`). Where a value must be guarded, the review
+   guards it, not a copy in a test. A test of a feature's behaviour sets the switch itself (for example
+   `test/wallet-features.fixtures.ts`) or tests the state the file has; it does not assert the position of an
+   environment.
+3. Documents, README.md, comments, and environment examples do not state the current position of a switch per
+   environment; they name the switch and refer to the environment files. What the switch does, and what each position
+   does, may be described.
+4. Transition: the value pins and position statements that exist today (in tests, README.md, the documents of
+   `docs/`, the comments of the environment files, and the positions named in this file) are removed by a cleanup
+   pull request of its own. Until then, a switch pull request whose CI would fail on such a pin may change that pin
+   too, and nothing else: no document, comment, or other file. A position statement it leaves stale is left to the
+   cleanup and is no defect of the switch pull request.
+
+The lookups are not switchable this way until step 7b of [docs/sync-migration-plan.md](docs/sync-migration-plan.md):
+their type allows only `false` (point 2 of "Feature configuration"), so switching one on first needs the pull request
+of that step.
 
 ### Open points
 
