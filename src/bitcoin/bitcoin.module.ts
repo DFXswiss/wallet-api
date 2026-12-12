@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { WalletConfigModule } from '../config/config.module';
 import { WalletFeatureGuard } from '../config/wallet-feature.guard';
+import { PricesModule } from '../prices/prices.module';
 import { AccountLimiter } from './account-limiter';
 import { BalanceHistoryLimiter } from './balance-history-limiter';
 import { BitcoinBalanceHistoryController } from './bitcoin-balance-history.controller';
@@ -20,7 +21,7 @@ import { UltraStore } from './ultra/ultra.store';
 import { UltraSignatureLimiter } from './ultra/ultra-signature-limiter';
 
 @Module({
-  imports: [AuthModule, WalletConfigModule, ChainModule],
+  imports: [AuthModule, WalletConfigModule, ChainModule, PricesModule],
   controllers: [
     BitcoinController,
     BitcoinSendController,

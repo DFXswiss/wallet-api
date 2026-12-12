@@ -19,6 +19,7 @@ import {
 import { compareUtxos } from '../../src/bitcoin/coin-selection';
 import type { StoredDerivation } from '../../src/bitcoin/hardware-wallet';
 import { WalletFeatures } from '../../src/config/wallet-features';
+import { PriceValueService } from '../../src/prices/price-value.service';
 import { isolatedConfig } from '../bitcoin-fixtures';
 import { PREVIOUS_TRANSACTIONS, RECEIVE, spendableUtxo } from '../bitcoin-service.fixtures';
 
@@ -512,11 +513,16 @@ class MemorySpendTransaction {
   }
 }
 
-export type SendSetup = { environment?: string; timing?: SubmitTiming; features?: WalletFeatures };
+export type SendSetup = {
+  environment?: string;
+  timing?: SubmitTiming;
+  features?: WalletFeatures;
+  prices?: PriceValueService;
+};
 
 /**
  * A BitcoinSendService over the memory store; the configuration never comes from process.env. Without `features` the
- * service has none, so every feature is off.
+ * service has none, so every feature is off; without `prices` it has no stored prices.
  */
 export function sendSetup(options: SendSetup = {}) {
   const store = new MemorySendStore();
@@ -526,6 +532,7 @@ export function sendSetup(options: SendSetup = {}) {
     store as unknown as BitcoinSendStore,
     options.timing ?? { waitMs: 200, pollMs: 10 },
     options.features,
+    options.prices,
   );
   return { service, store };
 }
