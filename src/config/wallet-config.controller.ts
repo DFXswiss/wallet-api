@@ -20,6 +20,13 @@ class WalletFeaturesDto {
 
   @ApiProperty({
     description:
+      'Cancel an unconfirmed outgoing Bitcoin payment (POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel)',
+    example: false,
+  })
+  bitcoinCancel: boolean;
+
+  @ApiProperty({
+    description:
       'PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/:id/receipt, /v1/wallet/history/export/cointracking)',
     example: false,
   })

@@ -30,6 +30,7 @@ import { PriceTick1799110000000 } from '../migrations/1799110000000-PriceTick';
 import { PortfolioFiatHolding1799120000000 } from '../migrations/1799120000000-PortfolioFiatHolding';
 import { HistoryPayoutKind1799130000000 } from '../migrations/1799130000000-HistoryPayoutKind';
 import { SessionReloadSecret1799140000000 } from '../migrations/1799140000000-SessionReloadSecret';
+import { BitcoinCancel1799161000000 } from '../migrations/1799161000000-BitcoinCancel';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -65,4 +66,5 @@ export const WALLET_MIGRATIONS = [
   PortfolioFiatHolding1799120000000,
   HistoryPayoutKind1799130000000,
   SessionReloadSecret1799140000000,
+  BitcoinCancel1799161000000,
 ];
