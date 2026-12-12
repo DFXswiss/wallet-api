@@ -73,10 +73,16 @@ export function walletParserErrorMiddleware(
   };
 }
 
+/**
+ * Writes every error answer of the service: the refusals of guards (a static `@Header` of a route is set only after
+ * its guards pass), of pipes and of the routes, the 404 of an unknown path, and the body parser's 400 and 413 before
+ * routing. Each carries `Cache-Control: no-store`, so no cache keeps a refusal (README.md, "Wallet families").
+ */
 @Catch()
 export class WalletExceptionFilter implements ExceptionFilter {
   catch(exception: unknown, host: ArgumentsHost): void {
     const response = host.switchToHttp().getResponse<Response>();
+    response.setHeader('Cache-Control', 'no-store');
     if (exception instanceof HttpException) {
       const status = exception.getStatus();
       const original = exception.getResponse();

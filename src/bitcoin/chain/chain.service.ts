@@ -6,6 +6,7 @@ import { isPublicEsploraPath, isValidEsploraPath, isValidEsploraQuery } from '..
 import { Queryable } from '../../database/read-snapshot';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from '../account-view';
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
+import { storedEstimates } from '../bitcoin-send.service';
 import { decodeWalletAddresses } from '../bitcoin-network';
 import { WalletFeatures } from '../../config/wallet-features';
 import { FeeRateLimits, FeeRates, customFeeRateLimits, feeRatesFromEstimates } from '../fee-estimates';
@@ -185,8 +186,8 @@ export class ChainService {
   async fees(blockchain: string, now = new Date()): Promise<ChainFees> {
     const network = chainNetwork(this.environment, blockchain);
     const row = await this.store.fees(blockchain);
-    const estimates = new Map(Object.entries(row?.estimates ?? {}).map(([target, rate]) => [Number(target), rate]));
-    const rates = feeRatesFromEstimates(estimates);
+    // The same entries as prepare and Ultra take, so the rates shown are the rates a prepare uses.
+    const rates = feeRatesFromEstimates(storedEstimates(row?.estimates));
     const syncedAt = row ? row.syncedAt.toISOString() : null;
     if (rates && row) {
       const stale = now.getTime() - row.syncedAt.getTime() > FEE_STALE_AFTER_MS;
