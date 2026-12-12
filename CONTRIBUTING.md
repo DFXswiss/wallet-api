@@ -777,14 +777,13 @@ release gates judge. The image tag is not tested.
 
 Where this repository still differs from the rule:
 
-- Deployments are not fully automatic today. `wallet-api-prd.yml` is switched off in the Actions settings of this
-  repository, so the production image is published by hand ([docs/release-image.md](docs/release-image.md)), and
-  which server runs a tag is set outside this repository.
+- Which server runs a tag is set outside this repository, so this repository does not show that a published `beta`
+  or `stg` reaches its host without a manual step.
 - Until an admin has made the switch-over steps of the section on the two gates above (default branch `develop`, the
   new required statuses of `main` and `staging`), the release flow does not work: no release pull request is merged
   before them.
 
-Further settings outside the files of this repository: merge commits allowed for the release pull requests; `wallet-api-prd.yml` switched on again; no required reviewers and no wait timer on the environments; and
+Further settings outside the files of this repository: merge commits allowed for the release pull requests; no required reviewers and no wait timer on the environments; and
 the rollout of the tags `beta` and `stg` to their hosts without a manual step (the tag `latest` is rolled out only after
 the two device approvals of the section "Production rollout").
 
@@ -794,8 +793,9 @@ Production is rolled out only after two SSH approvals from two different approve
 deploying automatically from `develop` and `staging`, without any approval. A merge into `main` by a person is not the
 production rollout.
 
-- `wallet-api-prd.yml` only publishes the image tag `latest` (and the commit SHA tag); so does the release by hand of
-  [docs/release-image.md](docs/release-image.md). Publishing `latest` is no production rollout, and neither the
+- `wallet-api-prd.yml` stays enabled and only publishes the image tag `latest` (and the commit SHA tag) on a push to
+  `main`; so does the release by hand of [docs/release-image.md](docs/release-image.md), the fallback when the
+  workflow cannot run. Publishing `latest` is no production rollout, and neither the
   published tag nor the notice `image-published` to the infrastructure may roll Production out.
 - A pull agent on the production host that follows `latest` would roll out without the two approvals, so such an agent
   must not be armed there.

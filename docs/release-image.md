@@ -1,12 +1,10 @@
 # Release of the image by hand
 
-`.github/workflows/wallet-api-prd.yml` builds `dfxswiss/wallet-api` on a push to `main` and promotes it to `latest`.
-This is the fallback for as long as `wallet-api-prd.yml` is switched off in the Actions settings of this repository
-(`wallet-api-dev.yml` and `wallet-api-stg.yml` run on GitHub-hosted runners; CONTRIBUTING.md, "Branch flow and
-deployments"): a person with write access to
-`dfxswiss/wallet-api` on Docker Hub publishes the production image by hand with `scripts/release-image.sh`. The script
-does what the workflow does and checks the image before anything is published. This manual fallback is a deviation
-from the rule that publishing the image is automatic; it ends once an admin switches `wallet-api-prd.yml` on again.
+`.github/workflows/wallet-api-prd.yml` builds `dfxswiss/wallet-api` on a push to `main` and promotes it to `latest`;
+the workflow is enabled and only publishes the image (CONTRIBUTING.md, "Production rollout"). This page is the fallback
+for when the workflow cannot run (for example while GitHub Actions does not run in this repository): a person with
+write access to `dfxswiss/wallet-api` on Docker Hub publishes the production image by hand with
+`scripts/release-image.sh`. The script does what the workflow does and checks the image before anything is published.
 Publishing `latest`, by the workflow or by hand, is no production rollout: Production is rolled out only after two SSH
 approvals from two different approver devices (CONTRIBUTING.md, "Production rollout").
 
@@ -82,7 +80,7 @@ docker buildx imagetools inspect dfxswiss/wallet-api@sha256:<digest> --format '{
 The tag `dfxswiss/wallet-api:<sha>` of that commit has the same digest
 (`docker buildx imagetools inspect dfxswiss/wallet-api:<sha>`).
 
-Once `wallet-api-prd.yml` runs again, the workflow publishes as before and this is not needed.
+While `wallet-api-prd.yml` runs, the workflow publishes the image and this page is not needed.
 
 ## GitHub settings of the release workflows
 
