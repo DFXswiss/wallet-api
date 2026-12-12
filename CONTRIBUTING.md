@@ -693,7 +693,8 @@ The binding development and release workflow of the DFX team rule set applies to
   test there), merges from Develop into Staging, tests the feature and runs regression tests there, and reports to a
   person that it is ready for Production; after a failure it recommends no release. Switching a feature off also needs
   such a pull request and an explicit order of a person.
-- Only the owner merges into Production (`main`).
+- Only the owner merges into `main`, the branch of Production. Production is rolled out only after two SSH approvals
+  from two different approver devices (section "Production rollout").
 
 ### Merging
 
@@ -738,7 +739,7 @@ into `main`.
 
 ### Branch flow and deployments
 
-Every pull request targets `develop`. The release path is `develop` -> `staging` -> `main`: a push to `develop` deploys DEV, a push to `staging` deploys STG and a push to `main` deploys PRD. `.github/workflows/auto-release-pr.yaml` runs after every push to `develop` or `staging` (and by hand) and opens the release pull requests `develop` -> `staging` and `staging` -> `main` whenever the head has commits the base lacks and no such pull request is open; nobody opens a release pull request by hand. The check `Release source branch` fails a pull request into `staging` whose head is not this repository's `develop` and one into `main` whose head is not this repository's `staging`. Release pull requests are merged with a merge commit. An AI agent may merge into `develop` and, under the conditions of this file, the release pull request `develop` -> `staging`; only a person merges `staging` -> `main`.
+Every pull request targets `develop`. The release path is `develop` -> `staging` -> `main`: a push to `develop` deploys DEV and a push to `staging` deploys STG; a push to `main` only publishes the image tag `latest`, and PRD is rolled out only after two SSH approvals from two different approver devices (section "Production rollout"). `.github/workflows/auto-release-pr.yaml` runs after every push to `develop` or `staging` (and by hand) and opens the release pull requests `develop` -> `staging` and `staging` -> `main` whenever the head has commits the base lacks and no such pull request is open; nobody opens a release pull request by hand. The check `Release source branch` fails a pull request into `staging` whose head is not this repository's `develop` and one into `main` whose head is not this repository's `staging`. Release pull requests are merged with a merge commit. An AI agent may merge into `develop` and, under the conditions of this file, the release pull request `develop` -> `staging`; only a person merges `staging` -> `main`.
 
 `Release source branch` also fails a pull request into `main` whose `staging` head carries a non-merge commit that is on
 neither `main` nor `develop` (a commit made on `staging`, or a squash or rebase merge of the release).
@@ -747,10 +748,13 @@ The rule of this repository, as of every DFX repository:
 
 - A change goes from its feature branch to `develop`, from `develop` to `staging`, and from `staging` to `main`.
 - `develop` deploys the Develop environment (DEV) only. `staging` deploys the Staging environment (STG) only, with the
-  feature configuration of Production (`stg.ts`, equal to `prd.ts`). `main` is Production. No environment deploys from
-  another branch, and `staging` never follows `main`.
-- Deployments are fully automatic: a merge into one of these branches rolls out its environment with no manual step
-  and no manual approval between the merge and the rollout.
+  feature configuration of Production (`stg.ts`, equal to `prd.ts`). `main` is the branch of Production. No
+  environment deploys from another branch, and `staging` never follows `main`.
+- Deployments to Develop and Staging are automatic today: a merge into `develop` or `staging` rolls out its environment
+  with no manual step and no approval between the merge and the rollout. Planned: a two-key gate for all environments,
+  Develop and Staging included (owner decision 2026-12-12). Production is rolled out only after two
+  SSH approvals from two different approver devices; a merge into `main` is not the production rollout (section
+  "Production rollout").
 - The release pull requests from `develop` into `staging` and from `staging` into `main` come only from the release
   automation: the release workflow of this repository (`auto-release-pr.yaml`) or the release function of the DFX
   platform. Nobody opens one by hand: no person, and no agent with `gh pr create`, the GitHub API, or an operation that
@@ -758,13 +762,13 @@ The rule of this repository, as of every DFX repository:
 - Host names of the environments have the form `<env>-<service>.<zone>` (for example `stg-app.dfx.swiss`), never
   `<env>.<service>.<zone>`.
 
-Which branch deploys which environment (`.github/workflows/`):
+Which branch publishes the image of which environment (`.github/workflows/`):
 
-| Environment | Branch    | Workflow                                         | Image tag | Environment file |
-| ----------- | --------- | ------------------------------------------------ | --------- | ---------------- |
-| Develop     | `develop` | `wallet-api-dev.yml`, on every push to `develop` | `beta`    | `dev.ts`         |
-| Staging     | `staging` | `wallet-api-stg.yml`, on every push to `staging` | `stg`     | `stg.ts`         |
-| Production  | `main`    | `wallet-api-prd.yml`, on every push to `main`    | `latest`  | `prd.ts`         |
+| Environment | Branch    | Workflow                                                                                                                                  | Image tag | Environment file |
+| ----------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------- | --------- | ---------------- |
+| Develop     | `develop` | `wallet-api-dev.yml`, on every push to `develop`                                                                                          | `beta`    | `dev.ts`         |
+| Staging     | `staging` | `wallet-api-stg.yml`, on every push to `staging`                                                                                          | `stg`     | `stg.ts`         |
+| Production  | `main`    | `wallet-api-prd.yml`, on every push to `main`; publishes `latest` only; rollout after two device approvals (section "Production rollout") | `latest`  | `prd.ts`         |
 
 The workflows publish the image tags; which server runs a tag, and with which `ENVIRONMENT`, is set outside this
 repository, so the last column names the file meant for that environment. `test/release-workflows.spec.ts` (part of
@@ -774,15 +778,33 @@ release gates judge. The image tag is not tested.
 
 Where this repository still differs from the rule:
 
-- Deployments are not fully automatic today. `wallet-api-prd.yml` is switched off in the Actions settings of this
-  repository, so the production image is published by hand ([docs/release-image.md](docs/release-image.md)), and
-  which server runs a tag is set outside this repository.
+- Which server runs a tag is set outside this repository, so this repository does not show that a published `beta`
+  or `stg` reaches its host without a manual step.
 - Until an admin has made the switch-over steps of the section on the two gates above (default branch `develop`, the
   new required statuses of `main` and `staging`), the release flow does not work: no release pull request is merged
   before them.
 
-Further settings outside the files of this repository: merge commits allowed for the release pull requests; `wallet-api-prd.yml` switched on again; no required reviewers and no wait timer on the environments; and
-the rollout of each tag to its host without a manual step.
+Further settings outside the files of this repository: merge commits allowed for the release pull requests; no required reviewers and no wait timer on the environments; and
+the rollout of the tags `beta` and `stg` to their hosts without a manual step today (planned: the two-key gate for all
+environments of the section "Production rollout"; the tag `latest` is rolled out only after the two device approvals).
+
+### Production rollout
+
+Production is rolled out only after two SSH approvals from two different approver devices. A merge into `main` by a
+person is not the production rollout.
+
+Today Develop and Staging deploy automatically from `develop` and `staging`, without an approval. Planned: Develop and
+Staging also need two key approvals; a two-key gate for all environments is designed and built in a task of its own
+(owner decision 2026-12-12).
+
+- `wallet-api-prd.yml` stays enabled and only publishes the image tag `latest` (and the commit SHA tag) on a push to
+  `main`; so does the release by hand of [docs/release-image.md](docs/release-image.md), the fallback when the
+  workflow cannot run. Publishing `latest` is no production rollout, and neither the
+  published tag nor the notice `image-published` to the infrastructure may roll Production out.
+- A pull agent on the production host that follows `latest` would roll out without the two approvals, so such an agent
+  must not be armed there.
+- Open point: no tool for the two device approvals exists yet. Without both approvals, Production of this
+  service is not rolled out. Until the tool exists, it is rolled out only by hand, after the two approvals.
 
 ### Feature configuration
 
@@ -937,5 +959,6 @@ no unrelated change.
 
 ### Open points
 
-Not settled by this workflow yet: the technical enforcement through GitHub permissions and CI checks, and the test
-procedure for switching a feature off.
+Not settled by this workflow yet: the technical enforcement through GitHub permissions and CI checks, the test
+procedure for switching a feature off, and the tool for the two SSH device approvals of a production rollout (section
+"Production rollout").
