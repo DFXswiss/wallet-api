@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsArray, IsBoolean, IsNumber, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
+import { FeeRateLimitsDto } from './bitcoin-fees.dto';
 import { FEE_RATE_CHOICES, FeeRateChoice, MAX_FEE_RATE_SAT_PER_VB } from './fee-estimates';
 import { MAX_WALLET_ADDRESSES } from './bitcoin-limits';
 
@@ -47,7 +48,9 @@ export class BitcoinPrepareRequestDto {
     minimum: 1,
     maximum: MAX_FEE_RATE_SAT_PER_VB,
     type: 'integer',
-    description: 'Integer sat/vB.',
+    description:
+      'Integer sat/vB. While the feature `customFeeRate` is on, also within `custom` of `GET fees` (422 ' +
+      '`FeeRateOutOfRange` with `min` and `max` otherwise).',
   })
   @IsAbsentOr()
   @IsNumber()
@@ -106,6 +109,41 @@ export class BitcoinPreparedOutputDto {
 
   @ApiProperty({ enum: ['destination', 'change'] })
   kind: 'destination' | 'change';
+}
+
+export class BitcoinPrepareFiatValueDto {
+  @ApiProperty({
+    description: 'Value of `amount`, a decimal string with 2 decimals, rounded half-up.',
+    example: '29.01',
+  })
+  amount: string;
+
+  @ApiProperty({ description: 'Value of `fee`, a decimal string with 2 decimals, rounded half-up.', example: '0.20' })
+  fee: string;
+}
+
+export class BitcoinPrepareFiatDto {
+  @ApiPropertyOptional({ type: BitcoinPrepareFiatValueDto, description: 'Absent while CHF has no stored price.' })
+  chf?: BitcoinPrepareFiatValueDto;
+
+  @ApiPropertyOptional({ type: BitcoinPrepareFiatValueDto, description: 'Absent while EUR has no stored price.' })
+  eur?: BitcoinPrepareFiatValueDto;
+
+  @ApiPropertyOptional({ type: BitcoinPrepareFiatValueDto, description: 'Absent while USD has no stored price.' })
+  usd?: BitcoinPrepareFiatValueDto;
+
+  @ApiProperty({ description: 'The oldest source time of these prices, ISO 8601.' })
+  sourceTime: string;
+
+  @ApiProperty({ description: 'True once the oldest of these prices is older than 60 seconds.' })
+  stale: boolean;
+
+  @ApiProperty({
+    description:
+      'True on a test network (`BitcoinTestnet4`, `BitcoinRegtest`): its coins have no market value and are valued at ' +
+      'the BTC mainnet price, as in `balance-history`. False on `Bitcoin`.',
+  })
+  testValue: boolean;
 }
 
 export class BitcoinPrepareResponseDto {
@@ -175,4 +213,20 @@ export class BitcoinPrepareResponseDto {
 
   @ApiProperty({ type: [BitcoinPreparedOutputDto], description: 'In transaction order.' })
   outputs: BitcoinPreparedOutputDto[];
+
+  @ApiPropertyOptional({
+    type: FeeRateLimitsDto,
+    description:
+      'Feature `customFeeRate`: the bounds the custom rate (`feeRateSatPerVb`) was checked against. Only for ' +
+      '`feeRateSatPerVb` while the feature is on.',
+  })
+  feeRateLimits?: FeeRateLimitsDto;
+
+  @ApiPropertyOptional({
+    type: BitcoinPrepareFiatDto,
+    description:
+      'Feature `fiatValues`: `amount` and `fee` at the stored BTC prices. Only while the feature is on and a price is ' +
+      'stored; never a reason for a payment to fail.',
+  })
+  fiat?: BitcoinPrepareFiatDto;
 }

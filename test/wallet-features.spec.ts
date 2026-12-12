@@ -30,8 +30,10 @@ const EXPECTED = {
     bitcoinCancel: false,
     businessReceipts: false,
     chainReceipts: false,
+    customFeeRate: false,
     dfxHistory: false,
     fiatBalances: false,
+    fiatValues: false,
     hardwareWallets: false,
     lastPasskeyConfirmation: false,
     passwordWallet: false,
@@ -45,8 +47,10 @@ const EXPECTED = {
     bitcoinCancel: false,
     businessReceipts: false,
     chainReceipts: false,
+    customFeeRate: false,
     dfxHistory: false,
     fiatBalances: false,
+    fiatValues: false,
     hardwareWallets: false,
     lastPasskeyConfirmation: false,
     passwordWallet: false,
@@ -60,8 +64,10 @@ const EXPECTED = {
     bitcoinCancel: true,
     businessReceipts: true,
     chainReceipts: true,
+    customFeeRate: true,
     dfxHistory: true,
     fiatBalances: true,
+    fiatValues: true,
     hardwareWallets: true,
     lastPasskeyConfirmation: true,
     passwordWallet: true,
@@ -75,8 +81,10 @@ const EXPECTED = {
     bitcoinCancel: false,
     businessReceipts: false,
     chainReceipts: false,
+    customFeeRate: false,
     dfxHistory: false,
     fiatBalances: false,
+    fiatValues: false,
     hardwareWallets: false,
     lastPasskeyConfirmation: true,
     passwordWallet: false,
@@ -93,14 +101,16 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the thirteen wallet features, in alphabetical order', () => {
+  it('knows exactly the fifteen wallet features, in alphabetical order', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
       'bitcoinCancel',
       'businessReceipts',
       'chainReceipts',
+      'customFeeRate',
       'dfxHistory',
       'fiatBalances',
+      'fiatValues',
       'hardwareWallets',
       'lastPasskeyConfirmation',
       'passwordWallet',
@@ -110,10 +120,13 @@ describe('wallet feature configuration', () => {
       'walletManagement',
     ]);
     expect(isWalletFeature('assetList')).toBe(true);
+    expect(isWalletFeature('bitcoinCancel')).toBe(true);
     expect(isWalletFeature('businessReceipts')).toBe(true);
     expect(isWalletFeature('chainReceipts')).toBe(true);
+    expect(isWalletFeature('customFeeRate')).toBe(true);
     expect(isWalletFeature('dfxHistory')).toBe(true);
     expect(isWalletFeature('fiatBalances')).toBe(true);
+    expect(isWalletFeature('fiatValues')).toBe(true);
     expect(isWalletFeature('hardwareWallets')).toBe(true);
     expect(isWalletFeature('lastPasskeyConfirmation')).toBe(true);
     expect(isWalletFeature('passwordWallet')).toBe(true);

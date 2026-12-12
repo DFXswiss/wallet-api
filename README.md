@@ -120,8 +120,10 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
     "bitcoinCancel": false,
     "businessReceipts": false,
     "chainReceipts": false,
+    "customFeeRate": false,
     "dfxHistory": false,
     "fiatBalances": false,
+    "fiatValues": false,
     "hardwareWallets": false,
     "lastPasskeyConfirmation": false,
     "passwordWallet": false,
@@ -193,7 +195,8 @@ the sync service resolves them through `external_lookup` (step 7b). Until then e
 
 `GET /v1/wallet/chains` and `GET /v1/wallet/addresses` leave out the entries of a family that is off. Stored addresses
 stay in the database and are listed again when their family is switched on. `GET /v1/wallet/prices`,
-`GET /v1/wallet/prices/btc/history`, and `GET /v1/wallet/lists/:id` do not belong to a family.
+`GET /v1/wallet/prices/btc/history`, `GET /v1/wallet/prices/btc/value`, and `GET /v1/wallet/lists/:id` do not belong
+to a family.
 
 ### Features
 
@@ -208,12 +211,12 @@ themselves. A feature that is a request field
 or value of a route that stays on refuses it while off as named below, with the same answer or, for a `passphrase` slot,
 with 400 `SlotKindNotSupported`.
 
-| Environment (`ENVIRONMENT`) | `assetList` | `bitcoinCancel` | `businessReceipts` | `chainReceipts` | `dfxHistory` | `fiatBalances` | `hardwareWallets` | `lastPasskeyConfirmation` | `passwordWallet` | `portfolioHistory` | `sessionReloadSecret` | `ultra` | `walletManagement` |
-| --------------------------- | ----------- | --------------- | ------------------ | --------------- | ------------ | -------------- | ----------------- | ------------------------- | ---------------- | ------------------ | --------------------- | ------- | ------------------ |
-| `prd`                       | `false`     | `false`         | `false`            | `false`         | `false`      | `false`        | `false`           | `false`                   | `false`          | `false`            | `false`               | `false` | `false`            |
-| `stg`                       | `false`     | `false`         | `false`            | `false`         | `false`      | `false`        | `false`           | `false`                   | `false`          | `false`            | `false`               | `false` | `false`            |
-| `dev`                       | `true`      | `true`          | `true`             | `true`          | `true`       | `true`         | `true`            | `true`                    | `true`           | `true`             | `true`                | `true`  | `true`             |
-| `loc`                       | `false`     | `false`         | `false`            | `false`         | `false`      | `false`        | `false`           | `true`                    | `false`          | `false`            | `false`               | `false` | `false`            |
+| Environment (`ENVIRONMENT`) | `assetList` | `bitcoinCancel` | `businessReceipts` | `chainReceipts` | `customFeeRate` | `dfxHistory` | `fiatBalances` | `fiatValues` | `hardwareWallets` | `lastPasskeyConfirmation` | `passwordWallet` | `portfolioHistory` | `sessionReloadSecret` | `ultra` | `walletManagement` |
+| --------------------------- | ----------- | --------------- | ------------------ | --------------- | --------------- | ------------ | -------------- | ------------ | ----------------- | ------------------------- | ---------------- | ------------------ | --------------------- | ------- | ------------------ |
+| `prd`                       | `false`     | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`                   | `false`          | `false`            | `false`               | `false` | `false`            |
+| `stg`                       | `false`     | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`                   | `false`          | `false`            | `false`               | `false` | `false`            |
+| `dev`                       | `true`      | `true`          | `true`             | `true`          | `true`          | `true`       | `true`         | `true`       | `true`            | `true`                    | `true`           | `true`             | `true`                | `true`  | `true`             |
+| `loc`                       | `false`     | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `true`                    | `false`          | `false`            | `false`               | `false` | `false`            |
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
 - `bitcoinCancel`: `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel` (section "Cancel a payment"); while it
@@ -227,6 +230,12 @@ with 400 `SlotKindNotSupported`.
   first: while the family is off it answers 403 `WalletFamilyDisabled`. The receipt of a chain entry of
   `GET /v1/wallet/history/:id/receipt` needs both as well; it is refused after the entry is read (section "Business
   receipts").
+- `customFeeRate`: the bounds of a custom fee rate (sections "`GET fees`" and "`POST prepare`"). It switches no
+  route: while it is on, `GET fees` adds `custom: { min, max }`, and `POST prepare` checks `feeRateSatPerVb` against
+  those bounds from the stored estimates (503 `FeeEstimatesStale` or `FeeEstimatesUnavailable` as for `feeRate`, 422
+  `FeeRateOutOfRange` outside them) and adds `feeRateLimits` to its answer. While it is off, both answer exactly as
+  before the feature: no `custom`, no `feeRateLimits`, no `FeeRateOutOfRange`, and `feeRateSatPerVb` reads no
+  estimate. DFX Ultra (`feeRate` of its prepare) is not affected in either position.
 - `dfxHistory`: the DFX account link and the merged history (`/v1/wallet/dfx-link`, `/v1/wallet/history`) and their
   sync jobs (section "DFX history").
 - `fiatBalances`: `GET /v1/wallet/fiat` and the fiat balance job `dfx.fiat-balances` (section "Fiat balances"; it runs
@@ -235,6 +244,10 @@ with 400 `SlotKindNotSupported`.
   the regulatory and contractual check of customer fiat balances first.
   It also decides whether the merged history, its receipts, and its CoinTracking export contain the movements of the
   fiat balances (section "DFX history"; only while `dfxHistory` is on as well).
+- `fiatValues`: `GET /v1/wallet/prices/btc/value` (section "BTC value") and the field `fiat` of the answer of
+  `POST /v1/wallet/bitcoin/:blockchain/prepare` (section "`POST prepare`"), both from the stored prices. While it is
+  off, the route answers 403 `WalletFeatureDisabled` before its query is checked, and prepare reads no price and
+  answers exactly as before the feature.
 - `hardwareWallets`: `bip32Derivation: true` of `POST /v1/wallet/bitcoin/:blockchain/prepare` (section "Hardware
   wallets"). While it is off, `bip32Derivation: true` answers 403 `WalletFeatureDisabled` after the family check, the
   session check, the JSON type check, and the prepare budget (429 `PrepareRateLimited`), before every check of the
@@ -428,6 +441,50 @@ Errors:
 - 400 `PeriodInvalid`: `period` missing, repeated, or not exactly `1d`, `1w`, `1m`, `1y`, or `all`.
 - 503 `PricesNotSynced`: the sync service has not written this series yet.
 
+## BTC value
+
+`GET /v1/wallet/prices/btc/value?sats=<integer>&currency=chf|eur|usd[&blockchain=<blockchain>]` (feature
+`fiatValues`) answers the value of an amount of sats in one currency from `price_quote`, the same price as
+`GET /v1/wallet/prices`:
+
+```json
+{
+  "sats": "150000",
+  "currency": "chf",
+  "value": "108.77",
+  "sourceTime": "2026-12-01T10:00:00.000Z",
+  "stale": false,
+  "testValue": false
+}
+```
+
+`value` is a decimal string with 2 decimals, rounded half-up once. It is computed exactly on integers: the price is
+taken as the shortest decimal of the stored number (as `GET /v1/wallet/prices` shows it), multiplied with the sats and
+divided by 100,000,000, so a value never shows a binary rounding error. `sourceTime` is the source time of the price of
+the currency, and `stale` is `true` once that price was synced more than 60 seconds ago; it is still answered. The
+passkey app shows it next to the amount a user types in.
+
+`blockchain` (optional) names the Bitcoin blockchain of the sats, as the `:blockchain` of the Bitcoin routes does.
+`testValue` is `true` for `BitcoinTestnet4` and `BitcoinRegtest`: their coins have no market value, and `value` uses
+the BTC mainnet price, as `balance-history` and the portfolio mark it. It is `false` for `Bitcoin` and without
+`blockchain`.
+
+The route needs no session, like `GET /v1/wallet/prices`: the answer is the same for every caller and tells nothing
+about an account. It reads one table of this service's database and reaches nothing else. It has no rate limit of its
+own: a fresh answer carries `Cache-Control: public, max-age=<seconds>` (what is left of the 60 seconds), so the CDN may
+keep it that long; a stale one carries `no-cache`. Every error answer carries `no-store`, the 403 of the switched-off
+feature included, so no cache keeps a refusal past switching the feature on.
+
+Checks, in this order:
+
+- 403 `WalletFeatureDisabled`: the feature `fiatValues` is off; nothing else is checked or read.
+- 400 `CurrencyInvalid`: `currency` missing, repeated, or not exactly `chf`, `eur`, or `usd`.
+- 400 `SatsInvalid`: `sats` missing, repeated, or not an integer from 0 to 2,100,000,000,000,000 (21 million BTC)
+  without leading zeros or signs (for example `""`, `"01"`, `"1.5"`, `"-1"`).
+- 404 `EsploraNotConfigured`: `blockchain` given but empty, repeated, unknown, or `BitcoinRegtest` on `prd` (the rule
+  of the `:blockchain` of the Bitcoin routes).
+- 503 `PricesNotSynced`: no price of `currency` is stored.
+
 ## Prices
 
 `GET /v1/wallet/prices` needs no session and answers from `price_quote`:
@@ -445,7 +502,8 @@ Errors:
 `sourceTime` is the oldest of the source times the currencies hold, each the newest time the price source gave for that
 currency (at most the time of its sync); `syncedAt` the last successful sync of the prices (the oldest of them), also
 one that brought no newer price; `ageSeconds` the seconds since then. `stale` is `true` once the prices are older than
-60 seconds; they are still answered. 503 `PricesNotSynced` while no price is stored.
+60 seconds; they are still answered. 503 `PricesNotSynced` while no price is stored. The values of an amount of sats in
+these prices: section "BTC value".
 
 Passkey relying party settings are strict:
 
@@ -707,7 +765,9 @@ lower case. All amounts are integer sats.
 Errors have the shape `{ statusCode, code, message }`. For the codes listed below, `message` repeats `code`. The codes that `account`,
 `prepare`, `prepare/:prepareId/cancel`, `submit` and `outgoing/:txid/cancel` raise themselves are in the catalog `src/common/wallet-error-catalog.ts`; on every route that
 raises one of them the answer adds `userMessage` (a sentence meant for the user) and `retryable` (whether the same
-request can succeed when it is sent again). `BadRequest`, `PayloadTooLarge`, the session codes,
+request can succeed when it is sent again); `userMessage` is always a fixed sentence (the passkey app uses it as its
+translation key), and what varies comes as fields of its own (`prepareId` of `PaymentUnresolved`, `min` and `max` of
+`FeeRateOutOfRange`). `BadRequest`, `PayloadTooLarge`, the session codes,
 `WalletFamilyDisabled` and `WalletFeatureDisabled` are not in the catalog. The life cycle of a payment is
 [docs/payment-lifecycle.md](docs/payment-lifecycle.md). The
 request body is checked in two steps. First, the JSON types: a missing required field, or a field of the wrong JSON
@@ -1041,6 +1101,20 @@ When there is no estimate (regtest usually has none), `BitcoinTestnet4` and `Bit
 `{ fast: 3, normal: 2, slow: 1 }` with `source: "fallback"`, outside `prd` only. `Bitcoin` has no fallback in any
 environment and nothing has one on `prd`: those answer 503 `FeeEstimatesUnavailable`.
 
+While the feature `customFeeRate` is on (section "Features"), the answer adds `custom: { min, max }`, the integer
+bounds in sat/vB of a custom rate (`feeRateSatPerVb` of `POST prepare`), both included, from the same `rates` (the
+fallback rates included):
+
+- `min` is 1, the default minimum relay fee rate of a node: a payment below it is not relayed.
+- `max` is `min(1000, max(10, 5 × fast))`: five times the rate for the next block, so a payment can still outbid a
+  rising network, at least 10, so a quiet network (`fast` of 1 or 2) still leaves room, and at most 1000, the bound of
+  `feeRateSatPerVb`. A rate above it pays far more than the network asks for the next block, which is a typing error
+  rather than a choice (100 instead of 10).
+
+For example `rates: { fast: 12, normal: 6, slow: 2 }` gives `custom: { min: 1, max: 60 }`, and `fast: 1` gives
+`max: 10`. Prepare checks the same bounds against the stored estimates when it runs; with `stale: true` the bounds may
+differ from those prepare finds. While the feature is off there is no `custom`.
+
 Errors: 404 `EsploraNotConfigured` (unknown `:blockchain`, or `BitcoinRegtest` on `prd`); 503
 `FeeEstimatesUnavailable`.
 
@@ -1053,7 +1127,9 @@ Request:
 - `changeAddress`: a P2WPKH address on the network.
 - `destination`: a P2PKH, P2SH, P2WPKH, P2WSH, or P2TR address on the network.
 - `amount`: integer sats as a decimal string, or `"max"`.
-- Exactly one of `feeRate` (`fast`, `normal`, `slow`) and `feeRateSatPerVb` (integer 1 to 1000).
+- Exactly one of `feeRate` (`fast`, `normal`, `slow`) and `feeRateSatPerVb` (integer 1 to 1000). While the feature
+  `customFeeRate` is on, `feeRateSatPerVb` must also lie within `custom` of `GET fees`, which prepare computes from
+  the stored estimates as `feeRate` does (see the errors below).
 - `rbf` (default `true`): BIP-125 sequence `0xfffffffd`; `false` uses `0xffffffff`.
 - `includeUnconfirmed` (default `false`): also spend unconfirmed UTXOs.
 - `allowOwnDestination` (default `false`): allow a destination that is one of `addresses` or `changeAddress`.
@@ -1070,7 +1146,10 @@ every spendable UTXO into one output without change. A transaction has at most 2
 estimate for the signed transaction.
 
 Response 201: `{ prepareId, expiresAt, blockchain, psbt, txid, destination, amount, fee, feeRate, change,
-changeAddress, changeAddedToFee, vsize, rbf, totalInput, uneconomicalUtxos, oversizedUtxos, inputs[], outputs[] }`.
+changeAddress, changeAddedToFee, vsize, rbf, totalInput, uneconomicalUtxos, oversizedUtxos, inputs[], outputs[] }`,
+and, only for `feeRateSatPerVb` while the feature `customFeeRate` is on, `feeRateLimits: { min, max }`, the bounds the
+rate was checked against, and `fiat` while the feature `fiatValues` is on (below). `fee` is the network fee in sats and
+`feeRate` the rate in sat/vB that the payment pays.
 `psbt` is an unsigned BIP-174 PSBT in base64, version 2, lock time 0; every input carries `witnessUtxo`,
 `nonWitnessUtxo` (the previous transaction without witness data, as the sync service stored it), and, unless
 `bip32Derivation` is `true`, no BIP-32 derivation. With `nonWitnessUtxo` the device can check each input amount against the txid instead of trusting it;
@@ -1187,6 +1266,30 @@ unexpired, unsubmitted prepared payments, not counting those this prepare replac
 (`POST prepare/:prepareId/cancel`, or a later prepare of its addresses replaces it, above); then its submit answers 410
 `PrepareExpired`.
 
+Feature `fiatValues`: while it is on, the answer also carries `fiat`, the values of `amount` and `fee` at the stored
+prices, as the passkey app shows them on its review and confirmation of the payment:
+
+```json
+{
+  "fiat": {
+    "chf": { "amount": "29.01", "fee": "0.20" },
+    "eur": { "amount": "31.12", "fee": "0.22" },
+    "usd": { "amount": "36.09", "fee": "0.25" },
+    "sourceTime": "2026-12-01T10:00:00.000Z",
+    "stale": false,
+    "testValue": false
+  }
+}
+```
+
+Each value is computed like `GET /v1/wallet/prices/btc/value` (section "BTC value") from the sats of the prepared
+payment. A currency without a stored price is left out; `sourceTime` and `stale` are those of the oldest of the prices,
+as `GET /v1/wallet/prices` names them. `testValue` is `true` on `BitcoinTestnet4` and `BitcoinRegtest`: their coins
+have no market value and are valued at the BTC mainnet price, as in `balance-history`; it is `false` on `Bitcoin`.
+Without any stored price, or when the prices cannot be read, `fiat` is left out:
+a payment never fails because of prices. The prices are read after the payment is stored and the spend lock is
+released. While the feature is off, prepare reads no price and its answer has no `fiat`.
+
 Errors:
 
 - 400 `BadRequest`: a required field missing or of the wrong JSON type (`addresses` not an array of strings;
@@ -1218,6 +1321,11 @@ Errors:
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`, `PsbtTooLarge` (the
   UTXOs that can be used within the bound on previous transactions cannot pay the amount).
+- 422 `FeeRateOutOfRange` (feature `customFeeRate` on): `feeRateSatPerVb` is an integer from 1 to 1000 but outside
+  the bounds of section "`GET fees`" that the stored estimates give now. The answer carries `min` and `max`, the
+  bounds in sat/vB, besides `userMessage` and `retryable: false` (the same rate fails again; another rate may pass).
+  Checked after the 400 checks of the request and the cap of live prepares, before the chain tip and the addresses;
+  nothing is stored. While the feature is off this code is never answered.
 - 422 `DerivationUnknown`: with `bip32Derivation: true`, a selected input's address or the change address (when the
   payment has change) is no address the sync service derived from a registered descriptor of the wallet account, or
   they come from more than one descriptor (section "Hardware wallets"). Nothing is stored.
@@ -1225,11 +1333,12 @@ Errors:
   prepare replaces), or 10 prepares in the last minute from the wallet account to this instance.
 - 503 `ChainSyncStale` (with `Retry-After`): no chain tip of the sync service in the last 60 seconds, or its index more
   than 2 blocks behind its node.
-- 503 `FeeEstimatesStale` (with `Retry-After`): `feeRate` was chosen and the stored estimates are missing or older than
-  2 minutes.
+- 503 `FeeEstimatesStale` (with `Retry-After`): `feeRate` was chosen, or `feeRateSatPerVb` while the feature
+  `customFeeRate` is on, and the stored estimates are missing or older than 2 minutes.
 - 503 `SpendLockBusy` (with `Retry-After`): the spend lock of the blockchain was not free within 5 seconds.
-- 503 `FeeEstimatesUnavailable`: `feeRate` was chosen and the stored estimates have none; `BitcoinTestnet4` and
-  `BitcoinRegtest` use the fallback rates of `GET fees` outside `prd`.
+- 503 `FeeEstimatesUnavailable`: `feeRate` was chosen, or `feeRateSatPerVb` while the feature `customFeeRate` is on,
+  and the stored estimates have none; `BitcoinTestnet4` and `BitcoinRegtest` use the fallback rates of `GET fees`
+  outside `prd`.
 
 ### `POST submit`
 

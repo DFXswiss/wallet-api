@@ -39,6 +39,13 @@ class WalletFeaturesDto {
   chainReceipts: boolean;
 
   @ApiProperty({
+    description:
+      'Bounds of a custom fee rate (custom of GET /v1/wallet/bitcoin/:blockchain/fees) and their check in prepare',
+    example: false,
+  })
+  customFeeRate: boolean;
+
+  @ApiProperty({
     description: 'DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history)',
     example: false,
   })
@@ -46,6 +53,12 @@ class WalletFeaturesDto {
 
   @ApiProperty({ description: 'EUR and CHF balances of the linked DFX account (GET /v1/wallet/fiat)', example: false })
   fiatBalances: boolean;
+
+  @ApiProperty({
+    description: 'Fiat values of sats and of a prepared payment (GET /v1/wallet/prices/btc/value, fiat of prepare)',
+    example: false,
+  })
+  fiatValues: boolean;
 
   @ApiProperty({ description: 'BIP-32 derivation for a hardware wallet (bip32Derivation of prepare)', example: false })
   hardwareWallets: boolean;

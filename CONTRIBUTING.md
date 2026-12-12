@@ -848,7 +848,9 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    (`test/dfx-history/dfx-history-http.spec.ts`, `test/sync/dfx/dfx-config.spec.ts`, `test/sync/dfx/dfx-module.spec.ts`
    for `dfxHistory`, `test/ultra-feature-guard.spec.ts` for `ultra`, `test/business-receipts/business-receipt-http.spec.ts`
    for `businessReceipts`, `test/send/bitcoin-cancel.controller.spec.ts` and `test/send/bitcoin-cancel.spec.ts` for
-   `bitcoinCancel`). Deviation: the broadcaster of the sync service follows a cancelling replacement (status
+   `bitcoinCancel`, `test/price-value.spec.ts` and `test/send/bitcoin-send-fiat.spec.ts` for `fiatValues`).
+   `fiatValues` is also the response field `fiat` of `POST prepare`, a route that stays on: while it is off, prepare
+   reads no price and answers without it (README.md, "Features"). Deviation: the broadcaster of the sync service follows a cancelling replacement (status
    `replaced`, no new broadcast of the payment while its replacement is out) whatever `bitcoinCancel` says; while it is
    off no replacement can be made, and `POST submit` queues no replacement (403 `WalletFeatureDisabled`), so this
    concerns only replacements queued while it was on. Recommendation: keep it so; switching the feature off must not
@@ -864,7 +866,12 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    prepare budget (429 `PrepareRateLimited`); it comes before every check of the service and before any database
    access of the route's own logic (README.md, "Features"), because the route itself must keep working without the
    field. Recommendation: keep it so; a request
-   field cannot be refused before the route that carries it. Deviation: `passwordWallet` is also a request value of
+   field cannot be refused before the route that carries it. Deviation: `customFeeRate` refuses no route and no
+   field: it changes the answers of two routes that stay on, `custom` of `GET fees` and the check of
+   `feeRateSatPerVb` in `POST prepare` (422 `FeeRateOutOfRange`, `feeRateLimits`), and while it is off both answer
+   exactly as before the feature (README.md, "Features"; `test/custom-fee-rate.spec.ts` tests both positions).
+   Recommendation: keep it so; refusing `feeRateSatPerVb` while the feature is off would break the clients that send
+   it today. Deviation: `passwordWallet` is also a request value of
    the imported-seed writes, which stay on, and of the key slots of the wallet routes (`walletManagement`): while it is
    off, a `passphrase` slot answers 400 `SlotKindNotSupported`
    (not 403) after the session check, the JSON type check, and the write budget of the route (429

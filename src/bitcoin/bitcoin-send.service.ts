@@ -4,6 +4,7 @@ import { randomInt } from 'node:crypto';
 import { walletError, WalletErrors } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
 import { Queryable } from '../database/read-snapshot';
+import { PaymentFiat, PriceValueService } from '../prices/price-value.service';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
 import {
   MAX_LIVE_PREPARES,
@@ -40,7 +41,14 @@ import {
   estimateVsize,
   selectCoins,
 } from './coin-selection';
-import { FEE_RATE_CHOICES, FeeRates, MAX_FEE_RATE_SAT_PER_VB, feeRatesFromEstimates } from './fee-estimates';
+import {
+  FEE_RATE_CHOICES,
+  FeeRateLimits,
+  FeeRates,
+  MAX_FEE_RATE_SAT_PER_VB,
+  customFeeRateLimits,
+  feeRatesFromEstimates,
+} from './fee-estimates';
 import { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS } from './chain/chain-account';
 import { chainNetwork } from './chain/chain-networks';
 import { paymentDerivations } from './hardware-wallet';
@@ -325,6 +333,8 @@ export class BitcoinSendService {
     @Optional() @Inject(SUBMIT_TIMING) timing?: SubmitTiming,
     // Required by the application (WalletConfigModule provides it); a service built without it has every feature off.
     private readonly features?: WalletFeatures,
+    // The stored prices for `fiat` of prepare (feature `fiatValues`, PricesModule provides it); without it no `fiat`.
+    @Optional() private readonly prices?: PriceValueService,
   ) {
     this.timing = timing ?? DEFAULT_SUBMIT_TIMING;
   }
@@ -359,7 +369,7 @@ export class BitcoinSendService {
     if ((await this.store.countLive(walletAccountId, replaced)) >= MAX_LIVE_PREPARES) {
       throw walletError(429, 'PrepareRateLimited');
     }
-    const feeRate = await this.resolveFeeRate(network, dto);
+    const { feeRate, feeRateLimits } = await this.resolveFeeRate(network, dto);
     const rbf = dto.rbf !== false;
     const includeUnconfirmed = dto.includeUnconfirmed === true;
     await this.assertChainSynced(blockchain);
@@ -371,7 +381,7 @@ export class BitcoinSendService {
     );
 
     const scripts = new Map(wallet.map((decoded) => [decoded.address, decoded.script]));
-    return this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
+    const prepared = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
       // Under the spend lock, which every submit of the blockchain holds while it queues: no payment can be queued
       // between this look and the stored prepare.
       const unresolved = await tx.unresolved(walletAccountId);
@@ -498,8 +508,30 @@ export class BitcoinSendService {
         oversizedUtxos: oversized,
         inputs,
         outputs: storedOutputs,
+        // Only for a custom rate while the feature `customFeeRate` is on; otherwise the answer is as before it.
+        ...(feeRateLimits ? { feeRateLimits } : {}),
       };
     });
+    return this.withFiat(prepared);
+  }
+
+  /**
+   * Feature `fiatValues`: adds `fiat`, the values of the amount and the fee at the stored prices, read after the spend
+   * lock is released, with `testValue` on a test network (valued at the BTC mainnet price). Without a stored price, or
+   * when reading it fails, the answer is left without `fiat`: a payment never fails because of prices. While the
+   * feature is off no price is read and the answer is as before the feature.
+   */
+  private async withFiat(prepared: BitcoinPrepareResponseDto): Promise<BitcoinPrepareResponseDto> {
+    if (this.features?.isEnabled('fiatValues') !== true || !this.prices) {
+      return prepared;
+    }
+    let fiat: PaymentFiat | undefined;
+    try {
+      fiat = await this.prices.paymentFiat(prepared.amount, prepared.fee, prepared.blockchain);
+    } catch {
+      fiat = undefined;
+    }
+    return fiat ? { ...prepared, fiat } : prepared;
   }
 
   /**
@@ -1029,7 +1061,17 @@ export class BitcoinSendService {
     return previous;
   }
 
-  private async resolveFeeRate(network: BitcoinNetwork, dto: BitcoinPrepareRequestDto): Promise<number> {
+  /**
+   * The fee rate of a prepare: a choice from the stored estimates, or an explicit integer rate. While the feature
+   * `customFeeRate` is on, an explicit rate must lie within {@link customFeeRateLimits} of the stored estimates (503
+   * `FeeEstimatesStale` or `FeeEstimatesUnavailable` like a choice when they are missing, 422 `FeeRateOutOfRange` with
+   * `min` and `max` outside them), and the limits go into the answer; while it is off, an explicit rate reads no
+   * estimate, as before the feature.
+   */
+  private async resolveFeeRate(
+    network: BitcoinNetwork,
+    dto: BitcoinPrepareRequestDto,
+  ): Promise<{ feeRate: number; feeRateLimits?: FeeRateLimits }> {
     const hasChoice = dto.feeRate !== undefined && dto.feeRate !== null;
     const hasExplicit = dto.feeRateSatPerVb !== undefined && dto.feeRateSatPerVb !== null;
     if (hasChoice === hasExplicit) {
@@ -1040,12 +1082,19 @@ export class BitcoinSendService {
       if (!Number.isSafeInteger(rate) || rate < 1 || rate > MAX_FEE_RATE_SAT_PER_VB) {
         throw walletError(400, 'FeeRateChoiceInvalid');
       }
-      return rate;
+      if (this.features?.isEnabled('customFeeRate') !== true) {
+        return { feeRate: rate };
+      }
+      const limits = customFeeRateLimits(await this.feeRates(network));
+      if (rate < limits.min || rate > limits.max) {
+        throw walletError(422, 'FeeRateOutOfRange', { min: limits.min, max: limits.max });
+      }
+      return { feeRate: rate, feeRateLimits: limits };
     }
     if (!FEE_RATE_CHOICES.includes(dto.feeRate)) {
       throw walletError(400, 'FeeRateChoiceInvalid');
     }
-    return (await this.feeRates(network))[dto.feeRate];
+    return { feeRate: (await this.feeRates(network))[dto.feeRate] };
   }
 
   /**
