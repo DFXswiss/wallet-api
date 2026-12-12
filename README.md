@@ -2419,7 +2419,9 @@ caller sets its own `User-Agent`. Some upstreams, CoinGecko among them, refuse r
 ## Image
 
 The container image is `dfxswiss/wallet-api`. `develop` publishes the tag `beta`, the `staging`
-branch publishes the tag `stg`, and `main` publishes the tag `latest`. `staging` moves only through the release pull
+branch publishes the tag `stg`, and `main` publishes the tag `latest`. Publishing `latest` is no production rollout:
+Production is rolled out only after two SSH approvals from two different approver devices, and no tool for these
+approvals exists yet (CONTRIBUTING.md, "Production rollout"). `staging` moves only through the release pull
 request from `develop` and never follows `main` (CONTRIBUTING.md, "Branch flow and deployments"). Every run pushes the
 commit SHA tag; each run points the channel tag at the image of the
 branch's current head once that image exists;

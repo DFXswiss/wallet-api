@@ -6,7 +6,9 @@ This is the fallback for as long as `wallet-api-prd.yml` is switched off in the 
 deployments"): a person with write access to
 `dfxswiss/wallet-api` on Docker Hub publishes the production image by hand with `scripts/release-image.sh`. The script
 does what the workflow does and checks the image before anything is published. This manual fallback is a deviation
-from the rule that deployments are fully automatic; it ends once an admin switches `wallet-api-prd.yml` on again.
+from the rule that publishing the image is automatic; it ends once an admin switches `wallet-api-prd.yml` on again.
+Publishing `latest`, by the workflow or by hand, is no production rollout: Production is rolled out only after two SSH
+approvals from two different approver devices (CONTRIBUTING.md, "Production rollout").
 
 ## What you need
 
@@ -59,7 +61,9 @@ bash scripts/release-image.sh publish <sha from build> # sign in, confirm, push
 
 ## After publishing
 
-The workflow also told the infrastructure about the new digest (`image-published`). By hand, put the printed
+The workflow also told the infrastructure about the new digest (`image-published`). Putting the digest into the PRD
+stack is the production rollout: it needs two SSH approvals from two different approver devices first, and no tool for
+these approvals exists yet (CONTRIBUTING.md, "Production rollout"). With both approvals, put the printed
 `dfxswiss/wallet-api:latest@sha256:<digest>` into the PRD stack (DFXServer/dfxcore,
 `infrastructure/dfxcoreprd/wallet-api/`) for both `wallet-api` and `wallet-sync`. The roles `wallet_api` and
 `wallet_sync` and their logins must exist on the PRD database before the first start of an image that contains the
@@ -154,7 +158,9 @@ or `develop` starts one:
    force pushes: changes only through pull requests with at least one required approval, `develop` included. `staging` takes changes only through the
    release pull request from `develop` (CONTRIBUTING.md, "Branch flow and deployments"), so its rule lets no workflow
    push.
-6. No required reviewers and no wait timer on `production`, `staging` or `development`: a deployment runs without a
-   manual step or approval between the merge and the rollout (CONTRIBUTING.md, "Branch flow and deployments").
+6. No required reviewers and no wait timer on `production`, `staging` or `development`: a release workflow publishes
+   its tag without a manual step or approval after the merge (CONTRIBUTING.md, "Branch flow and deployments"). For
+   `production` that publish is no production rollout, which needs the two device approvals of CONTRIBUTING.md,
+   "Production rollout".
    `staging` and `main` only move through the release pull requests (`release-source-branch.yml`,
    `release-pr-author.yml`, `release-pr-status.yml`) once step 5 is applied.
