@@ -10,10 +10,27 @@ import {
   UltraSignatureLimiter,
 } from '../../src/bitcoin/ultra/ultra-signature-limiter';
 import { walletError } from '../../src/common/wallet-error';
+import { DataSource } from 'typeorm';
+import { HistoryIds } from '../../src/dfx-history/history-ids';
+import { featuresWith } from '../wallet-features.fixtures';
+
+const TX_A = 'aa'.repeat(32);
+const TX_B = 'bb'.repeat(32);
+const TX_C = 'cc'.repeat(32);
+const idOf = (txid: string) => `h-${txid.slice(-22)}`;
 
 type Method = 'registerDescriptor' | 'account' | 'prepare' | 'combine' | 'submit';
 
-function setup(service: Partial<Record<Method, jest.Mock>>) {
+/** HistoryIds with the switch `opaqueHistoryIds`, whose ids come from a map instead of the database. */
+function historyIdsFake(enabled: boolean): HistoryIds {
+  const ids = new HistoryIds({ query: jest.fn() } as unknown as DataSource, featuresWith({ opaqueHistoryIds: enabled }));
+  jest
+    .spyOn(ids, 'ids')
+    .mockImplementation(async (_account, keys) => new Map(keys.map((key) => [key, `h-${key.slice(-22)}`])));
+  return ids;
+}
+
+function setup(service: Partial<Record<Method, jest.Mock>>, historyIds?: HistoryIds) {
   const accounts = { take: jest.fn() };
   const prepares = { take: jest.fn() };
   const signatures = new UltraSignatureLimiter();
@@ -22,6 +39,7 @@ function setup(service: Partial<Record<Method, jest.Mock>>) {
     accounts as unknown as AccountLimiter,
     prepares as unknown as PrepareLimiter,
     signatures,
+    historyIds,
   );
   const headers: Record<string, string> = {};
   const response = {
@@ -117,6 +135,59 @@ describe('UltraController', () => {
       body,
     );
     expect(response.statusCode).toBe(202);
+  });
+
+  it('names the entry of every row and payment of every wallet by historyId while opaqueHistoryIds is on', async () => {
+    const wallet = (id: string, history: string, outgoing: string) => ({
+      id,
+      history: [{ txid: history, direction: 'incoming' }],
+      outgoing: [{ txid: outgoing, status: 'broadcast' }],
+    });
+    const answer = { wallets: [wallet('w1', TX_A, TX_B), wallet('w2', TX_C, TX_A)], unresolvedPayment: { txid: TX_B } };
+    const on = historyIdsFake(true);
+    const labelled = setup({ account: jest.fn(async () => answer) }, on);
+    await expect(labelled.controller.account(labelled.request, 'Bitcoin', {})).resolves.toEqual({
+      wallets: [
+        {
+          id: 'w1',
+          history: [{ txid: TX_A, direction: 'incoming', historyId: idOf(TX_A) }],
+          outgoing: [{ txid: TX_B, status: 'broadcast', historyId: idOf(TX_B) }],
+        },
+        {
+          id: 'w2',
+          history: [{ txid: TX_C, direction: 'incoming', historyId: idOf(TX_C) }],
+          outgoing: [{ txid: TX_A, status: 'broadcast', historyId: idOf(TX_A) }],
+        },
+      ],
+      unresolvedPayment: { txid: TX_B, historyId: idOf(TX_B) },
+    });
+    expect(on.ids).toHaveBeenCalledWith('acc', [
+      `c-Bitcoin-${TX_B}`,
+      `c-Bitcoin-${TX_A}`,
+      `c-Bitcoin-${TX_B}`,
+      `c-Bitcoin-${TX_C}`,
+      `c-Bitcoin-${TX_A}`,
+    ]);
+    // No unresolved payment stays null.
+    const quiet = setup({ account: jest.fn(async () => ({ ...answer, unresolvedPayment: null })) }, on);
+    await expect(quiet.controller.account(quiet.request, 'Bitcoin', {})).resolves.toMatchObject({
+      unresolvedPayment: null,
+    });
+
+    const off = historyIdsFake(false);
+    const plain = setup({ account: jest.fn(async () => answer) }, off);
+    await expect(plain.controller.account(plain.request, 'Bitcoin', {})).resolves.toBe(answer);
+    expect(off.ids).not.toHaveBeenCalled();
+  });
+
+  it('adds historyId to the answer of submit while opaqueHistoryIds is on', async () => {
+    const body = { txid: TX_A, prepareId: 'p', status: 'queued', alreadySubmitted: false };
+    const on = historyIdsFake(true);
+    const labelled = setup({ submit: jest.fn(async () => ({ httpStatus: 202, body })) }, on);
+    await expect(
+      labelled.controller.submit(labelled.request, 'Bitcoin', { preparedId: 'p', psbt: 'x' }, labelled.response),
+    ).resolves.toEqual({ ...body, historyId: idOf(TX_A) });
+    expect(labelled.response.statusCode).toBe(202);
   });
 
   it.each<[unknown, Record<string, string>]>([

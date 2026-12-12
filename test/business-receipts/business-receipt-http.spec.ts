@@ -22,6 +22,7 @@ import { WalletExceptionFilter, walletParserErrorMiddleware } from '../../src/co
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
+import { HistoryIds } from '../../src/dfx-history/history-ids';
 import { WalletAccount } from '../../src/entities/wallet-account.entity';
 import { isolatedConfig } from '../bitcoin-fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
@@ -46,10 +47,12 @@ async function launch(
   mocks: Mocks,
   features: WalletFeatures = allFeaturesOn(),
   families: WalletFamilies = allFamiliesOn(),
+  historyIds?: unknown,
 ): Promise<INestApplication> {
   const moduleRef = await Test.createTestingModule({
     controllers: [BusinessReceiptController],
     providers: [
+      ...(historyIds ? [{ provide: HistoryIds, useValue: historyIds }] : []),
       { provide: WalletFeatures, useValue: features },
       { provide: WalletFamilies, useValue: families },
       { provide: SessionAccountService, useValue: mocks.accounts },
@@ -189,6 +192,44 @@ describe('GET /v1/wallet/history/:id/receipt and /v1/wallet/history/export/coint
       // A business transaction of DFX needs neither.
       expect((await get(app, 'd-B1/receipt?currency=chf')).status).toBe(200);
     }
+  });
+
+  it('takes only an opaque id of the account while opaqueHistoryIds is on, and names the file by it', async () => {
+    const BUY_ID = 'h-BUYBUYBUYBUYBUYBUYBUY0';
+    const RECEIVE_ID = 'h-RECEIVERECEIVERECEIV0';
+    const ids = {
+      enabled: true,
+      entryId: jest.fn(async (_account: string, id: string) =>
+        id === BUY_ID ? BUY.id : id === RECEIVE_ID ? RECEIVE.id : undefined,
+      ),
+    };
+    await app.close();
+    m = mocks();
+    app = await launch(m, allFeaturesOn(), allFamiliesOn(), ids);
+    const business = await get(app, `${BUY_ID}/receipt?currency=chf`);
+    expect(business.status).toBe(200);
+    expect(business.disposition).toBe(`attachment; filename="receipt-${BUY_ID}-en.pdf"`);
+    expect(m.store.read).toHaveBeenLastCalledWith(expect.any(String), BUY.id, 'chf');
+    // A chain entry: the chain receipt, under the opaque id instead of the start of its txid.
+    m.store.read.mockResolvedValueOnce({ entry: RECEIVE, storedPrice: null, importId: null });
+    const chain = await get(app, `${RECEIVE_ID}/receipt?currency=eur`);
+    expect(chain.disposition).toBe(`attachment; filename="receipt-${RECEIVE_ID}-en.pdf"`);
+    expect(m.chain.receipt).toHaveBeenCalledTimes(1);
+    // The old id form answers like an unknown id, without reading the entry.
+    m.store.read.mockClear();
+    expect((await get(app, 'd-B1/receipt?currency=chf')).body).toEqual(error(404, 'HistoryEntryNotFound'));
+    expect(m.store.read).not.toHaveBeenCalled();
+    expect(ids.entryId).toHaveBeenLastCalledWith(expect.any(String), 'd-B1');
+  });
+
+  it('keeps the old ids while opaqueHistoryIds is off', async () => {
+    const ids = { enabled: false, entryId: jest.fn() };
+    await app.close();
+    m = mocks();
+    app = await launch(m, allFeaturesOn(), allFamiliesOn(), ids);
+    const response = await get(app, 'd-B1/receipt?currency=chf');
+    expect(response.disposition).toBe('attachment; filename="receipt-d-B1-en.pdf"');
+    expect(ids.entryId).not.toHaveBeenCalled();
   });
 
   it('checks the currency and the language before the database', async () => {
