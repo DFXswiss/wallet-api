@@ -21,7 +21,7 @@ export const LocEnvironment: EnvironmentConfig = {
   // configuration and tests the 409 LastCredential path for real. stg and prd stay off until the app that sends
   // confirmLast is live (README.md, "Features").
   walletFeatures: {
-    assetList: false, // GET /v1/wallet/assets: the central registry of networks and assets
+    assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
     bitcoinCancel: false, // cancel an unconfirmed outgoing Bitcoin payment with a replacement (.../outgoing/:txid/cancel)
     businessReceipts: false, // PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/...)
     chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
@@ -32,7 +32,7 @@ export const LocEnvironment: EnvironmentConfig = {
     hardwareWallets: false, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
     lastPasskeyConfirmation: true, // revoke/finish refuses the last passkey without confirmLast (M-05), see above
     passwordWallet: false, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
-    portfolioHistory: false, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
+    portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
     sessionReloadSecret: false, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload
     ultra: false, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
     walletManagement: false, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets

@@ -282,13 +282,14 @@ describe('GET /v1/wallet/config', () => {
     await app?.close();
   });
 
-  it('returns the families and every feature (off in loc but lastPasskeyConfirmation) without a session', async () => {
+  it('returns the families and every feature (in loc the released ones and lastPasskeyConfirmation on) without a session', async () => {
+    const released = new Set<string>(['assetList', 'lastPasskeyConfirmation', 'portfolioHistory']);
     const response = await fetch(`${baseUrl}/v1/wallet/config`);
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')).toContain('application/json');
     await expect(response.json()).resolves.toEqual({
       families: { bitcoin: true, spark: false, evm: false },
-      features: Object.fromEntries(WALLET_FEATURES.map((feature) => [feature, feature === 'lastPasskeyConfirmation'])),
+      features: Object.fromEntries(WALLET_FEATURES.map((feature) => [feature, released.has(feature)])),
     });
   });
 

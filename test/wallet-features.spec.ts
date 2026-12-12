@@ -21,12 +21,13 @@ const BASE_ENV = {
   WALLET_SESSION_SECRET: 'a-session-secret-with-at-least-32-characters',
 };
 
-// The switches each environment file must carry: on in dev, off in stg and prd until released, and off in loc, which
-// follows Production (CONTRIBUTING.md, "Feature configuration", point 7), except lastPasskeyConfirmation, which loc
-// already has as Production will have it once M-05 is released (src/config/environments/loc.ts).
+// The switches each environment file must carry: on in dev, off in stg and prd until released, and in loc as in
+// Production (CONTRIBUTING.md, "Feature configuration", point 7). Released: assetList and portfolioHistory. Except
+// lastPasskeyConfirmation, which loc already has as Production will have it once M-05 is released
+// (src/config/environments/loc.ts).
 const EXPECTED = {
   prd: {
-    assetList: false,
+    assetList: true,
     bitcoinCancel: false,
     businessReceipts: false,
     chainReceipts: false,
@@ -37,13 +38,13 @@ const EXPECTED = {
     hardwareWallets: false,
     lastPasskeyConfirmation: false,
     passwordWallet: false,
-    portfolioHistory: false,
+    portfolioHistory: true,
     sessionReloadSecret: false,
     ultra: false,
     walletManagement: false,
   },
   stg: {
-    assetList: false,
+    assetList: true,
     bitcoinCancel: false,
     businessReceipts: false,
     chainReceipts: false,
@@ -54,7 +55,7 @@ const EXPECTED = {
     hardwareWallets: false,
     lastPasskeyConfirmation: false,
     passwordWallet: false,
-    portfolioHistory: false,
+    portfolioHistory: true,
     sessionReloadSecret: false,
     ultra: false,
     walletManagement: false,
@@ -77,7 +78,7 @@ const EXPECTED = {
     walletManagement: true,
   },
   loc: {
-    assetList: false,
+    assetList: true,
     bitcoinCancel: false,
     businessReceipts: false,
     chainReceipts: false,
@@ -88,7 +89,7 @@ const EXPECTED = {
     hardwareWallets: false,
     lastPasskeyConfirmation: true,
     passwordWallet: false,
-    portfolioHistory: false,
+    portfolioHistory: true,
     sessionReloadSecret: false,
     ultra: false,
     walletManagement: false,
