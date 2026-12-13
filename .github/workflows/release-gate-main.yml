@@ -5,10 +5,15 @@
 # The judgement is scripts/release-gate-main.sh, which states the conditions and the record format. Who may record is
 # the Actions repository variable A38_RELEASE_RECORDERS, which only an admin can change (no file of any branch).
 # The verdict run: on the release pull request's own pull_request events into main (opened, synchronize, reopened; head
-# `staging` of this repository) the job FAILS when stage 3 does not hold for its head. Release pull requests keep their
-# light checks without a Review 1 comment (CI start rule, point 5), and so does this run. With the ruleset "Require
-# workflows to pass" pinned to this file on the default branch, that required workflow carries the verdict, which a
-# status forged by another workflow cannot replace. Every other trigger ends green and only posts the status.
+# `staging` of this repository) the job FAILS when stage 3 does not hold for its head, and posts no status (its own
+# group could finish late and post an old success). Release pull requests keep their light checks without a Review 1
+# comment (CI start rule, point 5), and so does this run. With the ruleset "Require workflows to pass" pinned to this
+# file on the default branch, that required workflow carries the verdict of the release pull request. For every other
+# pull request into main the job is SKIPPED by its condition (skipped counts as passed for a required workflow); the
+# source-branch workflow is skipped there as well, so only the forgeable statuses hold such a pull request
+# (CONTRIBUTING.md, "Test and review protocol": the open owner decision). Every other trigger ends green and only posts
+# the status. pull_request names staging as well, because the CI start rule's test pins every pull_request trigger to
+# exactly the release bases staging and main; the job is skipped for staging.
 # It starts nothing: no heavy suite, no light check, no re-run. A person starts the heavy suites by hand on the head
 # (gh workflow run wallet-api-heavy.yml --ref staging), as the CI start rule says.
 # The checkout is always the default branch (never the pull request), so every run uses the default branch's script.

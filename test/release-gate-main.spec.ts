@@ -841,18 +841,22 @@ describeScript('release gate of main: the script', () => {
   const verdictRun = (f: Fixture, env: Record<string, string> = {}, body = script) =>
     runGate(f, body, { ...VERDICT_ENV, ...env });
 
-  it('verdict run: the job passes only when stage 3 holds for the head, and posts the status either way', () => {
+  it('verdict run: the job passes only when stage 3 holds for the head, and never posts a status', () => {
     const pass = verdictRun(base());
     expect(pass.status).toBe(0);
-    expect(pass.posted.some((p) => p.includes('state=success'))).toBe(true);
+    // its own group could finish after a shared run: it must never post (an old success over a newer failure)
+    expect(pass.posted).toEqual([]);
     for (const [name, fixture] of Object.entries(NEGATIVE)) {
       const result = verdictRun(fixture);
-      expect({
-        name,
-        status: result.status,
-        failurePosted: result.posted.some((p) => p.includes('state=failure')),
-      }).toEqual({ name, status: 1, failurePosted: true });
+      expect({ name, status: result.status, posted: result.posted }).toEqual({ name, status: 1, posted: [] });
     }
+    // every other trigger posts
+    expect(runGate(base()).posted.some((p) => p.includes('state=success'))).toBe(true);
+    // mutation: without the guard, the verdict run posts a success
+    const guard = 'if [ "${verdict_run}" = "no" ]; then';
+    expect(script).toContain(guard);
+    const posting = verdictRun(base(), {}, script.split(guard).join('if true; then'));
+    expect(posting.posted.some((p) => p.includes('state=success'))).toBe(true);
   });
 
   it('verdict run: fails for anything but the release pull request staging -> main of this repository', () => {

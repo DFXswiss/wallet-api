@@ -38,8 +38,9 @@
 # that kind fails, and no older record counts in its place.
 #
 # In the verdict run (EVENT_NAME pull_request, the release pull request staging -> main with PR_HEAD_SHA, PR_HEAD_REF,
-# PR_BASE_REF and PR_HEAD_REPO) the script also exits 1 unless stage 3 holds for that head, so the job carries the
-# verdict; every other run exits 0 after posting.
+# PR_BASE_REF and PR_HEAD_REPO) the script exits 1 unless stage 3 holds for that head, so the job carries the verdict,
+# and posts no status (its own concurrency group could finish after a shared run); every other run posts the statuses
+# and exits 0.
 #
 # The pull requests come from the API (every open pull request into main), never from an event's
 # workflow_run.pull_requests, which is empty for a run of a branch.
@@ -401,9 +402,17 @@ while IFS="${sep}" read -r number sha; do
   fi
 done <<< "${prs}"
 
-for sha in "${shas[@]}"; do
-  post "${sha}" "${state_of[${sha}]}" "${note_of[${sha}]}"
-done
+# The verdict run (its own concurrency group per pull request) posts no status: it could finish after a shared-group
+# run and post an older success over a newer failure. Only the runs of the shared group post the status.
+verdict_run=no
+if [ "${EVENT_NAME:-}" = "pull_request" ]; then verdict_run=yes; fi
+if [ "${verdict_run}" = "no" ]; then
+  for sha in "${shas[@]}"; do
+    post "${sha}" "${state_of[${sha}]}" "${note_of[${sha}]}"
+  done
+else
+  echo "Verdict run: no status posted; the shared runs post ${CONTEXT}."
+fi
 if [ "${#shas[@]}" -eq 0 ]; then
   echo "No open pull request into main."
 fi

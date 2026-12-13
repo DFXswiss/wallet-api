@@ -425,9 +425,25 @@ Limits:
     Only `opened`, `synchronize` and `reopened` start the gate and a ruleset-required workflow. Once the heavy suites,
     the E2E and the records are in and the status `Release gate (main)` is `success`, the person re-runs that run, or
     closes and reopens the pull request once more.
-  - On a `pull_request` event the job never ends green without a verdict: a pull request that is not the release pull
-    request `staging` -> `main` of this repository, one that was closed after the event, and one whose head moved after
-    the event all fail the job.
+  - Inside a run, the job never ends green without a verdict: the release pull request `staging` -> `main` that was
+    closed after the event, or whose head moved after the event, fails the job. But for every other pull request into
+    `main` (another head branch, a fork) the gate's job is skipped by its job condition, and a skipped required workflow
+    counts as passed. The existing source-branch workflow does not close this: `release-source-branch.yml` also runs
+    its job only for the release pull requests (job-level `if`) and fails only for a case variant of a release branch,
+    so it is skipped there as well and cannot be pinned as a second required workflow. Such a pull request is held only
+    by the commit statuses `Release source branch` and `Release PR from the bot` (posted failing by
+    `release-pr-status.yml`) and by the person who merges, and those statuses can be forged like every status. Closing
+    the gap needs an owner decision under the CI start rule: a fail-closed run of a few seconds on every pull request
+    into `main` (a required workflow whose job has no job condition and fails for any head but this repository's
+    `staging`). Unverified: whether GitHub counts the required run of the release pull request for another pull request
+    into `main` whose head is the same SHA on another branch.
+  - The required run is a snapshot. After the verdict run passed, a later `fail` or blocked record, a failed re-run of a
+    heavy suite, or a deleted record changes only the status `Release gate (main)` (which can be forged), not the green
+    required run. The person who merges checks the status `Release gate (main)` at the moment of the merge, or closes
+    and reopens the pull request after any later record or run, so the required run judges again.
+  - The verdict run posts no status: it runs in its own concurrency group per pull request and could otherwise finish
+    after a run of the shared group and post an older `success` over a newer `failure`. Only the runs of the shared
+    group post the status.
   - The required workflow is the default branch's file: a change of it on `develop` changes the verdict, so a change of
     this workflow or of `scripts/release-gate-main.sh` needs a person's review, as every workflow change does.
   - Where the ruleset is unavailable, the gate does not hold against a forged status: only the status and the person
