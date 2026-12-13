@@ -275,6 +275,8 @@ const fakeGh = [
   '  repos/*/contents/*) answer recorder-file.raw ;;',
   // the app's full-stack E2E runs, and the raw log of a job
   '  repos/DFXswiss/app/actions/workflows/full-stack-e2e.yml/runs*) answer app-runs.json ;;',
+  // the compare of a run's commit with its branch: compare-<commit>.json; none: 404
+  '  repos/DFXswiss/app/compare/*) c="${path#*/compare/}"; answer "compare-${c%%...*}.json" ;;',
   '  repos/DFXswiss/app/actions/jobs/*/logs) id="${path%/logs}"; answer "log-${id##*/}.txt" ;;',
   '  repos/*/pulls*) answer pulls.json ;;',
   '  repos/*/actions/workflows/wallet-api-ci.yml/runs*) answer light-runs.json ;;',
@@ -327,6 +329,8 @@ interface Fixture {
   // the app's full-stack E2E runs (the list answer; null: unreadable) and the raw job logs by job id
   appRuns: Mapping[] | null;
   logs: Record<number, string>;
+  // the compare status of an app run's commit with the branch it names, by commit; a missing commit answers 404
+  compares: Record<string, string>;
   commitDate: string | null;
   current: Mapping[];
 }
@@ -335,6 +339,9 @@ const okJobs = (names: string[]) => names.map((name) => ({ name, conclusion: 'su
 const SHA_APP = 'c'.repeat(40);
 const SHA_API = 'd'.repeat(40);
 const SHA_FRONT = 'e'.repeat(40);
+// the commit of the app's E2E run, and a commit off the app's branches (a tag's)
+const APP_RUN_SHA = '1'.repeat(40);
+const FOREIGN_SHA = '2'.repeat(40);
 // The inputs of the step "Resolve the four commits" of the release stack: branch staging, no override.
 const RELEASE_INPUTS: Record<string, string> = {
   BRANCH: 'staging',
@@ -420,6 +427,7 @@ function base(): Fixture {
         repository: { full_name: 'DFXswiss/app' },
         head_repository: { full_name: 'DFXswiss/app' },
         head_branch: 'staging',
+        head_sha: APP_RUN_SHA,
         path: '.github/workflows/full-stack-e2e.yml',
         event: 'workflow_dispatch',
         status: 'completed',
@@ -428,6 +436,8 @@ function base(): Fixture {
       },
     ],
     logs: { 77: resolveLog(HEAD) },
+    // the run's commit is on staging of the app (staging is ahead of it)
+    compares: { [APP_RUN_SHA]: 'ahead' },
     commitDate: '2026-12-12T10:00:00Z',
     current: [],
   };
@@ -477,6 +487,7 @@ function runGate(
       writeFileSync(join(dir, `permission-error-${login}.txt`), error);
     }
     if (f.appRuns) write('app-runs.json', { workflow_runs: f.appRuns });
+    for (const [commit, status] of Object.entries(f.compares)) write(`compare-${commit}.json`, { status });
     for (const [id, text] of Object.entries(f.logs)) writeFileSync(join(dir, `log-${id}.txt`), text);
     if (f.commitDate) write('commit.json', { commit: { committer: { date: f.commitDate } } });
     write('status.json', { statuses: f.current });
@@ -739,6 +750,10 @@ const NEGATIVE: Record<string, Fixture> = {
     f.comments![0].edited = '2026-12-12T12:30:00Z';
     f.comments!.push({ id: 520, login: 'releaser', body: rec('release-review'), updated_at: '2026-12-12T13:00:00Z' });
   }),
+  // a run started with --ref refs/tags/staging reports "staging" as head_branch; its commit is on no branch of the app
+  'a tag run with a foreign commit does not pass': edit((f) => (f.appRuns![0].head_sha = FOREIGN_SHA)),
+  'the run commit diverged from its branch': edit((f) => (f.compares = { [APP_RUN_SHA]: 'diverged' })),
+  'the run commit is not on its branch (behind)': edit((f) => (f.compares = { [APP_RUN_SHA]: 'behind' })),
   'no app run after the head commit': edit((f) => (f.appRuns = [])),
   'app runs unreadable': edit((f) => (f.appRuns = null)),
   'the app run logged another wallet-api commit': edit((f) => (f.logs[77] = resolveLog(OTHER))),
@@ -1231,6 +1246,15 @@ describeScript('release gate of main: the script', () => {
     ],
     ['the head of a record', [['select(.head == $head)', 'select(true)']], 'the records name another head'],
     ['the full-stack E2E', [['  e2e_green "$2"\n', '  met=$((met + 1))\n']], 'no app run after the head commit'],
+    [
+      // without the proof that the run's commit is on the branch it names, a tag run would count
+      "the E2E run's commit is on its branch",
+      [
+        ["      jq -r '.status // \"\"' 2> /dev/null) || continue", "      jq -r '.status // \"\"' 2> /dev/null) || true"],
+        ['    case "${on_branch}" in identical | ahead) ;; *) continue ;; esac\n', ''],
+      ],
+      'a tag run with a foreign commit does not pass',
+    ],
     [
       'the branch staging in the log',
       [['"Branch staging: app', '"Branch [a-z]+: app']],

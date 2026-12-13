@@ -339,7 +339,10 @@ for that head SHA, `failure` otherwise, also when a read fails. The judgement is
   could not tell it from a partial run.
 - 3: the app's run, read through the API: a successful run of `.github/workflows/full-stack-e2e.yml` in DFXswiss/app,
   started by hand (`workflow_dispatch`) on `develop`, `staging` or `main` of that repository, created after the head
-  commit was made, whose job "Resolve heads" succeeded and tested the release stack: it logged
+  commit was made, whose commit is on the branch the run names (a run started with `--ref refs/tags/staging` reports
+  the tag's name as its branch, and a tag can point at a commit with a trivial `full-stack-e2e.yml`; the gate compares
+  `<run commit>...refs/heads/<branch>` of DFXswiss/app and accepts only the status `identical` or `ahead`, any error
+  or other status does not count), whose job "Resolve heads" succeeded and tested the release stack: it logged
   `Branch staging: app <sha>, API <sha>, wallet-api <head SHA>, front-api <sha>`, and the step's inputs in that log are
   `BRANCH: staging`, no override of app, API (`BACKEND`) and front-api (each ran the head of its `staging`), and
   `WALLET_API` empty or exactly the head SHA. Anything else does not count. The gate reads that job log; a run whose

@@ -10,7 +10,8 @@
 #    the jobs Architecture, Sync tests and Spark tests. A pull_request run at the same head SHA runs the workflow file
 #    of its merge commit (the base's) and never counts for either, also when it is newer;
 # 3. the full-stack E2E: a successful run of .github/workflows/full-stack-e2e.yml in DFXswiss/app, started by hand
-#    (`workflow_dispatch`) on a branch of that repository (develop, staging or main), created after the head commit was
+#    (`workflow_dispatch`) on a branch of that repository (develop, staging or main; its commit must be on that branch,
+#    compare API status identical or ahead, since a run started on a tag reports the tag name), created after the head commit was
 #    made, whose job "Resolve heads" succeeded and tested the release stack: its log says
 #    "Branch staging: app <sha>, API <sha>, wallet-api <head>, front-api <sha>", and the step's inputs in that log are
 #    BRANCH staging, no override of app, API (BACKEND) and front-api (so each ran the head of its staging), and
@@ -194,24 +195,32 @@ release_inputs() {
 }
 
 e2e_green() {
-  local sha="$1" made runs run job log
+  local sha="$1" made runs run run_sha run_branch on_branch job log
   if ! made=$(gh api "repos/${REPO}/commits/${sha}" | jq -er '.commit.committer.date | select(test("^[0-9T:Z-]+$"))'); then
     reason "full-stack E2E: the date of the head commit could not be read"
     return 0
   fi
   if ! runs=$(gh api "repos/${APP_REPO}/actions/workflows/${E2E_WORKFLOW}/runs?event=workflow_dispatch&status=success&created=%3E%3D${made}&per_page=30" |
-    jq -r --arg repo "${APP_REPO}" --arg path "${E2E_PATH}" --arg made "${made}" '[.workflow_runs[]?
+    jq -r --arg repo "${APP_REPO}" --arg path "${E2E_PATH}" --arg made "${made}" --arg sep "${sep}" '[.workflow_runs[]?
       | select(.event == "workflow_dispatch" and .status == "completed" and .conclusion == "success")
       | select(((.path // "") | split("@")[0]) == $path)
       | select(.repository.full_name == $repo and .head_repository.full_name == $repo)
       | select(.head_branch == "develop" or .head_branch == "staging" or .head_branch == "main")
       | select((.created_at | fromdateiso8601) >= ($made | fromdateiso8601))]
-      | sort_by(.created_at, .id) | reverse | .[].id'); then
+      | sort_by(.created_at, .id) | reverse | .[]
+      | [(.id | tostring), (.head_sha // ""), .head_branch] | join($sep)'); then
     reason "full-stack E2E: the runs of ${APP_REPO} could not be read"
     return 0
   fi
-  while read -r run; do
+  while IFS="${sep}" read -r run run_sha run_branch; do
     [[ "${run}" =~ ^[0-9]+$ ]] || continue
+    [[ "${run_sha}" =~ ^[0-9a-f]{40}$ ]] || continue
+    # The run's commit must be on the branch it names: a run started on a tag (--ref refs/tags/staging) reports the
+    # tag's name as head_branch, and a tag can point at a commit whose full-stack-e2e.yml is trivial. The compare API
+    # proves it: base the run's commit, head the branch, status identical or ahead. Any error or other status: no.
+    on_branch=$(gh api "repos/${APP_REPO}/compare/${run_sha}...refs/heads/${run_branch}" < /dev/null 2> /dev/null |
+      jq -r '.status // ""' 2> /dev/null) || continue
+    case "${on_branch}" in identical | ahead) ;; *) continue ;; esac
     job=$(gh api --paginate "repos/${APP_REPO}/actions/runs/${run}/jobs?filter=latest&per_page=100" < /dev/null |
       jq -rs '[.[].jobs[]? | select(.name == "Resolve heads" and .conclusion == "success") | .id] | first // ""') || job=""
     [[ "${job}" =~ ^[0-9]+$ ]] || continue
