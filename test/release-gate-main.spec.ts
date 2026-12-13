@@ -305,10 +305,13 @@ interface Run {
   id: number;
   // the run's head repository (default: this repository)
   headRepo?: string;
-  conclusion?: string;
+  // null: no conclusion yet (a queued or running run)
+  conclusion?: string | null;
   status?: string;
   event?: string;
   created_at?: string;
+  // the latest attempt of the run (GitHub lists only that one; absent: 1)
+  run_attempt?: number;
 }
 interface Comment {
   id: number;
@@ -569,6 +572,55 @@ const NEGATIVE: Record<string, Fixture> = {
       created_at: '2026-12-12T11:20:00Z',
     });
     f.jobs[22] = okJobs(HEAVY);
+  }),
+  // GitHub lists only the latest attempt of a run: a re-run must never hide a failure and let an older success count
+  'a newer heavy run at the head is still running': edit((f) => {
+    f.heavyRuns!.push({
+      id: 22,
+      event: 'workflow_dispatch',
+      status: 'in_progress',
+      conclusion: null,
+      created_at: '2026-12-12T11:20:00Z',
+    });
+  }),
+  'a re-run of a failed newer heavy run is queued': edit((f) => {
+    f.heavyRuns!.push({
+      id: 22,
+      event: 'workflow_dispatch',
+      status: 'queued',
+      conclusion: null,
+      run_attempt: 2,
+      created_at: '2026-12-12T11:20:00Z',
+    });
+  }),
+  'a newer light run at the head is still running': edit((f) => {
+    f.lightRuns!.push({
+      id: 12,
+      event: 'push',
+      status: 'in_progress',
+      conclusion: null,
+      created_at: '2026-12-12T11:05:00Z',
+    });
+  }),
+  'a failed newer heavy run was re-run and cancelled': edit((f) => {
+    f.heavyRuns!.push({
+      id: 22,
+      event: 'workflow_dispatch',
+      conclusion: 'cancelled',
+      run_attempt: 2,
+      created_at: '2026-12-12T11:20:00Z',
+    });
+    f.jobs[22] = okJobs(HEAVY);
+  }),
+  'a failed newer light run was re-run and skipped': edit((f) => {
+    f.lightRuns!.push({
+      id: 12,
+      event: 'push',
+      conclusion: 'skipped',
+      run_attempt: 3,
+      created_at: '2026-12-12T11:05:00Z',
+    });
+    f.jobs[12] = okJobs(LIGHT);
   }),
   'the heavy run was not started by hand': edit((f) => (f.heavyRuns![0].event = 'workflow_call')),
   // a pull_request run at the same head SHA runs its base's workflow file: never counts, also when it is newer and green
@@ -927,6 +979,39 @@ describeScript('release gate of main: the script', () => {
     expect(verdict(f)).toBe('success');
   });
 
+  it('names a running or re-run-and-cancelled run, and lifts it with a fresh run started by hand', () => {
+    expect(runGate(NEGATIVE['a newer heavy run at the head is still running']).output).toContain(
+      'heavy suites: run 22 of wallet-api-heavy.yml is still running (in_progress, attempt 1)',
+    );
+    expect(runGate(NEGATIVE['a re-run of a failed newer heavy run is queued']).output).toContain(
+      'heavy suites: run 22 of wallet-api-heavy.yml is still running (queued, attempt 2)',
+    );
+    expect(runGate(NEGATIVE['a failed newer heavy run was re-run and cancelled']).output).toContain(
+      'heavy suites: the newest run 22 of wallet-api-heavy.yml was re-run and ended cancelled (attempt 2)',
+    );
+    // a fresh dispatch after the cancelled re-run decides again
+    const lifted = edit((f) => {
+      f.heavyRuns!.push(
+        {
+          id: 22,
+          event: 'workflow_dispatch',
+          conclusion: 'cancelled',
+          run_attempt: 2,
+          created_at: '2026-12-12T11:20:00Z',
+        },
+        { id: 23, event: 'workflow_dispatch', created_at: '2026-12-12T11:25:00Z' },
+      );
+      f.jobs[23] = okJobs(HEAVY);
+    });
+    expect(verdict(lifted)).toBe('success');
+    // once the running run completed green it counts
+    const completed = edit((f) => {
+      f.heavyRuns!.push({ id: 22, event: 'workflow_dispatch', run_attempt: 2, created_at: '2026-12-12T11:20:00Z' });
+      f.jobs[22] = okJobs(HEAVY);
+    });
+    expect(verdict(completed)).toBe('success');
+  });
+
   it('takes a newer pass after an older fail, and a writer among others', () => {
     const f = edit((g) => {
       g.comments!.unshift({
@@ -1255,6 +1340,38 @@ describeScript('release gate of main: the script', () => {
       'the conclusion of the newest run',
       [['if [ "${conclusion}" != "success" ]; then', 'if false; then']],
       'the newest heavy run failed',
+    ],
+    // the old filter: only completed runs count, so a run in progress (a re-run of a failed one) hides the failure
+    [
+      'a newer run in progress fails the condition',
+      [
+        [
+          '      | select((.status == "completed" and',
+          '      | select(.status == "completed") | select((.status == "completed" and',
+        ],
+      ],
+      'a re-run of a failed newer heavy run is queued',
+    ],
+    [
+      'a newer light run in progress fails the condition',
+      [
+        [
+          '      | select((.status == "completed" and',
+          '      | select(.status == "completed") | select((.status == "completed" and',
+        ],
+      ],
+      'a newer light run at the head is still running',
+    ],
+    // every cancelled or skipped run dropped: re-running a failed run and cancelling it lets the older success count
+    [
+      'a re-run that ended cancelled fails the condition',
+      [[' and ((.run_attempt // 1) | type == "number" and . <= 1)) | not)]', ') | not)]']],
+      'a failed newer heavy run was re-run and cancelled',
+    ],
+    [
+      'a re-run that ended skipped fails the condition',
+      [[' and ((.run_attempt // 1) | type == "number" and . <= 1)) | not)]', ') | not)]']],
+      'a failed newer light run was re-run and skipped',
     ],
     ['each job by name', [['length > 0 and all(.conclusion == "success")', 'true']], 'a heavy job is missing'],
     [

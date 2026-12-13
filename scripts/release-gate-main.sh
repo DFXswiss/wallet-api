@@ -3,9 +3,12 @@
 # every open pull request into main and posts the commit status "Release gate (main)" on it. The status is `success`
 # only when, for exactly that head SHA, all five conditions hold; otherwise it is `failure` (fail closed):
 #
-# 1. light checks: the newest completed `push` or `workflow_dispatch` run of wallet-api-ci.yml of this repository at the
-#    head that was not cancelled or skipped has the jobs Format, Lint, Build and Test, each with the conclusion
-#    `success`;
+# 1. light checks: the newest `push` or `workflow_dispatch` run of wallet-api-ci.yml of this repository at the head
+#    (a first attempt that was cancelled or skipped is left out) completed with `success` and has the jobs Format,
+#    Lint, Build and Test, each with the conclusion `success`. A newer run that is queued or in progress (also a re-run
+#    of a failed run) fails the condition until it completes, and a re-run (attempt 2 or later) that ended cancelled or
+#    skipped fails it as well: the API lists only a run's latest attempt, so a re-run must never hide a failure and let
+#    an older success count. A new run started by hand lifts it;
 # 2. heavy suites: the same for wallet-api-heavy.yml, but only runs started by hand (`workflow_dispatch`) count, with
 #    the jobs Architecture, Sync tests and Spark tests. A pull_request run at the same head SHA runs the workflow file
 #    of its merge commit (the base's) and never counts for either, also when it is newer;
@@ -118,28 +121,49 @@ recorder() {
 workflow_green() {
   local label="$1" file="$2" sha="$3" events="$4"
   shift 4
-  local pages newest id conclusion _event jobs name ok
+  local pages newest id status conclusion attempt jobs name ok
   if ! pages=$(gh api --paginate "repos/${REPO}/actions/workflows/${file}/runs?head_sha=${sha}&per_page=100"); then
     reason "${label}: the runs of ${file} could not be read"
     return 0
   fi
+  # The newest counted run decides, whatever its state. Only a first attempt that was cancelled or skipped is dropped
+  # (a newer run at the same head cancelled it, and it never had a conclusion to hide). The list shows only the latest
+  # attempt of a run, so a re-run hides the earlier conclusion: a run that is queued or in progress (a new one, or a
+  # re-run of a failed one) fails the condition until it completes, and a re-run that was cancelled or skipped fails it
+  # too, never letting an older success count; a fresh run started by hand lifts it.
   if ! newest=$(jq -rs --arg sep "${sep}" --arg events "${events}" --arg repo "${REPO}" '[.[].workflow_runs[]?
       | select(((.event // "") as $e | $events | split(" ") | index($e)) != null)
       | select(.head_repository.full_name == $repo)
-      | select(.status == "completed" and .conclusion != "cancelled" and .conclusion != "skipped")]
+      | select((.status == "completed" and (.conclusion == "cancelled" or .conclusion == "skipped")
+          and ((.run_attempt // 1) | type == "number" and . <= 1)) | not)]
       | sort_by(.created_at, .id) | last
-      | if . == null then "" else [(.id | tostring), (.conclusion // ""), (.event // "")] | join($sep) end' \
+      | if . == null then "" else [(.id | tostring), (.status // "" | tostring), (.conclusion // "" | tostring),
+          (.run_attempt // 1 | tostring)] | join($sep) end' \
     <<< "${pages}"); then
     reason "${label}: the runs of ${file} could not be parsed"
     return 0
   fi
   if [ -z "${newest}" ]; then
-    reason "${label}: no completed ${events// / or } run of ${file} of ${REPO} at this head"
+    reason "${label}: no ${events// / or } run of ${file} of ${REPO} at this head"
     return 0
   fi
-  IFS="${sep}" read -r id conclusion _event <<< "${newest}"
+  IFS="${sep}" read -r id status conclusion attempt <<< "${newest}"
+  # GitHub's words only; anything else is named as unknown
+  [[ "${id}" =~ ^[0-9]+$ ]] || id="?"
+  [[ "${status}" =~ ^[a-z_]{1,20}$ ]] || status="unknown"
+  [[ "${conclusion}" =~ ^[a-z_]{0,20}$ ]] || conclusion="unknown"
+  [[ "${attempt}" =~ ^[0-9]{1,6}$ ]] || attempt="?"
+  if [ "${status}" != "completed" ]; then
+    reason "${label}: run ${id} of ${file} is still running (${status}, attempt ${attempt})"
+    return 0
+  fi
   if [ "${conclusion}" != "success" ]; then
-    reason "${label}: the newest run ${id} of ${file} ended ${conclusion}"
+    case "${conclusion}" in
+      cancelled | skipped)
+        reason "${label}: the newest run ${id} of ${file} was re-run and ended ${conclusion} (attempt ${attempt}); a new run started by hand lifts it"
+        ;;
+      *) reason "${label}: the newest run ${id} of ${file} ended ${conclusion}" ;;
+    esac
     return 0
   fi
   if ! jobs=$(gh api --paginate "repos/${REPO}/actions/runs/${id}/jobs?filter=latest&per_page=100"); then
