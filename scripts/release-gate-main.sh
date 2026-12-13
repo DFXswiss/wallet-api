@@ -113,7 +113,7 @@ recorder() {
 workflow_green() {
   local label="$1" file="$2" sha="$3" events="$4"
   shift 4
-  local pages newest id conclusion event jobs name ok
+  local pages newest id conclusion _event jobs name ok
   if ! pages=$(gh api --paginate "repos/${REPO}/actions/workflows/${file}/runs?head_sha=${sha}&per_page=100"); then
     reason "${label}: the runs of ${file} could not be read"
     return 0
@@ -132,7 +132,7 @@ workflow_green() {
     reason "${label}: no completed ${events// / or } run of ${file} of ${REPO} at this head"
     return 0
   fi
-  IFS="${sep}" read -r id conclusion event <<< "${newest}"
+  IFS="${sep}" read -r id conclusion _event <<< "${newest}"
   if [ "${conclusion}" != "success" ]; then
     reason "${label}: the newest run ${id} of ${file} ended ${conclusion}"
     return 0
@@ -241,6 +241,7 @@ records() {
   # JSON object on the same line, then " -->", and that object has the strings kind, head and result. A comment with
   # one occurrence that is not ("malformed", also next to valid records) counts no record at all. The tag
   # A38-RELEASE-RECORD:v1 outside the exact marker form (without "<!-- " or the space after it) is malformed as well.
+  # shellcheck disable=SC2016 # a jq program: its $marker is jq's, not the shell's
   local defs='def segments: (.body // "") | split($marker) | .[1:][];
     def record: (capture("^(?<j>\\{[^\\n]*?\\}) -->") | .j | try fromjson catch null)
       | select(type == "object" and (.kind | type) == "string" and (.head | type) == "string" and (.result | type) == "string");

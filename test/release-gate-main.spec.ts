@@ -336,7 +336,13 @@ const SHA_APP = 'c'.repeat(40);
 const SHA_API = 'd'.repeat(40);
 const SHA_FRONT = 'e'.repeat(40);
 // The inputs of the step "Resolve the four commits" of the release stack: branch staging, no override.
-const RELEASE_INPUTS: Record<string, string> = { BRANCH: 'staging', APP: '', WALLET_API: '', FRONT_API: '', BACKEND: '' };
+const RELEASE_INPUTS: Record<string, string> = {
+  BRANCH: 'staging',
+  APP: '',
+  WALLET_API: '',
+  FRONT_API: '',
+  BACKEND: '',
+};
 /**
  * A log of "Resolve heads" as GitHub returns it: a timestamp on every line, CRLF line ends, the step's script with its
  * unexpanded echo line, the step's env (an empty value keeps its trailing space; the secret is masked), and the line it
@@ -607,7 +613,12 @@ const NEGATIVE: Record<string, Fixture> = {
   'a failed permission lookup of a newer recorder lets no older pass count': edit((f) => {
     f.recorders = ' Releaser , reader, flaky';
     f.permissionErrors = { flaky: 'gh: upstream answered "404 page not found" (HTTP 500)\n' };
-    f.comments!.push({ id: 530, login: 'flaky', body: rec('release-review', 'fail'), updated_at: '2026-12-12T13:00:00Z' });
+    f.comments!.push({
+      id: 530,
+      login: 'flaky',
+      body: rec('release-review', 'fail'),
+      updated_at: '2026-12-12T13:00:00Z',
+    });
   }),
   // a newer comment of the recorder whose record does not parse (a broken fail): it blocks, the older pass does not count
   'a newer malformed record of the recorder blocks the older pass': edit((f) =>
@@ -628,7 +639,13 @@ const NEGATIVE: Record<string, Fixture> = {
         body: [rec('release-review', 'fail'), rec('cloudflare-security-review')].join('\n'),
         updated_at: '2026-12-12T12:00:00Z',
       },
-      { id: 505, login: 'reader', body: 'looks fine', updated_at: '2026-12-12T12:10:00Z', edited: '2026-12-12T12:11:00Z' },
+      {
+        id: 505,
+        login: 'reader',
+        body: 'looks fine',
+        updated_at: '2026-12-12T12:10:00Z',
+        edited: '2026-12-12T12:11:00Z',
+      },
       {
         id: 510,
         login: 'releaser',
@@ -747,8 +764,7 @@ const NEGATIVE: Record<string, Fixture> = {
   ),
   'the E2E log holds no inputs': edit((f) => (f.logs[77] = resolveLog(HEAD, true, { inputs: null }))),
   'the E2E log holds an input twice': edit(
-    (f) =>
-      (f.logs[77] = `${resolveLog(HEAD)}2026-12-12T11:30:06.0000000Z   FRONT_API: 70\r\n`),
+    (f) => (f.logs[77] = `${resolveLog(HEAD)}2026-12-12T11:30:06.0000000Z   FRONT_API: 70\r\n`),
   ),
   'the app jobs are unreadable': edit((f) => (f.jobs[31] = null)),
   'Resolve heads failed': edit((f) => (f.jobs[31]![0] = { id: 77, name: 'Resolve heads', conclusion: 'failure' })),
@@ -874,7 +890,13 @@ describeScript('release gate of main: the script', () => {
         'the judged head of this pull request is the event head',
         '  if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || [ "${head_of[${PR_NUMBER}]:-}" != "${PR_HEAD_SHA}" ]; then',
         '  if false; then',
-        edit((f) => (f.pulls = [{ number: 125, head: { sha: OTHER } }, { number: 126, head: { sha: HEAD } }])),
+        edit(
+          (f) =>
+            (f.pulls = [
+              { number: 125, head: { sha: OTHER } },
+              { number: 126, head: { sha: HEAD } },
+            ]),
+        ),
         {},
       ],
       [
@@ -950,7 +972,12 @@ describeScript('release gate of main: the script', () => {
     ).toContain('the permission lookup of flaky failed (not an HTTP 404)');
     // a malformed comment of a stranger blocks nothing
     const stranger = edit((f) =>
-      f.comments!.push({ id: 550, login: 'stranger', body: `${RELEASE_RECORD_MARKER}{broken -->`, updated_at: '2026-12-12T13:00:00Z' }),
+      f.comments!.push({
+        id: 550,
+        login: 'stranger',
+        body: `${RELEASE_RECORD_MARKER}{broken -->`,
+        updated_at: '2026-12-12T13:00:00Z',
+      }),
     );
     expect(verdict(stranger)).toBe('success');
   });
@@ -975,7 +1002,9 @@ describeScript('release gate of main: the script', () => {
 
   it('accepts the release stack with wallet_api empty or set to exactly the head', () => {
     expect(verdict(base())).toBe('success');
-    const pinned = edit((f) => (f.logs[77] = resolveLog(HEAD, true, { inputs: { ...RELEASE_INPUTS, WALLET_API: HEAD } })));
+    const pinned = edit(
+      (f) => (f.logs[77] = resolveLog(HEAD, true, { inputs: { ...RELEASE_INPUTS, WALLET_API: HEAD } })),
+    );
     expect(verdict(pinned)).toBe('success');
   });
 
@@ -1133,7 +1162,12 @@ describeScript('release gate of main: the script', () => {
     ],
     [
       'any comment of a recorder taints, also one without a record',
-      [['      | select((.created_at == null) or', '      | select((.body // "") | contains($marker)) | select((.created_at == null) or']],
+      [
+        [
+          '      | select((.created_at == null) or',
+          '      | select((.body // "") | contains($marker)) | select((.created_at == null) or',
+        ],
+      ],
       'a newer fail edited out blocks the older pass',
     ],
     [
@@ -1152,13 +1186,13 @@ describeScript('release gate of main: the script', () => {
       [['sort -t "${sep}" -k1,1nr', 'sort -t "${sep}" -k1,1n']],
       'a newer record withdraws the pass',
     ],
-    [
-      'the head of a record',
-      [['select(.head == $head)', 'select(true)']],
-      'the records name another head',
-    ],
+    ['the head of a record', [['select(.head == $head)', 'select(true)']], 'the records name another head'],
     ['the full-stack E2E', [['  e2e_green "$2"\n', '  met=$((met + 1))\n']], 'no app run after the head commit'],
-    ['the branch staging in the log', [['"Branch staging: app', '"Branch [a-z]+: app']], 'the E2E line names branch develop'],
+    [
+      'the branch staging in the log',
+      [['"Branch staging: app', '"Branch [a-z]+: app']],
+      'the E2E line names branch develop',
+    ],
     [
       'the inputs of the release stack',
       [['      release_inputs "${log}" "${sha}"; then', '      true; then']],
