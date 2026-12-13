@@ -389,7 +389,9 @@ request into `main` from the current state, so the next run withdraws a success 
 deleted record or a new head; the 10-minute sweep catches what no event reports (for example a heavy run started on
 another branch at the same commit). All judging runs but the verdict run share one concurrency group (each run judges
 every pull request into `main`, so they post in order); a run in progress is never cancelled and the newest waiting run
-decides. The verdict run has a group per pull request, so a sweep never replaces it while it waits. The pull requests into `main` come
+decides. The verdict run has a group per pull request, so a sweep never replaces it while it waits. A status
+description is at most 140 printable ASCII characters and is compared with the status already posted exactly as it was
+posted, so a sweep never posts an unchanged status again (GitHub keeps at most 1000 statuses per SHA and context). The pull requests into `main` come
 from the API, never from the event (`workflow_run.pull_requests` is empty for a run of a branch). Like the two release
 statuses, it reads through the API, checks out only the default branch and runs no pull request code.
 
@@ -419,10 +421,13 @@ Limits:
     `GITHUB_TOKEN`, and GitHub starts no workflow for an event that `GITHUB_TOKEN` caused, also not for a push made with
     it: the first head of a release pull request, and every head the bot pushed, has no `pull_request` run of the
     required gate workflow and nothing to re-run. A person then first creates an event on the current head: close the
-    pull request and reopen it (event `reopened`). Editing its title or body starts nothing here, because the gate
-    follows only `opened`, `synchronize` and `reopened`. Once the heavy suites, the E2E and the records are in and the
-    status `Release gate (main)` is `success`, the person re-runs that run, or closes and reopens the pull request once
-    more.
+    pull request and reopen it (event `reopened`), or bring a new head to `staging` themselves (event `synchronize`).
+    Only `opened`, `synchronize` and `reopened` start the gate and a ruleset-required workflow. Once the heavy suites,
+    the E2E and the records are in and the status `Release gate (main)` is `success`, the person re-runs that run, or
+    closes and reopens the pull request once more.
+  - On a `pull_request` event the job never ends green without a verdict: a pull request that is not the release pull
+    request `staging` -> `main` of this repository, one that was closed after the event, and one whose head moved after
+    the event all fail the job.
   - The required workflow is the default branch's file: a change of it on `develop` changes the verdict, so a change of
     this workflow or of `scripts/release-gate-main.sh` needs a person's review, as every workflow change does.
   - Where the ruleset is unavailable, the gate does not hold against a forged status: only the status and the person

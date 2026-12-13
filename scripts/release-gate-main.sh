@@ -352,8 +352,14 @@ judge() {
   records "$1" "$2"
 }
 
+# post <sha> <state> <text>: posts the status unless the same state and description are already the newest status of
+# the context. The description is exactly what is posted and compared: printable ASCII only (so a cut never splits a
+# character and GitHub stores it as sent) and at most 140 characters, GitHub's limit. A sweep therefore never re-posts
+# an unchanged status, which keeps a head far below GitHub's cap of 1000 statuses per SHA and context.
 post() {
-  local sha="$1" state="$2" description="${3:0:140}" current
+  local sha="$1" state="$2" description current
+  description=$(printf '%s' "$3" | LC_ALL=C tr -cd ' -~')
+  description="${description:0:140}"
   # the combined status holds the newest status of each context
   current=$(gh api "repos/${REPO}/commits/${sha}/status?per_page=100" |
     jq -r --arg context "${CONTEXT}" --arg sep "${sep}" \

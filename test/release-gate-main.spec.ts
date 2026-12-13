@@ -872,6 +872,8 @@ describeScript('release gate of main: the script', () => {
     expect(verdictRun(base(), { PR_HEAD_SHA: OTHER }).status).toBe(1);
     expect(verdictRun(base(), { PR_HEAD_SHA: 'not-a-sha' }).status).toBe(1);
     expect(verdictRun(edit((f) => (f.pulls = []))).status).toBe(1);
+    // the pull request was closed after the event (no longer an open pull request into main): fail, never skip green
+    expect(verdictRun(edit((f) => (f.pulls = [{ number: 126, head: { sha: OTHER } }]))).status).toBe(1);
     // every other trigger ends green, also when stage 3 does not hold
     expect(runGate(NEGATIVE['no heavy run at the head']).status).toBe(0);
   });
@@ -1024,6 +1026,33 @@ describeScript('release gate of main: the script', () => {
     // the event (and its workflow_run.pull_requests, empty for a run of a branch) is not read
     expect(script).not.toContain('GITHUB_EVENT_PATH');
     expect(workflowText).not.toContain('pull_requests');
+  });
+
+  it('posts at most 140 printable ASCII characters and never re-posts the same status, by mutation too', () => {
+    const description = (posted: string[]) => {
+      const line = posted.find((p) => p.includes(`repos/${REPO}/statuses/${HEAD}`)) ?? '';
+      return /-f description=(.*) -f target_url=/.exec(line)?.[1] ?? '';
+    };
+    // a reason longer than 140 characters
+    const f = NEGATIVE['the app run logged another wallet-api commit'];
+    const first = description(runGate(f).posted);
+    expect(first.length).toBeGreaterThan(100);
+    expect(first.length).toBeLessThanOrEqual(140);
+    expect(/^[ -~]*$/.test(first)).toBe(true);
+    // the next sweep finds exactly the posted text and posts nothing
+    const unchanged = { ...f, current: [{ context: CONTEXT, state: 'failure', description: first }] };
+    expect(runGate(unchanged).posted).toEqual([]);
+    // without the cut, the description exceeds GitHub's limit
+    const cut = '  description="${description:0:140}"';
+    expect(script).toContain(cut);
+    expect(description(runGate(f, script.split(cut).join('  description="${description}"')).posted).length).toBeGreaterThan(
+      140,
+    );
+    // comparing with the text before the cut, every sweep would post again (GitHub caps statuses per SHA)
+    const compare = 'if [ "${current}" = "${state}${sep}${description}" ]; then';
+    expect(script).toContain(compare);
+    const reposting = script.split(compare).join('if [ "${current}" = "${state}${sep}${3}" ]; then');
+    expect(runGate(unchanged, reposting).posted).toHaveLength(1);
   });
 
   it('posts nothing when there is no pull request into main, and nothing unchanged', () => {
