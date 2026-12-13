@@ -1045,9 +1045,9 @@ describeScript('release gate of main: the script', () => {
     // without the cut, the description exceeds GitHub's limit
     const cut = '  description="${description:0:140}"';
     expect(script).toContain(cut);
-    expect(description(runGate(f, script.split(cut).join('  description="${description}"')).posted).length).toBeGreaterThan(
-      140,
-    );
+    expect(
+      description(runGate(f, script.split(cut).join('  description="${description}"')).posted).length,
+    ).toBeGreaterThan(140);
     // comparing with the text before the cut, every sweep would post again (GitHub caps statuses per SHA)
     const compare = 'if [ "${current}" = "${state}${sep}${description}" ]; then';
     expect(script).toContain(compare);
