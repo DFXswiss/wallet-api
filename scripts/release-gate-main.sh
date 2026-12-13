@@ -26,8 +26,8 @@
 # repository is admin, maintain or write. RELEASE_RECORDERS comes from the Actions repository variable
 # A38_RELEASE_RECORDERS, which only an admin can change (no file of any branch counts): a JSON array of logins or a
 # comma-separated list; unset, empty or malformed (one entry that is no login is enough) lets no record count.
-# A record's kind must be one of the two kinds, its result pass or fail and its head 40 lower-case hex digits; any
-# other value makes the comment malformed. Only comments of listed recorders leave jq, with known words, numbers and
+# A record's kind must be one of the two kinds, its result pass or fail and its head 40 lower-case hex digits, each a
+# string (an array or any other type is no value); any other value makes the comment malformed. Only comments of listed recorders leave jq, with known words, numbers and
 # logins only, so no text of a comment reaches the shell, the log or a status.
 # Per kind, each listed recorder's newest entry counts (by comment id, which rises with time). An entry is a clean
 # record of that head (`pass` or `fail`, in a comment never edited and not posted through an app), or a tainted comment
@@ -255,15 +255,16 @@ records() {
   # one occurrence that is not ("malformed", also next to valid records) counts no record at all. The tag
   # A38-RELEASE-RECORD:v1 outside the exact marker form (without "<!-- " or the space after it) is malformed as well.
   # shellcheck disable=SC2016 # a jq program: its $marker is jq's, not the shell's
-  # A record is an exact JSON object: kind one of the two kinds, result pass or fail, head 40 lower-case hex digits; any
-  # other value makes the comment malformed. Only comments of listed recorders (whose logins are GitHub logins) leave
+  # A record is an exact JSON object: kind one of the two kinds, result pass or fail, head 40 lower-case hex digits, each
+  # a string compared with ==; any other value makes the comment malformed. (jq's index with an array argument matches
+  # subsequences, so ["release-review"] | index(["release-review"]) would pass an array as a kind.) Only comments of listed recorders (whose logins are GitHub logins) leave
   # jq, and every field that leaves it is a known word, a number or such a login, so no text of a comment reaches the
   # shell, the log or a status.
   local defs='def segments: (.body // "") | split($marker) | .[1:][];
     def record: (capture("^(?<j>\\{[^\\n]*?\\}) -->") | .j | try fromjson catch null)
       | select(type == "object")
-      | select((.kind as $k | ["release-review", "cloudflare-security-review"] | index($k)) != null)
-      | select((.result as $r | ["pass", "fail"] | index($r)) != null)
+      | select((.kind | type) == "string" and (.kind == "release-review" or .kind == "cloudflare-security-review"))
+      | select((.result | type) == "string" and (.result == "pass" or .result == "fail"))
       | select((.head | type) == "string" and (.head | test("^[0-9a-f]{40}$")));
     def exact: [record] | length == 1;
     def recs: [segments | record];

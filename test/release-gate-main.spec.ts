@@ -36,6 +36,10 @@ const workflowText = readFileSync(workflowFile, 'utf8');
 // the two recorder filters of the script: inside jq (so no stranger text leaves it) and in the shell
 const LISTED_JQ = '      | select(listed)\n';
 const RECORDER_SH = '      recorder "${login}" || continue\n';
+// the value checks of a record: strings compared with ==, never jq's index (which matches subsequences of an array)
+const KIND_JQ =
+  '      | select((.kind | type) == "string" and (.kind == "release-review" or .kind == "cloudflare-security-review"))\n';
+const RESULT_JQ = '      | select((.result | type) == "string" and (.result == "pass" or .result == "fail"))\n';
 const withoutRecorderFilter = (text: string) => text.split(LISTED_JQ).join('').split(RECORDER_SH).join('');
 
 const CONTEXT = 'Release gate (main)';
@@ -824,6 +828,30 @@ const NEGATIVE: Record<string, Fixture> = {
   'a recorder record with a head that is no SHA blocks': edit((f) => {
     f.comments![0].body += `\n${raw({ kind: 'release-review', head: 'abc', result: 'pass' })}`;
   }),
+  // jq's index with an array argument matches subsequences: an array kind or result must never read as a value
+  'a recorder record with an array kind blocks': edit((f) => {
+    f.comments![0].body += `\n${raw({ kind: ['release-review'], head: HEAD, result: 'pass' })}`;
+  }),
+  'a recorder record with an array result blocks': edit((f) => {
+    f.comments![0].body += `\n${raw({ kind: 'release-review', head: HEAD, result: ['fail'] })}`;
+  }),
+  // for another head the record never reaches join, so an array that passed as a value would be skipped silently
+  'a newer recorder record with an array kind for another head blocks the older pass': edit((f) =>
+    f.comments!.push({
+      id: 530,
+      login: 'releaser',
+      body: raw({ kind: ['release-review'], head: OTHER, result: 'pass' }),
+      updated_at: '2026-12-12T13:00:00Z',
+    }),
+  ),
+  'a newer recorder record with an array result for another head blocks the older pass': edit((f) =>
+    f.comments!.push({
+      id: 531,
+      login: 'releaser',
+      body: raw({ kind: 'release-review', head: OTHER, result: ['fail'] }),
+      updated_at: '2026-12-12T13:00:00Z',
+    }),
+  ),
   'a tag run with a foreign commit does not pass': edit((f) => (f.appRuns![0].head_sha = FOREIGN_SHA)),
   'the run commit diverged from its branch': edit((f) => (f.compares = { [APP_RUN_SHA]: 'diverged' })),
   'the run commit is not on its branch (behind)': edit((f) => (f.compares = { [APP_RUN_SHA]: 'behind' })),
@@ -1079,6 +1107,25 @@ describeScript('release gate of main: the script', () => {
     expect(
       runGate(NEGATIVE['a failed permission lookup of a newer recorder lets no older pass count']).output,
     ).toContain('the permission lookup of flaky failed (not an HTTP 404)');
+    // an array kind or result is malformed and named so for both kinds, never a parse error without a hint
+    for (const name of [
+      'a recorder record with an array kind blocks',
+      'a recorder record with an array result blocks',
+      'a newer recorder record with an array kind for another head blocks the older pass',
+      'a newer recorder record with an array result for another head blocks the older pass',
+    ]) {
+      const output = runGate(NEGATIVE[name]).output;
+      for (const kind of ['release-review', 'cloudflare-security-review']) {
+        expect({ name, kind, named: output.includes(`${kind}: malformed record - post a new record comment`) }).toEqual(
+          {
+            name,
+            kind,
+            named: true,
+          },
+        );
+      }
+      expect({ name, parseError: output.includes('could not be parsed') }).toEqual({ name, parseError: false });
+    }
     // a malformed comment of a stranger blocks nothing
     const stranger = edit((f) =>
       f.comments!.push({
@@ -1268,24 +1315,31 @@ describeScript('release gate of main: the script', () => {
     [
       // without the kind list, a record of an unknown kind next to valid records would not make the comment malformed
       'only the two kinds are records',
-      [
-        [
-          '      | select((.kind as $k | ["release-review", "cloudflare-security-review"] | index($k)) != null)\n',
-          '      | select((.kind | type) == "string")\n',
-        ],
-      ],
+      [[KIND_JQ, '      | select((.kind | type) == "string")\n']],
       'a recorder record of an unknown kind blocks',
     ],
     [
       // without the result list, a result with a line break would split into a forged pass line
       'only pass and fail are results',
+      [[RESULT_JQ, '      | select((.result | type) == "string")\n']],
+      'a recorder result with a line break blocks',
+    ],
+    [
+      // jq's index with an array argument matches subsequences: ["release-review"] would pass as a kind, and for
+      // another head it never reaches join, so the comment would count as clean instead of blocking
+      'a kind is a string compared with ==, never a subsequence',
       [
         [
-          '      | select((.result as $r | ["pass", "fail"] | index($r)) != null)\n',
-          '      | select((.result | type) == "string")\n',
+          KIND_JQ,
+          '      | select((.kind as $k | ["release-review", "cloudflare-security-review"] | index($k)) != null)\n',
         ],
       ],
-      'a recorder result with a line break blocks',
+      'a newer recorder record with an array kind for another head blocks the older pass',
+    ],
+    [
+      'a result is a string compared with ==, never a subsequence',
+      [[RESULT_JQ, '      | select((.result as $r | ["pass", "fail"] | index($r)) != null)\n']],
+      'a newer recorder record with an array result for another head blocks the older pass',
     ],
     [
       'the head is 40 hex digits',
@@ -1303,10 +1357,7 @@ describeScript('release gate of main: the script', () => {
       'no stranger text reaches the shell',
       [
         [LISTED_JQ, ''],
-        [
-          '      | select((.kind as $k | ["release-review", "cloudflare-security-review"] | index($k)) != null)\n',
-          '      | select((.kind | type) == "string")\n',
-        ],
+        [KIND_JQ, '      | select((.kind | type) == "string")\n'],
       ],
       'a stranger forges recorder passes with a line break in kind',
     ],
