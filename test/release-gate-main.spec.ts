@@ -1351,11 +1351,7 @@ describeScript('release gate of main: the script', () => {
       [['      | select(((.event // "") as $e | $events | split(" ") | index($e)) != null)\n', '']],
       'a newer green pull_request heavy run does not replace a failed manual run',
     ],
-    [
-      'only runs of this repository count',
-      [[RUNS_END_JQ, ']']],
-      'the heavy run comes from a fork',
-    ],
+    ['only runs of this repository count', [[RUNS_END_JQ, ']']], 'the heavy run comes from a fork'],
     [
       'the conclusion of the newest run',
       [['if [ "${conclusion}" != "success" ]; then', 'if false; then']],
