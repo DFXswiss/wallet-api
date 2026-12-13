@@ -362,6 +362,11 @@ for that head SHA, `failure` otherwise, also when a read fails. The judgement is
   by pull requests of agents. The agent accounts of the platform are users with write access, so write access alone is
   not enough.
 
+  An exact record has `kind` `release-review` or `cloudflare-security-review`, `result` `pass` or `fail` and `head` of
+  40 lower-case hex digits; any other value makes the comment malformed. The gate reads only the comments of listed
+  recorders, and only known words, numbers and logins leave its parser, so no text of a comment reaches the log or a
+  status.
+
   Per kind, each listed recorder's newest entry counts (by comment id, which rises with time). An entry is either a
   clean record of the head (`pass` or `fail`, in a comment never edited and not posted through an app), or a tainted
   comment of that recorder, which counts as blocked for both kinds whatever it says now: a comment that was edited,
@@ -378,8 +383,10 @@ for that head SHA, `failure` otherwise, also when a read fails. The judgement is
 
   Residuals: a token that may write issues (for example a workflow's `GITHUB_TOKEN` with `issues: write`, or a person
   with triage, maintain or admin) can delete a recorder's `fail` comment; the deletion leaves no trace in the comments,
-  so any `pass` counts again. Deleted comments are visible only in the audit log. An edit within the same second as
-  the comment's creation is invisible (`updated_at` equals `created_at`).
+  so any `pass` counts again. Deleted comments are visible only in the audit log. An account with write access can
+  likewise delete a failed workflow run (of the light checks or a heavy suite), so an older successful run of the same
+  head counts again. An edit within the same second as the comment's creation is invisible (`updated_at` equals
+  `created_at`).
 
 The gate starts nothing: no heavy suite, no light check, no re-run. It runs on the release pull request's own
 `pull_request` events into `main` (the verdict run, below; its checkout is the default branch too, never the pull

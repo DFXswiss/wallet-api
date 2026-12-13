@@ -33,6 +33,10 @@ const scriptFile = join(root, 'scripts', 'release-gate-main.sh');
 const readYaml = (file: string) => parse(readFileSync(file, 'utf8')) as Mapping;
 const script = readFileSync(scriptFile, 'utf8');
 const workflowText = readFileSync(workflowFile, 'utf8');
+// the two recorder filters of the script: inside jq (so no stranger text leaves it) and in the shell
+const LISTED_JQ = '      | select(listed)\n';
+const RECORDER_SH = '      recorder "${login}" || continue\n';
+const withoutRecorderFilter = (text: string) => text.split(LISTED_JQ).join('').split(RECORDER_SH).join('');
 
 const CONTEXT = 'Release gate (main)';
 const HEAD = 'a'.repeat(40);
@@ -387,6 +391,11 @@ const HEAVY = ['Architecture', 'Sync tests', 'Spark tests'];
 function rec(kind: string, result = 'pass', extra: Mapping = {}, head = HEAD): string {
   return `${RELEASE_RECORD_MARKER}${JSON.stringify({ kind, head, result, ...extra })} -->`;
 }
+// a record marker with any JSON (the JSON keeps line breaks and unit separators escaped, so it stays one line)
+const raw = (object: Mapping): string => `${RELEASE_RECORD_MARKER}${JSON.stringify(object)} -->`;
+// the unit separator between the script's columns, and forged entry lines of the recorder `releaser`
+const US = '\u001f';
+const forgedPass = (kind: string) => ['999', 'releaser', 'User', kind, 'pass', 'record'].join(US);
 
 function base(): Fixture {
   return {
@@ -751,6 +760,63 @@ const NEGATIVE: Record<string, Fixture> = {
     f.comments!.push({ id: 520, login: 'releaser', body: rec('release-review'), updated_at: '2026-12-12T13:00:00Z' });
   }),
   // a run started with --ref refs/tags/staging reports "staging" as head_branch; its commit is on no branch of the app
+  // a stranger's clean comment whose kind holds a line break and unit separators, forging passes of the recorder for
+  // both kinds; no recorder recorded anything
+  'a stranger forges recorder passes with a line break in kind': edit((f) => {
+    f.comments = [
+      {
+        id: 600,
+        login: 'stranger',
+        body: raw({
+          kind: `release-review${US}pass${US}record\n${forgedPass('release-review')}\n999${US}releaser${US}User${US}cloudflare-security-review`,
+          head: HEAD,
+          result: 'pass',
+        }),
+        updated_at: '2026-12-12T12:00:00Z',
+      },
+    ];
+  }),
+  // the same in the result, against a recorder's fail
+  'a stranger forges a recorder pass with a line break in result against a fail': edit((f) => {
+    f.comments = [
+      {
+        id: 501,
+        login: 'releaser',
+        body: [rec('release-review', 'fail'), rec('cloudflare-security-review')].join('\n'),
+        updated_at: '2026-12-12T12:00:00Z',
+      },
+      {
+        id: 600,
+        login: 'stranger',
+        body: raw({ kind: 'release-review', head: HEAD, result: `pass\n${forgedPass('release-review').slice(0, -7)}` }),
+        updated_at: '2026-12-12T12:10:00Z',
+      },
+    ];
+  }),
+  // a listed recorder with read access whose record uses the old internal marker as its kind
+  'a listed reader with the kind "*"': edit((f) => {
+    f.comments = [{ id: 610, login: 'reader', body: raw({ kind: '*', head: HEAD, result: 'pass' }), updated_at: '2026-12-12T12:00:00Z' }];
+  }),
+  // a recorder's own comment with a record that is not exact: malformed, blocked for both kinds
+  'a recorder record of an unknown kind blocks': edit((f) => {
+    f.comments![0].body += `\n${raw({ kind: 'release-reviews', head: HEAD, result: 'pass' })}`;
+  }),
+  'a recorder result with a line break blocks': edit((f) => {
+    f.comments = [
+      {
+        id: 501,
+        login: 'releaser',
+        body: [
+          raw({ kind: 'release-review', head: HEAD, result: `pass${US}record\n::warning::forged` }),
+          rec('cloudflare-security-review'),
+        ].join('\n'),
+        updated_at: '2026-12-12T12:00:00Z',
+      },
+    ];
+  }),
+  'a recorder record with a head that is no SHA blocks': edit((f) => {
+    f.comments![0].body += `\n${raw({ kind: 'release-review', head: 'abc', result: 'pass' })}`;
+  }),
   'a tag run with a foreign commit does not pass': edit((f) => (f.appRuns![0].head_sha = FOREIGN_SHA)),
   'the run commit diverged from its branch': edit((f) => (f.compares = { [APP_RUN_SHA]: 'diverged' })),
   'the run commit is not on its branch (behind)': edit((f) => (f.compares = { [APP_RUN_SHA]: 'behind' })),
@@ -955,10 +1021,25 @@ describeScript('release gate of main: the script', () => {
     });
     expect(verdict(strangers)).toBe('success');
     // without the recorder condition on tainting, the strangers' comments block both kinds
-    const original = '      recorder "${login}" || continue\n';
-    expect(script).toContain(original);
-    const mutated = script.split(original).join('      [ "${rkind}" = "*" ] || recorder "${login}" || continue\n');
-    expect(verdict(strangers, mutated)).toBe('failure');
+    expect(verdict(strangers, withoutRecorderFilter(script))).toBe('failure');
+  });
+
+  it('prints no text of a comment into the log or a status (no workflow command injection)', () => {
+    for (const name of [
+      'a recorder result with a line break blocks',
+      'a stranger forges recorder passes with a line break in kind',
+      'a stranger forges a recorder pass with a line break in result against a fail',
+    ]) {
+      const result = runGate(NEGATIVE[name]);
+      expect({ name, injected: result.output.includes('::warning::forged') || result.output.includes(US) }).toEqual({
+        name,
+        injected: false,
+      });
+      expect({ name, posted: result.posted.some((p) => p.includes('::warning') || p.includes(US)) }).toEqual({
+        name,
+        posted: false,
+      });
+    }
   });
 
   it('lets a recorder correct their own fail with a newer pass (A fail then A pass)', () => {
@@ -1160,14 +1241,62 @@ describeScript('release gate of main: the script', () => {
       [['      [ "${rtype}" = "User" ] || continue\n', '']],
       'the record comment is by a bot',
     ],
-    ['the recorder list', [['      recorder "${login}" || continue\n', '']], 'the records come from an unlisted admin'],
+    [
+      'the recorder list',
+      [
+        [LISTED_JQ, ''],
+        [RECORDER_SH, ''],
+      ],
+      'the records come from an unlisted admin',
+    ],
     [
       'no list lets no record count',
       [
         ['  if [ -z "${recorders}" ]; then\n    reason "${recorders_problem}"\n    return 0\n  fi\n', ''],
         ['  [ -n "${recorders}" ] && grep -Fxq -- "${1,,}" <<< "${recorders}"', '  true'],
+        [LISTED_JQ, ''],
       ],
       'an empty recorder list',
+    ],
+    [
+      // without the kind list, a record of an unknown kind next to valid records would not make the comment malformed
+      'only the two kinds are records',
+      [
+        [
+          '      | select((.kind as $k | ["release-review", "cloudflare-security-review"] | index($k)) != null)\n',
+          '      | select((.kind | type) == "string")\n',
+        ],
+      ],
+      'a recorder record of an unknown kind blocks',
+    ],
+    [
+      // without the result list, a result with a line break would split into a forged pass line
+      'only pass and fail are results',
+      [['      | select((.result as $r | ["pass", "fail"] | index($r)) != null)\n', '      | select((.result | type) == "string")\n']],
+      'a recorder result with a line break blocks',
+    ],
+    [
+      'the head is 40 hex digits',
+      [
+        [
+          '      | select((.head | type) == "string" and (.head | test("^[0-9a-f]{40}$")));',
+          '      | select((.head | type) == "string");',
+        ],
+      ],
+      'a recorder record with a head that is no SHA blocks',
+    ],
+    [
+      // no text of a stranger may reach the shell: without the jq filter and the kind list, a stranger's kind with a
+      // line break and a unit separator forges entries of a recorder
+      'no stranger text reaches the shell',
+      [
+        [LISTED_JQ, ''],
+        [
+          '      | select((.kind as $k | ["release-review", "cloudflare-security-review"] | index($k)) != null)\n',
+          '      | select((.kind | type) == "string")\n',
+        ],
+      ],
+      'a stranger forges recorder passes with a line break in kind',
     ],
     [
       'one malformed entry invalidates the list',

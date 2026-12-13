@@ -26,6 +26,9 @@
 # repository is admin, maintain or write. RELEASE_RECORDERS comes from the Actions repository variable
 # A38_RELEASE_RECORDERS, which only an admin can change (no file of any branch counts): a JSON array of logins or a
 # comma-separated list; unset, empty or malformed (one entry that is no login is enough) lets no record count.
+# A record's kind must be one of the two kinds, its result pass or fail and its head 40 lower-case hex digits; any
+# other value makes the comment malformed. Only comments of listed recorders leave jq, with known words, numbers and
+# logins only, so no text of a comment reaches the shell, the log or a status.
 # Per kind, each listed recorder's newest entry counts (by comment id, which rises with time). An entry is a clean
 # record of that head (`pass` or `fail`, in a comment never edited and not posted through an app), or a tainted comment
 # of that recorder, which is "blocked" for both kinds whatever it says now: edited (`updated_at` differs from
@@ -252,45 +255,51 @@ records() {
   # one occurrence that is not ("malformed", also next to valid records) counts no record at all. The tag
   # A38-RELEASE-RECORD:v1 outside the exact marker form (without "<!-- " or the space after it) is malformed as well.
   # shellcheck disable=SC2016 # a jq program: its $marker is jq's, not the shell's
+  # A record is an exact JSON object: kind one of the two kinds, result pass or fail, head 40 lower-case hex digits; any
+  # other value makes the comment malformed. Only comments of listed recorders (whose logins are GitHub logins) leave
+  # jq, and every field that leaves it is a known word, a number or such a login, so no text of a comment reaches the
+  # shell, the log or a status.
   local defs='def segments: (.body // "") | split($marker) | .[1:][];
     def record: (capture("^(?<j>\\{[^\\n]*?\\}) -->") | .j | try fromjson catch null)
-      | select(type == "object" and (.kind | type) == "string" and (.head | type) == "string" and (.result | type) == "string");
+      | select(type == "object")
+      | select((.kind as $k | ["release-review", "cloudflare-security-review"] | index($k)) != null)
+      | select((.result as $r | ["pass", "fail"] | index($r)) != null)
+      | select((.head | type) == "string" and (.head | test("^[0-9a-f]{40}$")));
     def exact: [record] | length == 1;
     def recs: [segments | record];
     def tags: (.body // "") | [indices($marker | ltrimstr("<!-- ") | rtrimstr(" "))[]] | length;
-    def malformed: any(segments; exact | not) or (tags != ([segments] | length));'
-  # The tainted comments, whatever they say: edited (updated_at differs from created_at), posted through a GitHub App,
-  # or holding a record marker that does not parse. The API shows only the new text of an edited comment, so editing a
-  # newer `fail` out (marker removed or broken) must not let an older `pass` count: one line per such comment, id,
-  # login and why.
-  if ! tainted=$(jq -rs --arg sep "${sep}" --arg marker "${MARKER}" "${defs}"' .[][]?
+    def malformed: any(segments; exact | not) or (tags != ([segments] | length));
+    def listed: ((.user.login // "") | if type == "string" then ascii_downcase else "" end) as $l
+      | $l != "" and (($recorders | split("\n") | map(select(length > 0)) | index($l)) != null);
+    def utype: if .user.type == "User" then "User" else "other" end;'
+  # The tainted comments of listed recorders, whatever they say: edited (updated_at differs from created_at), posted
+  # through a GitHub App, or holding a record marker that is not an exact record. The API shows only the new text of an
+  # edited comment, so editing a newer `fail` out (marker removed or broken) must not let an older `pass` count. One
+  # entry per such comment: id, login, user type, no kind, no result, and the marker blocked:<why> in a column of its
+  # own that no record can set.
+  if ! blocked_entries=$(jq -rs --arg sep "${sep}" --arg marker "${MARKER}" --arg recorders "${recorders}" "${defs}"' .[][]?
+      | select(listed)
       | select((.created_at == null) or (.updated_at != .created_at) or (.performed_via_github_app != null) or malformed)
-      | [(.id | tostring), (.user.login // ""),
+      | [(.id | tostring), (.user.login | ascii_downcase), utype, "", "",
          (if (.created_at == null) or (.updated_at != .created_at) or (.performed_via_github_app != null)
-          then "edited" else "malformed" end)] | join($sep)' <<< "${pages}"); then
+          then "blocked:edited" else "blocked:malformed" end)] | join($sep)' <<< "${pages}"); then
     reason "records: the comments of #${number} could not be parsed"
     return 0
   fi
-  # The records of this head in the clean comments (never edited, not posted through an app, no marker that does not
-  # parse), newest first by comment id (GitHub's comment ids rise with time): id, login, user type, kind, result. A
-  # tainted comment's records never count.
-  if ! lines=$(jq -rs --arg head "${sha}" --arg sep "${sep}" --arg marker "${MARKER}" "${defs}"' [.[][]?
+  # The records of this head in the clean comments of listed recorders (never edited, not posted through an app, every
+  # marker an exact record): id, login, user type, kind, result, "record". A tainted comment's records never count.
+  if ! lines=$(jq -rs --arg head "${sha}" --arg sep "${sep}" --arg marker "${MARKER}" --arg recorders "${recorders}" "${defs}"' .[][]?
+      | select(listed)
       | select(.created_at != null and .updated_at == .created_at and .performed_via_github_app == null)
       | select(malformed | not)
       | . as $c | recs[] | select(.head == $head)
-      | {id: $c.id, login: ($c.user.login // ""), type: ($c.user.type // ""), kind: .kind, result: .result}]
-      | sort_by(.id) | reverse | .[]
-      | [(.id | tostring), .login, .type, .kind, .result] | join($sep)' <<< "${pages}"); then
+      | [($c.id | tostring), ($c.user.login | ascii_downcase), ($c | utype), .kind, .result, "record"] | join($sep)' \
+    <<< "${pages}"); then
     reason "records: the comments of #${number} could not be parsed"
     return 0
   fi
-  # The entries, newest first by comment id: every clean record of this head, and every tainted comment as an entry
-  # "blocked" for both kinds (kind "*"), whatever it says now.
-  local blocked_entries="" entries
-  while IFS="${sep}" read -r id login why; do
-    [[ "${id:-}" =~ ^[0-9]+$ ]] || continue
-    blocked_entries+="${id}${sep}${login}${sep}User${sep}*${sep}blocked:${why}"$'\n'
-  done <<< "${tainted}"
+  # The entries, newest first by comment id.
+  local entries
   entries=$(printf '%s\n%s' "${lines}" "${blocked_entries}" | grep -v '^$' | sort -t "${sep}" -k1,1nr || true)
   # Per kind: each listed recorder's newest entry counts, a clean record (pass or fail) or a tainted comment of that
   # recorder (blocked, for both kinds). The kind passes only when no recorder's newest entry is a fail or blocked and at
@@ -298,18 +307,24 @@ records() {
   # never overrides them. A stranger's entries never count, so a stranger cannot block a release.
   for kind in "${KINDS[@]}"; do
     local -A newest_of=()
-    local key rresult rid fail_note="" blocked_note="" any_pass=""
+    local key rresult rid entry fail_note="" blocked_note="" any_pass=""
     lookup_failed=""
-    while IFS="${sep}" read -r id login rtype rkind result; do
+    while IFS="${sep}" read -r id login rtype rkind result entry; do
       [[ "${id:-}" =~ ^[0-9]+$ ]] || continue
-      [ "${rkind}" = "${kind}" ] || [ "${rkind}" = "*" ] || continue
+      # a record counts for its own kind, a blocked entry for both; nothing else is an entry
+      case "${entry}" in
+        record) [ "${rkind}" = "${kind}" ] || continue ;;
+        blocked:edited | blocked:malformed) ;;
+        *) continue ;;
+      esac
       recorder "${login}" || continue
       # only each recorder's newest entry (the entries come newest first)
       [ -z "${newest_of[${login,,}]+set}" ] || continue
-      if [ "${rkind}" = "*" ]; then
-        newest_of[${login,,}]="${result}${sep}${id}"
+      if [ "${entry}" != "record" ]; then
+        newest_of[${login,,}]="${entry}${sep}${id}"
         continue
       fi
+      case "${result}" in pass | fail) ;; *) continue ;; esac
       [ "${rtype}" = "User" ] || continue
       rc=0
       writer "${login}" || rc=$?
@@ -331,7 +346,7 @@ records() {
         pass) any_pass="${rid}" ;;
         blocked:malformed) blocked_note="${kind}: malformed record - post a new record comment (comment ${rid} of ${key} holds a record marker that does not parse)" ;;
         blocked:*) blocked_note="${kind}: edited record - post a new record comment (comment ${rid} of ${key} was edited or posted through an app)" ;;
-        *) fail_note="the newest ${kind} record of ${key} (comment ${rid}) says ${rresult}" ;;
+        *) fail_note="the newest ${kind} record of ${key} (comment ${rid}) is a fail" ;;
       esac
     done
     if [ -n "${fail_note}" ]; then
