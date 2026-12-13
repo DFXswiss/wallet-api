@@ -415,6 +415,14 @@ Limits:
     or gets a new head (the heavy suites, the E2E and the records come later), so that run fails. Once the status
     `Release gate (main)` turns `success`, the person who merges re-runs the failed verdict job (Re-run jobs on the
     pull request); the gate itself never re-runs anything. A re-run judges the same head anew.
+  - There may be no verdict run at all. The release pull request is opened by `auto-release-pr.yaml` with
+    `GITHUB_TOKEN`, and GitHub starts no workflow for an event that `GITHUB_TOKEN` caused, also not for a push made with
+    it: the first head of a release pull request, and every head the bot pushed, has no `pull_request` run of the
+    required gate workflow and nothing to re-run. A person then first creates an event on the current head: close the
+    pull request and reopen it (event `reopened`). Editing its title or body starts nothing here, because the gate
+    follows only `opened`, `synchronize` and `reopened`. Once the heavy suites, the E2E and the records are in and the
+    status `Release gate (main)` is `success`, the person re-runs that run, or closes and reopens the pull request once
+    more.
   - The required workflow is the default branch's file: a change of it on `develop` changes the verdict, so a change of
     this workflow or of `scripts/release-gate-main.sh` needs a person's review, as every workflow change does.
   - Where the ruleset is unavailable, the gate does not hold against a forged status: only the status and the person
