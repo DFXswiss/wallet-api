@@ -527,7 +527,7 @@ const NEGATIVE: Record<string, Fixture> = {
   'no light run at the head': edit((f) => (f.lightRuns = [])),
   'light runs unreadable': edit((f) => (f.lightRuns = null)),
   'the newest light run failed': edit((f) => {
-    f.lightRuns!.push({ id: 12, conclusion: 'failure', created_at: '2026-12-12T11:05:00Z' });
+    f.lightRuns!.push({ id: 12, event: 'push', conclusion: 'failure', created_at: '2026-12-12T11:05:00Z' });
     f.jobs[12] = okJobs(LIGHT);
   }),
   'a light job failed': edit((f) => (f.jobs[11]![3] = { name: 'Test', conclusion: 'failure' })),
@@ -1068,12 +1068,22 @@ describeScript('release gate of main: the script', () => {
   const MUTATIONS: [string, [string, string][], string][] = [
     [
       'the light checks',
-      [['workflow_green "light checks" "${LIGHT_WORKFLOW}" "$2" no "${LIGHT_JOBS[@]}"', 'met=$((met + 1))']],
+      [
+        [
+          'workflow_green "light checks" "${LIGHT_WORKFLOW}" "$2" "push workflow_dispatch" "${LIGHT_JOBS[@]}"',
+          'met=$((met + 1))',
+        ],
+      ],
       'no light run at the head',
     ],
     [
       'the heavy suites',
-      [['workflow_green "heavy suites" "${HEAVY_WORKFLOW}" "$2" yes "${HEAVY_JOBS[@]}"', 'met=$((met + 1))']],
+      [
+        [
+          'workflow_green "heavy suites" "${HEAVY_WORKFLOW}" "$2" "workflow_dispatch" "${HEAVY_JOBS[@]}"',
+          'met=$((met + 1))',
+        ],
+      ],
       'no heavy run at the head',
     ],
     [
