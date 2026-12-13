@@ -241,7 +241,7 @@ e2e_green() {
 
 # records <number> <sha>: the two record conditions.
 records() {
-  local number="$1" sha="$2" pages lines tainted kind id login rtype rkind result why rc lookup_failed
+  local number="$1" sha="$2" pages lines blocked_entries kind id login rtype rkind result rc lookup_failed
   if [ -z "${recorders}" ]; then
     reason "${recorders_problem}"
     return 0

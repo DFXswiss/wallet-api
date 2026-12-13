@@ -795,7 +795,14 @@ const NEGATIVE: Record<string, Fixture> = {
   }),
   // a listed recorder with read access whose record uses the old internal marker as its kind
   'a listed reader with the kind "*"': edit((f) => {
-    f.comments = [{ id: 610, login: 'reader', body: raw({ kind: '*', head: HEAD, result: 'pass' }), updated_at: '2026-12-12T12:00:00Z' }];
+    f.comments = [
+      {
+        id: 610,
+        login: 'reader',
+        body: raw({ kind: '*', head: HEAD, result: 'pass' }),
+        updated_at: '2026-12-12T12:00:00Z',
+      },
+    ];
   }),
   // a recorder's own comment with a record that is not exact: malformed, blocked for both kinds
   'a recorder record of an unknown kind blocks': edit((f) => {
@@ -1272,7 +1279,12 @@ describeScript('release gate of main: the script', () => {
     [
       // without the result list, a result with a line break would split into a forged pass line
       'only pass and fail are results',
-      [['      | select((.result as $r | ["pass", "fail"] | index($r)) != null)\n', '      | select((.result | type) == "string")\n']],
+      [
+        [
+          '      | select((.result as $r | ["pass", "fail"] | index($r)) != null)\n',
+          '      | select((.result | type) == "string")\n',
+        ],
+      ],
       'a recorder result with a line break blocks',
     ],
     [
