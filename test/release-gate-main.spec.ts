@@ -1250,7 +1250,10 @@ describeScript('release gate of main: the script', () => {
       // without the proof that the run's commit is on the branch it names, a tag run would count
       "the E2E run's commit is on its branch",
       [
-        ["      jq -r '.status // \"\"' 2> /dev/null) || continue", "      jq -r '.status // \"\"' 2> /dev/null) || true"],
+        [
+          '      jq -r \'.status // ""\' 2> /dev/null) || continue',
+          '      jq -r \'.status // ""\' 2> /dev/null) || true',
+        ],
         ['    case "${on_branch}" in identical | ahead) ;; *) continue ;; esac\n', ''],
       ],
       'a tag run with a foreign commit does not pass',
