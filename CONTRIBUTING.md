@@ -387,10 +387,11 @@ request), and from the default branch on the completion
 of a run on `staging` (a heavy suite, the light checks, the signal "Release source branch"), on a comment of a user that
 holds the tag `A38-RELEASE-RECORD:v1` or held it before an edit (so editing a record out re-judges), every 10 minutes
 and by hand on the default branch (a manual start on
-another ref is skipped); its job is skipped for every other event and takes no runner. Every run judges every pull
-request into `main` from the current state, so the next run withdraws a success after a failed run, an edited or
-deleted record or a new head; the 10-minute sweep catches what no event reports (for example a heavy run started on
-another branch at the same commit). All judging runs but the verdict run share one concurrency group (each run judges
+another ref is skipped); its job is skipped for every other event and takes no runner. The runs of the shared group
+judge every pull request into `main` from the current state and post the status, so the next shared run withdraws a
+success after a failed run, an edited or deleted record or a new head; the 10-minute sweep catches what no event
+reports (for example a heavy run started on another branch at the same commit). The verdict run judges as well but
+posts no status: it only fails its own job when stage 3 does not hold. All judging runs but the verdict run share one concurrency group (each run judges
 every pull request into `main`, so they post in order); a run in progress is never cancelled and the newest waiting run
 decides. The verdict run has a group per pull request, so a sweep never replaces it while it waits. A status
 description is at most 140 printable ASCII characters and is compared with the status already posted exactly as it was
@@ -438,8 +439,10 @@ Limits:
     `release-pr-status.yml`) and by the person who merges, and those statuses can be forged like every status. Closing
     the gap needs an owner decision under the CI start rule: a fail-closed run of a few seconds on every pull request
     into `main` (a required workflow whose job has no job condition and fails for any head but this repository's
-    `staging`). Unverified: whether GitHub counts the required run of the release pull request for another pull request
-    into `main` whose head is the same SHA on another branch.
+    `staging`). Unverified and dangerous: a branch at the release head's SHA, opened as a pull request into `main`,
+    gets a skipped (and so green) run of the required workflow on that SHA; if GitHub matches required runs by SHA and
+    workflow path, that run satisfies the release pull request's requirement and bypasses the verdict job. The same
+    owner decision would close this as well.
   - The required run is a snapshot. After the verdict run passed, a later `fail` or blocked record, a failed re-run of a
     heavy suite, or a deleted record changes only the status `Release gate (main)` (which can be forged), not the green
     required run. The person who merges checks the status `Release gate (main)` at the moment of the merge, or closes

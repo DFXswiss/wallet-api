@@ -10,20 +10,24 @@
 # comment (CI start rule, point 5), and so does this run. With the ruleset "Require workflows to pass" pinned to this
 # file on the default branch, that required workflow carries the verdict of the release pull request. For every other
 # pull request into main the job is SKIPPED by its condition (skipped counts as passed for a required workflow); the
-# source-branch workflow is skipped there as well, so only the forgeable statuses hold such a pull request
-# (CONTRIBUTING.md, "Test and review protocol": the open owner decision). Every other trigger ends green and only posts
-# the status. pull_request names staging as well, because the CI start rule's test pins every pull_request trigger to
-# exactly the release bases staging and main; the job is skipped for staging.
+# source-branch workflow is skipped there as well, so only the forgeable statuses hold such a pull request. Unverified
+# and dangerous: a branch at the release head's SHA opened into main gets a skipped (green) run of this required
+# workflow on that SHA; if GitHub matches required runs by SHA and path, that satisfies the release pull request's
+# requirement and bypasses the verdict job. The open owner decision (a fail-closed run of a few seconds on every pull
+# request into main) would close both (CONTRIBUTING.md, "Test and review protocol"). pull_request names staging as
+# well, because the CI start rule's test pins every pull_request trigger to exactly the release bases staging and main;
+# the job is skipped for staging.
 # It starts nothing: no heavy suite, no light check, no re-run. A person starts the heavy suites by hand on the head
 # (gh workflow run wallet-api-heavy.yml --ref staging), as the CI start rule says.
 # The checkout is always the default branch (never the pull request), so every run uses the default branch's script.
-# Every run judges every open pull request into main from the current state, whatever started it, so a success is
-# withdrawn by the next run after a failed run, a deleted or edited record, or a new head:
-# - pull_request of the release pull request into main (the verdict run);
+# The runs of the shared group judge every open pull request into main from the current state and post the status, so
+# a success is withdrawn by the next shared run after a failed run, a deleted or edited record, or a new head:
 # - workflow_run of a run on the branch staging (a heavy suite started by hand, the light checks of the release pull
 #   request or of the push to staging, the signal "Release source branch" of a release pull request event);
 # - issue_comment of a user whose comment holds a release record, or held one before an edit;
 # - schedule every 10 minutes and a manual start on the default branch, so a missed event costs at most one sweep.
+# Separately, the verdict run (pull_request of the release pull request into main) judges too but posts no status: it
+# only fails its own job when stage 3 does not hold.
 # The job has its own name; no job carries the status name (test/workflow-ci-start-rule.spec.ts).
 
 name: Release gate (main)
