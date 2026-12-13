@@ -331,12 +331,12 @@ A new head needs all of it again (the security review only for the added commits
 for that head SHA, `failure` otherwise, also when a read fails. The judgement is `scripts/release-gate-main.sh`:
 
 - 1 and 2: the newest run of the workflow at the head SHA completed with `success`, and each required job of it (by
-  name) succeeded. Only a first attempt that ended cancelled or skipped is left out (a newer run at the same head
-  cancelled it; it never had a conclusion). GitHub lists only the latest attempt of a run, so a re-run hides the
-  conclusion before it: a newer run that is queued or in progress, also a re-run of a failed run, fails the condition
-  until it completes ("is still running"), and a re-run (attempt 2 or later) that ended cancelled or skipped fails it
-  too, so re-running a failed run and cancelling it never lets an older success count. A new run started by hand
-  lifts it. Only runs of this repository (`head_repository`) count, for the light
+  name) succeeded. No run is left out, whatever its state. GitHub lists only the latest attempt of a run, so a re-run
+  hides the conclusion before it: a newer run that is queued or in progress, also a re-run of a failed run, fails the
+  condition until it completes ("is still running"), and a newest run that ended cancelled or skipped fails it too, in
+  any attempt (the jobs of a run run independently, so one may have failed before the cancel). Neither re-running nor
+  cancelling a failed run lets an older success count; a run cancelled by the concurrency group always has a newer
+  run that decides. A new run started by hand lifts it. Only runs of this repository (`head_repository`) count, for the light
   checks only `push` (the push to `staging`) and `workflow_dispatch` runs, for the heavy suites only runs started by
   hand (`workflow_dispatch`). A `pull_request` run at the same head SHA runs the workflow file of its merge commit (the
   base's) and never counts, also when it is newer and green. A run of the heavy jobs inside another workflow
@@ -390,9 +390,10 @@ for that head SHA, `failure` otherwise, also when a read fails. The judgement is
   with triage, maintain or admin) can delete a recorder's `fail` comment; the deletion leaves no trace in the comments,
   so any `pass` counts again. Deleted comments are visible only in the audit log. An account with write access can
   likewise delete a failed workflow run (of the light checks or a heavy suite), so an older successful run of the same
-  head counts again (re-running the failed run does not: while it runs, or after it was cancelled, the condition
-  fails). The gate judges again on the completion of a run on `staging` and every 10 minutes, so between a re-run's
-  start and the next judgement an older `success` status can still stand. An edit within the same second as the comment's creation is invisible (`updated_at` equals
+  head counts again (re-running or cancelling the failed run does not: while it runs, or after it was cancelled, the
+  condition fails). The gate judges again on the completion of a run on `staging` (not on a cancelled one) and every
+  10 minutes, so between a re-run's start or a cancel and the next judgement an older `success` status can still
+  stand. An edit within the same second as the comment's creation is invisible (`updated_at` equals
   `created_at`).
 
 The gate starts nothing: no heavy suite, no light check, no re-run. It runs on the release pull request's own

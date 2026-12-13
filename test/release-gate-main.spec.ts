@@ -40,6 +40,9 @@ const RECORDER_SH = '      recorder "${login}" || continue\n';
 const KIND_JQ =
   '      | select((.kind | type) == "string" and (.kind == "release-review" or .kind == "cloudflare-security-review"))\n';
 const RESULT_JQ = '      | select((.result | type) == "string" and (.result == "pass" or .result == "fail"))\n';
+// the last filter of the runs of workflow_green (no run is dropped after it), and a run that ended cancelled or skipped
+const RUNS_END_JQ = '      | select(.head_repository.full_name == $repo)]';
+const DROP_ENDED = '(.status == "completed" and (.conclusion == "cancelled" or .conclusion == "skipped"))';
 const withoutRecorderFilter = (text: string) => text.split(LISTED_JQ).join('').split(RECORDER_SH).join('');
 
 const CONTEXT = 'Release gate (main)';
@@ -612,6 +615,20 @@ const NEGATIVE: Record<string, Fixture> = {
     });
     f.jobs[22] = okJobs(HEAVY);
   }),
+  // the heavy jobs run independently: a first attempt whose Sync tests already failed, cancelled by hand
+  'a newer first attempt with a failed job was cancelled': edit((f) => {
+    f.heavyRuns!.push({
+      id: 24,
+      event: 'workflow_dispatch',
+      conclusion: 'cancelled',
+      created_at: '2026-12-12T11:20:00Z',
+    });
+    f.jobs[24] = [
+      { name: 'Architecture', conclusion: 'success' },
+      { name: 'Sync tests', conclusion: 'failure' },
+      { name: 'Spark tests', conclusion: 'cancelled' },
+    ];
+  }),
   'a failed newer light run was re-run and skipped': edit((f) => {
     f.lightRuns!.push({
       id: 12,
@@ -961,7 +978,7 @@ describeScript('release gate of main: the script', () => {
     }
   });
 
-  it('ignores a cancelled newest run and an older failed one', () => {
+  it('drops no run: a cancelled newest first attempt fails, also over an older success and an older failure', () => {
     const f = edit((g) => {
       g.heavyRuns!.unshift({
         id: 20,
@@ -976,7 +993,10 @@ describeScript('release gate of main: the script', () => {
         created_at: '2026-12-12T11:40:00Z',
       });
     });
-    expect(verdict(f)).toBe('success');
+    expect(verdict(f)).toBe('failure');
+    expect(runGate(f).output).toContain(
+      'heavy suites: the newest run 23 of wallet-api-heavy.yml ended cancelled (attempt 1); a new run started by hand lifts it',
+    );
   });
 
   it('names a running or re-run-and-cancelled run, and lifts it with a fresh run started by hand', () => {
@@ -987,7 +1007,7 @@ describeScript('release gate of main: the script', () => {
       'heavy suites: run 22 of wallet-api-heavy.yml is still running (queued, attempt 2)',
     );
     expect(runGate(NEGATIVE['a failed newer heavy run was re-run and cancelled']).output).toContain(
-      'heavy suites: the newest run 22 of wallet-api-heavy.yml was re-run and ended cancelled (attempt 2)',
+      'heavy suites: the newest run 22 of wallet-api-heavy.yml ended cancelled (attempt 2)',
     );
     // a fresh dispatch after the cancelled re-run decides again
     const lifted = edit((f) => {
@@ -1333,7 +1353,7 @@ describeScript('release gate of main: the script', () => {
     ],
     [
       'only runs of this repository count',
-      [['      | select(.head_repository.full_name == $repo)\n', '']],
+      [[RUNS_END_JQ, ']']],
       'the heavy run comes from a fork',
     ],
     [
@@ -1341,37 +1361,34 @@ describeScript('release gate of main: the script', () => {
       [['if [ "${conclusion}" != "success" ]; then', 'if false; then']],
       'the newest heavy run failed',
     ],
-    // the old filter: only completed runs count, so a run in progress (a re-run of a failed one) hides the failure
+    // only completed runs count: a run in progress (a re-run of a failed one) hides the failure
     [
       'a newer run in progress fails the condition',
-      [
-        [
-          '      | select((.status == "completed" and',
-          '      | select(.status == "completed") | select((.status == "completed" and',
-        ],
-      ],
+      [[RUNS_END_JQ, `${RUNS_END_JQ.slice(0, -1)} | select(.status == "completed")]`]],
       'a re-run of a failed newer heavy run is queued',
     ],
     [
       'a newer light run in progress fails the condition',
-      [
-        [
-          '      | select((.status == "completed" and',
-          '      | select(.status == "completed") | select((.status == "completed" and',
-        ],
-      ],
+      [[RUNS_END_JQ, `${RUNS_END_JQ.slice(0, -1)} | select(.status == "completed")]`]],
       'a newer light run at the head is still running',
     ],
     // every cancelled or skipped run dropped: re-running a failed run and cancelling it lets the older success count
     [
       'a re-run that ended cancelled fails the condition',
-      [[' and ((.run_attempt // 1) | type == "number" and . <= 1)) | not)]', ') | not)]']],
+      [[RUNS_END_JQ, `${RUNS_END_JQ.slice(0, -1)} | select(${DROP_ENDED} | not)]`]],
       'a failed newer heavy run was re-run and cancelled',
     ],
     [
       'a re-run that ended skipped fails the condition',
-      [[' and ((.run_attempt // 1) | type == "number" and . <= 1)) | not)]', ') | not)]']],
+      [[RUNS_END_JQ, `${RUNS_END_JQ.slice(0, -1)} | select(${DROP_ENDED} | not)]`]],
       'a failed newer light run was re-run and skipped',
+    ],
+    // the drop of a cancelled or skipped first attempt (the state before this rule): a run cancelled by hand after one
+    // of its independent jobs failed would let the older success count
+    [
+      'a cancelled first attempt is not dropped',
+      [[RUNS_END_JQ, `${RUNS_END_JQ.slice(0, -1)} | select((${DROP_ENDED} and (.run_attempt // 1) <= 1) | not)]`]],
+      'a newer first attempt with a failed job was cancelled',
     ],
     ['each job by name', [['length > 0 and all(.conclusion == "success")', 'true']], 'a heavy job is missing'],
     [

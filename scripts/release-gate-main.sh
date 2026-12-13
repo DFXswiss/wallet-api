@@ -4,11 +4,12 @@
 # only when, for exactly that head SHA, all five conditions hold; otherwise it is `failure` (fail closed):
 #
 # 1. light checks: the newest `push` or `workflow_dispatch` run of wallet-api-ci.yml of this repository at the head
-#    (a first attempt that was cancelled or skipped is left out) completed with `success` and has the jobs Format,
-#    Lint, Build and Test, each with the conclusion `success`. A newer run that is queued or in progress (also a re-run
-#    of a failed run) fails the condition until it completes, and a re-run (attempt 2 or later) that ended cancelled or
-#    skipped fails it as well: the API lists only a run's latest attempt, so a re-run must never hide a failure and let
-#    an older success count. A new run started by hand lifts it;
+#    (no run is left out, whatever its state) completed with `success` and has the jobs Format, Lint, Build and Test,
+#    each with the conclusion `success`. A newer run that is queued or in progress (also a re-run of a failed run)
+#    fails the condition until it completes, and a newest run that ended cancelled or skipped (any attempt; its jobs run
+#    independently, so one may have failed before the cancel) fails it as well: the API lists only a run's latest
+#    attempt, so neither a re-run nor a cancel may hide a failure and let an older success count. A new run started by
+#    hand lifts it;
 # 2. heavy suites: the same for wallet-api-heavy.yml, but only runs started by hand (`workflow_dispatch`) count, with
 #    the jobs Architecture, Sync tests and Spark tests. A pull_request run at the same head SHA runs the workflow file
 #    of its merge commit (the base's) and never counts for either, also when it is newer;
@@ -126,16 +127,15 @@ workflow_green() {
     reason "${label}: the runs of ${file} could not be read"
     return 0
   fi
-  # The newest counted run decides, whatever its state. Only a first attempt that was cancelled or skipped is dropped
-  # (a newer run at the same head cancelled it, and it never had a conclusion to hide). The list shows only the latest
-  # attempt of a run, so a re-run hides the earlier conclusion: a run that is queued or in progress (a new one, or a
-  # re-run of a failed one) fails the condition until it completes, and a re-run that was cancelled or skipped fails it
-  # too, never letting an older success count; a fresh run started by hand lifts it.
+  # The newest counted run decides, whatever its state; no run is dropped. The jobs of a run run independently, so a run
+  # cancelled after one job failed (also a first attempt) must not let an older success count; a run cancelled by the
+  # concurrency group always has a newer run that decides. The list shows only the latest attempt of a run, so a re-run
+  # hides the earlier conclusion: a run that is queued or in progress (a new one, or a re-run of a failed one) fails
+  # the condition until it completes, and a run that ended cancelled or skipped fails it too; a fresh run started by
+  # hand lifts it.
   if ! newest=$(jq -rs --arg sep "${sep}" --arg events "${events}" --arg repo "${REPO}" '[.[].workflow_runs[]?
       | select(((.event // "") as $e | $events | split(" ") | index($e)) != null)
-      | select(.head_repository.full_name == $repo)
-      | select((.status == "completed" and (.conclusion == "cancelled" or .conclusion == "skipped")
-          and ((.run_attempt // 1) | type == "number" and . <= 1)) | not)]
+      | select(.head_repository.full_name == $repo)]
       | sort_by(.created_at, .id) | last
       | if . == null then "" else [(.id | tostring), (.status // "" | tostring), (.conclusion // "" | tostring),
           (.run_attempt // 1 | tostring)] | join($sep) end' \
@@ -160,7 +160,7 @@ workflow_green() {
   if [ "${conclusion}" != "success" ]; then
     case "${conclusion}" in
       cancelled | skipped)
-        reason "${label}: the newest run ${id} of ${file} was re-run and ended ${conclusion} (attempt ${attempt}); a new run started by hand lifts it"
+        reason "${label}: the newest run ${id} of ${file} ended ${conclusion} (attempt ${attempt}); a new run started by hand lifts it"
         ;;
       *) reason "${label}: the newest run ${id} of ${file} ended ${conclusion}" ;;
     esac
