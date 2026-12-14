@@ -45,9 +45,10 @@ import {
   FEE_RATE_CHOICES,
   FeeRateLimits,
   FeeRates,
-  MAX_FEE_RATE_SAT_PER_VB,
   customFeeRateLimits,
+  feeForVsize,
   feeRatesFromEstimates,
+  isValidFeeRate,
 } from './fee-estimates';
 import { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS } from './chain/chain-account';
 import { chainNetwork } from './chain/chain-networks';
@@ -180,7 +181,7 @@ function leftOutByLargestPrevious(
     while (
       total <
       request.amount +
-        estimateVsize(selected.length, [request.destinationScriptLength], request.spend) * request.feeRate
+        feeForVsize(estimateVsize(selected.length, [request.destinationScriptLength], request.spend), request.feeRate)
     ) {
       if (next === ordered.length || selected.length === MAX_INPUTS) {
         return leftOut;
@@ -240,7 +241,7 @@ export function selectWithinPreviousBytes(
   budget: number = MAX_PREVIOUS_TRANSACTIONS_BYTES,
 ): { selection: CoinSelection; oversized: number } {
   const inputVbytes = (request.spend ?? P2WPKH_SPEND).inputVbytes;
-  const ordered = utxos.filter((utxo) => utxo.value > inputVbytes * request.feeRate).sort(compareUtxos);
+  const ordered = utxos.filter((utxo) => utxo.value > feeForVsize(inputVbytes, request.feeRate)).sort(compareUtxos);
 
   /** One selection without `leftOut`; undefined when it fails (422) after a UTXO was left out. */
   const attempt = (leftOut: Set<SelectableUtxo>) => {
@@ -1062,7 +1063,8 @@ export class BitcoinSendService {
   }
 
   /**
-   * The fee rate of a prepare: a choice from the stored estimates, or an explicit integer rate. While the feature
+   * The fee rate of a prepare: a choice from the stored estimates, or an explicit rate, a multiple of 0.1 sat/vB from
+   * the relay minimum of 0.1 to 1000 sat/vB ({@link isValidFeeRate}). While the feature
    * `customFeeRate` is on, an explicit rate must lie within {@link customFeeRateLimits} of the stored estimates (503
    * `FeeEstimatesStale` or `FeeEstimatesUnavailable` like a choice when they are missing, 422 `FeeRateOutOfRange` with
    * `min` and `max` outside them), and the limits go into the answer; while it is off, an explicit rate reads no
@@ -1079,7 +1081,7 @@ export class BitcoinSendService {
     }
     if (hasExplicit) {
       const rate = dto.feeRateSatPerVb;
-      if (!Number.isSafeInteger(rate) || rate < 1 || rate > MAX_FEE_RATE_SAT_PER_VB) {
+      if (!isValidFeeRate(rate)) {
         throw walletError(400, 'FeeRateChoiceInvalid');
       }
       if (this.features?.isEnabled('customFeeRate') !== true) {

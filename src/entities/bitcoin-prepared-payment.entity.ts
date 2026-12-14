@@ -61,8 +61,8 @@ export class BitcoinPreparedPayment {
   @Column({ name: 'fee', type: 'bigint' })
   fee: string;
 
-  /** sat/vB. */
-  @Column({ name: 'fee_rate', type: 'integer' })
+  /** sat/vB in steps of 0.1 (migration `1799170000000-FractionalFeeRate`). */
+  @Column({ name: 'fee_rate', type: 'double precision' })
   feeRate: number;
 
   @Column({ name: 'expires_at', type: 'timestamptz' })

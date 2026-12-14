@@ -2,7 +2,13 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsArray, IsBoolean, IsNumber, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import { FeeRateLimitsDto } from './bitcoin-fees.dto';
-import { FEE_RATE_CHOICES, FeeRateChoice, MAX_FEE_RATE_SAT_PER_VB } from './fee-estimates';
+import {
+  FEE_RATE_CHOICES,
+  FEE_RATE_STEP_SAT_PER_VB,
+  FeeRateChoice,
+  MAX_FEE_RATE_SAT_PER_VB,
+  MIN_RELAY_FEE_RATE_SAT_PER_VB,
+} from './fee-estimates';
 import { MAX_WALLET_ADDRESSES } from './bitcoin-limits';
 
 export const AMOUNT_PATTERN = /^(max|[1-9][0-9]{0,15})$/;
@@ -45,11 +51,13 @@ export class BitcoinPrepareRequestDto {
   feeRate?: FeeRateChoice;
 
   @ApiPropertyOptional({
-    minimum: 1,
+    minimum: MIN_RELAY_FEE_RATE_SAT_PER_VB,
     maximum: MAX_FEE_RATE_SAT_PER_VB,
-    type: 'integer',
+    multipleOf: FEE_RATE_STEP_SAT_PER_VB,
+    type: 'number',
     description:
-      'Integer sat/vB. While the feature `customFeeRate` is on, also within `custom` of `GET fees` (422 ' +
+      'sat/vB in steps of 0.1 (0.1 is the relay minimum). While the feature `customFeeRate` is on, also within ' +
+      '`custom` of `GET fees` (422 ' +
       '`FeeRateOutOfRange` with `min` and `max` otherwise).',
   })
   @IsAbsentOr()
@@ -175,7 +183,7 @@ export class BitcoinPrepareResponseDto {
   @ApiProperty({ description: 'Sats.' })
   fee: number;
 
-  @ApiProperty({ description: 'sat/vB used.' })
+  @ApiProperty({ description: 'sat/vB used, in steps of 0.1; `fee` is at least this rate times `vsize`, rounded up.' })
   feeRate: number;
 
   @ApiProperty({ description: 'Sats; 0 when there is no change output.' })
