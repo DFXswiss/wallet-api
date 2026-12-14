@@ -74,8 +74,12 @@ describe('opaque history ids', () => {
     const { rows, query, db } = fakeDb();
     const ids = new HistoryIds(db, on());
     const first = await ids.ids(ACCOUNT, ['d-B1', 'c-Bitcoin-1', 'd-B1']);
-    expect([...first.keys()]).toEqual(['d-B1', 'c-Bitcoin-1']);
+    expect([...first.keys()].sort()).toEqual(['c-Bitcoin-1', 'd-B1']);
     expect(rows).toHaveLength(2);
+    // The keys go in in key order, whatever order the caller names them in (no deadlock of two concurrent reads).
+    const insert = query.mock.calls.find(([sql]) => sql.startsWith('INSERT')) as [string, unknown[]];
+    expect(insert[0]).toContain('ORDER BY "key"');
+    expect(insert[1][1]).toEqual(['c-Bitcoin-1', 'd-B1']);
     const again = await ids.ids(ACCOUNT, ['c-Bitcoin-1', 'd-B1']);
     expect(again.get('d-B1')).toBe(first.get('d-B1'));
     expect(again.get('c-Bitcoin-1')).toBe(first.get('c-Bitcoin-1'));

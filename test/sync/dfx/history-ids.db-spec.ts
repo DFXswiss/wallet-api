@@ -128,6 +128,17 @@ describe('opaque history ids on the database', () => {
     expect(await source.query(`SELECT count(*)::int AS n FROM "wallet_history_id"`)).toEqual([{ n: 3 }]);
   });
 
+  it('adds the ids of the same keys in opposite orders concurrently without a deadlock', async () => {
+    // The history route names its keys newest first, the Bitcoin account route by txid: both add them in key order.
+    const keys = Array.from({ length: 40 }, (_, index) => chainEntryKey('Bitcoin', TXID(100 + index)));
+    for (let round = 0; round < 10; round += 1) {
+      await source.query(`TRUNCATE "wallet_history_id"`);
+      const [forward, backward] = await Promise.all([ids.ids(A, keys), ids.ids(A, [...keys].reverse())]);
+      expect(forward.size).toBe(keys.length);
+      expect([...backward.entries()].sort()).toEqual([...forward.entries()].sort());
+    }
+  });
+
   it('answers the history by opaque ids, page by page, and an entry only by its opaque id', async () => {
     const receive = entry(`c-Bitcoin-${TXID(2)}`, '2026-12-03T10:00:00.000Z', [
       { networkId: 'Bitcoin', txId: TXID(2) },

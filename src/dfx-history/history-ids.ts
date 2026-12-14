@@ -51,11 +51,13 @@ export class HistoryIds {
     const wanted = [...new Set(keys)];
     const ids = await this.read(walletAccountId, wanted);
     for (let attempt = 0; attempt < HISTORY_ID_ATTEMPTS && ids.size < wanted.length; attempt += 1) {
-      const missing = wanted.filter((key) => !ids.has(key));
-      // A key another request added meanwhile, or an id another key holds, is skipped; the read below tells which.
+      const missing = wanted.filter((key) => !ids.has(key)).sort();
+      // A key another request added meanwhile, or an id another key holds, is skipped; the read below tells which. The
+      // rows go in in key order, whatever order the route names its keys in, so two concurrent first reads of the same
+      // keys never wait for each other's rows in opposite orders (a deadlock).
       await this.db.query(
         `INSERT INTO "wallet_history_id" ("wallet_account_id", "entry_key", "id")
-         SELECT $1, "key", "id" FROM unnest($2::text[], $3::text[]) AS "drawn" ("key", "id")
+         SELECT $1, "key", "id" FROM unnest($2::text[], $3::text[]) AS "drawn" ("key", "id") ORDER BY "key"
          ON CONFLICT DO NOTHING`,
         [walletAccountId, missing, missing.map(() => this.draw())],
       );
