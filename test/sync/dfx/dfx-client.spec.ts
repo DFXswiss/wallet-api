@@ -30,7 +30,8 @@ describe('DFX history client', () => {
     const { calls, client: dfx } = client(() => json({ transactions: [], unassigned: [] }));
     expect(await dfx.history(CREDENTIAL)).toEqual({ body: { transactions: [], unassigned: [] } });
     expect(calls).toHaveLength(1);
-    expect(calls[0].url).toBe('https://dev.api.dfx.swiss/v1/history-grant/transactions');
+    // The route of the DFX API (DFXswiss/backend, history-grant.controller.ts: @Controller('historyGrant')).
+    expect(calls[0].url).toBe('https://dev.api.dfx.swiss/v1/historyGrant/transactions');
     expect(calls[0].init.method).toBe('GET');
     expect(calls[0].init.redirect).toBe('error');
     expect((calls[0].init.headers as Record<string, string>)[DFX_CREDENTIAL_HEADER]).toBe(CREDENTIAL);
@@ -62,7 +63,7 @@ describe('DFX history client', () => {
     for (const status of [200, 204, 401, 403, 404]) {
       const { calls, client: dfx } = client(() => new Response(null, { status }));
       await expect(dfx.revoke(CREDENTIAL)).resolves.toBeUndefined();
-      expect(calls[0].url).toBe('https://dev.api.dfx.swiss/v1/history-grant/current');
+      expect(calls[0].url).toBe('https://dev.api.dfx.swiss/v1/historyGrant/current');
       expect(calls[0].init.method).toBe('DELETE');
     }
     const { client: failing } = client(() => new Response('down', { status: 503 }));

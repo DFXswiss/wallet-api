@@ -1,9 +1,12 @@
 import { FetchLike, SYNC_USER_AGENT, discard, readLimited } from '../prices/http-json';
 
-/** The header that carries the history credential (DFX API, `history-grant` routes). */
+/** The header that carries the history credential (DFX API, `historyGrant` routes). */
 export const DFX_CREDENTIAL_HEADER = 'DFX-HISTORY-TOKEN';
-export const DFX_HISTORY_PATH = '/v1/history-grant/transactions';
-export const DFX_REVOKE_PATH = '/v1/history-grant/current';
+// The routes of the DFX API (DFXswiss/backend, `@Controller('historyGrant')` of history-grant.controller.ts): the path
+// segment is `historyGrant`, as the app's `POST /v1/historyGrant` that issues the credential. A path the DFX API does
+// not serve answers 404, which the link job records as `http-404` and the revocation would count as revoked.
+export const DFX_HISTORY_PATH = '/v1/historyGrant/transactions';
+export const DFX_REVOKE_PATH = '/v1/historyGrant/current';
 /** Largest history answer read; an account's whole history stays well below it. */
 export const DFX_HISTORY_MAX_BYTES = 16 * 1024 * 1024;
 
