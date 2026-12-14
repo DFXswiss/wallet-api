@@ -34,6 +34,8 @@ describe('DFX history client', () => {
     expect(calls[0].url).toBe('https://dev.api.dfx.swiss/v1/historyGrant/transactions');
     expect(calls[0].init.method).toBe('GET');
     expect(calls[0].init.redirect).toBe('error');
+    // The header the DFX API reads (DFX-HISTORY-TOKEN), pinned by its literal name.
+    expect(DFX_CREDENTIAL_HEADER.toLowerCase()).toBe('dfx-history-token');
     expect((calls[0].init.headers as Record<string, string>)[DFX_CREDENTIAL_HEADER]).toBe(CREDENTIAL);
     expect(calls[0].init.signal).toBeInstanceOf(AbortSignal);
   });
@@ -83,7 +85,7 @@ describe('DFX history client', () => {
     const seen: string[] = [];
     const server = createServer((request, response) => {
       seen.push(`${request.method} ${request.url}`);
-      const token = request.headers[DFX_CREDENTIAL_HEADER.toLowerCase()];
+      const token = request.headers['dfx-history-token'];
       const route = `${request.method} ${request.url}`;
       if (route !== 'GET /v1/historyGrant/transactions' && route !== 'DELETE /v1/historyGrant/current') {
         response.writeHead(404, { 'content-type': 'application/json' });

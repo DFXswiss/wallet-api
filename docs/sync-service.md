@@ -790,8 +790,8 @@ again.
   another account, changed bytes), ends the link as `refused` (`credential-refused`, `credential-unreadable`): the
   credential and the account's DFX rows are deleted, its `fiat_*` rows included. Only `dfx.links` ends a link;
   `dfx.fiat-balances` records a refused or unreadable credential in `fiat_sync_state` and leaves the link to it.
-- **Revocation.** The DFX API answering 200, 204, 401, 403, or 404 counts as revoked. A revocation that keeps failing is
-  retried with the same backoff and given up after a day (`revoke-failed`); the credential and the rows are deleted all
+- **Revocation.** The DFX API answering 200, 204, 401, or 403 counts as revoked; every other answer, a 404 included (a
+  missing or switched-off route), is a failure. A revocation that keeps failing is retried with the same backoff and given up after a day (`revoke-failed`); the credential and the rows are deleted all
   the same, and the user can revoke the credential at the DFX API. A credential that does not open with the configured
   key is deleted without asking the DFX API and ends the link with `credential-unreadable`, as it may still be valid
   there.
