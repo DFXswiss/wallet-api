@@ -19,7 +19,7 @@ export const StgEnvironment: EnvironmentConfig = {
     assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
     bitcoinCancel: true, // cancel an unconfirmed outgoing Bitcoin payment with a replacement (.../outgoing/:txid/cancel)
     businessReceipts: true, // PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/...)
-    chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
+    chainReceipts: true, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
     customFeeRate: true, // bounds of a custom fee rate in GET .../fees and their check in POST .../prepare
     dfxHistory: true, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
     fiatBalances: false, // EUR and CHF balances of the linked DFX account
