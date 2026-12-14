@@ -981,7 +981,7 @@ The owner's rule of 2026-12-14, verbatim: "Das sollte klar als Regel definiert s
 mit Mocks abgedeckt wird. Alles, was wir mit Tests abdecken können, wird mit Tests abgedeckt. Externe Anbieter wie
 Banken, die werden mit Mocks abgedeckt." (it must be defined clearly as a rule that Staging and Develop are covered with
 mocks; whatever can be covered by tests is covered by tests; external providers such as banks are covered with mocks).
-The same rule stands in DFXswiss/backend, CONTRIBUTING.md, section "What 100 % Means".
+The same rule stands in the public app repository (DFXswiss/app, CONTRIBUTING.md, "What 100 % means").
 
 - The external providers of this service are the services outside this repository that it talks to: the Bitcoin
   indexes and nodes (Electrum), the price source and its proxy, the DFX API of the DFX history and the fiat balances,
