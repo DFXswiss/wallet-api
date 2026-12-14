@@ -1,22 +1,9 @@
 {
   "schema": "auto-merge/v1",
   "classes": {
-    "markdown": {
-      "paths": ["**/*.md"],
-      "except": [
-        ".github/**",
-        "CONTRIBUTING.md",
-        "AGENTS.md",
-        "CLAUDE.md",
-        "REVIEW.md",
-        "**/SKILL.md",
-        "docs/architecture-rule.md",
-        "docs/sync-migration-plan.md"
-      ]
-    },
     "tests": {
       "paths": ["test/**", "scripts/**/*.test.sh"],
-      "except": ["**/*.config.*", "**/tsconfig*.json"]
+      "except": ["**/*.config.*", "**/tsconfig*.json", "test/architecture/**"]
     }
   }
 }
