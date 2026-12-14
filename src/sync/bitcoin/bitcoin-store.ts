@@ -310,16 +310,39 @@ export class BitcoinStore {
    */
   async markHistoryTooLong(address: string): Promise<void> {
     await this.db.transaction(async (tx) => {
-      const params = [this.blockchain, address];
-      await tx.query(`DELETE FROM "btc_address_transaction" WHERE "blockchain" = $1 AND "address" = $2`, params);
-      await tx.query(`DELETE FROM "btc_utxo" WHERE "blockchain" = $1 AND "address" = $2`, params);
-      await tx.query(
-        `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $3, "confirmed_balance" = 0,
-           "unconfirmed_balance" = 0, "electrum_status" = NULL
-         WHERE "blockchain" = $1 AND "address" = $2`,
-        [...params, HISTORY_TOO_LONG],
-      );
+      await this.refuseForHistory(tx, address, '');
     });
+  }
+
+  /**
+   * The own history lookup (`blockchain.scripthash.get_history`) of the address timed out: when it is still a requested
+   * address (no descriptor), it is marked like a history that is too long ({@link markHistoryTooLong}), in one
+   * transaction, and the answer is true. Otherwise (a descriptor linked it meanwhile, which keeps it followed) nothing is
+   * written and the answer is false: the caller quarantines it.
+   */
+  async refuseAfterHistoryTimeout(address: string): Promise<boolean> {
+    return this.db.transaction((tx) => this.refuseForHistory(tx, address, `AND "descriptor_id" IS NULL`));
+  }
+
+  /**
+   * Marks the address `HISTORY_TOO_LONG` when it matches `condition` (SQL after the address), then deletes its
+   * transaction and output rows, in the caller's transaction; answers whether it was marked.
+   */
+  private async refuseForHistory(tx: Queryable, address: string, condition: string): Promise<boolean> {
+    const params = [this.blockchain, address];
+    const marked = await tx.query(
+      `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $3, "confirmed_balance" = 0,
+         "unconfirmed_balance" = 0, "electrum_status" = NULL
+       WHERE "blockchain" = $1 AND "address" = $2 ${condition}
+       RETURNING "address"`,
+      [...params, HISTORY_TOO_LONG],
+    );
+    if (marked.length === 0) {
+      return false;
+    }
+    await tx.query(`DELETE FROM "btc_address_transaction" WHERE "blockchain" = $1 AND "address" = $2`, params);
+    await tx.query(`DELETE FROM "btc_utxo" WHERE "blockchain" = $1 AND "address" = $2`, params);
+    return true;
   }
 
   /**

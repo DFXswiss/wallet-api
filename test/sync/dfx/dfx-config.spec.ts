@@ -1,4 +1,6 @@
+import { WALLET_ENVIRONMENTS } from '../../../src/config/environment';
 import { parseDfxApiUrl, readDfxSyncConfig } from '../../../src/sync/dfx/dfx-config';
+import { withSwitches } from '../../environment-switches.fixtures';
 import { testKeys } from './fixtures';
 
 const KEY = testKeys().privateKey;
@@ -7,11 +9,17 @@ const on = () => true;
 describe('DFX history sync configuration', () => {
   it('is off while the feature is off, whatever the variables say', () => {
     expect(readDfxSyncConfig({ SYNC_DFX_API_URL: 'nope' }, 'prd', () => false)).toEqual({ enabled: false });
-    // the environment files: off in prd, stg, and loc, on in dev
-    expect(readDfxSyncConfig({}, 'prd')).toEqual({ enabled: false });
-    expect(readDfxSyncConfig({}, 'stg')).toEqual({ enabled: false });
-    expect(readDfxSyncConfig({}, 'loc')).toEqual({ enabled: false });
-    expect(readDfxSyncConfig({}, 'dev')).toEqual({ enabled: true, link: null });
+  });
+
+  // By default it reads the switch dfxHistory of the environment file; the test sets it itself (CONTRIBUTING.md,
+  // "Switch changes").
+  it.each(WALLET_ENVIRONMENTS)('reads the switch dfxHistory of %s by default', (environment) => {
+    withSwitches(environment, { walletFeatures: { dfxHistory: false } }, () => {
+      expect(readDfxSyncConfig({}, environment)).toEqual({ enabled: false });
+    });
+    withSwitches(environment, { walletFeatures: { dfxHistory: true } }, () => {
+      expect(readDfxSyncConfig({}, environment)).toEqual({ enabled: true, link: null });
+    });
   });
 
   it('runs without the link job when neither variable is set', () => {

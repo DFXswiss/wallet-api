@@ -20,6 +20,7 @@ import type { DfxRow } from '../../../src/sync/dfx/dfx-parser';
 import type { DueLink } from '../../../src/sync/dfx/dfx-store';
 import type { ChainTx, MatchedEntry } from '../../../src/sync/dfx/history-matcher';
 import type { SyncContext } from '../../../src/sync/sync-app';
+import { withSwitchesAsync } from '../../environment-switches.fixtures';
 import { MemoryLogger, RecordingDb } from '../support/fakes';
 import { CREDENTIAL, DFX_ANSWER, TXID, chainTx, testKeys } from './fixtures';
 
@@ -377,12 +378,15 @@ describe('DFX history module', () => {
     expect(sql.some((text) => text.includes('INSERT INTO "wallet_history_state"'))).toBe(true);
   });
 
+  // The test sets the switch of the environment file itself (CONTRIBUTING.md, "Switch changes").
   it('runs both jobs when configured, by the switch of the environment file', async () => {
     const { context: ctx } = context({
       SYNC_DFX_API_URL: 'http://dfx-api:3000',
       SYNC_DFX_CREDENTIAL_KEY: testKeys().privateKey,
     });
-    const module = await dfxModule()(ctx);
+    const module = await withSwitchesAsync('dev', { walletFeatures: { dfxHistory: true } }, () => dfxModule()(ctx));
     expect(module.jobs.map((job) => job.name)).toEqual([MATCH_JOB, LINK_JOB]);
+    const off = await withSwitchesAsync('dev', { walletFeatures: { dfxHistory: false } }, () => dfxModule()(ctx));
+    expect(off.jobs).toEqual([]);
   });
 });

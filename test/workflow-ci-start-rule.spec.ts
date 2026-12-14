@@ -1724,6 +1724,11 @@ describe('CI start rule', () => {
         job: `${String(entry.workflow)}#${String(entry.job)}`,
         old: false,
       });
+      // the A38 policy parser refuses the whole manifest for a reason above 500 characters
+      expect({ job: `${String(entry.workflow)}#${String(entry.job)}`, withinLimit: reason.length <= 500 }).toEqual({
+        job: `${String(entry.workflow)}#${String(entry.job)}`,
+        withinLimit: true,
+      });
       if (String(entry.workflow).includes('/cancel-')) {
         // a closed pull request joins the group of its branch only when the gate could have dispatched for it; any
         // other one is keyed by its number
