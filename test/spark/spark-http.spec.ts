@@ -94,7 +94,7 @@ function request(baseUrl: string, method: string, path: string, body?: unknown, 
   });
 }
 
-describe('Spark routes while the spark family is off (every environment today)', () => {
+describe('Spark routes while the spark family is off', () => {
   let app: INestApplication;
   let baseUrl: string;
   const service = fakeService();

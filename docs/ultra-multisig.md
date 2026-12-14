@@ -6,11 +6,12 @@ The routes are in README.md, section "DFX Ultra". Like every endpoint, they read
 service ([architecture-rule.md](architecture-rule.md)). The sync service syncs the account's addresses and broadcasts
 its payments.
 
-The feature switch `ultra` (`walletFeatures` in `src/config/environments/`, `src/config/wallet-features.ts`) is on in
-`dev` and off in `stg`, `prd` and `loc` (`loc` follows Production; the tests switch it on themselves). While it is off, every Ultra route answers 403 `WalletFeatureDisabled`
+The feature switch `ultra` (`walletFeatures` in `src/config/environments/<env>.ts`, which alone says where it is on;
+`src/config/wallet-features.ts`); the tests set it themselves. While it is off, every Ultra route answers 403 `WalletFeatureDisabled`
 (WalletFeatureGuard, after the bitcoin family guard and before the session). The sync service keeps syncing Ultra
 descriptors stored while it was on (CONTRIBUTING.md, "Feature configuration", point 5). Switching it on is a configuration pull
-request of its own, on the order of a person (CONTRIBUTING.md, "Development and release workflow").
+request of its own, on the order of a person, that changes only the switch line of each environment it switches
+(CONTRIBUTING.md, "Switch changes").
 
 ## Bitcoin (built)
 

@@ -685,12 +685,12 @@ The binding development and release workflow of the DFX team rule set applies to
   that the release automation opened, and tests there that the feature is really off and has no unintended effect,
   together with regression tests of the existing functions. Then it reports to a person that the change is ready for
   Production. A failed test stops it: it goes on to no further stage and reports no successful release.
-- Switching an existing feature on or off is a pull request of its own that changes only the configuration files
-  needed for it, with the tests and documents that state the value (section "Configuration pull requests"): no code
-  change, bug fix, refactoring, or unrelated configuration change. An agent prepares and opens
+- Switching an existing feature on or off is a pull request of its own that changes only the line of that switch in
+  each environment file it switches (section "Switch changes"): no test, fixture, document, code change, bug fix,
+  refactoring, or unrelated configuration change. An agent prepares and opens
   it only after an explicit order of a person and never decides on its own to switch a feature on or off. To switch a
-  feature on, the agent changes the configuration of Staging and Production (and `loc.ts` while it follows
-  Production, point 7 of "Feature configuration"), merges into Develop (no new functional
+  feature on, the agent changes the switch line in `stg.ts` and `prd.ts` (and in `loc.ts` when the order names it),
+  merges into Develop (no new functional
   test there), merges from Develop into Staging, tests the feature and runs regression tests there, and reports to a
   person that it is ready for Production; after a failure it recommends no release. Switching a feature off also needs
   such a pull request and an explicit order of a person.
@@ -928,15 +928,11 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    ([docs/architecture-rule.md](docs/architecture-rule.md), the section "Where the logic lives" above, and REVIEW.md),
    which comes first; the lookups cannot be on before their sync exists. Recommendation: record them as explicit
    exceptions for Develop, or switch them on in `dev` by an isolated configuration pull request on a person's order
-   once the architecture rule allows it. `loc.ts` matches Production ("a local run shows what the app shows in
-   production"), so a new feature that is on only in `dev` is off in a local run and in the test suite.
-   Recommendation: a person decides whether `loc` follows Develop or Production. The wallet features follow this point
-   as it stands: each is on in `dev` and off in `stg`, `prd`, and `loc` until it is released (`assetList` and
-   `portfolioHistory` are released and on in all four), and a test that needs a feature switches it on itself
-   (`test/wallet-features.fixtures.ts`). Exception by the owner's decision of 2026-12-09: `lastPasskeyConfirmation`
-   is on in `loc` already, as Production will have it once M-05 is released, so the app's full-stack E2E tests the
-   409 `LastCredential` path against this service; it stays off in `stg` and `prd` until the app that sends
-   `confirmLast` is live.
+   once the architecture rule allows it. `loc.ts` is the configuration of local runs; its switches are set per switch
+   on a person's order (for example one the app's full-stack E2E needs against this service). No test depends on the
+   values of any file: a test that needs a switch in a position sets it itself (`test/wallet-features.fixtures.ts`,
+   `test/environment-switches.fixtures.ts`; section "Switch changes"). Which feature is on in which environment is
+   stated only in the files.
 
 A missing configuration does not pass:
 
@@ -948,6 +944,29 @@ A missing configuration does not pass:
   its sections, for a section that a file does not set, for a value that is not a boolean, and for a key or type that
   differs from `prd.ts`.
 
+### Switch changes
+
+Switching a feature on or off is a one-line change. This applies to every per-environment on/off value of this
+repository: `walletFamilies` and `walletFeatures` in `src/config/environments/<env>.ts`, and any comparable
+per-environment switch added later. `walletLookups` is no switch yet: it accepts only `false` until its sync exists
+(README.md, "Lookups"), so switching a lookup on is a code change of its own.
+
+- Switching a feature on or off in an environment is a change of exactly one line of code: the line of that switch for
+  that environment in its versioned configuration file (`src/config/environments/<env>.ts`).
+- Nothing else changes with it: no test, fixture, contract, snapshot or document.
+- Switching the same feature in several environments together is one such line per environment and nothing more.
+  Because `stg.ts` and `prd.ts` stay equal (point 7 of "Feature configuration"), switching a feature in Staging or
+  Production is the line in both files.
+- Tests check the mechanism of the switches (structure of the file, behaviour with a switch they set themselves),
+  never the shipped value of a real switch. Structural rules that hold whatever the values are stay tested: every key
+  in every file, boolean values, an unknown environment refused, and `stg.ts` equal to `prd.ts`. A test that needs a
+  switch in a position sets it itself (`test/wallet-features.fixtures.ts`, `test/wallet-families.fixtures.ts`,
+  `test/environment-switches.fixtures.ts`) or compares with the value the file has.
+- Documents, comments and examples name the switch and point to the configuration file; they do not state which
+  environment has it on or off. Describing what a switch does in each position is fine.
+- A pull request that needs more than these lines for a switch change shows a bug, which is fixed in a pull request
+  of its own.
+
 ### Emergency switch-off
 
 Switching a process or a feature off at runtime without a pull request, with an operational switch that can only
@@ -957,10 +976,9 @@ such runtime switch today: the switches change only with a pull request and a de
 
 ### Configuration pull requests
 
-The tests that pin the value of a switch (for example `test/wallet-families.spec.ts` and
-`test/wallet-lookups.spec.ts`) and the documents that state it (for example README.md, "Wallet families") are part of
-the configuration that a pull request switching a feature on or off changes; they belong in that pull request and are
-no unrelated change.
+A pull request that switches a feature on or off changes only the switch line of each environment it switches
+(section "Switch changes"). No test pins the value of a switch and no document states it, so nothing else needs to
+change; if something does, that is a bug, fixed in a pull request of its own.
 
 ### Open points
 

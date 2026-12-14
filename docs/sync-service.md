@@ -440,7 +440,7 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
 The portfolio job (`src/sync/portfolio/`) computes, per wallet account, the total value of its wallets and the history
 of it for the chart, so that `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history` answer stored rows only
 (README.md, "Portfolio"). It runs only while the feature `portfolioHistory` of the environment is on
-(`src/config/environments/<env>.ts`; on in `dev`, `stg`, `prd`, and `loc`); while it is off the module has no
+(`src/config/environments/<env>.ts`, which alone says where it is on); while it is off the module has no
 job, the tables stay as they are, and the routes answer 403. It reads only the database: the Bitcoin rows the chain
 sync keeps and the prices of the price jobs. `SYNC_PORTFOLIO_INTERVAL_SECONDS` (optional, 5 to 30, default 30) is
 the pause between two runs of the job `portfolio`; at most 30, because the routes answer an account `stale` after 2
@@ -742,7 +742,7 @@ warns once, and the route then answers `notSynced` for every linked account.
 ## DFX history
 
 The DFX history part (`src/sync/dfx/`, README.md "DFX history") runs only while the feature `dfxHistory` of the
-environment is on (`src/config/environments/<env>.ts`: on in `dev`, off in `stg`, `prd`, and `loc`). Then the job
+environment is on (`src/config/environments/<env>.ts`, which alone says where it is on). Then the job
 `history.match` always runs, and the job `dfx.links` when both variables below are set; without them the service warns
 and links stay unsynced, one without the other stops the start. The fiat balance job (section "Fiat balances" above)
 uses the same two variables with the same rules and runs while `fiatBalances` and `dfxHistory` are both on.

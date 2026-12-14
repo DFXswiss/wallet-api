@@ -47,3 +47,15 @@ Check every pull request for each of these points; each one that is not met is a
    There is no exception for Spark: it stays off by configuration until its traffic runs through wallet-api and the
    sync service; a change that switches it on before that is a defect.
 9. A document that contradicts the rule is corrected in the same pull request.
+
+## Switch changes
+
+Switching a feature on or off is a one-line change (CONTRIBUTING.md, "Switch changes"). Each of these is a defect:
+
+1. An activation or deactivation pull request that changes more than the switch line of each environment it switches
+   (in `src/config/environments/<env>.ts`).
+2. A test that pins the shipped value of a real switch: a test that fails when one switch line of an environment file
+   is flipped and nothing else changes. Structural tests that hold whatever the values are (every key in every file,
+   boolean values, an unknown environment refused, `stg.ts` equal to `prd.ts`) are no such pin.
+3. A document, comment or example that states which environment has a switch on or off instead of naming the switch
+   and pointing to its configuration file.
