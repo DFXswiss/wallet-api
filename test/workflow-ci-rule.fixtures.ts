@@ -16,7 +16,19 @@ export const FIRST_RUN_LANES = ['conformity-a', 'logic-a'];
 // The zero-defects field as A38 writes it in its compact JSON.
 export const ZERO_DEFECTS = '"defects":0';
 // The commit statuses the branch rules of staging and main require; release-pr-status.yml posts them.
-export const RELEASE_STATUS_NAMES = ['Release source branch', 'Release PR from the bot', 'Release gate (main)'];
+export const RELEASE_STATUS_NAMES = [
+  'Release source branch',
+  'Release PR from the bot',
+  // the release gate of main: the overall status and one per item
+  'release gate',
+  'release gate / light checks',
+  'release gate / Architecture',
+  'release gate / Sync tests',
+  'release gate / Spark tests',
+  'release gate / Full-stack E2E',
+  'release gate / release review',
+  'release gate / Cloudflare security review',
+];
 
 // The platform's GitHub App (its login as GitHub shows it; the App `dfx-agent` of DFXswiss/agent): it posts the Review 1
 // of the pull requests it opens, is no collaborator, and its association (NONE, or CONTRIBUTOR once one of its commits is on the default branch) is no
@@ -202,20 +214,22 @@ export const RELEASE_GATE_PR_IF =
   "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && " +
   "github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main')";
 /**
- * release-gate-main.yml: the verdict run, its sweep, a manual start on the default branch, a completed run on staging
- * that was not cancelled or skipped, or a comment of a user on a pull request that holds a release record or held one
- * before an edit (so an edit that removes a record re-judges). Everything else has nothing to do.
+ * release-gate-main.yml, job `judge` (the shared runs that post the statuses): its sweep, a manual start on the default
+ * branch, a completed run on staging that was not skipped (also a cancelled one, which now fails its item), or a
+ * comment of a user on a pull request that holds a release record or held one before an edit (so an edit that removes a
+ * record re-judges).
  */
-export const RELEASE_GATE_JOB_IF =
-  `${RELEASE_GATE_PR_IF} || ` +
+export const RELEASE_GATE_JUDGE_IF =
   "github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && " +
   "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || " +
-  "(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'cancelled' && " +
+  "(github.event_name == 'workflow_run' && " +
   "github.event.workflow_run.conclusion != 'skipped' && github.event.workflow_run.head_branch == 'staging') || " +
   "(github.event_name == 'issue_comment' && github.event.issue.pull_request && " +
   "github.event.comment.user.type == 'User' && " +
   `(contains(github.event.comment.body, '${RELEASE_RECORD_TAG}') || ` +
   `contains(github.event.changes.body.from, '${RELEASE_RECORD_TAG}')))`;
+/** release-gate-main.yml: either job runs (the verdict run or a shared run); everything else has nothing to do. */
+export const RELEASE_GATE_JOB_IF = `${RELEASE_GATE_PR_IF} || ${RELEASE_GATE_JUDGE_IF}`;
 export const RELEASE_GATE_GROUP =
   `\${{ !(${RELEASE_GATE_JOB_IF}) && format('release-gate-main-idle-{0}', github.run_id) || ` +
   "github.event_name == 'pull_request' && format('release-gate-main-pr-{0}', github.event.pull_request.number) || " +

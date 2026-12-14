@@ -32,7 +32,8 @@ import {
   LIGHT_JOB_PINS,
   rawConditionAllowed,
   RELEASE_GATE_GROUP,
-  RELEASE_GATE_JOB_IF,
+  RELEASE_GATE_JUDGE_IF,
+  RELEASE_GATE_PR_IF,
   RELEASE_PR_IF,
   RELEASE_STATUS_NAMES,
   REPO,
@@ -67,7 +68,7 @@ export const CONTROL: Record<string, string[]> = {
   'release-source-branch.yml': ['signal'],
   'release-pr-author.yml': ['signal'],
   'release-pr-status.yml': ['status'],
-  'release-gate-main.yml': ['gate'],
+  'release-gate-main.yml': ['judge', 'verdict'],
   'a38-guard.yml': ['guard'],
   'ensure-branches.yml': ['ensure'],
   'auto-release-pr.yaml': ['create-release-pr'],
@@ -173,7 +174,7 @@ export const PR_JOB_IF: Record<string, Record<string, string>> = {
   'ci-after-review-1.yml': { gate: GATE_JOB_IF },
   'a38-guard.yml': { guard: GUARD_JOB_IF },
   'release-pr-status.yml': { status: STATUS_JOB_IF },
-  'release-gate-main.yml': { gate: RELEASE_GATE_JOB_IF },
+  'release-gate-main.yml': { judge: RELEASE_GATE_JUDGE_IF, verdict: RELEASE_GATE_PR_IF },
 };
 // The one line of the gate that starts a workflow, and the workflows it may start: the light ones only, always with the
 // inputs pr and head (a light workflow at the head that declares no such inputs is skipped, never dispatched).
@@ -1426,9 +1427,10 @@ describe('CI start rule', () => {
       ['release-source-branch.yml', 'signal'],
       ['release-pr-author.yml', 'signal'],
       ['release-pr-status.yml', 'status'],
-      ['release-gate-main.yml', 'gate'],
+      ['release-gate-main.yml', 'judge'],
+      ['release-gate-main.yml', 'verdict'],
     ]) {
-      for (const name of [...RELEASE_STATUS_NAMES, 'release source branch', 'RELEASE GATE (MAIN)']) {
+      for (const name of [...RELEASE_STATUS_NAMES, 'release source branch', 'RELEASE GATE', 'Release Gate / Sync Tests']) {
         const workflow = readWorkflow(file);
         (workflow.jobs as Record<string, Mapping>)[id].name = name;
         expect(startRuleProblems(file, workflow)).toEqual([`l) job ${id} carries the required status name ${name}`]);

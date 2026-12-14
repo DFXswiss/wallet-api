@@ -159,9 +159,9 @@ The time limits keep every run of a pull request or a push, waiting included, un
 - `release-pr-status.yml`: 3 minutes. Its runs share one concurrency group, so a run waits at most 3 minutes for the one
   before it and ends within 6 minutes; signal and status end within 7 minutes after GitHub starts the signal run. Its
   sweep every 10 minutes is no pull request or push run and has the same 3-minute limit.
-- `release-gate-main.yml`: 3 minutes, with one shared concurrency group like `release-pr-status.yml`, so a run ends
-  within 6 minutes; a start with nothing to do gets a group of its own and a skipped job. Its sweep every 10 minutes is
-  no pull request or push run.
+- `release-gate-main.yml`: 3 minutes per job, with one shared concurrency group like `release-pr-status.yml`, so a run
+  ends within 6 minutes; a start with nothing to do gets a group of its own and skipped jobs. Its sweep every 10
+  minutes is no pull request or push run.
 - `a38-guard.yml`: 4 minutes for a Review or local CI report comment, a finished dispatched light run, or an event of
   a release pull request (every other comment or completion skips its job, section "CI start rule"); the runs of one
   pull request share one concurrency group, so a run that waits for the run of the same pull request before it still
@@ -270,7 +270,8 @@ request is merged:
    `wallet-api-ci.yml`.
 4. Close the old release pull request `develop` -> `main`; it fails "Release source branch" and is replaced by
    `develop` -> `staging`.
-5. Branch rule of `main`: also require the status "Release gate (main)" (section "Test and review protocol").
+5. Branch rule of `main`: also require the status "release gate" (section "Test and review protocol"); the item
+   statuses `release gate / <item>` are information and need not be required.
 
 Reviews follow [REVIEW.md](REVIEW.md).
 
@@ -298,8 +299,8 @@ This repository's row of its table:
 - Heavy suites, started by hand only, mandatory before every merge into `main`: `Wallet API heavy suites`
   (`wallet-api-heavy.yml`: Architecture, Sync tests, Spark tests), and the `Full-stack E2E` of DFXswiss/app run with
   this repository at the head of the release pull request.
-- Stage 3 enforced by: the required status `Release gate (main)` (below), once an admin requires it on `main`; until
-  then the person who merges checks the same conditions on the head.
+- Stage 3 enforced by: the required status `release gate` (below), once an admin requires it on `main`; until then
+  the person who merges checks the same conditions on the head.
 
 Stage 1, feature pull request into `develop`: after the Review 1 comment of the head the gate dispatches `Wallet API CI`,
 whose job Test runs `npm test`, every `*.spec.ts` file of the repository. There is no selection of touched tests, so no
@@ -326,32 +327,53 @@ Stage 3, release pull request `staging` -> `main`: before every merge, on exactl
 
 A new head needs all of it again (the security review only for the added commits).
 
-`.github/workflows/release-gate-main.yml` ("Release gate (main)") checks this and posts the commit status
-`Release gate (main)` on the head of every open pull request into `main`: `success` only when every condition holds
-for that head SHA, `failure` otherwise, also when a read fails. The judgement is `scripts/release-gate-main.sh`:
+`.github/workflows/release-gate-main.yml` (workflow "release gate") checks this and posts on the head of every open
+pull request into `main` one commit status per item and the overall status `release gate`. No check, status, job or
+workflow name of the gate contains the protocol's name. The items and their contexts:
 
-- 1 and 2: the newest run of the workflow at the head SHA completed with `success`, and each required job of it (by
-  name) succeeded. No run is left out, whatever its state. GitHub lists only the latest attempt of a run, so a re-run
-  hides the conclusion before it: a newer run that is queued or in progress, also a re-run of a failed run, fails the
-  condition until it completes ("is still running"), and a newest run that ended cancelled or skipped fails it too, in
-  any attempt (the jobs of a run run independently, so one may have failed before the cancel). Neither re-running nor
-  cancelling a failed run lets an older success count; a run cancelled by the concurrency group always has a newer
-  run that decides. A new run started by hand lifts it. Only runs of this repository (`head_repository`) count, for the light
+| Context                                     | Item                                          |
+| ------------------------------------------- | --------------------------------------------- |
+| `release gate / light checks`               | 1: `Wallet API CI`                            |
+| `release gate / Architecture`               | 2: heavy job Architecture                     |
+| `release gate / Sync tests`                 | 2: heavy job Sync tests                       |
+| `release gate / Spark tests`                | 2: heavy job Spark tests                      |
+| `release gate / Full-stack E2E`             | 3: the app's run of the release stack         |
+| `release gate / release review`             | 4: the release-review record                  |
+| `release gate / Cloudflare security review` | 5: the cloudflare-security-review record      |
+
+Each item is `pending` while it is not started ("not started - start by hand: gh workflow run <file> --ref staging"),
+still runs ("running (attempt N)") or has no record yet; `success` when its run and job succeeded or its record passes;
+`failure` when its newest run ended `failure`, `cancelled`, `timed_out`, `skipped` or with a job that did not succeed
+("failed: <conclusion>; start a new run by hand"), when a record fails or is blocked, or when a read fails. The target
+URL of a workflow item is the run that decides it. `release gate` is `success` only when every item is `success`,
+`failure` when any item is `failure`, and `pending` otherwise. Nothing that is only not started or still running is a
+failure. The judgement is `scripts/release-gate-main.sh`:
+
+- 1 and 2: the newest run of the workflow at the head SHA decides. No run is left out, whatever its state. GitHub
+  lists only the latest attempt of a run, so a re-run hides the conclusion before it: a newer run that is queued or in
+  progress, also a re-run of a failed run, keeps the item `pending` until it completes, and a newest run that ended
+  cancelled or skipped is a `failure`, in any attempt (the jobs of a run run independently, so one may have failed
+  before the cancel). Neither re-running nor cancelling a failed run lets an older success count; a run cancelled by
+  the concurrency group always has a newer run that decides. A new run started by hand lifts it. A heavy item needs
+  the run's `success` and its own job's `success`; the light item needs all four jobs. Only runs of this repository
+  (`head_repository`) count, for the light
   checks only `push` (the push to `staging`) and `workflow_dispatch` runs, for the heavy suites only runs started by
   hand (`workflow_dispatch`). A `pull_request` run at the same head SHA runs the workflow file of its merge commit (the
   base's) and never counts, also when it is newer and green. A run of the heavy jobs inside another workflow
   (`workflow_call`) does not count: its runs and its concurrency group belong to the calling workflow, so the gate
   could not tell it from a partial run.
-- 3: the app's run, read through the API: a successful run of `.github/workflows/full-stack-e2e.yml` in DFXswiss/app,
+- 3: the app's runs, read through the API: the runs of `.github/workflows/full-stack-e2e.yml` in DFXswiss/app,
   started by hand (`workflow_dispatch`) on `develop`, `staging` or `main` of that repository, created after the head
   commit was made, whose commit is on the branch the run names (a run started with `--ref refs/tags/staging` reports
   the tag's name as its branch, and a tag can point at a commit with a trivial `full-stack-e2e.yml`; the gate compares
   `<run commit>...refs/heads/<branch>` of DFXswiss/app and accepts only the status `identical` or `ahead`, any error
-  or other status does not count), whose job "Resolve heads" succeeded and tested the release stack: it logged
+  or other status does not count), newest first. A run is of this release when its job "Resolve heads" logged
   `Branch staging: app <sha>, API <sha>, wallet-api <head SHA>, front-api <sha>`, and the step's inputs in that log are
   `BRANCH: staging`, no override of app, API (`BACKEND`) and front-api (each ran the head of its `staging`), and
-  `WALLET_API` empty or exactly the head SHA. Anything else does not count. The gate reads that job log; a run whose
-  jobs or log it cannot read does not count, so an unreadable log fails the status. No record is needed for it.
+  `WALLET_API` empty or exactly the head SHA. The newest run of this release decides: `success` when it and its job
+  "Resolve heads" succeeded, `pending` while it runs, `failure` otherwise. A run that still runs and has not logged its
+  stack yet keeps the item `pending` (it may be this release's); a completed run of another stack, or whose jobs or log
+  the gate cannot read, does not count. No record is needed for it.
 - 4 and 5: a release record in a comment on the pull request. One line per record:
 
   ```text
@@ -383,30 +405,33 @@ for that head SHA, `failure` otherwise, also when a read fails. The judgement is
   never overrides it. The records of a tainted comment never count, and the comments of anyone not listed count for
   nothing, so a stranger cannot block a release. A permission lookup of a recorder that fails otherwise than with
   exactly HTTP 404 (gh's `(HTTP 404)`, never a 404 elsewhere in an error) decides nothing: that kind fails, and no
-  older record counts in its place. The release review and the security review put their record into their own
-  comment.
+  older record counts in its place. No record of a kind yet is `pending`; a `fail`, a block, a failed lookup or a
+  recorder list that lets no record count is a `failure`. The release review and the security review put their record
+  into their own comment.
 
   Residuals: a token that may write issues (for example a workflow's `GITHUB_TOKEN` with `issues: write`, or a person
   with triage, maintain or admin) can delete a recorder's `fail` comment; the deletion leaves no trace in the comments,
   so any `pass` counts again. Deleted comments are visible only in the audit log. An account with write access can
   likewise delete a failed workflow run (of the light checks or a heavy suite), so an older successful run of the same
-  head counts again (re-running or cancelling the failed run does not: while it runs, or after it was cancelled, the
-  condition fails). The gate judges again on the completion of a run on `staging` (not on a cancelled one) and every
-  10 minutes, so between a re-run's start or a cancel and the next judgement an older `success` status can still
-  stand. An edit within the same second as the comment's creation is invisible (`updated_at` equals
+  head counts again (re-running or cancelling the failed run does not: while it runs the item is `pending`, after a
+  cancel it is a `failure`). The gate judges again on the completion of a run on `staging` (also a cancelled one) and
+  every 10 minutes, so between a re-run's start and the next judgement an older `success` status can still stand. An edit within the same second as the comment's creation is invisible (`updated_at` equals
   `created_at`).
 
-The gate starts nothing: no heavy suite, no light check, no re-run. It runs on the release pull request's own
-`pull_request` events into `main` (the verdict run, below; its checkout is the default branch too, never the pull
-request), and from the default branch on the completion
-of a run on `staging` (a heavy suite, the light checks, the signal "Release source branch"), on a comment of a user that
-holds the tag `A38-RELEASE-RECORD:v1` or held it before an edit (so editing a record out re-judges), every 10 minutes
-and by hand on the default branch (a manual start on
-another ref is skipped); its job is skipped for every other event and takes no runner. The runs of the shared group
-judge every pull request into `main` from the current state and post the status, so the next shared run withdraws a
-success after a failed run, an edited or deleted record or a new head; the 10-minute sweep catches what no event
-reports (for example a heavy run started on another branch at the same commit). The verdict run judges as well but
-posts no status: it only fails its own job when stage 3 does not hold. All judging runs but the verdict run share one concurrency group (each run judges
+The gate starts nothing: no heavy suite, no light check, no re-run. Its job `verdict` runs on the release pull
+request's own `pull_request` events into `main` (the verdict run, below; its checkout is the default branch too, never
+the pull request), and its job `judge` from the default branch on the completion of a run on `staging` that was not
+skipped (a heavy suite, the light checks, the signal "Release source branch"; also a cancelled run), on a comment of a
+user that holds the tag `A38-RELEASE-RECORD:v1` or held it before an edit (so editing a record out re-judges), every
+10 minutes and by hand on the default branch (a manual start on another ref is skipped); both jobs are skipped for
+every other event and take no runner. The runs of the shared group (`judge`, which alone may post statuses) judge
+every pull request into `main` from the current state and post the statuses, so the next shared run withdraws a
+success after a failed or cancelled run, an edited or deleted record or a new head; the 10-minute sweep catches what
+no event reports (for example a heavy run started on another branch at the same commit). The verdict run judges as
+well but posts no status: its job succeeds only when `release gate` holds for its head, fails on a `failure`, and
+while the gate is `pending` cancels its own run (the only Actions write of the gate, `actions: write` in that job
+only), so the required check shows `cancelled`, never success; if the cancel fails or does not take effect, the job
+fails. All judging runs but the verdict run share one concurrency group (each run judges
 every pull request into `main`, so they post in order); a run in progress is never cancelled and the newest waiting run
 decides. The verdict run has a group per pull request, so a sweep never replaces it while it waits. A status
 description is at most 140 printable ASCII characters and is compared with the status already posted exactly as it was
@@ -417,36 +442,38 @@ statuses, it reads through the API, checks out only the default branch and runs 
 Limits:
 
 - The app's run: the gate reads the log of "Resolve heads" of DFXswiss/app with the token of this repository's GitHub
-  Actions. If GitHub refuses that token the log of another repository, no run counts and the status stays `failure`
-  (fail closed); a token that may read the app's Actions logs is then the fix. The log line is written by the app's
-  workflow, so a change of that line in the app (its text or order) also leaves the status `failure` until the gate
+  Actions. If GitHub refuses that token the log of another repository, no run counts and the item stays `pending`
+  (never success); a token that may read the app's Actions logs is then the fix. The log line is written by the app's
+  workflow, so a change of that line in the app (its text or order) also leaves the item `pending` until the gate
   follows it.
 - Forged statuses and the verdict run: any account that can push a branch of this repository can add a workflow that
-  posts a status `Release gate (main)` with the source GitHub Actions, the same source as the gate's; requiring the
+  posts a status `release gate` with the source GitHub Actions, the same source as the gate's; requiring the
   status with the expected source "GitHub Actions" does not tell them apart. So the verdict lives in a job, not only in
   the status: on the release pull request's own `pull_request` events into `main` (opened, synchronize, reopened; head
-  `staging` of this repository, any author) the gate's job fails unless stage 3 holds for the head, and unless the head
-  it judged for that pull request is the event's head (`github.event.pull_request.head.sha`). Release pull
+  `staging` of this repository, any author) the job `verdict` succeeds only when `release gate` holds for the head and
+  the head it judged for that pull request is the event's head (`github.event.pull_request.head.sha`); it fails on a
+  `failure` or a mismatch and cancels its run while the gate is `pending`. Release pull
   requests are exempt from the Review 1 hold (section "CI start rule", point 5), so this run is allowed before any
   review; no other pull request gets it. The ruleset "Require workflows to pass" of `main`, pinned to
   `.github/workflows/release-gate-main.yml` of the default branch, is a required admin setting: GitHub then runs that
   file, from the default branch, as a required workflow of the release pull request, and a workflow added on a branch
   cannot stand in for it. What remains:
   - The verdict is taken when the event arrives. Stage 3 is normally not complete when the release pull request opens
-    or gets a new head (the heavy suites, the E2E and the records come later), so that run fails. Once the status
-    `Release gate (main)` turns `success`, the person who merges re-runs the failed verdict job (Re-run jobs on the
-    pull request); the gate itself never re-runs anything. A re-run judges the same head anew.
+    or gets a new head (the heavy suites, the E2E and the records come later), so that run is `pending` and cancels
+    itself (check `cancelled`, which blocks the merge like a failure). Once the status `release gate` turns
+    `success`, the person who merges re-runs the verdict run (Re-run jobs on the pull request); the gate itself never
+    re-runs anything. A re-run judges the same head anew.
   - There may be no verdict run at all. The release pull request is opened by `auto-release-pr.yaml` with
     `GITHUB_TOKEN`, and GitHub starts no workflow for an event that `GITHUB_TOKEN` caused, also not for a push made with
     it: the first head of a release pull request, and every head the bot pushed, has no `pull_request` run of the
     required gate workflow and nothing to re-run. A person then first creates an event on the current head: close the
     pull request and reopen it (event `reopened`), or bring a new head to `staging` themselves (event `synchronize`).
     Only `opened`, `synchronize` and `reopened` start the gate and a ruleset-required workflow. Once the heavy suites,
-    the E2E and the records are in and the status `Release gate (main)` is `success`, the person re-runs that run, or
+    the E2E and the records are in and the status `release gate` is `success`, the person re-runs that run, or
     closes and reopens the pull request once more.
   - Inside a run, the job never ends green without a verdict: the release pull request `staging` -> `main` that was
     closed after the event, or whose head moved after the event, fails the job. But for every other pull request into
-    `main` (another head branch, a fork) the gate's job is skipped by its job condition, and a skipped required workflow
+    `main` (another head branch, a fork) both jobs of the gate are skipped by their conditions, and a skipped required workflow
     counts as passed. The existing source-branch workflow does not close this: `release-source-branch.yml` also runs
     its job only for the release pull requests (job-level `if`) and fails only for a case variant of a release branch,
     so it is skipped there as well and cannot be pinned as a second required workflow. Such a pull request is held only
@@ -459,8 +486,8 @@ Limits:
     workflow path, that run satisfies the release pull request's requirement and bypasses the verdict job. The same
     owner decision would close this as well.
   - The required run is a snapshot. After the verdict run passed, a later `fail` or blocked record, a failed re-run of a
-    heavy suite, or a deleted record changes only the status `Release gate (main)` (which can be forged), not the green
-    required run. The person who merges checks the status `Release gate (main)` at the moment of the merge, or closes
+    heavy suite, or a deleted record changes only the status `release gate` (which can be forged), not the green
+    required run. The person who merges checks the status `release gate` at the moment of the merge, or closes
     and reopens the pull request after any later record or run, so the required run judges again.
   - The verdict run posts no status: it runs in its own concurrency group per pull request and could otherwise finish
     after a run of the shared group and post an older `success` over a newer `failure`. Only the runs of the shared
@@ -470,7 +497,13 @@ Limits:
   - Where the ruleset is unavailable, the gate does not hold against a forged status: only the status and the person
     who merges stand between a forged success and the merge.
   - Before the gate's first status on a new head the required status is missing, which blocks the merge as well.
-- Until an admin requires `Release gate (main)` on `main`, the status is information only.
+- Until an admin requires `release gate` on `main`, the status is information only. The former status
+  `Release gate (main)` is no longer posted; an admin replaces it by `release gate` in the branch rule of `main` in the
+  same step, so the rule never requires a status nobody posts (that would block every merge into `main`, never open
+  one).
+- The workflow `a38-pr-event.yml` (name `a38 pr event`, listened to by `a38-guard.yml` and `release-pr-status.yml`)
+  still runs on the release pull requests under that name; renaming it touches the guard's listener and is not part of
+  the gate.
 
 Where two rules meet (each read so that both hold):
 
