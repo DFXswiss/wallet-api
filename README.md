@@ -2215,9 +2215,9 @@ The settings of a wallet account, today its display currency, are stored here, n
 `wallet_account_setting` (migration `1799170000000-WalletSettingsNames`), one row per account, written on the first
 change and deleted with its account.
 
-The routes belong to the feature `walletSettings` (section "Features": `true` in `dev`, `false` in `stg`, `prd`, and
-`loc`). While it is off, both answer 403 `WalletFeatureDisabled` before the session check and any other work. While it
-is on, the checks run in this order: session (401), JSON types (400 `BadRequest`), the budget of the account (60
+The routes belong to the feature `walletSettings` (section "Features"; its switch is in
+`src/config/environments/<env>.ts`). While it is off, both answer 403 `WalletFeatureDisabled` before the session check
+and any other work. While it is on, the checks run in this order: session (401), JSON types (400 `BadRequest`), the budget of the account (60
 changes and 600 reads per hour and instance; 429 `WalletSettingsRateLimited` with `Retry-After`), then the service,
 which reads and writes only the database of this service. The answers carry `Cache-Control: no-store`.
 
