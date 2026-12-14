@@ -3,7 +3,16 @@
   "classes": {
     "tests": {
       "paths": ["test/**", "scripts/**/*.test.sh"],
-      "except": ["**/*.config.*", "**/tsconfig*.json", "test/architecture/**"]
+      "except": [
+        "**/*.config.*",
+        "**/tsconfig*.json",
+        "test/architecture/**",
+        "test/workflow-*",
+        "**/workflow-*.spec.ts",
+        "**/release-workflows.spec.ts",
+        "**/workflow-ci-rule.fixtures.ts",
+        "test/esplora-allowlist.spec.ts"
+      ]
     }
   }
 }
