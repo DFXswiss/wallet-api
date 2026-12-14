@@ -229,7 +229,7 @@ field or value of a route that stays on refuses it while off as named below, wit
   sync jobs (section "DFX history").
 - `fiatBalances`: `GET /v1/wallet/fiat` and the fiat balance job `dfx.fiat-balances` (section "Fiat balances"; it runs
   only while `dfxHistory` is on as well), and, with `dfxHistory` and `portfolioHistory`, the fiat balances as assets of
-  the portfolio with the fiat rate job `dfx.fiat-rates` (section "Portfolio"). Switching it on in Staging or Production
+  the portfolio with the fiat rate job `dfx.fiat-rates` (section "Portfolio"). Switching it on in Staging and Production
   needs the regulatory and contractual check of customer fiat balances first.
   It also decides whether the merged history, its receipts, and its CoinTracking export contain the movements of the
   fiat balances (section "DFX history"; only while `dfxHistory` is on as well).
@@ -246,7 +246,7 @@ field or value of a route that stays on refuses it while off as named below, wit
   (the revocation notes of the passkey routes, measure M-05). It has no route of its own; while it is off, the last
   passkey is revoked as any other. The app's full-stack E2E (DFXswiss/app,
   `e2e-stack/specs/passkey-wallet-block.spec.ts`) tests the refusal against a local run of this service, so it needs
-  the switch on in `loc.ts`. Switching it on in Staging or Production waits for the app that sends `confirmLast`.
+  the switch on in `loc.ts`. Switching it on in Staging and Production waits for the app that sends `confirmLast`.
 - `passwordWallet`: the wallet seed of a passkey without PRF under a personal password (section "Password wallet"):
   `GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password/begin` and `POST /v1/wallet/seed/password`, the
   field `seedProtection` of `POST /v1/wallet/register/finish` (while off, a request that carries it answers 403
@@ -1905,7 +1905,7 @@ Buy and sell stay with the passkey wallet.
 
 The EUR and CHF balances of the DFX account a wallet linked, behind the feature switch `fiatBalances` of
 `walletFeatures` (`src/config/environments/<env>.ts`, which alone says where it is on; `GET /v1/wallet/config` answers
-it under `features`). The tests of the feature set the switch themselves. Switching it on in Staging or Production
+it under `features`). The tests of the feature set the switch themselves. Switching it on in Staging and Production
 needs the regulatory and contractual check of customer fiat balances first.
 
 While it is off, `GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` before the session check (as every

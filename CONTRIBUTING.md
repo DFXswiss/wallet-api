@@ -677,8 +677,8 @@ The binding development and release workflow of the DFX team rule set applies to
 
 - Development, deployment, and switching a feature on are separate steps.
 - A new feature is defined explicitly in the versioned configuration files named below: on for Develop, off for Staging
-  and Production. A missing configuration is not allowed. Staging and Production have the same feature configuration;
-  they differ only for a while during a release a person ordered explicitly, to test the coming change on Staging.
+  and Production. A missing configuration is not allowed. Staging and Production always have the same feature
+  configuration; a difference is a bug, with no exception (section "Staging equals Production").
 - A feature can be merged and deployed safely while it is off, in the frontend, the backend, the API, and background
   processes; existing behaviour does not change by accident.
 - An AI agent, on its own and within its existing permissions, develops and tests locally, merges its feature pull
@@ -694,7 +694,7 @@ The binding development and release workflow of the DFX team rule set applies to
   merges into Develop (no new functional
   test there), merges from Develop into Staging, tests the feature and runs regression tests there, and reports to a
   person that it is ready for Production; after a failure it recommends no release. Switching a feature off also needs
-  such a pull request and an explicit order of a person.
+  such a pull request and an explicit order of a person, and it too changes the line in `stg.ts` and `prd.ts` together.
 - Only the owner merges into `main`, the branch of Production. Production is rolled out only after two valid approvals
   from whitelisted keys (section "Production rollout").
 
@@ -917,14 +917,13 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    No route serves the wallet list while it is off, so a device without its own copy cannot read a private-key
    wallet's ciphertext and slots then, and a password change that must name such a wallet's passphrase slot answers 409
    `PassphraseSlotsMismatch` until the feature is on again. Recommendation: keep it so; switching a feature off must not
-   hide or strand coins that a user holds in such a wallet on the server, and a feature that was on only on Staging
-   leaves no such wallet on Production; switch `walletManagement` off on an environment only together with
-   `passwordWallet`, or after its private-key wallets are gone.
+   hide or strand coins that a user holds in such a wallet on the server; switch `walletManagement` off only together
+   with `passwordWallet`, or after its private-key wallets are gone.
 6. Runtime overrides may only switch further off, never on. Met for the switches of the files: there is no runtime
    override; they are read once at boot and do not change while the process runs. The Bitcoin sync of point 5 is the
    exception: a deployment variable starts it whatever the `bitcoin` switch says.
-7. A new feature is on in `dev` and off in `stg` and `prd`; `stg` equals `prd` (without `loc`), and a test checks it.
-   The test is in `test/environment-configs.spec.ts`. Deviation: the families `spark` and `evm` may stay off in `dev`
+7. A new feature is on in `dev` and off in `stg` and `prd`; `stg` equals `prd` in every switch (without `loc`), always,
+   and a test checks it (section "Staging equals Production"). Deviation: the families `spark` and `evm` may stay off in `dev`
    against this point, by the owner decision of 2026-11-27, and for Spark by the architecture rule
    ([docs/architecture-rule.md](docs/architecture-rule.md), the section "Where the logic lives" above, and REVIEW.md),
    which comes first; the lookups cannot be on before their sync exists. Where they are on is stated only in
@@ -942,8 +941,39 @@ A missing configuration does not pass:
 - a missing, unknown, or non-boolean switch of `walletFamilies` or `walletFeatures`, and a missing or unknown switch of
   `walletLookups` or one that is not `false`, stops boot;
 - `test/environment-configs.spec.ts` (part of `npm test`) fails for an optional key of `EnvironmentConfig` or of one of
-  its sections, for a section that a file does not set, for a value that is not a boolean, and for a key or type that
-  differs from `prd.ts`.
+  its sections, for a section that a file does not set, for a value that is not a boolean, for a key or type that
+  differs from `prd.ts`, and for a value of `stg.ts` that differs from `prd.ts`.
+
+### Staging equals Production
+
+The owner's decision of 2026-12-14, verbatim: "die Feature Schalter müssen zwischen PRD und STG immer identsich sein,
+wenn es nicht identisch ist, ist es ein bug! bitte sicherstellen dass das als Regel definiert und korrekt umgesetzt
+ist" (the feature switches of PRD and STG must always be identical; a difference is a bug).
+
+- Every switch of `stg.ts` has the value it has in `prd.ts`, in every section, `walletFamilies`, `walletLookups` and
+  `walletFeatures`, and in every section or switch added later. A difference between the two files is a bug. There is
+  no exception: no allowlist, no skip of the test, no second file, no override that switches a feature on, and no
+  environment variable that switches a feature on Staging outside these files. The Bitcoin sync that
+  `SYNC_BITCOIN_BLOCKCHAINS` starts whatever the `bitcoin` switch says is an existing deviation named in points 5 and 6
+  of "Feature configuration", not an exception to this rule. The emergency switch-off stays as section "Emergency
+  switch-off" says; its follow-up configuration pull request changes `stg.ts` and `prd.ts` together.
+- Interpretation (by the session that wrote this rule, for the owner to correct): the rule applies to the versioned
+  files at every commit of every branch. An activation or deactivation pull request therefore changes the line of the
+  switch in `stg.ts` and `prd.ts` together (section "Switch changes"), and the only difference left is one in time:
+  for the versioned files between the deployment of `staging` and the owner's merge into `main`, for the running
+  Production until its rollout (section "Production rollout"), and for an emergency switch-off until its follow-up
+  configuration pull request (section "Emergency switch-off"). That is how a change is tested on Staging before
+  Production. A difference between `stg.ts` and `prd.ts` themselves is a bug and is fixed in a pull request of its own:
+  because Production is live, the fix normally sets the Staging value to the Production value; where that would switch
+  a feature on or off that no person ordered, or where the Production value is the mistaken one, a person decides which
+  value is right (an agent never decides on its own to switch a feature on or off).
+- Properties of an environment that are no feature switches, such as its URLs, networks, database and the test
+  networks named above, stay outside these files and may differ.
+- `test/environment-configs.spec.ts`, test "sets every switch of stg to the value it has in prd" (part of `npm test`,
+  so of the light check Test of `.github/workflows/wallet-api-ci.yml`), compares the whole exported objects
+  `StgEnvironment` and `PrdEnvironment`: the union of the keys at every level and every value. It fails for every
+  switch that differs or that only one file has, and names each one with both values, for example
+  `walletFeatures.ultra: stg=true, prd=false`. It needs no change when a switch or a section is added.
 
 ### Switch changes
 
@@ -956,8 +986,8 @@ per-environment switch added later. `walletLookups` is no switch yet: it accepts
   that environment in its versioned configuration file (`src/config/environments/<env>.ts`).
 - Nothing else changes with it: no test, fixture, contract, snapshot or document.
 - Switching the same feature in several environments together is one such line per environment and nothing more.
-  Because `stg.ts` and `prd.ts` stay equal (point 7 of "Feature configuration"), switching a feature in Staging or
-  Production is the line in both files.
+  Because `stg.ts` and `prd.ts` are always equal (section "Staging equals Production"), switching a feature in Staging
+  and Production is always the line in both files, in the same pull request.
 - Tests check the mechanism of the switches (structure of the file, behaviour with a switch they set themselves),
   never the shipped value of a real switch. Structural rules that hold whatever the values are stay tested: every key
   in every file, boolean values, an unknown environment refused, and `stg.ts` equal to `prd.ts`. A test that needs a
