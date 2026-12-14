@@ -5,8 +5,8 @@ It answers the open questions of the approved Spark design with evidence from th
 measurements. Nothing here changes code; the build steps follow in their own pull requests, after step 1 (sync service
 skeleton) of the migration plan.
 
-Spark stays switched off in every environment (`families.spark: false` in wallet-api, `enabled` off by default in
-`@dfx.swiss/wallet`) until the owner switches it on.
+Spark is switched on only on the owner's order: in wallet-api by the switch `spark` of `walletFamilies` in
+`src/config/environments/<env>.ts`, in `@dfx.swiss/wallet` by `enabled`, off by default there.
 
 ## 1. The approved design
 

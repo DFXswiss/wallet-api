@@ -1,4 +1,6 @@
+import { WALLET_ENVIRONMENTS } from '../../../src/config/environment';
 import { readDfxFiatSyncConfig } from '../../../src/sync/dfx/dfx-fiat-config';
+import { withSwitches } from '../../environment-switches.fixtures';
 import { testKeys } from './fixtures';
 
 const on = () => true;
@@ -10,10 +12,22 @@ describe('fiat balance sync configuration', () => {
     expect(readDfxFiatSyncConfig({ SYNC_DFX_API_URL: 'nonsense' }, 'prd', off)).toEqual({ enabled: false });
   });
 
-  it('follows the switches fiatBalances and dfxHistory of the environment file by default', () => {
-    expect(readDfxFiatSyncConfig({}, 'prd')).toEqual({ enabled: false });
-    expect(readDfxFiatSyncConfig({}, 'dev')).toEqual({ enabled: true, configured: false });
-  });
+  // The test sets the switches itself (CONTRIBUTING.md, "Switch changes").
+  it.each([
+    [true, true, { enabled: true, configured: false }],
+    [true, false, { enabled: false }],
+    [false, true, { enabled: false }],
+    [false, false, { enabled: false }],
+  ])(
+    'follows the switches of the environment file by default: fiatBalances %s, dfxHistory %s',
+    (fiatBalances, dfxHistory, expected) => {
+      for (const environment of WALLET_ENVIRONMENTS) {
+        withSwitches(environment, { walletFeatures: { fiatBalances, dfxHistory } }, () => {
+          expect(readDfxFiatSyncConfig({}, environment)).toEqual(expected);
+        });
+      }
+    },
+  );
 
   it('is on but not configured without SYNC_DFX_API_URL and SYNC_DFX_CREDENTIAL_KEY', () => {
     expect(readDfxFiatSyncConfig({ SYNC_DFX_API_URL: '  ' }, 'dev', on)).toEqual({ enabled: true, configured: false });

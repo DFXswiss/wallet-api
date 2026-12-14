@@ -5,9 +5,11 @@ import { refusedForHistory } from '../bitcoin/chain/address-request';
 import {
   CHAIN_DESCRIPTOR_ADVISORY_LOCK,
   MULTISIG_DESCRIPTOR_PREFIX,
+  newAddressRequests,
   requestWatchedAddresses,
 } from '../bitcoin/chain/chain.store';
 import { lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
+import { readSnapshot } from '../database/read-snapshot';
 import type { FixedAddress } from './wallet-keys';
 
 /** Kinds of `account_wallet`; the passkey wallet and the imported seeds have tables of their own. */
@@ -53,6 +55,16 @@ export type WalletAddressRow = FixedAddress & {
    * nothing about another account; a failure of another kind stays `syncing` until the address is visible.
    */
   refused: boolean;
+};
+
+/** What the account sees of one candidate's addresses (`WalletsStore.candidateStates`); amounts in satoshis. */
+export type CandidateState = {
+  syncing: boolean;
+  /** One of its addresses was refused for its long history: in use, though its transactions are not kept. */
+  refused: boolean;
+  txCount: number;
+  confirmed: number;
+  unconfirmed: number;
 };
 
 /** Why a write stored nothing. */
@@ -346,6 +358,71 @@ export class WalletsStore {
       );
       const added = await topUpXpubWallet(manager, walletAccountId, id, cap);
       return added === 'too-many-addresses' ? added : { id, created: true };
+    });
+  }
+
+  /**
+   * Whether requesting `addresses` for the account would add a request (`newAddressRequests`): false when the account
+   * asked for all of them within the window already, or its own descriptor derives them. Read only.
+   */
+  async addsRequests(walletAccountId: string, blockchain: string, addresses: readonly string[]): Promise<boolean> {
+    return (await newAddressRequests(this.dataSource, blockchain, walletAccountId, addresses)).length > 0;
+  }
+
+  /**
+   * The state of each group of addresses (the candidates of `POST wallets/xpub/candidates`): all of them are first
+   * requested for the account like the given addresses of `POST account` (`requestWatchedAddresses`, one transaction,
+   * `too-many-addresses` and nothing written beyond `cap` or the waiting-request cap), then read on one snapshot. An
+   * address the sync service has not synced since the account first asked for it counts as `syncing` and is not read,
+   * whatever its rows hold, as in `POST account`; `txCount` counts each transaction of a group once. An address the sync
+   * service refused for its long history (`refusedForHistory`, more history entries than it follows) is never synced
+   * again and its transactions are deleted: it is no longer `syncing` and makes its group `refused` (used), whether it
+   * was refused before or after the account saw it. The refusal is a property of the address that every account asking
+   * for it gets, so it tells nothing about another account.
+   */
+  async candidateStates(
+    walletAccountId: string,
+    blockchain: string,
+    groups: readonly (readonly string[])[],
+    cap: number,
+  ): Promise<CandidateState[] | 'too-many-addresses'> {
+    const all = [...new Set(groups.flat())];
+    const requested = await this.dataSource.transaction((manager) =>
+      requestWatchedAddresses(manager, blockchain, walletAccountId, all, cap),
+    );
+    if (!requested) {
+      return 'too-many-addresses';
+    }
+    const visible = new Set(requested.filter((row) => row.visible).map((row) => row.address));
+    return readSnapshot(this.dataSource, async (db) => {
+      const states: CandidateState[] = [];
+      for (const group of groups) {
+        const read = group.filter((address) => visible.has(address));
+        const refusedRows: { address: string }[] = await db.query(
+          `SELECT w."address" FROM "btc_watched_address" w
+           WHERE w."blockchain" = $1 AND w."address" = ANY($2::text[]) AND ${refusedForHistory('w')}`,
+          [blockchain, group],
+        );
+        const refused = new Set(refusedRows.map((entry) => entry.address));
+        const [row] = await db.query(
+          `SELECT
+             (SELECT COALESCE(sum(w."confirmed_balance"), 0) FROM "btc_watched_address" w
+              WHERE w."blockchain" = $1 AND w."address" = ANY($2::text[])) AS "confirmed",
+             (SELECT COALESCE(sum(w."unconfirmed_balance"), 0) FROM "btc_watched_address" w
+              WHERE w."blockchain" = $1 AND w."address" = ANY($2::text[])) AS "unconfirmed",
+             (SELECT count(DISTINCT a."txid") FROM "btc_address_transaction" a
+              WHERE a."blockchain" = $1 AND a."address" = ANY($2::text[])) AS "txCount"`,
+          [blockchain, read],
+        );
+        states.push({
+          syncing: group.some((address) => !visible.has(address) && !refused.has(address)),
+          refused: refused.size > 0,
+          txCount: Number(row.txCount),
+          confirmed: Number(row.confirmed),
+          unconfirmed: Number(row.unconfirmed),
+        });
+      }
+      return states;
     });
   }
 

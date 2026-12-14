@@ -82,6 +82,10 @@ const DESCRIPTOR_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 1), { private: 0x04
 const WATCH_ONLY_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 2), { private: 0x04358394, public: 0x043587cf }).derive(
   "m/84'/1'/0'",
 ).publicExtendedKey;
+/** A key of another origin path for `POST wallets/descriptor`. */
+const OTHER_ORIGIN_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 3), { private: 0x04358394, public: 0x043587cf }).derive(
+  "m/48'/1'/0'/2'",
+).publicExtendedKey;
 
 const UPSTREAMS = {
   ESPLORA_BASE_URLS: JSON.stringify({ Bitcoin: 'https://esplora.example', BitcoinTestnet4: 'https://esplora.example' }),
@@ -318,9 +322,12 @@ function cases(context: Context): Case[] {
       label: 'prepare a payment for a hardware wallet',
       // The feature switch reaches the Nest-wired service: with hardwareWallets on, the derivation logic ran and found
       // none for the passkey addresses (a lost WalletFeatures injection would answer 403 WalletFeatureDisabled).
-      // Refused before anything is stored, so the next case still finds the coins.
+      // Refused before anything is stored, so the next case still finds the coins. The feature customFeeRate is off
+      // here: it checks an explicit fee rate against stored fee estimates, which this database has none of (the
+      // Esplora and cancel cases below rely on that).
       status: 422,
       code: 'DerivationUnknown',
+      featureOff: 'customFeeRate',
       method: 'POST',
       path: `${bitcoin}/prepare`,
       session: true,
@@ -337,6 +344,8 @@ function cases(context: Context): Case[] {
       route: `POST ${bitcoinRoute}/prepare`,
       label: 'prepare a payment',
       status: 201,
+      // Without stored fee estimates, as above: the explicit fee rate goes through unchecked.
+      featureOff: 'customFeeRate',
       method: 'POST',
       path: `${bitcoin}/prepare`,
       session: true,
@@ -440,7 +449,7 @@ function cases(context: Context): Case[] {
       session: true,
       json: () => context.ultraBody('submit'),
     },
-    // The same routes with the `ultra` feature switched off (stg and prd): refused before the session and the body.
+    // The same routes with the `ultra` feature switched off: refused before the session and the body.
     ...(['descriptor', 'account', 'prepare', 'combine', 'submit'] as const).map((name): Case => ({
       route: `POST ${ultraRoute}/${name}`,
       label: `${name} while the ultra feature is off`,
@@ -468,7 +477,7 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: '/v1/wallet/prices/btc/history?currency=chf&period=1w',
     },
-    // The value of sats (feature fiatValues, switched on for this test), and the route while it is off (stg and prd).
+    // The value of sats (feature fiatValues, switched on for this test), and the route while it is off.
     {
       route: 'GET /v1/wallet/prices/btc/value',
       label: 'BTC value',
@@ -725,7 +734,7 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/fiat',
       session: true,
     },
-    // The same route with the `fiatBalances` feature switched off (stg and prd): refused before the session.
+    // The same route with the `fiatBalances` feature switched off: refused before the session.
     {
       route: 'GET /v1/wallet/fiat',
       label: 'fiat balances while the fiatBalances feature is off',
@@ -879,6 +888,33 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/wallets/xpub',
       session: true,
       json: { blockchain: 'BitcoinRegtest', extendedKey: WATCH_ONLY_KEY, scriptType: 'wpkh' },
+    },
+    {
+      route: 'POST /v1/wallet/wallets/descriptor',
+      label: 'add a descriptor wallet',
+      status: 201,
+      method: 'POST',
+      path: '/v1/wallet/wallets/descriptor',
+      session: true,
+      json: { blockchain: 'BitcoinRegtest', descriptor: `tr([01020304/48h/1h/0h/2h]${OTHER_ORIGIN_KEY}/0/*)` },
+    },
+    {
+      route: 'POST /v1/wallet/wallets/descriptor',
+      label: 'add the xpub wallet again as a descriptor: the existing one',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/wallets/descriptor',
+      session: true,
+      json: { blockchain: 'BitcoinRegtest', descriptor: `wpkh(${WATCH_ONLY_KEY}/<0;1>/*)` },
+    },
+    {
+      route: 'POST /v1/wallet/wallets/xpub/candidates',
+      label: 'the script-type candidates of an xpub',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/wallets/xpub/candidates',
+      session: true,
+      json: { blockchain: 'BitcoinRegtest', extendedKey: WATCH_ONLY_KEY },
     },
     {
       route: 'GET /v1/wallet/wallets',
