@@ -923,12 +923,12 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    override; they are read once at boot and do not change while the process runs. The Bitcoin sync of point 5 is the
    exception: a deployment variable starts it whatever the `bitcoin` switch says.
 7. A new feature is on in `dev` and off in `stg` and `prd`; `stg` equals `prd` (without `loc`), and a test checks it.
-   The test is in `test/environment-configs.spec.ts`, and `stg` equals `prd` today. Deviation: `spark` and `evm` are
-   off in `dev` as well, by the owner decision named in the environment files, and for Spark by the architecture rule
+   The test is in `test/environment-configs.spec.ts`. Deviation: the families `spark` and `evm` may stay off in `dev`
+   against this point, by the owner decision of 2026-11-27, and for Spark by the architecture rule
    ([docs/architecture-rule.md](docs/architecture-rule.md), the section "Where the logic lives" above, and REVIEW.md),
-   which comes first; the lookups cannot be on before their sync exists. Recommendation: record them as explicit
-   exceptions for Develop, or switch them on in `dev` by an isolated configuration pull request on a person's order
-   once the architecture rule allows it. `loc.ts` is the configuration of local runs; its switches are set per switch
+   which comes first; the lookups cannot be on before their sync exists. Where they are on is stated only in
+   `src/config/environments/<env>.ts`. Recommendation: record them as explicit exceptions for Develop, or switch them
+   on in `dev` by an isolated configuration pull request on a person's order once the architecture rule allows it. `loc.ts` is the configuration of local runs; its switches are set per switch
    on a person's order (for example one the app's full-stack E2E needs against this service). No test depends on the
    values of any file: a test that needs a switch in a position sets it itself (`test/wallet-features.fixtures.ts`,
    `test/environment-switches.fixtures.ts`; section "Switch changes"). Which feature is on in which environment is

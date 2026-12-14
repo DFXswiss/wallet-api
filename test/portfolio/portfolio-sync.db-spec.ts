@@ -1104,7 +1104,9 @@ describe('portfolio job (sync service)', () => {
       expect(readPortfolioSyncConfig({}, 'prd')).toEqual({ enabled: false });
     });
     // Only while both are on, whatever the portfolio switch says.
-    expect(readPortfolioSyncConfig({}, 'stg', () => true)).toMatchObject({ enabled: true, fiat: false });
+    withSwitches('stg', { walletFeatures: { fiatBalances: false, dfxHistory: false } }, () => {
+      expect(readPortfolioSyncConfig({}, 'stg', () => true)).toMatchObject({ enabled: true, fiat: false });
+    });
     expect(
       readPortfolioSyncConfig(
         {},

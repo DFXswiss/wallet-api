@@ -570,7 +570,7 @@ accounts works through them in batches of 100 per run, the job running again at 
 ## Spark
 
 The Spark part (`src/sync/spark/`, [spark-spike.md](spark-spike.md), step S2) runs only while the spark family of the
-environment is on (`src/config/environments/<env>.ts`; off everywhere today). Then:
+environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`). Then:
 
 - **SDK.** Breez SDK Spark `0.28.3` (Node build) in server mode (`defaultServerConfig`, no background work), mainnet in
   every environment. One instance per wallet whose device holds a live session (`spark_session`, seen within the 60 s

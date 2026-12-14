@@ -81,7 +81,7 @@ and let the sync service extend the gap of chain 1 accordingly.
 
 What exists in this service today:
 
-- The `evm` wallet family switch, `false` in every environment (`src/config/environments/`). While it is off, its
+- The `evm` wallet family switch (`walletFamilies.evm` in `src/config/environments/<env>.ts`). While it is off, its
   routes answer 403 `WalletFamilyDisabled`.
 - `PUT /v1/wallet/addresses` stores an Ethereum address of the account when `evm` is on.
 - The ENS lookup routes. They are switched off (`walletLookups.ens` is `false`) until their sync exists.

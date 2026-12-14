@@ -2006,8 +2006,8 @@ plaintext, and nothing in it can open a ciphertext. Every route below refuses a 
 feature and session checks, before validation and the route (see "Errors"). Watch-only wallets store no label: names exist only inside the device's
 ciphertexts, as the imported seeds decided; a client keeps the name of a watch-only wallet on the device.
 
-The routes belong to the feature `walletManagement` (section "Features": `true` in `dev`, `false` in `stg`, `prd`,
-and `loc`). While it is off, every route below answers 403 `WalletFeatureDisabled` before the session check and
+The routes belong to the feature `walletManagement` (section "Features"; its switch is in
+`src/config/environments/<env>.ts`). While it is off, every route below answers 403 `WalletFeatureDisabled` before the session check and
 any other work, so no wallet is created or deleted and no key slot changes through these routes. The wallets an
 account created while it was on stay what they are: `POST account`, `POST balance-history`, and the receipts still
 answer for their ids (for an `xpub` wallet `POST account` and `POST balance-history` still top up its derived
