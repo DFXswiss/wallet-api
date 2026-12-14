@@ -775,10 +775,10 @@ the first value is `SYNC_DFX_CREDENTIAL_KEY` of the sync service, the second `WA
 wallet-api. A new key pair makes every stored credential unreadable: those links become `refused`, and the users link
 again.
 
-| Job             | Interval | What it does                                                                                                                                                                                                                                                                                                                                                            |
-| --------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `dfx.links`     | 10 s     | First the unlinked accounts (`revoking`): revokes the credential at the DFX API (`DELETE /v1/history-grant/current`), then deletes it and the account's DFX rows. Then up to 20 due links (`active`): reads `GET /v1/history-grant/transactions` with the credential (header `DFX-HISTORY-TOKEN`) and replaces the account's `dfx_transaction` rows in one transaction. |
-| `history.match` | 10 s     | Up to 50 due accounts: reads the account's chain transactions and DFX rows on one snapshot and replaces its `wallet_history_entry` rows when the result changed.                                                                                                                                                                                                        |
+| Job             | Interval | What it does                                                                                                                                                                                                                                                                                                                                                          |
+| --------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dfx.links`     | 10 s     | First the unlinked accounts (`revoking`): revokes the credential at the DFX API (`DELETE /v1/historyGrant/current`), then deletes it and the account's DFX rows. Then up to 20 due links (`active`): reads `GET /v1/historyGrant/transactions` with the credential (header `DFX-HISTORY-TOKEN`) and replaces the account's `dfx_transaction` rows in one transaction. |
+| `history.match` | 10 s     | Up to 50 due accounts: reads the account's chain transactions and DFX rows on one snapshot and replaces its `wallet_history_entry` rows when the result changed.                                                                                                                                                                                                      |
 
 - **Schedule.** A link is read again after 30 s while one of its business transactions created within the last day is
   open, else after 5 minutes (an unassigned deposit, or a transaction that waits longer, for KYC for example).
@@ -790,8 +790,8 @@ again.
   another account, changed bytes), ends the link as `refused` (`credential-refused`, `credential-unreadable`): the
   credential and the account's DFX rows are deleted, its `fiat_*` rows included. Only `dfx.links` ends a link;
   `dfx.fiat-balances` records a refused or unreadable credential in `fiat_sync_state` and leaves the link to it.
-- **Revocation.** The DFX API answering 200, 204, 401, 403, or 404 counts as revoked. A revocation that keeps failing is
-  retried with the same backoff and given up after a day (`revoke-failed`); the credential and the rows are deleted all
+- **Revocation.** The DFX API answering 200, 204, 401, or 403 counts as revoked; every other answer, a 404 included (a
+  missing or switched-off route), is a failure. A revocation that keeps failing is retried with the same backoff and given up after a day (`revoke-failed`); the credential and the rows are deleted all
   the same, and the user can revoke the credential at the DFX API. A credential that does not open with the configured
   key is deleted without asking the DFX API and ends the link with `credential-unreadable`, as it may still be valid
   there.
