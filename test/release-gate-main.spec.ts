@@ -211,7 +211,12 @@ describe('release gate of main: the workflow', () => {
     expect(script).toContain("LIGHT_ITEM='light checks'");
     expect(script).toContain("E2E_ITEM='Full-stack E2E'");
     expect(scriptArray('KIND_ITEMS')).toEqual(['release review', 'Cloudflare security review']);
-    expect(ITEMS).toEqual(['light checks', ...scriptArray('HEAVY_JOBS'), 'Full-stack E2E', ...scriptArray('KIND_ITEMS')]);
+    expect(ITEMS).toEqual([
+      'light checks',
+      ...scriptArray('HEAVY_JOBS'),
+      'Full-stack E2E',
+      ...scriptArray('KIND_ITEMS'),
+    ]);
     // every context is a required release status name, so the start rule refuses a job of that name
     for (const context of CONTEXTS) expect(RELEASE_STATUS_NAMES).toContain(context);
     expect(script).toContain(`MARKER='${RELEASE_RECORD_MARKER}'`);
@@ -279,7 +284,13 @@ describe('release gate of main: when its job runs', () => {
 
   it('runs for the sweep, a manual start, a finished run on staging and a record comment of a user', () => {
     for (const [name, context] of busy) {
-      expect({ name, run: run(context), group: group(context), judges: judges(context), verdicts: verdicts(context) }).toEqual({
+      expect({
+        name,
+        run: run(context),
+        group: group(context),
+        judges: judges(context),
+        verdicts: verdicts(context),
+      }).toEqual({
         name,
         run: true,
         group: 'release-gate-main',
@@ -300,7 +311,13 @@ describe('release gate of main: when its job runs', () => {
     // any author: a person's pull request from staging gets a real verdict as well
     for (const author of ['github-actions[bot]', 'someone']) {
       const context = prEvent({ number: 125, head: 'staging', base: 'main', author });
-      expect({ author, run: run(context), group: group(context), judges: judges(context), verdicts: verdicts(context) }).toEqual({
+      expect({
+        author,
+        run: run(context),
+        group: group(context),
+        judges: judges(context),
+        verdicts: verdicts(context),
+      }).toEqual({
         author,
         run: true,
         group: 'release-gate-main-pr-125',
@@ -319,7 +336,13 @@ describe('release gate of main: when its job runs', () => {
       ['a deleted head repository', { head: 'staging', base: 'main', headRepo: null }],
     ] as [string, Parameters<typeof pullRequestContext>[0]][]) {
       const context = prEvent(pr);
-      expect({ name, run: run(context), group: group(context), judges: judges(context), verdicts: verdicts(context) }).toEqual({
+      expect({
+        name,
+        run: run(context),
+        group: group(context),
+        judges: judges(context),
+        verdicts: verdicts(context),
+      }).toEqual({
         name,
         run: false,
         group: 'release-gate-main-idle-95',
@@ -332,7 +355,13 @@ describe('release gate of main: when its job runs', () => {
   it('takes no runner and joins no shared group for anything else', () => {
     for (const [name, context] of idle) {
       const github = context.github as Mapping;
-      expect({ name, run: run(context), group: group(context), judges: judges(context), verdicts: verdicts(context) }).toEqual({
+      expect({
+        name,
+        run: run(context),
+        group: group(context),
+        judges: judges(context),
+        verdicts: verdicts(context),
+      }).toEqual({
         name,
         run: false,
         group: `release-gate-main-idle-${String(github.run_id)}`,
@@ -626,7 +655,9 @@ interface Posted {
 /** The statuses in the stand-in's record of POSTs (other POSTs, such as the cancel, are left out). */
 function statuses(posted: string[]): Posted[] {
   return posted.flatMap((line) => {
-    const m = /statuses\/([0-9a-f]{40}) -f state=(\w+) -f context=(.*?) -f description=(.*) -f target_url=(.*)$/.exec(line);
+    const m = /statuses\/([0-9a-f]{40}) -f state=(\w+) -f context=(.*?) -f description=(.*) -f target_url=(.*)$/.exec(
+      line,
+    );
     return m ? [{ sha: m[1], state: m[2], context: m[3], description: m[4], url: m[5] }] : [];
   });
 }
@@ -1064,11 +1095,22 @@ describeScript('release gate of main: the script', () => {
     expect(result.status).toBe(0);
     const posted = statuses(result.posted);
     expect(posted.map((s) => s.context)).toEqual([...CONTEXTS.slice(1), CONTEXT]);
-    for (const s of posted) expect({ context: s.context, sha: s.sha, state: s.state }).toEqual({ context: s.context, sha: HEAD, state: 'success' });
+    for (const s of posted)
+      expect({ context: s.context, sha: s.sha, state: s.state }).toEqual({
+        context: s.context,
+        sha: HEAD,
+        state: 'success',
+      });
     // each workflow item links the run that decides it; the E2E the app's run
-    expect(statusOf(result.posted, 'release gate / light checks')?.url).toBe(`https://github.com/${REPO}/actions/runs/11`);
-    expect(statusOf(result.posted, 'release gate / Sync tests')?.url).toBe(`https://github.com/${REPO}/actions/runs/21`);
-    expect(statusOf(result.posted, 'release gate / Full-stack E2E')?.url).toBe('https://github.com/DFXswiss/app/actions/runs/31');
+    expect(statusOf(result.posted, 'release gate / light checks')?.url).toBe(
+      `https://github.com/${REPO}/actions/runs/11`,
+    );
+    expect(statusOf(result.posted, 'release gate / Sync tests')?.url).toBe(
+      `https://github.com/${REPO}/actions/runs/21`,
+    );
+    expect(statusOf(result.posted, 'release gate / Full-stack E2E')?.url).toBe(
+      'https://github.com/DFXswiss/app/actions/runs/31',
+    );
     expect(statusOf(result.posted)?.description).toBe(`Every item of the release gate passes on ${HEAD.slice(0, 12)}.`);
   });
 
@@ -1147,9 +1189,10 @@ describeScript('release gate of main: the script', () => {
       'pending',
       'running (attempt 2)',
     ]);
-    expect(statusOf(runGate(NEGATIVE['a newer heavy run at the head is still running']).posted, 'release gate / Spark tests')?.url).toBe(
-      `https://github.com/${REPO}/actions/runs/22`,
-    );
+    expect(
+      statusOf(runGate(NEGATIVE['a newer heavy run at the head is still running']).posted, 'release gate / Spark tests')
+        ?.url,
+    ).toBe(`https://github.com/${REPO}/actions/runs/22`);
     // failed and cancelled runs: failure with a new start by hand
     expect(item(NEGATIVE['the newest heavy run failed'], 'Sync tests')).toEqual([
       'failure',
@@ -1328,7 +1371,10 @@ describeScript('release gate of main: the script', () => {
     expect(failed.output).toContain('::error::The release gate fails on');
     // without a run id, or when the cancel fails, pending is no success either
     expect(verdictRun(NEGATIVE['no heavy run at the head'], { RUN_ID: '' })).toMatchObject({ status: 1, posted: [] });
-    expect(verdictRun(NEGATIVE['no heavy run at the head'], { RUN_ID: '96; true' })).toMatchObject({ status: 1, posted: [] });
+    expect(verdictRun(NEGATIVE['no heavy run at the head'], { RUN_ID: '96; true' })).toMatchObject({
+      status: 1,
+      posted: [],
+    });
     // every other trigger posts
     expect(runGate(base()).posted.some((p) => p.includes('state=success'))).toBe(true);
     // mutation: without the guard, the verdict run posts a success
@@ -1626,16 +1672,29 @@ describeScript('release gate of main: the script', () => {
       state: s.state,
       description: s.description,
       // the heavy items linked an older run; the entries that link the evaluation link an older evaluation
-      target_url: s.url.startsWith('https://github.com/') && s.context !== 'release gate / light checks' ? OLD_RUN : s.url === 'https://example.invalid/run' ? OLD_EVALUATION : s.url,
+      target_url:
+        s.url.startsWith('https://github.com/') && s.context !== 'release gate / light checks'
+          ? OLD_RUN
+          : s.url === 'https://example.invalid/run'
+            ? OLD_EVALUATION
+            : s.url,
     }));
     const stale = { ...f, current };
     // the heavy items link the run that decides now; the overall status and the records keep their old link
     const reposted = statuses(runGate(stale).posted);
     expect(reposted.map((s) => s.context).sort()).toEqual(
-      ['release gate / Architecture', 'release gate / Full-stack E2E', 'release gate / Spark tests', 'release gate / Sync tests'].sort(),
+      [
+        'release gate / Architecture',
+        'release gate / Full-stack E2E',
+        'release gate / Spark tests',
+        'release gate / Sync tests',
+      ].sort(),
     );
     for (const s of reposted.filter((p) => p.context !== 'release gate / Full-stack E2E')) {
-      expect({ context: s.context, url: s.url }).toEqual({ context: s.context, url: `https://github.com/${REPO}/actions/runs/22` });
+      expect({ context: s.context, url: s.url }).toEqual({
+        context: s.context,
+        url: `https://github.com/${REPO}/actions/runs/22`,
+      });
     }
     // a "not started" item links this evaluation: a new evaluation link alone posts nothing
     const notStarted = NEGATIVE['no heavy run at the head'];
@@ -1653,7 +1712,9 @@ describeScript('release gate of main: the script', () => {
     const ownLink = '  if [ -n "${url}" ] && [ "${url}" != "${RUN_URL:-}" ]; then own_link=yes; fi\n';
     expect(script).toContain(ownLink);
     const everyLink = script.split(ownLink).join('  own_link=yes\n');
-    expect(statuses(runGate({ ...notStarted, current: notStartedCurrent }, everyLink).posted).length).toBeGreaterThan(0);
+    expect(statuses(runGate({ ...notStarted, current: notStartedCurrent }, everyLink).posted).length).toBeGreaterThan(
+      0,
+    );
   });
 
   // The mutation proof: each check of the script, removed, lets its negative case pass.
@@ -1735,7 +1796,11 @@ describeScript('release gate of main: the script', () => {
       [['    if [ "${job_state}" != "success" ]; then', '    if false; then']],
       'a heavy job is missing',
     ],
-    ['each light job by name', [['    if [ "${job_state}" != "success" ]; then', '    if false; then']], 'a light job failed'],
+    [
+      'each light job by name',
+      [['    if [ "${job_state}" != "success" ]; then', '    if false; then']],
+      'a light job failed',
+    ],
     [
       'the release records',
       [['  records "$1" "$2"\n', '  for name in "${KIND_ITEMS[@]}"; do item "${name}" success ok; done\n']],
@@ -1921,7 +1986,11 @@ describeScript('release gate of main: the script', () => {
       'a newer record withdraws the pass',
     ],
     ['the head of a record', [['select(.head == $head)', 'select(true)']], 'the records name another head'],
-    ['the full-stack E2E', [['  e2e_item "$2"\n', '  item "${E2E_ITEM}" success ok\n']], 'no app run after the head commit'],
+    [
+      'the full-stack E2E',
+      [['  e2e_item "$2"\n', '  item "${E2E_ITEM}" success ok\n']],
+      'no app run after the head commit',
+    ],
     [
       // without the proof that the run's commit is on the branch it names, a tag run would count
       "the E2E run's commit is on its branch",
@@ -1969,21 +2038,13 @@ describeScript('release gate of main: the script', () => {
       [['      | select(.event == "workflow_dispatch")\n', '']],
       'the app run was not started by hand',
     ],
-    [
-      'the e2e run succeeded',
-      [['[ "${rconclusion}" = "success" ] && ', '']],
-      'the app run failed',
-    ],
+    ['the e2e run succeeded', [['[ "${rconclusion}" = "success" ] && ', '']], 'the app run failed'],
     [
       'the e2e workflow file',
       [['      | select(((.path // "") | split("@")[0]) == $path)\n', '']],
       'the app run is another workflow',
     ],
-    [
-      'Resolve heads succeeded',
-      [[' && [ "${jconclusion:-}" = "success" ]', '']],
-      'Resolve heads failed',
-    ],
+    ['Resolve heads succeeded', [[' && [ "${jconclusion:-}" = "success" ]', '']], 'Resolve heads failed'],
   ];
 
   it('mutation proof: each removed check lets its negative case pass', () => {

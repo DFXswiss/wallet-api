@@ -331,15 +331,15 @@ A new head needs all of it again (the security review only for the added commits
 pull request into `main` one commit status per item and the overall status `release gate`. No check, status, job or
 workflow name of the gate contains the protocol's name. The items and their contexts:
 
-| Context                                     | Item                                          |
-| ------------------------------------------- | --------------------------------------------- |
-| `release gate / light checks`               | 1: `Wallet API CI`                            |
-| `release gate / Architecture`               | 2: heavy job Architecture                     |
-| `release gate / Sync tests`                 | 2: heavy job Sync tests                       |
-| `release gate / Spark tests`                | 2: heavy job Spark tests                      |
-| `release gate / Full-stack E2E`             | 3: the app's run of the release stack         |
-| `release gate / release review`             | 4: the release-review record                  |
-| `release gate / Cloudflare security review` | 5: the cloudflare-security-review record      |
+| Context                                     | Item                                     |
+| ------------------------------------------- | ---------------------------------------- |
+| `release gate / light checks`               | 1: `Wallet API CI`                       |
+| `release gate / Architecture`               | 2: heavy job Architecture                |
+| `release gate / Sync tests`                 | 2: heavy job Sync tests                  |
+| `release gate / Spark tests`                | 2: heavy job Spark tests                 |
+| `release gate / Full-stack E2E`             | 3: the app's run of the release stack    |
+| `release gate / release review`             | 4: the release-review record             |
+| `release gate / Cloudflare security review` | 5: the cloudflare-security-review record |
 
 Each item is `pending` while it is not started ("not started - start by hand: gh workflow run <file> --ref staging"),
 still runs ("running (attempt N)") or has no record yet; `success` when its run and job succeeded or its record passes;
