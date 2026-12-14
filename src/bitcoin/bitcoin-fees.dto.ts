@@ -57,8 +57,9 @@ export class BitcoinFeesResponseDto {
 
   @ApiPropertyOptional({
     description:
-      'Feature `nextBlockFee`: integer sat/vB that puts a payment ahead of all but less than 10,000 vB of the ' +
-      'mempool, so at the top of the projected next block; at least `fast`, at most 1000. Absent while it is off or while the sync ' +
+      'Feature `nextBlockFee`: sat/vB that puts a payment ahead of all but less than 10,000 vB of the ' +
+      'mempool, so at the top of the projected next block; at least `fast` (so in the steps of `fast` when that is ' +
+      'higher), at most 1000. Absent while it is off or while the sync ' +
       'service stored no mempool histogram. No guarantee of the next block: a block found before the payment reaches ' +
       "the miners' templates, an empty block, and a miner's own policy are outside any fee rate (README.md, GET fees).",
   })

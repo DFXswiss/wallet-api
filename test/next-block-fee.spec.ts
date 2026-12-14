@@ -1,11 +1,14 @@
 import { ChainService } from '../src/bitcoin/chain/chain.service';
 import { ChainStore, FeeRow } from '../src/bitcoin/chain/chain.store';
 import {
+  FEE_RATE_ROUNDING_TOLERANCE,
   MAX_FEE_RATE_SAT_PER_VB,
+  MIN_CUSTOM_FEE_RATE,
   NEXT_BLOCK_DEPTH_VB,
   customFeeRateLimits,
   isFeeHistogram,
   nextBlockFeeRate,
+  roundUpRate,
 } from '../src/bitcoin/fee-estimates';
 import { WalletFeatures } from '../src/config/wallet-features';
 import { isolatedConfig, walletCodeAsync } from './bitcoin-fixtures';
@@ -61,25 +64,78 @@ describe('the next-block fee rate', () => {
 
   it('never answers less than fast, and rounds like every rate', () => {
     expect(nextBlockFeeRate(ELECTRS, 9)).toBe(9);
-    // A server with fractional labels: 7.03 + 1 rounds to 8, 7.4 + 1 to 9.
-    expect(
-      nextBlockFeeRate(
+    // A server with fractional labels: one above the label, rounded up like every rate (roundUpRate decides the step,
+    // whole sat/vB or a fraction), never below the label + 1 less the rounding tolerance.
+    for (const label of [7.03, 7.4]) {
+      const rate = nextBlockFeeRate(
         [
-          [7.03, 20_000],
+          [label, 20_000],
           [3.2, 100_000],
         ],
         2,
-      ),
-    ).toBe(8);
+      );
+      expect(rate).toBe(roundUpRate(label + 1));
+      expect(rate).toBeGreaterThanOrEqual(label + 1 - FEE_RATE_ROUNDING_TOLERANCE);
+    }
+  });
+
+  it('takes a fractional fast rate as it is', () => {
+    // The whole mempool is smaller than the depth: fast, also below 1 sat/vB.
     expect(
       nextBlockFeeRate(
         [
-          [7.4, 20_000],
-          [3.2, 100_000],
+          [1, 500],
+          [0, 2_000],
+        ],
+        0.3,
+      ),
+    ).toBe(0.3);
+    expect(nextBlockFeeRate([], 0.1)).toBe(0.1);
+    // The depth is reached in the band below 1 sat/vB: 1 sat/vB pays more than every transaction of it.
+    expect(
+      nextBlockFeeRate(
+        [
+          [1, 100],
+          [0, 50_000],
+        ],
+        0.4,
+      ),
+    ).toBe(1);
+    // fast above the band's rate wins: 2.7 against 2 for the band from 1 to below 2.
+    expect(
+      nextBlockFeeRate(
+        [
+          [3, 5_000],
+          [1, 900_000],
+        ],
+        2.7,
+      ),
+    ).toBe(2.7);
+  });
+
+  it('follows a fee spike into the high bands', () => {
+    // A congested mempool: 9,000 vB pay 128 sat/vB or more, the band from 64 to below 128 reaches the depth.
+    expect(
+      nextBlockFeeRate(
+        [
+          [511, 4_000],
+          [255, 5_000],
+          [127, 300_000],
+          [63, 2_000_000],
+        ],
+        90,
+      ),
+    ).toBe(128);
+    // A sparse top: one large transaction alone reaches the depth in the band from 16 to below 32.
+    expect(
+      nextBlockFeeRate(
+        [
+          [31, 60_000],
+          [1, 3_000_000],
         ],
         2,
       ),
-    ).toBe(9);
+    ).toBe(32);
   });
 
   it('answers fast when the whole mempool is smaller than the depth, or empty', () => {

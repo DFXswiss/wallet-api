@@ -105,7 +105,7 @@ module.exports = {
     'src/bitcoin/bitcoin-cancel.controller.ts',
     'src/migrations/1799161000000-BitcoinCancel.ts',
     // The mempool fee histogram of the next-block rate (feature nextBlockFee).
-    'src/migrations/1799170000000-FeeHistogram.ts',
+    'src/migrations/1799180000000-FeeHistogram.ts',
     // The derivation of a hardware wallet's keys in a prepared payment.
     'src/bitcoin/hardware-wallet.ts',
     // Step 4: the price routes (endpoint side).

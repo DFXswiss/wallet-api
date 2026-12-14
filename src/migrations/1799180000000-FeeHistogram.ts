@@ -6,8 +6,8 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  * `[feeRate, vsize]` pairs, highest rate first), null when the server gave none. The sync service writes the table and
  * wallet-api reads it already (table grants of BitcoinSync1797000100000), so the column needs no grant of its own.
  */
-export class FeeHistogram1799170000000 implements MigrationInterface {
-  name = 'FeeHistogram1799170000000';
+export class FeeHistogram1799180000000 implements MigrationInterface {
+  name = 'FeeHistogram1799180000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(

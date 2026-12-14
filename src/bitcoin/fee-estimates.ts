@@ -99,7 +99,7 @@ export type FeeHistogram = ReadonlyArray<readonly [number, number]>;
 export const NEXT_BLOCK_DEPTH_VB = 10_000;
 
 /**
- * Feature `nextBlockFee`: the integer rate that puts a payment ahead of all but less than {@link NEXT_BLOCK_DEPTH_VB}
+ * Feature `nextBlockFee`: the rate that puts a payment ahead of all but less than {@link NEXT_BLOCK_DEPTH_VB}
  * of the mempool, so it sits at the top of the projected next block, never below `fast` and never above
  * {@link MAX_FEE_RATE_SAT_PER_VB}. The rate is one above the label of the pair at which the vsize from the top reaches
  * the depth: it pays more than every transaction of that pair (see {@link FeeHistogram}), so only the pairs above it

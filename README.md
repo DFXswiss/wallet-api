@@ -1118,8 +1118,9 @@ mined), so it refused the rate a payment needs exactly when the mempool fills up
 The guard against a typing error is the app's warning before the payment is confirmed; prepare still refuses a fee
 above the amount (422 `FeeExceedsAmount`).
 
-While the feature `nextBlockFee` is on (section "Features"), the answer adds `nextBlock`, an integer sat/vB for a
-payment that should be in the next block. The sync service stores the mempool fee histogram of its Electrum server
+While the feature `nextBlockFee` is on (section "Features"), the answer adds `nextBlock`, the rate in sat/vB for a
+payment that should be in the next block (the fee option "Ultra" of the app; not the multisig accounts of section "DFX
+Ultra"). The sync service stores the mempool fee histogram of its Electrum server
 with the estimates (`mempool.get_fee_histogram`; `btc_fee_estimate.mempool_histogram`, its top 4,000,000 vB).
 electrs 0.12 answers one pair per power-of-two band of whole sat/vB, labelled with the band's highest whole rate.
 `nextBlock` is one above the label of the band at which the vsize from the top reaches 10,000 vB, so less than
