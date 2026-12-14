@@ -975,6 +975,33 @@ ist" (the feature switches of PRD and STG must always be identical; a difference
   switch that differs or that only one file has, and names each one with both values, for example
   `walletFeatures.ultra: stg=true, prd=false`. It needs no change when a switch or a section is added.
 
+### External providers: mocks on Develop and Staging
+
+The owner's rule of 2026-12-14, verbatim: "Das sollte klar als Regel definiert sein, dass es auf Staging und Develop
+mit Mocks abgedeckt wird. Alles, was wir mit Tests abdecken können, wird mit Tests abgedeckt. Externe Anbieter wie
+Banken, die werden mit Mocks abgedeckt." (it must be defined clearly as a rule that Staging and Develop are covered with
+mocks; whatever can be covered by tests is covered by tests; external providers such as banks are covered with mocks).
+The same rule stands in DFXswiss/backend, CONTRIBUTING.md, section "What 100 % Means".
+
+- The external providers of this service are the services outside this repository that it talks to: the Bitcoin
+  indexes and nodes (Electrum), the price source and its proxy, the DFX API of the DFX history and the fiat balances,
+  the Spark SDK and its operators, the lookup servers (LNURL, ENS), and every outbound integration added later.
+- The rule covers the test suites and the deployed environments Develop and Staging alike.
+- In the test suites every external provider is mocked. "The provider is switched off in the test environment" is not a
+  mock; a disabled provider leaves the function untested. Whatever can be covered by tests must be covered by tests.
+- On Develop and Staging no feature, process, sync job or route may be off because an external provider is absent.
+  There every external provider of this service must be covered by a mock or a simulator, so that every flow can be
+  simulated completely: balances and history, a payment with its broadcast, confirmations and reorgs, fees, prices and
+  fiat values, the DFX history with its fiat balances, and Spark, Lightning and the lookups once they are on.
+- A non-production host (Develop, Staging, a local run or a test) must never reach a real provider with real effect,
+  and never a mainnet. Production must never reach a mock or a simulator.
+- This rule does not decide whether a public test network or a provider's sandbox counts as a simulator or as a real
+  provider; the owner decides that. The test networks this service knows are named in section "Feature configuration"
+  above.
+- Because the providers are mocked on Develop and Staging, no feature switch needs to differ between Staging and
+  Production for want of a provider (section "Staging equals Production"): a switch changes in `stg.ts` and `prd.ts`
+  together, and Staging reaches the mock where Production reaches the real provider.
+
 ### Switch changes
 
 Switching a feature on or off is a one-line change. This applies to every per-environment on/off value of this
