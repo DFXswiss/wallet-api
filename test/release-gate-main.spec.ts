@@ -1577,7 +1577,12 @@ describeScript('release gate of main: the script', () => {
     // the next sweep finds exactly the posted texts and posts nothing
     const unchanged = {
       ...f,
-      current: statuses(firstRun).map((s) => ({ context: s.context, state: s.state, description: s.description })),
+      current: statuses(firstRun).map((s) => ({
+        context: s.context,
+        state: s.state,
+        description: s.description,
+        target_url: s.url,
+      })),
     };
     expect(runGate(unchanged).posted).toEqual([]);
     // without the cut, the description exceeds GitHub's limit
@@ -1587,9 +1592,9 @@ describeScript('release gate of main: the script', () => {
       description(runGate(f, script.split(cut).join('  description="${description}"')).posted).length,
     ).toBeGreaterThan(140);
     // comparing with the text before the cut, every sweep would post again (GitHub caps statuses per SHA)
-    const compare = 'if [ "${current}" = "${state}${sep}${description}" ]; then';
+    const compare = 'if [ "${current}" = "${state}${sep}${description}" ] && ';
     expect(script).toContain(compare);
-    const reposting = script.split(compare).join('if [ "${current}" = "${state}${sep}${4}" ]; then');
+    const reposting = script.split(compare).join('if [ "${current}" = "${state}${sep}${4}" ] && ');
     expect(statuses(runGate(unchanged, reposting).posted).map((s) => s.context)).toEqual([CONTEXT]);
   });
 
@@ -1599,6 +1604,7 @@ describeScript('release gate of main: the script', () => {
       context: s.context,
       state: s.state,
       description: s.description,
+      target_url: s.url,
     }));
     expect(current).toHaveLength(CONTEXTS.length);
     expect(runGate(edit((f) => (f.current = current))).posted).toEqual([]);
@@ -1607,6 +1613,47 @@ describeScript('release gate of main: the script', () => {
     expect(statuses(runGate(edit((f) => (f.current = changed))).posted).map((s) => s.context)).toEqual([
       'release gate / Sync tests',
     ]);
+  });
+
+  it('re-posts an item whose deciding run changed, but not for a new link to this evaluation, by mutation too', () => {
+    // a newer re-run of a failed heavy run is queued: same state and description as before, another run decides
+    const f = NEGATIVE['a re-run of a failed newer heavy run is queued'];
+    const posted = statuses(runGate(f).posted);
+    const OLD_RUN = `https://github.com/${REPO}/actions/runs/20`;
+    const OLD_EVALUATION = 'https://example.invalid/old-run';
+    const current = posted.map((s) => ({
+      context: s.context,
+      state: s.state,
+      description: s.description,
+      // the heavy items linked an older run; the entries that link the evaluation link an older evaluation
+      target_url: s.url.startsWith('https://github.com/') && s.context !== 'release gate / light checks' ? OLD_RUN : s.url === 'https://example.invalid/run' ? OLD_EVALUATION : s.url,
+    }));
+    const stale = { ...f, current };
+    // the heavy items link the run that decides now; the overall status and the records keep their old link
+    const reposted = statuses(runGate(stale).posted);
+    expect(reposted.map((s) => s.context).sort()).toEqual(
+      ['release gate / Architecture', 'release gate / Full-stack E2E', 'release gate / Spark tests', 'release gate / Sync tests'].sort(),
+    );
+    for (const s of reposted.filter((p) => p.context !== 'release gate / Full-stack E2E')) {
+      expect({ context: s.context, url: s.url }).toEqual({ context: s.context, url: `https://github.com/${REPO}/actions/runs/22` });
+    }
+    // a "not started" item links this evaluation: a new evaluation link alone posts nothing
+    const notStarted = NEGATIVE['no heavy run at the head'];
+    const notStartedCurrent = statuses(runGate(notStarted).posted).map((s) => ({
+      context: s.context,
+      state: s.state,
+      description: s.description,
+      target_url: s.url === 'https://example.invalid/run' ? OLD_EVALUATION : s.url,
+    }));
+    expect(runGate({ ...notStarted, current: notStartedCurrent }).posted).toEqual([]);
+    // mutations: without the link comparison the stale run link stays; comparing every link re-posts every sweep
+    const linkCheck = ' && { [ "${own_link}" = "no" ] || [ "${current_url}" = "${url}" ]; }';
+    expect(script).toContain(linkCheck);
+    expect(statuses(runGate(stale, script.split(linkCheck).join('')).posted)).toEqual([]);
+    const ownLink = '  if [ -n "${url}" ] && [ "${url}" != "${RUN_URL:-}" ]; then own_link=yes; fi\n';
+    expect(script).toContain(ownLink);
+    const everyLink = script.split(ownLink).join('  own_link=yes\n');
+    expect(statuses(runGate({ ...notStarted, current: notStartedCurrent }, everyLink).posted).length).toBeGreaterThan(0);
   });
 
   // The mutation proof: each check of the script, removed, lets its negative case pass.

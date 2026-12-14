@@ -464,21 +464,31 @@ rank() {
 # newest status of the context. The description is exactly what is posted and compared: printable ASCII only (so a cut
 # never splits a character and GitHub stores it as sent) and at most 140 characters, GitHub's limit. A sweep therefore
 # never re-posts an unchanged status, which keeps a head far below GitHub's cap of 1000 statuses per SHA and context.
+# An entry with a link of its own (a run that decides it) is also compared by its link, so "running (attempt N)" or
+# "failed: ..." never keeps the link of a run that no longer decides; an entry that links this evaluation's run (the
+# overall status, "not started", the records) is not, since that link changes with every run.
 post() {
-  local sha="$1" context="$2" state="$3" description current
+  local sha="$1" context="$2" state="$3" url="${5:-${RUN_URL:-}}" description current current_url own_link=no
   description=$(printf '%s' "$4" | LC_ALL=C tr -cd ' -~')
   description="${description:0:140}"
-  # the combined status holds the newest status of each context
+  if [ -n "${url}" ] && [ "${url}" != "${RUN_URL:-}" ]; then own_link=yes; fi
+  # the combined status holds the newest status of each context: state, description and link
   current=$(gh api "repos/${REPO}/commits/${sha}/status?per_page=100" |
     jq -r --arg context "${context}" --arg sep "${sep}" \
-      '[.statuses[]? | select(.context == $context)] | first // empty | [.state, (.description // "")] | join($sep)') ||
+      '[.statuses[]? | select(.context == $context)] | first // empty
+        | [.state, (.description // ""), (.target_url // "")] | join($sep)') ||
     current=""
-  if [ "${current}" = "${state}${sep}${description}" ]; then
+  current_url=""
+  if [ -n "${current}" ]; then
+    current_url="${current##*"${sep}"}"
+    current="${current%"${sep}"*}"
+  fi
+  if [ "${current}" = "${state}${sep}${description}" ] && { [ "${own_link}" = "no" ] || [ "${current_url}" = "${url}" ]; }; then
     echo "${sha} ${context}: ${state} (unchanged)"
     return
   fi
   gh api -X POST "repos/${REPO}/statuses/${sha}" \
-    -f state="${state}" -f context="${context}" -f description="${description}" -f target_url="${5:-${RUN_URL:-}}" > /dev/null
+    -f state="${state}" -f context="${context}" -f description="${description}" -f target_url="${url}" > /dev/null
   echo "${sha} ${context}: ${state} (${description})"
 }
 
