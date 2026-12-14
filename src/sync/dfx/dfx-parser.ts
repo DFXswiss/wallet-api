@@ -1,5 +1,5 @@
 /**
- * Reads the answer of the DFX history route (`GET /v1/history-grant/transactions`): `{ transactions, unassigned }`, the
+ * Reads the answer of the DFX history route (`GET /v1/historyGrant/transactions`): `{ transactions, unassigned }`, the
  * account's business transactions and its unassigned bank deposits, in the shape of the DFX transaction detail. Every
  * field is checked; a malformed answer is an error and stores nothing. An entry of a transaction type this service does
  * not know yet is left out (counted in `skipped`).
