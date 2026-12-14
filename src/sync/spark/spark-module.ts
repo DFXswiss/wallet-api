@@ -37,7 +37,7 @@ export type SparkModuleDependencies = {
 /**
  * The Spark part of the sync service (docs/spark-spike.md, step S2): the Breez SDK in server mode, one instance per live
  * device session, with signers that forward every call to the device through `spark_sign_request`. Off (no jobs, the
- * SDK never loaded) while the spark family of the environment is off, as in every environment today.
+ * SDK never loaded) while the spark family of the environment is off (`src/config/environments/<env>.ts`).
  *
  * The jobs poll; a database listener wakes them when wallet-api writes: a session started or ended (`spark.sessions`),
  * a receive or send request or a signature (`spark.requests`), and a sign answer (the waiting signer call).

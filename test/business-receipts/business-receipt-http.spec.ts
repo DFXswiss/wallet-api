@@ -21,6 +21,7 @@ import { walletError } from '../../src/common/wallet-error';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../../src/common/wallet-exception.filter';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFamilies } from '../../src/config/wallet-families';
+import { ENVIRONMENT_CONFIGS } from '../../src/config/environments';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { WalletAccount } from '../../src/entities/wallet-account.entity';
 import { isolatedConfig } from '../bitcoin-fixtures';
@@ -295,8 +296,10 @@ describe('the module of the business receipts', () => {
     expect(moduleRef.get(BitcoinReceiptStore, { strict: false })).toBeInstanceOf(BitcoinReceiptStore);
     // One budget: the limiter of the business receipts is the chain receipt's.
     expect(moduleRef.get(ReceiptLimiter, { strict: false })).toBeInstanceOf(ReceiptLimiter);
-    // The switches come from the environment file: on on dev.
-    expect(moduleRef.get(WalletFeatures).isEnabled('businessReceipts')).toBe(true);
+    // The switches come from the environment file (compared with the file, not with a shipped value).
+    expect(moduleRef.get(WalletFeatures).isEnabled('businessReceipts')).toBe(
+      ENVIRONMENT_CONFIGS.dev.walletFeatures.businessReceipts,
+    );
     await moduleRef.close();
   });
 });

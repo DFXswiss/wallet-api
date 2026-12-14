@@ -4,6 +4,7 @@ import { CredentialBox } from '../../../src/sync/dfx/credential-box';
 import { dfxFiatModule } from '../../../src/sync/dfx/dfx-fiat.module';
 import { FIAT_BALANCES_JOB } from '../../../src/sync/dfx/dfx-fiat-jobs';
 import type { SyncContext } from '../../../src/sync/sync-app';
+import { withSwitchesAsync } from '../../environment-switches.fixtures';
 import { MemoryLogger, RecordingDb } from '../support/fakes';
 import { CREDENTIAL, testKeys } from './fixtures';
 
@@ -30,9 +31,11 @@ describe('fiat balance module of the sync service', () => {
     expect(log.entries).toEqual([]);
   });
 
-  it('reads the switch of the environment by default: off in loc, which follows Production', async () => {
+  it('reads the switch of the environment by default (set by the test)', async () => {
     const { ctx, log } = context({ SYNC_DFX_API_URL: 'https://api.example' });
-    const module = await dfxFiatModule()(ctx);
+    const module = await withSwitchesAsync('loc', { walletFeatures: { fiatBalances: false } }, () =>
+      dfxFiatModule()(ctx),
+    );
     expect(module.jobs).toEqual([]);
     expect(log.entries).toEqual([]);
   });
