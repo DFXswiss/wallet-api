@@ -12,10 +12,14 @@ export type WalletErrorBody = {
   retryable?: boolean;
   /** For `PaymentUnresolved`: the prepared payment that is still being sent. */
   prepareId?: string;
+  /** For `FeeRateOutOfRange`: the lowest fee rate in sat/vB that a custom rate may have. */
+  min?: number;
+  /** For `FeeRateOutOfRange`: the highest fee rate in sat/vB that a custom rate may have. */
+  max?: number;
 };
 
-/** Fields an error may carry besides its code; only `prepareId` exists today. */
-export type WalletErrorDetails = { prepareId?: string };
+/** Fields an error may carry besides its code: `prepareId`, and `min` and `max` of `FeeRateOutOfRange`. */
+export type WalletErrorDetails = { prepareId?: string; min?: number; max?: number };
 
 export function walletError(status: number, code: string, details: WalletErrorDetails = {}): HttpException {
   const entry = WALLET_ERROR_CATALOG[code];

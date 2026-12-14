@@ -132,6 +132,151 @@ export function parseExtendedKey(network: BitcoinNetwork, raw: string, scriptTyp
   }
 }
 
+/**
+ * The script types an extended public key admits (`POST wallets/xpub/candidates`), each with its account descriptor
+ * as `parseExtendedKey` stores it: the one the origin's purpose or the SLIP-132 version fixes, else all four (`wpkh`,
+ * `tr`, `sh-wpkh`, `pkh`, in that order) for an `xpub` or `tpub` without origin. 400 `ExtendedKeyInvalid` as
+ * `parseExtendedKey`.
+ */
+export function extendedKeyCandidates(network: BitcoinNetwork, raw: string): ParsedExtendedKey[] {
+  // Throws for a key no script type takes: the refusal of `parseExtendedKey` itself.
+  parseExtendedKey(network, raw);
+  return DESCRIPTOR_SCRIPT_TYPES.flatMap((type) => {
+    try {
+      return [parseExtendedKey(network, raw, type)];
+    } catch {
+      // The origin or the version names another script type.
+      return [];
+    }
+  });
+}
+
+function descriptorInvalid(): never {
+  throw walletError(400, 'DescriptorInvalid');
+}
+
+function kindNotSupported(): never {
+  throw walletError(400, 'DescriptorKindNotSupported');
+}
+
+/** `sh(wpkh(KEY))` first, then `wpkh(KEY)`, `tr(KEY)`, `pkh(KEY)`: groups 1 the function, 2 the key expression. */
+const SINGLE_KEY_PATTERN = /^(?:(sh\(wpkh)\((.*)\)\)|(wpkh|tr|pkh)\((.*)\))$/;
+
+/** Any descriptor function, for the refusal of the kinds this service does not watch (multisig, `wsh`, `combo`, ...). */
+const FUNCTION_PATTERN = /^[a-z_]+\(.*\)$/;
+
+/** Another descriptor function as the argument (`wpkh(multi(...))`, `sh(wsh(...))`, miniscript `v:pk(...)`). */
+const NESTED_PATTERN = /^[a-z_:]+\(/;
+
+const CLOSING: Readonly<Record<string, string>> = Object.freeze({ ')': '(', ']': '[', '}': '{', '>': '<' });
+
+/** Whether every `(`, `[`, `{`, and `<` of `text` is closed by its own bracket, in order, and nothing else is closed. */
+function bracketsBalanced(text: string): boolean {
+  const open: string[] = [];
+  for (const char of text) {
+    if ('([{<'.includes(char)) {
+      open.push(char);
+    } else if (char in CLOSING && open.pop() !== CLOSING[char]) {
+      return false;
+    }
+  }
+  return open.length === 0;
+}
+
+/** A key expression: optional `[fingerprint/steps]`, the key, and its derivation steps. */
+const KEY_EXPRESSION_PATTERN =
+  /^(?:\[([0-9a-fA-F]{8})((?:\/[0-9]+['hH]?)*)\])?([1-9A-HJ-NP-Za-km-z]{100,120})((?:\/[^/]+)*)$/;
+
+/** A fixed public key (hex, also x-only) in place of an extended key: a single address, no account. */
+const FIXED_KEY_PATTERN = /^(?:\[[^\]]*\])?(?:0[23][0-9a-fA-F]{64}|04[0-9a-fA-F]{128}|[0-9a-fA-F]{64})$/;
+
+/** The derivation steps after the key that cover receive and change: `<0;1>/*`, or one chain (`0/*`, `1/*`). */
+const ACCOUNT_RANGES: ReadonlySet<string> = new Set(['/<0;1>/*', '/0/*', '/1/*']);
+
+/** Derivation steps of a valid form that this service does not watch: other chains, deeper paths, hardened `*`. */
+const OTHER_RANGE_PATTERN = /^(?:\/(?:[0-9]+['hH]?|<[0-9]+(?:;[0-9]+)+>))*(?:\/\*['hH]?)?$/;
+
+/**
+ * Parses an output descriptor of one account (`POST wallets/descriptor`) into the stored form of an `xpub` wallet:
+ * `wpkh(KEY)`, `tr(KEY)`, `sh(wpkh(KEY))`, or `pkh(KEY)`, where KEY is `[fingerprint/path]xpub.../<0;1>/*` (or `/0/*`,
+ * `/1/*`, both stored as `<0;1>`, so receive and change are watched), the origin optional and of any path; an `xpub` on
+ * `Bitcoin`, a `tpub` on the test networks, at the depth its origin names (depth 3 without origin). An optional
+ * `#checksum` must be right. A descriptor that `POST wallets/xpub` could store as well (no origin, or the account path
+ * `purpose'/coin'/account'` of its script type and network) is stored exactly as that route stores it, so both routes
+ * find the same wallet. 400 `DescriptorChecksumInvalid` for a wrong checksum, 400 `DescriptorKindNotSupported` for
+ * another kind (multisig, `wsh`, `sh` of anything but `wpkh`, `combo`, `raw`, `addr`, miniscript, a script tree, a
+ * fixed key, a hardened wildcard, another range), 400 `DescriptorInvalid` for everything else.
+ */
+export function parseAccountDescriptor(network: BitcoinNetwork, raw: string): ParsedExtendedKey {
+  const [body, checksum, ...rest] = raw.trim().split('#');
+  if (rest.length > 0) {
+    descriptorInvalid();
+  }
+  if (checksum !== undefined) {
+    const expected = descriptorChecksum(body);
+    if (expected === undefined) {
+      descriptorInvalid();
+    }
+    if (checksum !== expected) {
+      throw walletError(400, 'DescriptorChecksumInvalid');
+    }
+  }
+  // Unbalanced brackets are no descriptor at all, before any kind is told (the patterns below are greedy).
+  if (!bracketsBalanced(body)) {
+    descriptorInvalid();
+  }
+  const single = SINGLE_KEY_PATTERN.exec(body);
+  if (!single) {
+    return FUNCTION_PATTERN.test(body) ? kindNotSupported() : descriptorInvalid();
+  }
+  const type: DescriptorScriptType =
+    single[1] !== undefined ? 'sh-wpkh' : (single[3] as Exclude<DescriptorScriptType, 'sh-wpkh'>);
+  const expression = single[2] ?? single[4];
+  if (NESTED_PATTERN.test(expression) || /[,{}]/.test(expression) || FIXED_KEY_PATTERN.test(expression)) {
+    // Another function inside, more than one key, a script tree, or a single fixed key.
+    kindNotSupported();
+  }
+  const match = KEY_EXPRESSION_PATTERN.exec(expression);
+  if (!match) {
+    descriptorInvalid();
+  }
+  const [, fingerprint, originPath, extendedKey, range] = match;
+  if (!ACCOUNT_RANGES.has(range)) {
+    return OTHER_RANGE_PATTERN.test(range) ? kindNotSupported() : descriptorInvalid();
+  }
+  const mainnet = network.params.bech32 === 'bc';
+  const steps = originPath === undefined ? undefined : originPath.split('/').slice(1);
+  const standard =
+    steps === undefined ||
+    (steps.length === 3 &&
+      steps.every((step) => /['hH]$/.test(step)) &&
+      parseInt(steps[0], 10) === PURPOSES[type] &&
+      parseInt(steps[1], 10) === (mainnet ? 0 : 1));
+  if (standard) {
+    // The form `POST wallets/xpub` stores; only an `xpub` or `tpub` (a descriptor names no SLIP-132 version).
+    const key = steps === undefined ? extendedKey : `[${fingerprint}${originPath}]${extendedKey}`;
+    try {
+      if (PUBLIC_VERSIONS.get(base58check(extendedKey)?.readUInt32BE(0) ?? 0)?.scriptType !== undefined) {
+        descriptorInvalid();
+      }
+      return parseExtendedKey(network, key, type);
+    } catch {
+      descriptorInvalid();
+    }
+  }
+  // Any other origin path: the key at the depth the origin names (`parseWalletDescriptor` with `anyOrigin`).
+  const [open, close] = WRAPPERS[type];
+  const text = `${open}[${fingerprint}${originPath}]${extendedKey}/<0;1>/*${close}`;
+  try {
+    return {
+      descriptor: normalizedDescriptor(text),
+      parsed: parseWalletDescriptor(text, network, [type], { anyOrigin: true }),
+    };
+  } catch {
+    descriptorInvalid();
+  }
+}
+
 /** One fixed address of a wallet with its script type and, for a private-key wallet, its single-key descriptor. */
 export type FixedAddress = {
   address: string;

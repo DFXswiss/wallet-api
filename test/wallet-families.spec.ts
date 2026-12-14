@@ -26,6 +26,7 @@ import { WalletDataService } from '../src/wallet/wallet-data.service';
 import { emptyChainService } from './bitcoin-fixtures';
 import { VALID_SPARK_ADDRESS } from './spark-address.fixtures';
 import { acceptingSparkProofs } from './spark-identity-proof.fixtures';
+import { withSwitches } from './environment-switches.fixtures';
 import { allFamiliesOff, allFamiliesOn, launchFamilies } from './wallet-families.fixtures';
 
 const BASE_ENV = {
@@ -80,10 +81,26 @@ function addressesWith(families: WalletFamilies) {
   };
 }
 
+// No test here pins the shipped value of a family switch (CONTRIBUTING.md, "Switch changes"): the tests compare with
+// the value the file has, or set a switch themselves (test/environment-switches.fixtures.ts).
 describe('wallet family configuration', () => {
-  it.each(WALLET_ENVIRONMENTS)('starts %s with Bitcoin on and Spark and EVM off', (environment) => {
-    expect(ENVIRONMENT_CONFIGS[environment].walletFamilies).toEqual(LAUNCH);
-    expect(readWalletFamilies(environment)).toEqual(LAUNCH);
+  it.each(WALLET_ENVIRONMENTS)('reads the families of %s from its file, each true or false', (environment) => {
+    const file = ENVIRONMENT_CONFIGS[environment].walletFamilies as Record<string, unknown>;
+    for (const family of WALLET_FAMILIES) {
+      expect(typeof file[family]).toBe('boolean');
+    }
+    expect(readWalletFamilies(environment)).toEqual(file);
+  });
+
+  it.each(WALLET_ENVIRONMENTS)('follows each family switch of %s in both positions', (environment) => {
+    for (const family of WALLET_FAMILIES) {
+      for (const flag of [true, false]) {
+        withSwitches(environment, { walletFamilies: { [family]: flag } }, () => {
+          expect(readWalletFamilies(environment)[family]).toBe(flag);
+          expect(readWalletRuntimeConfig({ ...BASE_ENV, ENVIRONMENT: environment }).walletFamilies[family]).toBe(flag);
+        });
+      }
+    }
   });
 
   it.each(WALLET_ENVIRONMENTS)('lists exactly the known families in %s', (environment) => {
@@ -91,7 +108,9 @@ describe('wallet family configuration', () => {
   });
 
   it.each(WALLET_ENVIRONMENTS)('reads the switches of %s at boot', (environment) => {
-    expect(readWalletRuntimeConfig({ ...BASE_ENV, ENVIRONMENT: environment }).walletFamilies).toEqual(LAUNCH);
+    expect(readWalletRuntimeConfig({ ...BASE_ENV, ENVIRONMENT: environment }).walletFamilies).toEqual(
+      ENVIRONMENT_CONFIGS[environment].walletFamilies,
+    );
   });
 
   it('maps every address chain to its family', () => {
@@ -115,6 +134,7 @@ describe('wallet family configuration', () => {
 
   it('stops boot when an environment file misses a switch', () => {
     const switches = PrdEnvironment.walletFamilies as Record<string, boolean>;
+    const before = readWalletFamilies('prd');
     const spark = switches.spark;
     delete switches.spark;
     try {
@@ -127,7 +147,7 @@ describe('wallet family configuration', () => {
     } finally {
       switches.spark = spark;
     }
-    expect(readWalletFamilies('prd')).toEqual(LAUNCH);
+    expect(readWalletFamilies('prd')).toEqual(before);
   });
 
   it.each([undefined, '', 'staging', 'PRD', '__proto__'])('refuses ENVIRONMENT %p instead of a default', (value) => {
@@ -282,14 +302,17 @@ describe('GET /v1/wallet/config', () => {
     await app?.close();
   });
 
-  it('returns the families and every feature (all off in loc) without a session', async () => {
+  it('returns the families and every feature of the environment file without a session', async () => {
     const response = await fetch(`${baseUrl}/v1/wallet/config`);
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')).toContain('application/json');
-    await expect(response.json()).resolves.toEqual({
-      families: { bitcoin: true, spark: false, evm: false },
-      features: Object.fromEntries(WALLET_FEATURES.map((feature) => [feature, false])),
+    const body = await response.json();
+    expect(body).toEqual({
+      families: { ...ENVIRONMENT_CONFIGS.loc.walletFamilies },
+      features: { ...ENVIRONMENT_CONFIGS.loc.walletFeatures },
     });
+    expect(Object.keys(body.families).sort()).toEqual([...WALLET_FAMILIES].sort());
+    expect(Object.keys(body.features).sort()).toEqual([...WALLET_FEATURES].sort());
   });
 
   it('has no EVM JSON-RPC route any more', async () => {

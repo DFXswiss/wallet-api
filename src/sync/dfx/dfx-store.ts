@@ -31,9 +31,10 @@ const FIAT_TABLES = ['fiat_balance_movement', 'fiat_balance', 'fiat_sync_state']
 /**
  * Marks the account's history as due: a write that changes its DFX rows sets `due` of its `wallet_history_state` (and
  * creates the row when the account was never matched). A match whose snapshot was taken before this write cannot store
- * its result over the mark: its own write of that row fails with a serialization failure (history-store.ts).
+ * its result over the mark: its own write of that row fails with a serialization failure (history-store.ts). The fiat
+ * balance store marks it the same way when it stores new or changed movements (dfx-fiat-store.ts).
  */
-const MARK_DUE = `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint", "due")
+export const MARK_DUE = `INSERT INTO "wallet_history_state" ("wallet_account_id", "matched_at", "fingerprint", "due")
   VALUES ($1, NULL, '', true) ON CONFLICT ("wallet_account_id") DO UPDATE SET "due" = true`;
 
 /**

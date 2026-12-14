@@ -5,7 +5,8 @@ import { WalletLookups } from '../config/wallet-lookups';
 /**
  * LNURL and Lightning-address lookups. No endpoint reaches another service (docs/architecture-rule.md): these lookups
  * will be answered from `external_lookup`, which the sync service fills (docs/sync-migration-plan.md, step 7b). Until
- * then they are switched off in every environment (`walletLookups.lnurl`) and answer 403 without any request.
+ * then `walletLookups.lnurl` can only be `false` (src/config/wallet-lookups.ts), and they answer 403 without any
+ * request.
  */
 @Injectable()
 export class LnurlService {

@@ -63,7 +63,11 @@ export class ChainTxRefDto {
 }
 
 export class DfxHistoryEntryDto {
-  @ApiProperty({ description: 'Stable id: `d-<DFX uid>` or `c-<network id>-<txid>`.' })
+  @ApiProperty({
+    description:
+      'Stable id: `d-<DFX uid>`, `c-<network id>-<txid>`, or `f-<hash>` for an entry of the fiat balance of the ' +
+      'linked DFX account.',
+  })
   id: string;
 
   @ApiProperty({ enum: HISTORY_KINDS })
@@ -84,7 +88,12 @@ export class DfxHistoryEntryDto {
   @ApiProperty({ type: ChainTxRefDto, isArray: true })
   chainTxIds: ChainTxRefDto[];
 
-  @ApiProperty({ nullable: true, description: 'The uid of the DFX business transaction.' })
+  @ApiProperty({
+    nullable: true,
+    description:
+      'The uid of the DFX business transaction; for an entry of the fiat balance its DFX order id, else the uid of ' +
+      'its transaction, or null.',
+  })
   dfxReference: string | null;
 }
 
@@ -169,6 +178,37 @@ export class HistoryDfxStatusDto {
   reason: string | null;
 }
 
+export class HistoryFiatMovementDto {
+  @ApiProperty({ description: 'The id of the movement at the DFX API.' })
+  id: string;
+
+  @ApiProperty({
+    enum: [
+      'DepositCredited',
+      'BuyReserved',
+      'BuyReservationReleased',
+      'BuySettled',
+      'SaleProceedsCredited',
+      'PayoutReserved',
+      'PayoutSent',
+      'PayoutReturned',
+    ],
+  })
+  type: string;
+
+  @ApiProperty({ enum: ['EUR', 'CHF'] })
+  currency: string;
+
+  @ApiProperty({ example: '50.00' })
+  amount: string;
+
+  @ApiProperty({ enum: ['in', 'out'], description: '`in` adds to the available balance, `out` takes from it.' })
+  direction: string;
+
+  @ApiProperty({ format: 'date-time' })
+  time: string;
+}
+
 export class DfxHistoryEntryDetailDto extends DfxHistoryEntryDto {
   @ApiProperty({ type: HistoryFeeDto, isArray: true })
   fees: HistoryFeeDto[];
@@ -187,4 +227,13 @@ export class DfxHistoryEntryDetailDto extends DfxHistoryEntryDto {
 
   @ApiProperty({ type: HistoryDfxStatusDto, nullable: true })
   dfx: HistoryDfxStatusDto | null;
+
+  @ApiPropertyOptional({
+    type: HistoryFiatMovementDto,
+    isArray: true,
+    description:
+      'The movements of the fiat balance of the linked DFX account that make up or belong to the entry, oldest ' +
+      'first; absent on an entry without any.',
+  })
+  fiatMovements?: HistoryFiatMovementDto[];
 }

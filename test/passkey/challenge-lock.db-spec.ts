@@ -84,6 +84,7 @@ describe('the passkey challenge lock on Postgres', () => {
       {} as any,
       source,
       {} as any,
+      {} as any,
     );
   }, 60_000);
 

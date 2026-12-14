@@ -11,6 +11,34 @@ export const FEE_TARGETS: Readonly<Record<FeeRateChoice, number>> = Object.freez
 /** Upper bound for an explicit fee rate in a prepare request. */
 export const MAX_FEE_RATE_SAT_PER_VB = 1000;
 
+/** Lowest custom fee rate (feature `customFeeRate`): the default minimum relay fee rate of a node, 1 sat/vB. */
+export const MIN_CUSTOM_FEE_RATE = 1;
+
+/** The highest custom fee rate is this multiple of the `fast` rate ... */
+export const CUSTOM_FEE_RATE_FAST_MULTIPLE = 5;
+
+/** ... but never below this, so a quiet network (fast of 1 or 2 sat/vB) still leaves room to pay more. */
+export const CUSTOM_FEE_RATE_MAX_FLOOR = 10;
+
+/** The integer bounds of a custom fee rate in sat/vB, both included. */
+export type FeeRateLimits = { min: number; max: number };
+
+/**
+ * The bounds of a custom fee rate (feature `customFeeRate`), from the rates the stored estimates give (or the fallback
+ * rates): `min` is the relay minimum, `max` is five times `fast`, at least 10 and at most
+ * {@link MAX_FEE_RATE_SAT_PER_VB}. Above `max` a payment would pay far more than the network asks for the next block,
+ * which is a typing error rather than a choice; below `min` a node would not relay it.
+ */
+export function customFeeRateLimits(rates: FeeRates): FeeRateLimits {
+  return {
+    min: MIN_CUSTOM_FEE_RATE,
+    max: Math.min(
+      MAX_FEE_RATE_SAT_PER_VB,
+      Math.max(CUSTOM_FEE_RATE_MAX_FLOOR, CUSTOM_FEE_RATE_FAST_MULTIPLE * rates.fast),
+    ),
+  };
+}
+
 function pick(estimates: Map<number, number>, target: number): number {
   const targets = [...estimates.keys()].sort((a, b) => a - b);
   const key = targets.find((candidate) => candidate >= target) ?? targets[targets.length - 1];

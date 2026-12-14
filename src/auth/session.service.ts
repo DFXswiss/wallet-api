@@ -32,9 +32,12 @@ INSERT INTO "wallet_session" ("wallet_account_id", "expires_at")
 VALUES ($1, now() + make_interval(secs => $2))
 RETURNING "id"`;
 
-/** Ends every live session of an account in database time; a passkey revocation runs it in its transaction. */
+/**
+ * Ends every live session of an account in database time and erases their reload secrets; a passkey revocation runs
+ * it in its transaction.
+ */
 export const END_ACCOUNT_SESSIONS_SQL = `
-UPDATE "wallet_session" SET "revoked_at" = now()
+UPDATE "wallet_session" SET "revoked_at" = now(), "reload_secret" = NULL
 WHERE "wallet_account_id" = $1 AND "revoked_at" IS NULL`;
 
 @Injectable()

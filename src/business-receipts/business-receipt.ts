@@ -1,5 +1,12 @@
 import { walletReference } from '../bitcoin/receipt/chain-receipt';
-import type { HistoryEntryDetail, HistoryFee, HistoryKind, HistoryState } from '../dfx-history/history-entry';
+import type {
+  HistoryEntryDetail,
+  HistoryFee,
+  HistoryFiatMovement,
+  HistoryKind,
+  HistoryState,
+} from '../dfx-history/history-entry';
+import { FiatCurrency, isFiatCurrency, isFiatMovementType } from '../fiat/fiat-model';
 import type {
   ReceiptAsset,
   ReceiptCurrency,
@@ -14,8 +21,12 @@ import type { StoredPrice } from '../receipts/receipt-price.store';
 import type { ReceiptTextKey } from '../receipts/receipt-texts';
 import { HistoryUnit, decimalUnits, unitAsset, unitKey } from './history-amounts';
 
-/** The kinds of the history that are business transactions of DFX; the others are chain transactions of the wallet. */
-export const BUSINESS_KINDS = ['buy', 'sell', 'swap', 'deposit', 'referral'] as const;
+/**
+ * The kinds of the history that are business transactions of DFX, among them the entries of the fiat balance of the
+ * linked DFX account (a deposit, a buy from it, a sale into it, a `payout`); the others are chain transactions of the
+ * wallet.
+ */
+export const BUSINESS_KINDS = ['buy', 'sell', 'swap', 'deposit', 'referral', 'payout'] as const;
 export type BusinessKind = (typeof BUSINESS_KINDS)[number];
 
 export function isBusinessKind(kind: HistoryKind): kind is BusinessKind {
@@ -45,12 +56,31 @@ export function needsStoredPrice(entry: HistoryEntryDetail): boolean {
   );
 }
 
+/**
+ * The fiat currencies of a valued business transaction other than the receipt's `currency` that a stored rate can
+ * value (EUR and CHF, the price assets `eur` and `chf` that `dfx.fiat-rates` derives from the BTC prices while the fiat
+ * balances are part of the portfolio): the currencies of its fiat legs and fees, each once.
+ */
+export function storedFiatCodes(entry: HistoryEntryDetail, currency: string): FiatCurrency[] {
+  if (!isBusinessKind(entry.kind) || !VALUED_STATES.includes(entry.state)) {
+    return [];
+  }
+  const code = currency.toUpperCase();
+  const codes = [...entry.fiatLegs.map((leg) => leg.currency), ...entry.fees.map((fee) => fee.currency)];
+  return [...new Set(codes)].filter((each): each is FiatCurrency => isFiatCurrency(each) && each !== code);
+}
+
 export type BusinessReceiptInput = {
   walletAccountId: string;
   entry: HistoryEntryDetail;
   currency: ReceiptCurrency;
   /** The stored BTC price of `currency` at the valuation time; null when there is none or none was read. */
   storedPrice: StoredPrice | null;
+  /**
+   * The stored value of one unit of each fiat currency of {@link storedFiatCodes} in `currency` at the valuation time,
+   * by ISO code; a currency without a stored rate is absent.
+   */
+  storedFiatPrices?: Readonly<Partial<Record<FiatCurrency, StoredPrice>>>;
   issuedAt: Date;
 };
 
@@ -89,9 +119,11 @@ function legLabel(kind: BusinessKind, state: HistoryState, direction: 'in' | 'ou
     return 'line.reward';
   }
   if (direction === 'out') {
-    return 'line.paidToDfx';
+    return kind === 'payout' ? 'line.bankPayout' : 'line.paidToDfx';
   }
-  return state === 'returned' ? 'line.chargeback' : 'line.receivedFromDfx';
+  // What came back: a chargeback, a returned payout, or the released reservation of a failed buy from the fiat
+  // balance (a payout has an `in` leg only when it was returned).
+  return state === 'returned' || state === 'failed' ? 'line.chargeback' : 'line.receivedFromDfx';
 }
 
 /**
@@ -123,11 +155,35 @@ export function dfxPrice(entry: HistoryEntryDetail, assetId: string, code: strin
 }
 
 /**
- * The receipt document of one DFX business transaction of the merged history, from its stored row and the stored BTC
- * price only. Every amount is the business transaction's as DFX reported it; the fees DFX charged are listed as
- * included in the amount paid, the wallet's own network fee as a debit on top. Only a completed or returned
- * transaction is valued: each asset with the rate of the DFX transaction against the receipt's currency where it has
- * one, else BTC with the stored price at its valuation time; an amount in the receipt's currency at its face value.
+ * The fields of one movement of the fiat balance (`fiatMovements` of the detail): what it was (a type the receipt
+ * texts do not know is printed as it is), its direction, its amount, and when it was booked.
+ */
+function fiatMovementFields(movement: HistoryFiatMovement): ReceiptField[] {
+  const fields: ReceiptField[] = [
+    {
+      label: 'field.movementType',
+      value: isFiatMovementType(movement.type)
+        ? { kind: 'label', key: `fiatMovement.${movement.type}` }
+        : { kind: 'text', text: movement.type },
+    },
+    { label: 'field.direction', value: { kind: 'label', key: `direction.${movement.direction}` } },
+  ];
+  const asset = unitAsset({ currency: movement.currency }, [movement.amount]);
+  const units = decimalUnits(movement.amount, asset.decimals);
+  if (units !== null) {
+    fields.push({ label: 'field.amount', value: { kind: 'amount', amount: { asset, units } } });
+  }
+  fields.push({ label: 'field.bookedAt', value: { kind: 'time', time: new Date(movement.time) } });
+  return fields;
+}
+
+/**
+ * The receipt document of one DFX business transaction of the merged history, from its stored row, the stored BTC
+ * price, and the stored rates of EUR and CHF only. Every amount is the business transaction's as DFX reported it; the
+ * fees DFX charged are listed as included in the amount paid, the wallet's own network fee as a debit on top. Only a
+ * completed or returned transaction is valued: each asset with the rate of the DFX transaction against the receipt's
+ * currency where it has one, else BTC with the stored price at its valuation time; an amount in EUR or CHF other than
+ * the receipt's currency with its stored rate at that time; an amount in the receipt's currency at its face value.
  */
 export function buildBusinessReceipt(input: BusinessReceiptInput): ReceiptDocument {
   const { entry, currency } = input;
@@ -194,6 +250,16 @@ export function buildBusinessReceipt(input: BusinessReceiptInput): ReceiptDocume
         });
       } else if (asset.id === STORED_PRICE_ASSET_ID && input.storedPrice) {
         const stored = input.storedPrice;
+        rates.push({
+          rate: { asset, currency, price: stored.price, time: stored.time },
+          source: 'valuation.source.storedHistory',
+        });
+      }
+    }
+    // Another fiat currency with its stored rate against the receipt's currency at the valuation time.
+    for (const asset of assets.filter((each) => each.id.startsWith('fiat:') && each.id !== `fiat:${code}`)) {
+      const stored = input.storedFiatPrices?.[asset.symbol as FiatCurrency];
+      if (stored) {
         rates.push({
           rate: { asset, currency, price: stored.price, time: stored.time },
           source: 'valuation.source.storedHistory',
@@ -273,6 +339,12 @@ export function buildBusinessReceipt(input: BusinessReceiptInput): ReceiptDocume
         value: { kind: 'text', text: entry.dfx.reason },
       });
     }
+  } else if (entry.fiatMovements && entry.dfxReference) {
+    // An entry of the fiat balance: the DFX order (or transaction) it belongs to.
+    dfxFields.push({
+      label: 'field.dfxReference',
+      value: { kind: 'text', text: entry.dfxReference, monospace: true },
+    });
   }
   dfxFields.push({
     label: 'field.updatedAt',
@@ -317,6 +389,9 @@ export function buildBusinessReceipt(input: BusinessReceiptInput): ReceiptDocume
       });
     }
     references.push({ title: 'section.chainTransaction', fields });
+  }
+  for (const movement of entry.fiatMovements ?? []) {
+    references.push({ title: 'section.fiatMovement', fields: fiatMovementFields(movement) });
   }
 
   return {

@@ -3,9 +3,10 @@
 Wallet API renders the PDF receipt of a transaction itself, from the rows of its own database
 ([architecture-rule.md](architecture-rule.md)): no endpoint fetches a price, a font, or an image for it. The first
 kind is the receipt of a chain transaction of the wallet (README, `GET transactions/:txid/receipt`); the second the
-receipt of a business transaction of DFX in the merged history, a buy, a sell, a swap, a bank deposit, or a referral
-reward (README, "Business receipts", `src/business-receipts/business-receipt.ts`). Both use the document model and the
-renderer below.
+receipt of a business transaction of DFX in the merged history, a buy, a sell, a swap, a bank deposit, a referral
+reward, or an entry of the fiat balance of the linked DFX account (a deposit to it, a buy from it, sale proceeds
+credited to it, a bank payout from it, with its movements) (README, "Business receipts",
+`src/business-receipts/business-receipt.ts`). Both use the document model and the renderer below.
 
 ## Document model
 

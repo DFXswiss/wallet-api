@@ -6,11 +6,12 @@ The routes are in README.md, section "DFX Ultra". Like every endpoint, they read
 service ([architecture-rule.md](architecture-rule.md)). The sync service syncs the account's addresses and broadcasts
 its payments.
 
-The feature switch `ultra` (`walletFeatures` in `src/config/environments/`, `src/config/wallet-features.ts`) is on in
-`dev` and off in `stg`, `prd` and `loc` (`loc` follows Production; the tests switch it on themselves). While it is off, every Ultra route answers 403 `WalletFeatureDisabled`
+The feature switch `ultra` (`walletFeatures` in `src/config/environments/<env>.ts`, which alone says where it is on;
+`src/config/wallet-features.ts`); the tests set it themselves. While it is off, every Ultra route answers 403 `WalletFeatureDisabled`
 (WalletFeatureGuard, after the bitcoin family guard and before the session). The sync service keeps syncing Ultra
 descriptors stored while it was on (CONTRIBUTING.md, "Feature configuration", point 5). Switching it on is a configuration pull
-request of its own, on the order of a person (CONTRIBUTING.md, "Development and release workflow").
+request of its own, on the order of a person, that changes only the switch line of each environment it switches
+(CONTRIBUTING.md, "Switch changes").
 
 ## Bitcoin (built)
 
@@ -50,8 +51,10 @@ request of its own, on the order of a person (CONTRIBUTING.md, "Development and 
   - the `bip32Derivation` of all three keys (fingerprint and full path).
 
   The change output carries its `witnessScript` and the three derivations. The inputs are reserved like those of the
-  single-key prepare. While a payment of the wallet account is `queued` (of any of its wallets), prepare answers 409
-  `PaymentUnresolved`, as the single-key prepare does (docs/payment-lifecycle.md, "Unresolved payments").
+  single-key prepare, except that a new prepare does not replace an Ultra prepared payment: only
+  `POST prepare/:prepareId/cancel` frees it before it expires (README, `POST prepare`). While a payment of the wallet
+  account is `queued` (of any of its wallets), prepare answers 409 `PaymentUnresolved`, as the single-key prepare does
+  (docs/payment-lifecycle.md, "Unresolved payments").
 
 - **Combine.** It merges the `partialSig` entries of PSBTs of exactly the prepared unsigned transaction. It also takes
   the signatures of an input that a device finalized. Every signature is verified (BIP-143, `SIGHASH_ALL`, strict DER,
@@ -78,7 +81,7 @@ and let the sync service extend the gap of chain 1 accordingly.
 
 What exists in this service today:
 
-- The `evm` wallet family switch, `false` in every environment (`src/config/environments/`). While it is off, its
+- The `evm` wallet family switch (`walletFamilies.evm` in `src/config/environments/<env>.ts`). While it is off, its
   routes answer 403 `WalletFamilyDisabled`.
 - `PUT /v1/wallet/addresses` stores an Ethereum address of the account when `evm` is on.
 - The ENS lookup routes. They are switched off (`walletLookups.ens` is `false`) until their sync exists.

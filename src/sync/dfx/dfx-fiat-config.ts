@@ -43,13 +43,19 @@ export const DFX_MAX_HISTORY_PAGES = 20;
  */
 export const MAX_INTERVAL_SECONDS = FIAT_STALE_AFTER_MS / 1000 / 2;
 
+/**
+ * The switch of the fiat balances in the sync service: the features `fiatBalances` and `dfxHistory` of the environment
+ * are both on. The fiat balance job runs, and the matching of the merged history takes the movements in, only then.
+ */
+export function fiatBalancesEnabled(environment: WalletEnvironment): boolean {
+  const features = readWalletFeatures(environment);
+  return features.fiatBalances && features.dfxHistory;
+}
+
 export function readDfxFiatSyncConfig(
   env: Env,
   environment: WalletEnvironment,
-  enabled: (environment: WalletEnvironment) => boolean = (name) => {
-    const features = readWalletFeatures(name);
-    return features.fiatBalances && features.dfxHistory;
-  },
+  enabled: (environment: WalletEnvironment) => boolean = fiatBalancesEnabled,
 ): DfxFiatSyncConfig {
   const dfx = readDfxSyncConfig(env, environment, enabled);
   if (!dfx.enabled) {

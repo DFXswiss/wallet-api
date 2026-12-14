@@ -20,6 +20,13 @@ class WalletFeaturesDto {
 
   @ApiProperty({
     description:
+      'Cancel an unconfirmed outgoing Bitcoin payment (POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel)',
+    example: false,
+  })
+  bitcoinCancel: boolean;
+
+  @ApiProperty({
+    description:
       'PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/:id/receipt, /v1/wallet/history/export/cointracking)',
     example: false,
   })
@@ -32,6 +39,13 @@ class WalletFeaturesDto {
   chainReceipts: boolean;
 
   @ApiProperty({
+    description:
+      'Bounds of a custom fee rate (custom of GET /v1/wallet/bitcoin/:blockchain/fees) and their check in prepare',
+    example: false,
+  })
+  customFeeRate: boolean;
+
+  @ApiProperty({
     description: 'DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history)',
     example: false,
   })
@@ -40,8 +54,20 @@ class WalletFeaturesDto {
   @ApiProperty({ description: 'EUR and CHF balances of the linked DFX account (GET /v1/wallet/fiat)', example: false })
   fiatBalances: boolean;
 
+  @ApiProperty({
+    description: 'Fiat values of sats and of a prepared payment (GET /v1/wallet/prices/btc/value, fiat of prepare)',
+    example: false,
+  })
+  fiatValues: boolean;
+
   @ApiProperty({ description: 'BIP-32 derivation for a hardware wallet (bip32Derivation of prepare)', example: false })
   hardwareWallets: boolean;
+
+  @ApiProperty({
+    description: 'Revocation of the last active passkey needs confirmLast true (POST /v1/wallet/revoke/finish)',
+    example: false,
+  })
+  lastPasskeyConfirmation: boolean;
 
   @ApiProperty({ description: 'Wallet seed of a passkey without PRF under a personal password', example: false })
   passwordWallet: boolean;
@@ -51,6 +77,13 @@ class WalletFeaturesDto {
     example: false,
   })
   portfolioHistory: boolean;
+
+  @ApiProperty({
+    description:
+      'Per-session secret for keeping the passkey wallet over a page reload (POST /v1/wallet/session/reload-secret)',
+    example: false,
+  })
+  sessionReloadSecret: boolean;
 
   @ApiProperty({ description: 'DFX Ultra 2-of-3 multisig account (/v1/wallet/ultra/:blockchain/*)', example: false })
   ultra: boolean;

@@ -1,0 +1,192 @@
+# Gate of the CI start rule (CONTRIBUTING.md): no CI before Review 1. It starts the light checks of a pull request once
+# a Review 1 comment names the pull request's current head:
+# - an issue comment on a pull request by a person (user.type not Bot) with OWNER, MEMBER, COLLABORATOR or
+#   CONTRIBUTOR (author_association; an organization member with a private membership shows as CONTRIBUTOR) who has
+#   write, maintain or admin permission on this repository (checked through the API before anything is dispatched), or
+#   by the platform's GitHub App, `dfx-agent[bot]` with user.type Bot, its only current login (it posts the Review 1 of
+#   the pull requests it opens; an App is no collaborator and has no permission to check). A bot's association is never
+#   accepted: GitHub gives an App or bot account CONTRIBUTOR once one of its commits is on the default branch, so any
+#   other bot is refused whatever its association. The comment holds
+#   `<!-- A38-REVIEW:v1 -->` and a first-run title `First review with <reviewer>` (or `Erster Review mit <reviewer>`),
+#   any reviewer: a platform review session (`Review session <ID>`) or a local review run (the model it names), every
+#   Review 1 comment the A38 guard counts; whose JSON block names the current head (`"head"`) with `"defects": 0`, and
+#   whose lanes, when the block lists them, are exactly the first run (`conformity-a` with `logic-a`);
+# - the pull request is open, its head branch is in this repository (a fork's branch cannot be dispatched), its base is
+#   develop (exactly), its head branch is none of develop, staging and main in any letter case, and a draft carries the label `ci` (any letter case).
+# Then it reads every light workflow at the head SHA and dispatches it for the head branch with the inputs pr and head
+# only when it declares both; otherwise (a branch older than the rule) it dispatches nothing and names the remedy: take
+# develop into the branch once, then Review 1 for the new head. A light job fails in its
+# first step when that head is no longer the head of the branch. The job condition already requires the marker, a first-run title, the
+# text `"defects":0` and an author association or platform App of the list above (the write permission is checked in
+# the job); every other comment skips the job, which takes no runner. Such a run is part
+# of the review process: it builds and tests nothing.
+# A person may start it by hand for a pull request (workflow_dispatch with pr): it then looks for such a comment among
+# the comments of the pull request. On a draft the label `ci` comes first, then the Review 1 comment; in the reverse
+# order nothing starts until a person starts this workflow by hand or the Review 1 comment is posted again
+# (CONTRIBUTING.md; no label trigger and no schedule, which would take runners before Review 1).
+# It checks out nothing and runs no code of the pull request; it reads the pull request and the comment through the API.
+# GitHub runs issue_comment workflows only from the default branch (develop): a change here takes effect once it is
+# merged into develop.
+# The dispatched light workflow runs from the head branch (the ref named in the dispatch).
+# No concurrency group (a skipped comment run must never replace a real one), minimal permissions, and no expression in
+# the script: every value of the event reaches it through env.
+# test/workflow-ci-start-rule.spec.ts pins this whole file by its normalised content hash, pins the job condition and
+# runs the script below against recorded answers through a stand-in gh.
+
+name: ci after review 1
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+        type: string
+
+permissions:
+  actions: write
+  contents: read
+  issues: read
+  pull-requests: read
+
+jobs:
+  gate:
+    name: Start light checks after Review 1
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '<!-- A38-REVIEW:v1 -->') && (contains(github.event.comment.body, 'First review with ') || contains(github.event.comment.body, 'Erster Review mit ')) && contains(github.event.comment.body, '"defects":0') && ((github.event.comment.user.type != 'Bot' && (github.event.comment.author_association == 'OWNER' || github.event.comment.author_association == 'MEMBER' || github.event.comment.author_association == 'COLLABORATOR' || github.event.comment.author_association == 'CONTRIBUTOR')) || (github.event.comment.user.type == 'Bot' && github.event.comment.user.login == 'dfx-agent[bot]')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check the Review 1 comment and dispatch the light checks
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.issue.number || inputs.pr }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          LIGHT_WORKFLOWS: wallet-api-ci.yml
+        run: |
+          set -euo pipefail
+          if ! [[ "${PR}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::No valid pull request number: '${PR}'."
+            exit 1
+          fi
+          pr_json=$(gh api "repos/${REPO}/pulls/${PR}")
+          state=$(jq -r '.state' <<< "${pr_json}")
+          head_sha=$(jq -r '.head.sha' <<< "${pr_json}")
+          head_ref=$(jq -r '.head.ref' <<< "${pr_json}")
+          head_repo=$(jq -r '.head.repo.full_name // ""' <<< "${pr_json}")
+          base_ref=$(jq -r '.base.ref // ""' <<< "${pr_json}")
+          draft=$(jq -r '.draft' <<< "${pr_json}")
+          has_ci=$(jq -r '[.labels[]?.name | ascii_downcase] | any(. == "ci")' <<< "${pr_json}")
+          if [ "${state}" != "open" ]; then
+            echo "::notice::#${PR} is ${state}; no CI."
+            exit 0
+          fi
+          if ! [[ "${head_sha}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::#${PR} has no valid head SHA."
+            exit 1
+          fi
+          if [ "${head_repo}" != "${REPO}" ]; then
+            echo "::notice::#${PR} comes from ${head_repo:-a deleted repository}; a fork's branch cannot be dispatched, a person starts its CI (CONTRIBUTING.md, \"CI start rule\")."
+            exit 0
+          fi
+          # Only pull requests into develop: a release pull request runs its own light checks, any other base gets none.
+          if [ "${base_ref}" != "develop" ]; then
+            echo "::notice::#${PR} targets ${base_ref:-no branch}, not develop; the gate starts nothing for it (CONTRIBUTING.md, \"CI start rule\")."
+            exit 0
+          fi
+          # A head that is a long-lived branch (a back-merge into develop): its close is keyed by number and would not
+          # cancel a dispatch run of that branch, so the gate starts nothing for it.
+          # Compared without letter case: a head `Develop` would join the push group of develop (group names have no case).
+          case "${head_ref,,}" in
+            develop|staging|main)
+              echo "::notice::#${PR} has the long-lived head ${head_ref}; the gate starts nothing for it (CONTRIBUTING.md, \"CI start rule\")."
+              exit 0
+              ;;
+          esac
+          if [ "${draft}" = "true" ] && [ "${has_ci}" != "true" ]; then
+            echo "::notice::#${PR} is a draft without the label ci; no CI. Set ci and start this workflow by hand, or post Review 1 again."
+            exit 0
+          fi
+          # A Review 1 comment for the head: author association, marker, a first-run title line naming any reviewer, and
+          # in the JSON block between the markers the head and zero defects; when the block lists its lanes, they are
+          # exactly the first run (conformity-a with logic-a), never the second run or both runs.
+          review_filter='
+            def block: (.body // "") | split("<!-- A38-REVIEW:v1 -->")
+              | if length < 2 then null else (.[1] | split("<!-- /A38-REVIEW:v1 -->")[0]
+                | gsub("```(json)?"; "") | try fromjson catch null) end;
+            def first_run: if (.lanes | type) == "array" and (.lanes | length) > 0
+              then ([.lanes[] | .id?] | sort) == ["conformity-a", "logic-a"] else true end;
+            def review1($head):
+              ((.user.type != "Bot" and (.author_association | IN("OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR")))
+                or (.user.type == "Bot" and .user.login == "dfx-agent[bot]"))
+              and ((.body // "") | test("(^|\n)[ \t]*(First review with|Erster Review mit) [^ \t\n]"))
+              and (block | type == "object" and .head == $head and .defects == 0 and first_run);'
+          # The authors of the qualifying comments (the event's comment, or every comment when a person starts this).
+          if [ "${EVENT}" = "issue_comment" ]; then
+            authors=$(gh api "repos/${REPO}/issues/comments/${COMMENT_ID}" |
+              jq -r --arg head "${head_sha}" "${review_filter} select(review1(\$head)) | .user.login // empty")
+          else
+            authors=$(gh api --paginate "repos/${REPO}/issues/${PR}/comments?per_page=100" |
+              jq -rs --arg head "${head_sha}" "${review_filter} [add // [] | .[] | select(review1(\$head)) | .user.login // empty] | unique | .[]")
+          fi
+          if [ -z "${authors}" ]; then
+            echo "::notice::No Review 1 comment with zero defects names the head ${head_sha} of #${PR}; no CI."
+            exit 0
+          fi
+          # The author must have write access (write, maintain or admin): author_association shows an organization
+          # member with a private membership as CONTRIBUTOR, so the association alone is no proof. No such author -> stop.
+          allowed=""
+          for login in ${authors}; do
+            # The platform's GitHub App (a login with [bot] exists only for an App, and the filter above admitted it only
+            # with user.type Bot): it posts the Review 1 of the pull requests it opens and is no collaborator. Only its
+            # current login; a name no App holds is never listed (anyone could register it).
+            case "${login}" in
+              "dfx-agent[bot]") allowed="${login}"; break ;;
+            esac
+            [[ "${login}" =~ ^[A-Za-z0-9-]+$ ]] || continue
+            if ! permission=$(gh api "repos/${REPO}/collaborators/${login}/permission" 2>&1); then
+              if [[ "${permission}" == *"HTTP 404"* ]]; then
+                continue
+              fi
+              echo "${permission}" >&2
+              exit 1
+            fi
+            # Decided on `permission`, not `role_name`: a custom role based on write shows `write` there.
+            role=$(jq -r '.permission // ""' <<< "${permission}")
+            case "${role}" in
+              admin|maintain|write) allowed="${login}"; break ;;
+            esac
+          done
+          if [ -z "${allowed}" ]; then
+            echo "::notice::No author of a Review 1 comment for ${head_sha} of #${PR} has write access; no CI."
+            exit 0
+          fi
+          echo "Review 1 for ${head_sha} by ${allowed} (write access)."
+          # The light workflow as the head commit has it (read as data, never run). Only a workflow whose
+          # workflow_dispatch declares the inputs pr and head carries the head check, so only such a one is dispatched.
+          # A branch created before the CI start rule carries the old one (no inputs, no head check): it is skipped with
+          # the remedy, as is a workflow without workflow_dispatch or no file at the head. Any other error fails the run.
+          for workflow in ${LIGHT_WORKFLOWS}; do
+            if ! definition=$(gh api -H "Accept: application/vnd.github.raw" "repos/${REPO}/contents/.github/workflows/${workflow}?ref=${head_sha}" 2>&1); then
+              if [[ "${definition}" == *"HTTP 404"* ]]; then
+                echo "::notice::${workflow} does not exist at ${head_sha}; nothing dispatched. Take develop into the branch once, then post Review 1 for the new head."
+                continue
+              fi
+              echo "${definition}" >&2
+              exit 1
+            fi
+            mode=$(yq -o=json '.' <<< "${definition}" | jq -r '
+              (.on // .true // null) as $on
+              | ($on | type == "object" and ((.workflow_dispatch // null) | type == "object")
+                  and ((.workflow_dispatch.inputs // null) | type == "object" and has("pr") and has("head"))) as $inputs
+              | if $inputs then "inputs" else "none" end')
+            if [ "${mode}" != "inputs" ]; then
+              echo "::notice::${workflow} at ${head_sha} declares no inputs pr and head (a branch older than the CI start rule); nothing dispatched. Take develop into the branch once, then post Review 1 for the new head."
+              continue
+            fi
+            echo "Dispatching ${workflow} for #${PR} at ${head_ref} ${head_sha}."
+            gh workflow run "${workflow}" --repo "${REPO}" --ref "${head_ref}" -f pr="${PR}" -f head="${head_sha}"
+          done

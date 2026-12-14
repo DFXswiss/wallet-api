@@ -8,6 +8,8 @@ name: Auto Release PR
 # github-actions[bot]; a pull request of a pair opened by anyone else is closed, and so is every pull request of this
 # repository from develop or staging into staging or main that is no pair (develop -> main), whoever opened it.
 # An AI agent may merge develop -> staging under the conditions in CONTRIBUTING.md; only a person merges staging -> main.
+# Before a pair's release pull request is opened or left open, scripts/release-ancestry.sh must hold for the pair (the
+# same check as the status "Release source branch"); otherwise the run fails with the offending commits and the repair.
 on:
   push:
     branches: [develop, staging]
@@ -41,6 +43,7 @@ jobs:
         run: |
           set -euo pipefail
           bot='github-actions[bot]'
+          failed=''
           # A pull request of this repository from a release branch into a release base that is no pair (develop ->
           # main) shares the head SHA of a release pull request and fails its commit status "Release source branch":
           # it is closed, whoever opened it.
@@ -79,12 +82,22 @@ jobs:
               echo "Closing #${number}, opened by ${author}."
               gh pr close "${number}" --repo "${GITHUB_REPOSITORY}" --comment "${close_note}"
             done <<< "${open_prs}"
+            # The ancestry check of the status "Release source branch" (scripts/release-ancestry.sh): one merge base,
+            # and into main no main commit outside staging but the release merges of staging. It runs also while the
+            # release pull request is open, because a push to its head updates it; a failure fails this run after the
+            # other pair.
+            git fetch --quiet origin "+refs/heads/${head}:refs/remotes/origin/${head}" "+refs/heads/${base}:refs/remotes/origin/${base}"
+            if ! bash scripts/release-ancestry.sh "${base}" "origin/${base}" "origin/${head}"; then
+              echo "::error::${head} -> ${base}: the ancestry check failed; the release pull request is not opened; an open one stays blocked (conflicting on GitHub, or failing Release source branch) until the history is repaired (see above)."
+              failed="${failed} ${head}->${base}"
+              continue
+            fi
+
             if [ -n "${bot_pr}" ]; then
               echo "::notice::Release pull request #${bot_pr} ${head} -> ${base} from ${bot} is already open; skipping."
               continue
             fi
 
-            git fetch --quiet origin "+refs/heads/${head}:refs/remotes/origin/${head}" "+refs/heads/${base}:refs/remotes/origin/${base}"
             ahead=$(git rev-list --count "origin/${base}..origin/${head}")
             echo "::notice::Commits of ${head} ahead of ${base}: ${ahead}"
             if [ "${ahead}" = "0" ]; then
@@ -117,3 +130,7 @@ jobs:
             gh pr create --repo "${GITHUB_REPOSITORY}" --draft --base "${base}" --head "${head}" \
               --title "Release: ${head} -> ${base}" --body "${body}"
           done
+          if [ -n "${failed}" ]; then
+            echo "::error::Ancestry check failed for:${failed}"
+            exit 1
+          fi
