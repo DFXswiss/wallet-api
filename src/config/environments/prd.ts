@@ -17,19 +17,19 @@ export const PrdEnvironment: EnvironmentConfig = {
   // WalletFeatureDisabled; lastPasskeyConfirmation has no route: while off, revoke/finish revokes the last passkey.
   walletFeatures: {
     assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
-    bitcoinCancel: false, // cancel an unconfirmed outgoing Bitcoin payment with a replacement (.../outgoing/:txid/cancel)
-    businessReceipts: false, // PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/...)
-    chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
-    customFeeRate: false, // bounds of a custom fee rate in GET .../fees and their check in POST .../prepare
-    dfxHistory: false, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
+    bitcoinCancel: true, // cancel an unconfirmed outgoing Bitcoin payment with a replacement (.../outgoing/:txid/cancel)
+    businessReceipts: true, // PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/...)
+    chainReceipts: true, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
+    customFeeRate: true, // bounds of a custom fee rate in GET .../fees and their check in POST .../prepare
+    dfxHistory: true, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
     fiatBalances: false, // EUR and CHF balances of the linked DFX account
-    fiatValues: false, // GET /v1/wallet/prices/btc/value and fiat of prepare: values in CHF, EUR, USD
+    fiatValues: true, // GET /v1/wallet/prices/btc/value and fiat of prepare: values in CHF, EUR, USD
     hardwareWallets: false, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
-    lastPasskeyConfirmation: false, // revoke/finish refuses the last passkey without confirmLast (M-05)
+    lastPasskeyConfirmation: true, // revoke/finish refuses the last passkey without confirmLast (M-05)
     opaqueHistoryIds: false, // random history entry ids that do not reveal the txid, historyId of the Bitcoin rows
-    passwordWallet: false, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
+    passwordWallet: true, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
-    sessionReloadSecret: false, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload
+    sessionReloadSecret: true, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload
     ultra: false, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
     walletManagement: false, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets
   },
