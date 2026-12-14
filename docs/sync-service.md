@@ -786,6 +786,14 @@ again.
   and is stored as a short code in `dfx_link.last_error` (`unreachable`, `http-<status>`, `malformed`), never as text of
   the answer. A failing link does not stop the others; the run fails, so `/health` shows it, only when the DFX API
   failed every link it tried.
+- **Request budget.** The DFX API allows 60 requests per minute on each of the two history routes for one client
+  network, and every link of this service shares that one, because all its requests come from one address. The job
+  therefore sends at most 50 requests per route within any minute (`LINK_REQUEST_LIMIT`, a sliding window in memory,
+  `src/sync/dfx/request-budget.ts`), and nothing in the first minute after a start, while the DFX API may still count the
+  requests of the process before. When a route's budget is used up, the run stops asking that route; the links left
+  stay due and are taken first by a later run, so with more links than the budget covers (about 250 on the 5-minute
+  schedule) each link is read less often, never refused. A 429 of the DFX API delays the link like any failure and
+  holds the route back for a whole minute.
 - **Refusal.** 401 or 403 of the DFX API, or a credential that does not open with the configured key (another key id,
   another account, changed bytes), ends the link as `refused` (`credential-refused`, `credential-unreadable`): the
   credential and the account's DFX rows are deleted, its `fiat_*` rows included. Only `dfx.links` ends a link;

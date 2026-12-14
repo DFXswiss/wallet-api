@@ -1,8 +1,12 @@
 import type { StoredFiatMovement } from '../../../src/fiat/fiat-history';
 import { DfxHttpError } from '../../../src/sync/dfx/dfx-client';
+import { credentialKeyId, parseX25519PublicKey, sealCredential } from '../../../src/dfx-history/credential-seal';
 import {
   IDLE_SYNC_MS,
+  LINK_BATCH,
   LINK_JOB,
+  LINK_REQUEST_LIMIT,
+  LINK_REQUEST_WINDOW_MS,
   MATCH_BATCH,
   MATCH_JOB,
   OPEN_SYNC_MS,
@@ -12,6 +16,7 @@ import {
   REVOKE_GIVE_UP_MS,
   dfxModule,
   failureCode,
+  linkBudgets,
   linkJob,
   matchJob,
   retryAt,
@@ -35,7 +40,7 @@ const link = (account: string, fields: Partial<DueLink> = {}): DueLink => ({
   ...fields,
 });
 
-function fakes(options: { revocations?: DueLink[]; links?: DueLink[] } = {}) {
+function fakes(options: { revocations?: DueLink[]; links?: DueLink[]; now?: () => number } = {}) {
   const calls: unknown[][] = [];
   const links = {
     dueRevocations: jest.fn(async () => options.revocations ?? []),
@@ -62,7 +67,7 @@ function fakes(options: { revocations?: DueLink[]; links?: DueLink[] } = {}) {
   };
   const trigger = jest.fn();
   const log = new MemoryLogger();
-  const job = linkJob(links, client, box, trigger, log, () => NOW);
+  const job = linkJob(links, client, box, trigger, log, options.now ?? (() => NOW));
   return { calls, links, client, box, trigger, log, job };
 }
 
@@ -199,6 +204,77 @@ describe('DFX link job', () => {
     expect(failureCode('thrown text')).toBe('unreachable');
     expect(retryAt(0, 0).getTime()).toBe(RETRY_MIN_MS);
     expect(retryAt(100, 0).getTime()).toBe(RETRY_MAX_MS);
+  });
+
+  it('sends at most the request limit per route and window, whatever the number of due links', async () => {
+    let now = NOW;
+    const many = (prefix: string) => Array.from({ length: LINK_BATCH }, (_, i) => link(`${prefix}${i}`));
+    const { links, client, calls, job } = fakes({ revocations: many('r'), links: many('l'), now: () => now });
+    // three runs of the 10-second loop within one minute: 20 + 20 + 10 requests per route, then none
+    for (let run = 0; run < 4; run += 1) {
+      await job.run();
+    }
+    expect(LINK_REQUEST_LIMIT).toBe(50);
+    expect(client.revoke).toHaveBeenCalledTimes(LINK_REQUEST_LIMIT);
+    expect(client.history).toHaveBeenCalledTimes(LINK_REQUEST_LIMIT);
+    // the links left over are neither ended nor deferred: they stay due for a later run
+    expect(calls.filter(([kind]) => kind === 'defer')).toEqual([]);
+
+    // a credential that does not open takes no request, so it ends also while the budget is used up
+    links.dueRevocations.mockResolvedValueOnce([link('x', { keyId: 'other' })]);
+    links.dueLinks.mockResolvedValueOnce([link('y', { keyId: 'other' }), link('z')]);
+    await job.run();
+    expect(calls.slice(-2)).toEqual([
+      ['end', link('x', { keyId: 'other' }), 'revoking', 'revoked', 'credential-unreadable'],
+      ['end', link('y', { keyId: 'other' }), 'active', 'refused', 'credential-unreadable'],
+    ]);
+    expect(client.history).toHaveBeenCalledTimes(LINK_REQUEST_LIMIT);
+
+    now += LINK_REQUEST_WINDOW_MS;
+    await job.run();
+    expect(client.revoke).toHaveBeenCalledTimes(LINK_REQUEST_LIMIT + LINK_BATCH);
+    expect(client.history).toHaveBeenCalledTimes(LINK_REQUEST_LIMIT + LINK_BATCH);
+  });
+
+  it('asks a route nothing more for a window after the DFX API answered it 429', async () => {
+    let now = NOW;
+    const { calls, client, job } = fakes({ links: [link('a'), link('b'), link('c')], now: () => now });
+    client.history.mockRejectedValueOnce(new DfxHttpError(429));
+    await expect(job.run()).rejects.toThrow('DFX API failed every link of the run (1)');
+    expect(client.history).toHaveBeenCalledTimes(1);
+    // the link is delayed like after any failure, nothing ends
+    expect(calls).toEqual([['defer', link('a'), 'active', 'http-429', new Date(NOW + RETRY_MIN_MS)]]);
+
+    await expect(job.run()).resolves.toBeUndefined();
+    expect(client.history).toHaveBeenCalledTimes(1);
+
+    now += LINK_REQUEST_WINDOW_MS;
+    await job.run();
+    expect(client.history).toHaveBeenCalledTimes(4);
+  });
+
+  it('holds back the revocations after a 429 and goes on reading the histories', async () => {
+    const { calls, client, job } = fakes({ revocations: [link('a'), link('b')], links: [link('c')] });
+    client.revoke.mockRejectedValueOnce(new DfxHttpError(429));
+    await expect(job.run()).resolves.toBeUndefined();
+    expect(client.revoke).toHaveBeenCalledTimes(1);
+    expect(client.history).toHaveBeenCalledTimes(1);
+    expect(calls[0]).toEqual(['defer', link('a'), 'revoking', 'http-429', new Date(NOW + RETRY_MIN_MS)]);
+    // any other failure leaves the budget as it is
+    const other = fakes({ revocations: [link('a'), link('b')] });
+    other.client.revoke.mockRejectedValueOnce(new DfxHttpError(503));
+    await other.job.run();
+    expect(other.client.revoke).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives the routes budgets of their own, used up at the start only when asked', () => {
+    const fresh = linkBudgets(() => NOW);
+    expect([fresh.revoke.available(), fresh.history.available()]).toEqual([LINK_REQUEST_LIMIT, LINK_REQUEST_LIMIT]);
+    fresh.history.take();
+    expect(fresh.revoke.available()).toBe(LINK_REQUEST_LIMIT);
+    const started = linkBudgets(() => NOW, true);
+    expect([started.revoke.available(), started.history.available()]).toEqual([0, 0]);
+    expect(linkBudgets().history.available()).toBe(LINK_REQUEST_LIMIT);
   });
 
   it('uses the clock by default', () => {
@@ -388,5 +464,40 @@ describe('DFX history module', () => {
     expect(module.jobs.map((job) => job.name)).toEqual([MATCH_JOB, LINK_JOB]);
     const off = await withSwitchesAsync('dev', { walletFeatures: { dfxHistory: false } }, () => dfxModule()(ctx));
     expect(off.jobs).toEqual([]);
+  });
+
+  it('sends the DFX API nothing in the first window after the start', async () => {
+    const keys = testKeys();
+    const recipient = parseX25519PublicKey(keys.publicKey, 'key');
+    const row = {
+      wallet_account_id: 'a',
+      credential: sealCredential(CREDENTIAL, 'a', recipient),
+      key_id: credentialKeyId(recipient),
+      failures: 0,
+      updated_at: new Date(NOW - 1000),
+    };
+    const db = new RecordingDb((sql, params) =>
+      sql.includes('FROM "dfx_link"') && params[0] === 'active' ? [row] : [],
+    );
+    const { context: ctx } = context({
+      SYNC_DFX_API_URL: 'http://dfx-api:3000',
+      SYNC_DFX_CREDENTIAL_KEY: keys.privateKey,
+    });
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(NOW);
+    const fetch = jest.spyOn(global, 'fetch').mockImplementation(async () => new Response(null, { status: 503 }));
+    try {
+      const module = await dfxModule(() => true)({ ...ctx, db: db as never });
+      const linkSync = module.jobs[1];
+      expect(linkSync.name).toBe(LINK_JOB);
+      await expect(linkSync.run()).resolves.toBeUndefined();
+      expect(fetch).not.toHaveBeenCalled();
+
+      clock.mockReturnValue(NOW + LINK_REQUEST_WINDOW_MS);
+      await expect(linkSync.run()).rejects.toThrow('DFX API failed every link of the run (1)');
+      expect(fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.mockRestore();
+      fetch.mockRestore();
+    }
   });
 });

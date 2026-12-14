@@ -10,6 +10,7 @@ import { parseDfxHistory } from './dfx-parser';
 import { DfxStore, DueLink } from './dfx-store';
 import { dfxState, fingerprint, matchHistory } from './history-matcher';
 import { HistoryStore, SERIALIZATION_FAILURE } from './history-store';
+import { RequestBudget } from './request-budget';
 
 export const LINK_JOB = 'dfx.links';
 export const MATCH_JOB = 'history.match';
@@ -30,6 +31,30 @@ export const RETRY_MIN_MS = 60_000;
 export const RETRY_MAX_MS = 60 * 60_000;
 /** An unlinked credential the DFX API did not take back within this time is deleted all the same. */
 export const REVOKE_GIVE_UP_MS = 24 * 60 * 60_000;
+/**
+ * Requests per route of the DFX API within one window. The DFX API allows 60 per minute on each history route for one
+ * client network, and every link of this service shares that one: the job stays at 50, below the limit.
+ */
+export const LINK_REQUEST_LIMIT = 50;
+export const LINK_REQUEST_WINDOW_MS = 60_000;
+
+/** One budget per route of the DFX API: the revocation and the history read are limited separately there. */
+export type LinkBudgets = { revoke: RequestBudget; history: RequestBudget };
+
+/** The budgets of the link job; `startUsed` holds back every request during the first window (RequestBudget). */
+export function linkBudgets(now: () => number = Date.now, startUsed = false): LinkBudgets {
+  return {
+    revoke: new RequestBudget(LINK_REQUEST_LIMIT, LINK_REQUEST_WINDOW_MS, now, startUsed),
+    history: new RequestBudget(LINK_REQUEST_LIMIT, LINK_REQUEST_WINDOW_MS, now, startUsed),
+  };
+}
+
+/** The DFX API refused the request for its limit: the route gets no further request within the window. */
+function throttled(error: unknown, budget: RequestBudget): void {
+  if (error instanceof DfxHttpError && error.status === 429) {
+    budget.useUp();
+  }
+}
 
 /** States in which a business transaction waits for nothing the next minutes. */
 const IDLE_STATES = new Set(['completed', 'failed', 'returned', 'unassigned']);
@@ -55,7 +80,9 @@ export function retryAt(failures: number, now: number): Date {
 /**
  * The link job: revokes the credentials of unlinked accounts at the DFX API and deletes them, then reads the history of
  * every due link and replaces its DFX rows. A failing link waits (backoff) and does not stop the others; the run fails
- * only when the DFX API failed every link it tried, so `/health` shows an outage of the DFX API.
+ * only when the DFX API failed every link it tried, so `/health` shows an outage of the DFX API. Every request takes one
+ * unit of the budget of its route first; when it is used up, the run stops asking that route and the links left stay
+ * due, in the order of their due time, for a later run. A 429 of the DFX API uses the route's budget up for a window.
  */
 export function linkJob(
   links: Links,
@@ -64,6 +91,7 @@ export function linkJob(
   trigger: (job: string) => void,
   log: SyncLogger,
   now: () => number = Date.now,
+  budgets: LinkBudgets = linkBudgets(now),
 ): SyncJob {
   const open = (link: DueLink) =>
     link.keyId === box.keyId ? box.open(link.credential, link.walletAccountId) : undefined;
@@ -76,6 +104,9 @@ export function linkJob(
       let changed = false;
       for (const link of await links.dueRevocations(LINK_BATCH)) {
         const credential = open(link);
+        if (credential !== undefined && !budgets.revoke.take()) {
+          break;
+        }
         try {
           if (credential !== undefined) {
             tried += 1;
@@ -87,6 +118,7 @@ export function linkJob(
           changed = (await links.end(link, 'revoking', 'revoked', error)) || changed;
         } catch (error) {
           failed += 1;
+          throttled(error, budgets.revoke);
           if (now() - link.updatedAt.getTime() >= REVOKE_GIVE_UP_MS) {
             log.warn('DFX credential not revoked at the DFX API, deleted', { error: failureCode(error) });
             changed = (await links.end(link, 'revoking', 'revoked', 'revoke-failed')) || changed;
@@ -100,6 +132,9 @@ export function linkJob(
         if (credential === undefined) {
           changed = (await links.end(link, 'active', 'refused', 'credential-unreadable')) || changed;
           continue;
+        }
+        if (!budgets.history.take()) {
+          break;
         }
         tried += 1;
         try {
@@ -119,6 +154,7 @@ export function linkJob(
           changed = (await links.saveHistory(link, history.rows, next)) || changed;
         } catch (error) {
           failed += 1;
+          throttled(error, budgets.history);
           await links.defer(link, 'active', failureCode(error), retryAt(link.failures, now()));
         }
       }
@@ -200,7 +236,17 @@ export const dfxModule =
     if (dfx.link === null) {
       log.warn('DFX link sync not configured: SYNC_DFX_API_URL and SYNC_DFX_CREDENTIAL_KEY are unset');
     } else {
-      jobs.push(linkJob(new DfxStore(db), new DfxHistoryClient(dfx.link.apiUrl), dfx.link.box, trigger, log));
+      jobs.push(
+        linkJob(
+          new DfxStore(db),
+          new DfxHistoryClient(dfx.link.apiUrl),
+          dfx.link.box,
+          trigger,
+          log,
+          Date.now,
+          linkBudgets(Date.now, true),
+        ),
+      );
     }
     return { jobs };
   };

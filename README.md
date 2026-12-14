@@ -2208,8 +2208,9 @@ How it works, under the architecture rule:
    cannot open them again; only the sync service holds the private key (`src/sync/dfx/credential-box.ts`, the one file
    of the repository that decrypts, and only this format).
 2. **Sync.** The sync service reads the account's business transactions from the DFX API with the credential
-   (`dfx.links`, every 30 s while a business transaction of the last day is open, else every 5 minutes) and replaces
-   the account's rows of `dfx_transaction`. A credential the DFX API refuses (401, 403) or that does not open with the
+   (`dfx.links`, every 30 s while a business transaction of the last day is open, else every 5 minutes, and at most 50
+   requests per route of the DFX API and minute for all links together; docs/sync-service.md, "Request budget") and
+   replaces the account's rows of `dfx_transaction`. A credential the DFX API refuses (401, 403) or that does not open with the
    sync service's key is deleted, and the link becomes `refused`. With the same credential the sync service also reads
    the EUR and CHF balances of the account (section "Fiat balances"), so the user links once.
 3. **Matching.** The sync service joins them with the wallet's chain transactions (`history.match`,
