@@ -2,7 +2,7 @@ import { EnvironmentConfig } from './environment-config';
 
 // PRD: the configuration of this environment, selected by ENVIRONMENT=prd.
 export const PrdEnvironment: EnvironmentConfig = {
-  // The chain families the wallet offers. The launch configuration was Bitcoin on-chain only (owner decision 2026-11-27).
+  // The chain families the wallet offers (README.md, "Wallet families").
   walletFamilies: {
     bitcoin: true, // Bitcoin on-chain: Esplora paths from the database, bitcoin addresses, /v1/wallet/bitcoin/* routes
     spark: false, // Spark and Lightning: spark addresses, LNURL and Lightning-address lookup (403 while off)
