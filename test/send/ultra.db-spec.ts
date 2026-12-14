@@ -241,7 +241,8 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       for (const change of [{ amount: undefined }, { sendAll: true }, { amount: 'max' }, { amount: '0' }]) {
         expect(await code(ultra.prepare(ACCOUNT, REGTEST, prepareDto(change)))).toBe('AmountInvalid');
       }
-      for (const feeRate of [0, 1.5, 1001, 'turbo']) {
+      // Rates are multiples of 0.1 sat/vB from the relay minimum of 0.1 (1.5 is one).
+      for (const feeRate of [0, 0.05, 1.55, 1001, 'turbo']) {
         expect(await code(ultra.prepare(ACCOUNT, REGTEST, prepareDto({ feeRate })))).toBe('FeeRateChoiceInvalid');
       }
       expect(await code(ultra.prepare(ACCOUNT, REGTEST, prepareDto({ destination: 'nope' })))).toBe(
