@@ -11,7 +11,9 @@
         "**/workflow-*.spec.ts",
         "**/release-workflows.spec.ts",
         "**/workflow-ci-rule.fixtures.ts",
-        "test/esplora-allowlist.spec.ts"
+        "test/esplora-allowlist.spec.ts",
+        "test/release-ancestry.spec.ts",
+        "scripts/release-ancestry.test.sh"
       ]
     }
   }

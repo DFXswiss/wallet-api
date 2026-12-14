@@ -738,6 +738,9 @@ rebased. If a condition cannot be met, it does not merge and reports what is
 missing. An AI agent never merges into `main`, the production branch: only the owner merges the release pull request
 into `main`.
 
+A new test that holds the register of a rule's exceptions (an allowlist, an exemption list, CI or workflow pins) is
+added to the `except` list of the tests class in `.github/auto-merge.json` in the same pull request.
+
 ### Branch flow and deployments
 
 Every pull request targets `develop`. The release path is `develop` -> `staging` -> `main`: a push to `develop` deploys DEV and a push to `staging` deploys STG; a push to `main` only publishes the image tag `latest`, and PRD is rolled out only after two valid approvals from whitelisted keys (section "Production rollout"). `.github/workflows/auto-release-pr.yaml` runs after every push to `develop` or `staging` (and by hand) and opens the release pull requests `develop` -> `staging` and `staging` -> `main` whenever the head has commits the base lacks and no such pull request is open; nobody opens a release pull request by hand. The check `Release source branch` fails a pull request into `staging` whose head is not this repository's `develop` and one into `main` whose head is not this repository's `staging`. Release pull requests are merged with a merge commit. An AI agent may merge into `develop` and, under the conditions of this file, the release pull request `develop` -> `staging`; only a person merges `staging` -> `main`.
