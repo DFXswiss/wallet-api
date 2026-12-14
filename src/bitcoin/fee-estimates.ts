@@ -28,8 +28,17 @@ export type FeeRateLimits = { min: number; max: number };
  * rates): `min` is the relay minimum, `max` is five times `fast`, at least 10 and at most
  * {@link MAX_FEE_RATE_SAT_PER_VB}. Above `max` a payment would pay far more than the network asks for the next block,
  * which is a typing error rather than a choice; below `min` a node would not relay it.
+ *
+ * `wide` (feature `nextBlockFee`): `max` is {@link MAX_FEE_RATE_SAT_PER_VB} whatever the rates say. The narrow bound
+ * follows `fast`, which lags a fee spike (the node's estimate is built from blocks already mined), so in a quiet
+ * network it stopped at 10 sat/vB and refused the rate a user needs exactly when the mempool fills up; it also sat
+ * below the next-block rate. The fixed bound is the bound of `feeRateSatPerVb` itself and of the wallet library; the
+ * guard against a typing error is the app's warning before the payment is confirmed, not a refusal here.
  */
-export function customFeeRateLimits(rates: FeeRates): FeeRateLimits {
+export function customFeeRateLimits(rates: FeeRates, wide = false): FeeRateLimits {
+  if (wide) {
+    return { min: MIN_CUSTOM_FEE_RATE, max: MAX_FEE_RATE_SAT_PER_VB };
+  }
   return {
     min: MIN_CUSTOM_FEE_RATE,
     max: Math.min(
@@ -69,4 +78,70 @@ export function feeRatesFromEstimates(estimates: Map<number, number>): FeeRates 
   const normal = Math.min(fast, pick(estimates, FEE_TARGETS.normal));
   const slow = Math.min(normal, pick(estimates, FEE_TARGETS.slow));
   return { fast, normal, slow };
+}
+
+/**
+ * The mempool fee histogram as electrs (romanz/electrs 0.12, the Electrum server of the sync service) answers
+ * `mempool.get_fee_histogram` and the sync service stores it (`btc_fee_estimate.mempool_histogram`): `[feeRate, vsize]`
+ * pairs, highest rate first, one per power-of-two band of whole sat/vB. electrs labels a band with its highest whole
+ * rate (`2^k - 1` for the band from `2^(k-1)` up to below `2^k`, `0` for the band below 1 sat/vB), so every
+ * transaction of a pair pays less than its rate + 1 (src/mempool.rs of electrs, `FeeHistogram`).
+ */
+export type FeeHistogram = ReadonlyArray<readonly [number, number]>;
+
+/**
+ * Depth of the next-block rate: a payment at that rate has less than this much vsize of the mempool paying as much or
+ * more ahead of it. A block holds about 1,000,000 vB; the rest of the block takes the transactions that pay more and
+ * arrive before the block is found. Chosen with the backtest of DFXswiss/wallet-api#167: of 2,720 mempool states of
+ * mempool.space (2026-12-08 to 2026-12-15), the rate this method gives with electrs' bands was at least the lowest
+ * fee rate of the next block in 2,717 (99.89 %); 25,000 vB made 99.74 % and 50,000 vB 99.49 %.
+ */
+export const NEXT_BLOCK_DEPTH_VB = 10_000;
+
+/**
+ * Feature `nextBlockFee`: the integer rate that puts a payment ahead of all but less than {@link NEXT_BLOCK_DEPTH_VB}
+ * of the mempool, so it sits at the top of the projected next block, never below `fast` and never above
+ * {@link MAX_FEE_RATE_SAT_PER_VB}. The rate is one above the label of the pair at which the vsize from the top reaches
+ * the depth: it pays more than every transaction of that pair (see {@link FeeHistogram}), so only the pairs above it
+ * are ahead. When the whole mempool is smaller than the depth, every transaction fits, and the rate is `fast`.
+ * Rounded like every rate here ({@link roundUpRate}). `undefined` for a histogram that is no list of finite
+ * non-negative pairs with falling rates, so a damaged row never produces a rate.
+ *
+ * No rate guarantees the next block: a block found before the payment has reached the miners' templates, an empty
+ * block, and a miner's own choice are outside any fee rate (README.md, "GET fees").
+ */
+export function nextBlockFeeRate(histogram: unknown, fast: number): number | undefined {
+  if (!isFeeHistogram(histogram)) {
+    return undefined;
+  }
+  let ahead = 0;
+  for (const [rate, vsize] of histogram) {
+    ahead += vsize;
+    if (ahead >= NEXT_BLOCK_DEPTH_VB) {
+      return Math.min(MAX_FEE_RATE_SAT_PER_VB, Math.max(fast, roundUpRate(rate + 1)));
+    }
+  }
+  return Math.min(MAX_FEE_RATE_SAT_PER_VB, fast);
+}
+
+/** A list of `[feeRate, vsize]` pairs of finite non-negative numbers, rates strictly falling. */
+export function isFeeHistogram(value: unknown): value is FeeHistogram {
+  if (!Array.isArray(value)) {
+    return false;
+  }
+  let previous = Number.POSITIVE_INFINITY;
+  for (const pair of value) {
+    if (!Array.isArray(pair) || pair.length !== 2) {
+      return false;
+    }
+    const [rate, vsize] = pair as unknown[];
+    if (typeof rate !== 'number' || typeof vsize !== 'number' || !Number.isFinite(rate) || !Number.isFinite(vsize)) {
+      return false;
+    }
+    if (rate < 0 || vsize < 0 || rate >= previous) {
+      return false;
+    }
+    previous = rate;
+  }
+  return true;
 }

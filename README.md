@@ -128,6 +128,7 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
     "fiatValues": false,
     "hardwareWallets": false,
     "lastPasskeyConfirmation": false,
+    "nextBlockFee": false,
     "passwordWallet": false,
     "portfolioHistory": true,
     "sessionReloadSecret": false,
@@ -247,6 +248,10 @@ field or value of a route that stays on refuses it while off as named below, wit
   passkey is revoked as any other. The app's full-stack E2E (DFXswiss/app,
   `e2e-stack/specs/passkey-wallet-block.spec.ts`) tests the refusal against a local run of this service, so it needs
   the switch on in `loc.ts`. Switching it on in Staging and Production waits for the app that sends `confirmLast`.
+- `nextBlockFee`: `nextBlock` of `GET fees`, and, with `customFeeRate`, the custom bound up to 1000 sat/vB (section
+  "`GET fees`"). It switches no route: while it is off, `GET fees` has no `nextBlock` and `custom` and prepare keep
+  the bound of `customFeeRate`, exactly as before the feature. The sync service stores the mempool fee histogram
+  whatever the switch says.
 - `passwordWallet`: the wallet seed of a passkey without PRF under a personal password (section "Password wallet"):
   `GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password/begin` and `POST /v1/wallet/seed/password`, the
   field `seedProtection` of `POST /v1/wallet/register/finish` (while off, a request that carries it answers 403
@@ -1081,7 +1086,8 @@ with `renderReceiptPdf`; see [docs/receipts.md](docs/receipts.md).
 
 ### `GET fees`
 
-Response 200: `{ blockchain, source, unit: "sat/vB", rates: { fast, normal, slow }, syncedAt, stale }`. Rates are
+Response 200: `{ blockchain, source, unit: "sat/vB", rates: { fast, normal, slow }, syncedAt, stale }` (with
+`custom` and `nextBlock` of the features below). Rates are
 integers taken from the node's estimates that the sync service stores (`btc_fee_estimate`) for the targets 1, 6, and
 144 blocks (the next target above, or the largest present), rounded up after subtracting 0.05 sat/vB
 (`ceil(rate - 0.05)`, no further rounding: 1.05 gives 1, 1.0501 gives 2), at least 1, and with
@@ -1105,6 +1111,29 @@ fallback rates included):
 For example `rates: { fast: 12, normal: 6, slow: 2 }` gives `custom: { min: 1, max: 60 }`, and `fast: 1` gives
 `max: 10`. Prepare checks the same bounds against the stored estimates when it runs; with `stale: true` the bounds may
 differ from those prepare finds. While the feature is off there is no `custom`.
+
+While the feature `nextBlockFee` is on as well, `max` is 1000 whatever `fast` is: the bound of `feeRateSatPerVb`
+itself. The narrow bound follows `fast`, which lags a rising network (the node's estimate comes from blocks already
+mined), so it refused the rate a payment needs exactly when the mempool fills up, and it could lie below `nextBlock`.
+The guard against a typing error is the app's warning before the payment is confirmed; prepare still refuses a fee
+above the amount (422 `FeeExceedsAmount`).
+
+While the feature `nextBlockFee` is on (section "Features"), the answer adds `nextBlock`, an integer sat/vB for a
+payment that should be in the next block. The sync service stores the mempool fee histogram of its Electrum server
+with the estimates (`mempool.get_fee_histogram`; `btc_fee_estimate.mempool_histogram`, its top 4,000,000 vB).
+electrs 0.12 answers one pair per power-of-two band of whole sat/vB, labelled with the band's highest whole rate.
+`nextBlock` is one above the label of the band at which the vsize from the top reaches 10,000 vB, so less than
+10,000 vB of the mempool pays as much or more; at least `fast`, at most 1000; `fast` when the mempool is smaller.
+Without a stored histogram (a server that refuses the method, or before the first fee run) there is no `nextBlock`.
+
+How the depth was chosen, and what it does not promise (DFXswiss/wallet-api#167): on 2,720 mempool states of
+mempool.space between 2026-12-08 and 2026-12-15 (one per minute for one day, one per five minutes for one week,
+leaving out every state with a block inside), the rate was at least the lowest fee rate of the next block in 2,717
+(99.89 %); 25,000 vB made 99.74 %, 50,000 vB 99.49 %, and the projected first block alone (1,000,000 vB) 85 %. That
+is too few states to show 99.9 % (3,000 without a miss would be needed), and no fee rate can promise the next block:
+the next block can be found before the payment has reached the miners' templates (with 10 s from sending to the
+templates, 1.7 % of payments), 13 of 4,665 blocks of the 32 days before were empty (0.28 %), and a miner may leave a
+payment out. `nextBlock` is the rate that makes the fee rate no reason to miss the next block.
 
 Errors: 404 `EsploraNotConfigured` (unknown `:blockchain`, or `BitcoinRegtest` on `prd`); 503
 `FeeEstimatesUnavailable`.

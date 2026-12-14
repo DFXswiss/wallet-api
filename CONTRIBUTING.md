@@ -894,7 +894,10 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    `feeRateSatPerVb` in `POST prepare` (422 `FeeRateOutOfRange`, `feeRateLimits`), and while it is off both answer
    exactly as before the feature (README.md, "Features"; `test/custom-fee-rate.spec.ts` tests both positions).
    Recommendation: keep it so; refusing `feeRateSatPerVb` while the feature is off would break the clients that send
-   it today. Deviation: `passwordWallet` is also a request value of
+   it today. Deviation: `nextBlockFee` refuses no route either: it adds `nextBlock` to `GET fees` and widens the bound
+   of `customFeeRate`, and while it is off both routes answer exactly as before (`test/next-block-fee.spec.ts` tests
+   both positions); the fee job of the sync service stores the mempool fee histogram whatever it says.
+   Recommendation: keep it so; the histogram is one more read of the same job. Deviation: `passwordWallet` is also a request value of
    the imported-seed writes, which stay on, and of the key slots of the wallet routes (`walletManagement`): while it is
    off, a `passphrase` slot answers 400 `SlotKindNotSupported`
    (not 403) after the session check, the JSON type check, and the write budget of the route (429

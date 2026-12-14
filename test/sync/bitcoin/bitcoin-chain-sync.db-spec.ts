@@ -375,6 +375,34 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect(row.estimates).toEqual({ '1': 12.345, '2': 12.345, '3': 12.345, '6': 12.345 });
       expect(FEE_TARGETS).toEqual(expect.arrayContaining([1, 6, 144]));
     });
+
+    it('stores the top of the mempool fee histogram with the estimates, and null for none or a damaged one', async () => {
+      const histogram = () =>
+        one<{ mempool_histogram: unknown }>(`SELECT "mempool_histogram" FROM "btc_fee_estimate"`).then(
+          (row) => row.mempool_histogram,
+        );
+      await connect();
+      // This mock does not know the method yet: the estimates are stored, the histogram is null.
+      await sync.syncFees();
+      expect(await histogram()).toBeNull();
+      mock.handlers['mempool.get_fee_histogram'] = () => [
+        [20.5, 3_000_000],
+        [10, 2_000_000],
+        [1, 50_000_000],
+      ];
+      await sync.syncFees();
+      expect(await histogram()).toEqual([
+        [20.5, 3_000_000],
+        [10, 2_000_000],
+      ]);
+      mock.handlers['mempool.get_fee_histogram'] = () => [
+        [1, 10],
+        [2, 10],
+      ];
+      await sync.syncFees();
+      expect(await histogram()).toBeNull();
+      delete mock.handlers['mempool.get_fee_histogram'];
+    });
   });
 
   describe('addresses and the gap limit', () => {

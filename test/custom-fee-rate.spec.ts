@@ -26,8 +26,9 @@ import { featuresWith } from './wallet-features.fixtures';
 
 const REGTEST = 'BitcoinRegtest';
 
-const ON = () => featuresWith({ customFeeRate: true });
-const OFF = () => featuresWith({ customFeeRate: false });
+// The narrow bound of customFeeRate alone; the wide bound of nextBlockFee is in next-block-fee.spec.ts.
+const ON = () => featuresWith({ customFeeRate: true, nextBlockFee: false });
+const OFF = () => featuresWith({ customFeeRate: false, nextBlockFee: false });
 
 /** The full error body of `FeeRateOutOfRange` with its bounds. */
 function outOfRange(min: number, max: number) {

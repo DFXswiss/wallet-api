@@ -27,6 +27,7 @@ import {
   parseRegisteredDescriptor,
 } from '../../bitcoin/chain/registered-descriptor';
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
+import { FeeHistogram, isFeeHistogram } from '../../bitcoin/fee-estimates';
 import type { HealthCheck } from '../health-server';
 import { ElectrumDisconnectedError, ElectrumTimeoutError } from './electrum-client';
 
@@ -112,6 +113,7 @@ export const ELECTRUM_METHODS = [
   'blockchain.block.header',
   'blockchain.block.headers',
   'blockchain.estimatefee',
+  'mempool.get_fee_histogram',
   'blockchain.scripthash.subscribe',
   'blockchain.scripthash.unsubscribe',
   'blockchain.scripthash.get_history',
@@ -123,6 +125,24 @@ export const ELECTRUM_METHODS = [
 
 /** Confirmation targets asked at `blockchain.estimatefee`; they cover today's fee choices (1, 6, 144) and Esplora's. */
 export const FEE_TARGETS = [1, 2, 3, 6, 12, 24, 144, 504, 1008];
+
+/** The part of the mempool fee histogram that is stored: the highest rates down to this much vsize (four blocks). */
+export const STORED_HISTOGRAM_VB = 4_000_000;
+
+/**
+ * The pairs of the histogram from the highest rate down to the first pair at which {@link STORED_HISTOGRAM_VB} is
+ * reached, that pair included; the next-block rate reads only the top, and the stored row stays small.
+ */
+export function topOfHistogram(histogram: FeeHistogram): FeeHistogram {
+  let ahead = 0;
+  for (let index = 0; index < histogram.length; index += 1) {
+    ahead += histogram[index][1];
+    if (ahead >= STORED_HISTOGRAM_VB) {
+      return histogram.slice(0, index + 1);
+    }
+  }
+  return histogram;
+}
 
 /** Rounds of gap extension per address run; more continue in the next run. */
 export const MAX_GAP_ROUNDS = 10;
@@ -576,7 +596,10 @@ export class BitcoinChainSync {
 
   /**
    * `blockchain.estimatefee` per target (electrs asks its node's `estimatesmartfee`), stored in sat/vB; targets the
-   * node cannot estimate yet (answer -1) are left out.
+   * node cannot estimate yet (answer -1) are left out. With them the mempool fee histogram of
+   * `mempool.get_fee_histogram` (the next-block rate of feature `nextBlockFee`, `nextBlockFeeRate`), stored whatever
+   * that switch says: its top {@link STORED_HISTOGRAM_VB}, or null when the server refuses it or answers something
+   * else, so a server without it never stops the estimates.
    */
   async syncFees(): Promise<void> {
     if (!this.electrum.connected) {
@@ -590,7 +613,18 @@ export class BitcoinChainSync {
         estimates[String(target)] = Math.round(answer * 1e8) / 1000;
       }
     }
-    await this.store.saveFees(estimates);
+    await this.store.saveFees(estimates, await this.feeHistogram());
+  }
+
+  /** The top of the mempool fee histogram, or null (see `syncFees`). */
+  private async feeHistogram(): Promise<FeeHistogram | null> {
+    let answer: unknown;
+    try {
+      answer = await this.electrum.request<unknown>('mempool.get_fee_histogram', []);
+    } catch {
+      return null;
+    }
+    return isFeeHistogram(answer) ? topOfHistogram(answer) : null;
   }
 
   // ---- addresses ---------------------------------------------------------------------------------------------------

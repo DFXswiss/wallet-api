@@ -9,10 +9,16 @@ import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
 import { storedEstimates } from '../bitcoin-send.service';
 import { decodeWalletAddresses } from '../bitcoin-network';
 import { WalletFeatures } from '../../config/wallet-features';
-import { FeeRateLimits, FeeRates, customFeeRateLimits, feeRatesFromEstimates } from '../fee-estimates';
+import {
+  FeeRateLimits,
+  FeeRates,
+  customFeeRateLimits,
+  feeRatesFromEstimates,
+  nextBlockFeeRate,
+} from '../fee-estimates';
 import { ChainAccountView, buildChainAccountView } from './chain-account';
 import { chainNetwork } from './chain-networks';
-import { ChainStore, PASSKEY_WALLET, WalletSelector } from './chain.store';
+import { ChainStore, FeeRow, PASSKEY_WALLET, WalletSelector } from './chain.store';
 import { ReceiveState, nextUnused, receiveState, receiveWindow } from './receive-scan';
 import { parseImportId, parseWalletSelector } from './wallet-selector';
 import { walletFixedAddresses } from './xpub-wallet';
@@ -47,6 +53,11 @@ export type ChainFees = {
   stale: boolean;
   /** Feature `customFeeRate`: the bounds of a custom fee rate, from `rates`; absent while it is off. */
   custom?: FeeRateLimits;
+  /**
+   * Feature `nextBlockFee`: the rate that puts a payment within the top of the projected next block
+   * (`nextBlockFeeRate`), at least `fast`; absent while it is off or while the row holds no histogram.
+   */
+  nextBlock?: number;
 };
 
 /** An Esplora answer from the database; `syncedAt` is when the sync service wrote the row (`Last-Modified`). */
@@ -191,26 +202,29 @@ export class ChainService {
     const syncedAt = row ? row.syncedAt.toISOString() : null;
     if (rates && row) {
       const stale = now.getTime() - row.syncedAt.getTime() > FEE_STALE_AFTER_MS;
-      return this.withCustom({ blockchain, source: 'sync', unit: 'sat/vB', rates, syncedAt, stale });
+      return this.withFeatures({ blockchain, source: 'sync', unit: 'sat/vB', rates, syncedAt, stale }, row);
     }
     if (network.feeFallback && this.environment !== undefined && this.environment !== 'prd') {
-      return this.withCustom({
-        blockchain,
-        source: 'fallback',
-        unit: 'sat/vB',
-        rates: { ...network.feeFallback },
-        syncedAt,
-        stale: false,
-      });
+      return this.withFeatures(
+        { blockchain, source: 'fallback', unit: 'sat/vB', rates: { ...network.feeFallback }, syncedAt, stale: false },
+        row,
+      );
     }
     throw walletError(503, 'FeeEstimatesUnavailable');
   }
 
-  /** `fees` with `custom` while the feature `customFeeRate` is on. */
-  private withCustom(fees: ChainFees): ChainFees {
-    return this.features?.isEnabled('customFeeRate') === true
-      ? { ...fees, custom: customFeeRateLimits(fees.rates) }
-      : fees;
+  /**
+   * `fees` with `custom` while the feature `customFeeRate` is on (the wide bound while `nextBlockFee` is on as well),
+   * and with `nextBlock` from the row's histogram while `nextBlockFee` is on.
+   */
+  private withFeatures(fees: ChainFees, row: FeeRow | undefined): ChainFees {
+    const nextBlockOn = this.features?.isEnabled('nextBlockFee') === true;
+    const answer =
+      this.features?.isEnabled('customFeeRate') === true
+        ? { ...fees, custom: customFeeRateLimits(fees.rates, nextBlockOn) }
+        : fees;
+    const nextBlock = nextBlockOn ? nextBlockFeeRate(row?.mempoolHistogram, fees.rates.fast) : undefined;
+    return nextBlock === undefined ? answer : { ...answer, nextBlock };
   }
 
   /**
