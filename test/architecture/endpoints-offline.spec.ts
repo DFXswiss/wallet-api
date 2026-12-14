@@ -82,6 +82,10 @@ const DESCRIPTOR_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 1), { private: 0x04
 const WATCH_ONLY_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 2), { private: 0x04358394, public: 0x043587cf }).derive(
   "m/84'/1'/0'",
 ).publicExtendedKey;
+/** A key of another origin path for `POST wallets/descriptor`. */
+const OTHER_ORIGIN_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 3), { private: 0x04358394, public: 0x043587cf }).derive(
+  "m/48'/1'/0'/2'",
+).publicExtendedKey;
 
 const UPSTREAMS = {
   ESPLORA_BASE_URLS: JSON.stringify({ Bitcoin: 'https://esplora.example', BitcoinTestnet4: 'https://esplora.example' }),
@@ -127,7 +131,7 @@ type Context = {
   submitBody: () => unknown;
   registerBody: () => Promise<unknown>;
   authenticateBody: () => Promise<unknown>;
-  revokeBody: () => Promise<unknown>;
+  revokeBody: (confirmLast: boolean) => Promise<unknown>;
   passwordChangeBody: () => Promise<unknown>;
   sparkSessionBody: () => Promise<unknown>;
   /** The body of combine (two PSBTs, each signed by one key) or submit (one PSBT with both signatures). */
@@ -200,12 +204,22 @@ function cases(context: Context): Case[] {
     },
     {
       route: 'POST /v1/wallet/revoke/finish',
+      label: 'revoke finish, last passkey without confirmation',
+      status: 409,
+      code: 'LastCredential',
+      method: 'POST',
+      path: '/v1/wallet/revoke/finish',
+      session: 'revoker',
+      json: () => context.revokeBody(false),
+    },
+    {
+      route: 'POST /v1/wallet/revoke/finish',
       label: 'revoke finish',
       status: 200,
       method: 'POST',
       path: '/v1/wallet/revoke/finish',
       session: 'revoker',
-      json: () => context.revokeBody(),
+      json: () => context.revokeBody(true),
     },
     {
       route: 'GET /v1/wallet/credentials',
@@ -222,6 +236,14 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: '/v1/wallet/logout',
       session: 'signOut',
+    },
+    {
+      route: 'POST /v1/wallet/session/reload-secret',
+      label: 'reload secret of the session',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/session/reload-secret',
+      session: true,
     },
 
     {
@@ -300,9 +322,12 @@ function cases(context: Context): Case[] {
       label: 'prepare a payment for a hardware wallet',
       // The feature switch reaches the Nest-wired service: with hardwareWallets on, the derivation logic ran and found
       // none for the passkey addresses (a lost WalletFeatures injection would answer 403 WalletFeatureDisabled).
-      // Refused before anything is stored, so the next case still finds the coins.
+      // Refused before anything is stored, so the next case still finds the coins. The feature customFeeRate is off
+      // here: it checks an explicit fee rate against stored fee estimates, which this database has none of (the
+      // Esplora and cancel cases below rely on that).
       status: 422,
       code: 'DerivationUnknown',
+      featureOff: 'customFeeRate',
       method: 'POST',
       path: `${bitcoin}/prepare`,
       session: true,
@@ -319,11 +344,15 @@ function cases(context: Context): Case[] {
       route: `POST ${bitcoinRoute}/prepare`,
       label: 'prepare a payment',
       status: 201,
+      // Without stored fee estimates, as above: the explicit fee rate goes through unchecked.
+      featureOff: 'customFeeRate',
       method: 'POST',
       path: `${bitcoin}/prepare`,
       session: true,
+      // Only RECEIVE: the stored signed payment of the submit case below spends from CHANGE, so this prepare does not
+      // replace it (a prepare replaces the account's unsubmitted prepares of the addresses it names).
       json: {
-        addresses: [RECEIVE, CHANGE],
+        addresses: [RECEIVE],
         changeAddress: CHANGE,
         destination: DESTINATION,
         amount: '40000',
@@ -348,6 +377,18 @@ function cases(context: Context): Case[] {
       code: 'PrepareNotFound',
       method: 'POST',
       path: `${bitcoin}/prepare/00000000-0000-4000-8000-00000000c0de/cancel`,
+      session: true,
+    },
+    {
+      route: `POST ${bitcoinRoute}/outgoing/:txid/cancel`,
+      label: 'cancel a sent payment with a replacement',
+      // The feature switch let it through (a lost WalletFeatures injection would answer 403 WalletFeatureDisabled), and
+      // the logic read the fee estimates from the database: this test stores none (prepare above takes an explicit
+      // rate), so it answers from there.
+      status: 503,
+      code: 'FeeEstimatesStale',
+      method: 'POST',
+      path: `${bitcoin}/outgoing/${'c'.repeat(64)}/cancel`,
       session: true,
     },
     {
@@ -408,7 +449,7 @@ function cases(context: Context): Case[] {
       session: true,
       json: () => context.ultraBody('submit'),
     },
-    // The same routes with the `ultra` feature switched off (stg and prd): refused before the session and the body.
+    // The same routes with the `ultra` feature switched off: refused before the session and the body.
     ...(['descriptor', 'account', 'prepare', 'combine', 'submit'] as const).map((name): Case => ({
       route: `POST ${ultraRoute}/${name}`,
       label: `${name} while the ultra feature is off`,
@@ -435,6 +476,23 @@ function cases(context: Context): Case[] {
       status: 200,
       method: 'GET',
       path: '/v1/wallet/prices/btc/history?currency=chf&period=1w',
+    },
+    // The value of sats (feature fiatValues, switched on for this test), and the route while it is off.
+    {
+      route: 'GET /v1/wallet/prices/btc/value',
+      label: 'BTC value',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/prices/btc/value?sats=150000&currency=chf',
+    },
+    {
+      route: 'GET /v1/wallet/prices/btc/value',
+      label: 'BTC value while the fiatValues feature is off',
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'GET',
+      path: '/v1/wallet/prices/btc/value?sats=150000&currency=chf',
+      featureOff: 'fiatValues',
     },
 
     // Lightning and LNURL (spark family).
@@ -676,7 +734,7 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/fiat',
       session: true,
     },
-    // The same route with the `fiatBalances` feature switched off (stg and prd): refused before the session.
+    // The same route with the `fiatBalances` feature switched off: refused before the session.
     {
       route: 'GET /v1/wallet/fiat',
       label: 'fiat balances while the fiatBalances feature is off',
@@ -832,6 +890,33 @@ function cases(context: Context): Case[] {
       json: { blockchain: 'BitcoinRegtest', extendedKey: WATCH_ONLY_KEY, scriptType: 'wpkh' },
     },
     {
+      route: 'POST /v1/wallet/wallets/descriptor',
+      label: 'add a descriptor wallet',
+      status: 201,
+      method: 'POST',
+      path: '/v1/wallet/wallets/descriptor',
+      session: true,
+      json: { blockchain: 'BitcoinRegtest', descriptor: `tr([01020304/48h/1h/0h/2h]${OTHER_ORIGIN_KEY}/0/*)` },
+    },
+    {
+      route: 'POST /v1/wallet/wallets/descriptor',
+      label: 'add the xpub wallet again as a descriptor: the existing one',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/wallets/descriptor',
+      session: true,
+      json: { blockchain: 'BitcoinRegtest', descriptor: `wpkh(${WATCH_ONLY_KEY}/<0;1>/*)` },
+    },
+    {
+      route: 'POST /v1/wallet/wallets/xpub/candidates',
+      label: 'the script-type candidates of an xpub',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/wallets/xpub/candidates',
+      session: true,
+      json: { blockchain: 'BitcoinRegtest', extendedKey: WATCH_ONLY_KEY },
+    },
+    {
       route: 'GET /v1/wallet/wallets',
       label: 'wallet list filtered by kind and blockchain',
       status: 200,
@@ -983,9 +1068,10 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       const begin = await post('/v1/wallet/authenticate/begin', {});
       return { challengeId: begin.challengeId, response: signer.authenticate(begin.challenge) };
     },
-    revokeBody: async () => {
+    // The revoker account holds one passkey only: it is revoked with `confirmLast: true`, without it the answer is 409.
+    revokeBody: async (confirmLast: boolean) => {
       const begin = await post('/v1/wallet/revoke/begin', {}, revokerToken);
-      return { challengeId: begin.challengeId, response: revoked.authenticate(begin.challenge) };
+      return { challengeId: begin.challengeId, response: revoked.authenticate(begin.challenge), confirmLast };
     },
     // A fresh step-up of the passkey of the account, and one new passphrase slot for a secret the account does not have.
     passwordChangeBody: async () => {
@@ -1389,7 +1475,7 @@ async function storeSignedPayment(dataSource: DataSource): Promise<unknown> {
   if (!network) {
     throw new Error('BitcoinRegtest is not a known network');
   }
-  const utxo = spendableUtxo(100_000, 'e');
+  const utxo = spendableUtxo(100_000, 'e', CHANGE);
   const script = (address: string) => decodeWalletAddress(network, address).script;
   const unsigned = buildUnsignedPayment(
     [
@@ -1397,7 +1483,7 @@ async function storeSignedPayment(dataSource: DataSource): Promise<unknown> {
         txid: utxo.txid,
         vout: utxo.vout,
         value: utxo.value,
-        script: script(RECEIVE),
+        script: script(CHANGE),
         previousTransaction: Buffer.from(PREVIOUS_TRANSACTIONS.get(utxo.txid) as string, 'hex'),
       },
     ],
@@ -1407,7 +1493,8 @@ async function storeSignedPayment(dataSource: DataSource): Promise<unknown> {
     ],
     FINAL_SEQUENCE,
   );
-  const inputs = [{ txid: utxo.txid, vout: utxo.vout, value: utxo.value, address: RECEIVE }];
+  // At CHANGE, an address the prepare case does not name, so that prepare does not replace this payment.
+  const inputs = [{ txid: utxo.txid, vout: utxo.vout, value: utxo.value, address: CHANGE }];
   const [row] = await dataSource.query(
     `INSERT INTO bitcoin_prepared_payment
        (wallet_account_id, blockchain, txid, psbt, inputs, outputs, amount, fee, fee_rate, expires_at)

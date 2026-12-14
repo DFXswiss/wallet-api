@@ -207,6 +207,7 @@ async function launch(store: ReturnType<typeof memoryChallenges>): Promise<INest
             {} as any,
             store.dataSource as any,
             {} as any,
+            {} as any,
           ),
       },
       ClientKeyService,

@@ -27,6 +27,7 @@ import { PasskeyModule } from './passkey/passkey.module';
 import { PortfolioModule } from './portfolio/portfolio.module';
 import { PricesModule } from './prices/prices.module';
 import { ProxyModule } from './proxy/proxy.module';
+import { SessionReloadModule } from './session-reload/session-reload.module';
 import { SparkModule } from './spark/spark.module';
 import { WalletModule } from './wallet/wallet.module';
 import { WalletsModule } from './wallets/wallets.module';
@@ -77,6 +78,7 @@ import { WalletsModule } from './wallets/wallets.module';
     BusinessReceiptModule,
     PortfolioModule,
     WalletsModule,
+    SessionReloadModule,
   ],
 })
 export class AppModule {}

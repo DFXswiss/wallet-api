@@ -1,6 +1,7 @@
 import { FIAT_CURRENCIES, FiatCurrency, formatCents } from '../../fiat/fiat-model';
 import type { TransactionalDb } from '../prices/price-writer';
 import type { FiatBalancesAnswer, FiatMovement } from './dfx-fiat-parsers';
+import { MARK_DUE } from './dfx-store';
 
 /**
  * An active link whose fiat balances are due: the sealed credential as stored in `dfx_link` (src/dfx-history/
@@ -53,6 +54,14 @@ export class DfxFiatStore {
    * is updated), and the sync time. It first locks the link while it is still `active` with the credential that was
    * read, as the DFX link job does; answers false and stores nothing when the link ended, was linked again, or was
    * deleted meanwhile. An end of the link waits for the lock and then deletes these rows with the credential.
+   *
+   * When a movement is new or changed in what the merged history shows of it (type, currency, amount, order id,
+   * transaction uid, time), it marks the account's history due in the same transaction (`MARK_DUE` of the DFX link
+   * job, src/sync/dfx/dfx-store.ts), after the lock of the link: the lock order of the matching (link row, then state
+   * row; src/sync/dfx/history-store.ts), so the two never deadlock. A match that runs meanwhile holds the link `FOR
+   * SHARE`, so this store waits for it and its mark makes the account due again; a store that committed after a match's
+   * snapshot fails that match's write of the state row (a serialization failure), also for an account never matched,
+   * whose state row the mark creates. Movements read again unchanged (every run reads an hour again) mark nothing.
    */
   save(
     account: DueFiatAccount,
@@ -89,20 +98,39 @@ export class DfxFiatStore {
         ],
       );
       if (movements.length > 0) {
-        await tx.query(
-          `INSERT INTO "fiat_balance_movement" ("wallet_account_id", "id", "type", "currency", "amount",
-             "available_delta", "reserved_delta", "order_id", "transaction_uid", "created", "synced_at")
-           SELECT $1, m."id", m."type", m."currency", m."amount"::numeric, m."available_delta"::numeric,
-             m."reserved_delta"::numeric, m."order_id", m."transaction_uid", m."created", $11
-           FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[],
-             $10::timestamptz[])
-             AS m("id", "type", "currency", "amount", "available_delta", "reserved_delta", "order_id",
-               "transaction_uid", "created")
-           ON CONFLICT ("wallet_account_id", "id") DO UPDATE SET "type" = EXCLUDED."type",
-             "currency" = EXCLUDED."currency", "amount" = EXCLUDED."amount",
-             "available_delta" = EXCLUDED."available_delta", "reserved_delta" = EXCLUDED."reserved_delta",
-             "order_id" = EXCLUDED."order_id", "transaction_uid" = EXCLUDED."transaction_uid",
-             "created" = EXCLUDED."created", "synced_at" = EXCLUDED."synced_at"`,
+        // `changed` reads the stored rows as they were before this statement's insert: the movements that are new or
+        // differ in what the merged history shows of them.
+        const [{ changed }] = await tx.query<{ changed: number }>(
+          `WITH "incoming" AS (
+             SELECT m."id", m."type", m."currency", m."amount"::numeric AS "amount",
+               m."available_delta"::numeric AS "available_delta", m."reserved_delta"::numeric AS "reserved_delta",
+               m."order_id", m."transaction_uid", m."created"
+             FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[],
+               $9::text[], $10::timestamptz[])
+               AS m("id", "type", "currency", "amount", "available_delta", "reserved_delta", "order_id",
+                 "transaction_uid", "created")
+           ),
+           "changed" AS (
+             SELECT 1 FROM "incoming" m
+             LEFT JOIN "fiat_balance_movement" f ON f."wallet_account_id" = $1 AND f."id" = m."id"
+             WHERE f."id" IS NULL
+               OR (f."type", f."currency", f."amount", f."order_id", f."transaction_uid", f."created")
+                 IS DISTINCT FROM (m."type", m."currency", m."amount", m."order_id", m."transaction_uid", m."created")
+           ),
+           "stored" AS (
+             INSERT INTO "fiat_balance_movement" ("wallet_account_id", "id", "type", "currency", "amount",
+               "available_delta", "reserved_delta", "order_id", "transaction_uid", "created", "synced_at")
+             SELECT $1, m."id", m."type", m."currency", m."amount", m."available_delta", m."reserved_delta",
+               m."order_id", m."transaction_uid", m."created", $11
+             FROM "incoming" m
+             ON CONFLICT ("wallet_account_id", "id") DO UPDATE SET "type" = EXCLUDED."type",
+               "currency" = EXCLUDED."currency", "amount" = EXCLUDED."amount",
+               "available_delta" = EXCLUDED."available_delta", "reserved_delta" = EXCLUDED."reserved_delta",
+               "order_id" = EXCLUDED."order_id", "transaction_uid" = EXCLUDED."transaction_uid",
+               "created" = EXCLUDED."created", "synced_at" = EXCLUDED."synced_at"
+             RETURNING 1
+           )
+           SELECT (SELECT count(*) FROM "changed")::int AS "changed"`,
           [
             walletAccountId,
             movements.map((movement) => movement.id),
@@ -117,6 +145,9 @@ export class DfxFiatStore {
             at,
           ],
         );
+        if (changed > 0) {
+          await tx.query(MARK_DUE, [walletAccountId]);
+        }
       }
       await tx.query(
         `INSERT INTO "fiat_sync_state" ("wallet_account_id", "synced_at", "attempted_at", "error")

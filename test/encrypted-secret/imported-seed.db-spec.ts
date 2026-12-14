@@ -651,13 +651,14 @@ describe('imported seeds in the database (M-03 part B)', () => {
   });
 
   it('stores an import while a revocation of the same account runs, without a deadlock', async () => {
-    // The revocation locks its credential and then updates the account row (PasskeyService.finishRevocation).
+    // The revocation locks the account row, then its credential, then updates both (PasskeyService.finishRevocation).
     const revocation = owner.createQueryRunner();
     await revocation.startTransaction();
     try {
+      await revocation.query(`SELECT 1 FROM "wallet_account" WHERE "id" = $1 FOR NO KEY UPDATE`, [ACCOUNT]);
       await revocation.query(`SELECT 1 FROM "passkey_credential" WHERE "id" = $1 FOR UPDATE`, [credential]);
       const stored = service.create(ACCOUNT, body(1));
-      // The store now waits for the credential; the revocation goes on with the account row.
+      // The store now waits for the credential; the revocation goes on with its updates.
       await new Promise((resolve) => setTimeout(resolve, 200));
       await revocation.query(`UPDATE "wallet_account" SET "session_valid_after" = now() WHERE "id" = $1`, [ACCOUNT]);
       await revocation.query(`UPDATE "passkey_credential" SET "revoked_at" = now() WHERE "id" = $1`, [credential]);

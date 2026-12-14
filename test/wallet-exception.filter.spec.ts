@@ -3,12 +3,17 @@ import { walletError } from '../src/common/wallet-error';
 import { WALLET_ERROR_CATALOG } from '../src/common/wallet-error-catalog';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/common/wallet-exception.filter';
 
+// Every error answer carries `Cache-Control: no-store` (README.md, "Wallet families"): respond() fails without it.
 function respond(exception: unknown): { status: number; body: unknown } {
   let status: number | undefined;
   let body: unknown;
+  const headers: Record<string, string> = {};
   const host = {
     switchToHttp: () => ({
       getResponse: () => ({
+        setHeader: (name: string, value: string) => {
+          headers[name.toLowerCase()] = value;
+        },
         status: (next: number) => {
           status = next;
           return {
@@ -24,6 +29,7 @@ function respond(exception: unknown): { status: number; body: unknown } {
   if (status === undefined) {
     throw new Error('filter did not set a status');
   }
+  expect(headers).toEqual({ 'cache-control': 'no-store' });
   return { status, body };
 }
 
@@ -69,6 +75,31 @@ describe('wallet exception filter', () => {
       status: 409,
       body: { statusCode: 409, code: 'Odd', message: 'Odd' },
     });
+  });
+
+  it('passes on the integer bounds of FeeRateOutOfRange, and nothing else under their names', () => {
+    expect(respond(walletError(422, 'FeeRateOutOfRange', { min: 1, max: 15 }))).toEqual({
+      status: 422,
+      body: {
+        statusCode: 422,
+        code: 'FeeRateOutOfRange',
+        message: 'FeeRateOutOfRange',
+        userMessage: WALLET_ERROR_CATALOG.FeeRateOutOfRange.userMessage,
+        retryable: false,
+        min: 1,
+        max: 15,
+      },
+    });
+    for (const [min, max] of [
+      ['1', '15'],
+      [1.5, Number.NaN],
+      [null, undefined],
+    ]) {
+      expect(respond(new HttpException({ code: 'Odd', message: 'x', min, max }, 422))).toEqual({
+        status: 422,
+        body: { statusCode: 422, code: 'Odd', message: 'Odd' },
+      });
+    }
   });
 
   it('maps entity.parse.failed with status 400 to BadRequest', () => {
@@ -123,8 +154,10 @@ describe('wallet exception filter', () => {
     expect(middleware).toHaveLength(4);
     let status: number | undefined;
     let body: unknown;
+    const setHeader = jest.fn();
     const response = {
       headersSent: false,
+      setHeader,
       status: (next: number) => {
         status = next;
         return {
@@ -139,6 +172,7 @@ describe('wallet exception filter', () => {
     expect(next).not.toHaveBeenCalled();
     expect(status).toBe(400);
     expect(body).toEqual({ statusCode: 400, code: 'BadRequest', message: 'BadRequest' });
+    expect(setHeader).toHaveBeenCalledWith('Cache-Control', 'no-store');
   });
 
   it('leaves a parser error alone once headers are sent', () => {

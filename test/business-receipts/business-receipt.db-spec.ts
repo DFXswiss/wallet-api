@@ -10,7 +10,7 @@ import { freshSchema } from '../sync/support/database';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { allFeaturesOn } from '../wallet-features.fixtures';
-import { BUY, PENDING, RECEIVE, SELL, SEND } from './business-receipt.fixtures';
+import { BUY, FIAT_DEPOSIT, FIAT_PAYOUT, PENDING, RECEIVE, SELL, SEND } from './business-receipt.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-00000000e0d1';
 const OTHER = '00000000-0000-4000-8000-00000000e0d2';
@@ -109,6 +109,7 @@ describe('the business receipts from the database', () => {
     expect(rows).toEqual({
       entry: BUY,
       storedPrice: { price: 71_000, time: new Date('2026-11-30T11:03:00Z'), source: '1d' },
+      storedFiatPrices: {},
       importId: null,
     });
     expect(await store.read(OTHER, BUY.id, 'chf')).toBeNull();
@@ -119,7 +120,12 @@ describe('the business receipts from the database', () => {
   it('reads no price for an entry that is not valued', async () => {
     await storeEntry(source, ACCOUNT, PENDING);
     await price('1d', PENDING.time, 71_000);
-    expect(await store.read(ACCOUNT, PENDING.id, 'chf')).toEqual({ entry: PENDING, storedPrice: null, importId: null });
+    expect(await store.read(ACCOUNT, PENDING.id, 'chf')).toEqual({
+      entry: PENDING,
+      storedPrice: null,
+      storedFiatPrices: {},
+      importId: null,
+    });
   });
 
   it('finds the wallet of the account that holds a chain transaction: the passkey wallet first, else the import', async () => {
@@ -273,10 +279,15 @@ describe('the business receipts from the database', () => {
     expect(entries[0]).toEqual({
       entry: BUY,
       eurPrice: { price: 70_100, time: new Date('2026-11-30T11:02:00Z'), source: '1d' },
+      fiatEurPrices: {},
     });
     expect(entries[1].eurPrice).toBeNull();
     expect(entries[2].eurPrice).toBeNull();
     expect(await store.completed(OTHER)).toHaveLength(1);
+    // Without any amount in CHF no rate of CHF is read.
+    await source.query(`DELETE FROM "wallet_history_entry" WHERE "wallet_account_id" = $1`, [OTHER]);
+    await storeEntry(source, OTHER, SELL);
+    expect(await store.completed(OTHER)).toEqual([{ entry: SELL, eurPrice: null, fiatEurPrices: {} }]);
   });
 
   it('takes a stored EUR current price at most 2 minutes from an entry before the series', async () => {
@@ -326,5 +337,70 @@ describe('the business receipts from the database', () => {
     const csv = await service.cointracking(ACCOUNT, undefined, NOW);
     expect(csv.fileName).toBe('cointracking-dfx-wallet-all-2026-12-08.csv');
     expect(csv.csv.split('\r\n')[1]).toContain(',95.34,');
+  });
+
+  it('renders the receipt of a bank payout from the fiat balance and exports it as a withdrawal', async () => {
+    await storeEntry(source, ACCOUNT, FIAT_PAYOUT);
+    await storeEntry(source, ACCOUNT, FIAT_DEPOSIT);
+    expect(await store.read(ACCOUNT, FIAT_PAYOUT.id, 'chf')).toEqual({
+      entry: FIAT_PAYOUT,
+      storedPrice: null,
+      storedFiatPrices: {},
+      importId: null,
+    });
+    const config = { get: () => undefined } as unknown as ConfigService;
+    const service = new BusinessReceiptService(
+      store,
+      new BitcoinReceiptService(config, new BitcoinReceiptStore(source)),
+      allFeaturesOn(),
+      allFamiliesOn(),
+    );
+    const file = await service.receipt(ACCOUNT, FIAT_PAYOUT.id, { currency: 'chf', language: 'de' }, NOW);
+    expect(file.fileName).toBe(`receipt-${FIAT_PAYOUT.id}-de.pdf`);
+    expect(Buffer.from(file.pdf.slice(0, 5)).toString()).toBe('%PDF-');
+    const csv = (await service.cointracking(ACCOUNT, 'withoutDfxExport', NOW)).csv.split('\r\n');
+    expect(csv[1]).toMatch(/^Withdrawal,,,250,CHF,/);
+    expect(csv[2]).toMatch(/^Deposit,80,EUR,/);
+  });
+
+  it('values a fiat entry in another currency with the stored rate of dfx.fiat-rates at its time', async () => {
+    await storeEntry(source, ACCOUNT, FIAT_PAYOUT);
+    // The value of one CHF in EUR, as dfx.fiat-rates writes it (asset `chf`), 3 minutes after the payout completed;
+    // one of another series too far away, and one CHF in USD, which a EUR receipt does not read.
+    const rate = (resolution: string, time: string, value: number, currency = 'eur') =>
+      source.query(
+        `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
+         VALUES ('chf', $1, $2, $3, $4, now())`,
+        [currency, resolution, time, value],
+      );
+    await rate('1d', '2026-12-02T09:03:00Z', 1.0625);
+    await rate('1w', '2026-12-02T11:00:00Z', 2);
+    await rate('1d', '2026-12-02T09:00:00Z', 1.2, 'usd');
+    const stored = { price: 1.0625, time: new Date('2026-12-02T09:03:00Z'), source: '1d' };
+    expect(await store.read(ACCOUNT, FIAT_PAYOUT.id, 'eur')).toEqual({
+      entry: FIAT_PAYOUT,
+      storedPrice: null,
+      storedFiatPrices: { CHF: stored },
+      importId: null,
+    });
+    // In its own currency nothing is read; a currency without a stored rate stays without one.
+    expect((await store.read(ACCOUNT, FIAT_PAYOUT.id, 'chf'))?.storedFiatPrices).toEqual({});
+    await source.query(`DELETE FROM "price_point" WHERE "asset" = 'chf' AND "currency" = 'usd'`);
+    expect((await store.read(ACCOUNT, FIAT_PAYOUT.id, 'usd'))?.storedFiatPrices).toEqual({});
+    const [exported] = await store.completed(ACCOUNT);
+    expect(exported).toEqual({ entry: FIAT_PAYOUT, eurPrice: null, fiatEurPrices: { CHF: stored } });
+
+    const config = { get: () => undefined } as unknown as ConfigService;
+    const service = new BusinessReceiptService(
+      store,
+      new BitcoinReceiptService(config, new BitcoinReceiptStore(source)),
+      allFeaturesOn(),
+      allFamiliesOn(),
+    );
+    const file = await service.receipt(ACCOUNT, FIAT_PAYOUT.id, { currency: 'eur', language: 'en' }, NOW);
+    expect(Buffer.from(file.pdf.slice(0, 5)).toString()).toBe('%PDF-');
+    const csv = (await service.cointracking(ACCOUNT, 'all', NOW)).csv.split('\r\n');
+    // 250.00 CHF at 1.0625 EUR
+    expect(csv[1]).toMatch(/^Withdrawal,,,250,CHF,.*,265\.63$/);
   });
 });

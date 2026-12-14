@@ -20,6 +20,7 @@ import {
   readPortfolioSyncConfig,
 } from '../../src/sync/portfolio/portfolio.module';
 import type { SyncContext } from '../../src/sync/sync-app';
+import { withSwitches, withSwitchesAsync } from '../environment-switches.fixtures';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
@@ -747,9 +748,13 @@ describe('portfolio job (sync service)', () => {
          ($2, 'Bitcoin:BTC', 'chain', 'synced', 1, false, 1, 1, 1, 8, 'btc')`,
       [A, B],
     );
-    const [last] = await source.query(`SELECT "name" FROM "migrations" ORDER BY "id" DESC LIMIT 1`);
-    expect(last.name).toBe('PortfolioFiatHolding1799120000000');
-    await source.undoLastMigration();
+    // Undo the later migrations down to and with this one; runMigrations below applies them all again.
+    const applied = async (name: string) =>
+      (await source.query(`SELECT 1 FROM "migrations" WHERE "name" = $1`, [name])).length > 0;
+    expect(await applied('PortfolioFiatHolding1799120000000')).toBe(true);
+    while (await applied('PortfolioFiatHolding1799120000000')) {
+      await source.undoLastMigration();
+    }
     expect(await source.query(`SELECT "wallet_account_id", "asset_id" FROM "portfolio_holding"`)).toEqual([
       { wallet_account_id: B, asset_id: 'Bitcoin:BTC' },
     ]);
@@ -1062,19 +1067,46 @@ describe('portfolio job (sync service)', () => {
   });
 
   it('runs only while the feature portfolioHistory is on', async () => {
-    // On in dev only; loc follows Production (CONTRIBUTING.md, "Feature configuration", point 7).
-    expect(readPortfolioSyncConfig({}, 'prd')).toEqual({ enabled: false });
-    expect(readPortfolioSyncConfig({}, 'loc')).toEqual({ enabled: false });
-    // In dev the features fiatBalances and dfxHistory are on as well: the fiat balances are part of the portfolio.
-    expect(readPortfolioSyncConfig({}, 'dev')).toEqual({
-      enabled: true,
-      intervalMs: 30_000,
-      batch: PORTFOLIO_BATCH,
-      blockchains: [],
-      fiat: true,
+    // By default it reads the switches of the environment file; the test sets them itself (CONTRIBUTING.md, "Switch
+    // changes"). Without fiatBalances and dfxHistory the fiat balances are not part of the portfolio.
+    const portfolioOnly = { portfolioHistory: true, fiatBalances: false, dfxHistory: false };
+    const withFiat = { portfolioHistory: true, fiatBalances: true, dfxHistory: true };
+    for (const environment of ['prd', 'loc'] as const) {
+      withSwitches(environment, { walletFeatures: portfolioOnly }, () => {
+        expect(readPortfolioSyncConfig({}, environment)).toEqual({
+          enabled: true,
+          intervalMs: 30_000,
+          batch: PORTFOLIO_BATCH,
+          blockchains: [],
+          fiat: false,
+        });
+      });
+    }
+    // With fiatBalances and dfxHistory on as well, the fiat balances are part of the portfolio; one of them is not enough.
+    withSwitches('dev', { walletFeatures: withFiat }, () => {
+      expect(readPortfolioSyncConfig({}, 'dev')).toEqual({
+        enabled: true,
+        intervalMs: 30_000,
+        batch: PORTFOLIO_BATCH,
+        blockchains: [],
+        fiat: true,
+      });
+    });
+    for (const [fiatBalances, dfxHistory] of [
+      [true, false],
+      [false, true],
+    ]) {
+      withSwitches('dev', { walletFeatures: { portfolioHistory: true, fiatBalances, dfxHistory } }, () => {
+        expect(readPortfolioSyncConfig({}, 'dev')).toMatchObject({ enabled: true, fiat: false });
+      });
+    }
+    withSwitches('prd', { walletFeatures: { portfolioHistory: false } }, () => {
+      expect(readPortfolioSyncConfig({}, 'prd')).toEqual({ enabled: false });
     });
     // Only while both are on, whatever the portfolio switch says.
-    expect(readPortfolioSyncConfig({}, 'stg', () => true)).toMatchObject({ enabled: true, fiat: false });
+    withSwitches('stg', { walletFeatures: { fiatBalances: false, dfxHistory: false } }, () => {
+      expect(readPortfolioSyncConfig({}, 'stg', () => true)).toMatchObject({ enabled: true, fiat: false });
+    });
     expect(
       readPortfolioSyncConfig(
         {},
@@ -1092,7 +1124,9 @@ describe('portfolio job (sync service)', () => {
       ),
     ).toEqual({ enabled: false });
     // It values the blockchains the sync service syncs, with the rules of the chain sync (only Bitcoin on prd).
-    expect(readPortfolioSyncConfig({ SYNC_BITCOIN_BLOCKCHAINS: ' Bitcoin, BitcoinTestnet4 ' }, 'dev')).toMatchObject({
+    expect(
+      readPortfolioSyncConfig({ SYNC_BITCOIN_BLOCKCHAINS: ' Bitcoin, BitcoinTestnet4 ' }, 'dev', () => true),
+    ).toMatchObject({
       blockchains: ['Bitcoin', 'BitcoinTestnet4'],
     });
     expect(() => readPortfolioSyncConfig({ SYNC_BITCOIN_BLOCKCHAINS: 'BitcoinTestnet4' }, 'prd', () => true)).toThrow(
@@ -1101,16 +1135,16 @@ describe('portfolio job (sync service)', () => {
     expect(readPortfolioSyncConfig({ SYNC_PORTFOLIO_INTERVAL_SECONDS: '10' }, 'stg', () => true)).toMatchObject({
       intervalMs: 10_000,
     });
-    expect(() => readPortfolioSyncConfig({ SYNC_PORTFOLIO_INTERVAL_SECONDS: '1' }, 'dev')).toThrow(
+    expect(() => readPortfolioSyncConfig({ SYNC_PORTFOLIO_INTERVAL_SECONDS: '1' }, 'dev', () => true)).toThrow(
       'SYNC_PORTFOLIO_INTERVAL_SECONDS must be an integer between 5 and 30',
     );
     // At most a quarter of the time after which the routes answer an account stale, so a healthy job never makes one
     // stale.
     expect(PORTFOLIO_MAX_INTERVAL_SECONDS * 1000 * 4).toBe(PORTFOLIO_STALE_AFTER_MS);
-    expect(readPortfolioSyncConfig({ SYNC_PORTFOLIO_INTERVAL_SECONDS: '30' }, 'dev')).toMatchObject({
+    expect(readPortfolioSyncConfig({ SYNC_PORTFOLIO_INTERVAL_SECONDS: '30' }, 'dev', () => true)).toMatchObject({
       intervalMs: 30_000,
     });
-    expect(() => readPortfolioSyncConfig({ SYNC_PORTFOLIO_INTERVAL_SECONDS: '31' }, 'dev')).toThrow(
+    expect(() => readPortfolioSyncConfig({ SYNC_PORTFOLIO_INTERVAL_SECONDS: '31' }, 'dev', () => true)).toThrow(
       'SYNC_PORTFOLIO_INTERVAL_SECONDS must be an integer between 5 and 30',
     );
 
@@ -1123,9 +1157,21 @@ describe('portfolio job (sync service)', () => {
       log,
       trigger: (job) => triggers.push(job),
     });
-    expect((await portfolioModule(context('prd'))).jobs).toEqual([]);
-    expect((await portfolioModule(context('loc'))).jobs).toEqual([]);
-    const { jobs } = await portfolioModule(context('dev'));
+    // Without the fiat balances only the portfolio job runs.
+    for (const environment of ['prd', 'loc'] as const) {
+      const module = await withSwitchesAsync(environment, { walletFeatures: portfolioOnly }, () =>
+        portfolioModule(context(environment)),
+      );
+      expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([[PORTFOLIO_JOB, 30_000]]);
+    }
+    // While the switch portfolioHistory of the environment is off, the module has no job.
+    const switchedOff = await withSwitchesAsync('loc', { walletFeatures: { portfolioHistory: false } }, () =>
+      portfolioModule(context('loc')),
+    );
+    expect(switchedOff.jobs).toEqual([]);
+    const { jobs } = await withSwitchesAsync('dev', { walletFeatures: withFiat }, () =>
+      portfolioModule(context('dev')),
+    );
     // With the fiat balances part of the portfolio (dev), the fiat rate job runs next to it.
     expect(jobs.map((job) => [job.name, job.intervalMs])).toEqual([
       [PORTFOLIO_JOB, 30_000],
@@ -1150,19 +1196,21 @@ describe('portfolio job (sync service)', () => {
 
   it("starts the module's job again at once while more accounts are due than one run computes", async () => {
     const triggers: string[] = [];
-    const { jobs } = await portfolioModule({
-      env: { SYNC_BITCOIN_BLOCKCHAINS: CHAIN },
-      config: {
-        environment: 'dev',
-        databaseUrl: testDatabaseUrl(),
-        health: { host: '127.0.0.1', port: 0 },
-        staleAfterMs: 1,
-      },
-      db,
-      metrics: new SyncMetrics(),
-      log,
-      trigger: (job) => triggers.push(job),
-    });
+    const { jobs } = await withSwitchesAsync('dev', { walletFeatures: { portfolioHistory: true } }, () =>
+      portfolioModule({
+        env: { SYNC_BITCOIN_BLOCKCHAINS: CHAIN },
+        config: {
+          environment: 'dev',
+          databaseUrl: testDatabaseUrl(),
+          health: { host: '127.0.0.1', port: 0 },
+          staleAfterMs: 1,
+        },
+        db,
+        metrics: new SyncMetrics(),
+        log,
+        trigger: (job) => triggers.push(job),
+      }),
+    );
     await source.query(`INSERT INTO "wallet_account" ("id") SELECT gen_random_uuid() FROM generate_series(1, $1)`, [
       PORTFOLIO_BATCH + 1,
     ]);

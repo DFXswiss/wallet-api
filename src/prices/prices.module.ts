@@ -1,13 +1,18 @@
 import { Module } from '@nestjs/common';
+import { WalletConfigModule } from '../config/config.module';
+import { WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { PriceHistoryController } from './price-history.controller';
 import { PriceHistoryService } from './price-history.service';
 import { PriceStore } from './price.store';
+import { PriceValueController } from './price-value.controller';
+import { PriceValueService } from './price-value.service';
 import { PricesController } from './prices.controller';
 import { PricesService } from './prices.service';
 
 @Module({
-  controllers: [PricesController, PriceHistoryController],
-  providers: [PriceStore, PricesService, PriceHistoryService],
-  exports: [PriceHistoryService],
+  imports: [WalletConfigModule],
+  controllers: [PricesController, PriceHistoryController, PriceValueController],
+  providers: [PriceStore, PricesService, PriceHistoryService, PriceValueService, WalletFeatureGuard],
+  exports: [PriceHistoryService, PriceValueService],
 })
 export class PricesModule {}

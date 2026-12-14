@@ -25,7 +25,7 @@ const due = (change: Partial<DueTransaction> = {}): DueTransaction => ({
 class FakeStore {
   rows: DueTransaction[] = [];
   outcomes: BroadcastOutcome[] = [];
-  follow: ChainFollow = { confirmed: [], seen: [], unconfirmed: [], dropped: [] };
+  follow: ChainFollow = { confirmed: [], seen: [], unconfirmed: [], dropped: [], replaced: [], unreplaced: [] };
   rebroadcastMs: number[] = [];
 
   async followChain(rebroadcastMs: number): Promise<ChainFollow> {
@@ -207,21 +207,25 @@ describe('BitcoinBroadcaster', () => {
   it('lets the status follow the chain, then fails the run without a connection and sends nothing', async () => {
     const { store, electrum, metrics, log, broadcaster } = setup(async () => TXID, false);
     store.rows = [due()];
-    store.follow = { confirmed: ['a', 'b'], seen: ['c'], unconfirmed: [], dropped: ['d'] };
+    store.follow = {
+      confirmed: ['a', 'b'],
+      seen: ['c'],
+      unconfirmed: [],
+      dropped: ['d'],
+      replaced: ['e'],
+      unreplaced: [],
+    };
     await expect(broadcaster.run()).rejects.toThrow('BitcoinRegtest Electrum not connected');
     expect(electrum.request).not.toHaveBeenCalled();
     expect(store.rows).toHaveLength(1);
     const changes = (change: string) =>
       metrics.get('wallet_sync_bitcoin_outgoing_changes_total', { blockchain: 'BitcoinRegtest', change });
-    expect([changes('confirmed'), changes('seen'), changes('unconfirmed'), changes('dropped')]).toEqual([
-      2,
-      1,
-      undefined,
-      1,
-    ]);
+    expect(
+      ['confirmed', 'seen', 'unconfirmed', 'dropped', 'replaced', 'unreplaced'].map((change) => changes(change)),
+    ).toEqual([2, 1, undefined, 1, 1, undefined]);
     expect(
       log.messages('info').filter((message) => message === 'outgoing transactions followed the chain'),
-    ).toHaveLength(3);
+    ).toHaveLength(4);
     expect(metrics.get('wallet_sync_bitcoin_outgoing', { blockchain: 'BitcoinRegtest', status: 'queued' })).toBe(2);
   });
 

@@ -1,4 +1,13 @@
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+
+/** The integer bounds of a custom fee rate (feature `customFeeRate`). */
+export class FeeRateLimitsDto {
+  @ApiProperty({ description: 'Lowest custom rate, sat/vB: the relay minimum, 1.' })
+  min: number;
+
+  @ApiProperty({ description: 'Highest custom rate, sat/vB: 5 times `fast`, at least 10 and at most 1000.' })
+  max: number;
+}
 
 export class BitcoinFeeRatesDto {
   @ApiProperty({ description: 'sat/vB, target 1 block.' })
@@ -34,4 +43,11 @@ export class BitcoinFeesResponseDto {
 
   @ApiProperty({ description: 'True when the estimates are older than 2 minutes.' })
   stale: boolean;
+
+  @ApiPropertyOptional({
+    type: FeeRateLimitsDto,
+    description:
+      'Feature `customFeeRate`: the bounds of `feeRateSatPerVb` in prepare, from these rates. Absent while it is off.',
+  })
+  custom?: FeeRateLimitsDto;
 }
