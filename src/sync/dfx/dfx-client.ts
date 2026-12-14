@@ -4,9 +4,16 @@ import { FetchLike, SYNC_USER_AGENT, discard, readLimited } from '../prices/http
 export const DFX_CREDENTIAL_HEADER = 'DFX-HISTORY-TOKEN';
 // The routes of the DFX API (DFXswiss/backend, `@Controller('historyGrant')` of history-grant.controller.ts): the path
 // segment is `historyGrant`, as the app's `POST /v1/historyGrant` that issues the credential. A path the DFX API does
-// not serve answers 404, which the link job records as `http-404` and the revocation would count as revoked.
+// not serve answers 404, which the link job records as `http-404`.
 export const DFX_HISTORY_PATH = '/v1/historyGrant/transactions';
 export const DFX_REVOKE_PATH = '/v1/historyGrant/current';
+/**
+ * The answers of the revocation after which the grant reads nothing at the DFX API: revoked (200, 204), a token it
+ * does not know or that is revoked already (401), or a grant of an account that is not active (403). A 404 is no such
+ * answer: the DFX API serves the route for every token, so a 404 means the route is missing or switched off there and
+ * the grant is still active; it is retried like any failure.
+ */
+export const DFX_REVOKED_STATUSES: readonly number[] = [200, 204, 401, 403];
 /** Largest history answer read; an account's whole history stays well below it. */
 export const DFX_HISTORY_MAX_BYTES = 16 * 1024 * 1024;
 
@@ -60,11 +67,14 @@ export class DfxHistoryClient {
     }
   }
 
-  /** Revokes the credential at the DFX API; a credential the API does not know (any more) counts as revoked. */
+  /**
+   * Revokes the credential at the DFX API; a credential the API does not know (any more) counts as revoked. Every other
+   * answer, a 404 included, is an error, so the link job tries again and records `revoke-failed` when it gives up.
+   */
   async revoke(credential: string): Promise<void> {
     const response = await this.request(DFX_REVOKE_PATH, 'DELETE', credential);
     await discard(response.body);
-    if (![200, 204, 401, 403, 404].includes(response.status)) {
+    if (!DFX_REVOKED_STATUSES.includes(response.status)) {
       throw new DfxHttpError(response.status);
     }
   }
