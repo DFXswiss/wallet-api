@@ -1122,7 +1122,14 @@ Request:
   `customFeeRate` is on, `feeRateSatPerVb` must also lie within `custom` of `GET fees`, which prepare computes from
   the stored estimates as `feeRate` does (see the errors below).
 - `rbf` (default `true`): BIP-125 sequence `0xfffffffd`; `false` uses `0xffffffff`.
-- `includeUnconfirmed` (default `false`): also spend unconfirmed UTXOs.
+- `includeUnconfirmed` (default `false`): also spend unconfirmed UTXOs. Confirmed UTXOs come first in the selection, so
+  unconfirmed ones are spent only when the confirmed ones do not pay. When the payment spends one, the fee also pays
+  what its unconfirmed ancestors (the stored transactions without a block reached through the inputs) lack for the fee
+  rate, so the payment and those ancestors together pay it (child pays for parent): an ancestor whose own ancestor set
+  pays the rate is left out, the rest pays `ceil(rate × vsize) − fee`, an unknown ancestor fee counts as 0. The answer
+  then carries `packageFee` (`fee`, the sats of `fee` added for them; `ancestorCount`; `ancestorVsize`, the vB they
+  pay for), and `fee` is `feeRate × vsize + changeAddedToFee + packageFee.fee`. More than 25 transactions or 101 kvB in
+  the ancestor set (Bitcoin Core's default policy) answers 422 `TooManyUnconfirmedAncestors`.
 - `allowOwnDestination` (default `false`): allow a destination that is one of `addresses` or `changeAddress`.
 - `bip32Derivation` (default `false`): for a hardware wallet, add the BIP-32 derivation of every input and of the change
   output to the PSBT (section "Hardware wallets"). Feature `hardwareWallets`: while it is off, `true` answers 403
@@ -1311,7 +1318,9 @@ Errors:
 - 409 `TooManyAddresses`: as for `account` (prepare asks the sync service to watch its addresses as well).
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`, `PsbtTooLarge` (the
-  UTXOs that can be used within the bound on previous transactions cannot pay the amount).
+  UTXOs that can be used within the bound on previous transactions cannot pay the amount),
+  `TooManyUnconfirmedAncestors` (`includeUnconfirmed`: the payment would exceed the mempool's ancestor limits;
+  `retryable: true`, a confirmation lifts it).
 - 422 `FeeRateOutOfRange` (feature `customFeeRate` on): `feeRateSatPerVb` is an integer from 1 to 1000 but outside
   the bounds of section "`GET fees`" that the stored estimates give now. The answer carries `min` and `max`, the
   bounds in sat/vB, besides `userMessage` and `retryable: false` (the same rate fails again; another rate may pass).

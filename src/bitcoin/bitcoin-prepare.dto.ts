@@ -61,7 +61,13 @@ export class BitcoinPrepareRequestDto {
   @IsBoolean()
   rbf?: boolean;
 
-  @ApiPropertyOptional({ default: false, description: 'Also spend unconfirmed UTXOs.' })
+  @ApiPropertyOptional({
+    default: false,
+    description:
+      'Also spend unconfirmed UTXOs: confirmed ones are spent first, unconfirmed ones only when those do not pay. The ' +
+      'fee then also pays what the unconfirmed ancestors lack for the fee rate (`packageFee`); more than 25 transactions ' +
+      'or 101 kvB with them answers 422 `TooManyUnconfirmedAncestors`.',
+  })
   @IsAbsentOr()
   @IsBoolean()
   includeUnconfirmed?: boolean;
@@ -146,6 +152,22 @@ export class BitcoinPrepareFiatDto {
   testValue: boolean;
 }
 
+export class BitcoinPackageFeeDto {
+  @ApiProperty({
+    description:
+      'Sats included in `fee` for the unconfirmed transactions the payment depends on, so that the payment and its ' +
+      'unconfirmed ancestors together pay `feeRate` (child pays for parent). 0 when they pay it already. At most ' +
+      '`feeRate` times `ancestorVsize`.',
+  })
+  fee: number;
+
+  @ApiProperty({ description: 'Unconfirmed transactions the payment depends on (itself not counted), at most 24.' })
+  ancestorCount: number;
+
+  @ApiProperty({ description: 'vB of the unconfirmed ancestors `fee` pays for; 0 when `fee` is 0.' })
+  ancestorVsize: number;
+}
+
 export class BitcoinPrepareResponseDto {
   @ApiProperty({ description: 'Pass to submit.' })
   prepareId: string;
@@ -221,6 +243,14 @@ export class BitcoinPrepareResponseDto {
       '`feeRateSatPerVb` while the feature is on.',
   })
   feeRateLimits?: FeeRateLimitsDto;
+
+  @ApiPropertyOptional({
+    type: BitcoinPackageFeeDto,
+    description:
+      'Only when the payment spends an unconfirmed output (`includeUnconfirmed`): what `fee` adds for its unconfirmed ' +
+      'ancestors. `fee` is then `feeRate` times `vsize`, plus `changeAddedToFee`, plus `packageFee.fee`.',
+  })
+  packageFee?: BitcoinPackageFeeDto;
 
   @ApiPropertyOptional({
     type: BitcoinPrepareFiatDto,

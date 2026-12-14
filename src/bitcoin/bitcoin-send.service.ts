@@ -52,6 +52,7 @@ import {
 import { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS } from './chain/chain-account';
 import { chainNetwork } from './chain/chain-networks';
 import { paymentDerivations } from './hardware-wallet';
+import { MAX_ANCESTOR_COUNT, MempoolAncestor, PackageFee, packageFeeDeficit } from './package-fee';
 import { Bip32Derivation, FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from './psbt-builder';
 import {
   MAX_PREVIOUS_TRANSACTION_BYTES,
@@ -180,7 +181,8 @@ function leftOutByLargestPrevious(
     while (
       total <
       request.amount +
-        estimateVsize(selected.length, [request.destinationScriptLength], request.spend) * request.feeRate
+        estimateVsize(selected.length, [request.destinationScriptLength], request.spend) * request.feeRate +
+        (request.extraFee ?? 0)
     ) {
       if (next === ordered.length || selected.length === MAX_INPUTS) {
         return leftOut;
@@ -271,6 +273,39 @@ export function selectWithinPreviousBytes(
   const oversized =
     amount === 'max' ? lightest.size : [...lightest].filter((utxo) => compareUtxos(utxo, last) < 0).length;
   return { selection, oversized };
+}
+
+/** Rounds of selection and package fee before prepare gives up; a round only ever adds inputs, so few are needed. */
+export const MAX_PACKAGE_FEE_ROUNDS = 8;
+
+/**
+ * {@link selectWithinPreviousBytes} with child pays for parent: when the selection spends unconfirmed outputs, the fee
+ * their unconfirmed ancestors lack for the fee rate ({@link packageFeeDeficit}) is added to the fee (`extraFee`) and the
+ * selection runs again with it, until the inputs need no other deficit. Confirmed outputs come first in the order of
+ * the selection, so unconfirmed ones are spent only when the confirmed ones do not pay; a higher fee only extends the
+ * selection, so the deficit only grows from round to round. `packageFee` is null when no unconfirmed output is spent.
+ */
+export async function selectWithPackageFee(
+  utxos: readonly BudgetedUtxo[],
+  request: Omit<CoinSelectionRequest, 'utxos' | 'extraFee'>,
+  ancestorsOf: (txids: string[]) => Promise<Map<string, MempoolAncestor>>,
+): Promise<{ selection: CoinSelection; oversized: number; packageFee: PackageFee | null }> {
+  let extraFee = 0;
+  for (let round = 0; round < MAX_PACKAGE_FEE_ROUNDS; round++) {
+    const { selection, oversized } = selectWithinPreviousBytes(utxos, { ...request, extraFee });
+    const unconfirmed = [...new Set(selection.inputs.filter((input) => !input.confirmed).map((input) => input.txid))];
+    const packageFee =
+      unconfirmed.length === 0
+        ? null
+        : packageFeeDeficit(await ancestorsOf(unconfirmed), selection.vsize, request.feeRate);
+    if ((packageFee?.fee ?? 0) === extraFee) {
+      return { selection, oversized, packageFee };
+    }
+    extraFee = packageFee?.fee ?? 0;
+  }
+  // Not reached in practice (the deficit only grows and is bounded by the ancestor limits); refused rather than paying a
+  // fee that does not match the inputs.
+  throw walletError(422, 'InsufficientFunds');
 }
 
 function iso(value: Date | null): string | null {
@@ -404,12 +439,16 @@ export class BitcoinSendService {
         previousBytes: output.previousBytes,
       }));
 
-      const { selection, oversized } = selectWithinPreviousBytes(utxos, {
-        amount,
-        feeRate,
-        destinationScriptLength: destination.script.length,
-        destinationDust: DUST_THRESHOLD[destination.type],
-      });
+      const { selection, oversized, packageFee } = await selectWithPackageFee(
+        utxos,
+        {
+          amount,
+          feeRate,
+          destinationScriptLength: destination.script.length,
+          destinationDust: DUST_THRESHOLD[destination.type],
+        },
+        (txids) => tx.mempoolAncestors(txids, MAX_ANCESTOR_COUNT),
+      );
       const derivations = withDerivation
         ? await this.paymentDerivations(
             tx,
@@ -510,6 +549,8 @@ export class BitcoinSendService {
         outputs: storedOutputs,
         // Only for a custom rate while the feature `customFeeRate` is on; otherwise the answer is as before it.
         ...(feeRateLimits ? { feeRateLimits } : {}),
+        // Only when an unconfirmed output is spent; otherwise the answer is as before.
+        ...(packageFee ? { packageFee } : {}),
       };
     });
     return this.withFiat(prepared);
