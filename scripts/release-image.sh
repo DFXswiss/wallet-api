@@ -70,10 +70,13 @@ wait_http() { # wait_http <url> <seconds> -> last answer; status 200 or the last
 }
 
 check_image() { # check_image <image> <sha>
-  local image=$1 sha=$2 pw_owner pw_api pw_sync answer platform migrations expected
+  local image=$1 sha=$2 pw_owner pw_api pw_sync answer platform migrations expected label
   platform=$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')
   [ "$platform" = "$PLATFORM" ] || die "platform of $image is $platform, not $PLATFORM"
   log "platform: $platform"
+  label=$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+  [ "$label" = "$sha" ] || die "the label org.opencontainers.image.revision of $image is '$label', not $sha"
+  log "revision label: $label"
 
   cleanup_check
   trap cleanup_check EXIT

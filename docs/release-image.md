@@ -34,7 +34,7 @@ bash scripts/release-image.sh publish <sha from build> # sign in, confirm, push
    approved commit), tag `dfxswiss/wallet-api:<sha>`, into the local image store.
    Because the context is a git checkout, buildx records the repository and the commit (`vcs:source`, `vcs:revision`)
    in the provenance of the image.
-2. Checks the image: platform `linux/arm64`; a throwaway Postgres 16 with the roles `wallet_api` and `wallet_sync`
+2. Checks the image: platform `linux/arm64`; the label `org.opencontainers.image.revision` names the commit; a throwaway Postgres 16 with the roles `wallet_api` and `wallet_sync`
    and one login in each (as `docs/sync-service.md` describes for the infrastructure); wallet-api with
    `ENVIRONMENT=prd`, migrations as the schema owner, the API as the `wallet_api` login: `/v1/wallet/health` 200 and
    every migration of `src/database/migrations.ts` recorded; `/version` (200 must name the commit; 404 is reported,
