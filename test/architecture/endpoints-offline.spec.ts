@@ -449,7 +449,7 @@ function cases(context: Context): Case[] {
       session: true,
       json: () => context.ultraBody('submit'),
     },
-    // The same routes with the `ultra` feature switched off (stg and prd): refused before the session and the body.
+    // The same routes with the `ultra` feature switched off: refused before the session and the body.
     ...(['descriptor', 'account', 'prepare', 'combine', 'submit'] as const).map((name): Case => ({
       route: `POST ${ultraRoute}/${name}`,
       label: `${name} while the ultra feature is off`,
@@ -477,7 +477,7 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: '/v1/wallet/prices/btc/history?currency=chf&period=1w',
     },
-    // The value of sats (feature fiatValues, switched on for this test), and the route while it is off (stg and prd).
+    // The value of sats (feature fiatValues, switched on for this test), and the route while it is off.
     {
       route: 'GET /v1/wallet/prices/btc/value',
       label: 'BTC value',
@@ -734,7 +734,7 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/fiat',
       session: true,
     },
-    // The same route with the `fiatBalances` feature switched off (stg and prd): refused before the session.
+    // The same route with the `fiatBalances` feature switched off: refused before the session.
     {
       route: 'GET /v1/wallet/fiat',
       label: 'fiat balances while the fiatBalances feature is off',

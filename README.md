@@ -18,7 +18,8 @@ database any more (`test/architecture/known-violations.ts` lists no endpoint); w
 price source, an EVM node, or LNURL servers, it describes what the sync service reads or what is switched off. Step 9
 removes the network client that the API process still loads but no endpoint uses. There is no exception for Spark: its
 routes (section "Spark") answer from this database only, the Breez SDK runs in the sync service, and Spark stays
-switched off by configuration until it is accepted. LNURL and Lightning-address lookups go through this service, which
+switched off by its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`) until it follows the
+architecture rule. LNURL and Lightning-address lookups go through this service, which
 answers from its database; only the sync service contacts the LNURL servers.
 Until that sync exists (step 7b of the plan) the lookups are switched off and answer 403 `LookupDisabled`.
 `npm run check:architecture` checks the rule; it is a heavy suite that starts only by hand (CONTRIBUTING.md, "CI start
@@ -35,7 +36,8 @@ exist yet is not a reason to put that work in the app.
 The device holds the seed, derives an address from that seed, signs the WebAuthn challenge, and signs the unsigned
 payment. It returns the signed payment. For Bitcoin and EVM, submitting that payment belongs in this service.
 
-Spark is merged and switched off by configuration. This service does not read `WALLET_BREEZ_API_KEY`, and the seed
+Spark is merged and stays switched off by its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`) until
+it follows the architecture rule. This service does not read `WALLET_BREEZ_API_KEY`, and the seed
 never reaches this process in plaintext (a seed is stored only as device-made ciphertext, sections "Imported seeds" and
 "Password wallet").
 Spark is completed rule-conforming: the device signs, but its network traffic (preparing,
@@ -142,14 +144,9 @@ The switches are not environment variables. Each environment has its own file in
 `src/config/environments/<env>.ts`, selected by `ENVIRONMENT`. The process reads the file at boot. Every file must
 set `bitcoin`, `spark`, and `evm` to `true` or `false`. A missing switch, a value other than `true` or `false`, an
 unknown family, or a missing or unknown `ENVIRONMENT` stops boot before the migrations run. Changing a switch needs a
-reviewed pull request and a deploy. For the families, the deployment configuration only sets `ENVIRONMENT`.
-
-| Environment (`ENVIRONMENT`) | `bitcoin` | `spark` | `evm`   |
-| --------------------------- | --------- | ------- | ------- |
-| `prd`                       | `true`    | `false` | `false` |
-| `stg`                       | `true`    | `false` | `false` |
-| `dev`                       | `true`    | `false` | `false` |
-| `loc`                       | `true`    | `false` | `false` |
+reviewed pull request and a deploy. For the families, the deployment configuration only sets `ENVIRONMENT`. Which
+family is on in which environment is stated only in those files (CONTRIBUTING.md, "Switch changes"); the values in
+the example above are an example.
 
 While a family is off, its routes answer 403 with code `WalletFamilyDisabled`. The refusal comes before validation,
 lookups, database access, and outbound requests. `PUT /v1/wallet/addresses` checks the session first: without a valid
@@ -204,19 +201,11 @@ A feature that is deployed before it is released has a switch of its own in each
 `walletFeatures` (src/config/wallet-features.ts). Every file must set every feature to `true` or `false`; a missing
 switch, another value, or an unknown feature stops boot. While a feature is off, its routes answer 403
 `WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
-else behaves as without the feature. `GET /v1/wallet/config` lists every feature with its switch under `features`. A
-feature is on in `dev` and off in `stg` and `prd` until it is released; `loc` follows Production (CONTRIBUTING.md,
-"Feature configuration", point 7), except `lastPasskeyConfirmation` (below), so the tests of a feature switch it on
-themselves. A feature that is a request field
-or value of a route that stays on refuses it while off as named below, with the same answer or, for a `passphrase` slot,
-with 400 `SlotKindNotSupported`.
-
-| Environment (`ENVIRONMENT`) | `assetList` | `bitcoinCancel` | `businessReceipts` | `chainReceipts` | `customFeeRate` | `dfxHistory` | `fiatBalances` | `fiatValues` | `hardwareWallets` | `lastPasskeyConfirmation` | `passwordWallet` | `portfolioHistory` | `sessionReloadSecret` | `ultra` | `walletManagement` |
-| --------------------------- | ----------- | --------------- | ------------------ | --------------- | --------------- | ------------ | -------------- | ------------ | ----------------- | ------------------------- | ---------------- | ------------------ | --------------------- | ------- | ------------------ |
-| `prd`                       | `true`      | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`                   | `false`          | `true`             | `false`               | `false` | `false`            |
-| `stg`                       | `true`      | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`                   | `false`          | `true`             | `false`               | `false` | `false`            |
-| `dev`                       | `true`      | `true`          | `true`             | `true`          | `true`          | `true`       | `true`         | `true`       | `true`            | `true`                    | `true`           | `true`             | `true`                | `true`  | `true`             |
-| `loc`                       | `true`      | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `true`                    | `false`          | `true`             | `false`               | `false` | `false`            |
+else behaves as without the feature. `GET /v1/wallet/config` lists every feature with its switch under `features`.
+Which feature is on in which environment is stated only in `src/config/environments/<env>.ts` (CONTRIBUTING.md, "Feature
+configuration" and "Switch changes"); the tests of a feature set its switch themselves. A feature that is a request
+field or value of a route that stays on refuses it while off as named below, with the same answer or, for a
+`passphrase` slot, with 400 `SlotKindNotSupported`.
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
 - `bitcoinCancel`: `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel` (section "Cancel a payment"); while it
@@ -240,8 +229,8 @@ with 400 `SlotKindNotSupported`.
   sync jobs (section "DFX history").
 - `fiatBalances`: `GET /v1/wallet/fiat` and the fiat balance job `dfx.fiat-balances` (section "Fiat balances"; it runs
   only while `dfxHistory` is on as well), and, with `dfxHistory` and `portfolioHistory`, the fiat balances as assets of
-  the portfolio with the fiat rate job `dfx.fiat-rates` (section "Portfolio"). Switching it on in `stg` or `prd` needs
-  the regulatory and contractual check of customer fiat balances first.
+  the portfolio with the fiat rate job `dfx.fiat-rates` (section "Portfolio"). Switching it on in Staging or Production
+  needs the regulatory and contractual check of customer fiat balances first.
   It also decides whether the merged history, its receipts, and its CoinTracking export contain the movements of the
   fiat balances (section "DFX history"; only while `dfxHistory` is on as well).
 - `fiatValues`: `GET /v1/wallet/prices/btc/value` (section "BTC value") and the field `fiat` of the answer of
@@ -255,9 +244,9 @@ with 400 `SlotKindNotSupported`.
   before the feature.
 - `lastPasskeyConfirmation`: `POST /v1/wallet/revoke/finish` refuses the last active passkey without `confirmLast`
   (the revocation notes of the passkey routes, measure M-05). It has no route of its own; while it is off, the last
-  passkey is revoked as any other. It is on in `loc` already, as Production will have it once M-05 is released, so a
-  local run and the app's full-stack E2E (DFXswiss/app, `e2e-stack/specs/passkey-wallet-block.spec.ts`) test the
-  refusal against this service; `stg` and `prd` stay off until the app that sends `confirmLast` is live.
+  passkey is revoked as any other. The app's full-stack E2E (DFXswiss/app,
+  `e2e-stack/specs/passkey-wallet-block.spec.ts`) tests the refusal against a local run of this service, so it needs
+  the switch on in `loc.ts`. Switching it on in Staging or Production waits for the app that sends `confirmLast`.
 - `passwordWallet`: the wallet seed of a passkey without PRF under a personal password (section "Password wallet"):
   `GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password/begin` and `POST /v1/wallet/seed/password`, the
   field `seedProtection` of `POST /v1/wallet/register/finish` (while off, a request that carries it answers 403
@@ -331,9 +320,9 @@ family is switched on), and the test networks with their assets on `prd`, where 
 only. There is no route that adds, changes, or removes an entry. While the feature `assetList` is off (section
 "Features"), the route answers 403 `WalletFeatureDisabled`.
 
-The list today: BTC on `Bitcoin`, `BitcoinTestnet4`, and `BitcoinRegtest`, with send and receive. Stored for the
-families that are off, without send and receive until the service supports them: ETH on `Ethereum` (`evm`) and BTC on
-`Spark` (`spark`).
+The list today: BTC on `Bitcoin`, `BitcoinTestnet4`, and `BitcoinRegtest`, with send and receive. Stored
+without send and receive until the service supports them: ETH on `Ethereum` (family `evm`) and BTC on `Spark` (family
+`spark`).
 
 `GET /v1/wallet/chains` is unchanged: it answers the address chains (`bitcoin`, `ethereum`, `spark`) of
 `PUT /v1/wallet/addresses` from `src/wallet/data/chains.json`, a key space of its own; a test keeps every entry of it
@@ -1516,7 +1505,7 @@ the replacement is refused and the account shows `confirmedFirst`.
 A watch-only 2-of-3 multisig account: two hardware devices of the customer and the DFX co-signer
 ([docs/ultra-multisig.md](docs/ultra-multisig.md)). Only public keys reach this service; it never signs. The routes
 `POST /v1/wallet/ultra/:blockchain/...` need a wallet session, the `bitcoin` family and the feature `ultra` switched on
-(`walletFeatures.ultra` in `src/config/environments/`: on in `dev`, off in `stg`, `prd` and `loc`). While the
+(`walletFeatures.ultra` in `src/config/environments/<env>.ts`, which alone says where it is on). While the
 family is off they answer 403 `WalletFamilyDisabled`, while the feature is off 403 `WalletFeatureDisabled`, both before
 the session check and the body. Each one answers from the database only.
 
@@ -1661,8 +1650,7 @@ docs/sync-service.md; on `prd` only `Bitcoin`): the balance of a wallet on anoth
 it is not part of the portfolio and the answer has no asset for it.
 
 The fiat balances of the linked DFX account (section "Fiat balances") are part of the portfolio while the features
-`fiatBalances` and `dfxHistory` are on (with `portfolioHistory`; the first two are on in `dev`, off in `stg`, `prd`,
-and `loc`): the assets `fiat:EUR` and `fiat:CHF` with the source `fiat`, a balance in cents (`decimals` 2), and no `testValue`. The
+`fiatBalances` and `dfxHistory` are on (with `portfolioHistory`; `src/config/environments/<env>.ts`): the assets `fiat:EUR` and `fiat:CHF` with the source `fiat`, a balance in cents (`decimals` 2), and no `testValue`. The
 account's `active` DFX link is then one of its wallets: linking adds it (the answer is `syncing` until the sync service
 has computed it), an unlink or a refused credential removes it with its assets, and an account with a link and no chain
 wallet has a portfolio of its fiat balances. The value of a fiat balance is `available + reserved` of `GET
@@ -1916,17 +1904,9 @@ Buy and sell stay with the passkey wallet.
 ## Fiat balances
 
 The EUR and CHF balances of the DFX account a wallet linked, behind the feature switch `fiatBalances` of
-`walletFeatures` (`src/config/environments/<env>.ts`; `GET /v1/wallet/config` answers it under `features`):
-
-| Environment (`ENVIRONMENT`) | `fiatBalances` |
-| --------------------------- | -------------- |
-| `prd`                       | `false`        |
-| `stg`                       | `false`        |
-| `dev`                       | `true`         |
-| `loc`                       | `false`        |
-
-`loc` follows Production (section "Features"); the tests of the feature switch it on themselves. Switching it on in
-`stg` or `prd` needs the regulatory and contractual check of customer fiat balances first.
+`walletFeatures` (`src/config/environments/<env>.ts`, which alone says where it is on; `GET /v1/wallet/config` answers
+it under `features`). The tests of the feature set the switch themselves. Switching it on in Staging or Production
+needs the regulatory and contractual check of customer fiat balances first.
 
 While it is off, `GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` before the session check (as every
 switched-off feature), the sync service has no fiat balance job (`dfx.fiat-balances`) and logs nothing about it, and
@@ -2029,8 +2009,8 @@ plaintext, and nothing in it can open a ciphertext. Every route below refuses a 
 feature and session checks, before validation and the route (see "Errors"). Watch-only wallets store no label: names exist only inside the device's
 ciphertexts, as the imported seeds decided; a client keeps the name of a watch-only wallet on the device.
 
-The routes belong to the feature `walletManagement` (section "Features": `true` in `dev`, `false` in `stg`, `prd`,
-and `loc`). While it is off, every route below answers 403 `WalletFeatureDisabled` before the session check and
+The routes belong to the feature `walletManagement` (section "Features"; its switch is in
+`src/config/environments/<env>.ts`). While it is off, every route below answers 403 `WalletFeatureDisabled` before the session check and
 any other work, so no wallet is created or deleted and no key slot changes through these routes. The wallets an
 account created while it was on stay what they are: `POST account`, `POST balance-history`, and the receipts still
 answer for their ids (for an `xpub` wallet `POST account` and `POST balance-history` still top up its derived
@@ -2212,8 +2192,8 @@ progress) appears with its status and is updated; an unassigned bank deposit app
 owner's order of 8 December 2026 for the wallet product requirements ("make sure everything is completed in full"),
 which also covers the DFX link below.
 
-The switch is the feature `dfxHistory` (`src/config/environments/<env>.ts`): on in `dev`, off in `stg`, `prd`, and
-`loc` (which follows Production; the tests switch it on themselves). While it is off, every route of this section
+The switch is the feature `dfxHistory` (`src/config/environments/<env>.ts`, which alone says where it is on; the tests
+set it themselves). While it is off, every route of this section
 answers 403 `WalletFeatureDisabled` before the session check, validation, and database access, and the sync service
 runs none of its jobs.
 

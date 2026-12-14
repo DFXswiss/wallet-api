@@ -10,6 +10,7 @@ import { BitcoinReceiptModule } from '../../src/bitcoin/receipt/bitcoin-receipt.
 import { BitcoinReceiptService } from '../../src/bitcoin/receipt/bitcoin-receipt.service';
 import { BitcoinReceiptStore } from '../../src/bitcoin/receipt/bitcoin-receipt.store';
 import { ReceiptLimiter } from '../../src/bitcoin/receipt/receipt-limiter';
+import { ENVIRONMENT_CONFIGS } from '../../src/config/environments';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { WalletAccount } from '../../src/entities/wallet-account.entity';
@@ -44,8 +45,10 @@ describe('the module of the chain receipts', () => {
     expect(moduleRef.get(BitcoinFamilyGuard)).toBeInstanceOf(BitcoinFamilyGuard);
     expect(moduleRef.get(WalletFeatureGuard)).toBeInstanceOf(WalletFeatureGuard);
     expect(moduleRef.get(SessionGuard)).toBeInstanceOf(SessionGuard);
-    // The switch comes from the environment file: off on stg.
-    expect(moduleRef.get(WalletFeatures).isEnabled('chainReceipts')).toBe(false);
+    // The switch comes from the environment file (compared with the file, not with a shipped value).
+    expect(moduleRef.get(WalletFeatures).isEnabled('chainReceipts')).toBe(
+      ENVIRONMENT_CONFIGS.stg.walletFeatures.chainReceipts,
+    );
     await moduleRef.close();
   });
 });
