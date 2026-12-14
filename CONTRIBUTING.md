@@ -951,21 +951,22 @@ wenn es nicht identisch ist, ist es ein bug! bitte sicherstellen dass das als Re
 ist" (the feature switches of PRD and STG must always be identical; a difference is a bug).
 
 - Every switch of `stg.ts` has the value it has in `prd.ts`, in every section, `walletFamilies`, `walletLookups` and
-  `walletFeatures`, and in every section or switch added later. A difference is a bug. There is no exception: no
-  allowlist, no skip of the test, no second file, no override that switches a feature on, and no environment variable
-  that switches a feature on Staging outside these files. The Bitcoin sync that `SYNC_BITCOIN_BLOCKCHAINS` starts
-  whatever the `bitcoin` switch says is an existing deviation named in points 5 and 6 of "Feature configuration", not an
-  exception to this rule. The emergency switch-off stays as section "Emergency switch-off" says; its follow-up
-  configuration pull request changes `stg.ts` and `prd.ts` together.
+  `walletFeatures`, and in every section or switch added later. A difference between the two files is a bug. There is
+  no exception: no allowlist, no skip of the test, no second file, no override that switches a feature on, and no
+  environment variable that switches a feature on Staging outside these files. The Bitcoin sync that
+  `SYNC_BITCOIN_BLOCKCHAINS` starts whatever the `bitcoin` switch says is an existing deviation named in points 5 and 6
+  of "Feature configuration", not an exception to this rule. The emergency switch-off stays as section "Emergency
+  switch-off" says; its follow-up configuration pull request changes `stg.ts` and `prd.ts` together.
 - Interpretation (by the session that wrote this rule, for the owner to correct): the rule applies to the versioned
   files at every commit of every branch. An activation or deactivation pull request therefore changes the line of the
-  switch in `stg.ts` and `prd.ts` together (section "Switch changes"). The only difference left is one in time: the
-  versioned files of `main` lag behind `staging` until the owner's merge into `main`, and the running Production lags
-  behind Staging until its rollout (section "Production rollout"); that is how a change is tested on Staging before
-  Production. A difference found is a bug and is fixed in a pull request of its own. Because Production is live, the
-  fix normally sets the Staging value to the Production value; where that would switch a feature on or off that no
-  person ordered, or where the Production value is the mistaken one, a person decides which value is right (an agent
-  never decides on its own to switch a feature on or off).
+  switch in `stg.ts` and `prd.ts` together (section "Switch changes"), and the only difference left is one in time:
+  for the versioned files between the deployment of `staging` and the owner's merge into `main`, for the running
+  Production until its rollout (section "Production rollout"), and for an emergency switch-off until its follow-up
+  configuration pull request (section "Emergency switch-off"). That is how a change is tested on Staging before
+  Production. A difference between `stg.ts` and `prd.ts` themselves is a bug and is fixed in a pull request of its own:
+  because Production is live, the fix normally sets the Staging value to the Production value; where that would switch
+  a feature on or off that no person ordered, or where the Production value is the mistaken one, a person decides which
+  value is right (an agent never decides on its own to switch a feature on or off).
 - Properties of an environment that are no feature switches, such as its URLs, networks, database and the test
   networks named above, stay outside these files and may differ.
 - `test/environment-configs.spec.ts`, test "sets every switch of stg to the value it has in prd" (part of `npm test`,
