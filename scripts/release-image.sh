@@ -153,9 +153,10 @@ case "$cmd" in
     test -z "$(git -C "$ctx" status --porcelain)" || die "the checkout of $sha is not clean"
     docker buildx inspect "$BUILDER" >/dev/null 2>&1 || docker buildx create --name "$BUILDER" --driver docker-container >/dev/null
     log "building $IMAGE:$sha for $PLATFORM"
-    # mode=max: docker/build-push-action records the full provenance for a public repository such as this one
+    # mode=max: docker/build-push-action records the full provenance for a public repository such as this one;
+    # the label org.opencontainers.image.revision is the one the workflows set (the deploy gate compares it)
     docker buildx build --builder "$BUILDER" --platform "$PLATFORM" --provenance=mode=max \
-      --tag "$IMAGE:$sha" --load "$ctx"
+      --label "org.opencontainers.image.revision=$sha" --tag "$IMAGE:$sha" --load "$ctx"
     git worktree remove --force "$ctx"
     rm -rf "$tmp"
     trap - EXIT

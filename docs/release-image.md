@@ -30,7 +30,8 @@ bash scripts/release-image.sh publish <sha from build> # sign in, confirm, push
 1. Checks the commit out into a temporary clean worktree (what the workflow's checkout sees) and builds it as the
    workflow does: the `Dockerfile` of the repository, no build arguments, `linux/arm64`, buildx with the
    `docker-container` driver, provenance `mode=max` (what `docker/build-push-action` records for a public repository),
-   tag `dfxswiss/wallet-api:<sha>`, into the local image store.
+   the label `org.opencontainers.image.revision=<sha>` (as the workflows set it; the deploy gate compares it with the
+   approved commit), tag `dfxswiss/wallet-api:<sha>`, into the local image store.
    Because the context is a git checkout, buildx records the repository and the commit (`vcs:source`, `vcs:revision`)
    in the provenance of the image.
 2. Checks the image: platform `linux/arm64`; a throwaway Postgres 16 with the roles `wallet_api` and `wallet_sync`
