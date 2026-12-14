@@ -726,7 +726,8 @@ Browsers on the app origin call this API through the DFX API host. CORS allows o
 - `dev`: `https://dev-app.dfx.swiss` and `PASSKEY_LOCAL_ORIGIN` when set
 - `loc`: `http://localhost:3000` and `PASSKEY_ORIGIN` when it is a bare origin
 
-Allowed methods are `GET`, `POST`, and `PUT`; allowed request headers are `Authorization` and `Content-Type`.
+Allowed methods are `GET`, `POST`, and `PUT`; allowed request headers are `Authorization` and `Content-Type`. Answers
+expose `Content-Disposition`, so the app on its own origin reads the file name of a receipt or an export.
 Credentials are not allowed: the wallet session travels in the `Authorization` header. Preflight answers are cached for
 600 seconds. A request from another origin receives no `Access-Control-Allow-Origin` header.
 
