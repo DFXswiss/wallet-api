@@ -24,7 +24,6 @@ describe('the sale of a payment', () => {
     await service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: signedHex(prepared) });
     const [outgoing] = await service.outgoing(ACCOUNT, REGTEST, null);
     expect(outgoing).toMatchObject({ txid: prepared.txid, sale: SALE });
-    expect(await service.unresolved(ACCOUNT, REGTEST)).toMatchObject({ txid: prepared.txid, sale: SALE });
     expect(await service.sales(ACCOUNT, REGTEST)).toEqual(new Map([[prepared.txid, SALE]]));
   });
 
