@@ -25,7 +25,7 @@ import { EmailLoginService } from './email-login.service';
  * `/v1/wallet/email/*` (feature `emailPasswordLogin`, which also needs `passwordWallet`; README.md, "E-mail login").
  * Order: WalletFeatureGuard (403 `WalletFeatureDisabled` while either is off, before anything else), the session check
  * of `password`, the ValidationPipe (JSON types only), then per route: the plaintext guard on the raw body of
- * `register` and `password`, the budgets, and the service (503 `EmailLoginNotConfigured` without the two secrets; the
+ * `register` (without its `email`) and `password`, the budgets, and the service (503 `EmailLoginNotConfigured` without the two secrets; the
  * values; the database of this service only).
  */
 @ApiTags('email-login')
@@ -57,7 +57,12 @@ export class EmailLoginController {
   register(@Req() request: Request, @Body() dto: EmailRegisterRequestDto) {
     // Before the budget, so an instance without the secrets charges none.
     this.logins.assertConfigured();
-    assertNoPlaintextSecret(request.body);
+    // Every field but `email`: the address is only the input of its HMAC, holds no white space (`parseEmail`), and a
+    // valid address of many dotted parts would otherwise read as recovery words, refused here while prelogin and login
+    // accept it. `walletName` stays screened, as on the other wallet-name routes. The pipe has made `email` a string.
+    const screened = { ...(request.body as Record<string, unknown>) };
+    delete screened.email;
+    assertNoPlaintextSecret(screened);
     // Every registration of a known client uses its client budget, also one that then fails; the budget its network
     // shares only one that creates an account. Without a public client address neither applies. The same windows as
     // `register/finish` (RegistrationLimiter), refused with `retryAfter` (body and header).

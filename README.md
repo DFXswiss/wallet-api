@@ -3050,7 +3050,11 @@ base64url without padding.
   `EmailTaken` when an account has the address (however it is written), and nothing is created. `walletName` is
   optional, 1 to 64 characters without control characters (400 `WalletNameInvalid`); this service stores no wallet name,
   so it is only checked (the device keeps the name). The plaintext guard of section "Password wallet" runs on the raw
-  body first (400 `PlaintextSecretRefused`). It has the budget of `register/finish` and shares it (10 per client and
+  body first (400 `PlaintextSecretRefused`), on every field but `email`: the address is only the input of its HMAC and
+  holds no white space, and a valid address of many dotted parts (such as
+  `jean.pierre.de.la.fontaine@mail.informatik.uni.example.ac.co.uk`) would otherwise read as recovery words. A
+  `walletName` that looks like recovery words is refused with 400 `PlaintextSecretRefused`, as on the other wallet-name
+  routes. The route has the budget of `register/finish` and shares it (10 per client and
   hour, charged before the body is checked; 100 accounts per network and hour, charged only by a registration that
   creates its account; 429 `RegistrationRateLimited` with `retryAfter` until the oldest counted registration leaves
   the hour). The status is 200, as for `register/finish`.

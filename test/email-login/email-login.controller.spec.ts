@@ -12,6 +12,7 @@ import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { EmailLoginController } from '../../src/email-login/email-login.controller';
 import { EmailLoginService } from '../../src/email-login/email-login.service';
+import { assertNoPlaintextSecret } from '../../src/encrypted-secret/plaintext-secret';
 import { WALLET_SEED_WRITES_PER_HOUR, WalletSeedLimiter } from '../../src/encrypted-secret/wallet-seed-limiter';
 import { REGISTRATIONS_PER_WINDOW, RegistrationLimiter } from '../../src/passkey/registration-limiter';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -244,6 +245,37 @@ describe('e-mail login routes over HTTP', () => {
       ],
     ] as const) {
       expect(await call(path, body, token)).toMatchObject({ status: 400, code: 'PlaintextSecretRefused' });
+    }
+    expect(calls.filter((entry) => entry[0] !== 'assertConfigured')).toEqual([]);
+    expect(registrations.clients.size).toBe(0);
+  });
+
+  it('registers a valid address of many dotted parts, which the plaintext guard alone would read as words', async () => {
+    await start();
+    const address = 'jean.pierre.de.la.fontaine@mail.informatik.uni.example.ac.co.uk';
+    // The guard on the whole body refuses it: the address has 12 alphabetic pieces.
+    expect(() => assertNoPlaintextSecret({ email: address })).toThrow();
+    expect(await call('register', register({ email: address }))).toMatchObject({
+      status: 200,
+      body: { token: 't', accountId: ACCOUNT },
+    });
+    expect(calls.map((entry) => entry[0])).toEqual(['assertConfigured', 'register']);
+    expect(calls[1][1]).toEqual(register({ email: address }));
+  });
+
+  it('still screens every other field of register next to such an address', async () => {
+    await start();
+    const address = 'jean.pierre.de.la.fontaine@mail.informatik.uni.example.ac.co.uk';
+    const phrase = Array(12).fill('zoo').join(' ');
+    for (const body of [
+      // Recovery words as the wallet name, as on the other wallet-name routes.
+      register({ email: address, walletName: phrase }),
+      register({ walletName: phrase }),
+      // Recovery words in a field the pipe would drop, and in a nested field.
+      register({ email: address, note: phrase }),
+      register({ email: address, kdf: { ...kdf(), note: phrase } }),
+    ]) {
+      expect(await call('register', body)).toMatchObject({ status: 400, code: 'PlaintextSecretRefused' });
     }
     expect(calls.filter((entry) => entry[0] !== 'assertConfigured')).toEqual([]);
     expect(registrations.clients.size).toBe(0);
