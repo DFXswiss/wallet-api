@@ -177,6 +177,23 @@ describe('history matcher: a sale the wallet paid (README.md "Sales")', () => {
     expect(byId.get(`c-Bitcoin-${TXID(0x63)}`)?.kind).toBe('send');
   });
 
+  it('pairs sale payments seen at the same time and open sells created at the same time in a fixed order', () => {
+    // the same second on both sides: the transaction key orders the payments, the uid orders the sells, so the pairing
+    // does not depend on the order the sync lists them in
+    const createdAt = new Date('2026-12-15T16:00:00.000Z');
+    const entries = matchOwn(
+      [salePayment({ txId: TXID(0x82) }), salePayment({ txId: TXID(0x81) })],
+      [
+        dfxSale({ uid: 'S9', state: 'Processing', inputTxId: null, createdAt }),
+        dfxSale({ uid: 'S8', state: 'Processing', inputTxId: null, createdAt }),
+      ],
+    );
+    const byId = new Map(entries.map((entry) => [entry.id, entry]));
+    expect(entries).toHaveLength(2);
+    expect(byId.get('d-S8')?.entry.chainTxIds).toEqual([{ networkId: 'Bitcoin', txId: TXID(0x81) }]);
+    expect(byId.get('d-S9')?.entry.chainTxIds).toEqual([{ networkId: 'Bitcoin', txId: TXID(0x82) }]);
+  });
+
   it('never turns an incoming or own transfer into a sale', () => {
     const entries = matchOwn(
       [
