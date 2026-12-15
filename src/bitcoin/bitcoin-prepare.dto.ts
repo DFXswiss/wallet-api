@@ -247,8 +247,9 @@ export class BitcoinPrepareResponseDto {
   @ApiPropertyOptional({
     type: BitcoinPackageFeeDto,
     description:
-      'Only when the payment spends an unconfirmed output (`includeUnconfirmed`): what `fee` adds for its unconfirmed ' +
-      'ancestors. `fee` is then `feeRate` times `vsize`, plus `changeAddedToFee`, plus `packageFee.fee`.',
+      'Only when the payment spends an unconfirmed output (`includeUnconfirmed`) with at least one unconfirmed ancestor ' +
+      'stored: what `fee` adds for its unconfirmed ancestors. `fee` is then `feeRate` times `vsize`, plus ' +
+      '`changeAddedToFee`, plus `packageFee.fee`.',
   })
   packageFee?: BitcoinPackageFeeDto;
 

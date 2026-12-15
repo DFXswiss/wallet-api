@@ -270,6 +270,16 @@ describe('prepare from unconfirmed outputs (the refund of a cancelled payment)',
     ).toEqual({ status: 422, code: 'TooManyUnconfirmedAncestors' });
   });
 
+  it('reports no packageFee when the output is unconfirmed but no unconfirmed ancestor is stored', async () => {
+    // Review 1 of packages#346: btc_utxo still says unconfirmed, btc_transaction already has the block (or no row).
+    const { service, store, refund } = unconfirmedOnly(10_000);
+    store.mempool.delete(refund.txid);
+    const prepared = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000', includeUnconfirmed: true }));
+    expect(prepared.inputs.map((input) => input.txid)).toEqual([refund.txid]);
+    expect(prepared).toMatchObject({ fee: 282, vsize: 141 });
+    expect(prepared).not.toHaveProperty('packageFee');
+  });
+
   it('never spends an output whose unconfirmed ancestry has parents the sync service never stored', async () => {
     // Review 1, defect 3: an incoming payment whose sender's transaction spends unconfirmed outputs that touch no
     // wallet address. Neither their fee nor the chain limits can be known, so it waits for its confirmation.

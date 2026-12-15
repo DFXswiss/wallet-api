@@ -308,7 +308,7 @@ export const MAX_PACKAGE_FEE_ROUNDS = 8;
  * from a transaction that pays well for an ancestor the first inputs depend on. `extraFee` therefore never goes down:
  * when a selection needs less than the fee it was selected for, its own inputs are kept and priced again with exactly
  * their deficit (`spendAll`), so the fee always matches the inputs and the loop never flips between two selections.
- * `packageFee` is null when no unconfirmed output is spent.
+ * `packageFee` is null when no unconfirmed output is spent, or when no unconfirmed ancestor of the spent ones is found.
  */
 export async function selectWithPackageFee(
   utxos: readonly BudgetedUtxo[],
@@ -317,9 +317,13 @@ export async function selectWithPackageFee(
 ): Promise<{ selection: CoinSelection; oversized: number; packageFee: PackageFee | null }> {
   const deficitOf = async (selection: CoinSelection): Promise<PackageFee | null> => {
     const unconfirmed = [...new Set(selection.inputs.filter((input) => !input.confirmed).map((input) => input.txid))];
-    return unconfirmed.length === 0
-      ? null
-      : packageFeeDeficit(await ancestorsOf(unconfirmed), selection.vsize, request.feeRate);
+    if (unconfirmed.length === 0) {
+      return null;
+    }
+    // The output may still be unconfirmed while its transaction's row is in a block already (a block between the reads,
+    // or another address's sync was first): no unconfirmed ancestor, nothing to pay for, no `packageFee`.
+    const ancestors = await ancestorsOf(unconfirmed);
+    return ancestors.size === 0 ? null : packageFeeDeficit(ancestors, selection.vsize, request.feeRate);
   };
   let extraFee = 0;
   for (let round = 0; round < MAX_PACKAGE_FEE_ROUNDS; round++) {
