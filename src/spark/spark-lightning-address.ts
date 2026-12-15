@@ -15,9 +15,9 @@ export type LightningAddressRow = {
 };
 
 /**
- * The answer of `GET /v1/wallet/spark/lightning-address`: `pending` before a row exists and, with `id`, for a row in
- * the table state `requested` (the device binds the sign request of the job `address` to that id); `registered` with
- * the address once the LNURL server has registered it; `failed` with the short code of the last attempt.
+ * The answer of `GET /v1/wallet/spark/lightning-address`, by the state of the stored row: `pending` without a row and,
+ * with `id`, for a `requested` row; `registered` with the address of a `registered` row; `failed` with the short code
+ * of a `failed` row.
  */
 export type LightningAddressView =
   | { status: 'pending'; id?: string }
