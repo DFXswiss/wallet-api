@@ -188,11 +188,12 @@ describe('release gate of main: the workflow', () => {
   it('starts nothing: no workflow, no heavy suite, no re-run; its only Actions write is the cancel of its own run', () => {
     const start =
       /\bgh\s+workflow\s+run\b|\bgh\s+run\s+rerun\b|\/dispatches\b|\/rerun|\bnpm\b|\bnpx\b|wallet-api-heavy\.ya?ml\s+--ref/;
-    // the pending descriptions name the manual start for people; no line of the script runs it
-    const code = script
-      .split('\n')
-      .filter((line) => !/^\s*#/.test(line) && !/item .*"not started - start by hand/.test(line) && !/^#/.test(line))
-      .join('\n');
+    // the pending descriptions name the manual start for people; no line of the script runs it. Exactly the two pending
+    // items whose description is a manual start are exempt: the light and heavy hint and the E2E hint.
+    const hint = /^\s*item "\$\{[A-Za-z0-9_]+\}" pending "not started(?: - start by hand)?: gh workflow run /;
+    const lines = script.split('\n');
+    expect(lines.filter((line) => hint.test(line))).toHaveLength(2);
+    const code = lines.filter((line) => !/^\s*#/.test(line) && !hint.test(line)).join('\n');
     expect(start.test(code)).toBe(false);
     // what the workflow runs (its comments name the manual start of the heavy suites for people)
     expect([...steps, ...verdictSteps].some((step) => start.test(String(step.run ?? '')))).toBe(false);
