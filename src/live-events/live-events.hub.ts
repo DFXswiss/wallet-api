@@ -114,7 +114,8 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
   private flush(accountId: string, pending: Set<LiveEventKind>): void {
     this.pending.delete(accountId);
     const kinds = [...pending].sort();
-    (this.streams.get(accountId) ?? []).forEach((sink) => sink.changed(kinds));
+    // A pending change exists only while the account has a stream: the removal of its last stream drops it.
+    (this.streams.get(accountId) as LiveSink[]).forEach((sink) => sink.changed(kinds));
   }
 
   /** After the listener was reconnected: notifications may be lost, so every stream tells its client to reload. */

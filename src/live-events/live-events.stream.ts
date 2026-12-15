@@ -45,7 +45,7 @@ export class LiveStream implements LiveSink {
   constructor(
     private readonly response: Response,
     private readonly sessionLive: () => Promise<boolean>,
-    private readonly timing: LiveStreamTiming = LIVE_STREAM_TIMING,
+    private readonly timing: LiveStreamTiming,
   ) {}
 
   get isClosed(): boolean {

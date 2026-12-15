@@ -10,7 +10,7 @@ import { LIVE_STREAM_TIMING_TOKEN, LiveEventsController } from '../../src/live-e
 import { LIVE_EVENTS_LIMITS, LIVE_EVENTS_LIMITS_TOKEN, LiveEventsHub } from '../../src/live-events/live-events.hub';
 import { LiveConnectionSource } from '../../src/live-events/live-events.listener';
 import { LiveEventsModule } from '../../src/live-events/live-events.module';
-import { LIVE_STREAM_TIMING, LiveStreamTiming } from '../../src/live-events/live-events.stream';
+import { LiveStreamTiming } from '../../src/live-events/live-events.stream';
 import { featuresWith } from '../wallet-features.fixtures';
 import { FakeConnectionSource, SseReader, events, openSse } from './live-events.fixtures';
 
@@ -38,7 +38,8 @@ async function start(options: Options = {}) {
       { provide: WalletFeatures, useValue: featuresWith({ liveUpdates: options.enabled ?? true }) },
       { provide: SessionAccountService, useValue: accounts },
       { provide: LiveConnectionSource, useValue: source },
-      { provide: LIVE_STREAM_TIMING_TOKEN, useValue: options.timing ?? LIVE_STREAM_TIMING },
+      // Without a timing of the test the controller takes its own (LIVE_STREAM_TIMING).
+      ...(options.timing ? [{ provide: LIVE_STREAM_TIMING_TOKEN, useValue: options.timing }] : []),
       {
         provide: LIVE_EVENTS_LIMITS_TOKEN,
         useValue: {
