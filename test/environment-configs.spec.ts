@@ -2,6 +2,8 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { WALLET_ENVIRONMENTS } from '../src/config/environment';
 import { ENVIRONMENT_CONFIGS, EnvironmentConfig } from '../src/config/environments';
+import { PrdEnvironment } from '../src/config/environments/prd';
+import { StgEnvironment } from '../src/config/environments/stg';
 
 // No missing configuration (CONTRIBUTING.md, "Development and release workflow"): every environment file sets every
 // key of EnvironmentConfig. The compiler alone does not ensure it, since tsconfig.json is not strict: an optional key
@@ -34,6 +36,39 @@ function keyPaths(value: Record<string, unknown>, prefix = ''): string[] {
       }
       return [`${path}: ${entry === null ? 'null' : typeof entry}`];
     });
+}
+
+const MISSING = Symbol('missing');
+
+function describeValue(value: unknown): string {
+  if (value === MISSING) {
+    return 'missing';
+  }
+  return value === undefined ? 'undefined' : JSON.stringify(value);
+}
+
+// Every key path whose value differs between the Staging and the Production configuration, with both values, e.g.
+// "walletFeatures.ultra: stg=true, prd=false". It walks the union of the keys at every level, so a key that only one
+// side has is a difference as well.
+function differingSwitches(stg: object, prd: object, prefix = ''): string[] {
+  const stgRecord = stg as Record<string, unknown>;
+  const prdRecord = prd as Record<string, unknown>;
+  const keys = [...new Set([...Object.keys(stgRecord), ...Object.keys(prdRecord)])].sort();
+  return keys.flatMap((key) => {
+    const path = `${prefix}${key}`;
+    const stgValue = Object.prototype.hasOwnProperty.call(stgRecord, key) ? stgRecord[key] : MISSING;
+    const prdValue = Object.prototype.hasOwnProperty.call(prdRecord, key) ? prdRecord[key] : MISSING;
+    // A section that only one side has lists each of its switches.
+    const stgSection = stgValue === MISSING && isPlainObject(prdValue) ? {} : stgValue;
+    const prdSection = prdValue === MISSING && isPlainObject(stgValue) ? {} : prdValue;
+    if (isPlainObject(stgSection) && isPlainObject(prdSection)) {
+      return differingSwitches(stgSection, prdSection, `${path}.`);
+    }
+    if (Object.is(stgValue, prdValue)) {
+      return [];
+    }
+    return [`${path}: stg=${describeValue(stgValue)}, prd=${describeValue(prdValue)}`];
+  });
 }
 
 const ROOT = resolve(__dirname, '..');
@@ -123,9 +158,36 @@ describe('environment configuration files', () => {
     expect(keyPaths({ walletFamilies: { bitcoin: 'true' } })).toEqual(['walletFamilies.bitcoin: string']);
   });
 
-  // Staging and Production have the same feature configuration; loc.ts is not part of this check.
-  it('sets the same switches with the same values in stg as in prd', () => {
-    expect(ENVIRONMENT_CONFIGS.stg).toEqual(ENVIRONMENT_CONFIGS.prd);
+  // Staging and Production have the same feature configuration, always: a difference is a bug (owner decision of
+  // 2026-12-14; CONTRIBUTING.md, "Feature configuration", point 7). The whole configuration objects are compared,
+  // so a switch or a section added later is covered without a change here. There is no exception.
+  it('sets every switch of stg to the value it has in prd', () => {
+    expect(differingSwitches(StgEnvironment, PrdEnvironment)).toEqual([]);
+  });
+
+  it('selects the files stg.ts and prd.ts for stg and prd', () => {
+    expect(ENVIRONMENT_CONFIGS.stg).toBe(StgEnvironment);
+    expect(ENVIRONMENT_CONFIGS.prd).toBe(PrdEnvironment);
+  });
+
+  it('lists every switch that differs, with both values', () => {
+    expect(
+      differingSwitches(
+        { walletFamilies: { bitcoin: true, spark: false }, walletFeatures: { ultra: true }, extra: { a: true } },
+        { walletFamilies: { bitcoin: true, spark: true }, walletFeatures: { ultra: true, newOne: false } },
+      ),
+    ).toEqual([
+      'extra.a: stg=true, prd=missing',
+      'walletFamilies.spark: stg=false, prd=true',
+      'walletFeatures.newOne: stg=missing, prd=false',
+    ]);
+    expect(differingSwitches({ walletLookups: { ens: false } }, { walletLookups: { ens: undefined } })).toEqual([
+      'walletLookups.ens: stg=false, prd=undefined',
+    ]);
+    expect(differingSwitches({ walletFeatures: { ultra: true } }, { walletFeatures: true })).toEqual([
+      'walletFeatures: stg={"ultra":true}, prd=true',
+    ]);
+    expect(differingSwitches(PrdEnvironment, PrdEnvironment)).toEqual([]);
   });
 
   it('reads the environment files only through the accessors', () => {

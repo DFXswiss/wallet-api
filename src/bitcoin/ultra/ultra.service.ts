@@ -34,7 +34,7 @@ import {
   normalizedMultisigDescriptor,
   parseMultisigDescriptor,
 } from '../chain/multisig-descriptor';
-import { FEE_RATE_CHOICES, FeeRateChoice, MAX_FEE_RATE_SAT_PER_VB, feeRatesFromEstimates } from '../fee-estimates';
+import { FEE_RATE_CHOICES, FeeRateChoice, feeRatesFromEstimates, isValidFeeRate } from '../fee-estimates';
 import { RBF_SEQUENCE } from '../psbt-builder';
 import { MAX_PREVIOUS_TRANSACTION_BYTES, ParsedTransaction, parseRawTransaction } from '../raw-transaction';
 import {
@@ -470,10 +470,13 @@ export class UltraService {
     return amount;
   }
 
-  /** `fast`, `normal` (the default), `slow`, or an integer sat/vB; 400 `FeeRateChoiceInvalid` otherwise. */
+  /**
+   * `fast`, `normal` (the default), `slow`, or sat/vB in steps of 0.1 from 0.1 to 1000
+   * ({@link isValidFeeRate}); 400 `FeeRateChoiceInvalid` otherwise.
+   */
   private async resolveFeeRate(network: BitcoinNetwork, raw: unknown): Promise<number> {
     if (typeof raw === 'number') {
-      if (!Number.isSafeInteger(raw) || raw < 1 || raw > MAX_FEE_RATE_SAT_PER_VB) {
+      if (!isValidFeeRate(raw)) {
         throw walletError(400, 'FeeRateChoiceInvalid');
       }
       return raw;

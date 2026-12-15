@@ -51,7 +51,15 @@ async function asRole(source: DataSource, role: string, sql: string, params: unk
   }
 }
 
-/** The DFX answer of account A: a buy paid out in TXID(1), a sell paid in with TXID(2), a pending buy. */
+/** The bank account of the user at DFX: DFX names it as the source of a buy and the target of a sell. */
+const IBAN = 'CH93 0076 2011 6238 5295 7';
+/** A Monero address of the same DFX account, of no wallet of this service (DFXswiss/wallet-api#166). */
+const XMR_ADDRESS = '48XmrAddressOfAnotherWalletOfTheSameDfxAccount';
+
+/**
+ * The DFX answer of account A: a buy paid out in TXID(1), a sell paid in with TXID(2), a pending buy and a referral
+ * reward to A's address, an unassigned bank deposit, and a buy and a sale of XMR of another address of the DFX account.
+ */
 const answer = (state = 'Completed') => ({
   transactions: [
     {
@@ -67,6 +75,8 @@ const answer = (state = 'Completed') => ({
       outputTxId: TXID(1),
       exchangeRate: 100000,
       fees: { dfx: 9.9, network: 0.1, bank: 0, platform: 0, total: 10 },
+      sourceAccount: IBAN,
+      targetAccount: ADDRESS,
       date: '2026-12-01T10:00:00.000Z',
     },
     {
@@ -80,6 +90,8 @@ const answer = (state = 'Completed') => ({
       outputAmount: 450.5,
       outputAsset: 'EUR',
       outputPaymentMethod: 'Bank',
+      sourceAccount: ADDRESS,
+      targetAccount: IBAN,
       date: '2026-12-02T10:00:00.000Z',
     },
     {
@@ -90,7 +102,48 @@ const answer = (state = 'Completed') => ({
       inputAsset: 'CHF',
       outputAsset: 'BTC',
       outputBlockchain: 'Bitcoin',
+      targetAccount: ADDRESS,
       date: '2026-12-03T10:00:00.000Z',
+    },
+    {
+      uid: 'R1',
+      type: 'Referral',
+      state: 'Completed',
+      outputAmount: 0.0001,
+      outputAsset: 'BTC',
+      outputBlockchain: 'Bitcoin',
+      targetAccount: ADDRESS,
+      date: '2026-12-04T09:00:00.000Z',
+    },
+    {
+      uid: 'X1',
+      type: 'Buy',
+      state: 'Completed',
+      inputAmount: 500,
+      inputAsset: 'CHF',
+      inputPaymentMethod: 'Bank',
+      outputAmount: 2.5,
+      outputAsset: 'XMR',
+      outputBlockchain: 'Monero',
+      outputTxId: 'f'.repeat(64),
+      sourceAccount: IBAN,
+      targetAccount: XMR_ADDRESS,
+      date: '2026-12-01T09:00:00.000Z',
+    },
+    {
+      uid: 'X2',
+      type: 'Sell',
+      state: 'Completed',
+      inputAmount: 1,
+      inputAsset: 'XMR',
+      inputBlockchain: 'Monero',
+      inputTxId: 'e'.repeat(64),
+      outputAmount: 200,
+      outputAsset: 'CHF',
+      outputPaymentMethod: 'Bank',
+      sourceAccount: XMR_ADDRESS,
+      targetAccount: IBAN,
+      date: '2025-11-25T09:00:00.000Z',
     },
   ],
   unassigned: [
@@ -225,13 +278,18 @@ describe('DFX history on the database', () => {
     expect(trigger).toHaveBeenCalled();
     expect((await service.link(A)).lastSyncAt).not.toBeNull();
     const rows = await source.query(
-      `SELECT "uid", "kind", "input_amount"::text AS "amount" FROM "dfx_transaction" ORDER BY "uid"`,
+      `SELECT "uid", "kind", "input_amount"::text AS "amount", "input_address", "output_address"
+       FROM "dfx_transaction" ORDER BY "uid"`,
     );
+    // every row is stored, with the address of each side on a blockchain; a bank account never
     expect(rows).toEqual([
-      { uid: 'B1', kind: 'buy', amount: '1000' },
-      { uid: 'P1', kind: 'buy', amount: '50' },
-      { uid: 'S1', kind: 'sell', amount: '0.005' },
-      { uid: 'U1', kind: 'deposit', amount: '75' },
+      { uid: 'B1', kind: 'buy', amount: '1000', input_address: null, output_address: ADDRESS },
+      { uid: 'P1', kind: 'buy', amount: '50', input_address: null, output_address: ADDRESS },
+      { uid: 'R1', kind: 'referral', amount: null, input_address: null, output_address: ADDRESS },
+      { uid: 'S1', kind: 'sell', amount: '0.005', input_address: ADDRESS, output_address: null },
+      { uid: 'U1', kind: 'deposit', amount: '75', input_address: null, output_address: null },
+      { uid: 'X1', kind: 'buy', amount: '500', input_address: null, output_address: XMR_ADDRESS },
+      { uid: 'X2', kind: 'sell', amount: '1', input_address: XMR_ADDRESS, output_address: null },
     ]);
     // not due again yet: a pending business transaction brings it back within 30 s
     expect(await new DfxStore(sync).dueLinks(10)).toEqual([]);
@@ -248,11 +306,15 @@ describe('DFX history on the database', () => {
     expect(page.entries.map((entry) => [entry.id, entry.kind, entry.state])).toEqual([
       // the unconfirmed receive has no block time: it counts from when the sync stored it (an hour ago)
       [`c-Bitcoin-${TXID(3)}`, 'receive', 'pending'],
-      ['d-U1', 'deposit', 'unassigned'],
+      ['d-R1', 'referral', 'completed'],
       ['d-P1', 'buy', 'pending'],
       ['d-S1', 'sell', 'completed'],
       ['d-B1', 'buy', 'completed'],
     ]);
+    // the XMR buy and sale of another address of the DFX account, and the bank deposit of no address, are not A's
+    for (const id of ['d-X1', 'd-X2', 'd-U1']) {
+      await expect(service.entry(A, id)).rejects.toMatchObject({ response: { code: 'HistoryEntryNotFound' } });
+    }
     // TXID(4) is of an address account B owns: not in A's history
     expect(page.entries.some((entry) => entry.chainTxIds.some((ref) => ref.txId === TXID(4)))).toBe(false);
 
@@ -332,7 +394,7 @@ describe('DFX history on the database', () => {
     expect((await service.link(A)).state).toBe('active');
     expect(
       (await source.query(`SELECT count(*)::int AS n FROM "dfx_transaction" WHERE "wallet_account_id" = $1`, [A]))[0].n,
-    ).toBe(4);
+    ).toBe(7);
   });
 
   it('defers a failing link and records the failure', async () => {
@@ -556,7 +618,10 @@ describe('DFX history on the database', () => {
     expect(await history.dueAccounts(10)).toContain(B);
     await matchJob(history, new MemoryLogger(), jest.fn()).run();
     expect(await history.dueAccounts(10)).not.toContain(B);
-    expect((await service.page(B, undefined, undefined)).entries.map((entry) => entry.id)).toContain('d-B1');
+    const after = await service.page(B, undefined, undefined);
+    expect(after.matchedAt).not.toBeNull();
+    // the rows name A's address and chain transactions, and B has no address: none of them is in B's history
+    expect(after.entries).toEqual([]);
   });
 
   it('answers no match time for an account whose DFX rows changed before its first match', async () => {
@@ -674,6 +739,7 @@ describe('DFX history on the database', () => {
           outputAsset: 'BTC',
           outputBlockchain: 'Bitcoin',
           outputTxId: TXID(6),
+          targetAccount: FIXED_ADDRESS,
           date: '2026-12-06T10:00:00.000Z',
         },
         {
@@ -699,7 +765,21 @@ describe('DFX history on the database', () => {
           outputAmount: 0.0003,
           outputAsset: 'BTC',
           outputBlockchain: 'Bitcoin',
+          targetAccount: FIXED_ADDRESS,
           date: '2026-12-08T10:00:00.000Z',
+        },
+        // a buy to the address whose request lapsed: no longer an address of the wallet
+        {
+          uid: 'C4',
+          type: 'Buy',
+          state: 'Completed',
+          inputAmount: 70,
+          inputAsset: 'CHF',
+          outputAmount: 0.0007,
+          outputAsset: 'ETH',
+          outputBlockchain: 'Ethereum',
+          targetAccount: EXPIRED_ADDRESS,
+          date: '2026-12-08T09:00:00.000Z',
         },
       ],
       unassigned: [],
@@ -726,6 +806,7 @@ describe('DFX history on the database', () => {
     expect(sell.fees).toEqual([{ kind: 'network', amount: '0.000005', assetId: 'Bitcoin:BTC' }]);
     expect((await service.entry(C, 'd-C3')).chainTxIds).toEqual([{ networkId: 'Bitcoin', txId: TXID(8) }]);
     expect(page.entries.some((entry) => entry.chainTxIds.some((ref) => ref.txId === TXID(10)))).toBe(false);
+    expect(page.entries.map((entry) => entry.id)).not.toContain('d-C4');
     // A's history is unchanged: the fixed address is not A's
     expect((await service.page(A, undefined, undefined)).entries.some((entry) => entry.id.endsWith(TXID(9)))).toBe(
       false,
@@ -744,22 +825,19 @@ describe('DFX history on the database', () => {
     await source.query(`UPDATE "btc_transaction" SET "synced_at" = now() WHERE "txid" = $1`, [TXID(10)]);
     expect(await history.dueAccounts(10)).toContain(C);
     await matchJob(history, new MemoryLogger(), jest.fn()).run();
-    expect((await service.page(C, undefined, undefined)).entries.map((entry) => entry.id)).toContain(
-      `c-Bitcoin-${TXID(10)}`,
+    expect((await service.page(C, undefined, undefined)).entries.map((entry) => entry.id)).toEqual(
+      expect.arrayContaining([`c-Bitcoin-${TXID(10)}`, 'd-C4']),
     );
     await source.query(
       `UPDATE "btc_address_request" SET "last_requested_at" = now() - interval '400 days' WHERE "wallet_account_id" = $1`,
       [C],
     );
     await source.query(`UPDATE "wallet_history_state" SET "due" = true WHERE "wallet_account_id" = $1`, [C]);
-    // without a current request and a descriptor the account has a history only through its link
+    // without a current request and a descriptor the account is one with a history only through its link; with no
+    // address left, none of the DFX rows is the wallet's any more
     expect(await history.dueAccounts(10)).toContain(C);
     await matchJob(history, new MemoryLogger(), jest.fn()).run();
-    expect((await service.page(C, undefined, undefined)).entries.map((entry) => entry.id)).toEqual([
-      'd-C3',
-      'd-C2',
-      'd-C1',
-    ]);
+    expect((await service.page(C, undefined, undefined)).entries).toEqual([]);
   });
 
   it('rebuilds the history of a wallet without a descriptor and a link once its last request expired', async () => {
@@ -908,6 +986,34 @@ describe('DFX history on the database', () => {
     expect(plainDecimal('12')).toBe('12');
     expect(plainDecimal('0.10000000')).toBe('0.1');
     expect(plainDecimal('5.000')).toBe('5');
+  });
+
+  it('migrates the addresses of the DFX rows down and up, marking every account with DFX rows due', async () => {
+    const columns = () =>
+      source.query(
+        `SELECT "column_name" FROM information_schema.columns
+         WHERE "table_name" = 'dfx_transaction' AND "column_name" LIKE '%_address' ORDER BY "column_name"`,
+      );
+    const withRows: { wallet_account_id: string }[] = await source.query(
+      `SELECT DISTINCT "wallet_account_id" FROM "dfx_transaction" ORDER BY "wallet_account_id"`,
+    );
+    expect(withRows.length).toBeGreaterThan(0);
+    while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'DfxTransactionAddress%'`)).length > 0) {
+      await source.undoLastMigration();
+    }
+    expect(await columns()).toEqual([]);
+    await source.query(`UPDATE "wallet_history_state" SET "due" = false`);
+    await source.runMigrations();
+    expect(await columns()).toEqual([{ column_name: 'input_address' }, { column_name: 'output_address' }]);
+    // the rows stored before have no address yet: their accounts are matched again at once
+    expect(
+      await source.query(
+        `SELECT "wallet_account_id" FROM "wallet_history_state" WHERE "due" ORDER BY "wallet_account_id"`,
+      ),
+    ).toEqual(withRows);
+    expect(await asRole(source, SYNC_ROLE, `UPDATE "dfx_transaction" SET "output_address" = ''`)).toContain(
+      'CHK_dfx_transaction_output_address',
+    );
   });
 
   it('migrates down and up again', async () => {

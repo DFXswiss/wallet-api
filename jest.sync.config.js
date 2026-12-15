@@ -1,11 +1,13 @@
 // The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
 // the stored current prices (migration `1799110000000-PriceTick`), of sending through the database, of the central
 // asset registry, of the pre-computed portfolio (sync job, routes, migrations `1798800000000-PortfolioHistory` and
-// `1799120000000-PortfolioFiatHolding`), of the DFX history (migrations `1798950000000-DfxHistory` and
-// `1799130000000-HistoryPayoutKind`) and its business receipts and CoinTracking export, of the wallets
+// `1799120000000-PortfolioFiatHolding`), of the DFX history (migrations `1798950000000-DfxHistory`,
+// `1799130000000-HistoryPayoutKind` and `1799180000000-DfxTransactionAddress`) and its business receipts and
+// CoinTracking export, of the wallets
 // of an account (routes, migration `1799010000000-WalletManagement`), of the fiat balances (endpoint side in
 // test/fiat/, sync side in test/sync/dfx/, migration `1799100000000-FiatBalance`), of the reload secret of a session
-// (route, migration `1799140000000-SessionReloadSecret`), and of the feature switches and
+// (route, migration `1799140000000-SessionReloadSecret`), of the live account events (stream, listener, migration
+// `1799210000000-LiveAccountEvents`), and of the feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
 // Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the
@@ -28,6 +30,8 @@ module.exports = {
     '<rootDir>/test/wallet-lookups.spec.ts',
     // A custom fee rate (feature customFeeRate): its bounds in a prepare and in `fees`.
     '<rootDir>/test/custom-fee-rate.spec.ts',
+    // The next-block fee rate and the wide custom bound (feature nextBlockFee).
+    '<rootDir>/test/next-block-fee.spec.ts',
     // The passkey database tests: full challenge pools and revocation on Postgres (the passkey modules are covered by
     // `npm test`, not here).
     '<rootDir>/test/passkey/**/*.db-spec.ts',
@@ -57,6 +61,9 @@ module.exports = {
     // The reload secret of a wallet session (README, "Reload secret").
     '<rootDir>/test/session-reload/**/*.spec.ts',
     '<rootDir>/test/session-reload/**/*.db-spec.ts',
+    // The live account events (README, "Live events"): the stream, its listener, and the triggers.
+    '<rootDir>/test/live-events/**/*.spec.ts',
+    '<rootDir>/test/live-events/**/*.db-spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
@@ -94,6 +101,8 @@ module.exports = {
     'src/migrations/1799110000000-PriceTick.ts',
     // The kind `payout` of the merged history (the movements of the fiat balances).
     'src/migrations/1799130000000-HistoryPayoutKind.ts',
+    // The addresses of the DFX rows: the history shows only the DFX transactions of the wallet's addresses.
+    'src/migrations/1799180000000-DfxTransactionAddress.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
@@ -102,6 +111,10 @@ module.exports = {
     'src/bitcoin/bitcoin-cancel.ts',
     'src/bitcoin/bitcoin-cancel.controller.ts',
     'src/migrations/1799161000000-BitcoinCancel.ts',
+    // Fee rates in 0.1 sat/vB steps in the prepared payments.
+    'src/migrations/1799170000000-FractionalFeeRate.ts',
+    // The mempool fee histogram of the next-block rate (feature nextBlockFee).
+    'src/migrations/1799200000000-FeeHistogram.ts',
     // The derivation of a hardware wallet's keys in a prepared payment.
     'src/bitcoin/hardware-wallet.ts',
     // Step 4: the price routes (endpoint side).
@@ -134,6 +147,9 @@ module.exports = {
     // The reload secret of a wallet session.
     'src/session-reload/**/*.ts',
     'src/migrations/1799140000000-SessionReloadSecret.ts',
+    // The live account events: the stream, its listener, and the triggers that notify.
+    'src/live-events/**/*.ts',
+    'src/migrations/1799210000000-LiveAccountEvents.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],
