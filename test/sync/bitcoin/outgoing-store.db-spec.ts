@@ -1,5 +1,10 @@
 import { DataSource } from 'typeorm';
-import { BroadcastOutcome, OUTGOING_CHANNEL, OutgoingStore } from '../../../src/sync/bitcoin/outgoing-store';
+import {
+  BroadcastOutcome,
+  OUTGOING_CHANNEL,
+  OutgoingStore,
+  SUPERSEDED_ERROR,
+} from '../../../src/sync/bitcoin/outgoing-store';
 import { OUTGOING_CHANNEL as API_OUTGOING_CHANNEL } from '../../../src/bitcoin/bitcoin-send.store';
 import { SyncDatabase } from '../../../src/sync/database';
 import { freshSchema, testDatabaseUrl } from '../support/database';
@@ -94,6 +99,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
       dropped: [txid('a'), txid('b')],
       replaced: [txid('a')],
       unreplaced: [txid('c')],
+      superseded: [],
     });
     expect(await row('a')).toMatchObject({ status: 'replaced', last_error: null });
     expect(await row('b')).toMatchObject({ status: 'broadcast' });
@@ -124,6 +130,152 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
       // all due rows
     }
     expect(sent).toEqual([txid('c')]);
+  });
+
+  // Feature bitcoinSpeedUp: the versions of a payment are the payment and every row whose replaces_txid is the payment;
+  // a newer version (queued later) in a block replaces every older one, never a newer one.
+  it('marks every older version of a payment replaced once a newer one is in a block, never a newer one', async () => {
+    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
+    // Payment 'a', speed-up '1', speed-up '2' (in a block), cancellation '3' queued after it (refused by the node).
+    await outgoing('a', { status: 'broadcast', created_at: at(400) });
+    await outgoing('1', {
+      status: 'broadcast',
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: at(300),
+    });
+    await outgoing('2', {
+      status: 'broadcast',
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: at(200),
+    });
+    await outgoing('3', { status: 'broadcast', replaces_txid: txid('a'), created_at: at(100) });
+    // Payment 'b' itself is in a block; its speed-up '4' is newer and is not replaced by it.
+    await outgoing('b', { status: 'broadcast', created_at: at(400) });
+    await outgoing('4', {
+      status: 'broadcast',
+      replaces_txid: txid('b'),
+      replacement_kind: 'speedUp',
+      created_at: at(300),
+    });
+    await chain('a', 'dropped', null);
+    await chain('1', 'dropped', null);
+    await chain('2', 'confirmed', 102);
+    await chain('3', 'dropped', null);
+    await chain('b', 'confirmed', 102);
+    await chain('4', 'dropped', null);
+
+    await expect(store.followChain(600_000)).resolves.toMatchObject({
+      confirmed: [txid('2'), txid('b')],
+      replaced: [txid('1'), txid('a')],
+      // The newer versions conflict with the version in a block: rejected at once, without asking the node.
+      superseded: [txid('3'), txid('4')],
+    });
+    expect(await row('a')).toMatchObject({ status: 'replaced' });
+    expect(await row('1')).toMatchObject({ status: 'replaced' });
+    expect(await row('2')).toMatchObject({ status: 'confirmed' });
+    expect(await row('3')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR, attempts: 0 });
+    expect(await row('4')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
+    expect(await row('b')).toMatchObject({ status: 'confirmed' });
+
+    // Nothing is sent again: no version older than one in a block, and no newer one.
+    const sent: string[] = [];
+    while (
+      await store.sendNext(async (due) => {
+        sent.push(due.txid);
+        return { kind: 'broadcast', nextAttemptMs: 600_000 };
+      })
+    ) {
+      // all due rows
+    }
+    expect(sent).toEqual([]);
+    await expect(store.followChain(600_000)).resolves.toMatchObject({ replaced: [], superseded: [] });
+  });
+
+  // Review 2 (F1): a miner may take an older speed-up while a newer one is out; the newer one can never be in a block.
+  it('ends every newer version rejected once an older speed-up is in a block, and only on its own blockchain', async () => {
+    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
+    const speedUp = (payment: string, seconds: number, status = 'broadcast') => ({
+      status,
+      replaces_txid: txid(payment),
+      replacement_kind: 'speedUp',
+      created_at: at(seconds),
+    });
+    // Payment 'a' with speed-ups '1', '2' (in a block), '3' (queued after it, not sent yet) and '4' out.
+    await outgoing('a', { status: 'broadcast', created_at: at(500) });
+    await outgoing('1', speedUp('a', 400));
+    await outgoing('2', speedUp('a', 300));
+    await outgoing('3', speedUp('a', 200, 'queued'));
+    await outgoing('4', speedUp('a', 100));
+    // Payment 'b' with speed-ups '5' (in a block) and '6' (the node refused it already): '6' keeps its reason.
+    await outgoing('b', { status: 'broadcast', created_at: at(500) });
+    await outgoing('5', speedUp('b', 400));
+    await outgoing('6', { ...speedUp('b', 300, 'rejected'), last_error: 'insufficient fee' });
+    // Payment 'c' whose speed-up '7' is out while its older speed-up of another blockchain is in a block there.
+    await outgoing('c', { status: 'broadcast', created_at: at(500) });
+    await outgoing('7', speedUp('c', 300));
+    await outgoing('8', speedUp('c', 400), 'BitcoinTestnet4');
+    // Payment 'd' whose cancellation '9' is in a block while a speed-up 'e' queued after it is out (read consistently,
+    // although the routes queue no speed-up after a pending cancellation).
+    await outgoing('d', { status: 'broadcast', created_at: at(500) });
+    await outgoing('9', { status: 'broadcast', replaces_txid: txid('d'), created_at: at(400) });
+    await outgoing('e', speedUp('d', 300));
+    await chain('9', 'confirmed', 102);
+    await chain('a', 'dropped', null);
+    await chain('1', 'dropped', null);
+    await chain('2', 'confirmed', 102);
+    await chain('4', 'dropped', null);
+    await chain('b', 'dropped', null);
+    await chain('5', 'confirmed', 102);
+    await source.query(
+      `UPDATE "btc_outgoing_transaction" SET "status" = 'confirmed', "block_height" = 102 WHERE "txid" = $1`,
+      [txid('8')],
+    );
+
+    await expect(store.followChain(600_000)).resolves.toMatchObject({
+      confirmed: [txid('2'), txid('5'), txid('9')],
+      replaced: [txid('1'), txid('a'), txid('b'), txid('d')],
+      superseded: [txid('3'), txid('4'), txid('e')],
+    });
+    expect(await row('3')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
+    expect(await row('4')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
+    expect(await row('6')).toMatchObject({ status: 'rejected', last_error: 'insufficient fee' });
+    expect(await row('7')).toMatchObject({ status: 'broadcast' });
+  });
+
+  it('does not send an older version while a newer one is out, and sends it again once the newer one failed', async () => {
+    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
+    const sent: string[] = [];
+    const send = async (due: { txid: string }): Promise<BroadcastOutcome> => {
+      sent.push(due.txid);
+      return { kind: 'broadcast', nextAttemptMs: 600_000 };
+    };
+    // 'a' with its live speed-up '1' (out) and a newer speed-up '2' the node refused.
+    await outgoing('a', { status: 'broadcast', created_at: at(300) });
+    await outgoing('1', {
+      status: 'broadcast',
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      next_attempt_at: new Date(Date.now() + 3_600_000),
+      created_at: at(200),
+    });
+    await outgoing('2', {
+      status: 'rejected',
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: at(100),
+    });
+    while (await store.sendNext(send)) {
+      // all due rows
+    }
+    expect(sent).toEqual([]);
+    // The live speed-up failed: the payment is sent again.
+    await source.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'failed' WHERE "txid" = $1`, [txid('1')]);
+    while (await store.sendNext(send)) {
+      // all due rows
+    }
+    expect(sent).toEqual([txid('a')]);
   });
 
   it('uses the channel wallet-api notifies', () => {
@@ -163,6 +315,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
       dropped: [txid('1')],
       replaced: [],
       unreplaced: [],
+      superseded: [],
     });
     expect(await row('a')).toMatchObject({ status: 'confirmed', block_height: 102, last_error: null });
     expect((await row('a')).confirmed_at).toEqual(new Date('2026-12-01T12:00:00Z'));
@@ -186,6 +339,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
       dropped: [],
       replaced: [],
       unreplaced: [],
+      superseded: [],
     });
   });
 

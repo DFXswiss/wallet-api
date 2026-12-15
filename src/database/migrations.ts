@@ -38,6 +38,7 @@ import { DfxTransactionAddress1799180000000 } from '../migrations/1799180000000-
 import { TransactionUnconfirmedParents1799190000000 } from '../migrations/1799190000000-TransactionUnconfirmedParents';
 import { FeeHistogram1799200000000 } from '../migrations/1799200000000-FeeHistogram';
 import { LiveAccountEvents1799210000000 } from '../migrations/1799210000000-LiveAccountEvents';
+import { BitcoinSpeedUp1799220000000 } from '../migrations/1799220000000-BitcoinSpeedUp';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -81,4 +82,5 @@ export const WALLET_MIGRATIONS = [
   TransactionUnconfirmedParents1799190000000,
   FeeHistogram1799200000000,
   LiveAccountEvents1799210000000,
+  BitcoinSpeedUp1799220000000,
 ];

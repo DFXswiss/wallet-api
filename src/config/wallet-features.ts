@@ -6,6 +6,11 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `assetList`: `GET /v1/wallet/assets`, the central registry of networks and assets (README.md, "Assets").
 // - `bitcoinCancel`: `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel`, the replacement that cancels an
 //   unconfirmed outgoing payment of the account (README.md, "Cancel a payment"), and `cancellable` of its outgoing rows.
+// - `bitcoinSpeedUp`: `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/speed-up` (replace-by-fee of an unconfirmed
+//   outgoing payment) and `POST /v1/wallet/bitcoin/:blockchain/incoming/:txid/speed-up` (child pays for parent of an
+//   unconfirmed incoming transaction), README.md "Speed up a transaction", and `speedUp`, `replacementKind`,
+//   `currentTxid` and `parentTxid` of the outgoing and history rows of `POST account`; while off, those rows answer as
+//   before the feature and `POST submit` queues no speed-up (403 `WalletFeatureDisabled`).
 // - `businessReceipts`: `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`, the PDF
 //   receipt of an entry of the merged history and its CoinTracking export (README.md, "Business receipts"); they also
 //   need `dfxHistory`.
@@ -71,6 +76,7 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 export const WALLET_FEATURES = [
   'assetList',
   'bitcoinCancel',
+  'bitcoinSpeedUp',
   'businessReceipts',
   'chainReceipts',
   'customFeeRate',

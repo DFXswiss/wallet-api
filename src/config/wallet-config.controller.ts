@@ -27,6 +27,14 @@ class WalletFeaturesDto {
 
   @ApiProperty({
     description:
+      'Speed up an unconfirmed Bitcoin transaction (POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/speed-up and ' +
+      '.../incoming/:txid/speed-up)',
+    example: false,
+  })
+  bitcoinSpeedUp: boolean;
+
+  @ApiProperty({
+    description:
       'PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/:id/receipt, /v1/wallet/history/export/cointracking)',
     example: false,
   })

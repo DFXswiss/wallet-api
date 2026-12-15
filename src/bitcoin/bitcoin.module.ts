@@ -12,6 +12,7 @@ import { BitcoinFamilyGuard } from './bitcoin-family.guard';
 import { BitcoinSendController } from './bitcoin-send.controller';
 import { BitcoinSendService } from './bitcoin-send.service';
 import { BitcoinSendStore } from './bitcoin-send.store';
+import { BitcoinSpeedUpController } from './bitcoin-speed-up.controller';
 import { BitcoinController } from './bitcoin.controller';
 import { ChainModule } from './chain/chain.module';
 import { PrepareLimiter } from './prepare-limiter';
@@ -27,6 +28,7 @@ import { UltraSignatureLimiter } from './ultra/ultra-signature-limiter';
     BitcoinController,
     BitcoinSendController,
     BitcoinCancelController,
+    BitcoinSpeedUpController,
     BitcoinBalanceHistoryController,
     UltraController,
   ],

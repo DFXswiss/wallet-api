@@ -3,6 +3,7 @@ import { IsArray, IsNumber, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from './account-view';
 import { MAX_WALLET_ADDRESSES } from './bitcoin-limits';
+import { BitcoinSpeedUpStateDto } from './bitcoin-speed-up.dto';
 import { BitcoinOutgoingDto, HISTORY_ID_DESCRIPTION } from './bitcoin-submit.dto';
 
 // The decorators check only JSON type and presence (400 `BadRequest`). Count, format, and range are checked by
@@ -141,6 +142,28 @@ export class BitcoinHistoryEntryDto {
 
   @ApiPropertyOptional({ description: HISTORY_ID_DESCRIPTION })
   historyId?: string;
+
+  @ApiPropertyOptional({
+    type: BitcoinSpeedUpStateDto,
+    description:
+      'Feature `bitcoinSpeedUp` (only while it is on): whether this transaction can be sped up now: one the account ' +
+      'sent, confirmed or not, as its outgoing row says (`POST outgoing/:txid/speed-up`), another one by a child that ' +
+      'spends the wallet’s unspent output of it (`POST incoming/:txid/speed-up`); else the code the route answers ' +
+      '(a confirmed incoming or self transaction: `ParentConfirmed`). One exception: a confirmed outgoing transaction ' +
+      'without an outgoing row answers `PaymentAlreadyConfirmed`, where the route answers 404 `PaymentNotFound`, ' +
+      'because the answer cannot tell a payment older than the recent outgoing rows from one not sent through this ' +
+      'service.',
+  })
+  speedUp?: BitcoinSpeedUpStateDto;
+
+  @ApiPropertyOptional({
+    enum: ['cancel', 'speedUp'],
+    nullable: true,
+    description:
+      'Feature `bitcoinSpeedUp` (only while it is on): when the transaction is a replacement the account sent, whether ' +
+      'it cancelled or sped up its payment; else null.',
+  })
+  replacementKind?: 'cancel' | 'speedUp' | null;
 }
 
 export class BitcoinAccountResponseDto {
