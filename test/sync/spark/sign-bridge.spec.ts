@@ -817,7 +817,13 @@ describe('proxy signers: the register check of the job address', () => {
 
   function setup(job: SignJob) {
     const bridge = { call: jest.fn(async (..._args: unknown[]) => ({ bytes: [9] })) };
-    const signers = proxySigners(bridge as unknown as SignBridge, ACCOUNT, IDENTITY, () => job, () => NOW);
+    const signers = proxySigners(
+      bridge as unknown as SignBridge,
+      ACCOUNT,
+      IDENTITY,
+      () => job,
+      () => NOW,
+    );
     return { bridge, signMessage: signers.spark.signMessage as (message: unknown) => Promise<unknown> };
   }
 
@@ -876,7 +882,12 @@ describe('proxy signers: the register check of the job address', () => {
   });
 
   it('refuses an LNURL message in every other job, also the register of the row, and forwards other messages', async () => {
-    for (const job of [SESSION_JOB, { job: 'claim', jobRef: null }, SEND, { job: 'receive', jobRef: 'r1' }] as SignJob[]) {
+    for (const job of [
+      SESSION_JOB,
+      { job: 'claim', jobRef: null },
+      SEND,
+      { job: 'receive', jobRef: 'r1' },
+    ] as SignJob[]) {
       const { bridge, signMessage } = setup(job);
       for (const text of [fields().join('\n'), 'breez-lnurl:v2\nmetadata', 'breez-lnurl:']) {
         expect((await refusalOf(signMessage(bytesOf(text)))) as SignRefusedError).toMatchObject({
@@ -894,9 +905,19 @@ describe('proxy signers: the register check of the job address', () => {
     const statements = ['prepareStaticDepositClaim', 'startStaticDepositRefund', 'startWatchtowerExitRecovery'];
     for (const job of [ADDRESS, SESSION_JOB, SEND] as SignJob[]) {
       const bridge = { call: jest.fn(async (..._args: unknown[]) => ({ bytes: [9] })) };
-      const signers = proxySigners(bridge as unknown as SignBridge, ACCOUNT, IDENTITY, () => job, () => NOW);
+      const signers = proxySigners(
+        bridge as unknown as SignBridge,
+        ACCOUNT,
+        IDENTITY,
+        () => job,
+        () => NOW,
+      );
       // The register of the row itself, another register, and another LNURL message, as bytes and as integers.
-      for (const text of [fields().join('\n'), fields({ 3: '0123456789abcdef' }).join('\n'), 'breez-lnurl:v2\nunregister']) {
+      for (const text of [
+        fields().join('\n'),
+        fields({ 3: '0123456789abcdef' }).join('\n'),
+        'breez-lnurl:v2\nunregister',
+      ]) {
         for (const value of [bytesOf(text), [...bytesOf(text)]]) {
           const login = signers.spark[LOGIN_METHOD] as (arg: unknown) => Promise<unknown>;
           expect((await refusalOf(login(value))) as SignRefusedError).toMatchObject({ code: LNURL_REGISTER_REFUSAL });
@@ -914,7 +935,13 @@ describe('proxy signers: the register check of the job address', () => {
 
   it('keeps the check of the operator login and the deposit statements as they are', async () => {
     const bridge = { call: jest.fn(async (..._args: unknown[]) => ({ bytes: [9] })) };
-    const signers = proxySigners(bridge as unknown as SignBridge, ACCOUNT, IDENTITY, () => ADDRESS, () => NOW);
+    const signers = proxySigners(
+      bridge as unknown as SignBridge,
+      ACCOUNT,
+      IDENTITY,
+      () => ADDRESS,
+      () => NOW,
+    );
     const challenge = new Uint8Array([1, 2, 3]);
     await (signers.spark[LOGIN_METHOD] as (value: unknown) => Promise<unknown>)(challenge);
     expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, SESSION_JOB, 'spark', LOGIN_METHOD, [challenge]);

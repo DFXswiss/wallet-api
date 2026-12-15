@@ -709,21 +709,21 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
 - **Wire format** of SDK values in the tables: a `Uint8Array` is `{"$bytes":"<hex>"}`, a `bigint` is
   `{"$bigint":"<decimal>"}` (`src/sync/spark/spark-codec.ts`; the device uses the same).
 
-| Variable                           | Required         | Meaning                                                                                                                                                            |
-| ---------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `SPARK_BREEZ_API_KEY`              | when spark is on | Breez API key; only the sync service reads it                                                                                                                      |
-| `SPARK_STORAGE`                    | when spark is on | `postgres://` URL of the SDK's own database, or a directory                                                                                                        |
-| `SPARK_MAX_PARALLEL_OPENS`         | no               | wallets that may build their instance at the same time, 4 (1 to 32)                                                                                                |
-| `SPARK_MAX_OPEN_WALLETS`           | no               | SDK instances that may exist at the same time, 200 (1 to 10000)                                                                                                    |
-| `SPARK_SESSION_INTERVAL_SECONDS`   | no               | interval of `spark.sessions`, 5                                                                                                                                    |
-| `SPARK_SYNC_INTERVAL_SECONDS`      | no               | interval of `spark.sync`, 30                                                                                                                                       |
-| `SPARK_REQUEST_INTERVAL_SECONDS`   | no               | interval of `spark.requests`, 2                                                                                                                                    |
-| `SPARK_SIGN_TIMEOUT_SECONDS`       | no               | wait for the device's answer to a sign request, 60                                                                                                                 |
-| `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` | no               | the same for the operator login, 30 (at most 50)                                                                                                                   |
-| `SPARK_PACKAGE_LIFETIME_SECONDS`   | no               | how long a prepared send package may be signed and published, 300                                                                                                  |
-| `SPARK_REQUEST_TIMEOUT_SECONDS`    | no               | a receive or send request not taken up by an open wallet fails after this (`no-session`), also while its session is live and its wallet waits for an instance, 600 |
-| `SPARK_LIGHTNING_ADDRESS_DOMAIN`   | when spark and `lightningAddress` are on | the address domain of the environment's Lightning addresses, a lower-case host name                                                  |
-| `SPARK_LNURL_SERVER_ADDRESS`       | when spark and `lightningAddress` are on | the LNURL server's private IP address, which the address domain must resolve to in the sync service's container                    |
+| Variable                           | Required                                 | Meaning                                                                                                                                                            |
+| ---------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `SPARK_BREEZ_API_KEY`              | when spark is on                         | Breez API key; only the sync service reads it                                                                                                                      |
+| `SPARK_STORAGE`                    | when spark is on                         | `postgres://` URL of the SDK's own database, or a directory                                                                                                        |
+| `SPARK_MAX_PARALLEL_OPENS`         | no                                       | wallets that may build their instance at the same time, 4 (1 to 32)                                                                                                |
+| `SPARK_MAX_OPEN_WALLETS`           | no                                       | SDK instances that may exist at the same time, 200 (1 to 10000)                                                                                                    |
+| `SPARK_SESSION_INTERVAL_SECONDS`   | no                                       | interval of `spark.sessions`, 5                                                                                                                                    |
+| `SPARK_SYNC_INTERVAL_SECONDS`      | no                                       | interval of `spark.sync`, 30                                                                                                                                       |
+| `SPARK_REQUEST_INTERVAL_SECONDS`   | no                                       | interval of `spark.requests`, 2                                                                                                                                    |
+| `SPARK_SIGN_TIMEOUT_SECONDS`       | no                                       | wait for the device's answer to a sign request, 60                                                                                                                 |
+| `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` | no                                       | the same for the operator login, 30 (at most 50)                                                                                                                   |
+| `SPARK_PACKAGE_LIFETIME_SECONDS`   | no                                       | how long a prepared send package may be signed and published, 300                                                                                                  |
+| `SPARK_REQUEST_TIMEOUT_SECONDS`    | no                                       | a receive or send request not taken up by an open wallet fails after this (`no-session`), also while its session is live and its wallet waits for an instance, 600 |
+| `SPARK_LIGHTNING_ADDRESS_DOMAIN`   | when spark and `lightningAddress` are on | the address domain of the environment's Lightning addresses, a lower-case host name                                                                                |
+| `SPARK_LNURL_SERVER_ADDRESS`       | when spark and `lightningAddress` are on | the LNURL server's private IP address, which the address domain must resolve to in the sync service's container                                                    |
 
 ## Fiat balances
 

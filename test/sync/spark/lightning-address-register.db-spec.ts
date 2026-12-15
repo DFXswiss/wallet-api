@@ -59,11 +59,7 @@ function serverAddress(): string {
 function signCompact(secret: bigint, message: Uint8Array): number[] {
   const scalar = Buffer.from(secret.toString(16).padStart(64, '0'), 'hex');
   // SEC 1 ECPrivateKey without the public key: version 1, the scalar, the curve secp256k1.
-  const der = Buffer.concat([
-    Buffer.from('302e0201010420', 'hex'),
-    scalar,
-    Buffer.from('a00706052b8104000a', 'hex'),
-  ]);
+  const der = Buffer.concat([Buffer.from('302e0201010420', 'hex'), scalar, Buffer.from('a00706052b8104000a', 'hex')]);
   const key = createPrivateKey({ key: der, format: 'der', type: 'sec1' });
   const signature = sign('sha256', message, { key, dsaEncoding: 'ieee-p1363' });
   let s = BigInt(`0x${signature.subarray(32).toString('hex')}`);
@@ -105,11 +101,17 @@ class ScriptedDevice {
   }
 
   private async answer(): Promise<void> {
-    const requests: { id: string; wallet_account_id: Account; job: string; job_ref: string; method: string; request: unknown }[] =
-      await this.owner.query(
-        `SELECT "id", "wallet_account_id", "job", "job_ref", "method", "request" FROM "spark_sign_request"
+    const requests: {
+      id: string;
+      wallet_account_id: Account;
+      job: string;
+      job_ref: string;
+      method: string;
+      request: unknown;
+    }[] = await this.owner.query(
+      `SELECT "id", "wallet_account_id", "job", "job_ref", "method", "request" FROM "spark_sign_request"
          WHERE "status" = 'pending' ORDER BY "created_at"`,
-      );
+    );
     for (const request of requests) {
       const mode = this.modes.get(request.wallet_account_id) ?? 'silent';
       if (mode === 'silent' || this.handled.has(request.id)) {
@@ -325,7 +327,12 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
     device.modes.set(ACCOUNT_C, 'silent');
     await makeDue(ACCOUNT_C);
     await run(ACCOUNT_C);
-    expect(await row(ACCOUNT_C)).toMatchObject({ status: 'failed', error_code: 'sign-timeout', attempts: 2, next_in: 120 });
+    expect(await row(ACCOUNT_C)).toMatchObject({
+      status: 'failed',
+      error_code: 'sign-timeout',
+      attempts: 2,
+      next_in: 120,
+    });
     expect(await lookupName(WALLETS[ACCOUNT_C].name)).toMatchObject({ status: 404 });
   }, 60_000);
 
@@ -345,9 +352,9 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
       fields: { account: ACCOUNT_B },
     });
     // The device signed the register of the colliding name: the server refused it, not the proxy.
-    expect(device.seen.filter((seen) => seen.account === ACCOUNT_B).map((seen) => seen.message.split('\n')[3])).toEqual([
-      WALLETS[ACCOUNT_A].name,
-    ]);
+    expect(device.seen.filter((seen) => seen.account === ACCOUNT_B).map((seen) => seen.message.split('\n')[3])).toEqual(
+      [WALLETS[ACCOUNT_A].name],
+    );
     await makeDue(ACCOUNT_B);
     await run(ACCOUNT_B);
     expect(device.seen.filter((seen) => seen.account === ACCOUNT_B)).toHaveLength(1);

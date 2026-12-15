@@ -41,9 +41,10 @@ describe('SparkAddressStore as wallet_sync', () => {
   }
 
   async function makeDue(id: string) {
-    await owner.query(`UPDATE spark_lightning_address SET next_attempt_at = now() - interval '1 second' WHERE id = $1`, [
-      id,
-    ]);
+    await owner.query(
+      `UPDATE spark_lightning_address SET next_attempt_at = now() - interval '1 second' WHERE id = $1`,
+      [id],
+    );
   }
 
   beforeAll(async () => {

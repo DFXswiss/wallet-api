@@ -145,34 +145,38 @@ describe('Spark sync configuration', () => {
     // By default it reads the feature lightningAddress of the environment file; the test sets it itself.
     it('reads nothing of the Lightning address while the feature is off', () => {
       for (const environment of ['loc', 'dev', 'stg', 'prd'] as const) {
-        withSwitches(environment, { walletFamilies: { spark: true }, walletFeatures: { lightningAddress: false } }, () => {
-          expect(readSparkSyncConfig(required, environment)).not.toHaveProperty('lightningAddress');
-        });
+        withSwitches(
+          environment,
+          { walletFamilies: { spark: true }, walletFeatures: { lightningAddress: false } },
+          () => {
+            expect(readSparkSyncConfig(required, environment)).not.toHaveProperty('lightningAddress');
+          },
+        );
       }
     });
 
     it('reads the address domain and the LNURL server address while the feature is on', () => {
       for (const environment of ['loc', 'dev', 'stg', 'prd'] as const) {
-        withSwitches(environment, { walletFamilies: { spark: true }, walletFeatures: { lightningAddress: true } }, () => {
-          expect(readSparkSyncConfig({ ...required, ...address }, environment)).toMatchObject({
-            lightningAddress: { domain: 'dfx.swiss', serverAddress: '10.0.3.7' },
-          });
-        });
+        withSwitches(
+          environment,
+          { walletFamilies: { spark: true }, walletFeatures: { lightningAddress: true } },
+          () => {
+            expect(readSparkSyncConfig({ ...required, ...address }, environment)).toMatchObject({
+              lightningAddress: { domain: 'dfx.swiss', serverAddress: '10.0.3.7' },
+            });
+          },
+        );
       }
     });
 
-    it.each([
-      ['172.16.0.1'],
-      ['172.31.255.254'],
-      ['192.168.1.2'],
-      ['127.0.0.1'],
-      ['fd00::5'],
-      ['::1'],
-    ])('accepts the private or loopback server address %s', (serverAddress) => {
-      expect(
-        readSparkSyncConfig({ ...required, ...address, SPARK_LNURL_SERVER_ADDRESS: serverAddress }, 'prd', on, on),
-      ).toMatchObject({ lightningAddress: { serverAddress } });
-    });
+    it.each([['172.16.0.1'], ['172.31.255.254'], ['192.168.1.2'], ['127.0.0.1'], ['fd00::5'], ['::1']])(
+      'accepts the private or loopback server address %s',
+      (serverAddress) => {
+        expect(
+          readSparkSyncConfig({ ...required, ...address, SPARK_LNURL_SERVER_ADDRESS: serverAddress }, 'prd', on, on),
+        ).toMatchObject({ lightningAddress: { serverAddress } });
+      },
+    );
 
     it.each([
       [{ SPARK_LNURL_SERVER_ADDRESS: '10.0.0.1' }, 'SPARK_LIGHTNING_ADDRESS_DOMAIN is required'],

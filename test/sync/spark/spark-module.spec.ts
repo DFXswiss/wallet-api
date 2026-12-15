@@ -71,7 +71,9 @@ describe('Spark module of the sync service', () => {
       const module = await sparkModule({ loader, sparkEnabled: () => true })(context());
       expect(module.jobs.map((job) => job.name)).not.toContain(SPARK_JOBS.address);
     });
-    const off = await sparkModule({ loader, sparkEnabled: () => true, lightningAddressEnabled: () => false })(context());
+    const off = await sparkModule({ loader, sparkEnabled: () => true, lightningAddressEnabled: () => false })(
+      context(),
+    );
     expect(off.jobs.map((job) => job.name)).not.toContain(SPARK_JOBS.address);
 
     const on = context();

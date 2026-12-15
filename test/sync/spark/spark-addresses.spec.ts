@@ -78,7 +78,10 @@ describe('the job spark.address (docs/lightning-address.md, section 7)', () => {
   });
 
   it('registers the name the row holds, also one that is not the derived name', async () => {
-    const { sdk, jobs, run } = setup({ rows: [row({ name: '0123456789abcdef' })], register: async () => ({ lightningAddress: `0123456789abcdef@${DOMAIN}` }) });
+    const { sdk, jobs, run } = setup({
+      rows: [row({ name: '0123456789abcdef' })],
+      register: async () => ({ lightningAddress: `0123456789abcdef@${DOMAIN}` }),
+    });
     await run();
     expect(sdk.registerLightningAddress).toHaveBeenCalledWith({
       username: '0123456789abcdef',
@@ -159,7 +162,12 @@ describe('the job spark.address (docs/lightning-address.md, section 7)', () => {
       config: { domain: 'lnurl.invalid', serverAddress: SERVER },
       store: store as unknown as SparkAddressStore,
       log: new MemoryLogger(),
-    }).run({ accountId: ACCOUNT, identityPublicKey: KEY_G, sdk: sdk as unknown as SdkInstance, setJob: () => undefined });
+    }).run({
+      accountId: ACCOUNT,
+      identityPublicKey: KEY_G,
+      sdk: sdk as unknown as SdkInstance,
+      setJob: () => undefined,
+    });
     expect(sdk.registerLightningAddress).not.toHaveBeenCalled();
     expect(store.failed).toHaveBeenCalledWith(ROW, 'unreachable', 'backoff');
   });
@@ -170,7 +178,11 @@ describe('the job spark.address (docs/lightning-address.md, section 7)', () => {
     expect(store.registered).not.toHaveBeenCalled();
     expect(store.failed).toHaveBeenCalledWith(ROW, 'server-error', 'backoff');
     expect(log.entries).toEqual([
-      { level: 'warn', message: 'spark lightning address not registered', fields: { account: ACCOUNT, code: 'server-error' } },
+      {
+        level: 'warn',
+        message: 'spark lightning address not registered',
+        fields: { account: ACCOUNT, code: 'server-error' },
+      },
     ]);
   });
 

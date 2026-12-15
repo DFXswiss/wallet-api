@@ -1,10 +1,6 @@
 import { lookup } from 'node:dns/promises';
 import type { SyncLogger } from '../logger';
-import {
-  lightningAddress,
-  lightningAddressDescription,
-  lightningAddressName,
-} from './lightning-address-name';
+import { lightningAddress, lightningAddressDescription, lightningAddressName } from './lightning-address-name';
 import type { SdkInstance } from './sdk-port';
 import { SignJob, SignRefusedError, SignStoppedError, SignTimeoutError } from './sign-bridge';
 import type { SparkAddressStore, LightningAddressRetry } from './spark-address-store';
