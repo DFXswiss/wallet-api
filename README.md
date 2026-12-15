@@ -1531,7 +1531,11 @@ payment"), and `POST /v1/wallet/ultra/:blockchain/submit` ("DFX Ultra").
    `EsploraNotConfigured`, 404 `PrepareNotFound`, 404 `PasskeyCredentialNotFound` (no active passkey), 409
    `PrepareAlreadySubmitted`, 410 `PrepareExpired` (also when it was released), 429 `PrepareRateLimited` (the prepare
    budget), 429 `ChallengeRateLimited`, 503 `ChallengeLockBusy` (with `Retry-After`).
-2. The device runs the ceremony and signs the payment only after it succeeded.
+2. The device runs the ceremony only for a challenge bound to the transaction it signs: the answer names its
+   `prepareId` and the txid the device computed from the PSBT it checked, and the last 32 bytes of the challenge are
+   the digest above of exactly these (`WalletApiAuth.transactionConfirmation` of `@dfx.swiss/wallet`); otherwise it
+   runs no ceremony and releases the prepared payment. It signs the payment only after the ceremony succeeded, and the
+   ceremony is pinned to the passkey that opened the session.
 3. The signed submit carries `confirmation: { challengeId, response }`, the assertion as JSON without PRF results.
    Submit checks it after the answers of an already submitted payment and before the spend lock: a `confirm` challenge
    of this account and session that carries the digest of exactly this payment, unused and unexpired, answered with user
