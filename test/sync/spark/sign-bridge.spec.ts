@@ -1,10 +1,14 @@
+import { createHash } from 'node:crypto';
 import { sparkIdentityProofMessage } from '../../../src/spark/spark-identity-proof';
+import { lightningAddressRegisterMessage } from '../../../src/sync/spark/lightning-address-name';
 import { SPARK_IDENTITY_PROOF_TITLE } from '../../../src/spark/spark-session';
 import {
   BREEZ_SIGNER_METHODS,
   IDENTITY_KEY_REFUSAL,
   IDENTITY_PROOF_REFUSAL,
+  LNURL_REGISTER_REFUSAL,
   LOGIN_METHOD,
+  lnurlSignRefusal,
   NOT_BYTES_REFUSAL,
   NOT_PATH_REFUSAL,
   NOT_PLAIN_REFUSAL,
@@ -788,5 +792,107 @@ describe('proxy signers', () => {
       await (signers.breez[method] as (...args: unknown[]) => Promise<unknown>)('m');
       expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'receive', jobRef: 'r7' }, 'breez', method, ['m']);
     }
+  });
+});
+
+// docs/lightning-address.md, section 4: the proxy forwards a `signMessage` of the job `address` only as the register
+// message of the job's row, and an LNURL message in no other job.
+describe('proxy signers: the register check of the job address', () => {
+  const DOMAIN = 'dfx.swiss';
+  const NAME = 'f37ee27f7d3264c7';
+  const ROW = '00000000-0000-4000-8000-00000000c0de';
+  const ADDRESS: SignJob = { job: 'address', jobRef: ROW, register: { domain: DOMAIN, name: NAME } };
+  const SECONDS = Math.floor(NOW / 1000);
+  const DESCRIPTION_HASH = createHash('sha256').update(`Pay to ${NAME}@${DOMAIN}`).digest('hex');
+  const fields = (overrides: Partial<Record<number, string>> = {}) =>
+    ['breez-lnurl:v2', 'register', DOMAIN, NAME, DESCRIPTION_HASH, String(SECONDS)].map(
+      (field, index) => overrides[index] ?? field,
+    );
+  const bytesOf = (text: string) => new TextEncoder().encode(text);
+
+  function setup(job: SignJob) {
+    const bridge = { call: jest.fn(async (..._args: unknown[]) => ({ bytes: [9] })) };
+    const signers = proxySigners(bridge as unknown as SignBridge, ACCOUNT, IDENTITY, () => job, () => NOW);
+    return { bridge, signMessage: signers.spark.signMessage as (message: unknown) => Promise<unknown> };
+  }
+
+  it("forwards exactly the register message of the row, labelled with the row's id", async () => {
+    const { bridge, signMessage } = setup(ADDRESS);
+    const message = bytesOf(fields().join('\n'));
+    expect(message).toEqual(bytesOf(lightningAddressRegisterMessage(NAME, DOMAIN, SECONDS)));
+    await expect(signMessage(message)).resolves.toEqual({ bytes: [9] });
+    expect(bridge.call).toHaveBeenCalledWith(ACCOUNT, ADDRESS, 'spark', 'signMessage', [message]);
+    // As an array of integers and at both ends of the validity window.
+    for (const seconds of [SECONDS - 600, SECONDS + 600]) {
+      await signMessage([...bytesOf(fields({ 5: String(seconds) }).join('\n'))]);
+    }
+    expect(bridge.call).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ['another name', fields({ 3: '0123456789abcdef' }).join('\n')],
+    ['another domain', fields({ 2: 'example.com' }).join('\n')],
+    ['the domain in upper case', fields({ 2: 'DFX.swiss' }).join('\n')],
+    ['another description hash', fields({ 4: '00'.repeat(32) }).join('\n')],
+    ['the hash of no description', fields({ 4: createHash('sha256').update('').digest('hex') }).join('\n')],
+    ['a timestamp too old', fields({ 5: String(SECONDS - 601) }).join('\n')],
+    ['a timestamp too new', fields({ 5: String(SECONDS + 601) }).join('\n')],
+    ['a timestamp with a sign', fields({ 5: `+${SECONDS}` }).join('\n')],
+    ['a timestamp that is no number', fields({ 5: 'now' }).join('\n')],
+    ['an empty timestamp', fields({ 5: '' }).join('\n')],
+    ['a final line end', `${fields().join('\n')}\n`],
+    ['a seventh field', `${fields().join('\n')}\nextra`],
+    ['five fields', fields().slice(0, 5).join('\n')],
+    ['CR LF line ends', fields().join('\r\n')],
+    ['a BOM', String.fromCharCode(0xfeff) + fields().join('\n')],
+    ['version 1', fields({ 0: 'breez-lnurl:v1' }).join('\n')],
+    ['an unregister', fields({ 1: 'unregister' }).join('\n')],
+    ['a transfer-from', fields({ 1: 'transfer-from' }).join('\n')],
+    ['a metadata read', ['breez-lnurl:v2', 'metadata', DOMAIN, IDENTITY, String(SECONDS)].join('\n')],
+    ['the register from before v2', `${NAME}-${SECONDS}`],
+    ['free text', 'hello'],
+  ])('refuses %s in the job address without a sign request', async (_label, text) => {
+    const { bridge, signMessage } = setup(ADDRESS);
+    const refusal = await refusalOf(signMessage(bytesOf(text)));
+    expect((refusal as SignRefusedError).code).toBe(LNURL_REGISTER_REFUSAL);
+    expect(bridge.call).not.toHaveBeenCalled();
+  });
+
+  it('refuses bytes that are no UTF-8, and a job address without a row', async () => {
+    const invalid = new Uint8Array([...bytesOf(fields().join('\n')).slice(0, -1), 0xff]);
+    expect((await refusalOf(setup(ADDRESS).signMessage(invalid))) as SignRefusedError).toMatchObject({
+      code: LNURL_REGISTER_REFUSAL,
+    });
+    const unbound = setup({ job: 'address', jobRef: ROW });
+    expect((await refusalOf(unbound.signMessage(bytesOf(fields().join('\n'))))) as SignRefusedError).toMatchObject({
+      code: LNURL_REGISTER_REFUSAL,
+    });
+    expect(unbound.bridge.call).not.toHaveBeenCalled();
+  });
+
+  it('refuses an LNURL message in every other job, also the register of the row, and forwards other messages', async () => {
+    for (const job of [SESSION_JOB, { job: 'claim', jobRef: null }, SEND, { job: 'receive', jobRef: 'r1' }] as SignJob[]) {
+      const { bridge, signMessage } = setup(job);
+      for (const text of [fields().join('\n'), 'breez-lnurl:v2\nmetadata', 'breez-lnurl:']) {
+        expect((await refusalOf(signMessage(bytesOf(text)))) as SignRefusedError).toMatchObject({
+          code: LNURL_REGISTER_REFUSAL,
+        });
+      }
+      expect(bridge.call).not.toHaveBeenCalled();
+      await signMessage(bytesOf('breez-lnurl'));
+      expect(bridge.call).toHaveBeenCalledTimes(1);
+    }
+    expect(lnurlSignRefusal(Buffer.from('x'), SEND, NOW)).toBeUndefined();
+  });
+
+  it('keeps the check of the operator login and the deposit statements as they are', async () => {
+    const bridge = { call: jest.fn(async (..._args: unknown[]) => ({ bytes: [9] })) };
+    const signers = proxySigners(bridge as unknown as SignBridge, ACCOUNT, IDENTITY, () => ADDRESS, () => NOW);
+    const challenge = new Uint8Array([1, 2, 3]);
+    await (signers.spark[LOGIN_METHOD] as (value: unknown) => Promise<unknown>)(challenge);
+    expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, SESSION_JOB, 'spark', LOGIN_METHOD, [challenge]);
+    const statement = { index: 0, userStatement: bytesOf('claim deposit') };
+    await (signers.spark.prepareStaticDepositClaim as (value: unknown) => Promise<unknown>)(statement);
+    expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, ADDRESS, 'spark', 'prepareStaticDepositClaim', [statement]);
   });
 });

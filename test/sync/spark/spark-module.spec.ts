@@ -64,6 +64,27 @@ describe('Spark module of the sync service', () => {
     expect(loader.load).not.toHaveBeenCalled();
   });
 
+  it('has the job spark.address only while the Lightning address is on (docs/lightning-address.md, section 7)', async () => {
+    const loader = { load: jest.fn() } as unknown as SparkSdkLoader;
+    // Off by the environment file (set by the test) and by the injected switch: no job, no variable read.
+    await withSwitchesAsync('stg', { walletFeatures: { lightningAddress: false } }, async () => {
+      const module = await sparkModule({ loader, sparkEnabled: () => true })(context());
+      expect(module.jobs.map((job) => job.name)).not.toContain(SPARK_JOBS.address);
+    });
+    const off = await sparkModule({ loader, sparkEnabled: () => true, lightningAddressEnabled: () => false })(context());
+    expect(off.jobs.map((job) => job.name)).not.toContain(SPARK_JOBS.address);
+
+    const on = context();
+    on.env = { ...on.env, SPARK_LIGHTNING_ADDRESS_DOMAIN: 'dfx.swiss', SPARK_LNURL_SERVER_ADDRESS: '10.0.3.7' };
+    const module = await sparkModule({ loader, sparkEnabled: () => true, lightningAddressEnabled: () => true })(on);
+    const job = module.jobs.find((candidate) => candidate.name === SPARK_JOBS.address);
+    expect(job?.intervalMs).toBe(5000);
+    // No wallet is open, so it reads nothing.
+    await job?.run();
+    expect((on.db as unknown as RecordingDb).calls).toEqual([]);
+    await module.stop?.();
+  });
+
   it('wakes the jobs and the waiting signer calls on the notifications of wallet-api', async () => {
     const listen = new FakeListenClient();
     const urls: string[] = [];

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { decodeSparkValue, encodeSparkValue } from '../../../src/sync/spark/spark-codec';
 import { SPARK_SESSION_LIVE_SECONDS } from '../../../src/spark/spark-session';
-import { postgresDatabaseKey, readSparkSyncConfig } from '../../../src/sync/spark/spark-config';
+import { lnurlDomainOf, postgresDatabaseKey, readSparkSyncConfig } from '../../../src/sync/spark/spark-config';
 import { SparkSdkLoader, importSparkSdk } from '../../../src/sync/spark/sdk-port';
 import { withSwitches } from '../../environment-switches.fixtures';
 
@@ -137,6 +137,62 @@ describe('Spark sync configuration', () => {
     expect(
       readSparkSyncConfig({ ...required, SYNC_DATABASE_URL: 'not a url', DATABASE_URL: 'mysql://db/spark' }, 'prd', on),
     ).toMatchObject({ enabled: true });
+  });
+
+  describe('the Lightning address (docs/lightning-address.md)', () => {
+    const address = { SPARK_LIGHTNING_ADDRESS_DOMAIN: 'dfx.swiss', SPARK_LNURL_SERVER_ADDRESS: '10.0.3.7' };
+
+    // By default it reads the feature lightningAddress of the environment file; the test sets it itself.
+    it('reads nothing of the Lightning address while the feature is off', () => {
+      for (const environment of ['loc', 'dev', 'stg', 'prd'] as const) {
+        withSwitches(environment, { walletFamilies: { spark: true }, walletFeatures: { lightningAddress: false } }, () => {
+          expect(readSparkSyncConfig(required, environment)).not.toHaveProperty('lightningAddress');
+        });
+      }
+    });
+
+    it('reads the address domain and the LNURL server address while the feature is on', () => {
+      for (const environment of ['loc', 'dev', 'stg', 'prd'] as const) {
+        withSwitches(environment, { walletFamilies: { spark: true }, walletFeatures: { lightningAddress: true } }, () => {
+          expect(readSparkSyncConfig({ ...required, ...address }, environment)).toMatchObject({
+            lightningAddress: { domain: 'dfx.swiss', serverAddress: '10.0.3.7' },
+          });
+        });
+      }
+    });
+
+    it.each([
+      ['172.16.0.1'],
+      ['172.31.255.254'],
+      ['192.168.1.2'],
+      ['127.0.0.1'],
+      ['fd00::5'],
+      ['::1'],
+    ])('accepts the private or loopback server address %s', (serverAddress) => {
+      expect(
+        readSparkSyncConfig({ ...required, ...address, SPARK_LNURL_SERVER_ADDRESS: serverAddress }, 'prd', on, on),
+      ).toMatchObject({ lightningAddress: { serverAddress } });
+    });
+
+    it.each([
+      [{ SPARK_LNURL_SERVER_ADDRESS: '10.0.0.1' }, 'SPARK_LIGHTNING_ADDRESS_DOMAIN is required'],
+      [{ SPARK_LIGHTNING_ADDRESS_DOMAIN: 'dfx.swiss' }, 'SPARK_LNURL_SERVER_ADDRESS is required'],
+      [{ ...address, SPARK_LIGHTNING_ADDRESS_DOMAIN: 'DFX.swiss' }, 'must be a lower-case host name'],
+      [{ ...address, SPARK_LIGHTNING_ADDRESS_DOMAIN: 'localhost' }, 'must be a lower-case host name'],
+      [{ ...address, SPARK_LIGHTNING_ADDRESS_DOMAIN: 'dfx.swiss:443' }, 'must be a lower-case host name'],
+      [{ ...address, SPARK_LIGHTNING_ADDRESS_DOMAIN: `${'a.'.repeat(126)}ch` }, 'must be a lower-case host name'],
+      [{ ...address, SPARK_LNURL_SERVER_ADDRESS: 'lnurl.internal' }, 'must be a private IP address'],
+      [{ ...address, SPARK_LNURL_SERVER_ADDRESS: '8.8.8.8' }, 'must be a private IP address'],
+      [{ ...address, SPARK_LNURL_SERVER_ADDRESS: '172.32.0.1' }, 'must be a private IP address'],
+      [{ ...address, SPARK_LNURL_SERVER_ADDRESS: '2001:db8::1' }, 'must be a private IP address'],
+    ])('refuses an incomplete or public Lightning-address configuration %#', (env, message) => {
+      expect(() => readSparkSyncConfig({ ...required, ...env }, 'prd', on, on)).toThrow(message);
+    });
+
+    it('gives the SDK the address domain over plain HTTP, and nothing while the feature is off', () => {
+      expect(lnurlDomainOf({ domain: 'dfx.swiss', serverAddress: '10.0.3.7' })).toBe('http://dfx.swiss');
+      expect(lnurlDomainOf(undefined)).toBeUndefined();
+    });
   });
 
   it('compares Postgres databases by host, port and name', () => {

@@ -666,8 +666,24 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   (before, every wallet with a remote signer shared one tenant and saw the others' payments;
   `test/sync/spark/spark-sdk-tenant.db-spec.ts` checks it with the pinned SDK). A directory keeps each identity in a
   directory of its own.
+- **Lightning address.** While the wallet feature `lightningAddress` is on as well
+  ([lightning-address.md](lightning-address.md), sections 3 to 7), the job `spark.address` registers each open
+  wallet's own Lightning address with the environment's LNURL server, once: the SDK's `lnurlDomain` is
+  `http://<SPARK_LIGHTNING_ADDRESS_DOMAIN>`, and that domain resolves to the LNURL server's private address only in the
+  sync service's container (a host entry). Before each register the job checks that the domain resolves to exactly
+  `SPARK_LNURL_SERVER_ADDRESS` and registers nothing otherwise. The name is derived from the domain and the identity
+  (`src/sync/spark/lightning-address-name.ts`, section 5). The row of `spark_lightning_address` is inserted
+  `requested` at the first session, moved to the session's account when the identity is bound to another, and becomes
+  `registered` when the server answers exactly `<name>@<domain>`; otherwise `failed` with `sign-refused`,
+  `sign-timeout`, `unreachable`, `server-error`, `rate-limited` (the server's 429) or `name-taken` (its 409 for a name
+  taken or reserved), tried again after a minute, twice as long after each further attempt, at most after 30 minutes;
+  `rate-limited` after 24 hours, `name-taken` never (it logs an error). While the feature is off the job does not
+  exist and the SDK keeps its own `lnurlDomain`.
 - **Signers.** The SDK gets proxy signers. Every call becomes a row of `spark_sign_request` with the job that caused it
-  (`session`, `claim`, `receive`, `send`); the device answers through wallet-api. Each wallet runs one piece of work at
+  (`session`, `claim`, `receive`, `send`, `address`); the device answers through wallet-api. A `signMessage` of the job
+  `address` is forwarded only when its bytes are exactly the register message of the job's row (its domain and name,
+  the hash of `Pay to <name>@<domain>`, a timestamp within 600 seconds), and a `signMessage` with any other LNURL
+  message (`breez-lnurl:`) in no job; both are refused with `lnurl-register` without a sign request. Each wallet runs one piece of work at
   a time, and the label is the job that runs; the operator login is always `session`. The identity public key comes
   from the session, leaf public keys are cached; nothing else is signed here. `supportsAdaptorV2` answers `false`, so
   FROST jobs keep the form the device signer of SDK `0.27.2` knows. The operator login waits at most
@@ -681,7 +697,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   stopped (from the newest page again after each open; at most 20 pages of 50 per sync); `spark.requests`
   expires overdue sign requests, packages and requests without a session, creates invoices and addresses, prepares send
   packages (`buildUnsignedTransferPackage`) and publishes the ones the device signed (`publishSignedTransferPackage`);
-  `spark.purge` removes closed sign requests after a day. Errors are stored as short codes, never as SDK text. The
+  `spark.purge` removes closed sign requests after a day; `spark.address` (only while `lightningAddress` is on, at the
+  interval of `spark.sessions`) registers the Lightning addresses. Errors are stored as short codes, never as SDK text. The
   database listener runs `spark.sessions` on `spark_session` and `spark.requests` on `spark_receive` and `spark_send`.
 - **Publishing once.** A signed send is claimed (`publishing`) before its package goes to the operators and is never
   published again. Any error of the publish, and a publish that a stop interrupted, leaves it `unknown`: the SDK's
@@ -705,6 +722,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
 | `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` | no               | the same for the operator login, 30 (at most 50)                                                                                                                   |
 | `SPARK_PACKAGE_LIFETIME_SECONDS`   | no               | how long a prepared send package may be signed and published, 300                                                                                                  |
 | `SPARK_REQUEST_TIMEOUT_SECONDS`    | no               | a receive or send request not taken up by an open wallet fails after this (`no-session`), also while its session is live and its wallet waits for an instance, 600 |
+| `SPARK_LIGHTNING_ADDRESS_DOMAIN`   | when spark and `lightningAddress` are on | the address domain of the environment's Lightning addresses, a lower-case host name                                                  |
+| `SPARK_LNURL_SERVER_ADDRESS`       | when spark and `lightningAddress` are on | the LNURL server's private IP address, which the address domain must resolve to in the sync service's container                    |
 
 ## Fiat balances
 
@@ -938,6 +957,17 @@ docker run -d --name wallet-sync-test -e POSTGRES_USER=wallet -e POSTGRES_PASSWO
   -e POSTGRES_DB=wallet_sync_test -p 127.0.0.1:55432:5432 postgres:16
 SYNC_TEST_DATABASE_URL=postgres://wallet:wallet@127.0.0.1:55432/wallet_sync_test npm run test:sync
 ```
+
+The register test of the Lightning address (`test/sync/spark/lightning-address-register.db-spec.ts`,
+[lightning-address.md](lightning-address.md), step L2) also needs Breez's LNURL server at the sync service's pin with a
+Postgres of its own, on regtest (`npm run lnurl:up`: docker-compose.yml, profile `lnurl`, built from the tag by
+`docker/lnurl/Dockerfile`), and reaches it as the sync service does, as `http://dfx.swiss` through a host entry: the
+server listens on port 80 of 127.0.0.1, the variable `SPARK_LNURL_TEST_ADDRESS=127.0.0.1` names that address, and
+`127.0.0.1 dfx.swiss` must be an entry of the hosts file of the machine or container that runs the tests (the job "Sync
+tests" adds it to the runner's). The test checks both first. With scripted device answers it registers the derived name
+of a wallet, and shows `sign-refused`, `sign-timeout`, `name-taken` for a second identity with a forced colliding name
+(the server's 409), and `rate-limited` (its 429, `--max-registrations-per-day 1`). `npm run lnurl:down` removes the
+server.
 
 The Bitcoin tests of `test:sync` run against an Electrum mock (`test/sync/support/electrum-mock.ts`, a TCP server) and
 the real database, as the role `wallet_sync`: tip, node height and lag (`degraded`), the network check, fees,

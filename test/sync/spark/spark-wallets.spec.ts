@@ -22,6 +22,7 @@ import {
   sparkReopenDelayMs,
   toStoredPayment,
 } from '../../../src/sync/spark/spark-wallets';
+import type { AddressWallet, SparkAddresses } from '../../../src/sync/spark/spark-addresses';
 import { MemoryLogger } from '../support/fakes';
 
 const A = '00000000-0000-4000-8000-0000000000a1';
@@ -115,6 +116,8 @@ function setup(
     storage?: typeof CONFIG.storage;
     maxParallelOpens?: number;
     maxOpenWallets?: number;
+    lightningAddress?: typeof CONFIG.lightningAddress;
+    addresses?: SparkAddresses;
   } = {},
 ) {
   const sdks = new Map<string, FakeSdk>([
@@ -193,7 +196,9 @@ function setup(
       storage: options.storage ?? CONFIG.storage,
       maxParallelOpens: options.maxParallelOpens ?? CONFIG.maxParallelOpens,
       maxOpenWallets: options.maxOpenWallets ?? CONFIG.maxOpenWallets,
+      ...(options.lightningAddress ? { lightningAddress: options.lightningAddress } : {}),
     },
+    addresses: options.addresses,
     loader: loader as unknown as SparkSdkLoader,
     bridge: bridge as unknown as SignBridge,
     store: store as unknown as SparkSyncStore,
@@ -1528,6 +1533,67 @@ describe('SparkWallets jobs', () => {
     ]);
     expect(store.failSend).not.toHaveBeenCalled();
     expect(store.publishedSend).not.toHaveBeenCalled();
+  });
+});
+
+describe('SparkWallets: the job spark.address (docs/lightning-address.md, section 7)', () => {
+  const LIGHTNING = { domain: 'dfx.swiss', serverAddress: '10.0.3.7' };
+
+  it('gives the SDK the address domain as its LNURL domain while the Lightning address is on', async () => {
+    const { wallets, configs } = setup({ lightningAddress: LIGHTNING });
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(configs[0]).toMatchObject({ lnurlDomain: 'http://dfx.swiss' });
+  });
+
+  it('queues nothing while the Lightning address is off', async () => {
+    const { wallets, labels } = setup();
+    await wallets.reconcile();
+    await wallets.idle();
+    labels.length = 0;
+    await wallets.addresses();
+    await wallets.idle();
+    expect(labels).toEqual([]);
+  });
+
+  it("runs the job once per open wallet on its queue, and labels the wallet's sign requests as the job says", async () => {
+    const runs: AddressWallet[] = [];
+    const gate = deferred();
+    const addresses = {
+      run: jest.fn(async (wallet: AddressWallet) => {
+        runs.push(wallet);
+        await gate.promise;
+        wallet.setJob({ job: 'address', jobRef: 'row-1', register: { domain: 'dfx.swiss', name: 'f37ee27f7d3264c7' } });
+        await (wallet.sdk as unknown as FakeSdk).signers?.spark.signFrost('x');
+      }),
+    };
+    const { wallets, labels, sdks } = setup({
+      lightningAddress: LIGHTNING,
+      addresses: addresses as unknown as SparkAddresses,
+    });
+    await wallets.reconcile();
+    await wallets.idle();
+    labels.length = 0;
+    await wallets.addresses();
+    // Queued once, also when the job runs again while the first run waits.
+    await wallets.addresses();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(addresses.run).toHaveBeenCalledTimes(1);
+    expect(runs[0]).toMatchObject({ accountId: A, identityPublicKey: ID_A, sdk: sdks.get(ID_A) });
+    gate.resolve();
+    await wallets.idle();
+    expect(labels).toEqual([
+      {
+        account: A,
+        job: { job: 'address', jobRef: 'row-1', register: { domain: 'dfx.swiss', name: 'f37ee27f7d3264c7' } },
+        method: 'signFrost',
+      },
+    ]);
+    // After the work the wallet's label is the session again.
+    labels.length = 0;
+    await wallets.syncAll();
+    await wallets.idle();
+    expect(labels.map((label) => label.job.job)).toEqual(['claim']);
   });
 });
 
