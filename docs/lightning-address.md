@@ -3,7 +3,8 @@
 This document belongs to [architecture-rule.md](architecture-rule.md) and [spark-spike.md](spark-spike.md). It designs
 the Lightning address every passkey wallet with Spark gets, and answers the open questions with evidence from the
 Breez SDK and its LNURL server. Nothing here changes code; the build steps follow in their own pull requests (section
-12). Spark stays switched off in every environment, and the Lightning address with it, until the owner switches it on.
+12). Where `walletFamilies.spark` and `walletFeatures.lightningAddress` are on is stated only in
+`src/config/environments/<env>.ts`; while either is off, the wallet has no Lightning address.
 
 ## 1. What is decided
 
@@ -178,14 +179,18 @@ The sync service's proxy signer applies the same exact allow-list to the bytes i
 `signMessage` only when the current job is `address` and the bytes pass the six checks above for that job's row. Every
 other `signMessage`, the forms from before `v2` and texts without the `breez-lnurl:` prefix included, is refused with
 its own code and writes no sign request. Today the device refuses every `signMessage`
-(`packages/wallet/src/spark/device/spark-sign-policy.ts:150-154` of `DFXswiss/packages`), and the proxy forwards every
-one without the identity-proof title (`src/sync/spark/sign-bridge.ts:327-333`, 427-441).
+(`packages/wallet/src/spark/device/spark-sign-policy.ts:150-154` of `DFXswiss/packages`), and the proxy forwards one only
+when its arguments are plain data (else `not-plain`), its bytes are a `Uint8Array` or an array of integers 0 to 255
+(else `not-bytes`) and they do not contain the identity-proof title (`src/sync/spark/sign-bridge.ts:327-333`,
+427-441); L0 keeps both refusals.
 
 **Every call that signs caller-chosen bytes.** `signMessage` is not the only way to these bytes: four more calls
 sign bytes the caller chooses with the identity key, ECDSA over SHA-256, the scheme the LNURL server verifies:
 `signAuthenticationChallenge` and the `userStatement` of `prepareStaticDepositClaim`, `startStaticDepositRefund` and
 `startWatchtowerExitRecovery` (`src/sync/spark/sign-bridge.ts:322-333`; [spark-spike.md](spark-spike.md), section 6.2).
-The device allows them under their jobs and today refuses only the proof title in them. So both the device and the
+Today the device allows `signAuthenticationChallenge` only for the job `session` and never signs the static-deposit
+claim and refund or the watchtower recovery ([spark-spike.md](spark-spike.md), section 6.2); on all four it refuses
+bytes that contain the proof title or are no byte form (section 9 there). So both the device and the
 proxy signer refuse, on each of these four calls, bytes that are an LNURL server message: bytes that start with
 `breez-lnurl:`, and bytes that are valid UTF-8 in one of the forms from before `v2` above (`<name>-<timestamp>`,
 `unregister:<name>-<timestamp>`, `<identity>-<timestamp>`, `transfer:<name>-<to identity>`). The proxy refuses them
@@ -306,7 +311,7 @@ paths of section 9.**
   `next_attempt_at`, `registered_at`, `updated_at`. Unique `(domain, identity_public_key)`; `(domain, name)` is unique
   only over `registered` rows (a partial index), so a second identity whose name collides is stored as `requested` and
   ends `failed` with `name-taken` by the server's 409 (section 5), never by a failed insert. Grants:
-  `wallet_sync` reads and writes it; `wallet_api` only reads it (`src/database/database-roles.ts`). The row is the sync service's decision at a session;
+  `wallet_sync` reads and writes it; `wallet_api` only reads it (as `SPARK_GRANTS`, `src/migrations/1798200000000-SparkWallet.ts:52`). The row is the sync service's decision at a session;
   the device has nothing to choose, so no endpoint writes it.
 - `spark_sign_request`: the check of `job` (`src/migrations/1798200000000-SparkWallet.ts:136`) gains `address` in a
   new migration, which leaves that migration as it is; `job_ref` is the id of the row. With it `SparkJob`
@@ -319,11 +324,10 @@ paths of section 9.**
 - New `GET /v1/wallet/spark/lightning-address` (spark family, session, database only):
   `{ status: "pending" | "registered" | "failed", id?, address?, errorCode? }`; `pending` before a row exists and,
   with `id`, for a row in the table state `requested`. It reads the row of the identity of the account's current Spark
-  address. The address is a wallet feature: a `walletFeatures` key `lightningAddress` in every environment file. While
-  it is off, the route answers 403 `WalletFeatureDisabled` before the session check, validation and database access
+  address. The address is a wallet feature: a `walletFeatures` key `lightningAddress`, set in
+  `src/config/environments/<env>.ts` like every switch. While it is off, the route answers 403 `WalletFeatureDisabled` before the session check, validation and database access
   (`WalletFeatureGuard`, `CONTRIBUTING.md`, "Feature configuration", point 5), and the job `spark.address` is not
-  registered. It needs `spark`, so it stays off in `dev` as well while `spark` is, recorded as part of the Spark
-  exception of point 7, and off in `stg`, `prd` and `loc`.
+  registered. It needs `walletFamilies.spark`, so it is switched on only where that family is on (section 12, L6).
 - As today: `GET /v1/wallet/spark/sign-requests` (now also job `address`), `POST /v1/wallet/spark/sign-requests/:id/answer`
   and `POST /v1/wallet/spark/sign-requests/:id/refusal`.
 
@@ -508,7 +512,7 @@ L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 a
   and a deposit statement still pass.
 - **L1.** Migration with `spark_lightning_address` and the job `address` in `spark_sign_request`;
   `GET /v1/wallet/spark/lightning-address`, database only, behind `walletFamilies.spark` and the `walletFeatures` key
-  `lightningAddress` (section 7, off in every environment file), added to the README's list of Spark routes. Accepted
+  `lightningAddress` (section 7), added to the README's list of Spark routes. Accepted
   when `npm run test:spark` (route, table, grants, 100 % coverage; the route answers 403 `WalletFeatureDisabled` before
   the session check while the key is off), `test/wallet-features.spec.ts` and `npm run check:architecture` (the route
   reaches nothing outside the database) pass.
@@ -559,7 +563,7 @@ Findings, where the decided setup does not work exactly as stated:
   without setting `lnurlDomain` (`src/sync/spark/spark-sdk-build.ts:28-45`), so the SDK keeps `breez.tips`
   (`breez-sdk/core/src/sdk/mod.rs:257-260`; `0.28.3` 269-271). From the source, every `syncWallet` would therefore
   read the payment metadata from Breez's hosted server and ask the device for a `signMessage` of a `metadata` text,
-  which the device refuses today (section 7, step 6). Spark is off everywhere, so nothing happens yet; L0 fixes it
+  which the device refuses today (section 7, step 6). Nothing happens while `walletFamilies.spark` is off; L0 fixes it
   before Spark is switched on. Not confirmed by a run.
 - **F5, the LNURL server's version.** The decision reads the server at the wallet's pin `0.27.2`, but the sync
   service, the only client of the server's signed `/lnurlpay` API (the edge calls only the public GET paths), runs
