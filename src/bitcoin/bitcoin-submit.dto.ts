@@ -22,12 +22,13 @@ export class TransactionConfirmationDto {
 
   @ApiPropertyOptional({
     description:
-      'Instead of `challengeId` and `response`, for an e-mail account only (it has no passkey; feature ' +
-      '`emailPasswordLogin`): the login proof the device derives from the entered wallet password, as at the e-mail ' +
-      'login. wallet-api decides the kind of the account from its database; a passkey account always needs the ' +
-      'assertion (README.md, "Transaction confirmation").',
+      'Instead of `response`, for an e-mail account only (it has no passkey; feature `emailPasswordLogin`): the ' +
+      'signature (base64url) of the key the device derives from the entered wallet password over ' +
+      '`dfx-wallet-email-transaction-confirmation:v1`, a line feed and the 64 bytes of the challenge of `challengeId`. ' +
+      'wallet-api decides the kind of the account from its database; a passkey account always needs the assertion ' +
+      '(README.md, "Transaction confirmation", "E-mail accounts").',
   })
-  loginProof?: string;
+  signature?: string;
 }
 
 /** `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin`: WebAuthn request options and their id. */
@@ -46,6 +47,16 @@ export class TransactionConfirmationBeginResponseDto {
 
   @ApiProperty({ type: 'array', items: { type: 'object' }, description: 'The active passkeys of the account.' })
   allowCredentials: Record<string, unknown>[];
+
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    description:
+      'For an e-mail account only, instead of the WebAuthn fields (`rpId`, `timeout`, `userVerification`, ' +
+      '`allowCredentials`): what the device needs to derive its confirmation key from the wallet password (README.md, ' +
+      '"Transaction confirmation", "E-mail accounts").',
+  })
+  keyParameters?: Record<string, unknown>;
 
   @ApiProperty({ format: 'uuid', description: 'Pass with the assertion as `confirmation.challengeId` to submit.' })
   challengeId: string;

@@ -814,6 +814,21 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     expect(await left()).toEqual([]);
   });
 
+  // The signature of an e-mail account (no credential) is used only while the account has no passkey credential at
+  // all, so it can never stand in for the assertion of a passkey account.
+  it('uses the confirmation of an e-mail account only while the account has no passkey', async () => {
+    await owner.query(`DELETE FROM "passkey_challenge"`);
+    const email = { ...(await confirmChallenge(id(1))), credentialId: null };
+    await passkey(ACCOUNT, 'cred-revoked', true);
+    await expect(use(email)).resolves.toEqual(refused);
+    await owner.query(`DELETE FROM "passkey_credential"`);
+    // Another account's passkey does not count.
+    await passkey(OTHER, 'cred-other');
+    await expect(store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.useConfirmation(email))).resolves.toBeUndefined();
+    expect(await left()).toEqual([]);
+    await expect(use(email)).resolves.toEqual(refused);
+  });
+
   // The race of the review: a revocation that holds the passkey's row (`finishRevocation` locks it FOR UPDATE) while
   // the payment is being queued. The use waits for it and then sees the passkey revoked.
   it('waits for a revocation in progress and then queues nothing', async () => {

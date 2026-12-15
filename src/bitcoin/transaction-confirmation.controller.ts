@@ -5,12 +5,12 @@ import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { ClientKeyService } from '../common/client-key.service';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { retryWhenBusy } from '../passkey/passkey.controller';
-import { PasskeyService } from '../passkey/passkey.service';
 import { BitcoinFamilyGuard } from './bitcoin-family.guard';
 import { BlockchainParam, retryLater } from './bitcoin-send.controller';
 import { BitcoinSendService } from './bitcoin-send.service';
 import { TransactionConfirmationBeginResponseDto } from './bitcoin-submit.dto';
 import { ConfirmationBeginLimiter } from './confirmation-begin-limiter';
+import { TransactionConfirmations } from './transaction-confirmations';
 
 // The begin of a transaction confirmation (feature `transactionPasskeyConfirmation`, README.md "Transaction
 // confirmation"). Guard order: BitcoinFamilyGuard (403 WalletFamilyDisabled), WalletFeatureGuard (403
@@ -24,7 +24,7 @@ import { ConfirmationBeginLimiter } from './confirmation-begin-limiter';
 export class TransactionConfirmationController {
   constructor(
     private readonly send: BitcoinSendService,
-    private readonly passkeys: PasskeyService,
+    private readonly confirmations: TransactionConfirmations,
     private readonly clients: ClientKeyService,
     private readonly begins: ConfirmationBeginLimiter,
   ) {}
@@ -61,7 +61,7 @@ export class TransactionConfirmationController {
       retryLater(response, error);
     }
     const result = await retryWhenBusy(response, () =>
-      this.passkeys.beginConfirmation(
+      this.confirmations.begin(
         walletAccountId,
         request.walletSessionKey as string,
         this.clients.keysOf(request),
@@ -69,6 +69,17 @@ export class TransactionConfirmationController {
         request.headers.origin,
       ),
     );
+    if (result.kind === 'password') {
+      // An e-mail account (README.md, "Transaction confirmation", "E-mail accounts"): the same bound challenge, no
+      // WebAuthn options, and what the device needs to derive its confirmation key from the password.
+      return {
+        challenge: result.challenge,
+        challengeId: result.challengeId,
+        prepareId: target.prepareId,
+        txid: target.txid,
+        keyParameters: result.keyParameters,
+      } as unknown as TransactionConfirmationBeginResponseDto;
+    }
     return {
       ...result.options,
       challengeId: result.challengeId,

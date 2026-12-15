@@ -654,22 +654,27 @@ export class SpendTransaction {
       challenge: string;
       walletAccountId: string;
       sessionKey: string;
-      credentialId: string;
+      credentialId: string | null;
     } | null,
   ): Promise<void> {
     if (confirmation === null) {
       return;
     }
+    // A passkey confirmation ($5 its credential) needs that passkey still active; the signature of an e-mail account
+    // ($5 null) needs the account still without any passkey credential, so it never stands in for a passkey.
     const [row] = await this.runner.query(
       `WITH "active" AS (
          SELECT 1 FROM "passkey_credential"
          WHERE "credential_id" = $5 AND "wallet_account_id" = $3 AND "revoked_at" IS NULL
          FOR SHARE
+       ), "any_passkey" AS (
+         SELECT 1 FROM "passkey_credential" WHERE "wallet_account_id" = $3 AND $5::text IS NULL
        ), "used" AS (
          DELETE FROM "passkey_challenge"
          WHERE "id" = $1 AND "purpose" = 'confirm' AND "challenge" = $2 AND "wallet_account_id" = $3
            AND "session_key" = $4 AND "used_at" IS NULL AND "expires_at" > clock_timestamp()
-           AND EXISTS (SELECT 1 FROM "active")
+           AND CASE WHEN $5::text IS NULL THEN NOT EXISTS (SELECT 1 FROM "any_passkey")
+                    ELSE EXISTS (SELECT 1 FROM "active") END
          RETURNING "id"
        )
        SELECT count(*)::int AS "count" FROM "used"`,

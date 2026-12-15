@@ -13,11 +13,17 @@ import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 function setup(overrides: { target?: jest.Mock; begin?: jest.Mock; begins?: ConfirmationBeginLimiter } = {}) {
   const target = { blockchain: 'BitcoinRegtest', prepareId: 'p', txid: 't' };
   const send = { confirmationTarget: overrides.target ?? jest.fn(async () => target) };
+  // TransactionConfirmations.begin, here for a passkey account.
   const passkeys = {
     beginConfirmation:
       overrides.begin ??
-      jest.fn(async () => ({ options: { challenge: 'c', rpId: 'localhost' }, challengeId: 'challenge-id' })),
+      jest.fn(async () => ({
+        kind: 'passkey',
+        options: { challenge: 'c', rpId: 'localhost' },
+        challengeId: 'challenge-id',
+      })),
   };
+  Object.assign(passkeys, { begin: passkeys.beginConfirmation });
   const begins = overrides.begins ?? { take: jest.fn() };
   const clients = { keysOf: jest.fn(() => ({ key: 'k', networkKey: 'n' })) };
   const controller = new TransactionConfirmationController(
@@ -63,6 +69,20 @@ describe('POST prepare/:prepareId/confirm/begin', () => {
       target,
       'http://localhost:3001',
     );
+  });
+
+  it('answers an e-mail account the bound challenge with its key parameters and no WebAuthn options', async () => {
+    const keyParameters = { kdf: { salt: 's' }, algorithm: 'Ed25519', version: 1 };
+    const { controller, response, request } = setup({
+      begin: jest.fn(async () => ({ kind: 'password', challenge: 'c', challengeId: 'challenge-id', keyParameters })),
+    });
+    await expect(controller.begin(request, 'BitcoinRegtest', 'p', response)).resolves.toEqual({
+      challenge: 'c',
+      challengeId: 'challenge-id',
+      prepareId: 'p',
+      txid: 't',
+      keyParameters,
+    });
   });
 
   it('has a budget of its own: 10 begins per account and minute, apart from the prepare budget', async () => {

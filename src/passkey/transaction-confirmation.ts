@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify } from 'node:crypto';
 
 /**
  * The prepared payment a transaction confirmation is bound to (feature `transactionPasskeyConfirmation`, README.md,
@@ -47,4 +47,35 @@ export function challengeConfirms(storedChallenge: string, target: ConfirmationT
     return false;
   }
   return timingSafeEqual(bytes.subarray(NONCE_BYTES), confirmationDigest(target));
+}
+
+/**
+ * The domain of the signature an e-mail account makes over a confirmation challenge (README.md, "Transaction
+ * confirmation", "E-mail accounts"), so the key signs nothing that could be read as another message.
+ */
+export const EMAIL_CONFIRMATION_SIGNATURE_DOMAIN = 'dfx-wallet-email-transaction-confirmation:v1';
+
+/** The message an e-mail account signs: the UTF-8 domain, a line feed, then the 64 challenge bytes. */
+export function emailConfirmationMessage(challenge: Buffer): Buffer {
+  return Buffer.concat([Buffer.from(`${EMAIL_CONFIRMATION_SIGNATURE_DOMAIN}\n`, 'utf8'), challenge]);
+}
+
+/**
+ * Verifies the Ed25519 signature of an e-mail account over a confirmation challenge with the account's stored public key
+ * (32 raw bytes). False for a key, challenge or signature of the wrong length and for every signature that does not
+ * verify; never throws. Ed25519 is verified with Node's own crypto, without a library.
+ */
+export function verifyEmailConfirmationSignature(publicKey: Buffer, challenge: Buffer, signature: Buffer): boolean {
+  if (publicKey.length !== 32 || challenge.length !== NONCE_BYTES + DIGEST_BYTES || signature.length !== 64) {
+    return false;
+  }
+  try {
+    const key = createPublicKey({
+      key: { kty: 'OKP', crv: 'Ed25519', x: publicKey.toString('base64url') },
+      format: 'jwk',
+    });
+    return verify(null, emailConfirmationMessage(challenge), key, signature);
+  } catch {
+    return false;
+  }
 }

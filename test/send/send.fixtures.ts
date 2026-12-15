@@ -180,7 +180,7 @@ export class MemorySendStore {
    * Whether `credentialId` is an active passkey of the account, as `passkey_credential` answers the use of a
    * confirmation; every passkey is active unless a test names the passkeys.
    */
-  passkeyActive: (walletAccountId: string, credentialId: string) => boolean = () => true;
+  passkeyActive: (walletAccountId: string, credentialId: string | null) => boolean = () => true;
 
   /** Like the SQL: any prepared payment of the account on the blockchain, single-key or Ultra. */
   async findConfirmable(id: string, walletAccountId: string, blockchain: string) {
@@ -547,7 +547,7 @@ class MemorySpendTransaction {
       challenge: string;
       walletAccountId: string;
       sessionKey: string;
-      credentialId: string;
+      credentialId: string | null;
     } | null,
   ): Promise<void> {
     if (confirmation === null) {

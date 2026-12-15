@@ -162,15 +162,17 @@ function isSessionCeremony(purpose: PasskeyChallengePurpose): boolean {
 }
 
 /**
- * A checked transaction confirmation that is not used up yet (`PasskeyService.verifyConfirmation`). `credentialId` is
- * the passkey that answered it: it must still be an active passkey of the account when the confirmation is used up.
+ * A checked transaction confirmation that is not used up yet (`PasskeyService.verifyConfirmation` or
+ * `verifyPasswordConfirmation`). `credentialId` is the passkey that answered it: it must still be an active passkey of
+ * the account when the confirmation is used up. Null for the signature of an e-mail account: then the account must
+ * still have no passkey credential at all when it is used up.
  */
 export type VerifiedConfirmation = {
   challengeId: string;
   challenge: string;
   walletAccountId: string;
   sessionKey: string;
-  credentialId: string;
+  credentialId: string | null;
 };
 
 function uniqueViolation(error: unknown): boolean {
@@ -513,6 +515,69 @@ export class PasskeyService {
       origin,
       confirmationChallenge(target),
     );
+  }
+
+  /**
+   * The begin of the transaction confirmation of an e-mail account (it has no passkey; README.md, "Transaction
+   * confirmation", "E-mail accounts"): the same `confirm` challenge as {@link beginConfirmation}, bound to the account,
+   * the session and the digest of `target`, stored under the same limits, but no WebAuthn options. The device signs it
+   * with the key it derives from the wallet password.
+   */
+  async beginPasswordConfirmation(
+    walletAccountId: string,
+    sessionKey: string,
+    client: ClientKeys | null,
+    target: ConfirmationTarget,
+  ): Promise<{ challenge: string; challengeId: string }> {
+    const challenge = Buffer.from(confirmationChallenge(target)).toString('base64url');
+    const stored = await this.storeChallenge(challenge, 'confirm', walletAccountId, client, randomUUID(), sessionKey);
+    return { challenge: stored.challenge, challengeId: stored.id };
+  }
+
+  /**
+   * Checks the confirmation of an e-mail account (`{ challengeId, signature }`) without using it up: a `confirm`
+   * challenge of the same account and session that carries the digest of exactly `target`, unused and unexpired, signed
+   * as `verifySignature` (the provider of the account's key) accepts. Every refusal is 400
+   * `TransactionConfirmationInvalid`; an error of `verifySignature` (its throttle) passes on. A passkey-shaped answer
+   * (`response`) is refused. The caller uses the challenge up as for a passkey ({@link verifyConfirmation}).
+   */
+  async verifyPasswordConfirmation(
+    walletAccountId: string,
+    sessionKey: string,
+    target: ConfirmationTarget,
+    body: unknown,
+    verifySignature: (challenge: Buffer, signature: string) => Promise<boolean>,
+  ): Promise<VerifiedConfirmation> {
+    const invalid = () => walletError(400, 'TransactionConfirmationInvalid');
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw invalid();
+    }
+    const payload = body as Record<string, unknown>;
+    if (
+      payload.response !== undefined ||
+      typeof payload.signature !== 'string' ||
+      payload.signature.length === 0 ||
+      payload.signature.length > 256
+    ) {
+      throw invalid();
+    }
+    let challenge: PasskeyChallenge;
+    try {
+      challenge = await this.findUsableChallenge(undefined, payload.challengeId, 'confirm');
+    } catch {
+      throw invalid();
+    }
+    if (
+      challenge.walletAccountId !== walletAccountId ||
+      challenge.sessionKey !== sessionKey ||
+      !challengeConfirms(challenge.challenge, target)
+    ) {
+      throw invalid();
+    }
+    if (!(await verifySignature(Buffer.from(challenge.challenge, 'base64url'), payload.signature))) {
+      throw invalid();
+    }
+    return { challengeId: challenge.id, challenge: challenge.challenge, walletAccountId, sessionKey, credentialId: null };
   }
 
   /**
