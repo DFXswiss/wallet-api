@@ -1,5 +1,10 @@
 import { HttpException } from '@nestjs/common';
-import { BudgetedUtxo, selectWithPackageFee, withoutUnknownAncestry } from '../../src/bitcoin/bitcoin-send.service';
+import {
+  BudgetedUtxo,
+  MAX_PACKAGE_FEE_ROUNDS,
+  selectWithPackageFee,
+  withoutUnknownAncestry,
+} from '../../src/bitcoin/bitcoin-send.service';
 import { compareUtxos, selectCoins } from '../../src/bitcoin/coin-selection';
 import {
   MAX_ANCESTOR_COUNT,
@@ -214,6 +219,21 @@ describe('coin selection with unconfirmed outputs', () => {
         ),
       ),
     ).toEqual({ status: 422, code: 'InsufficientFunds' });
+  });
+
+  it('gives up with InsufficientFunds when the deficit still grows after MAX_PACKAGE_FEE_ROUNDS rounds', async () => {
+    // A stub whose ancestors lack more every time they are read: the fee never settles, so prepare refuses instead of
+    // paying a fee that does not match the inputs.
+    let reads = 0;
+    const growing = async () => {
+      reads++;
+      return mempool(ancestor('a'.repeat(64), 0, 100 * reads));
+    };
+    expect(await walletCodeAsync(() => selectWithPackageFee([utxo(1_000_000, 'a', false)], request, growing))).toEqual({
+      status: 422,
+      code: 'InsufficientFunds',
+    });
+    expect(reads).toBe(MAX_PACKAGE_FEE_ROUNDS);
   });
 
   it('keeps the selection of confirmed outputs as before (no extra fee)', () => {
