@@ -192,6 +192,9 @@ describe('the plan of a replace-by-fee speed-up', () => {
     // 15 sat for 141 vB at 0.3 sat/vB: the rate asks for 43, rule 4 for 15 + 15 = 30.
     expect(planSpeedUp({ ...base, currentFee: 15, feeRate: 0.3 }).fee).toBe(43);
     expect(planSpeedUp({ ...base, currentFee: 40, currentVsize: 141, feeRate: 0.4 }).fee).toBe(57);
+    // A live version larger than the replacement (300 vB at 2 sat/vB): the rate alone would pay 2.1 × 141 = 297 sat,
+    // less than the live fee; rules 3 and 4 ask for 600 + 15.
+    expect(planSpeedUp({ ...base, currentFee: 600, currentVsize: 300, feeRate: 2.1 }).fee).toBe(615);
   });
 
   it('refuses a rate not above the live rate by the incremental relay fee', () => {
@@ -439,6 +442,7 @@ describe('prepareSpeedUp', () => {
     const signed = signedHex(payment);
     const currentVsize = parseRawTransaction(Buffer.from(signed, 'hex'));
     expect(currentVsize.inputs).toHaveLength(1);
+    const locksBefore = store.preparedLocks.length;
     const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
     expect(speedUp).toMatchObject({
       blockchain: REGTEST,
@@ -481,9 +485,12 @@ describe('prepareSpeedUp', () => {
     });
     // Under the locks of prepare, with the payment's prepared row locked.
     expect(store.locks).toContainEqual([REGTEST, ACCOUNT]);
-    expect(store.preparedLocks).toContain(payment.prepareId);
+    expect(store.preparedLocks.slice(locksBefore)).toEqual([payment.prepareId]);
 
+    // The submit locks its own prepared row and then the payment's, in one transaction under the spend lock.
+    const locksBeforeSubmit = store.preparedLocks.length;
     await expect(submit(service, speedUp)).resolves.toMatchObject({ body: { txid: speedUp.txid } });
+    expect(store.preparedLocks.slice(locksBeforeSubmit)).toEqual([speedUp.prepareId, payment.prepareId]);
     const views = await service.outgoing(ACCOUNT, REGTEST, null);
     expect(views.find((view) => view.txid === payment.txid)).toMatchObject({
       currentTxid: speedUp.txid,
