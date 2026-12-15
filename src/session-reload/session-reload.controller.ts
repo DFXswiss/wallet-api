@@ -43,7 +43,8 @@ export class SessionReloadController {
 
   /**
    * `POST /v1/wallet/session/activity` (SEC-260, README.md "What counts as use"): the app's signal that its user was
-   * active (pointer, key, wheel or touch on a visible page) since its last signal; it sends it at most once a minute.
+   * active (pointer, key, wheel or touch on a visible page) since its last signal; it sends it at most every 30 s, and the service writes the use at most once a minute
+   * (`WALLET_SESSION_TOUCH_SECONDS`).
    * It records a use of the session, which keeps its reload secret within the idle limit; no other request does,
    * neither polling nor the live stream. 204 without a body; the same feature switch and session refusals as above.
    */

@@ -271,8 +271,9 @@ field or value of a route that stays on refuses it while off as named below, wit
 - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history` (section "Portfolio"), and
   the portfolio job of the sync service, which does not run while the switch is off.
 - `sessionReloadSecret`: `POST /v1/wallet/session/reload-secret`, the per-session secret of a page reload of the
-  passkey wallet (section "Reload secret"). While it is off, sign-out and a passkey revocation still erase a secret
-  stored while it was on.
+  passkey wallet, and `POST /v1/wallet/session/activity`, the activity signal that keeps that secret within its idle
+  limit (section "Reload secret"). While it is off, both answer 403, and sign-out and a passkey revocation still erase a
+  secret stored while it was on.
 - `ultra`: the five `/v1/wallet/ultra/:blockchain/*` routes (section "DFX Ultra").
 - `walletManagement`: every route of `/v1/wallet/wallets` (section "Wallets"): the wallet list of the account,
   watch-only wallets from addresses, extended public keys, or output descriptors, the script-type candidates of an
@@ -649,7 +650,7 @@ What counts as use: activity of the user, not an open page. A use is recorded on
 - the sign-in (a new session starts used), and
 - `POST /v1/wallet/session/activity` (same feature switch and session refusals as this route; 204, no body), which the
   app sends only when its user touched, clicked, typed or scrolled on a visible page since its last signal, at most
-  once a minute.
+  every 30 seconds; this service writes the use at most once a minute per session (below).
 
 No other request records a use: not the session check of the other routes, so neither the polling of balances, prices,
 history and sync nor anything else a page sends by itself; not `GET /v1/wallet/events`, neither its reconnects (the

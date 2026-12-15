@@ -67,6 +67,12 @@ const ROUTES: { name: string; method: 'GET' | 'POST'; path: string; off: string 
     path: '/v1/wallet/session/reload-secret',
     off: 'WalletFeatureDisabled',
   },
+  {
+    name: 'POST session/activity',
+    method: 'POST',
+    path: '/v1/wallet/session/activity',
+    off: 'WalletFeatureDisabled',
+  },
 ];
 
 type Setup = {
