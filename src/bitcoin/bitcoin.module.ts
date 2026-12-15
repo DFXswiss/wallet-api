@@ -21,6 +21,7 @@ import { UltraStore } from './ultra/ultra.store';
 import { UltraSignatureLimiter } from './ultra/ultra-signature-limiter';
 import { ClientKeyService } from '../common/client-key.service';
 import { PasskeyModule } from '../passkey/passkey.module';
+import { ConfirmationBeginLimiter } from './confirmation-begin-limiter';
 import { TransactionConfirmationController } from './transaction-confirmation.controller';
 import { TransactionConfirmations } from './transaction-confirmations';
 
@@ -46,6 +47,7 @@ import { TransactionConfirmations } from './transaction-confirmations';
     AccountLimiter,
     BalanceHistoryLimiter,
     PrepareLimiter,
+    ConfirmationBeginLimiter,
     SubmitLimiter,
     BitcoinFamilyGuard,
   ],

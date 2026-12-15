@@ -10,12 +10,12 @@ import { BitcoinFamilyGuard } from './bitcoin-family.guard';
 import { BlockchainParam, retryLater } from './bitcoin-send.controller';
 import { BitcoinSendService } from './bitcoin-send.service';
 import { TransactionConfirmationBeginResponseDto } from './bitcoin-submit.dto';
-import { PrepareLimiter } from './prepare-limiter';
+import { ConfirmationBeginLimiter } from './confirmation-begin-limiter';
 
 // The begin of a transaction confirmation (feature `transactionPasskeyConfirmation`, README.md "Transaction
 // confirmation"). Guard order: BitcoinFamilyGuard (403 WalletFamilyDisabled), WalletFeatureGuard (403
 // WalletFeatureDisabled while the feature is off, before the session check and any database access), SessionGuard, then
-// the prepare budget and the service.
+// the begin budget (its own, not the prepare budget) and the service.
 @ApiTags('bitcoin')
 @ApiBearerAuth()
 @RequireWalletFeature('transactionPasskeyConfirmation')
@@ -26,7 +26,7 @@ export class TransactionConfirmationController {
     private readonly send: BitcoinSendService,
     private readonly passkeys: PasskeyService,
     private readonly clients: ClientKeyService,
-    private readonly prepares: PrepareLimiter,
+    private readonly begins: ConfirmationBeginLimiter,
   ) {}
 
   @Post(':prepareId/confirm/begin')
@@ -41,8 +41,8 @@ export class TransactionConfirmationController {
     description:
       'WebAuthn request options for the active passkeys of the account; the challenge carries the digest of this ' +
       'prepared payment and is valid for this session for 5 minutes, once. 404 `PrepareNotFound`, ' +
-      '`PasskeyCredentialNotFound`; 409 `PrepareAlreadySubmitted`; 410 `PrepareExpired`; 429 `PrepareRateLimited`, ' +
-      '`ChallengeRateLimited`; 503 `ChallengeLockBusy`.',
+      '`PasskeyCredentialNotFound`; 409 `PrepareAlreadySubmitted`; 410 `PrepareExpired`; 429 `PrepareRateLimited` ' +
+      '(10 begins per minute, a budget of its own), `ChallengeRateLimited`; 503 `ChallengeLockBusy`.',
   })
   async begin(
     @Req() request: AuthenticatedRequest,
@@ -51,8 +51,9 @@ export class TransactionConfirmationController {
     @Res({ passthrough: true }) response: Response,
   ): Promise<TransactionConfirmationBeginResponseDto> {
     const walletAccountId = request.walletAccountId as string;
-    // A confirmation belongs to a prepare: it uses the same budget, after the guards and before any service check.
-    this.prepares.take(walletAccountId);
+    // A budget of its own, after the guards and before any service check: a confirmation (and its retry after a
+    // dismissed passkey dialog) never takes the budget of `prepare`.
+    this.begins.take(walletAccountId);
     let target;
     try {
       target = await this.send.confirmationTarget(walletAccountId, blockchain, prepareId);
