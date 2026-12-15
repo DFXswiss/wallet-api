@@ -83,6 +83,11 @@ async function confirmationSetup(options: { on?: boolean } = {}) {
   const confirmations = new TransactionConfirmations(features, passkeys);
   const context = sendSetup({ features, confirmations });
   held.store = context.store;
+  // The use of a confirmation reads the same passkeys as the check (`passkey_credential`).
+  context.store.passkeyActive = (walletAccountId, credentialId) =>
+    credentials.some(
+      (row) => row.walletAccountId === walletAccountId && row.credentialId === credentialId && !row.revokedAt,
+    );
   context.store.fund(100_000, 'a');
   context.store.synced(CHANGE);
 
@@ -172,6 +177,34 @@ describe('the passkey confirmation of a payment (feature transactionPasskeyConfi
     expect(result.body).toMatchObject({ txid: payment.txid, status: 'broadcast', alreadySubmitted: false });
     expect(setup.store.confirmations.size).toBe(0);
     expect(setup.store.notifications).toEqual([REGTEST]);
+  });
+
+  it('queues nothing when the passkey is revoked between the check and the queue', async () => {
+    const setup = await confirmationSetup();
+    const passkey = await setup.passkeyOf(ACCOUNT);
+    const { payment, target, transactionHex } = await preparedPayment(setup);
+    const confirmation = await setup.confirm(passkey, target);
+    const check = setup.confirmations.check.bind(setup.confirmations);
+    // The check passes; the revocation lands right after it, before the spend lock.
+    jest.spyOn(setup.confirmations, 'check').mockImplementationOnce(async (...args) => {
+      const confirmed = await check(...args);
+      expect(confirmed?.credentialId).toBe(setup.credentials[0].credentialId);
+      setup.credentials[0].revokedAt = new Date();
+      return confirmed;
+    });
+    expect(
+      await walletCodeAsync(() =>
+        setup.service.submit(
+          ACCOUNT,
+          REGTEST,
+          { prepareId: payment.prepareId, transactionHex, confirmation } as never,
+          SESSION,
+        ),
+      ),
+    ).toEqual({ status: 400, code: 'TransactionConfirmationInvalid' });
+    expect(setup.store.outbox.size).toBe(0);
+    expect(setup.store.notifications).toEqual([]);
+    expect(setup.store.confirmations.size).toBe(1);
   });
 
   it('refuses a signed submit without a confirmation with 403 and queues nothing (no signature reaches the outbox)', async () => {

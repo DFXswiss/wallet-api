@@ -176,6 +176,12 @@ export class MemorySendStore {
     { challenge: string; walletAccountId: string; sessionKey: string; expiresAt: number }
   >();
 
+  /**
+   * Whether `credentialId` is an active passkey of the account, as `passkey_credential` answers the use of a
+   * confirmation; every passkey is active unless a test names the passkeys.
+   */
+  passkeyActive: (walletAccountId: string, credentialId: string) => boolean = () => true;
+
   /** Like the SQL: any prepared payment of the account on the blockchain, single-key or Ultra. */
   async findConfirmable(id: string, walletAccountId: string, blockchain: string) {
     const row = this.prepared.get(id);
@@ -531,9 +537,9 @@ class MemorySpendTransaction {
   }
 
   /**
-   * Like the SQL: deletes the unused, unexpired `confirm` challenge of the same account and session, or refuses. The
-   * active state of the passkey that answered it is not modelled here; `bitcoin-send.store.db-spec.ts` tests it on
-   * Postgres.
+   * Like the SQL: deletes the unused, unexpired `confirm` challenge of the same account and session while the passkey
+   * that answered it is an active passkey of the account (`passkeyActive`), or refuses. The lock against a revocation
+   * in progress is tested on Postgres (`bitcoin-send.store.db-spec.ts`).
    */
   async useConfirmation(
     confirmation: {
@@ -553,7 +559,8 @@ class MemorySpendTransaction {
       row.challenge !== confirmation.challenge ||
       row.walletAccountId !== confirmation.walletAccountId ||
       row.sessionKey !== confirmation.sessionKey ||
-      row.expiresAt <= this.store.now()
+      row.expiresAt <= this.store.now() ||
+      !this.store.passkeyActive(confirmation.walletAccountId, confirmation.credentialId)
     ) {
       throw walletError(400, 'TransactionConfirmationInvalid');
     }
