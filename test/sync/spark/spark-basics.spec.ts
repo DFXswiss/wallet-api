@@ -4,6 +4,7 @@ import { decodeSparkValue, encodeSparkValue } from '../../../src/sync/spark/spar
 import { SPARK_SESSION_LIVE_SECONDS } from '../../../src/spark/spark-session';
 import { postgresDatabaseKey, readSparkSyncConfig } from '../../../src/sync/spark/spark-config';
 import { SparkSdkLoader, importSparkSdk } from '../../../src/sync/spark/sdk-port';
+import { withSwitches } from '../../environment-switches.fixtures';
 
 describe('Spark codec (wire format shared with the device)', () => {
   it('encodes bytes and bigints and round-trips nested values', () => {
@@ -49,9 +50,21 @@ describe('Spark sync configuration', () => {
   const on = () => true;
   const required = { SPARK_BREEZ_API_KEY: 'key', SPARK_STORAGE: 'postgres://spark@db/spark' };
 
-  it('is off while the spark family is off, as in every environment today', () => {
+  // By default it reads the switch spark of the environment file; the test sets it itself (CONTRIBUTING.md, "Switch
+  // changes").
+  it('is off while the spark family of the environment is off', () => {
     for (const environment of ['loc', 'dev', 'stg', 'prd'] as const) {
-      expect(readSparkSyncConfig({}, environment)).toEqual({ enabled: false });
+      withSwitches(environment, { walletFamilies: { spark: false } }, () => {
+        expect(readSparkSyncConfig(required, environment)).toEqual({ enabled: false });
+      });
+    }
+  });
+
+  it('is on while the spark family of the environment is on', () => {
+    for (const environment of ['loc', 'dev', 'stg', 'prd'] as const) {
+      withSwitches(environment, { walletFamilies: { spark: true } }, () => {
+        expect(readSparkSyncConfig(required, environment)).toMatchObject({ enabled: true, apiKey: 'key' });
+      });
     }
   });
 

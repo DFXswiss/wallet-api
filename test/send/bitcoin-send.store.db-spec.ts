@@ -417,6 +417,99 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     expect(found).toEqual(new Map([[txid('a'), 'beef']]));
   });
 
+  describe('the unconfirmed ancestors of a payment (mempoolAncestors)', () => {
+    /** A legacy transaction spending output 0 of each of `inputs` (txids) and paying 1,000 sats to one P2WPKH. */
+    const rawTx = (...inputs: string[]) =>
+      [
+        '02000000',
+        inputs.length.toString(16).padStart(2, '0'),
+        ...inputs.map((input) => `${Buffer.from(input, 'hex').reverse().toString('hex')}00000000` + '00ffffffff'),
+        '01',
+        'e803000000000000',
+        `160014${'00'.repeat(20)}`,
+        '00000000',
+      ].join('');
+    /** A stored transaction `byte` spending `inputs` (bytes); unconfirmed unless `height` is given. */
+    const stored = (
+      byte: string,
+      inputs: string[],
+      columns: { fee?: number | null; vsize?: number; height?: number; unconfirmedParents?: boolean | null } = {},
+    ) =>
+      owner.query(
+        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "vsize", "status", "synced_at", "block_height",
+           "fee", "unconfirmed_parents")
+         VALUES ($1, $2, $3, $4, $5, now(), $6, $7, $8)`,
+        [
+          REGTEST,
+          txid(byte),
+          rawTx(...inputs.map(txid)),
+          columns.vsize ?? 100,
+          columns.height === undefined ? 'mempool' : 'confirmed',
+          columns.height ?? null,
+          columns.fee === undefined ? 100 : columns.fee,
+          columns.unconfirmedParents ?? null,
+        ],
+      );
+    const ancestors = (txids: string[], limit = 25) =>
+      store.underSpendLock(REGTEST, null, (tx) => tx.mempoolAncestors(txids.map(txid), limit));
+
+    it('reads a chain of unconfirmed transactions with their fees, and ends the walk at a confirmed input', async () => {
+      // c (confirmed) <- b (unconfirmed, fee only in the outbox) <- a (unconfirmed, fee stored by the sync service).
+      await stored('c', ['f'], { height: 90 });
+      await stored('b', ['c'], { fee: null, vsize: 120 });
+      await stored('a', ['b'], { fee: 300, vsize: 150 });
+      await owner.query(
+        `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+           "fee", "destination", "status")
+         VALUES ($1, $2, $3, '00', '[]', 1, 77, 'x', 'broadcast')`,
+        [REGTEST, txid('b'), ACCOUNT],
+      );
+      const found = await ancestors(['a', 'a']);
+      expect([...found.keys()].sort()).toEqual([txid('a'), txid('b')]);
+      expect(found.get(txid('a'))).toEqual({
+        txid: txid('a'),
+        fee: 300,
+        vsize: 150,
+        parents: [txid('b')],
+        unknownParents: false,
+      });
+      // The confirmed input ends the walk: no parent, and not unknown.
+      expect(found.get(txid('b'))).toEqual({
+        txid: txid('b'),
+        fee: 77,
+        vsize: 120,
+        parents: [],
+        unknownParents: false,
+      });
+      // A confirmed transaction has no unconfirmed ancestors.
+      expect((await ancestors(['c'])).size).toBe(0);
+    });
+
+    it('marks a transaction whose input is not stored unknownParents unless Electrum named it without unconfirmed parents', async () => {
+      await stored('d', ['1'], { unconfirmedParents: true });
+      await stored('e', ['2'], { unconfirmedParents: null, fee: null });
+      await stored('f', ['3'], { unconfirmedParents: false });
+      const found = await ancestors(['d', 'e', 'f']);
+      expect(found.get(txid('d'))).toMatchObject({ parents: [], unknownParents: true });
+      // Neither the sync service nor the outbox knows the fee of e.
+      expect(found.get(txid('e'))).toMatchObject({ fee: null, parents: [], unknownParents: true });
+      expect(found.get(txid('f'))).toMatchObject({ parents: [], unknownParents: false });
+    });
+
+    it('stops the walk once more than limit unconfirmed transactions are found', async () => {
+      // 4 <- 5 <- 6 <- 7, all unconfirmed: with limit 1 the walk ends after the second level.
+      await stored('4', ['0'], { unconfirmedParents: false });
+      await stored('5', ['4']);
+      await stored('6', ['5']);
+      await stored('7', ['6']);
+      const found = await ancestors(['7'], 1);
+      expect([...found.keys()].sort()).toEqual([txid('6'), txid('7')]);
+      // 6's parent 5 was never read: it is no parent here and not unknown either.
+      expect(found.get(txid('6'))).toMatchObject({ parents: [], unknownParents: false });
+      expect((await ancestors(['7'])).size).toBe(4);
+    });
+  });
+
   it('stores prepared payments, counts the live ones per account, and sweeps those past retention', async () => {
     const record = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
       expect(await tx.countLive(ACCOUNT)).toBe(0);
@@ -932,9 +1025,18 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       replacesTxid: null,
       cancelStatus: 'broadcast',
       hasDescendant: false,
+      preparedDescendant: false,
       cancelPrepared: false,
       changeAddress: 'bcrt1qchange',
+      // Feature bitcoinSpeedUp: the payment itself is its live version while it has no speed-up.
+      replacementKind: null,
+      prepareId: payment.id,
+      destination: 'x',
+      paymentRawHex: 'ab',
+      currentTxid: txid('a'),
+      currentStatus: 'broadcast',
     });
+    expect(await read('2')).toMatchObject({ replacementKind: 'cancel' });
     expect(await read('b')).toMatchObject({ hasDescendant: true, cancelStatus: null, changeAddress: null });
     expect(await read('2')).toMatchObject({ replacesTxid: txid('a') });
     expect(await read('a', OTHER)).toBeUndefined();

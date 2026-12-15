@@ -1,12 +1,12 @@
 # Release of the image by hand
 
-`.github/workflows/wallet-api-prd.yml` builds `dfxswiss/wallet-api` on a push to `main` and promotes it to `latest`.
-This is the fallback for as long as `wallet-api-prd.yml` is switched off in the Actions settings of this repository
-(`wallet-api-dev.yml` and `wallet-api-stg.yml` run on GitHub-hosted runners; CONTRIBUTING.md, "Branch flow and
-deployments"): a person with write access to
-`dfxswiss/wallet-api` on Docker Hub publishes the production image by hand with `scripts/release-image.sh`. The script
-does what the workflow does and checks the image before anything is published. This manual fallback is a deviation
-from the rule that deployments are fully automatic; it ends once an admin switches `wallet-api-prd.yml` on again.
+`.github/workflows/wallet-api-prd.yml` builds `dfxswiss/wallet-api` on a push to `main` and promotes it to `latest`;
+the workflow is enabled and only publishes the image (CONTRIBUTING.md, "Production rollout"). This page is the fallback
+for when the workflow cannot run (for example while GitHub Actions does not run in this repository): a person with
+write access to `dfxswiss/wallet-api` on Docker Hub publishes the production image by hand with
+`scripts/release-image.sh`. The script does what the workflow does and checks the image before anything is published.
+Publishing `latest`, by the workflow or by hand, is no production rollout: Production is rolled out only after two valid
+approvals from whitelisted keys (CONTRIBUTING.md, "Production rollout").
 
 ## What you need
 
@@ -30,10 +30,11 @@ bash scripts/release-image.sh publish <sha from build> # sign in, confirm, push
 1. Checks the commit out into a temporary clean worktree (what the workflow's checkout sees) and builds it as the
    workflow does: the `Dockerfile` of the repository, no build arguments, `linux/arm64`, buildx with the
    `docker-container` driver, provenance `mode=max` (what `docker/build-push-action` records for a public repository),
-   tag `dfxswiss/wallet-api:<sha>`, into the local image store.
+   the label `org.opencontainers.image.revision=<sha>` (as the workflows set it; the deploy gate compares it with the
+   approved commit), tag `dfxswiss/wallet-api:<sha>`, into the local image store.
    Because the context is a git checkout, buildx records the repository and the commit (`vcs:source`, `vcs:revision`)
    in the provenance of the image.
-2. Checks the image: platform `linux/arm64`; a throwaway Postgres 16 with the roles `wallet_api` and `wallet_sync`
+2. Checks the image: platform `linux/arm64`; the label `org.opencontainers.image.revision` names the commit; a throwaway Postgres 16 with the roles `wallet_api` and `wallet_sync`
    and one login in each (as `docs/sync-service.md` describes for the infrastructure); wallet-api with
    `ENVIRONMENT=prd`, migrations as the schema owner, the API as the `wallet_api` login: `/v1/wallet/health` 200 and
    every migration of `src/database/migrations.ts` recorded; `/version` (200 must name the commit; 404 is reported,
@@ -59,9 +60,10 @@ bash scripts/release-image.sh publish <sha from build> # sign in, confirm, push
 
 ## After publishing
 
-The workflow also told the infrastructure about the new digest (`image-published`). By hand, put the printed
-`dfxswiss/wallet-api:latest@sha256:<digest>` into the PRD stack (DFXServer/dfxcore,
-`infrastructure/dfxcoreprd/wallet-api/`) for both `wallet-api` and `wallet-sync`. The roles `wallet_api` and
+The workflow also told the infrastructure about the new digest (`image-published`). Putting the digest into the PRD
+stack is the production rollout: it needs two valid approvals from whitelisted keys first, and no tool for
+these approvals exists yet (CONTRIBUTING.md, "Production rollout"). With both approvals, put the printed
+`dfxswiss/wallet-api:latest@sha256:<digest>` into the PRD stack of the infrastructure for both `wallet-api` and `wallet-sync`. The roles `wallet_api` and
 `wallet_sync` and their logins must exist on the PRD database before the first start of an image that contains the
 migration `SyncJobState` (`docs/sync-service.md`, "Database roles").
 
@@ -78,7 +80,7 @@ docker buildx imagetools inspect dfxswiss/wallet-api@sha256:<digest> --format '{
 The tag `dfxswiss/wallet-api:<sha>` of that commit has the same digest
 (`docker buildx imagetools inspect dfxswiss/wallet-api:<sha>`).
 
-Once `wallet-api-prd.yml` runs again, the workflow publishes as before and this is not needed.
+While `wallet-api-prd.yml` runs, the workflow publishes the image and this page is not needed.
 
 ## GitHub settings of the release workflows
 
@@ -154,7 +156,9 @@ or `develop` starts one:
    force pushes: changes only through pull requests with at least one required approval, `develop` included. `staging` takes changes only through the
    release pull request from `develop` (CONTRIBUTING.md, "Branch flow and deployments"), so its rule lets no workflow
    push.
-6. No required reviewers and no wait timer on `production`, `staging` or `development`: a deployment runs without a
-   manual step or approval between the merge and the rollout (CONTRIBUTING.md, "Branch flow and deployments").
+6. No required reviewers and no wait timer on `production`, `staging` or `development`: a release workflow publishes
+   its tag without a manual step or approval after the merge (CONTRIBUTING.md, "Branch flow and deployments"). For
+   `production` that publish is no production rollout, which needs the two approvals from whitelisted keys of CONTRIBUTING.md,
+   "Production rollout".
    `staging` and `main` only move through the release pull requests (`release-source-branch.yml`,
    `release-pr-author.yml`, `release-pr-status.yml`) once step 5 is applied.

@@ -1,6 +1,7 @@
 import { walletError } from '../common/wallet-error';
 import { DUST_THRESHOLD } from './bitcoin-network';
 import { P2WPKH_SCRIPT_LENGTH, estimateVsize } from './coin-selection';
+import { feeForVsize, feeRateOf } from './fee-estimates';
 
 /**
  * Cancelling an unconfirmed outgoing payment of the account (feature `bitcoinCancel`, README.md "Cancel a payment"):
@@ -11,12 +12,12 @@ import { P2WPKH_SCRIPT_LENGTH, estimateVsize } from './coin-selection';
  * - its fee rate is higher than the fee rate of the payment it replaces;
  * - its absolute fee is at least the payment's fee (and the fees of every transaction it evicts with it);
  * - the extra fee pays for its own size at the incremental relay fee rate.
- * Bitcoin Core 31 (dfxnode) relays at 0.1 sat/vB increments; {@link INCREMENTAL_RELAY_SAT_PER_VB} is the default of the
- * versions before 29, so the replacement also passes a node that still uses it.
+ * Bitcoin Core since 29.1 (the DFX node runs 31) relays at 0.1 sat/vB increments (`-incrementalrelayfee` of 100
+ * sat/kvB), so {@link INCREMENTAL_RELAY_SAT_PER_VB} is 0.1: a payment at 0.1 sat/vB can be cancelled at 0.2 sat/vB.
  */
 
-/** sat/vB the replacement adds per vbyte of its own size on top of the payment's fee. */
-export const INCREMENTAL_RELAY_SAT_PER_VB = 1;
+/** sat/vB the replacement adds per vbyte of its own size on top of the payment's fee: the incremental relay fee. */
+export const INCREMENTAL_RELAY_SAT_PER_VB = 0.1;
 
 /** The state of the newest cancelling replacement of a payment, as the account sees it. */
 export type CancellationState = 'pending' | 'cancelled' | 'confirmedFirst' | 'failed';
@@ -45,7 +46,7 @@ export type ReplacementFee = {
   fee: number;
   /** Upper bound of the replacement's vsize (72-byte signatures). */
   vsize: number;
-  /** Whole sat/vB, rounded up from fee over vsize. */
+  /** sat/vB, fee over vsize rounded up to the next 0.1 ({@link feeRateOf}). */
   feeRate: number;
   /** What reaches the own address. */
   refund: number;
@@ -60,15 +61,15 @@ export type ReplacementFee = {
 export function replacementFee(input: ReplacementFeeInput): ReplacementFee {
   const vsize = estimateVsize(input.inputCount, [P2WPKH_SCRIPT_LENGTH]);
   const fee = Math.max(
-    Math.ceil(input.marketRate * vsize),
-    input.originalFee + Math.ceil(INCREMENTAL_RELAY_SAT_PER_VB * vsize),
+    feeForVsize(vsize, input.marketRate),
+    input.originalFee + feeForVsize(vsize, INCREMENTAL_RELAY_SAT_PER_VB),
     Math.floor((input.originalFee * vsize) / input.originalVsize) + 1,
   );
   const refund = input.totalInput - fee;
   if (refund < DUST_THRESHOLD.wpkh) {
     throw walletError(422, 'CancelNotAffordable');
   }
-  return { fee, vsize, feeRate: Math.ceil(fee / vsize), refund };
+  return { fee, vsize, feeRate: feeRateOf(fee, vsize), refund };
 }
 
 /** What the outbox knows about a payment and its newest cancelling replacement. */
@@ -83,6 +84,11 @@ export type CancelFacts = {
    * not in the account view).
    */
   cancelPrepared?: boolean;
+  /**
+   * The status of its live version (feature `bitcoinSpeedUp`): its newest speed-up that is queued, broadcast or
+   * confirmed. Absent, or `status`, for a payment without one.
+   */
+  currentStatus?: CancelOutgoingStatus;
 };
 
 /** The state of the newest replacement of a payment, or null when it has none. */
@@ -90,11 +96,15 @@ export function cancellationState(facts: CancelFacts): CancellationState | null 
   if (facts.cancelStatus === null) {
     return null;
   }
-  if (facts.status === 'replaced' || facts.cancelStatus === 'confirmed') {
+  if (facts.cancelStatus === 'confirmed') {
     return 'cancelled';
   }
-  if (facts.status === 'confirmed') {
+  // The payment, or a speed-up of it (feature `bitcoinSpeedUp`), reached a block before the cancellation.
+  if (facts.status === 'confirmed' || facts.currentStatus === 'confirmed') {
     return 'confirmedFirst';
+  }
+  if (facts.status === 'replaced') {
+    return 'cancelled';
   }
   if (facts.cancelStatus === 'queued' || facts.cancelStatus === 'broadcast') {
     return 'pending';
@@ -113,10 +123,11 @@ export function cancelRefusal(facts: CancelFacts) {
   if (facts.replacesTxid !== null) {
     return walletError(409, 'PaymentNotCancellable');
   }
-  if (facts.status === 'confirmed') {
+  // A speed-up of the payment in a block confirmed the payment; one that is queued is not out yet.
+  if (facts.status === 'confirmed' || facts.currentStatus === 'confirmed') {
     return walletError(409, 'PaymentConfirmed');
   }
-  if (facts.status === 'queued') {
+  if (facts.status === 'queued' || facts.currentStatus === 'queued') {
     return walletError(409, 'PaymentNotBroadcast');
   }
   if (facts.status !== 'broadcast') {

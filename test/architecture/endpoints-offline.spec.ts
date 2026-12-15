@@ -246,6 +246,25 @@ function cases(context: Context): Case[] {
       session: true,
     },
 
+    // Settings of the account (feature walletSettings, switched on for this test): the database of this service only.
+    {
+      route: 'GET /v1/wallet/settings',
+      label: 'settings of the account',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/settings',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/settings',
+      label: 'change the display currency',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/settings',
+      session: true,
+      json: { currency: 'EUR' },
+    },
+
     {
       route: 'PUT /v1/wallet/addresses',
       label: 'store a bitcoin address',
@@ -392,6 +411,27 @@ function cases(context: Context): Case[] {
       session: true,
     },
     {
+      route: `POST ${bitcoinRoute}/outgoing/:txid/speed-up`,
+      label: 'speed up a sent payment with a replacement',
+      // As cancel: the feature switch let it through, and the logic read the fee estimates from the database (none).
+      status: 503,
+      code: 'FeeEstimatesStale',
+      method: 'POST',
+      path: `${bitcoin}/outgoing/${'c'.repeat(64)}/speed-up`,
+      session: true,
+      json: { feeRateSatPerVb: 10 },
+    },
+    {
+      route: `POST ${bitcoinRoute}/incoming/:txid/speed-up`,
+      label: 'speed up an incoming transaction with a child',
+      status: 503,
+      code: 'FeeEstimatesStale',
+      method: 'POST',
+      path: `${bitcoin}/incoming/${'c'.repeat(64)}/speed-up`,
+      session: true,
+      json: { addresses: [RECEIVE], feeRateSatPerVb: 10 },
+    },
+    {
       route: `POST ${bitcoinRoute}/balance-history`,
       label: 'balance history',
       status: 200,
@@ -449,7 +489,7 @@ function cases(context: Context): Case[] {
       session: true,
       json: () => context.ultraBody('submit'),
     },
-    // The same routes with the `ultra` feature switched off (stg and prd): refused before the session and the body.
+    // The same routes with the `ultra` feature switched off: refused before the session and the body.
     ...(['descriptor', 'account', 'prepare', 'combine', 'submit'] as const).map((name): Case => ({
       route: `POST ${ultraRoute}/${name}`,
       label: `${name} while the ultra feature is off`,
@@ -477,7 +517,7 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: '/v1/wallet/prices/btc/history?currency=chf&period=1w',
     },
-    // The value of sats (feature fiatValues, switched on for this test), and the route while it is off (stg and prd).
+    // The value of sats (feature fiatValues, switched on for this test), and the route while it is off.
     {
       route: 'GET /v1/wallet/prices/btc/value',
       label: 'BTC value',
@@ -734,7 +774,7 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/fiat',
       session: true,
     },
-    // The same route with the `fiatBalances` feature switched off (stg and prd): refused before the session.
+    // The same route with the `fiatBalances` feature switched off: refused before the session.
     {
       route: 'GET /v1/wallet/fiat',
       label: 'fiat balances while the fiatBalances feature is off',
@@ -976,6 +1016,16 @@ function cases(context: Context): Case[] {
       session: true,
     },
     {
+      route: 'POST /v1/wallet/wallets/:id/name',
+      label: 'name a watch-only wallet (feature walletNames)',
+      status: 404,
+      code: 'WalletNotFound',
+      method: 'POST',
+      path: '/v1/wallet/wallets/00000000-0000-4000-8000-00000000c001/name',
+      session: true,
+      json: { name: 'Savings' },
+    },
+    {
       route: 'POST /v1/wallet/wallets/:id/delete',
       label: 'delete a wallet',
       status: 404,
@@ -1033,6 +1083,26 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: '/v1/wallet/portfolio/history?currency=chf&period=1w',
       session: true,
+    },
+    // Live account events (feature liveUpdates): the stream reads only the notifications of its own database (one
+    // LISTEN connection of the process) and the session row.
+    {
+      route: 'GET /v1/wallet/events',
+      label: 'live account events',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/events',
+      session: true,
+    },
+    {
+      route: 'GET /v1/wallet/events',
+      label: 'live account events while the liveUpdates feature is off',
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'GET',
+      path: '/v1/wallet/events',
+      session: true,
+      featureOff: 'liveUpdates',
     },
   ];
 }
@@ -1273,8 +1343,22 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       headers['content-type'] = 'text/plain';
       body = entry.text;
     }
-    const response = await fetch(`${baseUrl}${entry.path}`, { method: entry.method, headers, body });
-    const text = await response.text();
+    const controller = new AbortController();
+    const response = await fetch(`${baseUrl}${entry.path}`, {
+      method: entry.method,
+      headers,
+      body,
+      signal: controller.signal,
+    });
+    let text: string;
+    if (response.headers.get('content-type')?.startsWith('text/event-stream') && response.body) {
+      // A stream of the live events never ends by itself: its first event is its answer.
+      const first = await response.body.getReader().read();
+      text = new TextDecoder().decode(first.value);
+      controller.abort();
+    } else {
+      text = await response.text();
+    }
     let code: string | undefined;
     if (response.status >= 400) {
       try {

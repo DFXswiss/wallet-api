@@ -45,34 +45,54 @@ describe('the fee of a replacement', () => {
 
   const base = { inputCount: 1, totalInput: 100_000, originalFee: 282, originalVsize: 141 };
 
+  it('adds the incremental relay fee of Bitcoin Core since 29.1, 0.1 sat/vB', () => {
+    expect(INCREMENTAL_RELAY_SAT_PER_VB).toBe(0.1);
+  });
+
   it('pays the payment’s fee plus the incremental relay fee for its own size when the market is cheaper', () => {
-    // One P2WPKH input and one P2WPKH output: at most 110 vB.
-    expect(replacementFee({ ...base, marketRate: 3 })).toEqual({
-      fee: 282 + INCREMENTAL_RELAY_SAT_PER_VB * 110,
+    // One P2WPKH input and one P2WPKH output: at most 110 vB; 0.1 sat/vB for 110 vB is 11 sat.
+    expect(replacementFee({ ...base, marketRate: 1 })).toEqual({
+      fee: 282 + 11,
       vsize: 110,
-      feeRate: 4,
-      refund: 100_000 - 392,
+      feeRate: 2.7,
+      refund: 100_000 - 293,
     });
+  });
+
+  it('cancels a payment of 0.1 sat/vB at its fee plus 0.1 sat/vB for its own size', () => {
+    // A payment of 141 vB at 0.1 sat/vB paid 15 sat. Rule 3 (absolute fee): at least 15; rule 4 (own size at the
+    // incremental relay fee): at least 15 + ceil(0.1 × 110) = 26; a higher rate than 15 / 141: more than 11.7 sat.
+    expect(replacementFee({ ...base, originalFee: 15, originalVsize: 141, marketRate: 0.1 })).toEqual({
+      fee: 26,
+      vsize: 110,
+      feeRate: 0.3,
+      refund: 100_000 - 26,
+    });
+    // A market of 0.2 sat/vB asks for 22 sat, less than rule 4.
+    expect(replacementFee({ ...base, originalFee: 15, originalVsize: 141, marketRate: 0.2 }).fee).toBe(26);
+    // A market of 0.5 sat/vB asks for 55 sat, more.
+    expect(replacementFee({ ...base, originalFee: 15, originalVsize: 141, marketRate: 0.5 }).fee).toBe(55);
   });
 
   it('pays the market rate when it is higher', () => {
     expect(replacementFee({ ...base, marketRate: 20 })).toMatchObject({ fee: 2_200, feeRate: 20, refund: 97_800 });
+    expect(replacementFee({ ...base, marketRate: 3.3 })).toMatchObject({ fee: 363, feeRate: 3.3, refund: 99_637 });
   });
 
   it('pays a higher fee rate than a payment that was larger than its replacement could be', () => {
-    // A payment of 50 vB that paid 1,000 sat (20 sat/vB): its fee plus 110 sat would pay only 10.1 sat/vB for 110 vB.
+    // A payment of 50 vB that paid 1,000 sat (20 sat/vB): its fee plus 11 sat would pay only 9.2 sat/vB for 110 vB.
     expect(replacementFee({ ...base, originalFee: 1_000, originalVsize: 50, marketRate: 1 })).toMatchObject({
       fee: 2_201,
-      feeRate: 21,
+      feeRate: 20.1,
     });
   });
 
   it('refuses a refund below the dust limit of a P2WPKH output', () => {
-    expect(walletCode(() => replacementFee({ ...base, totalInput: 392 + 293, marketRate: 1 }))).toEqual({
+    expect(walletCode(() => replacementFee({ ...base, totalInput: 293 + 293, marketRate: 1 }))).toEqual({
       status: 422,
       code: 'CancelNotAffordable',
     });
-    expect(replacementFee({ ...base, totalInput: 392 + 294, marketRate: 1 }).refund).toBe(294);
+    expect(replacementFee({ ...base, totalInput: 293 + 294, marketRate: 1 }).refund).toBe(294);
   });
 });
 
@@ -87,6 +107,11 @@ describe('the state of a cancellation', () => {
     [{ status: 'confirmed', cancelStatus: 'broadcast' }, 'confirmedFirst'],
     [{ cancelStatus: 'rejected' }, 'failed'],
     [{ cancelStatus: 'failed' }, 'failed'],
+    // Feature bitcoinSpeedUp: a speed-up of the payment in a block reached its destination before the cancellation,
+    // and a payment replaced while its cancellation is not in a block was replaced by the cancellation.
+    [{ currentStatus: 'confirmed', cancelStatus: 'rejected' }, 'confirmedFirst'],
+    [{ status: 'replaced', currentStatus: 'confirmed', cancelStatus: 'broadcast' }, 'confirmedFirst'],
+    [{ status: 'replaced', cancelStatus: 'broadcast' }, 'cancelled'],
   ])('%j is %s', (change, state) => {
     expect(cancellationState(facts(change))).toBe(state);
   });
@@ -110,6 +135,10 @@ describe('the state of a cancellation', () => {
     [{ cancelStatus: 'broadcast' }, 'CancelPending'],
     [{ cancelStatus: 'confirmed' }, 'CancelPending'],
     [{ hasDescendant: true }, 'PaymentHasDescendants'],
+    // Feature bitcoinSpeedUp: the live speed-up decides whether the payment is out or in a block.
+    [{ currentStatus: 'confirmed' }, 'PaymentConfirmed'],
+    [{ currentStatus: 'queued' }, 'PaymentNotBroadcast'],
+    [{ currentStatus: 'broadcast' }, null],
   ])('%j is refused with %s', (change, code) => {
     expect(codeOf(change)).toBe(code);
   });
@@ -201,23 +230,27 @@ describe('prepareCancel', () => {
       blockchain: REGTEST,
       replacesTxid: payment.txid,
       refundAddress: CHANGE,
-      fee: 392,
-      feeRate: 4,
+      // The market (fast 3 sat/vB) asks for 330 sat, more than the payment's 282 sat plus 0.1 sat/vB for 110 vB.
+      fee: 330,
+      feeRate: 3,
       vsize: 110,
-      refund: 99_608,
+      refund: 99_670,
       originalFee: 282,
       originalAmount: 40_000,
+      // The signed payment as it was submitted (SEC-276): the device proves the payment's fee from it.
+      originalTransaction: signedHex(payment),
       totalInput: 100_000,
       inputs: payment.inputs,
-      outputs: [{ address: CHANGE, value: 99_608, kind: 'destination' }],
+      outputs: [{ address: CHANGE, value: 99_670, kind: 'destination' }],
     });
+    expect(parseRawTransaction(Buffer.from(cancel.originalTransaction, 'hex')).txid).toBe(payment.txid);
     expect(signed.inputs).toHaveLength(1);
     const psbt = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(cancel.psbt, 'base64')));
     expect(psbt.inputsLength).toBe(1);
     expect(psbt.outputsLength).toBe(1);
     expect(psbt.getInput(0).sequence).toBe(RBF_SEQUENCE);
     expect(psbt.getInput(0).nonWitnessUtxo).toBeDefined();
-    expect(store.prepared.get(cancel.prepareId)).toMatchObject({ replacesTxid: payment.txid, fee: '392' });
+    expect(store.prepared.get(cancel.prepareId)).toMatchObject({ replacesTxid: payment.txid, fee: '330' });
     expect(store.locks).toContainEqual([REGTEST, ACCOUNT]);
 
     // Submitted like any payment; the outbox row names the payment it replaces.
@@ -225,12 +258,12 @@ describe('prepareCancel', () => {
     const views = await service.outgoing(ACCOUNT, REGTEST, null);
     expect(views.find((view) => view.txid === payment.txid)).toMatchObject({
       cancellable: false,
-      cancellation: { txid: cancel.txid, state: 'pending', fee: 392, refund: 99_608 },
+      cancellation: { txid: cancel.txid, state: 'pending', fee: 330, refund: 99_670 },
     });
     expect(views.find((view) => view.txid === cancel.txid)).toMatchObject({
       replacesTxid: payment.txid,
       destination: CHANGE,
-      amount: 99_608,
+      amount: 99_670,
     });
     expect(await walletCodeAsync(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid))).toEqual({
       status: 409,
@@ -257,6 +290,41 @@ describe('prepareCancel', () => {
     const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
     expect(cancel.refundAddress).toBe(RECEIVE);
     expect(cancel.fee).toBeGreaterThan(payment.fee);
+  });
+
+  /**
+   * What the device proves from the answer (SEC-276, DFXswiss/packages#348): `originalTransaction` hashes to
+   * `replacesTxid`, spends exactly the inputs of the PSBT, and its fee is the PSBT's proven input amounts (each from its
+   * previous transaction) minus its outputs.
+   */
+  function provenOriginalFee(cancel: { psbt: string; originalTransaction: string; replacesTxid: string }): number {
+    const original = parseRawTransaction(Buffer.from(cancel.originalTransaction, 'hex'));
+    expect(original.txid).toBe(cancel.replacesTxid);
+    const psbt = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(cancel.psbt, 'base64')));
+    const amounts = new Map<string, bigint>();
+    for (let i = 0; i < psbt.inputsLength; i++) {
+      const input = psbt.getInput(i);
+      // The previous transaction of the input, as the device reads it from the PSBT.
+      const previous = input.nonWitnessUtxo as { outputs: { amount: bigint }[] };
+      amounts.set(
+        `${Buffer.from(input.txid as Uint8Array).toString('hex')}:${input.index}`,
+        previous.outputs[input.index as number].amount,
+      );
+    }
+    expect(original.inputs.map((input) => `${input.txid}:${input.vout}`).sort()).toEqual([...amounts.keys()].sort());
+    const inputs = [...amounts.values()].reduce((sum, amount) => sum + amount, 0n);
+    const outputs = original.outputs.reduce((sum, output) => sum + output.value, 0n);
+    return Number(inputs - outputs);
+  }
+
+  it('returns the signed payment whose proven fee is the reported originalFee, with and without change', async () => {
+    for (const dto of [prepareDto(), prepareDto({ amount: 'max' })]) {
+      const { service, payment } = await sent(dto);
+      const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+      expect(cancel.originalTransaction).toBe(signedHex(payment));
+      expect(provenOriginalFee(cancel)).toBe(cancel.originalFee);
+      expect(cancel.originalFee).toBe(payment.fee);
+    }
   });
 
   it('may be tried again after a failed replacement', async () => {

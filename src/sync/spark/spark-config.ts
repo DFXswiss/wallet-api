@@ -5,7 +5,7 @@ import { Env, integerVariable, requireVariable } from '../config';
 
 /**
  * Configuration of the Spark part of the sync service (docs/spark-spike.md, step S2). It runs only while the spark
- * family of the environment is on (`src/config/environments/<env>.ts`, off everywhere today); then the Breez API key and
+ * family of the environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`); then the Breez API key and
  * the SDK storage are required. Nothing has a default that points at a server.
  */
 export type SparkSyncConfig =

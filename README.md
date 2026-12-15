@@ -18,7 +18,8 @@ database any more (`test/architecture/known-violations.ts` lists no endpoint); w
 price source, an EVM node, or LNURL servers, it describes what the sync service reads or what is switched off. Step 9
 removes the network client that the API process still loads but no endpoint uses. There is no exception for Spark: its
 routes (section "Spark") answer from this database only, the Breez SDK runs in the sync service, and Spark stays
-switched off by configuration until it is accepted. LNURL and Lightning-address lookups go through this service, which
+switched off by its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`) until it follows the
+architecture rule. LNURL and Lightning-address lookups go through this service, which
 answers from its database; only the sync service contacts the LNURL servers.
 Until that sync exists (step 7b of the plan) the lookups are switched off and answer 403 `LookupDisabled`.
 `npm run check:architecture` checks the rule; it is a heavy suite that starts only by hand (CONTRIBUTING.md, "CI start
@@ -35,7 +36,8 @@ exist yet is not a reason to put that work in the app.
 The device holds the seed, derives an address from that seed, signs the WebAuthn challenge, and signs the unsigned
 payment. It returns the signed payment. For Bitcoin and EVM, submitting that payment belongs in this service.
 
-Spark is merged and switched off by configuration. This service does not read `WALLET_BREEZ_API_KEY`, and the seed
+Spark is merged and stays switched off by its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`) until
+it follows the architecture rule. This service does not read `WALLET_BREEZ_API_KEY`, and the seed
 never reaches this process in plaintext (a seed is stored only as device-made ciphertext, sections "Imported seeds" and
 "Password wallet").
 Spark is completed rule-conforming: the device signs, but its network traffic (preparing,
@@ -49,9 +51,10 @@ wallet addresses, diagnostics, prepared Bitcoin payments (unsigned PSBT, inputs 
 outputs, amount, fee, txid), imported seeds encrypted on the device (ciphertexts and wrapped keys only, section
 "Imported seeds"), the wallet seed of a passkey without PRF, encrypted on the device under the user's password
 (section "Password wallet"), and the wallets of section "Wallets" (private keys encrypted on the device with their
-public keys and addresses, and watch-only wallets of addresses or extended public keys), in a Postgres database owned by
-this service. With imported seeds and these wallets one wallet account holds the descriptors and addresses of several
-wallets, kept apart per wallet. A wallet session issued by this API is a session
+public keys and addresses, and watch-only wallets of addresses or extended public keys, with their names), and the
+settings of a wallet account (section "Wallet settings"), in a Postgres database owned by this service. The device
+keeps no wallet data that this service can hold. With imported seeds and these wallets one wallet account holds the
+descriptors and addresses of several wallets, kept apart per wallet. A wallet session issued by this API is a session
 for Wallet API only; it is not a customer session or a token for any other service.
 
 The seed and the passkey private key never reach this process in plaintext. Registration stores the COSE public key,
@@ -118,6 +121,7 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
   "features": {
     "assetList": true,
     "bitcoinCancel": false,
+    "bitcoinSpeedUp": false,
     "businessReceipts": false,
     "chainReceipts": false,
     "customFeeRate": false,
@@ -126,11 +130,15 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
     "fiatValues": false,
     "hardwareWallets": false,
     "lastPasskeyConfirmation": false,
+    "liveUpdates": false,
+    "nextBlockFee": false,
     "passwordWallet": false,
     "portfolioHistory": true,
     "sessionReloadSecret": false,
     "ultra": false,
-    "walletManagement": false
+    "walletManagement": false,
+    "walletNames": false,
+    "walletSettings": false
   }
 }
 ```
@@ -142,14 +150,9 @@ The switches are not environment variables. Each environment has its own file in
 `src/config/environments/<env>.ts`, selected by `ENVIRONMENT`. The process reads the file at boot. Every file must
 set `bitcoin`, `spark`, and `evm` to `true` or `false`. A missing switch, a value other than `true` or `false`, an
 unknown family, or a missing or unknown `ENVIRONMENT` stops boot before the migrations run. Changing a switch needs a
-reviewed pull request and a deploy. For the families, the deployment configuration only sets `ENVIRONMENT`.
-
-| Environment (`ENVIRONMENT`) | `bitcoin` | `spark` | `evm`   |
-| --------------------------- | --------- | ------- | ------- |
-| `prd`                       | `true`    | `false` | `false` |
-| `stg`                       | `true`    | `false` | `false` |
-| `dev`                       | `true`    | `false` | `false` |
-| `loc`                       | `true`    | `false` | `false` |
+reviewed pull request and a deploy. For the families, the deployment configuration only sets `ENVIRONMENT`. Which
+family is on in which environment is stated only in those files (CONTRIBUTING.md, "Switch changes"); the values in
+the example above are an example.
 
 While a family is off, its routes answer 403 with code `WalletFamilyDisabled`. The refusal comes before validation,
 lookups, database access, and outbound requests. `PUT /v1/wallet/addresses` checks the session first: without a valid
@@ -204,25 +207,28 @@ A feature that is deployed before it is released has a switch of its own in each
 `walletFeatures` (src/config/wallet-features.ts). Every file must set every feature to `true` or `false`; a missing
 switch, another value, or an unknown feature stops boot. While a feature is off, its routes answer 403
 `WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
-else behaves as without the feature. `GET /v1/wallet/config` lists every feature with its switch under `features`. A
-feature is on in `dev` and off in `stg` and `prd` until it is released; `loc` follows Production (CONTRIBUTING.md,
-"Feature configuration", point 7), except `lastPasskeyConfirmation` (below), so the tests of a feature switch it on
-themselves. A feature that is a request field
-or value of a route that stays on refuses it while off as named below, with the same answer or, for a `passphrase` slot,
-with 400 `SlotKindNotSupported`.
-
-| Environment (`ENVIRONMENT`) | `assetList` | `bitcoinCancel` | `businessReceipts` | `chainReceipts` | `customFeeRate` | `dfxHistory` | `fiatBalances` | `fiatValues` | `hardwareWallets` | `lastPasskeyConfirmation` | `passwordWallet` | `portfolioHistory` | `sessionReloadSecret` | `ultra` | `walletManagement` |
-| --------------------------- | ----------- | --------------- | ------------------ | --------------- | --------------- | ------------ | -------------- | ------------ | ----------------- | ------------------------- | ---------------- | ------------------ | --------------------- | ------- | ------------------ |
-| `prd`                       | `true`      | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`                   | `false`          | `true`             | `false`               | `false` | `false`            |
-| `stg`                       | `true`      | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `false`                   | `false`          | `true`             | `false`               | `false` | `false`            |
-| `dev`                       | `true`      | `true`          | `true`             | `true`          | `true`          | `true`       | `true`         | `true`       | `true`            | `true`                    | `true`           | `true`             | `true`                | `true`  | `true`             |
-| `loc`                       | `true`      | `false`         | `false`            | `false`         | `false`         | `false`      | `false`        | `false`      | `false`           | `true`                    | `false`          | `true`             | `false`               | `false` | `false`            |
+else behaves as without the feature. `GET /v1/wallet/config` lists every feature with its switch under `features`.
+Which feature is on in which environment is stated only in `src/config/environments/<env>.ts` (CONTRIBUTING.md, "Feature
+configuration" and "Switch changes"); the tests of a feature set its switch themselves. A feature that is a request
+field or value of a route that stays on refuses it while off as named below, with the same answer or, for a
+`passphrase` slot, with 400 `SlotKindNotSupported`.
 
 - `assetList`: `GET /v1/wallet/assets` (section "Assets").
 - `bitcoinCancel`: `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel` (section "Cancel a payment"); while it
   is off, `cancellable` of every outgoing row is `false` and `POST submit` queues no replacement (403
   `WalletFeatureDisabled`). The sync service follows a replacement queued while it was on
   whatever the switch says (its status `replaced`), and the account keeps showing its `cancellation`.
+- `bitcoinSpeedUp`: `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/speed-up` and
+  `POST /v1/wallet/bitcoin/:blockchain/incoming/:txid/speed-up` (section "Speed up a transaction"). While it is off,
+  the outgoing and history rows of `POST account` carry none of its fields (`speedUp`, `replacementKind`,
+  `currentTxid`, `parentTxid`), `POST submit` queues no speed-up and no child (403 `WalletFeatureDisabled`), and
+  cancel, prepare, submit and the history answer as before the feature, with two exceptions that hold whatever the
+  switch says: `POST prepare` does not offer an unconfirmed output of an out-of-date version of a payment and
+  `POST submit` refuses a payment that spends one (410 `PrepareExpired`); and a cancellation prepared again ends the
+  one prepared before and not submitted, which no longer counts toward the cap of live prepares (section "Speed up a
+  transaction", [docs/payment-lifecycle.md](docs/payment-lifecycle.md)). The sync service follows a speed-up queued
+  while it was on whatever the switch says, and ends a replacement (also a cancellation) queued after a version of its
+  payment that is in a block `rejected` at once, instead of when the node refuses it.
 - `businessReceipts`: `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`, the PDF
   receipt of a history entry and the CoinTracking export (section "Business receipts"). Both also need `dfxHistory`.
 - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
@@ -240,8 +246,8 @@ with 400 `SlotKindNotSupported`.
   sync jobs (section "DFX history").
 - `fiatBalances`: `GET /v1/wallet/fiat` and the fiat balance job `dfx.fiat-balances` (section "Fiat balances"; it runs
   only while `dfxHistory` is on as well), and, with `dfxHistory` and `portfolioHistory`, the fiat balances as assets of
-  the portfolio with the fiat rate job `dfx.fiat-rates` (section "Portfolio"). Switching it on in `stg` or `prd` needs
-  the regulatory and contractual check of customer fiat balances first.
+  the portfolio with the fiat rate job `dfx.fiat-rates` (section "Portfolio"). Switching it on in Staging and Production
+  needs the regulatory and contractual check of customer fiat balances first.
   It also decides whether the merged history, its receipts, and its CoinTracking export contain the movements of the
   fiat balances (section "DFX history"; only while `dfxHistory` is on as well).
 - `fiatValues`: `GET /v1/wallet/prices/btc/value` (section "BTC value") and the field `fiat` of the answer of
@@ -255,9 +261,17 @@ with 400 `SlotKindNotSupported`.
   before the feature.
 - `lastPasskeyConfirmation`: `POST /v1/wallet/revoke/finish` refuses the last active passkey without `confirmLast`
   (the revocation notes of the passkey routes, measure M-05). It has no route of its own; while it is off, the last
-  passkey is revoked as any other. It is on in `loc` already, as Production will have it once M-05 is released, so a
-  local run and the app's full-stack E2E (DFXswiss/app, `e2e-stack/specs/passkey-wallet-block.spec.ts`) test the
-  refusal against this service; `stg` and `prd` stay off until the app that sends `confirmLast` is live.
+  passkey is revoked as any other. The app's full-stack E2E (DFXswiss/app,
+  `e2e-stack/specs/passkey-wallet-block.spec.ts`) tests the refusal against a local run of this service, so it needs
+  the switch on in `loc.ts`. Switching it on in Staging and Production waits for the app that sends `confirmLast`.
+- `liveUpdates`: `GET /v1/wallet/events`, the Server-Sent Events stream of the account's changes (section "Live
+  events"). While it is off, the route answers 403 `WalletFeatureDisabled` before the session check and the process
+  holds no `LISTEN` connection; the database triggers send their notifications whatever the switch says, and nobody
+  receives them.
+- `nextBlockFee`: `nextBlock` of `GET fees`, and, with `customFeeRate`, the custom bound up to 1000 sat/vB (section
+  "`GET fees`"). It switches no route: while it is off, `GET fees` has no `nextBlock` and `custom` and prepare keep
+  the bound of `customFeeRate`, exactly as before the feature. The sync service stores the mempool fee histogram
+  whatever the switch says.
 - `passwordWallet`: the wallet seed of a passkey without PRF under a personal password (section "Password wallet"):
   `GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password/begin` and `POST /v1/wallet/seed/password`, the
   field `seedProtection` of `POST /v1/wallet/register/finish` (while off, a request that carries it answers 403
@@ -280,6 +294,14 @@ with 400 `SlotKindNotSupported`.
   extended public key, private-key wallets, their key slots, and their removal.
   Wallets created while it was on stay in force on the server while it is off (section "Wallets", also for what a
   device without a copy of the list cannot do then).
+- `walletNames`: the name of a watch-only wallet (`address`, `xpub`), stored by this service instead of on the device
+  (section "Wallets"): `POST /v1/wallet/wallets/:id/name`, the field `name` of every `Wallet` of the list and of the
+  create answers, and the optional `name` of `POST /v1/wallet/wallets/addresses`, `POST /v1/wallet/wallets/xpub`, and
+  `POST /v1/wallet/wallets/descriptor`. Its route also needs `walletManagement`. While it is off, the route answers 403
+  `WalletFeatureDisabled` before the session check, a `Wallet` has no field `name`, and a `name` of a create request is
+  ignored, as every unknown field was before the feature. Names stored while it was on stay in the database.
+- `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency), stored by
+  this service instead of on the device (section "Wallet settings").
 
 ## Assets
 
@@ -331,9 +353,9 @@ family is switched on), and the test networks with their assets on `prd`, where 
 only. There is no route that adds, changes, or removes an entry. While the feature `assetList` is off (section
 "Features"), the route answers 403 `WalletFeatureDisabled`.
 
-The list today: BTC on `Bitcoin`, `BitcoinTestnet4`, and `BitcoinRegtest`, with send and receive. Stored for the
-families that are off, without send and receive until the service supports them: ETH on `Ethereum` (`evm`) and BTC on
-`Spark` (`spark`).
+The list today: BTC on `Bitcoin`, `BitcoinTestnet4`, and `BitcoinRegtest`, with send and receive. Stored
+without send and receive until the service supports them: ETH on `Ethereum` (family `evm`) and BTC on `Spark` (family
+`spark`).
 
 `GET /v1/wallet/chains` is unchanged: it answers the address chains (`bitcoin`, `ethereum`, `spark`) of
 `PUT /v1/wallet/addresses` from `src/wallet/data/chains.json`, a key space of its own; a test keeps every entry of it
@@ -864,7 +886,8 @@ service stops watching an address without descriptor that no account asked for w
 transaction, and within 180 days if it had (so a wallet that comes back within half a year finds its balance at once;
 one that comes back later sees its addresses as `syncing` for one pass). An address without
 descriptor with more than 5000
-transactions is not followed (it stays `syncing`); the addresses of registered descriptors always are. Everything of
+transactions is not followed (it stays `syncing`), nor is one whose history the Electrum server failed to answer in
+time; the addresses of registered descriptors always are. Everything of
 the answer, `outgoing` included, is read in one
 read-only snapshot of the database, so balances, outputs, history, and tip are of one moment. Response 200:
 
@@ -1091,30 +1114,71 @@ with `renderReceiptPdf`; see [docs/receipts.md](docs/receipts.md).
 
 ### `GET fees`
 
-Response 200: `{ blockchain, source, unit: "sat/vB", rates: { fast, normal, slow }, syncedAt, stale }`. Rates are
-integers taken from the node's estimates that the sync service stores (`btc_fee_estimate`) for the targets 1, 6, and
-144 blocks (the next target above, or the largest present), rounded up after subtracting 0.05 sat/vB
-(`ceil(rate - 0.05)`, no further rounding: 1.05 gives 1, 1.0501 gives 2), at least 1, and with
-`fast >= normal >= slow`. `source` is `sync`; `syncedAt` is when they were stored, and `stale` is true when that is
+Response 200: `{ blockchain, source, unit: "sat/vB", rates: { fast, normal, slow }, syncedAt, stale }` (with
+`custom` and `nextBlock` of the features below). Rates are
+multiples of 0.1 sat/vB taken from the node's estimates that the sync service stores (`btc_fee_estimate`) for the
+targets 1, 6, and 144 blocks (the next target above, or the largest present), rounded up to the next 0.1 after
+subtracting 0.005 sat/vB (no further rounding: 0.2 and 0.2049 give 0.2, 0.2051 gives 0.3, 1.326 gives 1.4), at least
+0.1 (the minimum relay fee rate of Bitcoin Core since 29.1), and with `fast >= normal >= slow`. `source` is `sync`; `syncedAt` is when they were stored, and `stale` is true when that is
 more than 2 minutes ago.
 
 When there is no estimate (regtest usually has none), `BitcoinTestnet4` and `BitcoinRegtest` use the fallback
 `{ fast: 3, normal: 2, slow: 1 }` with `source: "fallback"`, outside `prd` only. `Bitcoin` has no fallback in any
 environment and nothing has one on `prd`: those answer 503 `FeeEstimatesUnavailable`.
 
-While the feature `customFeeRate` is on (section "Features"), the answer adds `custom: { min, max }`, the integer
-bounds in sat/vB of a custom rate (`feeRateSatPerVb` of `POST prepare`), both included, from the same `rates` (the
-fallback rates included):
+While the feature `customFeeRate` is on (section "Features"), the answer adds `custom: { min, max }`, the bounds
+in sat/vB (multiples of 0.1) of a custom rate (`feeRateSatPerVb` of `POST prepare`), both included, from the same
+`rates` (the fallback rates included):
 
-- `min` is 1, the default minimum relay fee rate of a node: a payment below it is not relayed.
+- `min` is 0.1, the default minimum relay fee rate of Bitcoin Core since 29.1 (`-minrelaytxfee` of 100 sat/kvB), which
+  the DFX node uses: a payment below it is not relayed.
 - `max` is `min(1000, max(10, 5 × fast))`: five times the rate for the next block, so a payment can still outbid a
   rising network, at least 10, so a quiet network (`fast` of 1 or 2) still leaves room, and at most 1000, the bound of
   `feeRateSatPerVb`. A rate above it pays far more than the network asks for the next block, which is a typing error
   rather than a choice (100 instead of 10).
 
-For example `rates: { fast: 12, normal: 6, slow: 2 }` gives `custom: { min: 1, max: 60 }`, and `fast: 1` gives
+For example `rates: { fast: 12, normal: 6, slow: 2 }` gives `custom: { min: 0.1, max: 60 }`, and `fast: 1` gives
 `max: 10`. Prepare checks the same bounds against the stored estimates when it runs; with `stale: true` the bounds may
 differ from those prepare finds. While the feature is off there is no `custom`.
+
+While the feature `nextBlockFee` is on as well, `max` is 1000 whatever `fast` is: the bound of `feeRateSatPerVb`
+itself. The narrow bound follows `fast`, which lags a rising network (the node's estimate comes from blocks already
+mined), so it refused the rate a payment needs exactly when the mempool fills up, and it could lie below `nextBlock`.
+The guard against a typing error is the app's warning before the payment is confirmed; prepare still refuses a fee
+above the amount (422 `FeeExceedsAmount`).
+
+While the feature `nextBlockFee` is on (section "Features"), the answer adds `nextBlock`, the rate in sat/vB for a
+payment that should be in the next block (the fee option "Ultra" of the app; not the multisig accounts of section "DFX
+Ultra"). The sync service stores the mempool fee histogram of its Electrum server
+with the estimates (`mempool.get_fee_histogram`; `btc_fee_estimate.mempool_histogram`, its top 4,000,000 vB).
+electrs 0.12 answers one pair per power-of-two band of whole sat/vB, labelled with the band's highest whole rate.
+`nextBlock` is one above the label of the band at which the vsize from the top reaches 10,000 vB, so less than
+10,000 vB of the mempool pays as much or more; at least `fast`, at most 1000; `fast` when the mempool is smaller.
+Without a stored histogram (a server that refuses the method, or before the first fee run) there is no `nextBlock`.
+Outside `prd`, an answer with the fallback rates (`source: "fallback"`) still takes `nextBlock` from a stored
+histogram, without checking its age (`stale` is false there).
+
+How the depth was chosen, and what it does not promise (DFXswiss/wallet-api#167): on 5,081 mempool states of
+mempool.space between 2026-11-06 and 2026-12-14 (its statistics of one day, one week and one month), the rate this
+method gives with electrs' bands, without the floor at `fast`, was at least the lowest effective fee rate of the next
+block (coinbase left out) in 5,079 (99.96 %, 95 % interval 99.86 % to 99.995 %), and the 1,931 blocks those states
+precede had a miss in 2 (99.90 %, 99.63 % to 99.99 %). Both misses were states with less than 10,000 vB above
+1 sat/vB, answered 1 sat/vB, before a block with a lowest rate of 1.00 and 1.01 sat/vB some 20 minutes later. 25,000
+vB made 99.88 %, 50,000 vB 99.74 %, and the projected first block alone (1,000,000 vB) 86 %. The point estimate
+reaches 99.9 %, the lower end of its interval does not, and the period had no fee spike (the highest lowest rate of a
+block was 14.4 sat/vB). The price: `nextBlock` was 16 sat/vB in the median, eight times the median rate of the next
+block. No fee rate can promise the next block: the next block can be found before the payment has reached the miners'
+templates, 14 of the 5,340 blocks of the period were empty (0.26 %), and a miner may leave a payment out.
+`nextBlock` is the rate that makes the fee rate no reason to miss the next block.
+
+Limits of that backtest: electrs puts each transaction into a band by its own fee rate (`fees.base` of its mempool
+entry over its vsize), not by the rate of its package, while the backtest used mempool.space's effective (package)
+rates. A child that pays for a parent (CPFP) lifts the parent's effective rate but not its band in electrs, so the
+stored histogram may show less vsize at the top than the miners see, and `nextBlock` may come out lower than the
+backtest suggests; the backtest does not cover that difference. mempool.space's mempool is also not the mempool of
+DFX's node, whose policy and view of unconfirmed transactions can differ. The statistics of one day, one week and one
+month overlap in time; the scripts of the backtest are not kept, so whether overlapping states were counted once can
+no longer be verified, and the figures above may count some states twice.
 
 Errors: 404 `EsploraNotConfigured` (unknown `:blockchain`, or `BitcoinRegtest` on `prd`); 503
 `FeeEstimatesUnavailable`.
@@ -1128,11 +1192,22 @@ Request:
 - `changeAddress`: a P2WPKH address on the network.
 - `destination`: a P2PKH, P2SH, P2WPKH, P2WSH, or P2TR address on the network.
 - `amount`: integer sats as a decimal string, or `"max"`.
-- Exactly one of `feeRate` (`fast`, `normal`, `slow`) and `feeRateSatPerVb` (integer 1 to 1000). While the feature
+- Exactly one of `feeRate` (`fast`, `normal`, `slow`) and `feeRateSatPerVb` (sat/vB in steps of 0.1, 0.1 to 1000;
+  the fee is `ceil(rate × vsize)` sats, so it never pays less than the rate). While the feature
   `customFeeRate` is on, `feeRateSatPerVb` must also lie within `custom` of `GET fees`, which prepare computes from
   the stored estimates as `feeRate` does (see the errors below).
 - `rbf` (default `true`): BIP-125 sequence `0xfffffffd`; `false` uses `0xffffffff`.
-- `includeUnconfirmed` (default `false`): also spend unconfirmed UTXOs.
+- `includeUnconfirmed` (default `false`): also spend unconfirmed UTXOs. Confirmed UTXOs come first in the selection, so
+  unconfirmed ones are spent only when the confirmed ones do not pay. When the payment spends one, the fee also pays
+  what its unconfirmed ancestors (the stored transactions without a block reached through the inputs) lack for the fee
+  rate, so the payment and those ancestors together pay it (child pays for parent): ancestors that miners take without
+  the payment (repeatedly the one whose not yet taken ancestor set has the highest rate, while that rate meets the
+  target) are left out, the rest pays `ceil(rate × vsize) − fee`, an unknown ancestor fee counts as 0. An unconfirmed
+  output whose ancestry reaches a transaction with unconfirmed parents the sync service never stored (Electrum's height
+  -1, stored as `btc_transaction.unconfirmed_parents`; NULL counts as unknown) is not spent until it confirms. The answer
+  then carries `packageFee` (`fee`, the sats of `fee` added for them; `ancestorCount`; `ancestorVsize`, the vB they
+  pay for), and `fee` is `feeRate × vsize + changeAddedToFee + packageFee.fee`. More than 25 transactions or 101 kvB in
+  the ancestor set (Bitcoin Core's default policy) answers 422 `TooManyUnconfirmedAncestors`.
 - `allowOwnDestination` (default `false`): allow a destination that is one of `addresses` or `changeAddress`.
 - `bip32Derivation` (default `false`): for a hardware wallet, add the BIP-32 derivation of every input and of the change
   output to the PSBT (section "Hardware wallets"). Feature `hardwareWallets`: while it is off, `true` answers 403
@@ -1199,7 +1274,7 @@ once: an unclaimed address of its own descriptor is visible without a pass, whil
 So anyone who knows a wallet's public descriptor can register it and learn which of its addresses an account has spent
 from through this service. A valid signature in a submit also does not always come from the submitting account:
 everything in a prepared transaction is fixed by the caller's choices (version 2 and lock time 0, and the caller picks
-the addresses, the change address, the amount, an integer fee rate, and RBF) except the position of the change
+the addresses, the change address, the amount, a fee rate in 0.1 sat/vB steps, and RBF) except the position of the change
 output, which is random (one of two). So another account can reach the txid of a transaction the key holder signed
 outside this service (the same seed in another wallet) after a few prepares (about two on average), while that
 transaction is publicly visible and its inputs still count as unspent here, and then submit the holder's signed
@@ -1305,8 +1380,8 @@ Errors:
 - 400 `AmountInvalid`: `amount` is neither `"max"` nor an integer from 1 to 21 million BTC in sats without leading
   zeros (for example `"0"`, `"01"`, `"1.5"`).
 - 400 `FeeRateChoiceInvalid`: none or both of `feeRate` and `feeRateSatPerVb`, a `feeRate` other than `fast`,
-  `normal`, `slow` (for example `"instant"`), or a `feeRateSatPerVb` that is not an integer from 1 to 1000 (for
-  example `0`, `1001`, `1.5`).
+  `normal`, `slow` (for example `"instant"`), or a `feeRateSatPerVb` that is not a multiple of 0.1 from 0.1 to 1000
+  (for example `0`, `0.05`, `0.15`, `1001`).
 - 400 `AddressesOfSeveralWallets`: `addresses` belong to more than one wallet of the account (the passkey wallet and
   an imported seed, or two imported seeds; an address derived from a descriptor of an imported seed of this account
   belongs to that import, a fixed address of a private-key wallet of the account to that wallet, any other to the
@@ -1321,8 +1396,10 @@ Errors:
 - 409 `TooManyAddresses`: as for `account` (prepare asks the sync service to watch its addresses as well).
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`, `PsbtTooLarge` (the
-  UTXOs that can be used within the bound on previous transactions cannot pay the amount).
-- 422 `FeeRateOutOfRange` (feature `customFeeRate` on): `feeRateSatPerVb` is an integer from 1 to 1000 but outside
+  UTXOs that can be used within the bound on previous transactions cannot pay the amount),
+  `TooManyUnconfirmedAncestors` (`includeUnconfirmed`: the payment would exceed the mempool's ancestor limits;
+  `retryable: true`, a confirmation lifts it).
+- 422 `FeeRateOutOfRange` (feature `customFeeRate` on): `feeRateSatPerVb` is a multiple of 0.1 from 0.1 to 1000 but outside
   the bounds of section "`GET fees`" that the stored estimates give now. The answer carries `min` and `max`, the
   bounds in sat/vB, besides `userMessage` and `retryable: false` (the same rate fails again; another rate may pass).
   Checked after the 400 checks of the request and the cap of live prepares, before the chain tip and the addresses;
@@ -1415,7 +1492,8 @@ Errors:
   `PaymentNotFound`, 409 `PaymentConfirmed`, `PaymentNotBroadcast`, `PaymentNotCancellable`, `CancelPending`,
   `PaymentHasDescendants`. Nothing is queued.
 - 410 `PrepareExpired`: the prepared payment expired before it was submitted, was cancelled, or a later prepare of its
-  addresses replaced it (section `POST prepare`).
+  addresses replaced it (section `POST prepare`), or an input of it is an unconfirmed output of a payment that a newer
+  version of it (a speed-up or cancellation) replaces or is replacing ("Speed up a transaction"). Nothing is queued.
 - 413 `PayloadTooLarge`: JSON request body larger than 1 MB.
 - 422 `TransactionMismatch`: the transaction's txid differs from the prepared one.
 - 422 `SignatureInvalid`: a signature is not a valid BIP-143 signature of the input's public key over the prepared
@@ -1465,12 +1543,16 @@ that the replacement pays only back to the wallet, shows the fee and the refund,
   and the node (Bitcoin Core 31 on dfxnode) takes a replacement of any unconfirmed transaction (full RBF, the default
   since Bitcoin Core 28). A payment prepared with `rbf: false` is cancelled the same way. The replacement signals BIP 125
   too, so it could be replaced again.
-- **Fee.** The highest of: the current `fast` rate for the replacement's size; the payment's fee plus 1 sat/vB
-  (`INCREMENTAL_RELAY_SAT_PER_VB`, the incremental relay fee of the Bitcoin Core versions before 29; version 31 asks for
-  0.1 sat/vB) for the replacement's size; and one sat above the payment's fee rate (from the vsize of its signed
+- **Fee.** The highest of: the current `fast` rate for the replacement's size; the payment's fee plus 0.1 sat/vB
+  (`INCREMENTAL_RELAY_SAT_PER_VB`, the incremental relay fee of Bitcoin Core since 29.1, which version 31 on dfxnode
+  uses) for the replacement's size, rounded up to whole sats; and one sat above the payment's fee rate (from the vsize of its signed
   transaction) for the replacement's size. The size is the upper bound of one P2WPKH output and the payment's P2WPKH
   inputs, so the real fee rate is at least the reported one. 422 `CancelNotAffordable` when the refund would be below
   294 sat.
+- **The payment it replaces.** The answer carries `originalTransaction`, the signed transaction of the payment as it
+  was submitted (hex). Its txid is `replacesTxid` and the PSBT spends every one of its inputs with the previous
+  transaction of each, so the device proves the payment's fee (its inputs minus its outputs) and its size from it
+  instead of trusting `originalFee`, and bounds the replacement's fee by what the replacement rules ask of that fee.
 - **Address.** The change address of the payment, or the address of its first input when it had no change: both are
   provably the wallet's (the wallet chose the one and signed for the other) for every kind of wallet, also for a
   private-key wallet with one address. No new address is derived for it.
@@ -1502,20 +1584,158 @@ prepare` of the wallet's addresses, which replaces an unsubmitted replacement li
 The route uses the prepare budget (429 `PrepareRateLimited`) and the cap of live prepares, and runs under the locks of
 prepare and submit. Errors (in the catalog): 400 `AddressesOfSeveralWallets` (a wallet of the account was added
 for one of the payment's input addresses after the payment), 404 `EsploraNotConfigured`, 404 `PaymentNotFound` (no payment of the
-account with this txid on this blockchain), 409 `PaymentConfirmed`, `PaymentNotBroadcast` (still `queued`; retryable),
-`PaymentNotCancellable` (rejected, failed, replaced, or a replacement itself), `CancelPending`, `PaymentHasDescendants`,
+account with this txid on this blockchain), 409 `PaymentSpedUp` (with `replacedBy`: after a speed-up, the txid of the
+live version to cancel instead; "Speed up a transaction", "Cancel after a speed-up"), `PaymentConfirmed`,
+`PaymentNotBroadcast` (still `queued`; retryable), `PaymentNotCancellable` (rejected, failed, replaced, or a
+cancellation itself), `CancelPending`, `PaymentHasDescendants`,
 `PaymentUnresolved`, 422 `CancelNotAffordable`, 503 `ChainSyncStale`, `FeeEstimatesStale`, `FeeEstimatesUnavailable`
 (the stored estimates hold none; outside `prd` the fallback rates of regtest and testnet4 apply), `SpendLockBusy` (with
 `Retry-After: 5`). `test/sync/regtest/bitcoin-cancel.regtest-spec.ts` proves it against Bitcoin Core and electrs:
 the replacement evicts the payment from the mempool and is mined instead of it, and when the payment is mined first,
 the replacement is refused and the account shows `confirmedFirst`.
 
+### Speed up a transaction
+
+Feature `bitcoinSpeedUp` (section "Features"). Two routes prepare a transaction that gets an unconfirmed transaction
+of the account into a block sooner; both are prepares like `POST prepare`: the device checks and signs the answer and
+passes it to `POST submit` with its `prepareId`, the broadcaster of the sync service sends it. Both run under the locks
+of prepare and submit, use the prepare budget (429 `PrepareRateLimited`) and the cap of live prepares, and read only
+the database. The mechanism is the one of "Cancel a payment": the replacement is a prepared payment and an outbox row
+with `replacesTxid` (the payment), here with `replacementKind: speedUp`.
+
+`POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/speed-up` (replace-by-fee), `:txid` an unconfirmed payment of the
+account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, addresses?, bip32Derivation? }`:
+
+- **What is built.** The replacement of the payment's live version (the payment, or its newest speed-up that is
+  queued or broadcast; a version in a block always decides, see "Outcome") spends every input of that version, pays
+  the same amount to the same destination,
+  and keeps the change address. Recipient and amount never change. The higher fee comes from the change first; when
+  the change does not cover it, further confirmed coins of `addresses` (P2WPKH addresses of the wallet that sent the
+  payment) are added, largest first. No unconfirmed coin is added: a replacement may not add an unconfirmed input
+  (BIP 125 rule 2). A remainder below 294 sat goes to the fee. A payment without change and without a further coin is
+  refused (422 `SpeedUpSendsEverything`): the amount is never reduced. When a payment that sent everything (no change)
+  gets a further coin, the new change goes to the address of the payment's first input, which is the wallet's.
+  Change and coins that cannot pay the fee answer 422 `InsufficientFunds`. The PSBT carries the previous transaction
+  of every input, so the added coins are bounded as `POST prepare` bounds a payment (600,000 bytes of previous
+  transactions, `MAX_PREVIOUS_TRANSACTIONS_BYTES`, less what the live version's inputs carry): a coin whose previous
+  transaction does not fit the rest is skipped, and when the coins that fit do not pay the fee the answer is 422
+  `PsbtTooLarge` instead of `InsufficientFunds`.
+- **Fee.** `feeRateSatPerVb` within the bounds of a custom fee rate (`custom` of `GET fees`, from the stored estimates,
+  whatever `customFeeRate` says; 422 `FeeRateOutOfRange` with `min` and `max`), and at least the live version's rate
+  (its fee over the vsize of its signed transaction, rounded up to 0.1) plus 0.1 sat/vB (422 `FeeRateTooLow` with
+  `min`). The fee is the higher of the rate for the replacement's size and the live version's fee plus 0.1 sat/vB for
+  the replacement's size (BIP 125 rules 3 and 4), plus what unconfirmed ancestors of its inputs lack for the rate
+  (`packageFee`, as on `POST prepare`).
+- **Which payments.** A payment of a single-key wallet of the account in the status `broadcast` that signals BIP 125
+  (409 `PaymentNotReplaceable` for one prepared with `rbf: false`), none of whose versions is queued (409
+  `PaymentNotBroadcast`, retryable) or in a block (409 `PaymentAlreadyConfirmed`), without a cancellation that is
+  pending (409 `CancelPending`) or in a block (409 `PaymentCancelled`), and whose live version's outputs no other
+  payment spends (409 `PaymentSpentOnward`). A payment of the account that is prepared and not submitted yet and
+  spends an output of any version of the payment (its change, prepared with `includeUnconfirmed`) counts as such a
+  payment: the speed-up would take its input away, so it is refused until that payment is submitted, released or
+  expired; `POST submit` of the speed-up checks it again. A replacement itself, or a rejected or failed payment,
+  answers 409 `SpeedUpNotPossible`.
+- **Payments on the outputs of a replaced version.** A transaction is out of date once a newer version of its payment
+  (a speed-up or cancellation, or a newer speed-up) is queued, broadcast or confirmed, once any other version of its
+  payment is confirmed (also an older one), or once it is `replaced`; its outputs vanish with it. `POST prepare` does not offer an unconfirmed output of such a transaction, and `POST submit`
+  never queues a payment that spends one (410 `PrepareExpired`, nothing was sent: start a new payment). The outputs of
+  the live version and every output in a block stay spendable. This holds whether `bitcoinSpeedUp` and `bitcoinCancel`
+  are on or off.
+- **One step at a time.** A new speed-up or cancellation ends every replacement of the payment that was prepared and
+  not submitted (its submit answers 410 `PrepareExpired`). What the ended one held is free for the new one at once:
+  a coin it added can be added again, and it no longer counts toward the cap of live prepares, so the speed-up can be
+  prepared again at another rate. A queued payment of the account refuses the next one
+  (409 `PaymentUnresolved`); `POST submit` checks the same again under the locks, with the payment's prepared row
+  locked. After a speed-up the payment can be cancelled and sped up again; after a cancellation a speed-up is refused.
+- **Cancel after a speed-up.** `POST outgoing/:txid/cancel` is called with the txid of the live version (`currentTxid`
+  of the outgoing row; the payment's own txid while it has no speed-up). The cancellation spends every input of that
+  version and is priced against its fee; its answer names that version: `replacesTxid` is the requested txid (the
+  live version) and `originalFee` its fee, so the device proves what it replaces from that version. The cancellation is
+  recorded against the payment as before (the prepared row and the outbox row have `replacesTxid` = the payment; the
+  payment's outgoing row shows the `cancellation`; history, receipts and views count one payment). A request with the
+  txid of an out-of-date version (the payment while a speed-up is live, or an older speed-up) answers 409
+  `PaymentSpedUp` with `replacedBy`, the txid of the live version, never an answer for another txid; `cancellable` of
+  the payment's row stays `true`. Whatever the switch says: a speed-up queued while it was on is cancelled the same way.
+- **Outcome.** A version of the payment in a block decides, whichever version is newer: a miner may take the payment
+  itself or an older speed-up while a newer speed-up is out. The sync service sets every older version of a payment to
+  `replaced` once a newer version is in a block, ends every newer version than the one in a block `rejected` at once
+  (`last_error` `superseded: an older version of the payment is in a block`; it can never be in a block, and the
+  node would refuse it), and sends no version again while a newer one is in the mempool or a block. A speed-up the node
+  refuses ends `rejected` as well; the version before it stays out and followed. Until the sync service has ended a
+  newer version, wallet-api reads the same: the live version (`currentTxid` of the outgoing row, and what the route
+  replaces) is the version in a block, the route and the row answer `PaymentAlreadyConfirmed` (also while the payment
+  is `replaced` by its older speed-up), and the outputs of every other version are out of date (`POST prepare` does
+  not offer them, `POST submit` does not queue a payment on them). History, balance, portfolio, receipts and the
+  CoinTracking export read the chain tables, so the payment counts once, with the fee of the version in the block. A
+  submit of a payment that was replaced by its speed-up answers 409 `PaymentSpedUp` with `replacedBy`. A new speed-up
+  or cancellation submitted once a version is in a block is refused (409 `PaymentAlreadyConfirmed`, `PaymentConfirmed`);
+  the submit of one that was queued and lost against an older version in a block answers 422 `BroadcastRejected`, as
+  when the node refuses it.
+
+`POST /v1/wallet/bitcoin/:blockchain/incoming/:txid/speed-up` (child pays for parent), `:txid` an unconfirmed
+transaction that pays the wallet, body `{ addresses, feeRateSatPerVb, bip32Derivation? }`. A transfer between own
+addresses (history `direction: self`) that was not sent through this service (for example by another app of the same
+seed) counts as such a transaction, as long as its output is an unspent unconfirmed output of this wallet; one this
+service sent is sped up on the outgoing route (409 `ParentIsOutgoingPayment` here). The child spends every
+unspent output of the parent at `addresses` (checked like the addresses of `POST prepare`) that no payment spends or
+reserves, to the address of the first of them. The PSBT carries the parent once per input, so the child spends at most
+as many of them as copies of the parent fit 600,000 bytes (`MAX_PREVIOUS_TRANSACTIONS_BYTES`, the bound of
+`POST prepare`) and at most 200, the largest first (a standard parent has at most 100,000 bytes without witness, so
+at least six); a parent larger than the bound answers 422 `PsbtTooLarge`. Its fee is the rate for its own size plus what the parent and its
+unconfirmed ancestors lack for the rate (`packageFee`), so child, parent and ancestors together pay the chosen rate.
+A new child of the same parent ends the account's child that was prepared before and not submitted (its submit
+answers 410 `PrepareExpired`), so a child can be prepared again at another rate; for the history such a child reserves
+nothing of its parent. 404 `ParentNotFound` when no stored transaction with this txid pays one of `addresses` (or is a
+payment of the account): a transaction of another account answers exactly as an unknown txid, whatever its state;
+409 `ParentConfirmed`, `ParentReplaced` (it left the mempool), `ParentIsOutgoingPayment` (a payment
+of the account: use the outgoing route), `OutputNotSpendable` (no output at `addresses`), `OutputAlreadySpent`; 422
+`OutputBelowCost` (less than 294 sat would remain), `TooManyUnconfirmedAncestors` (the limits of `POST prepare`),
+`AncestryUnknown` (an unconfirmed ancestor is not stored yet; retryable), `ParentFeeSufficient` (the package already
+pays the rate).
+
+Both answer 201 with `prepareId`, `expiresAt`, `blockchain`, `kind` (`speedUp` or `childPaysForParent`), `psbt`,
+`txid`, `destination`, `amount`, `currentFee` and `currentFeeRate` (what is paid now), `fee` and `feeRate` (the new
+transaction; for a child the rate of the whole package), `additionalFee`, `remaining` (what stays in the wallet),
+`vsize`, `totalInput`, `inputs`, `outputs`, `feeRateLimits`, `originalTransactionHex` (the signed transaction that is
+replaced, or the parent, so the device can check recipient, amount and the current fee itself), `packageFee` when
+ancestors are paid for (always for a child), and `fiat` as on `POST prepare` (only while `fiatValues` is on). The
+outgoing route adds `replacesTxid`, `currentTxid`, `versionTransactionsHex`, `change`, `changeAddress`,
+`changeAddedToFee` and `addedInputs`; the incoming route adds `parentTxid`. `versionTransactionsHex` (array of hex
+strings) holds the signed transactions of every version of the payment, in order, from the payment itself (txid
+`replacesTxid`) to the version that is replaced (txid `currentTxid`), both included, so the device can prove that the
+version it replaces belongs to the payment the customer named: one element for a first speed-up, and the last element
+always equals `originalTransactionHex`. The versions are the payment and its speed-ups of this account that are queued,
+broadcast, confirmed or `replaced` (never one the node refused or that failed, never a cancellation), read from the
+outbox of this service. At most 25 (`MAX_PAYMENT_VERSIONS`); a payment with more versions, or whose versions cannot be
+read as such a chain (a stored transaction whose txid is not its own, a last version that is not `currentTxid`),
+answers 409 `SpeedUpNotPossible` instead of a gap. Each version has at most 200 inputs (a speed-up adds coins only up
+to that), so a signed version has at most about 30,000 bytes and the array at most about 1.5 MB of hex: an answer,
+bounded by these limits, not a request body. Common errors of both: 400 `FeeRateChoiceInvalid`, `AddressInvalid`,
+`AddressesOfSeveralWallets`; 403 `WalletFeatureDisabled` (`bip32Derivation` while `hardwareWallets` is off); 409
+`AccountSyncPending`, `TooManyAddresses`, `PaymentUnresolved`; 422 `DerivationUnknown`; 503
+`ChainSyncStale`, `FeeEstimatesStale`, `FeeEstimatesUnavailable`, `SpendLockBusy` (with `Retry-After: 5`).
+
+While the feature is on, every outgoing row of `POST account` adds `speedUp: { possible, reason? }` (`reason` the code
+the route would answer), `replacementKind` (`cancel`, `speedUp` or null), `currentTxid` (the live version) and
+`parentTxid` (the parent a child pays for, else null), and every history row adds `speedUp` and `replacementKind`.
+`possible` covers what is known without a fee rate; the route may still refuse for the rate or the funds. Both read
+what the route reads: a payment with more than 25 versions (`MAX_PAYMENT_VERSIONS`, counted as for
+`versionTransactionsHex`) makes the outgoing row `SpeedUpNotPossible`, a prepared payment on an output of the payment
+makes it `PaymentSpentOnward`, and an
+incoming row whose unconfirmed outputs are all spent or reserved by a live prepared payment says `OutputAlreadySpent`.
+A history row of a transaction the account sent answers what its outgoing row answers, confirmed or not (a confirmed
+replacement: `SpeedUpNotPossible`); a confirmed incoming or `self` row without an outgoing row says `ParentConfirmed`.
+One exception: a confirmed outgoing history row without an outgoing row says `PaymentAlreadyConfirmed`, where the
+route answers 404 `PaymentNotFound`, because the answer cannot tell a payment older than the recent outgoing rows from
+one not sent through this service.
+`test/sync/regtest/bitcoin-speed-up.regtest-spec.ts` proves both routes against Bitcoin Core and electrs.
+
 ## DFX Ultra
 
 A watch-only 2-of-3 multisig account: two hardware devices of the customer and the DFX co-signer
 ([docs/ultra-multisig.md](docs/ultra-multisig.md)). Only public keys reach this service; it never signs. The routes
 `POST /v1/wallet/ultra/:blockchain/...` need a wallet session, the `bitcoin` family and the feature `ultra` switched on
-(`walletFeatures.ultra` in `src/config/environments/`: on in `dev`, off in `stg`, `prd` and `loc`). While the
+(`walletFeatures.ultra` in `src/config/environments/<env>.ts`, which alone says where it is on). While the
 family is off they answer 403 `WalletFamilyDisabled`, while the feature is off 403 `WalletFeatureDisabled`, both before
 the session check and the body. Each one answers from the database only.
 
@@ -1530,7 +1750,7 @@ the session check and the body. Each one answers from the database only.
   Bitcoin routes: the wallet account's oldest `queued` payment of this blockchain (of any of its wallets), or null.
   404 `DescriptorNotRegistered`.
 - `prepare` `{ id, destination, amount | sendAll: true, feeRate? }`: `amount` is integer sats as a string; `feeRate` is
-  `fast`, `normal` (the default), `slow`, or integer sat/vB. It spends confirmed outputs only. Answer 201 with these
+  `fast`, `normal` (the default), `slow`, or sat/vB in steps of 0.1 from 0.1 to 1000. It spends confirmed outputs only. Answer 201 with these
   fields:
   - `preparedId`, `txid`, `expiresAt`;
   - `psbt`: every input with `witnessUtxo`, `nonWitnessUtxo`, `witnessScript`, and the BIP-32 derivations of all three
@@ -1660,8 +1880,7 @@ docs/sync-service.md; on `prd` only `Bitcoin`): the balance of a wallet on anoth
 it is not part of the portfolio and the answer has no asset for it.
 
 The fiat balances of the linked DFX account (section "Fiat balances") are part of the portfolio while the features
-`fiatBalances` and `dfxHistory` are on (with `portfolioHistory`; the first two are on in `dev`, off in `stg`, `prd`,
-and `loc`): the assets `fiat:EUR` and `fiat:CHF` with the source `fiat`, a balance in cents (`decimals` 2), and no `testValue`. The
+`fiatBalances` and `dfxHistory` are on (with `portfolioHistory`; `src/config/environments/<env>.ts`): the assets `fiat:EUR` and `fiat:CHF` with the source `fiat`, a balance in cents (`decimals` 2), and no `testValue`. The
 account's `active` DFX link is then one of its wallets: linking adds it (the answer is `syncing` until the sync service
 has computed it), an unlink or a refused credential removes it with its assets, and an account with a link and no chain
 wallet has a portfolio of its fiat balances. The value of a fiat balance is `available + reserved` of `GET
@@ -1810,7 +2029,8 @@ session, the budget, `currency`, `period`, then the stored price. Errors:
 ## Spark addresses
 
 `PUT /v1/wallet/addresses` with chain `spark` stores only a Spark address that the device can have derived. The rules
-are those of `decodeSparkAddress` in DFXswiss/packages. Spark runs on mainnet in every environment, so:
+are those of `decodeSparkAddress` in DFXswiss/packages. Spark runs on mainnet in every environment (a known deviation
+from the rule of CONTRIBUTING.md, "External providers: mocks on Develop and Staging"), so:
 
 - The address is bech32m with the prefix `spark1`, in lower case only, and exactly 68 characters long.
 - The payload is exactly the protobuf field 1 (`identity_public_key`) with a 33-byte compressed secp256k1 key (prefix
@@ -1915,17 +2135,9 @@ Buy and sell stay with the passkey wallet.
 ## Fiat balances
 
 The EUR and CHF balances of the DFX account a wallet linked, behind the feature switch `fiatBalances` of
-`walletFeatures` (`src/config/environments/<env>.ts`; `GET /v1/wallet/config` answers it under `features`):
-
-| Environment (`ENVIRONMENT`) | `fiatBalances` |
-| --------------------------- | -------------- |
-| `prd`                       | `false`        |
-| `stg`                       | `false`        |
-| `dev`                       | `true`         |
-| `loc`                       | `false`        |
-
-`loc` follows Production (section "Features"); the tests of the feature switch it on themselves. Switching it on in
-`stg` or `prd` needs the regulatory and contractual check of customer fiat balances first.
+`walletFeatures` (`src/config/environments/<env>.ts`, which alone says where it is on; `GET /v1/wallet/config` answers
+it under `features`). The tests of the feature set the switch themselves. Switching it on in Staging and Production
+needs the regulatory and contractual check of customer fiat balances first.
 
 While it is off, `GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` before the session check (as every
 switched-off feature), the sync service has no fiat balance job (`dfx.fiat-balances`) and logs nothing about it, and
@@ -2025,11 +2237,14 @@ addresses, and extended public keys; several wallets per account). The kinds:
 The rule of the imported seeds applies to private keys as well (CONTRIBUTING.md, section "Seeds: device-encrypted
 ciphertext only"): this service never receives a private key, a seed, or the personal password in
 plaintext, and nothing in it can open a ciphertext. Every route below refuses a request that carries one after the
-feature and session checks, before validation and the route (see "Errors"). Watch-only wallets store no label: names exist only inside the device's
-ciphertexts, as the imported seeds decided; a client keeps the name of a watch-only wallet on the device.
+feature and session checks, before validation and the route (see "Errors"). The name of a `seed` or a `private-key`
+wallet exists only inside the device's ciphertext, as the imported seeds decided. The name of a watch-only wallet
+(`address`, `xpub`) is stored here, in `account_wallet.name` (feature `walletNames`): the device keeps no wallet data
+(owner decision of 2026-12-12), so a client shows the `name` of the list and changes it with
+`POST /v1/wallet/wallets/:id/name`.
 
-The routes belong to the feature `walletManagement` (section "Features": `true` in `dev`, `false` in `stg`, `prd`,
-and `loc`). While it is off, every route below answers 403 `WalletFeatureDisabled` before the session check and
+The routes belong to the feature `walletManagement` (section "Features"; its switch is in
+`src/config/environments/<env>.ts`). While it is off, every route below answers 403 `WalletFeatureDisabled` before the session check and
 any other work, so no wallet is created or deleted and no key slot changes through these routes. The wallets an
 account created while it was on stay what they are: `POST account`, `POST balance-history`, and the receipts still
 answer for their ids (for an `xpub` wallet `POST account` and `POST balance-history` still top up its derived
@@ -2074,28 +2289,35 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
   - `addresses` are the fixed addresses of `private-key`, `address`, and `xpub` wallets; `chain` (0 receive, 1 change)
     and `index` are set for an `xpub` wallet, null otherwise.
   - `secret` is `{ payload, slots }` of a `seed` or `private-key` wallet (the format of "Imported seeds"), else null.
-- `POST /v1/wallet/wallets/addresses`: `{ blockchain, addresses: string[1..50] }`, P2PKH, P2SH, P2WPKH, P2WSH, or P2TR of
-  the blockchain; duplicates (also bech32 in other case) are merged. 201 with the `Wallet`. The addresses are requested
-  from the sync service for the account like given addresses of `POST account` (they count toward its 1000 requested
-  addresses).
-- `POST /v1/wallet/wallets/xpub`: `{ blockchain, extendedKey, scriptType? }`. `extendedKey` is an account key (depth 3):
-  `xpub`, `ypub`, `zpub` on `Bitcoin`, `tpub`, `upub`, `vpub` on the test networks, with or without its origin
-  `[fingerprint/purpose'/coin'/account']`. The script type comes from the purpose of the origin (44 `pkh`, 49 `sh-wpkh`,
-  84 `wpkh`, 86 `tr`), else from the version (`ypub`/`upub` `sh-wpkh`, `zpub`/`vpub` `wpkh`), else from `scriptType`,
-  else it is `pkh` (BIP-44); every source given must agree. Without origin the descriptor gets the fingerprint
-  `00000000` and the account number of the key, whose child number must then be hardened. 201 with the `Wallet` and at
-  least its first 20 addresses of each chain, more when the account already sees a used address of the key in another
-  wallet (20 unused after it); an address another wallet of the account holds stays with that wallet and is added to the
-  `xpub` wallet by the next top-up after that wallet is deleted. When the key is an `xpub` wallet of this account on
-  that blockchain with the same account descriptor already, the answer is 200 with that `Wallet` and no wallet is added
-  (also when the account is at its limit of wallets), so a device can register its account again and check its
-  addresses on the device. The answer is read like the wallet list, so the account's `xpub` wallets are topped up to
-  their gap limit first, as on every list. The key with another descriptor (another origin or script type), and a key of the passkey
-  wallet or an imported seed of the account, still answer 409 `DescriptorRegisteredInAccount` without data. Only the
-  wallets of the calling account are read: another account's `xpub` wallet of the same key is neither found nor told,
-  and the key is added for the caller as a wallet of its own.
-- `POST /v1/wallet/wallets/descriptor`: `{ blockchain, descriptor }`, an output descriptor of one account, stored as an
-  `xpub` wallet. Accepted are `wpkh(KEY)`, `tr(KEY)`, `sh(wpkh(KEY))`, and `pkh(KEY)` (at most 300 characters), where
+  - `name` (only while the feature `walletNames` is on, else the field is absent): the name of an `address` or `xpub`
+    wallet, a string of 1 to 64 characters, or null for none; always null for `passkey`, `seed`, and `private-key`.
+    The create answers and `POST :id/name` answer the same `Wallet`.
+- `POST /v1/wallet/wallets/addresses`: `{ blockchain, addresses: string[1..50], name? }`, P2PKH, P2SH, P2WPKH, P2WSH,
+  or P2TR of the blockchain; duplicates (also bech32 in other case) are merged. 201 with the `Wallet`. The addresses
+  are requested from the sync service for the account like given addresses of `POST account` (they count toward its
+  1000 requested addresses). `name` (feature `walletNames`): the name of the new wallet, checked as for
+  `POST :id/name` (400 `WalletNameInvalid`, also for a value that is no string); absent or null for none. While the
+  feature is off it is ignored.
+- `POST /v1/wallet/wallets/xpub`: `{ blockchain, extendedKey, scriptType?, name? }`; `name` as for an address wallet,
+  stored only with a new wallet (the existing wallet of the 200 answer keeps its name). `extendedKey` is an account key
+  (depth 3): `xpub`, `ypub`, `zpub` on `Bitcoin`, `tpub`, `upub`, `vpub` on the test networks, with or without its
+  origin `[fingerprint/purpose'/coin'/account']`. The script type comes from the purpose of the origin (44 `pkh`,
+  49 `sh-wpkh`, 84 `wpkh`, 86 `tr`), else from the version (`ypub`/`upub` `sh-wpkh`, `zpub`/`vpub` `wpkh`), else from
+  `scriptType`, else it is `pkh` (BIP-44); every source given must agree. Without origin the descriptor gets the
+  fingerprint `00000000` and the account number of the key, whose child number must then be hardened. 201 with the
+  `Wallet` and at least its first 20 addresses of each chain, more when the account already sees a used address of the
+  key in another wallet (20 unused after it); an address another wallet of the account holds stays with that wallet and
+  is added to the `xpub` wallet by the next top-up after that wallet is deleted. When the key is an `xpub` wallet of
+  this account on that blockchain with the same account descriptor already, the answer is 200 with that `Wallet` and no
+  wallet is added (also when the account is at its limit of wallets), so a device can register its account again and
+  check its addresses on the device. The answer is read like the wallet list, so the account's `xpub` wallets are
+  topped up to their gap limit first, as on every list. The key with another descriptor (another origin or script
+  type), and a key of the passkey wallet or an imported seed of the account, still answer 409
+  `DescriptorRegisteredInAccount` without data. Only the wallets of the calling account are read: another account's
+  `xpub` wallet of the same key is neither found nor told, and the key is added for the caller as a wallet of its own.
+- `POST /v1/wallet/wallets/descriptor`: `{ blockchain, descriptor, name? }`, an output descriptor of one account,
+  stored as an `xpub` wallet; `name` as for `POST /v1/wallet/wallets/xpub` (stored only with a new wallet). Accepted
+  are `wpkh(KEY)`, `tr(KEY)`, `sh(wpkh(KEY))`, and `pkh(KEY)` (at most 300 characters), where
   `KEY` is `[fingerprint/path]xpub.../<0;1>/*`, `.../0/*`, or `.../1/*`: either form watches receive and change (it is
   stored as `<0;1>`). The origin is optional and may name any path (also another purpose, a deeper path, or unhardened
   steps); the key is an `xpub` on `Bitcoin` and a `tpub` on the test networks (no SLIP-132 version inside a
@@ -2141,6 +2363,13 @@ scriptType, descriptor, state, txCount, balance: { confirmed, unconfirmed, total
   `passwordWallet` is on (else 400 `SlotKindNotSupported`), so a user whose passkey has no PRF keeps a private key under
   the personal password as well. A password change (section "Password wallet") names every secret of the account with
   a `passphrase` slot, the private-key wallets included.
+- `POST /v1/wallet/wallets/:id/name` (feature `walletNames` as well; 403 `WalletFeatureDisabled` while either is off):
+  `{ name: string | null }`, the field required (400 `BadRequest` without it or for another JSON type). Sets the name
+  of an `address` or `xpub` wallet of the account, or clears it with null; 200 with the `Wallet`. The name is trimmed
+  and must then have 1 to 64 characters (Unicode code points) and no control character, else 400 `WalletNameInvalid`;
+  like every field it must not look like a secret (400 `PlaintextSecretRefused`). The passkey wallet, a `seed`, and a
+  `private-key` wallet of the account answer 409 `WalletNameNotSupported`; another account's id answers 404
+  `WalletNotFound` like an unknown one. A write of the account's budget.
 - `POST /v1/wallet/wallets/:id/delete`: 204. Deletes a wallet of the account with its rows: an `address` or `xpub`
   wallet with its addresses (the account's requests of them stay and expire as usual), a `private-key` wallet or a
   `seed` with its ciphertext, slots, addresses, and descriptors (refused while one of its payments is live, as for the
@@ -2189,15 +2418,33 @@ Errors:
   wallet").
 - 400 `BadRequest`: a field of the wrong JSON type (including `null`).
 - 400 `AddressInvalid`, 400 `ExtendedKeyInvalid`, 400 `PublicKeyInvalid`, 400 `WalletFilterInvalid`, 400
-  `DescriptorInvalid`, 400 `DescriptorChecksumInvalid`, 400 `DescriptorKindNotSupported`.
+  `DescriptorInvalid`, 400 `DescriptorChecksumInvalid`, 400 `DescriptorKindNotSupported`, 400 `WalletNameInvalid`.
 - 400 `EncryptedSecretInvalid`, 400 `SlotKindNotSupported`, 400 `CredentialNotOwned`: as for the imported seeds.
 - 403 `WalletFeatureDisabled`, 403 `WalletFamilyDisabled`; 404 `EsploraNotConfigured`.
 - 404 `WalletNotFound`: no wallet of this account with that id (also another account's id). 404 `SlotNotFound`.
 - 409 `TooManyWallets`, 409 `TooManyAddresses` (as for `POST account`), 409 `AddressInOtherWallet`, 409
   `DescriptorRegisteredInAccount` (the key is the passkey wallet, an imported seed, or an `xpub` wallet with another
   account descriptor of the account on that blockchain already; the same descriptor answers 200 with that wallet), 409 `EncryptedSecretIdTaken`, 409 `SlotExists`, 409 `TooManySlots`, 409
-  `LastSlot`, 409 `WalletPaymentPending`, 409 `PasskeyWalletNotRemovable`.
+  `LastSlot`, 409 `WalletPaymentPending`, 409 `PasskeyWalletNotRemovable`, 409 `WalletNameNotSupported`.
 - 429 `WalletsRateLimited`.
+
+## Wallet settings
+
+The settings of a wallet account, today its display currency, are stored here, not on the device (owner decision of
+2026-12-12: the device keeps no wallet data). An account that never changed them has the default `CHF`. The table is
+`wallet_account_setting` (migration `1799170000000-WalletSettingsNames`), one row per account, written on the first
+change and deleted with its account.
+
+The routes belong to the feature `walletSettings` (section "Features"; its switch is in
+`src/config/environments/<env>.ts`). While it is off, both answer 403 `WalletFeatureDisabled` before the session check
+and any other work. While it is on, the checks run in this order: session (401), JSON types (400 `BadRequest`), the budget of the account (60
+changes and 600 reads per hour and instance; 429 `WalletSettingsRateLimited` with `Retry-After`), then the service,
+which reads and writes only the database of this service. The answers carry `Cache-Control: no-store`.
+
+- `GET /v1/wallet/settings`: 200 `{ currency: 'CHF' | 'EUR' | 'USD' }`, `CHF` while nothing is stored.
+- `POST /v1/wallet/settings`: `{ currency: 'CHF' | 'EUR' | 'USD' }` (a string, else 400 `BadRequest`); stores it for
+  the account and answers 200 with the same shape as `GET`. Exactly these three values in capitals, else 400
+  `CurrencyInvalid`. A change is a `POST`, as every change of this service.
 
 ## DFX history
 
@@ -2211,8 +2458,8 @@ progress) appears with its status and is updated; an unassigned bank deposit app
 owner's order of 8 December 2026 for the wallet product requirements ("make sure everything is completed in full"),
 which also covers the DFX link below.
 
-The switch is the feature `dfxHistory` (`src/config/environments/<env>.ts`): on in `dev`, off in `stg`, `prd`, and
-`loc` (which follows Production; the tests switch it on themselves). While it is off, every route of this section
+The switch is the feature `dfxHistory` (`src/config/environments/<env>.ts`, which alone says where it is on; the tests
+set it themselves). While it is off, every route of this section
 answers 403 `WalletFeatureDisabled` before the session check, validation, and database access, and the sync service
 runs none of its jobs.
 
@@ -2227,8 +2474,9 @@ How it works, under the architecture rule:
    cannot open them again; only the sync service holds the private key (`src/sync/dfx/credential-box.ts`, the one file
    of the repository that decrypts, and only this format).
 2. **Sync.** The sync service reads the account's business transactions from the DFX API with the credential
-   (`dfx.links`, every 30 s while a business transaction of the last day is open, else every 5 minutes) and replaces
-   the account's rows of `dfx_transaction`. A credential the DFX API refuses (401, 403) or that does not open with the
+   (`dfx.links`, every 30 s while a business transaction of the last day is open, else every 5 minutes, and at most 50
+   requests per route of the DFX API and minute for all links together; docs/sync-service.md, "Request budget") and
+   replaces the account's rows of `dfx_transaction`. A credential the DFX API refuses (401, 403) or that does not open with the
    sync service's key is deleted, and the link becomes `refused`. With the same credential the sync service also reads
    the EUR and CHF balances of the account (section "Fiat balances"), so the user links once.
 3. **Matching.** The sync service joins them with the wallet's chain transactions (`history.match`,
@@ -2237,6 +2485,23 @@ How it works, under the architecture rule:
    its link changes after its last match (once more a minute later for a write that committed during the match), and
    at least every 10 minutes.
 4. **Answers.** The routes answer the stored entries; they never ask the DFX API or a chain.
+
+Which DFX transactions are the wallet's: a DFX account may serve several wallets and addresses (another wallet, an
+asset such as XMR, an address outside the DFX Wallet), so the history of a wallet account and both CoinTracking exports
+take only the business transactions of the wallet (`ownDfxRows`, `src/sync/dfx/history-matcher.ts`): one whose crypto
+input came from an address of the account (`sourceAccount` of the DFX API, stored as `input_address`; DFX may list
+several senders, separated by commas) or whose crypto output went to one (`targetAccount`, the payout address, stored as
+`output_address`), or one that names a chain transaction of the account (below), or a row on no blockchain at all (a
+bank deposit to the fiat balance, for example) that a movement of the account's fiat balance names (section "Fiat
+balances": the balance belongs to the account's own link). An address DFX answers that cannot be read (no text, longer
+than 2048 characters) is stored as none, and the rest of the answer is stored; the bank side is never read. The
+addresses are the account's
+address set of the chain transactions (below). They are compared by the rules of their chain: an EVM hex address without
+letter case, a bech32 address in its all lower or all upper case form, every other address (base58, Monero) exactly.
+Every other DFX row is left out, with the movements of the fiat balances that belong to it: a row without an address of
+the account, such as an unassigned bank deposit no movement of the balance names, or a row stored before the addresses were (migration
+`1799180000000-DfxTransactionAddress`), until the next sync of its link stores them (every sync writes every row again,
+at the latest after 5 minutes). This is a bug fix and has no feature switch.
 
 Matching rules: a DFX business transaction names its chain transactions by network and transaction id: its pay-in
 (the wallet's outgoing transaction of a sell or swap), its payout (the incoming transaction of a buy, a swap, or a
@@ -2320,7 +2585,8 @@ user's DFX account gains) or `out`. Asset ids are `<network id>:<symbol>` (for e
   `nextCursor` is passed as `cursor` for the next page and is null on the last one; `matchedAt` is the last match of
   the account, null before the first. Each entry: `{ id, kind, state, time, legs: [{ assetId, amount, direction }],
 fiatLegs: [{ currency, amount, direction }], chainTxIds: [{ networkId, txId }], dfxReference }`. `kind` is `buy`,
-  `sell`, `swap`, `deposit` (an unassigned bank deposit, or a deposit to the fiat balance), `send`, `receive`, `self`,
+  `sell`, `swap`, `deposit` (a deposit to the fiat balance; an unassigned bank deposit names no address of the wallet
+  and is left out, see "Which DFX transactions are the wallet's"), `send`, `receive`, `self`,
   `referral`, or `payout` (a bank payout from the fiat balance); `id` is `d-<DFX uid>`, `c-<network id>-<txid>`, or
   `f-<hash>` for an entry of the fiat balance; `dfxReference` is the DFX uid, for an entry of the fiat balance its DFX
   order id or transaction uid, or null. 400 `HistoryLimitInvalid`, 400 `HistoryCursorInvalid`.
@@ -2344,7 +2610,8 @@ Tables (other parts of the wallet, the fiat balance and the accounting, read the
   and the sync times and last failure. wallet-api writes the link, the sync service its sync columns.
 - `dfx_transaction`: per wallet account and DFX uid one business transaction as the DFX API reported it: `kind`
   (`buy`, `sell`, `swap`, `referral`, `deposit`), the DFX `state` and `reason`, `input_*` and `output_*` (amount as
-  numeric, asset, network as the DFX blockchain name or null for fiat, payment method, transaction id), `output_date`,
+  numeric, asset, network as the DFX blockchain name or null for fiat, payment method, transaction id, and the address
+  `input_address` / `output_address`, only for a side on a blockchain, never a bank account), `output_date`,
   `exchange_rate`, `rate`, `fees` (jsonb, decimal strings of `dfx`, `network`, `bank`, `platform`, `total` in the unit
   of the input), `chargeback_*`, `created_at` (the DFX date), and `synced_at`. Only the sync service writes it. Its
   rows stay while the link is `active` or `revoking` and are deleted when the link ends (`revoked`, `refused`); a
@@ -2477,7 +2744,7 @@ gets a `prf` account; another value answers 400 `SeedProtectionInvalid`. The res
 
 | Field        | Floor (400 `KdfParametersTooWeak` below it) | Ceiling (400 `EncryptedSecretInvalid` above it) |
 | ------------ | ------------------------------------------- | ----------------------------------------------- |
-| `memoryKiB`  | 65536 (64 MiB)                              | 1048576 (1 GiB)                                 |
+| `memoryKiB`  | 65536 (64 MiB)                              | 262144 (256 MiB)                                |
 | `iterations` | 3                                           | 64                                              |
 | `salt`       | 16 bytes                                    | 64 bytes                                        |
 
@@ -2487,8 +2754,15 @@ lanes give no speed-up, and a fixed `parallelism` keeps one parameter set. So a 
 the RFC's 4. `parallelism` other than 1, another name or version, a missing or extra field, or a value that is no
 integer answers 400 `EncryptedSecretInvalid`. The parameters are stored with the slot, so a later pull request can
 raise the floor for new slots while old ones stay readable; a password change re-wraps the data key with the current
-parameters. Sizes as for imported seeds: `nonce` 12 bytes, `ciphertext` 32 to 4096 bytes, `wrappedKey` 48 bytes; ids
-lower-case UUIDs chosen by the device.
+parameters. The memory ceiling was 1 GiB until 2026-12-11; it is 256 MiB because phones and browser extensions run
+Argon2id in one JavaScript thread and must unlock what a desktop set up (CONTRIBUTING.md, section "Frozen derivations
+and formats"). Floor and ceilings are checked on every slot a route is sent, never on a stored one: a slot stored under
+the former ceiling is answered as stored, and the device moves it below 256 MiB with the next password change. Until
+then a new `passphrase` slot under the same parameters (an import, its further slot, a private-key wallet) answers 400
+`EncryptedSecretInvalid`, because the device wraps every further secret under the parameters of the account's password
+key. The app has never passed parameters of its own (it builds `PasswordWallet` of `@dfx.swiss/wallet` with the
+package defaults, 64 MiB and 3 passes), so the slots it stored stay below the ceiling. Sizes as for imported seeds:
+`nonce` 12 bytes, `ciphertext` 32 to 4096 bytes, `wrappedKey` 48 bytes; ids lower-case UUIDs chosen by the device.
 
 Plaintext guard: the writes that take a key slot (`POST seed`, `POST seed/password`, and, while the feature is on,
 `POST imported-seeds` and `POST imported-seeds/:id/slots`) refuse a raw body with 400 `PlaintextSecretRefused` by the
@@ -2533,6 +2807,55 @@ both 503 `PasskeyNotConfigured` on an instance without a relying party, as on th
   "stay unlocked on this device" keeps a device-bound wrapping of the data key, opened only after a passkey sign-in with
   user verification, for at most 7 days, off by default. The password itself is never stored, and nothing is stored in
   plaintext.
+
+## Live events
+
+`GET /v1/wallet/events` (feature `liveUpdates`, section "Features") tells the open wallet within about a second that
+something of its account changed, so it reloads that part at once instead of polling. It needs a session in the
+`Authorization: Bearer` header, like the account routes; a token in the URL is not read. Before the stream starts it
+answers like every other route, as JSON: 403 `WalletFeatureDisabled` while the feature is off (before the session
+check), 401 `SessionRequired` or `SessionInvalid`, and 503 `LiveEventsBusy` when the process holds its maximum of open
+streams (2000). Then it answers 200 with `Content-Type: text/event-stream; charset=utf-8`,
+`Cache-Control: no-cache, no-transform`, `Connection: keep-alive`, and `X-Accel-Buffering: no`, sends the headers and
+the first event at once, and keeps the stream open:
+
+```text
+event: ready
+data: {}
+
+event: changed
+data: {"kinds":["chain","portfolio"]}
+
+: hb
+```
+
+- `ready` comes first and again whenever notifications may have been lost (the server's database listener connected,
+  also for the first time, or was reconnected; a listening connection that answers no `SELECT 1` within 10 seconds,
+  sent every 30 seconds, counts as lost): the client reloads everything on every `ready`. There is no replay of past
+  events.
+- `changed` names what changed, a subset of `chain` (a transaction of an address of the account seen in the mempool,
+  confirmed, replaced or dropped, a balance, the end of an address sync, an outgoing payment queued or moved to another
+  status), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
+  `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
+  data from the usual routes. The changes of one account within 100 ms come as one `changed`.
+- Spark (feature `spark`) sends no notification yet: a change of `spark_wallet_state`, `spark_payment`,
+  `spark_send_request`, or `spark_receive_request` (written by the Spark sync, `src/sync/spark/spark-store.ts`) reaches
+  no stream, so a client that shows Spark data still reloads it by itself.
+- `: hb` is a comment every 15 seconds, so proxies keep the connection; each heartbeat also checks the session.
+- The server ends a stream after 30 minutes, as soon as a heartbeat finds its session ended (sign-out, passkey
+  revocation) or expired, when its reader stops reading, and when one account opens a sixth stream (the oldest of its
+  five ends). The client then opens a new one, which starts with `ready`.
+
+How it works: the triggers of the migration `1799210000000-LiveAccountEvents` send
+`NOTIFY wallet_account_changed, '<account id>:<kinds>'` in the same database transaction that changes a row the wallet
+shows (except the Spark tables, above), so a notification arrives exactly when the change is committed. The chain triggers sit on the row of a watched
+address, which the sync service updates in the transaction of every address sync, also of a mempool transaction that
+its Electrum subscription reported; a filter in the database lets only a change of its status, balances, Electrum
+status or sync time through. The other triggers sit on `btc_outgoing_transaction`, `wallet_history_entry`, `dfx_link`,
+`fiat_balance`, `fiat_balance_movement`, `fiat_sync_state`, `portfolio_account`, and `portfolio_holding`, each
+filtered to the columns the wallet shows. Each process of wallet-api holds one `LISTEN` connection, taken from its own
+database pool (it reads nothing but its database, docs/architecture-rule.md), and hands each notification to the open
+streams of that account only.
 
 ## Database
 
@@ -2586,7 +2909,9 @@ caller sets its own `User-Agent`. Some upstreams, CoinGecko among them, refuse r
 ## Image
 
 The container image is `dfxswiss/wallet-api`. `develop` publishes the tag `beta`, the `staging`
-branch publishes the tag `stg`, and `main` publishes the tag `latest`. `staging` moves only through the release pull
+branch publishes the tag `stg`, and `main` publishes the tag `latest`. Publishing `latest` is no production rollout:
+Production is rolled out only after two valid approvals from whitelisted keys, and no tool for these
+approvals exists yet (CONTRIBUTING.md, "Production rollout"). `staging` moves only through the release pull
 request from `develop` and never follows `main` (CONTRIBUTING.md, "Branch flow and deployments"). Every run pushes the
 commit SHA tag; each run points the channel tag at the image of the
 branch's current head once that image exists;

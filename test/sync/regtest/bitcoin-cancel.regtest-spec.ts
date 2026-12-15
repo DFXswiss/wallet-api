@@ -221,6 +221,10 @@ describe('cancelling a payment with a replacement against regtest (wallet-api, s
     expect(cancel.fee).toBeGreaterThan(payment.fee);
     expect(cancel.feeRate).toBeGreaterThan(payment.feeRate);
     expect(cancel.originalAmount).toBe(10_000_000);
+    // SEC-276: the signed payment is the one the node holds in its mempool, and its fee there is `originalFee`.
+    expect(cancel.originalTransaction).toBe(cli('getrawtransaction', payment.txid));
+    const entry = cliJson<{ fees: { base: number } }>('getmempoolentry', payment.txid);
+    expect(Math.round(entry.fees.base * 1e8)).toBe(cancel.originalFee);
     const psbt = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(cancel.psbt, 'base64')));
     expect(psbt.getInput(0).sequence).toBe(0xfffffffd);
 

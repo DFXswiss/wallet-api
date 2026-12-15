@@ -29,7 +29,14 @@ describe('POST /v1/wallet/bitcoin/:blockchain/account per-account limit', () => 
         { provide: WalletFamilies, useValue: allFamiliesOn() },
         { provide: SessionAccountService, useValue: { requireAccountId: async (token: string) => token } },
         { provide: ChainService, useValue: chain },
-        { provide: BitcoinSendService, useValue: {} },
+        // What `POST account` calls of the send service: the reservations and the history as they are.
+        {
+          provide: BitcoinSendService,
+          useValue: {
+            historyWithSpeedUp: (view: unknown) => view,
+            speedUpReservations: async (): Promise<ReadonlySet<string> | undefined> => undefined,
+          },
+        },
         AccountLimiter,
         SessionGuard,
         BitcoinFamilyGuard,

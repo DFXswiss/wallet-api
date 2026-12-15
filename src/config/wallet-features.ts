@@ -6,6 +6,11 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `assetList`: `GET /v1/wallet/assets`, the central registry of networks and assets (README.md, "Assets").
 // - `bitcoinCancel`: `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel`, the replacement that cancels an
 //   unconfirmed outgoing payment of the account (README.md, "Cancel a payment"), and `cancellable` of its outgoing rows.
+// - `bitcoinSpeedUp`: `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/speed-up` (replace-by-fee of an unconfirmed
+//   outgoing payment) and `POST /v1/wallet/bitcoin/:blockchain/incoming/:txid/speed-up` (child pays for parent of an
+//   unconfirmed incoming transaction), README.md "Speed up a transaction", and `speedUp`, `replacementKind`,
+//   `currentTxid` and `parentTxid` of the outgoing and history rows of `POST account`; while off, those rows answer as
+//   before the feature and `POST submit` queues no speed-up (403 `WalletFeatureDisabled`).
 // - `businessReceipts`: `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`, the PDF
 //   receipt of an entry of the merged history and its CoinTracking export (README.md, "Business receipts"); they also
 //   need `dfxHistory`.
@@ -27,9 +32,19 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `hardwareWallets`: the request field `bip32Derivation` of `POST /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32
 //   derivation for a hardware wallet (README.md, "Hardware wallets"); while off, `true` answers 403
 //   `WalletFeatureDisabled` before the service's other checks (BitcoinSendService.prepare).
+// - `nextBlockFee`: `nextBlock` of `GET /v1/wallet/bitcoin/:blockchain/fees`, the rate that puts a payment near the top
+//   of the projected next block (README.md, "GET fees"), and, while `customFeeRate` is on, the wider bound of a custom
+//   fee rate (`max` 1000 sat/vB instead of 5 times `fast`); while off, both routes answer as before the feature
+//   (ChainService.fees, BitcoinSendService.prepare). The sync service stores the mempool histogram it needs whatever
+//   the switch says.
 // - `lastPasskeyConfirmation`: `POST /v1/wallet/revoke/finish` refuses the last active passkey of an account without
 //   `confirmLast: true` (409 `LastCredential`, measure M-05). It has no route of its own: while it is off, the
 //   revocation behaves as without the feature.
+// - `liveUpdates`: `GET /v1/wallet/events`, a Server-Sent Events stream of the account's changes (`ready`, then
+//   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`), fed by the database notifications of the
+//   triggers of the migration `1799210000000-LiveAccountEvents` through one `LISTEN` connection of the process
+//   (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process does not
+//   listen. The triggers send their notifications whatever the switch says; nobody receives them then.
 // - `passwordWallet`: the wallet seed of a passkey without PRF, stored as device-made ciphertext under a personal
 //   password (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password[/begin]`, `seedProtection` of
 //   `POST /v1/wallet/register/finish`, and `passphrase` key slots of imported seeds and private-key wallets; README.md,
@@ -42,6 +57,14 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   Ultra").
 // - `walletManagement`: the `/v1/wallet/wallets` routes, the wallet list of the account, watch-only wallets from
 //   addresses or extended public keys, and private-key wallets (README.md, "Wallets").
+// - `walletNames`: the name of a watch-only wallet (`address` and `xpub`), stored here instead of on the device:
+//   `POST /v1/wallet/wallets/:id/name`, `name` of every entry of the wallet list and of the create answers, and the
+//   optional `name` of `POST /v1/wallet/wallets/addresses`, `POST /v1/wallet/wallets/xpub` and
+//   `POST /v1/wallet/wallets/descriptor` (README.md, "Wallets"); the routes also need `walletManagement`. While off,
+//   the route answers 403 `WalletFeatureDisabled`, the wallets carry no `name`, and a `name` of a create request is
+//   ignored, as before the feature.
+// - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency), stored
+//   here instead of on the device (README.md, "Wallet settings").
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
@@ -49,6 +72,7 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 export const WALLET_FEATURES = [
   'assetList',
   'bitcoinCancel',
+  'bitcoinSpeedUp',
   'businessReceipts',
   'chainReceipts',
   'customFeeRate',
@@ -57,11 +81,15 @@ export const WALLET_FEATURES = [
   'fiatValues',
   'hardwareWallets',
   'lastPasskeyConfirmation',
+  'liveUpdates',
+  'nextBlockFee',
   'passwordWallet',
   'portfolioHistory',
   'sessionReloadSecret',
   'ultra',
   'walletManagement',
+  'walletNames',
+  'walletSettings',
 ] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];

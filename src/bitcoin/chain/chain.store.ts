@@ -21,7 +21,8 @@ export const CHAIN_DESCRIPTOR_KEY_ADVISORY_LOCK = 481201009;
 /** `btc_chain_tip`: the tip of the Electrum index and the height of its node. */
 export type TipRow = { height: number; hash: string; nodeHeight: number | null; syncedAt: Date };
 
-export type FeeRow = { estimates: Record<string, number>; syncedAt: Date };
+/** `mempoolHistogram`: the stored top of the mempool fee histogram, unchecked (null or absent: none). */
+export type FeeRow = { estimates: Record<string, number>; syncedAt: Date; mempoolHistogram?: unknown };
 
 export type AddressRow = {
   address: string;
@@ -288,10 +289,12 @@ export class ChainStore {
 
   async fees(blockchain: string): Promise<FeeRow | undefined> {
     const [row] = await this.db.query(
-      `SELECT "estimates", "synced_at" FROM "btc_fee_estimate" WHERE "blockchain" = $1`,
+      `SELECT "estimates", "mempool_histogram", "synced_at" FROM "btc_fee_estimate" WHERE "blockchain" = $1`,
       [blockchain],
     );
-    return row ? { estimates: row.estimates, syncedAt: row.synced_at } : undefined;
+    return row
+      ? { estimates: row.estimates, syncedAt: row.synced_at, mempoolHistogram: row.mempool_histogram }
+      : undefined;
   }
 
   /** Runs `read` on one read-only snapshot of the database, with a store on that snapshot. */
