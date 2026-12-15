@@ -32,7 +32,10 @@ describe('migration BitcoinSale1799230000000', () => {
     );
 
   it('adds the sale of a payment to both tables, an object or null, with the outbox grant', async () => {
-    expect(await columns(source)).toEqual([{ table: 'bitcoin_prepared_payment' }, { table: 'btc_outgoing_transaction' }]);
+    expect(await columns(source)).toEqual([
+      { table: 'bitcoin_prepared_payment' },
+      { table: 'btc_outgoing_transaction' },
+    ]);
     const [grant] = await source.query(
       `SELECT has_column_privilege($1, 'btc_outgoing_transaction', 'sale', 'INSERT') AS "granted"`,
       [API_ROLE],

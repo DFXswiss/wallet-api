@@ -55,7 +55,10 @@ describe('bitcoin sale', () => {
 
   it('names the sale on the history rows of its payment only', () => {
     const sales = new Map([['a'.repeat(64), SALE]]);
-    const rows = [{ txid: 'a'.repeat(64), netAmount: -26_043 }, { txid: 'b'.repeat(64), netAmount: 5_000 }];
+    const rows = [
+      { txid: 'a'.repeat(64), netAmount: -26_043 },
+      { txid: 'b'.repeat(64), netAmount: 5_000 },
+    ];
     expect(historyWithSales(rows, sales)).toEqual([
       { txid: 'a'.repeat(64), netAmount: -26_043, sale: SALE },
       { txid: 'b'.repeat(64), netAmount: 5_000 },
