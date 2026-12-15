@@ -76,7 +76,9 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
-// (WalletFeatureGuard). `GET /v1/wallet/config` answers every switch under `features`.
+// (WalletFeatureGuard). `GET /v1/wallet/config` answers every switch under `features`, `emailPasswordLogin` as its
+// effective state (`effectiveWalletFeatures`: `true` only while it and `passwordWallet` are on and the two secrets of
+// the e-mail login are set).
 export const WALLET_FEATURES = [
   'assetList',
   'bitcoinCancel',

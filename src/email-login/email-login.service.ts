@@ -148,9 +148,11 @@ export class EmailLoginService {
     const throttleKey = emailKey.toString('hex');
     this.assertNotThrottled(throttleKey, client);
     return this.dataSource.transaction(async (manager) => {
-      // Read FOR SHARE until the commit: a password change (which holds the row FOR UPDATE) either commits first, so
-      // the old proof meets the new verifier and fails, or waits until this session exists and then ends it.
-      const row = await this.find(manager, emailKey, 'FOR SHARE');
+      // Locked until the commit: a password change (which holds the row FOR UPDATE) either commits first, so the old
+      // proof meets the new verifier and fails, or waits until this session exists and then ends it. A sign-in that
+      // may store a confirmation key writes the row, so it takes the write lock at once: two such sign-ins holding
+      // FOR SHARE and then both updating would deadlock.
+      const row = await this.find(manager, emailKey, confirmPublicKey ? 'FOR NO KEY UPDATE' : 'FOR SHARE');
       // No await between the throttle, the comparison and the count, so parallel wrong proofs see each other's failures.
       this.assertNotThrottled(throttleKey, client);
       if (!this.keys.verifies(proof, row?.verifier) || !row) {
@@ -265,7 +267,7 @@ export class EmailLoginService {
   private async find(
     manager: EntityManager,
     emailKey: Buffer,
-    lock: '' | 'FOR SHARE' = '',
+    lock: '' | 'FOR SHARE' | 'FOR NO KEY UPDATE' = '',
   ): Promise<EmailLoginRow | undefined> {
     const [row]: EmailLoginRow[] = await manager.query(
       `SELECT "wallet_account_id", "email_key", "auth_kdf", "verifier" FROM "email_login" WHERE "email_key" = $1 ${lock}`,

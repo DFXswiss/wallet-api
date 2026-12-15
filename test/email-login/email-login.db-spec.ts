@@ -409,6 +409,22 @@ describe('the e-mail login in the database', () => {
       expect(await keyOf()).toEqual(Buffer.from(confirmPublicKey(4), 'base64url'));
     });
 
+    it('lets two parallel sign-ins store a missing key without a deadlock, both with a session', async () => {
+      await register();
+      await owner.query(`UPDATE "email_login" SET "confirm_public_key" = NULL, "confirm_key_version" = NULL`);
+      const query = jest.spyOn(EntityManager.prototype, 'query');
+      // Both read the row with the write lock at once, so the second waits for the first instead of deadlocking.
+      const [first, second] = await Promise.all([signIn(confirmPublicKey(4)), signIn(confirmPublicKey(5))]);
+      expect(second.accountId).toBe(first.accountId);
+      expect(query.mock.calls.filter(([sql]) => /FOR NO KEY UPDATE/.test(sql))).toHaveLength(2);
+      query.mockRestore();
+      // The first to commit stores its key; the other finds it set and keeps it.
+      expect([confirmPublicKey(4), confirmPublicKey(5)].map((key) => Buffer.from(key, 'base64url'))).toContainEqual(
+        await keyOf(),
+      );
+      expect(await owner.query(`SELECT count(*)::int AS "n" FROM "wallet_session"`)).toEqual([{ n: 3 }]);
+    });
+
     it('refuses an invalid confirmation key before the proof is checked, without counting a failure', async () => {
       await register();
       expect(await failure(signIn(b64(31)))).toBe('400 ConfirmPublicKeyInvalid');

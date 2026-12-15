@@ -2974,7 +2974,9 @@ base64url without padding.
   key existed), in the transaction that opens the session after the proof matched; an existing key is never replaced
   here, only by `POST /v1/wallet/email/password`. A wrong proof and an address no account has answer the same 401 `EmailLoginFailed` after the
   same work: one transaction with one indexed read, one HMAC and one constant-time comparison (with a random stand-in
-  when there is no row). The proof is compared with the row read `FOR SHARE` in the transaction that opens the session,
+  when there is no row). The proof is compared with the row read `FOR SHARE` (`FOR NO KEY UPDATE` when the request carries
+  `confirmPublicKey`, which may write the row, so two such sign-ins wait for each other instead of deadlocking) in the
+  transaction that opens the session,
   so a sign-in with the old proof never outlives a concurrent password change: when the change commits first the old
   proof fails (401 `EmailLoginFailed`), and when the sign-in commits first the change ends its session.
   Each failure counts in the sign-in bucket, against the address (under its `email_key`, whether an account has it or

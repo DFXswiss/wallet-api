@@ -19,7 +19,7 @@ export class LoginKdfDto {
   @ApiProperty({ enum: [19] })
   version: number;
 
-  @ApiProperty({ minimum: 65536, maximum: 1048576 })
+  @ApiProperty({ minimum: 65536, maximum: 262144 })
   memoryKiB: number;
 
   @ApiProperty({ minimum: 3, maximum: 64 })
