@@ -9,7 +9,14 @@ import { parsePasswordChange, refused } from '../encrypted-secret/wallet-seed.se
 import { PasskeyService } from '../passkey/passkey.service';
 import { EmailLoginLimiter } from './email-login-limiter';
 import { EmailLoginKeys } from './email-login.keys';
-import { defaultKdf, kdfView, parseEmail, parseLoginProof, parseWalletName } from './email-login.format';
+import {
+  defaultKdf,
+  kdfView,
+  parseConfirmKey,
+  parseEmail,
+  parseLoginProof,
+  parseWalletName,
+} from './email-login.format';
 
 /**
  * Ends every live session of an account ($1) but one ($2, the session that changed the password), in database time,
@@ -77,19 +84,20 @@ export class EmailLoginService {
   }
 
   /**
-   * `{ email, kdf, loginProof, walletName? }` -> a session: creates the account (seed protection `password`) and its
+   * `{ email, kdf, loginProof, confirmKey, walletName? }` -> a session: creates the account (seed protection `password`) and its
    * e-mail row in one transaction and opens a session in it. 409 `EmailTaken` when an account has the address.
    * `beforeCreate` runs in that transaction once both rows are written (the network budget of the registrations); an
    * error it throws rolls everything back.
    */
   async register(
-    body: { email?: unknown; kdf?: unknown; loginProof?: unknown; walletName?: unknown },
+    body: { email?: unknown; kdf?: unknown; loginProof?: unknown; confirmKey?: unknown; walletName?: unknown },
     beforeCreate: () => void = () => undefined,
   ): Promise<SignIn> {
     this.keys.assertConfigured();
     const email = parseEmail(body.email);
     const kdf = parseKdf(body.kdf);
     const proof = parseLoginProof(body.loginProof);
+    const confirmKey = parseConfirmKey(body.confirmKey);
     parseWalletName(body.walletName);
     const emailKey = this.keys.emailKey(email);
     const verifier = this.keys.verifierOf(proof);
@@ -99,9 +107,9 @@ export class EmailLoginService {
           `INSERT INTO "wallet_account" ("seed_protection") VALUES ('password') RETURNING "id"`,
         );
         await manager.query(
-          `INSERT INTO "email_login" ("wallet_account_id", "email_key", "auth_kdf", "verifier")
-           VALUES ($1, $2, $3::jsonb, $4)`,
-          [account.id, emailKey, JSON.stringify(kdf), verifier],
+          `INSERT INTO "email_login" ("wallet_account_id", "email_key", "auth_kdf", "verifier", "confirm_key")
+           VALUES ($1, $2, $3::jsonb, $4, $5)`,
+          [account.id, emailKey, JSON.stringify(kdf), verifier, confirmKey],
         );
         beforeCreate();
         return { token: await this.sessions.issue(account.id, manager), accountId: account.id };
@@ -140,17 +148,18 @@ export class EmailLoginService {
   }
 
   /**
-   * `{ loginProof, kdf, newLoginProof, slots }` of a session of an e-mail account: the password change. Its step-up is
+   * `{ loginProof, kdf, newLoginProof, confirmKey, slots }` of a session of an e-mail account: the password change. Its step-up is
    * the current login proof (instead of a passkey assertion). In one transaction under the account's lock: the current
    * proof is checked (401 `EmailLoginFailed`, counted like a failed sign-in), every passphrase slot of the account is
    * replaced by the rules of `POST /v1/wallet/seed/password` (409 `PassphraseSlotsMismatch`, 409
-   * `EncryptedSecretIdTaken`), the verifier and `auth_kdf` are replaced, and every other session of the account ends.
+   * `EncryptedSecretIdTaken`), the verifier, `auth_kdf` and the confirmation key (`confirmKey`, of the new password)
+   * are replaced, and every other session of the account ends.
    * 409 `EmailAccountRequired` for an account without e-mail login.
    */
   async changePassword(
     walletAccountId: string,
     sessionId: string,
-    body: { loginProof?: unknown; kdf?: unknown; newLoginProof?: unknown; slots?: unknown },
+    body: { loginProof?: unknown; kdf?: unknown; newLoginProof?: unknown; confirmKey?: unknown; slots?: unknown },
     client: ClientKeys | null,
   ): Promise<{ slots: { secretId: string; slot: StoredSlot }[] }> {
     this.keys.assertConfigured();
@@ -158,6 +167,7 @@ export class EmailLoginService {
     const kdf = parseKdf(body.kdf);
     const proof = parseLoginProof(body.loginProof);
     const nextVerifier = this.keys.verifierOf(parseLoginProof(body.newLoginProof));
+    const nextConfirmKey = parseConfirmKey(body.confirmKey);
     const [login]: { email_key: Buffer }[] = await this.dataSource.query(
       `SELECT "email_key" FROM "email_login" WHERE "wallet_account_id" = $1`,
       [walletAccountId],
@@ -180,9 +190,9 @@ export class EmailLoginService {
       },
       after: async (manager) => {
         await manager.query(
-          `UPDATE "email_login" SET "verifier" = $2, "auth_kdf" = $3::jsonb, "updated_at" = now()
+          `UPDATE "email_login" SET "verifier" = $2, "auth_kdf" = $3::jsonb, "confirm_key" = $4, "updated_at" = now()
            WHERE "wallet_account_id" = $1`,
-          [walletAccountId, nextVerifier, JSON.stringify(kdf)],
+          [walletAccountId, nextVerifier, JSON.stringify(kdf), nextConfirmKey],
         );
         await manager.query(END_OTHER_SESSIONS_SQL, [walletAccountId, sessionId]);
       },

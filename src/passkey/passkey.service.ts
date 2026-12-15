@@ -561,11 +561,12 @@ export class PasskeyService {
 
   /**
    * Stores the challenge of a transaction confirmation of an e-mail account (`challenge`, base64url: a nonce and the
-   * digest of the payment, `EmailConfirmations`) under the purpose `password-confirm`, bound to the account and the session,
+   * digest of the payment, `EmailConfirmations`) under the purpose `password-confirm`, bound to the account and the
+   * session,
    * for 5 minutes, with the limits of a revoke challenge under its own purpose (429 `ChallengeRateLimited`, 503
    * `ChallengeLockBusy`). Answers its id. No passkey is involved: the account has none.
    */
-  async storeEmailConfirmation(
+  async storePasswordConfirmation(
     walletAccountId: string,
     sessionKey: string,
     client: ClientKeys | null,

@@ -1,4 +1,5 @@
 import { ConfigService } from '@nestjs/config';
+import { schnorr } from '@noble/curves/secp256k1';
 import { EmailLoginKeys } from '../../src/email-login/email-login.keys';
 
 export const SESSION_SECRET = 'email-login-test-session-secret-32-chars';
@@ -24,3 +25,10 @@ export function emailLoginKeys(configured = true): EmailLoginKeys {
 
 /** A login proof: 32 bytes of `fill`, base64url (43 characters). */
 export const proof = (fill = 1) => Buffer.alloc(32, fill).toString('base64url');
+
+/** A confirmation private key (32 bytes of `fill`, a valid secp256k1 scalar for 1 to 255) as the device derives one. */
+export const confirmPrivateKey = (fill = 1) => Buffer.alloc(32, fill);
+
+/** Its BIP340 x-only public key, base64url: the `confirmKey` of a registration or a password change. */
+export const confirmKey = (fill = 1) =>
+  Buffer.from(schnorr.getPublicKey(confirmPrivateKey(fill))).toString('base64url');

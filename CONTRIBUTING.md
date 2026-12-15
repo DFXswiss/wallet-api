@@ -109,7 +109,10 @@ with Argon2id under a salt of its own and then HKDF-SHA-256 with its own info, s
 passphrase slot and cannot open a seed or a wrapped key; this service keeps only an HMAC of it under a server secret
 (`verifier`) and only compares HMACs, so it still derives no key from a password and can decrypt nothing. A pull
 request is incomplete when it lets the proof, or the key the device derives it from, open or wrap anything, stores or
-logs the proof, or derives the proof or anything else from a password in this service.
+logs the proof, or derives the proof or anything else from a password in this service. The confirmation key of an e-mail account (README.md, "E-mail
+login", "Transaction confirmation") is no such value: only its public key reaches this service, which verifies BIP340
+signatures with it and derives nothing; a pull request is incomplete when it lets the private key or the seed it comes
+from reach this service.
 
 A pull request is incomplete when it lets a seed, a BIP-39 passphrase, a private key, a PRF output, a personal
 password, a key derived from one (but the login proof above), a data key, or a key that wraps one reach this service in plaintext (in a request, a

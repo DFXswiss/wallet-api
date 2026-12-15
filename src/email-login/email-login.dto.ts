@@ -63,6 +63,15 @@ export class EmailRegisterRequestDto {
   @IsString()
   loginProof?: string;
 
+  @ApiProperty({
+    description:
+      'The confirmation key: the BIP340 x-only public key (32 bytes, base64url) of the key the device derives from the ' +
+      'password for the confirmation of a payment (README.md, "E-mail login", "Transaction confirmation").',
+  })
+  @IsAbsentOr()
+  @IsString()
+  confirmKey?: string;
+
   @ApiPropertyOptional({
     maxLength: 64,
     description: 'Checked (1 to 64 characters, no control characters) but not stored: the device keeps the name.',
@@ -107,6 +116,15 @@ export class EmailPasswordRequestDto {
   @IsAbsentOr()
   @IsString()
   newLoginProof?: string;
+
+  @ApiProperty({
+    description:
+      'The confirmation key: the BIP340 x-only public key (32 bytes, base64url) of the key the device derives from the new ' +
+      'password for the confirmation of a payment (README.md, "E-mail login", "Transaction confirmation").',
+  })
+  @IsAbsentOr()
+  @IsString()
+  confirmKey?: string;
 
   @ApiProperty({
     type: [PasswordChangeSlotDto],

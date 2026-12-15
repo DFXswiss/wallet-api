@@ -72,6 +72,11 @@ const SPARK_REFUSED_SEND = '00000000-0000-4000-8000-0000000005c2';
 
 /** A login proof (32 bytes, base64url) and its Argon2id parameters, as a device derives them, for the e-mail cases. */
 const EMAIL_LOGIN_PROOF = 'AQ'.repeat(21) + 'A';
+/** A confirmation key (BIP340 x-only, base64url): the x coordinate of the generator of secp256k1. */
+const EMAIL_CONFIRM_KEY = Buffer.from(
+  '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798',
+  'hex',
+).toString('base64url');
 const EMAIL_LOGIN_KDF = {
   name: 'argon2id',
   version: 19,
@@ -930,7 +935,12 @@ function cases(context: Context): Case[] {
       status: 200,
       method: 'POST',
       path: '/v1/wallet/email/register',
-      json: { email: 'architecture@example.com', kdf: EMAIL_LOGIN_KDF, loginProof: EMAIL_LOGIN_PROOF },
+      json: {
+        email: 'architecture@example.com',
+        kdf: EMAIL_LOGIN_KDF,
+        loginProof: EMAIL_LOGIN_PROOF,
+        confirmKey: EMAIL_CONFIRM_KEY,
+      },
     },
     {
       route: 'POST /v1/wallet/email/login',
@@ -953,6 +963,7 @@ function cases(context: Context): Case[] {
         loginProof: EMAIL_LOGIN_PROOF,
         kdf: EMAIL_LOGIN_KDF,
         newLoginProof: 'Ag'.repeat(21) + 'A',
+        confirmKey: EMAIL_CONFIRM_KEY,
         slots: [
           {
             secretId: '00000000-0000-4000-8000-00000000d002',
@@ -1349,6 +1360,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         email: 'password-change@example.com',
         kdf: EMAIL_LOGIN_KDF,
         loginProof: EMAIL_LOGIN_PROOF,
+        confirmKey: EMAIL_CONFIRM_KEY,
       })
     ).token;
     guard.take();

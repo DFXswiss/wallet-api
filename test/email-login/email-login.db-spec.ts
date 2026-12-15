@@ -27,7 +27,15 @@ import { SessionReloadService } from '../../src/session-reload/session-reload.se
 import { b64, failure, kdf, passphraseSlot, payload, uuid } from '../encrypted-secret/fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { featuresWith } from '../wallet-features.fixtures';
-import { LOOKUP_SECRET, SESSION_SECRET, VERIFIER_SECRET, configOf, emailLoginKeys, proof } from './fixtures';
+import {
+  LOOKUP_SECRET,
+  SESSION_SECRET,
+  VERIFIER_SECRET,
+  configOf,
+  confirmKey,
+  emailLoginKeys,
+  proof,
+} from './fixtures';
 
 const LOGIN = 'wallet_api_email_test';
 const PASSKEY_ACCOUNT = '00000000-0000-4000-8000-0000000000e9';
@@ -138,12 +146,21 @@ describe('the e-mail login in the database', () => {
     email: 'alice@example.com',
     kdf: kdf({ salt: b64(16, 21) }),
     loginProof: proof(1),
+    confirmKey: confirmKey(1),
     ...overrides,
   });
   const register = (overrides: Record<string, unknown> = {}) => logins.register(registration(overrides));
   const emailRows = () =>
-    owner.query(`SELECT "wallet_account_id", "email_key", "auth_kdf", "verifier" FROM "email_login"`) as Promise<
-      { wallet_account_id: string; email_key: Buffer; auth_kdf: Record<string, unknown>; verifier: Buffer }[]
+    owner.query(
+      `SELECT "wallet_account_id", "email_key", "auth_kdf", "verifier", "confirm_key" FROM "email_login"`,
+    ) as Promise<
+      {
+        wallet_account_id: string;
+        email_key: Buffer;
+        auth_kdf: Record<string, unknown>;
+        verifier: Buffer;
+        confirm_key: Buffer;
+      }[]
     >;
   const loginWith = (email: string, loginProof: string, from: ClientKeys | null = client('a')) =>
     recorded(logins.login({ email, loginProof }, from));
@@ -162,6 +179,7 @@ describe('the e-mail login in the database', () => {
           loginProof: proof(1),
           kdf: newKdf,
           newLoginProof: proof(2),
+          confirmKey: confirmKey(2),
           slots: [{ secretId: uuid('d', 1), slot: passphraseSlot({ id: uuid('f', 1), wrappedKey: b64(48, 9) }) }],
           ...overrides,
         },
@@ -180,11 +198,34 @@ describe('the e-mail login in the database', () => {
       const [row] = await emailRows();
       // A second row of the same account or the same address key, and keys or verifiers of another size, are refused.
       for (const [sql, params] of [
-        [`INSERT INTO "email_login" VALUES ($1, $2, '{}', $3)`, [accountId, Buffer.alloc(32, 1), Buffer.alloc(32)]],
-        [`INSERT INTO "email_login" VALUES ($1, $2, '{}', $3)`, [PASSKEY_ACCOUNT, row.email_key, Buffer.alloc(32)]],
-        [`INSERT INTO "email_login" VALUES ($1, $2, '{}', $3)`, [PASSKEY_ACCOUNT, Buffer.alloc(31), Buffer.alloc(32)]],
-        [`INSERT INTO "email_login" VALUES ($1, $2, '{}', $3)`, [PASSKEY_ACCOUNT, Buffer.alloc(32), Buffer.alloc(33)]],
-        [`INSERT INTO "email_login" VALUES ($1, $2, '[]', $3)`, [PASSKEY_ACCOUNT, Buffer.alloc(32), Buffer.alloc(32)]],
+        [
+          `INSERT INTO "email_login" VALUES ($1, $2, '{}', $3, $4)`,
+          [accountId, Buffer.alloc(32, 1), Buffer.alloc(32), Buffer.alloc(32)],
+        ],
+        [
+          `INSERT INTO "email_login" VALUES ($1, $2, '{}', $3, $4)`,
+          [PASSKEY_ACCOUNT, row.email_key, Buffer.alloc(32), Buffer.alloc(32)],
+        ],
+        [
+          `INSERT INTO "email_login" VALUES ($1, $2, '{}', $3, $4)`,
+          [PASSKEY_ACCOUNT, Buffer.alloc(31), Buffer.alloc(32), Buffer.alloc(32)],
+        ],
+        [
+          `INSERT INTO "email_login" VALUES ($1, $2, '{}', $3, $4)`,
+          [PASSKEY_ACCOUNT, Buffer.alloc(32), Buffer.alloc(33), Buffer.alloc(32)],
+        ],
+        [
+          `INSERT INTO "email_login" VALUES ($1, $2, '{}', $3, $4)`,
+          [PASSKEY_ACCOUNT, Buffer.alloc(32), Buffer.alloc(32), Buffer.alloc(31)],
+        ],
+        [
+          `INSERT INTO "email_login" VALUES ($1, $2, '{}', $3, NULL)`,
+          [PASSKEY_ACCOUNT, Buffer.alloc(32), Buffer.alloc(32)],
+        ],
+        [
+          `INSERT INTO "email_login" VALUES ($1, $2, '[]', $3, $4)`,
+          [PASSKEY_ACCOUNT, Buffer.alloc(32), Buffer.alloc(32), Buffer.alloc(32)],
+        ],
       ] as const) {
         await expect(api.query(sql, [...params])).rejects.toThrow();
       }
@@ -224,6 +265,7 @@ describe('the e-mail login in the database', () => {
       expect(row.email_key).toEqual(createHmac('sha256', LOOKUP_SECRET).update('alice@example.com').digest());
       expect(row.verifier).toEqual(createHmac('sha256', VERIFIER_SECRET).update(Buffer.alloc(32, 1)).digest());
       expect(row.auth_kdf).toEqual(kdf({ salt: b64(16, 21) }));
+      expect(row.confirm_key).toEqual(Buffer.from(confirmKey(1), 'base64url'));
       // No address, proof or name in clear anywhere in the database.
       const [dump] = await owner.query(
         `SELECT (SELECT json_agg(e)::text FROM "email_login" e) || (SELECT json_agg(a)::text FROM "wallet_account" a)
@@ -267,6 +309,8 @@ describe('the e-mail login in the database', () => {
       ['no proof', { loginProof: undefined }, '400 LoginProofInvalid'],
       ['a short proof', { loginProof: b64(16) }, '400 LoginProofInvalid'],
       ['an empty wallet name', { walletName: ' ' }, '400 WalletNameInvalid'],
+      ['no confirmation key', { confirmKey: undefined }, '400 ConfirmKeyInvalid'],
+      ['a confirmation key that is no curve point', { confirmKey: b64(32, 0xff) }, '400 ConfirmKeyInvalid'],
     ])('refuses %s and stores nothing', async (_case, overrides, answer) => {
       expect(await failure(register(overrides))).toBe(answer);
       expect(await emailRows()).toEqual([]);
@@ -418,6 +462,8 @@ describe('the e-mail login in the database', () => {
       expect((await loginWith('alice@example.com', proof(2))).accountId).toBe(accountId);
       expect(await accounts.requireAccountId(current)).toBe(accountId);
       expect(await failure(accounts.requireAccountId(other))).toBe('401 SessionInvalid');
+      // The confirmation key of the new password replaces the old one in the same change.
+      expect((await emailRows())[0].confirm_key).toEqual(Buffer.from(confirmKey(2), 'base64url'));
     });
 
     it('answers 401 EmailLoginFailed for a wrong current proof, changes nothing, and counts the failure', async () => {
@@ -476,6 +522,7 @@ describe('the e-mail login in the database', () => {
       ['no slots', { slots: [] }, '400 EncryptedSecretInvalid'],
       ['weak parameters', { kdf: kdf({ iterations: 2 }) }, '400 KdfParametersTooWeak'],
       ['no current proof', { loginProof: undefined }, '400 LoginProofInvalid'],
+      ['no new confirmation key', { confirmKey: undefined }, '400 ConfirmKeyInvalid'],
       ['an invalid new proof', { newLoginProof: 'x' }, '400 LoginProofInvalid'],
     ])('refuses %s before the proof is checked', async (_case, overrides, answer) => {
       const { accountId, current } = await account();

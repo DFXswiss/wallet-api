@@ -2849,10 +2849,16 @@ base64url without padding.
   of a passphrase slot (section "Password wallet"); a new proof uses `memoryKiB` 65536, `iterations` 3, `parallelism`
   1 and a random 16-byte salt of its own, never the slot's salt. The password, `loginKey` and every key that wraps or
   opens the seed stay on the device; the proof cannot open the seed.
+- From the same `loginKey` the device derives the confirmation key of the account (section "Transaction
+  confirmation"): `confirmSeed` = HKDF-SHA-256 of `loginKey` with an empty salt and the info
+  `dfx-wallet-email-confirm-v1`, 32 bytes, read as a big-endian integer and reduced modulo the order n of secp256k1 (a
+  result of 0 is refused: the device asks for another password); that is the private key, and its BIP340 x-only
+  public key (32 bytes, base64url) is `confirmKey`. Only the public key reaches this service; it derives nothing.
 - This service stores one row per e-mail account (`email_login`, migration `1799225000000-EmailLogin`): the account,
   `email_key` = HMAC-SHA-256 under `WALLET_EMAIL_LOOKUP_SECRET` of the address trimmed, in Unicode NFC and in lower
-  case (unique), `auth_kdf` (the public parameters of the proof) and `verifier` = HMAC-SHA-256 under
-  `WALLET_EMAIL_VERIFIER_SECRET` of the proof. No address in clear, no password, no key derived from one. It derives no
+  case (unique), `auth_kdf` (the public parameters of the proof), `verifier` = HMAC-SHA-256 under
+  `WALLET_EMAIL_VERIFIER_SECRET` of the proof, and `confirm_key`, the confirmation key (a public key). No address in
+  clear, no password, no private key or other key derived from one. It derives no
   key from a password and only compares HMACs in constant time (`src/email-login/email-login.keys.ts`); nothing logs an
   address, a proof or a verifier.
 - An address is checked exactly as the client library (`normalizeEmail` of `@dfx.swiss/wallet`) checks it, after
@@ -2860,7 +2866,8 @@ base64url without padding.
   space and no control character, and `local@domain.tld`, that is `^[^@]+@[^@.]+(\.[^@.]+)+$`: one `@` with at least
   one character before it and at least two non-empty dot-separated labels after it. Anything else, also a value that
   is no text, answers 400 `EmailInvalid`. A proof that is not exactly 32 bytes in canonical base64url answers 400
-  `LoginProofInvalid`.
+  `LoginProofInvalid`, a `confirmKey` that is not 32 bytes in canonical base64url or not the x coordinate of a point of
+  secp256k1 (BIP340 `lift_x`) 400 `ConfirmKeyInvalid`.
 - Every refusal of these routes that asks the client to wait carries the wait twice: as the `Retry-After` header and
   as `retryAfter` (whole seconds, at least 1) in the JSON error body, for a client that cannot read response headers:
   429 `ChallengeRateLimited` and 503 `ChallengeLockBusy` (`retryAfter` 2) of `prelogin`, 429
@@ -2880,8 +2887,9 @@ base64url without padding.
   minutes, section "Client address"; 429 `ChallengeRateLimited` with `retryAfter` until the oldest counted begin of the
   client or network at its limit leaves the window, and 503 `ChallengeLockBusy` with `retryAfter` 2 when the challenge
   lock is busy); without a public client address it is not counted. The answer is exactly `{ "kdf": { ... } }`.
-- `POST /v1/wallet/email/register`: `{ email, kdf, loginProof, walletName? }` -> 200 `{ token, accountId }`, the answer
-  of `register/finish`. Creates the account (seed protection `password`) and its row in one transaction and opens a
+- `POST /v1/wallet/email/register`: `{ email, kdf, loginProof, confirmKey, walletName? }` -> 200
+  `{ token, accountId }`, the answer of `register/finish`. Creates the account (seed protection `password`) and its row
+  (with the confirmation key) in one transaction and opens a
   session there; the device then stores its seed with `POST /v1/wallet/seed`, as a password wallet does. 409
   `EmailTaken` when an account has the address (however it is written), and nothing is created. `walletName` is
   optional, 1 to 64 characters without control characters (400 `WalletNameInvalid`); this service stores no wallet name,
@@ -2899,11 +2907,12 @@ base64url without padding.
   failure leaves the window) before the proof is checked. Without a public client address only the address counts. The
   windows are kept in the memory of each instance (at most 100,000 addresses and clients each, the least recently used
   dropped beyond). A malformed address or proof (400) counts nothing.
-- `POST /v1/wallet/email/password` (session): `{ loginProof, kdf, newLoginProof, slots: [{ secretId, slot }] }` -> 200
-  `{ slots: [{ secretId, slot }] }`, the password change of an e-mail account. Its step-up is the current login proof
-  instead of a passkey assertion. `slots` follows the rules of `POST /v1/wallet/seed/password`: one new passphrase slot
-  for every secret of the account that has one, 1 to 41 entries. `kdf` and `newLoginProof` are the parameters and the
-  proof of the new password. In one transaction under the account's lock: the current proof is checked against the
+- `POST /v1/wallet/email/password` (session): `{ loginProof, kdf, newLoginProof, confirmKey, slots: [{ secretId, slot
+}] }` -> 200 `{ slots: [{ secretId, slot }] }`, the password change of an e-mail account. Its step-up is the current
+  login proof instead of a passkey assertion. `slots` follows the rules of `POST /v1/wallet/seed/password`: one new
+  passphrase slot for every secret of the account that has one, 1 to 41 entries. `kdf`, `newLoginProof` and
+  `confirmKey` are the parameters, the proof and the confirmation key of the new password; the confirmation key is
+  replaced with the verifier in the same transaction. In one transaction under the account's lock: the current proof is checked against the
   stored verifier (401 `EmailLoginFailed`, counted and held like a failed sign-in of the address: 429
   `EmailLoginRateLimited` with `Retry-After`), every passphrase slot is replaced (409 `PassphraseSlotsMismatch` when the
   request does not name exactly the secrets with a passphrase slot, 409 `EncryptedSecretIdTaken`), `verifier` and
@@ -2924,53 +2933,70 @@ Errors, in the order they are checked: 403 `WalletFeatureDisabled`; on `password
 `SessionInvalid`; 400 `BadRequest` (a field of the wrong JSON type); on `register` 503 `EmailLoginNotConfigured`; on
 `password` 429 `WalletSeedRateLimited`; on `register` and `password` 400 `PlaintextSecretRefused`; on the other routes
 503 `EmailLoginNotConfigured` (without the two secrets); on `register` 429 `RegistrationRateLimited`; the values (400
-`EmailInvalid`, `EncryptedSecretInvalid`, `KdfParametersTooWeak`, `LoginProofInvalid`, `WalletNameInvalid`); on
+`EmailInvalid`, `EncryptedSecretInvalid`, `KdfParametersTooWeak`, `LoginProofInvalid`, `ConfirmKeyInvalid`,
+`WalletNameInvalid`); on
 `prelogin` 429 `ChallengeRateLimited` and 503 `ChallengeLockBusy`; on `password` 409 `EmailAccountRequired`; on `login`
 and `password` 429 `EmailLoginRateLimited`, then 401 `EmailLoginFailed`; on `register` 409 `EmailTaken`; on `password`
 409 `PassphraseSlotsMismatch` and `EncryptedSecretIdTaken`.
 
 ### Transaction confirmation
 
-Owner decision of 15.12.2026 (option A): wherever the wallet asks a passkey account for a passkey to confirm (a
-payment, a sale, a cancellation, a signature, opening the wallet), an e-mail account, which has no passkey, confirms
-with its wallet password. For the confirmation of a prepared payment by DFXswiss/wallet-api#176 (feature
-`transactionPasskeyConfirmation`) this service offers the same binding as the passkey confirmation there:
-`EmailConfirmations` and `useEmailConfirmation` in `src/email-login/email-confirmation.ts`, exported by
-`EmailLoginModule`. No route of this pull request calls them: until #176 uses them nothing changes. Opening the wallet
-needs no server: the device of an e-mail account opens its seed with the password, like a password wallet.
+Owner decisions of 15.12.2026: wherever the wallet asks a passkey account for a passkey to confirm (a payment, a sale,
+a cancellation, a signature), an e-mail account, which has no passkey, confirms with its wallet password, one time and
+bound to exactly that transaction, like the passkey path of DFXswiss/wallet-api#176 (feature
+`transactionPasskeyConfirmation`). The device enters the password, derives `loginKey` with the account's `auth_kdf`
+(from `prelogin`) and from it the confirmation private key (section "Keys"), and signs with BIP340 Schnorr a one-time
+challenge of this service that carries the digest of the payment. This service verifies the signature under the
+stored `confirm_key`, using the challenge up in the transaction that queues the payment. It derives no key; it only
+verifies a signature (`@noble/curves`, the curve library `@scure/btc-signer` already runs on). Opening the wallet needs
+no server: the device opens its seed with the password, as a password wallet does.
 
-The contract #176 calls, with `target = { blockchain, prepareId, txid }` of the prepared payment (the txid of its
-unsigned transaction):
+An account is an e-mail account only when it has a row in `email_login` and has never had a passkey credential, not
+even a revoked one: decided from the database, never from the request. Every other account confirms with its passkey,
+unchanged.
 
-1. Which confirmation: `await emailConfirmations.isEmailAccount(walletAccountId)` is `true` for an e-mail account
-   (it confirms with its password), `false` for a passkey account (it confirms with its passkey, unchanged).
-2. Begin (in `confirm/begin`, after the route has checked that the prepared payment is a live, unsubmitted payment of
-   the account): `await emailConfirmations.begin(walletAccountId, sessionKey, client, target)` answers
-   `{ challengeId }`. It stores a `passkey_challenge` row of purpose `password-confirm` bound to the account and the
-   session (`session_key`, the SHA-256 of the session token): 32 random bytes followed by SHA-256 of the UTF-8 text
-   `dfx-wallet-email-transaction-confirmation:v1` + `\n` + blockchain + `\n` + lower-case prepareId + `\n` + lower-case
-   txid. It lives 5 minutes, is single use, and is counted like a revoke challenge under its own purpose (5 live per
-   session, the oldest replaced; 20 per account and client; 100 per account and network; 429 `ChallengeRateLimited`;
-   503 `ChallengeLockBusy` with `retryAfter` 2). The answer to the device carries no WebAuthn options: the device asks
-   for the wallet password, derives a fresh login proof with the parameters of `prelogin`, and sends it with the
-   submit.
-3. Check (in submit, where #176 calls `TransactionConfirmations.check`, before the spend lock), with the submit's
-   `confirmation: { challengeId, loginProof }`: `await emailConfirmations.verify(walletAccountId, sessionKey, target,
-confirmation, client)` answers a `VerifiedEmailConfirmation` (`kind: 'email'`) and uses nothing up. Refusals in this
-   order: 400 `TransactionConfirmationInvalid` (no object, no UUID `challengeId`), 400 `LoginProofInvalid`, 409
-   `EmailAccountRequired`, 429 `EmailLoginRateLimited` with `retryAfter` (the throttle of the login of the same
-   address, shared with it), 400 `TransactionConfirmationInvalid` (no unused, unexpired `password-confirm` challenge of
-   this account and session for exactly `target`), 401 `EmailLoginFailed` (a wrong proof, counted like a failed
-   sign-in).
-4. Use (under the spend lock, right before `spend.queue(...)`, in its transaction): `await useEmailConfirmation(runner,
-confirmed)` with the transaction's query runner deletes the challenge, only while the account's verifier is still
-   the one the proof matched (read `FOR SHARE`; a password change in progress makes it wait and then refuse); 400
-   `TransactionConfirmationInvalid` when it is gone. A payment refused afterwards rolls the use back.
+The routes are #176's; this pull request provides `EmailConfirmations` (`src/email-login/email-confirmation.ts`),
+bound by `EmailLoginModule` to the provider token `PASSWORD_CONFIRMATIONS` and exported. No route of this pull request
+calls it: until #176 does, nothing changes.
 
-All of it answers 403 `WalletFeatureDisabled` while `emailPasswordLogin` or `passwordWallet` is off and 503
-`EmailLoginNotConfigured` without the two secrets. Unlike a passkey assertion the proof does not commit to the payment
-itself (it is the same for every payment); the binding is the single-use challenge this service keeps for exactly that
-payment, account and session. Whoever holds both the session and the password can confirm, as they can sign in.
+- `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin` (session), for an e-mail account: 200
+  `{ challengeId, challenge, prepareId, txid }`, no WebAuthn options. `challenge` is base64url of 64 bytes: 32 random
+  bytes followed by the 32-byte digest #176 binds the payment with (`confirmationDigest({ blockchain, prepareId,
+txid })`). Stored as a `passkey_challenge` row of purpose `password-confirm`, bound to the account and the session
+  (`session_key`), single use, 5 minutes, counted like a revoke challenge under its own purpose (5 live per session, the
+  oldest replaced; 20 per account and client; 100 per account and network; 429 `ChallengeRateLimited`; 503
+  `ChallengeLockBusy` with `retryAfter` 2).
+- The device checks that `prepareId` and `txid` are those of the payment it signs and that the challenge ends with
+  their digest, then signs `message = SHA-256("dfx-wallet-email-confirm-v1" ‖ challenge ‖ digest)` (UTF-8 domain, the
+  64 challenge bytes and the 32 digest bytes, concatenated without separators) with BIP340 Schnorr under its
+  confirmation private key: `signature`, 64 bytes, base64url.
+- `POST /v1/wallet/bitcoin/:blockchain/submit` (and the Ultra submit), for an e-mail account:
+  `confirmation: { challengeId, signature }`. Missing: 403 `TransactionConfirmationRequired`. Refused, and nothing is
+  queued: 400 `TransactionConfirmationInvalid` (no UUID `challengeId`; no unused, unexpired `password-confirm`
+  challenge of this account and session that carries exactly this payment's digest; a signature that is malformed or
+  does not verify under `confirm_key`), 429 `EmailLoginRateLimited` with `retryAfter` while the address or the client
+  holds its failures (the throttle of the e-mail login, shared with it both ways). A bad or malformed signature counts
+  as a failure; a missing or foreign challenge does not.
+- The challenge is used up under the spend lock in the transaction that queues the payment, only while `confirm_key`
+  is still the key that verified (read `FOR SHARE`; a password change in progress makes it wait and then refuse); a
+  payment refused afterwards rolls the use back.
+
+The provider #176 calls (`PasswordConfirmations`, injected with `@Inject(PASSWORD_CONFIRMATIONS)`; `digest` is the
+`confirmationDigest(target)` of #176, 32 bytes):
+
+```ts
+isPasswordAccount(walletAccountId: string): Promise<boolean>;
+beginConfirmation(input: { accountId: string; sessionKey: string; client: ClientKeys | null; digest: Uint8Array }):
+  Promise<{ challengeId: string; challenge: string }>;
+verifyConfirmation(input: { accountId: string; sessionKey: string; challengeId: unknown; digest: Uint8Array;
+  signature: unknown; client?: ClientKeys | null }): Promise<VerifiedPasswordConfirmation>; // uses nothing up
+useConfirmation(runner: { query(sql: string, parameters?: unknown[]): Promise<unknown> },
+  confirmed: VerifiedPasswordConfirmation): Promise<void>; // in the queue transaction
+```
+
+`beginConfirmation` and `verifyConfirmation` answer 403 `WalletFeatureDisabled` while `emailPasswordLogin` or
+`passwordWallet` is off and 409 `EmailAccountRequired` for an account that is no e-mail account; `isPasswordAccount`
+is the fact of the database whatever the switches say, so an e-mail account is never checked as a passkey account.
 
 ### Threat model
 
@@ -2989,8 +3015,13 @@ payment, account and session. Whoever holds both the session and the password ca
   salt of an account that changed its password, differ from what an unknown address gets over time.
 - A password can be phished, a passkey not: the seed protection equals the password wallet's, the assurance of the
   sign-in is lower (the owner's order of 15.12.2026).
-- An e-mail account has no passkey; where the work on a passkey per opening or per payment asks for a passkey, an
-  e-mail account will use its password instead, whichever of the changes is merged later.
+- Transaction confirmation (section above): a copy of the database gives `confirm_key`, a public key; like the
+  passphrase slot it is a target for guessing the password offline at the cost of Argon2id (a guess derives the key
+  and compares it), and it cannot forge a confirmation, which needs the private key. A stolen session cannot send: a
+  payment needs a signature of the password's key. An intercepted signature is useless: it is bound to one challenge
+  of one session and one payment's digest, and the challenge is used up when that payment is queued. A wrong signature
+  counts against the throttle of the login. Whoever knows the password (and holds a session) can confirm, as they can
+  sign in; a password can be phished, a passkey not.
 
 ### Out of scope
 
