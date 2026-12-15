@@ -8,6 +8,8 @@ import {
   NewOutgoing,
   NewPrepared,
   OutgoingRow,
+  ParentOutput,
+  ParentTransaction,
   PreparedRecord,
   PreparedRow,
   ReplacedBy,
@@ -44,6 +46,8 @@ type MemoryPrepared = PreparedRow & {
   replacesTxid?: string | null;
   multisigDescriptorId?: string;
 };
+/** The live speed-up (`s` of the SQL) of an outbox row, or undefined. */
+type LiveSpeedUp = MemoryOutgoing | undefined;
 /** An output as the sync service stores it; the size of its previous transaction is read with it. */
 type StoredOutput = Omit<SpendableOutput, 'previousBytes'>;
 type MemoryOutgoing = OutgoingRow & {
@@ -70,12 +74,16 @@ export class MemorySendStore {
   /** The txids of every `mempoolAncestors` read. */
   readonly ancestorReads: string[][] = [];
   readonly prepared = new Map<string, MemoryPrepared>();
+  /** `btc_transaction` rows a child may pay for (feature bitcoinSpeedUp), by txid. */
+  readonly parents = new Map<string, ParentTransaction>();
   /** Outgoing rows by an id of their own; several rows may have one txid. */
   readonly outbox = new Map<string, MemoryOutgoing>();
   /** Addresses that belong to a wallet account (by descriptor or a verified submit); others belong to the caller. */
   readonly owners = new Map<string, string>();
   readonly notifications: string[] = [];
   readonly locks: Array<[string, string | null]> = [];
+  /** The ids of every prepared payment locked (`FOR UPDATE` in the SQL), in order. */
+  readonly preparedLocks: string[] = [];
   /** Every release of replaced prepares: account, blockchain, and the addresses of the new prepare. */
   readonly replacedReleases: Array<[string, string, string[]]> = [];
   sweeps = 0;
@@ -216,7 +224,10 @@ export class MemorySendStore {
     walletAccountId: string,
   ): Promise<OutgoingRow | undefined> {
     const row = this.rowOf(prepareId);
-    return row && row.blockchain === blockchain && row.walletAccountId === walletAccountId ? { ...row } : undefined;
+    // Like the SQL: with the facts of OUTGOING_COLUMNS (among them the version that replaced it).
+    return row && row.blockchain === blockchain && row.walletAccountId === walletAccountId
+      ? this.withCancel(row)
+      : undefined;
   }
 
   async outgoingOfAccount(walletAccountId: string, blockchain: string): Promise<OutgoingRow[]> {
@@ -229,20 +240,34 @@ export class MemorySendStore {
   /** Like the SQL of `OUTGOING_COLUMNS`: the newest replacement of the row and whether a payment spends its outputs. */
   withCancel(row: MemoryOutgoing): MemoryOutgoing {
     const rows = [...this.outbox.values()];
-    // Like the SQL: the newest queued, broadcast or confirmed replacement, else the newest one.
+    const kindOf = (entry: MemoryOutgoing) => (entry.replacesTxid ? (entry.replacementKind ?? 'cancel') : null);
+    // Like the SQL: the replacements of the row of the same account, oldest first (the insertion order).
     const replacements = rows.filter(
       (entry) =>
         entry.replacesTxid === row.txid &&
         entry.blockchain === row.blockchain &&
         entry.walletAccountId === row.walletAccountId,
     );
-    const active = replacements.filter((entry) => ['queued', 'broadcast', 'confirmed'].includes(entry.status));
-    const cancel = active.length > 0 ? active.pop() : replacements.pop();
+    const active = (entry: MemoryOutgoing) => ['queued', 'broadcast', 'confirmed'].includes(entry.status);
+    // The newest queued, broadcast or confirmed cancellation, else the newest one.
+    const cancels = replacements.filter((entry) => kindOf(entry) === 'cancel');
+    const cancel = cancels.filter(active).pop() ?? cancels.pop();
+    // Feature bitcoinSpeedUp: the live speed-up, and the newer version of the same payment that is in a block.
+    const speedUp: LiveSpeedUp = replacements.filter((entry) => kindOf(entry) === 'speedUp' && active(entry)).pop();
+    const payment = row.replacesTxid ?? row.txid;
+    const versions = rows.filter(
+      (entry) =>
+        entry.replacesTxid === payment &&
+        entry.blockchain === row.blockchain &&
+        entry.walletAccountId === row.walletAccountId,
+    );
+    const newer = row.replacesTxid ? versions.slice(versions.indexOf(row) + 1) : versions;
+    const replacedBy = newer.filter((entry) => entry.status === 'confirmed' && entry.txid !== row.txid).pop();
     const hasDescendant = rows.some(
       (entry) =>
         entry.blockchain === row.blockchain &&
         (entry.status === 'queued' || entry.status === 'broadcast') &&
-        entry.inputs.some((input) => input.txid === row.txid),
+        entry.inputs.some((input) => input.txid === row.txid || input.txid === speedUp?.txid),
     );
     return {
       ...row,
@@ -253,7 +278,23 @@ export class MemorySendStore {
       cancelAmount: cancel?.amount ?? null,
       cancelError: cancel?.lastError ?? null,
       hasDescendant,
+      replacementKind: kindOf(row),
+      parentTxid: row.parentTxid ?? null,
+      currentTxid: speedUp?.txid ?? row.txid,
+      currentStatus: speedUp?.status ?? row.status,
+      currentHasChange: this.changeOf(speedUp?.prepareId ?? row.prepareId) !== null,
+      replacedByTxid: replacedBy?.txid ?? null,
+      replacedByKind: replacedBy ? kindOf(replacedBy) : null,
+      signalHex: !row.replacesTxid && row.status === 'broadcast' ? row.rawHex : null,
     };
+  }
+
+  /** Like the SQL of `lockOutgoing`: the live speed-up of the row. */
+  liveSpeedUp(row: MemoryOutgoing): LiveSpeedUp {
+    const txid = this.withCancel(row).currentTxid;
+    return txid === row.txid
+      ? undefined
+      : [...this.outbox.values()].filter((entry) => entry.txid === txid && entry.replacesTxid === row.txid).pop();
   }
 
   /** The change address of a prepared payment, as `lockOutgoing` reads it. */
@@ -399,6 +440,9 @@ class MemorySpendTransaction {
       expiresAt,
       live: true,
       replacesTxid: payment.replacesTxid ?? null,
+      // Like PREPARED_COLUMNS: a replacement without a stored kind reads as a cancellation.
+      replacementKind: payment.replacesTxid ? (payment.replacementKind ?? 'cancel') : null,
+      parentTxid: payment.parentTxid ?? null,
     });
     return { id, expiresAt };
   }
@@ -437,13 +481,21 @@ class MemorySpendTransaction {
       return undefined;
     }
     const facts = this.store.withCancel(row);
+    // Feature bitcoinSpeedUp: signed transaction, inputs, fee and change address of the live version.
+    const live = this.store.liveSpeedUp(row) ?? row;
     return {
       txid: row.txid,
       status: row.status,
-      rawHex: row.rawHex,
-      inputs: row.inputs,
+      rawHex: live.rawHex,
+      inputs: live.inputs,
       amount: row.amount,
-      fee: row.fee,
+      fee: live.fee,
+      prepareId: row.prepareId,
+      destination: row.destination,
+      paymentRawHex: row.rawHex,
+      replacementKind: facts.replacementKind,
+      currentTxid: facts.currentTxid,
+      currentStatus: facts.currentStatus,
       replacesTxid: facts.replacesTxid as string | null,
       cancelStatus: facts.cancelStatus as CancelCandidate['cancelStatus'],
       hasDescendant: facts.hasDescendant as boolean,
@@ -456,8 +508,35 @@ class MemorySpendTransaction {
           this.store.live(prepared) &&
           prepared.id !== exceptPrepareId,
       ),
-      changeAddress: this.store.changeOf(row.prepareId),
+      changeAddress: this.store.changeOf(live.prepareId),
     };
+  }
+
+  /** Like the SQL: the stored transaction a child would pay for. */
+  async parentTransaction(txid: string): Promise<ParentTransaction | undefined> {
+    return this.store.parents.get(txid);
+  }
+
+  /** Like the SQL: whether the account has an outbox row with this txid on this blockchain. */
+  async isOutgoingOf(txid: string, walletAccountId: string): Promise<boolean> {
+    return [...this.store.outbox.values()].some(
+      (row) => row.txid === txid && row.walletAccountId === walletAccountId && row.blockchain === this.blockchain,
+    );
+  }
+
+  /** Like the SQL: the unspent outputs of `txid` at `addresses`, `taken` when spent in the mempool or reserved. */
+  async parentOutputs(txid: string, addresses: readonly string[]): Promise<ParentOutput[]> {
+    const reserved = this.reserved();
+    return this.store.outputs
+      .filter((output) => output.txid === txid && addresses.includes(output.address))
+      .sort((a, b) => a.vout - b.vout)
+      .map((output) => ({
+        txid: output.txid,
+        vout: output.vout,
+        value: output.value,
+        address: output.address,
+        taken: output.spentBy !== undefined || reserved.has(`${output.txid}:${output.vout}`),
+      }));
   }
 
   /** Like the SQL: ends an unsubmitted live prepared payment now. */
@@ -471,6 +550,7 @@ class MemorySpendTransaction {
   }
 
   async lockPrepared(id: string, walletAccountId: string): Promise<PreparedRow | undefined> {
+    this.store.preparedLocks.push(id);
     return this.store.findPrepared(id, walletAccountId, this.blockchain);
   }
 
@@ -536,6 +616,8 @@ class MemorySpendTransaction {
       confirmedAt: null,
       blockHeight: null,
       replacesTxid: prepared.replacesTxid ?? null,
+      replacementKind: prepared.replacementKind ?? null,
+      parentTxid: prepared.parentTxid ?? null,
     };
     this.store.outbox.set(randomUUID(), row);
     this.store.onQueue(row);

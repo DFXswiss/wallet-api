@@ -194,10 +194,11 @@ export function planSpeedUp<T extends { value: number }>(input: SpeedUpPlanInput
       return { added, vsize, fee: fee + rest, change: 0, changeAddedToFee: rest, totalInput, packageFee };
     }
     if (added.length === candidates.length || inputCount === MAX_INPUTS) {
-      throw walletError(
-        422,
-        !input.hasChange && candidates.length === 0 ? 'SpeedUpSendsEverything' : 'InsufficientFunds',
-      );
+      if (!input.hasChange && candidates.length === 0) {
+        // Only a smaller amount could pay the higher fee, which a speed-up never does.
+        throw walletError(422, 'SpeedUpSendsEverything');
+      }
+      throw walletError(422, 'InsufficientFunds');
     }
     added.push(candidates[added.length]);
   }

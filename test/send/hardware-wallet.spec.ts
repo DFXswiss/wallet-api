@@ -325,6 +325,83 @@ describe('prepare and submit for a hardware wallet', () => {
   });
 });
 
+describe('speeding up a transaction of a hardware wallet (bitcoinSpeedUp)', () => {
+  /** A payment of the device of 40,000 sat from both its coins, signed by it and broadcast. */
+  async function sentByDevice() {
+    const setup = hardwareSetup(ON);
+    const prepared = await setup.service.prepare(ACCOUNT, REGTEST, hardwareDto({ amount: '40000' }));
+    const { tx } = hardwareSign(prepared.psbt, device.master, true);
+    await setup.service.submit(ACCOUNT, REGTEST, {
+      prepareId: prepared.prepareId,
+      transactionHex: Buffer.from(tx.extract()).toString('hex'),
+    });
+    return { ...setup, prepared };
+  }
+  const submitSigned = async (setup: ReturnType<typeof hardwareSetup>, answer: { prepareId: string; psbt: string }) => {
+    const { tx, change } = hardwareSign(answer.psbt, device.master, true);
+    await expect(
+      setup.service.submit(ACCOUNT, REGTEST, {
+        prepareId: answer.prepareId,
+        transactionHex: Buffer.from(tx.extract()).toString('hex'),
+      }),
+    ).resolves.toMatchObject({ httpStatus: 200 });
+    return change;
+  };
+
+  it('names the derivation of every input and of the change of a speed-up', async () => {
+    const setup = await sentByDevice();
+    const speedUp = await setup.service.prepareSpeedUp(ACCOUNT, REGTEST, setup.prepared.txid, {
+      feeRateSatPerVb: 10,
+      bip32Derivation: true,
+    });
+    expect(speedUp.changeAddress).toBe(CHANGE_0);
+    const change = await submitSigned(setup, speedUp);
+    expect(change).toEqual([speedUp.outputs.findIndex((output) => output.kind === 'change')]);
+  });
+
+  it('names no change derivation when the remainder goes to the fee', async () => {
+    const setup = await sentByDevice();
+    const speedUp = await setup.service.prepareSpeedUp(ACCOUNT, REGTEST, setup.prepared.txid, {
+      feeRateSatPerVb: 70.4,
+      bip32Derivation: true,
+    });
+    expect(speedUp).toMatchObject({ change: 0, changeAddress: null });
+    expect(await submitSigned(setup, speedUp)).toEqual([]);
+  });
+
+  it('names the derivation of the inputs and of the output of a child, which is the device’s', async () => {
+    const setup = hardwareSetup(ON);
+    const output = setup.store.fund(30_000, '7', RECEIVE_0, false);
+    setup.store.parents.set(output.txid, {
+      status: 'mempool',
+      blockHeight: null,
+      rawHex: setup.store.transactions.get(output.txid) as string,
+    });
+    setup.store.mempool.set(output.txid, { txid: output.txid, fee: 100, vsize: 200, parents: [] });
+    const prepared = await setup.service.prepareChildPaysForParent(ACCOUNT, REGTEST, output.txid, {
+      addresses: [RECEIVE_0],
+      feeRateSatPerVb: 10,
+      bip32Derivation: true,
+    });
+    expect(prepared.destination).toBe(RECEIVE_0);
+    expect(await submitSigned(setup, prepared)).toEqual([0]);
+    // A derivation of an address no registered descriptor derives is refused.
+    setup.store.derived.set(ACCOUNT, [row(RECEIVE_1, 0, 1)]);
+    const other = setup.store.fund(30_000, '8', RECEIVE_0, false);
+    setup.store.parents.set(other.txid, { status: 'mempool', blockHeight: null, rawHex: '' });
+    setup.store.mempool.set(other.txid, { txid: other.txid, fee: 100, vsize: 200, parents: [] });
+    expect(
+      await refusal(
+        setup.service.prepareChildPaysForParent(ACCOUNT, REGTEST, other.txid, {
+          addresses: [RECEIVE_0],
+          feeRateSatPerVb: 10,
+          bip32Derivation: true,
+        }),
+      ),
+    ).toEqual([422, 'DerivationUnknown']);
+  });
+});
+
 describe('cancelling a payment of a hardware wallet (bitcoinCancel)', () => {
   /** A payment of the device, signed by it and broadcast. */
   async function sentByDevice() {

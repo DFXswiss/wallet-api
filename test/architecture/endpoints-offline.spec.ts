@@ -392,6 +392,27 @@ function cases(context: Context): Case[] {
       session: true,
     },
     {
+      route: `POST ${bitcoinRoute}/outgoing/:txid/speed-up`,
+      label: 'speed up a sent payment with a replacement',
+      // As cancel: the feature switch let it through, and the logic read the fee estimates from the database (none).
+      status: 503,
+      code: 'FeeEstimatesStale',
+      method: 'POST',
+      path: `${bitcoin}/outgoing/${'c'.repeat(64)}/speed-up`,
+      session: true,
+      json: { feeRateSatPerVb: 10 },
+    },
+    {
+      route: `POST ${bitcoinRoute}/incoming/:txid/speed-up`,
+      label: 'speed up an incoming transaction with a child',
+      status: 503,
+      code: 'FeeEstimatesStale',
+      method: 'POST',
+      path: `${bitcoin}/incoming/${'c'.repeat(64)}/speed-up`,
+      session: true,
+      json: { addresses: [RECEIVE], feeRateSatPerVb: 10 },
+    },
+    {
       route: `POST ${bitcoinRoute}/balance-history`,
       label: 'balance history',
       status: 200,

@@ -26,6 +26,8 @@ function setup(receive?: object, wallet: { importId: string | null } = { importI
   const send = {
     outgoing: jest.fn(async () => [QUEUED]),
     unresolved: jest.fn(async () => QUEUED),
+    // Feature bitcoinSpeedUp: the history rows as they are (the switch is off here).
+    historyWithSpeedUp: jest.fn((view: unknown) => view),
   };
   const controller = new BitcoinController(
     chain as unknown as ChainService,

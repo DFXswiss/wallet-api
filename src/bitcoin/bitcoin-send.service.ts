@@ -1109,8 +1109,9 @@ export class BitcoinSendService {
 
   /**
    * The rate of a speed-up (feature `bitcoinSpeedUp`): `feeRateSatPerVb` as for prepare (400 `FeeRateChoiceInvalid`),
-   * within the bounds of a custom fee rate, {@link customFeeRateLimits} of the stored estimates, whatever the switch
-   * `customFeeRate` says (422 `FeeRateOutOfRange` with `min` and `max`; 503 `FeeEstimatesStale` or
+   * within the bounds of a custom fee rate, {@link customFeeRateLimits} of the stored estimates (wide while
+   * `nextBlockFee` is on), whatever the switch `customFeeRate` says (422 `FeeRateOutOfRange` with `min` and `max`;
+   * 503 `FeeEstimatesStale` or
    * `FeeEstimatesUnavailable` without estimates).
    */
   private async speedUpRate(
@@ -1120,7 +1121,8 @@ export class BitcoinSendService {
     if (!isValidFeeRate(rate)) {
       throw walletError(400, 'FeeRateChoiceInvalid');
     }
-    const limits = customFeeRateLimits(await this.feeRates(network));
+    // The bounds `custom` of `GET fees` shows: the wide bound while `nextBlockFee` is on, as for prepare.
+    const limits = customFeeRateLimits(await this.feeRates(network), this.features?.isEnabled('nextBlockFee') === true);
     if (rate < limits.min || rate > limits.max) {
       throw walletError(422, 'FeeRateOutOfRange', { min: limits.min, max: limits.max });
     }
