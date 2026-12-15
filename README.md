@@ -1858,7 +1858,8 @@ session, the budget, `currency`, `period`, then the stored price. Errors:
 ## Spark addresses
 
 `PUT /v1/wallet/addresses` with chain `spark` stores only a Spark address that the device can have derived. The rules
-are those of `decodeSparkAddress` in DFXswiss/packages. Spark runs on mainnet in every environment, so:
+are those of `decodeSparkAddress` in DFXswiss/packages. Spark runs on mainnet in every environment (a known deviation
+from the rule of CONTRIBUTING.md, "External providers: mocks on Develop and Staging"), so:
 
 - The address is bech32m with the prefix `spark1`, in lower case only, and exactly 68 characters long.
 - The payload is exactly the protobuf field 1 (`identity_public_key`) with a 33-byte compressed secp256k1 key (prefix

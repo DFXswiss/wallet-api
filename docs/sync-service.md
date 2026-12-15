@@ -595,7 +595,8 @@ The Spark part (`src/sync/spark/`, [spark-spike.md](spark-spike.md), step S2) ru
 environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`). Then:
 
 - **SDK.** Breez SDK Spark `0.28.3` (Node build) in server mode (`defaultServerConfig`, no background work), mainnet in
-  every environment. One instance per wallet whose device holds a live session (`spark_session`, seen within the 60 s
+  every environment (a known deviation from the rule of CONTRIBUTING.md, "External providers: mocks on Develop and
+  Staging"). One instance per wallet whose device holds a live session (`spark_session`, seen within the 60 s
   that the endpoints use as well, `src/spark/spark-session.ts`); it is closed when the session ends, once its current
   work is done. At most `SPARK_MAX_PARALLEL_OPENS` wallets build their instance at the same time; the steps of an open
   that wait for the device (the operator login when private mode is turned on, at every open) run on the wallet's own
