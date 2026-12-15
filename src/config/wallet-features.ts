@@ -40,9 +40,9 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `lastPasskeyConfirmation`: `POST /v1/wallet/revoke/finish` refuses the last active passkey of an account without
 //   `confirmLast: true` (409 `LastCredential`, measure M-05). It has no route of its own: while it is off, the
 //   revocation behaves as without the feature.
-// - `lightningAddress`: `GET /v1/wallet/spark/lightning-address`, the wallet's own Lightning address as the sync service
-//   keeps it (README.md, "Spark"; docs/lightning-address.md, section 7). It needs the `spark` family, which the route
-//   checks first.
+// - `lightningAddress`: `GET /v1/wallet/spark/lightning-address`, the wallet's own Lightning address from its row in
+//   `spark_lightning_address` (README.md, "Spark"; docs/lightning-address.md, section 7). It needs the `spark` family,
+//   which the route checks first.
 // - `liveUpdates`: `GET /v1/wallet/events`, a Server-Sent Events stream of the account's changes (`ready`, then
 //   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`), fed by the database notifications of the
 //   triggers of the migration `1799210000000-LiveAccountEvents` through one `LISTEN` connection of the process

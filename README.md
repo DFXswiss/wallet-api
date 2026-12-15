@@ -416,17 +416,15 @@ lookup), then the session (401 without a valid session), then body and parameter
 | `POST /v1/wallet/spark/send/:id/refusal`          | closes a prepared send the device will not sign, a short code only                                       |
 | `GET /v1/wallet/spark/lightning-address`          | the wallet's own Lightning address from its stored row (below); feature `lightningAddress`               |
 
-`GET /v1/wallet/spark/lightning-address` reads only the row of `spark_lightning_address` of the identity of the
-account's Spark address. No route writes it; the writer is the sync service's later job `spark.address` (step L2 of
-[docs/lightning-address.md](docs/lightning-address.md), not built yet), so until then every answer is `pending`.
-Response 200, one of:
+`GET /v1/wallet/spark/lightning-address` reads the account's stored Spark address and the row of
+`spark_lightning_address` of its identity. No route and no process of this service writes that table, so without a
+row the answer is `pending`. Response 200, one of:
 
-- `{ "status": "pending" }`: no row of the account yet, or no Spark address;
+- `{ "status": "pending" }`: no row of the account, or no Spark address;
 - `{ "status": "pending", "id": "<uuid>" }`: the row is `requested`; a sign request of the job `address` names this
   `id` in `jobRef`;
-- `{ "status": "registered", "address": "<name>@<domain>" }`: the LNURL server has registered the address;
-- `{ "status": "failed", "errorCode": "<code>" }`: the last attempt failed with this short code; the job of step
-  L2 is to try again at a later session, except after `name-taken`.
+- `{ "status": "registered", "address": "<name>@<domain>" }`: the row is `registered`;
+- `{ "status": "failed", "errorCode": "<code>" }`: the row is `failed` with this short code.
 
 Error codes of these routes, besides `WalletFamilyDisabled`, `SessionRequired`, and validation errors:
 

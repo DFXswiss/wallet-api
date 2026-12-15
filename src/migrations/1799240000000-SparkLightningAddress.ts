@@ -4,13 +4,12 @@ import { API_ROLE, DatabaseRole, SYNC_ROLE, requireRoleSql } from '../database/d
 /**
  * The wallet's own Lightning address, step L1 of docs/lightning-address.md (sections 7 and 12):
  *
- * - `spark_lightning_address`: one row per identity and address domain, the sync service's decision at a device session
- *   (job `spark.address`, step L2). `name` is derived from the domain and the identity (section 5); `status` runs
- *   `requested` → `registered`, or ends `failed` with a short `error_code` and is tried again from `next_attempt_at`
- *   (section 6). The sync service reads and writes it; the endpoints only read it (`GET
- *   /v1/wallet/spark/lightning-address`), because the device has nothing to choose. `(domain, name)` is unique only
- *   over `registered` rows, so a second identity whose name collides is stored as `requested` and ends `failed` with
- *   `name-taken` by the LNURL server's answer, never by a failed insert.
+ * - `spark_lightning_address`: one row per identity and address domain. `name` is the name of section 5; `status` is
+ *   `requested`, `registered` or `failed` with a short `error_code`, and `attempts` and `next_attempt_at` hold the
+ *   retries of section 6. The grants let the role `wallet_sync` read and write it and the endpoints only read it
+ *   (`GET /v1/wallet/spark/lightning-address`), because the device has nothing to choose. `(domain, name)` is unique
+ *   only over `registered` rows, so a second identity with a colliding name can be stored as `requested` and end
+ *   `failed` with `name-taken`, never by a failed insert.
  * - `spark_sign_request.job` gains `address`: the sign request of the register message, whose `job_ref` is the id of
  *   the row. The check of 1798200000000-SparkWallet is replaced here; that migration stays as it is.
  */

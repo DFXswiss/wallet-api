@@ -239,7 +239,7 @@ describe('the Lightning-address table, its grants and the read of the endpoint (
       await sync.query(insertRow({}));
       expect(await service.read(OTHER)).toEqual({ status: 'pending' });
       await storeSparkAddress(OTHER);
-      // The row of the identity belongs to another account until the sync service moves it at a session.
+      // The row of the identity belongs to another account, so it is not this account's address.
       expect(await service.read(OTHER)).toEqual({ status: 'pending' });
     });
 
